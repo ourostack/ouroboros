@@ -6770,7 +6770,7 @@ describe("Teams adapter - pipeline integration (U7)", () => {
     expect(typeof input.accumulateFriendTokens).toBe("function")
   })
 
-  it("settles held notices only when every reply chunk was acknowledged and covers them, else puts them back", async () => {
+  describe("held notice settlement", () => {
     const ctx = { signin: vi.fn(), aadObjectId: "aad-user-123", tenantId: "tenant-abc", displayName: "Test User" }
     const reply = "Welcome back. Meanwhile: the sign-ins expired."
     const run = async (name: string, opts: { emit: () => unknown; includes?: boolean; speak?: boolean }) => {
@@ -6789,25 +6789,22 @@ describe("Teams adapter - pipeline integration (U7)", () => {
       return held
     }
 
-    const acked = await run("conv-held-acked", { emit: () => Promise.resolve() })
-    expect(acked.confirm).toHaveBeenCalledTimes(1)
-    expect(acked.release).not.toHaveBeenCalled()
+    it("confirms the notices when every reply chunk was acknowledged and covers them", async () => {
+      const held = await run("conv-held-acked", { emit: () => Promise.resolve() })
+      expect(held.confirm).toHaveBeenCalledTimes(1)
+      expect(held.release).not.toHaveBeenCalled()
+    })
 
-    const uncovered = await run("conv-held-uncovered", { emit: () => Promise.resolve(), includes: false })
-    expect(uncovered.confirm).not.toHaveBeenCalled()
-    expect(uncovered.release).toHaveBeenCalledTimes(1)
-
-    const unacknowledged = await run("conv-held-unacked", { emit: () => undefined })
-    expect(unacknowledged.confirm).not.toHaveBeenCalled()
-    expect(unacknowledged.release).toHaveBeenCalledTimes(1)
-
-    const failed = await run("conv-held-failed", { emit: () => Promise.reject(new Error("403")) })
-    expect(failed.confirm).not.toHaveBeenCalled()
-    expect(failed.release).toHaveBeenCalledTimes(1)
-
-    const silent = await run("conv-held-silent", { emit: () => Promise.resolve(), speak: false })
-    expect(silent.confirm).not.toHaveBeenCalled()
-    expect(silent.release).toHaveBeenCalledTimes(1)
+    it.each([
+      ["the reply does not cover them", "conv-held-uncovered", { emit: () => Promise.resolve(), includes: false }],
+      ["the chunk is not acknowledged", "conv-held-unacked", { emit: () => undefined }],
+      ["the chunk is rejected", "conv-held-failed", { emit: () => Promise.reject(new Error("403")) }],
+      ["the reply is silent", "conv-held-silent", { emit: () => Promise.resolve(), speak: false }],
+    ])("puts the notices back when %s", async (_label, name, opts) => {
+      const held = await run(name, opts)
+      expect(held.confirm).not.toHaveBeenCalled()
+      expect(held.release).toHaveBeenCalledTimes(1)
+    })
   })
 
   it("passes friendStore to pipeline", async () => {
