@@ -1392,7 +1392,8 @@ function joinUserContent(left: UserContent, right: UserContent): UserContent {
 // Each message a person sends stays its own line. Two user messages in a row (a burst that arrived while a turn ran,
 // a steering follow-up, a turn that ended without a reply) would otherwise reach the model run together: Claude's API
 // merges adjacent same-role turns with no separator, which is how Slugger read "small size^from rach" on 2026-11-29.
-// This builds the provider's request only; the session and the engine keep every message as it was.
+// This builds the request for providers that read `messages` (Anthropic, chat completions); Responses-API providers
+// build their input from the unjoined messages, where each stays a separate item. The session keeps every message as it was.
 export function joinAdjacentUserMessages(
   messages: OpenAI.ChatCompletionMessageParam[],
 ): OpenAI.ChatCompletionMessageParam[] {
