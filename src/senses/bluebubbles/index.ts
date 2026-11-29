@@ -2196,7 +2196,8 @@ async function handleBlueBubblesNormalizedEvent(
 
   let activeTurnId: string | null = null
 
-  if (shouldUseBlueBubblesRecoveryBudget(source, options)) {
+  // The budget holds back recovery turns. A message a newer one has passed only goes into its session, so it spends none.
+  if (shouldUseBlueBubblesRecoveryBudget(source, options) && isLatestTurnCurrent(options.latestTurnCapability)) {
     const decision = reserveAutonomyBudget(getAgentRoot(agentName), {
       agent: agentName,
       triggerType: "recovery",
@@ -3666,22 +3667,15 @@ async function handleCapturedBlueBubblesSemanticEvent(
       }, {
         allowSameGenerationRetry: semanticHandling.allowSameGenerationRetry,
       })
-      if (promotion.status !== "promoted") {
-        if (!captureOnlyMutation && promotion.status === "unresolved") {
-          throw new Error("semantic_capture_routing_invalid")
-        }
-        const disposition = captureOnlyMutation
-          ? captureOnlyHandledDisposition()
-          : { outcome: "message_observed" as const, detailCode: null }
+      if (promotion.status === "unresolved") {
+        if (!captureOnlyMutation) throw new Error("semantic_capture_routing_invalid")
+        const disposition = captureOnlyHandledDisposition()
         publishTerminalReceipt(disposition.outcome, disposition.detailCode)
         semanticHandlingCompleted = true
-        return {
-          handled: true,
-          notifiedAgent: false,
-          kind: captured.normalized.kind,
-          reason: captureOnlyMutation ? "mutation_state_only" : "superseded",
-        }
+        return { handled: true, notifiedAgent: false, kind: captured.normalized.kind, reason: "mutation_state_only" }
       }
+      // A newer message took the chat first (recovery runs newest first, and a parked capture keeps its old place).
+      // A stale capability carries this message into its session in order, then leaves as superseded without a turn.
       latestTurnCapability = promotion.capability
       if (captureOnlyMutation) {
         const disposition = captureOnlyHandledDisposition()
