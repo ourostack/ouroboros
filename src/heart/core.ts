@@ -1394,14 +1394,19 @@ function joinUserContent(left: UserContent, right: UserContent): UserContent {
 // merges adjacent same-role turns with no separator, which is how Slugger read "small size^from rach" on 2026-11-29.
 // This builds the request for providers that read `messages` (Anthropic, chat completions); Responses-API providers
 // build their input from the unjoined messages, where each stays a separate item. The session keeps every message as it was.
+// A system message between two user messages (a sense's context note before the newest one) doesn't keep them apart:
+// Claude's API lifts system messages out, so the two would still meet. The note moves ahead of the joined message.
 export function joinAdjacentUserMessages(
   messages: OpenAI.ChatCompletionMessageParam[],
 ): OpenAI.ChatCompletionMessageParam[] {
   const joined: OpenAI.ChatCompletionMessageParam[] = [];
   for (const message of messages) {
-    const previous = joined.at(-1);
+    let previousIndex = joined.length - 1;
+    while (previousIndex >= 0 && joined[previousIndex]!.role === "system") previousIndex--;
+    const previous = joined[previousIndex];
     if (message.role === "user" && previous?.role === "user") {
-      joined[joined.length - 1] = { ...previous, content: joinUserContent(previous.content, message.content) };
+      joined.splice(previousIndex, 1);
+      joined.push({ ...previous, content: joinUserContent(previous.content, message.content) });
     } else {
       joined.push(message);
     }

@@ -178,6 +178,25 @@ describe("the messages a person sends never run together", () => {
     expect(messages.filter((message) => message.role === "user").map((message) => message.content)).toEqual(BURST)
   })
 
+  it("joins messages that a sense's context note sits between, and puts the note first", async () => {
+    const { joinAdjacentUserMessages } = await import("../../heart/core")
+    const note = { role: "system" as const, content: "recent chat context" }
+
+    expect(joinAdjacentUserMessages([
+      { role: "assistant", content: "hi" },
+      { role: "user", content: BURST[0]! },
+      { role: "user", content: BURST[1]! },
+      note,
+      { role: "user", content: BURST[2]! },
+    ])).toEqual([
+      { role: "assistant", content: "hi" },
+      note,
+      { role: "user", content: BURST.join("\n") },
+    ])
+    // A note before the first message, or after an assistant reply, stays where it is.
+    expect(joinAdjacentUserMessages([note, { role: "user", content: "only" }])).toEqual([note, { role: "user", content: "only" }])
+  })
+
   it("joins messages that carry pictures without losing a part, a line between each text", async () => {
     const { joinAdjacentUserMessages } = await import("../../heart/core")
     const image = { type: "image_url" as const, image_url: { url: "data:image/png;base64,AAAA" } }
