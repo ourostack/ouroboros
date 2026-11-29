@@ -521,6 +521,21 @@ describe("BlueBubbles latest-turn registry", () => {
     clearPending(newer)
   })
 
+  it("waits on an older arrival known only by an address already bound to this chat", async () => {
+    const chat = { chatGuid: "burst-chat", chatIdentifier: "ari@example.com" }
+    const binder = reserveObservation(chat)
+    expect(promote(binder, chat).status).toBe("promoted")
+    const older = reserveObservation({ chatIdentifier: "ari@example.com" }, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+    let released = false
+    const waiting = awaitOlderObservations(newer, { chatGuid: "burst-chat" }).then(() => { released = true })
+    await Promise.resolve()
+    expect(released).toBe(false)
+    clearPending(older)
+    await waiting
+    clearPending(newer)
+  })
+
   it("stops waiting when its signal aborts", async () => {
     const chat = { chatGuid: "burst-chat" }
     const older = reserveObservation(chat, { live: true })

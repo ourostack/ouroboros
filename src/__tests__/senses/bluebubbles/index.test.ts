@@ -6009,6 +6009,30 @@ describe("BlueBubbles sense runtime", () => {
     expect(String(sent[0]!.content)).not.toContain("small size^from rach")
   })
 
+  it("closes a live text as superseded when recovery took the chat for a newer message while it was being repaired", async () => {
+    const repair = createDeferred<void>()
+    mocks.repairEvent.mockImplementationOnce(async (event: unknown) => {
+      await repair.promise
+      return event
+    })
+    const chat = { chatGuid: "any;-;owner@example.test", chatIdentifier: "owner@example.test" }
+    const bluebubbles = await import("../../../senses/bluebubbles")
+    const latestTurns = await import("../../../senses/bluebubbles/latest-turn")
+
+    const older = bluebubbles.handleBlueBubblesEvent(dmTopLevelPayload)
+    await waitFor(() => mocks.repairEvent.mock.calls.length === 1)
+    // Recovery is not a live arrival, so it does not wait; it takes the chat for a newer message.
+    const newer = latestTurns.reserveObservation(chat)
+    const promotion = latestTurns.promote(newer, chat)
+    if (promotion.status !== "promoted") throw new Error("expected the newer message to take the chat")
+    repair.resolve()
+
+    await expect(older).resolves.toEqual(expect.objectContaining({ handled: true, notifiedAgent: false, reason: "superseded" }))
+    expect(mocks.runAgent).not.toHaveBeenCalled()
+    expect(latestTurns.isCurrent(promotion.capability)).toBe(true)
+    latestTurns.finish(promotion.capability)
+  })
+
   it("sends the reply to the second of two quick texts when the context fetch fails and runtime sync re-reads both", async () => {
     // 2026-11-22 20:51Z and 22:03Z: two texts 24 s apart, the first superseded,
     // the context fetch failed, and the second reply never went out.
@@ -8957,6 +8981,29 @@ describe("BlueBubbles sense runtime", () => {
       message: "could not fetch replied-to message text",
       meta: expect.objectContaining({ hasText: false }),
     }))
+  })
+
+  it("keeps an older unsend capture-only when recovery took the chat for a newer message while it waited", async () => {
+    const claim = createDeferred<void>()
+    const defaultAcquire = mocks.acquireSemanticClaim.getMockImplementation()!
+    mocks.acquireSemanticClaim.mockImplementationOnce(async (...args: any[]) => {
+      await claim.promise
+      return defaultAcquire(...args)
+    })
+    const chat = { chatGuid: unsendPayload.data.chats[0].guid, chatIdentifier: unsendPayload.data.chats[0].chatIdentifier }
+    const bluebubbles = await import("../../../senses/bluebubbles")
+    const latestTurns = await import("../../../senses/bluebubbles/latest-turn")
+
+    const older = bluebubbles.handleBlueBubblesEvent(unsendPayload)
+    await waitFor(() => mocks.acquireSemanticClaim.mock.calls.length === 1)
+    const newer = latestTurns.reserveObservation(chat)
+    const promotion = latestTurns.promote(newer, chat)
+    if (promotion.status !== "promoted") throw new Error("expected the newer message to take the chat")
+    claim.resolve()
+
+    await expect(older).resolves.toEqual(expect.objectContaining({ notifiedAgent: false, reason: "mutation_state_only" }))
+    expect(latestTurns.isCurrent(promotion.capability)).toBe(true)
+    latestTurns.finish(promotion.capability)
   })
 
   it("keeps an older unsend capture-only when a newer same-chat turn already owns the lane", async () => {
