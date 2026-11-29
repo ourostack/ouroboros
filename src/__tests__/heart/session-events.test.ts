@@ -38,6 +38,16 @@ describe("A003 strict raw redaction authority", () => {
     expect(envelope).toEqual(before)
   })
 
+  it("still redacts a friend's message that carries its transport id, and only a well-formed one", async () => {
+    const { target, marker, envelope } = a003Pair()
+    const { isExactRawSessionRedactionMarker } = await api()
+    const index = envelope.events.findIndex((event) => event.id === target.id)
+    envelope.events[index] = { ...target, provenance: { ...target.provenance, inbound: { messageId: "capture-1" } } }
+    expect(isExactRawSessionRedactionMarker(marker, envelope.events)).toBe(true)
+    envelope.events[index] = { ...target, provenance: { ...target.provenance, inbound: { messageId: 7 } } } as unknown as SessionEvent
+    expect(isExactRawSessionRedactionMarker(marker, envelope.events)).toBe(false)
+  })
+
   it("refuses an otherwise exact marker that is absent from the raw document", async () => {
     const { marker, envelope } = a003Pair()
     const { isExactRawSessionRedactionMarker } = await api()

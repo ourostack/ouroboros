@@ -1529,7 +1529,10 @@ function exactRawEvent(value: unknown, index: number): value is SessionEvent {
     if (relations[key] !== null && typeof relations[key] !== "string") return false
   }
   const provenance = value.provenance
-  if (!exactKeys(provenance, ["captureKind", "legacyVersion", "sourceMessageIndex"])
+  const provenanceKeys = provenance && typeof provenance === "object" && "inbound" in provenance
+    ? ["captureKind", "legacyVersion", "sourceMessageIndex", "inbound"]
+    : ["captureKind", "legacyVersion", "sourceMessageIndex"]
+  if (!exactKeys(provenance, provenanceKeys)
     || typeof provenance.captureKind !== "string" || !["live", "synthetic", "migration"].includes(provenance.captureKind)
     || !(provenance.legacyVersion === null || Number.isSafeInteger(provenance.legacyVersion) && Number(provenance.legacyVersion) > 0)
     || !(provenance.sourceMessageIndex === null || Number.isSafeInteger(provenance.sourceMessageIndex) && Number(provenance.sourceMessageIndex) >= 0)) return false

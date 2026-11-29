@@ -1026,10 +1026,11 @@ function sessionAlreadyAnsweredMessage(
 
 /**
  * A superseded message's own earlier attempt may have saved it before its turn timed out or was shut down. That copy
- * carries the message's GUID; the same words in another message ("ok", "ok") do not.
+ * carries its capture key, which is one per inbound event (an edit has its own, apart from the message it edits); the
+ * same words in another message ("ok", "ok") do not.
  */
-function sessionHoldsMessage(event: BlueBubblesNormalizedMessage, events: SessionEvent[] | undefined): boolean {
-  return (events ?? []).some((saved) => saved.provenance.inbound?.messageId === event.messageGuid)
+function sessionHoldsCapture(captureKeyHash: string, events: SessionEvent[] | undefined): boolean {
+  return (events ?? []).some((saved) => saved.provenance.inbound?.messageId === captureKeyHash)
 }
 
 /** Puts an overtaken message before the newer messages still waiting after the last reply, so they keep the order they were sent in. */
@@ -2328,7 +2329,7 @@ async function handleBlueBubblesNormalizedEvent(
       // a claim that the agent turn completed successfully.
       // Only a replay can find its own earlier copy; a first arrival never has one.
       const alreadySaved = replay && (superseded
-        ? sessionHoldsMessage(event, existing?.events)
+        ? sessionHoldsCapture(options.currentIngressEvidence.captureKeyHash, existing?.events)
         : sessionAlreadyAnsweredMessage(event, existing?.messages ?? sessionMessages))
       const inboundSource: BlueBubblesInboundSource = alreadySaved ? "recovery-bootstrap" : source
       recordBlueBubblesInbound(agentName, event, inboundSource)
@@ -2355,7 +2356,7 @@ async function handleBlueBubblesNormalizedEvent(
         role: "user",
         content: buildInboundContent(event),
       }
-      stampIngressRelations(userMessage, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: event.messageGuid })
+      stampIngressRelations(userMessage, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: options.currentIngressEvidence.captureKeyHash })
       resolvedDeps.saveSession(
         sessPath,
         options.overtaken
