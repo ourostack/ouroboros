@@ -13184,7 +13184,16 @@ describe("BlueBubbles sense runtime", () => {
       callOrder.push("save-inbound")
       expect(messages).toEqual([
         ...existingMessages,
-        { role: "user", content: "top-level follow-up" },
+        {
+          role: "user",
+          content: "top-level follow-up",
+          _ingressRelations: {
+            replyToEventId: null,
+            threadRootEventId: null,
+            references: [],
+            inboundMessageId: expect.stringMatching(/^[0-9a-f]{64}$/),
+          },
+        },
       ])
       expect(messages.some((message) => message.role === "tool")).toBe(false)
       expect(JSON.stringify(messages)).not.toContain("generated answer")
