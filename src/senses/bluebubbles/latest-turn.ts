@@ -34,7 +34,9 @@ export interface BlueBubblesLatestTurnCapability {
 
 export type BlueBubblesPromotionResult =
   | { status: "promoted"; capability: BlueBubblesLatestTurnCapability }
-  | { status: "unresolved" | "stale" }
+  /** A newer message already has the chat. The capability is spent: it still lets the message reach its session in order, but never runs a turn or sends. */
+  | { status: "stale"; capability: BlueBubblesLatestTurnCapability }
+  | { status: "unresolved" }
 
 export interface BlueBubblesPromotionOptions {
   allowSameGenerationRetry?: boolean
@@ -272,11 +274,6 @@ export function promote(
   const sameGenerationRetry = reservation.ordinal === lane.highWater
     && options.allowSameGenerationRetry === true
     && lane.current === null
-  if (reservation.ordinal < lane.highWater || (reservation.ordinal === lane.highWater && !sameGenerationRetry)) {
-    return { status: "stale" }
-  }
-
-  lane.current?.controller.abort(new Error("superseded"))
   const controller = new AbortController()
   const capability: InternalCapability = Object.freeze({
     ordinal: reservation.ordinal,
@@ -285,6 +282,12 @@ export function promote(
     signal: controller.signal,
     controller,
   })
+  if (reservation.ordinal < lane.highWater || (reservation.ordinal === lane.highWater && !sameGenerationRetry)) {
+    controller.abort(new Error("superseded"))
+    return { status: "stale", capability }
+  }
+
+  lane.current?.controller.abort(new Error("superseded"))
   lane.highWater = reservation.ordinal
   lane.current = capability
   lanes.set(chatKey, lane)

@@ -38,6 +38,16 @@ describe("A003 strict raw redaction authority", () => {
     expect(envelope).toEqual(before)
   })
 
+  it("still redacts a friend's message that carries its transport id, and only a well-formed one", async () => {
+    const { target, marker, envelope } = a003Pair()
+    const { isExactRawSessionRedactionMarker } = await api()
+    const index = envelope.events.findIndex((event) => event.id === target.id)
+    envelope.events[index] = { ...target, provenance: { ...target.provenance, inbound: { messageId: "capture-1" } } }
+    expect(isExactRawSessionRedactionMarker(marker, envelope.events)).toBe(true)
+    envelope.events[index] = { ...target, provenance: { ...target.provenance, inbound: { messageId: 7 } } } as unknown as SessionEvent
+    expect(isExactRawSessionRedactionMarker(marker, envelope.events)).toBe(false)
+  })
+
   it("refuses an otherwise exact marker that is absent from the raw document", async () => {
     const { marker, envelope } = a003Pair()
     const { isExactRawSessionRedactionMarker } = await api()
@@ -2219,6 +2229,34 @@ describe("session events", () => {
       projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
     })
     expect(envelope.events[0]?.relations).toMatchObject({ replyToEventId: "evt-000040", threadRootEventId: "evt-000001", references: ["telegram-artifact:abc", "request:req-1"] })
+  })
+
+  it("keeps a friend's message's transport id on its event, so a sense can find its own saved copy", async () => {
+    const { buildCanonicalSessionEnvelope, getIngressRelations, parseSessionEnvelope, stampIngressRelations } = await import("../../heart/session-events")
+    const message: OpenAI.ChatCompletionMessageParam = { role: "user", content: "ok" }
+    stampIngressRelations(message, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "GUID-1" })
+    expect(getIngressRelations(message)).toEqual({ replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "GUID-1" })
+    const reply: OpenAI.ChatCompletionMessageParam = { role: "assistant", content: "great" }
+    stampIngressRelations(reply, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "NOT-A-FRIEND-MESSAGE" })
+    const unnamed: OpenAI.ChatCompletionMessageParam = { role: "user", content: "no id" }
+    stampIngressRelations(unnamed, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "" })
+    expect(getIngressRelations(unnamed)).not.toHaveProperty("inboundMessageId")
+    const { envelope } = buildCanonicalSessionEnvelope({
+      existing: null,
+      previousMessages: [],
+      currentMessages: [message, reply, unnamed],
+      trimmedMessages: [message, reply, unnamed],
+      recordedAt: "2026-08-29T18:00:00.000Z",
+      lastUsage: null,
+      state: null,
+      projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
+    })
+    expect(envelope.events.map((event) => event.provenance.inbound ?? null)).toEqual([{ messageId: "GUID-1" }, null, null])
+
+    const raw = JSON.parse(JSON.stringify(envelope))
+    raw.events[2].provenance.inbound = { messageId: 7 }
+    const parsed = parseSessionEnvelope(raw)!
+    expect(parsed.events.map((event) => event.provenance.inbound ?? null)).toEqual([{ messageId: "GUID-1" }, null, null])
   })
 
   describe("findCommonPrefixLength skips system messages", () => {

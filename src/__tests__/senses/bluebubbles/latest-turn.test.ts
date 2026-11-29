@@ -185,7 +185,7 @@ describe("BlueBubbles latest-turn registry", () => {
     finish(aPromotion.capability)
     expect(isCurrent(aPromotion.capability)).toBe(false)
     expect(isCurrent(bPromotion.capability)).toBe(true)
-    expect(promote(a, { chatGuid: "chat-a" })).toEqual({ status: "stale" })
+    expect(promote(a, { chatGuid: "chat-a" })).toMatchObject({ status: "stale" })
   })
 
   it("admits delivery past older and unrelated pending observations", async () => {
@@ -210,7 +210,7 @@ describe("BlueBubbles latest-turn registry", () => {
 
     reactivateObservation(suspended)
 
-    expect(promote(suspended, { chatGuid: "chat-guid" })).toEqual({ status: "stale" })
+    expect(promote(suspended, { chatGuid: "chat-guid" })).toMatchObject({ status: "stale" })
     expect(isCurrent(newerPromotion.capability)).toBe(true)
   })
 
@@ -398,7 +398,7 @@ describe("BlueBubbles latest-turn registry", () => {
       reservation,
       { chatGuid: "chat-guid" },
       { allowSameGenerationRetry: true },
-    )).toEqual({ status: "stale" })
+    )).toMatchObject({ status: "stale" })
     expect(isCurrent(first.capability)).toBe(true)
 
     finish(first.capability)
@@ -534,6 +534,24 @@ describe("BlueBubbles latest-turn registry", () => {
     clearPending(older)
     await waiting
     clearPending(newer)
+  })
+
+  it("hands an older message a spent capability once a newer one has the chat, so it can reach its session but never send", async () => {
+    const chat = { chatGuid: "burst-chat" }
+    const older = reserveObservation(chat)
+    const newer = reserveObservation(chat)
+    const current = promote(newer, chat)
+    if (current.status !== "promoted") throw new Error("expected the newer message to take the chat")
+
+    const late = promote(older, chat)
+    if (late.status !== "stale") throw new Error("expected the older message to be stale")
+    expect(late.capability.canonicalChat.chatGuid).toBe("burst-chat")
+    expect(late.capability.signal.aborted).toBe(true)
+    expect(isCurrent(late.capability)).toBe(false)
+    await expect(awaitDeliveryAdmission(late.capability)).resolves.toBe(false)
+    finish(late.capability)
+    expect(isCurrent(current.capability)).toBe(true)
+    finish(current.capability)
   })
 
   it("stops waiting when its signal aborts", async () => {

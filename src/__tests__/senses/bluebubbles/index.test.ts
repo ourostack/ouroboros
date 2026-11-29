@@ -9006,6 +9006,24 @@ describe("BlueBubbles sense runtime", () => {
     latestTurns.finish(promotion.capability)
   })
 
+  it("keeps an unsend capture-only when only an address no chat is known by routes it", async () => {
+    const unrouted = {
+      ...unsendPayload,
+      data: {
+        ...unsendPayload.data,
+        guid: "UNROUTED-UNSEND",
+        chats: [{ ...unsendPayload.data.chats[0], guid: "", chatIdentifier: "nobody-yet@example.test" }],
+      },
+    }
+    const bluebubbles = await import("../../../senses/bluebubbles")
+
+    await expect(bluebubbles.handleBlueBubblesEvent(unrouted)).resolves.toEqual(expect.objectContaining({
+      notifiedAgent: false,
+      reason: "mutation_state_only",
+    }))
+    expect(mocks.runAgent).not.toHaveBeenCalled()
+  })
+
   it("keeps an older unsend capture-only when a newer same-chat turn already owns the lane", async () => {
     const firstClaim = createDeferred<void>()
     const defaultAcquire = mocks.acquireSemanticClaim.getMockImplementation()!
@@ -10308,7 +10326,73 @@ describe("BlueBubbles sense runtime", () => {
     latestTurns.finish(newerPromotion.capability)
   })
 
-  it("does not let a late same-key duplicate supersede an intervening newer turn", async () => {
+  it("puts every message recovery passes over into the session in the order they were sent, short ones included", async () => {
+    // Recovery answers a chat's newest message and passes over the older ones. "call" sits inside "call me", so
+    // matching by text would take one for the other and drop it.
+    const texts = ["call", "call me", "are you free at 5?"]
+    const captures = await Promise.all(texts.map((text, index) => makeStoredSemanticCapture({
+      ...dmTopLevelPayload,
+      data: {
+        ...dmTopLevelPayload.data,
+        guid: `RECOVERED-BURST-${index}`,
+        text,
+        dateCreated: Date.parse("2026-07-30T17:59:00.000Z") + index * 1_000,
+      },
+    }, { capturedAt: `2026-07-30T18:00:0${index}.000Z` })))
+    mocks.listPendingSemanticCaptures.mockReturnValue(captures)
+    let stored: any[] | null = null
+    mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
+    mocks.loadSession.mockImplementation(() => (stored ? { messages: structuredClone(stored) } : null))
+    mocks.handleInboundTurn.mockImplementationOnce(async () => {
+      stored = [...stored!, { role: "assistant", content: "yes, 5 works" }]
+      return { gateResult: { allowed: true } }
+    })
+    const bluebubbles = await import("../../../senses/bluebubbles")
+
+    await bluebubbles.recoverCapturedBlueBubblesInboundMessages()
+
+    expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
+    expect((stored ?? []).filter((message: any) => message.role !== "system").map((message: any) => message.content)).toEqual([
+      "are you free at 5?",
+      "yes, 5 works",
+      "call",
+      "call me",
+    ])
+  })
+
+  it.each([
+    { copy: "its own copy", saved: false, savedKey: (captures: Array<{ keyHash: string }>) => captures[0]!.keyHash },
+    { copy: "only the same words, from another message", saved: true, savedKey: () => "AN-EARLIER-OK" },
+    // An edit shares its message's GUID, so a GUID alone must not pass for this event's own copy.
+    { copy: "only another event of the same message", saved: true, savedKey: () => "RETRIED-0" },
+  ])("adds a passed-over message again only when the session lacks $copy", async ({ savedKey, saved }) => {
+    // A photo's description is fetched again on every repair and two "ok"s share their words, so only the capture key
+    // tells an inbound event's own saved copy apart.
+    const captures = await Promise.all(["ok", "see you there"].map((text, index) => makeStoredSemanticCapture({
+      ...dmTopLevelPayload,
+      data: { ...dmTopLevelPayload.data, guid: `RETRIED-${index}`, text, dateCreated: Date.parse(`2026-07-30T18:00:0${index}.000Z`) },
+    }, { capturedAt: `2026-07-30T18:00:0${index}.000Z` })))
+    mocks.listPendingSemanticCaptures.mockReturnValue(captures)
+    let stored: any[] = [{ role: "user", content: "ok" }, { role: "assistant", content: "great" }]
+    const events = [{ role: "user", content: "ok", provenance: { inbound: { messageId: savedKey(captures) } } }]
+    mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
+    mocks.loadSession.mockImplementation(() => ({ messages: structuredClone(stored), events }))
+    const bluebubbles = await import("../../../senses/bluebubbles")
+
+    await bluebubbles.recoverCapturedBlueBubblesInboundMessages()
+
+    expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
+    const oks = stored.filter((message: any) => message.role === "user" && message.content === "ok")
+    expect(oks).toHaveLength(saved ? 2 : 1)
+    // Every message saved carries its capture key, so the next retry can find it.
+    expect(stored.filter((message: any) => message._ingressRelations).map((message: any) => message._ingressRelations.inboundMessageId))
+      .toEqual(saved ? [captures[0]!.keyHash, captures[1]!.keyHash] : [captures[1]!.keyHash])
+  })
+
+  it("does not let a late same-key duplicate supersede an intervening newer turn, and still puts it in the session", async () => {
+    let stored: any[] | null = null
+    mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
+    mocks.loadSession.mockImplementation(() => (stored ? { messages: structuredClone(stored) } : null))
     const releaseFirstRepairFailure = createDeferred<void>()
     let repairCount = 0
     mocks.repairEvent.mockImplementation(async (event: unknown) => {
@@ -10353,16 +10437,19 @@ describe("BlueBubbles sense runtime", () => {
     releaseFirstRepairFailure.resolve()
     await expect(firstOwner).rejects.toThrow("first duplicate owner failed")
     await waitFor(() => mocks.handleInboundTurn.mock.calls.length === 1)
+    // The repaired old message comes back after the newer one took the chat. It waits for that turn to end, then goes
+    // into the session without a turn of its own, so it is never lost.
     const lateDuplicate = bluebubbles.handleBlueBubblesEvent(oldPayload)
+    releaseNewerTurn.resolve()
+    await expect(newerTurn).resolves.toEqual(expect.objectContaining({ notifiedAgent: true }))
     await expect(lateDuplicate).resolves.toEqual(expect.objectContaining({
       handled: true,
       notifiedAgent: false,
       reason: "superseded",
     }))
     expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
-
-    releaseNewerTurn.resolve()
-    await expect(newerTurn).resolves.toEqual(expect.objectContaining({ notifiedAgent: true }))
+    const userTexts = (stored ?? []).filter((message: any) => message.role === "user").map((message: any) => message.content)
+    expect(userTexts).toEqual(["old observation", "newer observation"])
     expect(mocks.sendText).toHaveBeenCalledTimes(1)
     expect(mocks.sendText).toHaveBeenCalledWith(expect.objectContaining({
       text: "newer distinct answer",
@@ -13097,7 +13184,16 @@ describe("BlueBubbles sense runtime", () => {
       callOrder.push("save-inbound")
       expect(messages).toEqual([
         ...existingMessages,
-        { role: "user", content: "top-level follow-up" },
+        {
+          role: "user",
+          content: "top-level follow-up",
+          _ingressRelations: {
+            replyToEventId: null,
+            threadRootEventId: null,
+            references: [],
+            inboundMessageId: expect.stringMatching(/^[0-9a-f]{64}$/),
+          },
+        },
       ])
       expect(messages.some((message) => message.role === "tool")).toBe(false)
       expect(JSON.stringify(messages)).not.toContain("generated answer")

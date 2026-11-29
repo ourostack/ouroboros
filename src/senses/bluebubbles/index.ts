@@ -26,7 +26,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { withSessionTurnLease, type SessionTurnLease } from "../../mind/session-transaction"
 import { drainOutboundRecords, isRecordedOutboundText, OUTBOUND_ORIGIN_LABELS, recordOutboundInSession } from "../../mind/outbound-record"
 import { resolveAlertKey } from "../../heart/awaiting/await-alert"
-import type { OutboundOrigin } from "../../heart/session-events"
+import { stampIngressRelations, type OutboundOrigin, type SessionEvent } from "../../heart/session-events"
 import {
   buildOrientationFrame,
   type OrientationConversationKind,
@@ -681,6 +681,11 @@ interface CapturedBlueBubblesHandleOptions extends BlueBubblesHandleOptions {
   orientationEvidence: BlueBubblesSemanticCaptureEvent
   orientationConversationKind: OrientationConversationKind
   latestTurnCapability: BlueBubblesLatestTurnCapability
+  /**
+   * A newer message had the chat before this one was promoted (recovery runs a chat newest first, and a parked capture
+   * keeps its old place), so every message still waiting after the last reply is newer and this one goes before them.
+   */
+  overtaken?: boolean
   publishAcceptedReceipt: () => void
   /**
    * Record that a turn the friend already heard from ended without its final
@@ -1017,6 +1022,25 @@ function sessionAlreadyAnsweredMessage(
   return index >= 0 && existingMessages.slice(index + 1).some((message) => (
     message.role === "assistant" && !isRecordedOutboundText(extractMessageText(message.content))
   ))
+}
+
+/**
+ * A superseded message's own earlier attempt may have saved it before its turn timed out or was shut down. That copy
+ * carries its capture key, which is one per inbound event (an edit has its own, apart from the message it edits); the
+ * same words in another message ("ok", "ok") do not.
+ */
+function sessionHoldsCapture(captureKeyHash: string, events: SessionEvent[] | undefined): boolean {
+  return (events ?? []).some((saved) => saved.provenance.inbound?.messageId === captureKeyHash)
+}
+
+/** Puts an overtaken message before the newer messages still waiting after the last reply, so they keep the order they were sent in. */
+function beforeUnansweredMessages(
+  messages: OpenAI.ChatCompletionMessageParam[],
+  message: OpenAI.ChatCompletionMessageParam,
+): OpenAI.ChatCompletionMessageParam[] {
+  let index = messages.length
+  while (index > 0 && messages[index - 1]!.role === "user") index--
+  return [...messages.slice(0, index), message, ...messages.slice(index)]
 }
 
 /** Drop the unanswered copy a dead turn left at the tail, so the replay adds the message once. */
@@ -2196,7 +2220,8 @@ async function handleBlueBubblesNormalizedEvent(
 
   let activeTurnId: string | null = null
 
-  if (shouldUseBlueBubblesRecoveryBudget(source, options)) {
+  // The budget holds back recovery turns. A message a newer one has overtaken only goes into its session, so it spends none.
+  if (shouldUseBlueBubblesRecoveryBudget(source, options) && isLatestTurnCurrent(options.latestTurnCapability)) {
     const decision = reserveAutonomyBudget(getAgentRoot(agentName), {
       agent: agentName,
       triggerType: "recovery",
@@ -2290,7 +2315,11 @@ async function handleBlueBubblesNormalizedEvent(
       // Pre-load session inside the canonical turn lock so same-chat
       // deliveries cannot race on stale trunk state.
       const existing = resolvedDeps.loadSession(sessPath)
-      const replaying = options.semanticRecovery || source !== "webhook"
+      // A newer message in this chat took it before this one's turn, so this one only goes into the session. Matching it
+      // by contained text would take it for a newer message that contains it ("call" in "call me"); it is matched exactly.
+      const superseded = !isLatestTurnCurrent(options.latestTurnCapability)
+      const replay = options.semanticRecovery === true || source !== "webhook"
+      const replaying = replay && !superseded
       const sessionMessages: OpenAI.ChatCompletionMessageParam[] =
         existing?.messages && existing.messages.length > 0
           ? structuredClone(replaying ? withoutUnansweredTail(event, existing.messages) : existing.messages)
@@ -2298,10 +2327,11 @@ async function handleBlueBubblesNormalizedEvent(
 
       // Record EARLY for audit and crash recovery. This is capture truth, not
       // a claim that the agent turn completed successfully.
-      const inboundSource: BlueBubblesInboundSource =
-        replaying && sessionAlreadyAnsweredMessage(event, existing?.messages ?? sessionMessages)
-          ? "recovery-bootstrap"
-          : source
+      // Only a replay can find its own earlier copy; a first arrival never has one.
+      const alreadySaved = replay && (superseded
+        ? sessionHoldsCapture(options.currentIngressEvidence.captureKeyHash, existing?.events)
+        : sessionAlreadyAnsweredMessage(event, existing?.messages ?? sessionMessages))
+      const inboundSource: BlueBubblesInboundSource = alreadySaved ? "recovery-bootstrap" : source
       recordBlueBubblesInbound(agentName, event, inboundSource)
 
       if (inboundSource === "recovery-bootstrap") {
@@ -2326,9 +2356,12 @@ async function handleBlueBubblesNormalizedEvent(
         role: "user",
         content: buildInboundContent(event),
       }
+      stampIngressRelations(userMessage, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: options.currentIngressEvidence.captureKeyHash })
       resolvedDeps.saveSession(
         sessPath,
-        [...structuredClone(sessionMessages), structuredClone(userMessage)],
+        options.overtaken
+          ? beforeUnansweredMessages(structuredClone(sessionMessages), structuredClone(userMessage))
+          : [...structuredClone(sessionMessages), structuredClone(userMessage)],
         existing?.lastUsage,
         existing?.state,
       )
@@ -3666,23 +3699,17 @@ async function handleCapturedBlueBubblesSemanticEvent(
       }, {
         allowSameGenerationRetry: semanticHandling.allowSameGenerationRetry,
       })
-      if (promotion.status !== "promoted") {
-        if (!captureOnlyMutation && promotion.status === "unresolved") {
-          throw new Error("semantic_capture_routing_invalid")
-        }
-        const disposition = captureOnlyMutation
-          ? captureOnlyHandledDisposition()
-          : { outcome: "message_observed" as const, detailCode: null }
+      if (promotion.status === "unresolved") {
+        if (!captureOnlyMutation) throw new Error("semantic_capture_routing_invalid")
+        const disposition = captureOnlyHandledDisposition()
         publishTerminalReceipt(disposition.outcome, disposition.detailCode)
         semanticHandlingCompleted = true
-        return {
-          handled: true,
-          notifiedAgent: false,
-          kind: captured.normalized.kind,
-          reason: captureOnlyMutation ? "mutation_state_only" : "superseded",
-        }
+        return { handled: true, notifiedAgent: false, kind: captured.normalized.kind, reason: "mutation_state_only" }
       }
+      // A newer message took the chat first (recovery runs newest first, and a parked capture keeps its old place).
+      // A stale capability carries this message into its session in order, then leaves as superseded without a turn.
       latestTurnCapability = promotion.capability
+      const overtaken = promotion.status === "stale"
       if (captureOnlyMutation) {
         const disposition = captureOnlyHandledDisposition()
         publishTerminalReceipt(disposition.outcome, disposition.detailCode)
@@ -3720,6 +3747,7 @@ async function handleCapturedBlueBubblesSemanticEvent(
       const capturedOptions: CapturedBlueBubblesHandleOptions = {
         ...options,
         latestTurnCapability,
+        ...(overtaken ? { overtaken: true } : {}),
         currentIngressEvidence: Object.freeze({
           schemaVersion: 1,
           provider: "bluebubbles",
