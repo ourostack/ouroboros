@@ -681,6 +681,11 @@ interface CapturedBlueBubblesHandleOptions extends BlueBubblesHandleOptions {
   orientationEvidence: BlueBubblesSemanticCaptureEvent
   orientationConversationKind: OrientationConversationKind
   latestTurnCapability: BlueBubblesLatestTurnCapability
+  /**
+   * A newer message in this chat already took it, so this one only goes into the session (its capability is spent).
+   * Recovery handles a chat newest first, so it goes before the unanswered messages after the last reply.
+   */
+  overtaken?: boolean
   publishAcceptedReceipt: () => void
   /**
    * Record that a turn the friend already heard from ended without its final
@@ -1017,6 +1022,16 @@ function sessionAlreadyAnsweredMessage(
   return index >= 0 && existingMessages.slice(index + 1).some((message) => (
     message.role === "assistant" && !isRecordedOutboundText(extractMessageText(message.content))
   ))
+}
+
+/** Puts an overtaken message before the newer messages still waiting after the last reply, so they keep the order they were sent in. */
+function beforeUnansweredMessages(
+  messages: OpenAI.ChatCompletionMessageParam[],
+  message: OpenAI.ChatCompletionMessageParam,
+): OpenAI.ChatCompletionMessageParam[] {
+  let index = messages.length
+  while (index > 0 && messages[index - 1]!.role === "user") index--
+  return [...messages.slice(0, index), message, ...messages.slice(index)]
 }
 
 /** Drop the unanswered copy a dead turn left at the tail, so the replay adds the message once. */
@@ -2196,8 +2211,8 @@ async function handleBlueBubblesNormalizedEvent(
 
   let activeTurnId: string | null = null
 
-  // The budget holds back recovery turns. A message a newer one has passed only goes into its session, so it spends none.
-  if (shouldUseBlueBubblesRecoveryBudget(source, options) && isLatestTurnCurrent(options.latestTurnCapability)) {
+  // The budget holds back recovery turns. An overtaken message only goes into its session, so it spends none.
+  if (shouldUseBlueBubblesRecoveryBudget(source, options) && !options.overtaken) {
     const decision = reserveAutonomyBudget(getAgentRoot(agentName), {
       agent: agentName,
       triggerType: "recovery",
@@ -2291,7 +2306,9 @@ async function handleBlueBubblesNormalizedEvent(
       // Pre-load session inside the canonical turn lock so same-chat
       // deliveries cannot race on stale trunk state.
       const existing = resolvedDeps.loadSession(sessPath)
-      const replaying = options.semanticRecovery || source !== "webhook"
+      // A replay may find its own copy from a turn that died; an overtaken message was never saved, and matching it by
+      // text would mistake a newer message that contains it ("yes" in "yes, call me") for that copy.
+      const replaying = (options.semanticRecovery || source !== "webhook") && !options.overtaken
       const sessionMessages: OpenAI.ChatCompletionMessageParam[] =
         existing?.messages && existing.messages.length > 0
           ? structuredClone(replaying ? withoutUnansweredTail(event, existing.messages) : existing.messages)
@@ -2329,7 +2346,9 @@ async function handleBlueBubblesNormalizedEvent(
       }
       resolvedDeps.saveSession(
         sessPath,
-        [...structuredClone(sessionMessages), structuredClone(userMessage)],
+        options.overtaken
+          ? beforeUnansweredMessages(structuredClone(sessionMessages), structuredClone(userMessage))
+          : [...structuredClone(sessionMessages), structuredClone(userMessage)],
         existing?.lastUsage,
         existing?.state,
       )
@@ -3677,6 +3696,7 @@ async function handleCapturedBlueBubblesSemanticEvent(
       // A newer message took the chat first (recovery runs newest first, and a parked capture keeps its old place).
       // A stale capability carries this message into its session in order, then leaves as superseded without a turn.
       latestTurnCapability = promotion.capability
+      const overtaken = promotion.status === "stale"
       if (captureOnlyMutation) {
         const disposition = captureOnlyHandledDisposition()
         publishTerminalReceipt(disposition.outcome, disposition.detailCode)
@@ -3714,6 +3734,7 @@ async function handleCapturedBlueBubblesSemanticEvent(
       const capturedOptions: CapturedBlueBubblesHandleOptions = {
         ...options,
         latestTurnCapability,
+        ...(overtaken ? { overtaken: true } : {}),
         currentIngressEvidence: Object.freeze({
           schemaVersion: 1,
           provider: "bluebubbles",

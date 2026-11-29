@@ -10326,6 +10326,40 @@ describe("BlueBubbles sense runtime", () => {
     latestTurns.finish(newerPromotion.capability)
   })
 
+  it("puts every message recovery passes over into the session in the order they were sent, short ones included", async () => {
+    // Recovery answers a chat's newest message and passes over the older ones. "call" sits inside "call me", so
+    // matching by text would take one for the other and drop it.
+    const texts = ["call", "call me", "are you free at 5?"]
+    const captures = await Promise.all(texts.map((text, index) => makeStoredSemanticCapture({
+      ...dmTopLevelPayload,
+      data: {
+        ...dmTopLevelPayload.data,
+        guid: `RECOVERED-BURST-${index}`,
+        text,
+        dateCreated: Date.parse("2026-07-30T17:59:00.000Z") + index * 1_000,
+      },
+    }, { capturedAt: `2026-07-30T18:00:0${index}.000Z` })))
+    mocks.listPendingSemanticCaptures.mockReturnValue(captures)
+    let stored: any[] | null = null
+    mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
+    mocks.loadSession.mockImplementation(() => (stored ? { messages: structuredClone(stored) } : null))
+    mocks.handleInboundTurn.mockImplementationOnce(async () => {
+      stored = [...stored!, { role: "assistant", content: "yes, 5 works" }]
+      return { gateResult: { allowed: true } }
+    })
+    const bluebubbles = await import("../../../senses/bluebubbles")
+
+    await bluebubbles.recoverCapturedBlueBubblesInboundMessages()
+
+    expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
+    expect((stored ?? []).filter((message: any) => message.role !== "system").map((message: any) => message.content)).toEqual([
+      "are you free at 5?",
+      "yes, 5 works",
+      "call",
+      "call me",
+    ])
+  })
+
   it("does not let a late same-key duplicate supersede an intervening newer turn, and still puts it in the session", async () => {
     let stored: any[] | null = null
     mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
@@ -10386,7 +10420,7 @@ describe("BlueBubbles sense runtime", () => {
     }))
     expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
     const userTexts = (stored ?? []).filter((message: any) => message.role === "user").map((message: any) => message.content)
-    expect(userTexts).toEqual(["newer observation", "old observation"])
+    expect(userTexts).toEqual(["old observation", "newer observation"])
     expect(mocks.sendText).toHaveBeenCalledTimes(1)
     expect(mocks.sendText).toHaveBeenCalledWith(expect.objectContaining({
       text: "newer distinct answer",
