@@ -1163,8 +1163,10 @@ describe("runAgent tool loop guard", () => {
     )
 
     expect(providerPayload.filter((message) => message === predecessor)).toHaveLength(1)
-    expect(providerPayload.filter((message) => message === current)).toHaveLength(1)
-    expect(JSON.stringify(providerPayload)).toContain("one newer clarification")
+    // The request and the clarification reach the provider as one user turn, each on its own line.
+    expect(providerPayload.filter((message: any) => message.role === "user")).toEqual([
+      { role: "user", content: "current steering request\none newer clarification" },
+    ])
   })
 
   it("blocks repeated no-progress polling and lets the model recover with settle", async () => {

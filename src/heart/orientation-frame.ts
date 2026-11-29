@@ -138,7 +138,6 @@ export function labelPriorWorkSurface(surface: string, resumePriorWork: boolean)
 export interface BuildOrientationFrameInput {
   channel: string
   messages: OpenAI.ChatCompletionMessageParam[]
-  currentUserMessages?: OpenAI.ChatCompletionMessageParam[]
   structuredOutputs?: StructuredOutput[]
   source?: OrientationSource
   speechKind?: OrientationSpeechKind
@@ -357,13 +356,14 @@ const REPLYING_TO_LABEL: Record<ReplyingToAuthor, string> = {
 }
 
 export function buildOrientationFrame(input: BuildOrientationFrameInput): OrientationFrame {
-  const derivedCurrent = input.currentUserMessages
-    ? { messages: input.currentUserMessages, firstIndex: input.messages.length }
-    : currentUserMessagesFrom(input.messages)
+  // Current speech is every user message since the last reply: a burst of texts is all of what they said.
+  const derivedCurrent = currentUserMessagesFrom(input.messages)
   const currentUserSpeech = derivedCurrent.messages
     .map((message) => extractMessageText(message))
     .filter((text) => text.length > 0)
-  const replyingTo = derivedCurrent.messages.map(replyingToOf).find((reply) => reply !== undefined)
+  // What they replied to is the newest message's: an earlier unanswered message's reply must not stand in for it.
+  const newestCurrent = derivedCurrent.messages.at(-1)
+  const replyingTo = newestCurrent ? replyingToOf(newestCurrent) : undefined
   const previousAssistant = latestAssistantBefore(input.messages, derivedCurrent.firstIndex)
   // Only the agent's own message holds the list a "the second one" points into.
   const replyListText = replyingTo && (replyingTo.author ?? "agent") === "agent" ? replyingTo.text : undefined

@@ -1285,8 +1285,8 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     : (currentUserMessages.length > 0
       ? buildOrientationFrame({
           channel: input.channel,
+          // Current speech is every message they sent since the last reply, so a burst reads as all of its lines.
           messages: sessionMessages,
-          currentUserMessages,
           structuredOutputs: session.structuredOutputs ?? [],
           familySpeaker,
         })

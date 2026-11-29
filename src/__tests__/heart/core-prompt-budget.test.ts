@@ -520,7 +520,12 @@ describe("runAgent prompt budget integration", () => {
     expect(payloads).toHaveLength(2)
     for (const payload of payloads) {
       expect(payload.filter((message) => message === predecessor)).toHaveLength(1)
-      expect(payload.filter((message) => message === current)).toHaveLength(1)
+      // The provider request joins adjacent user messages, so the current request arrives as a line of the last user message.
+      const userTexts = payload
+        .filter((message): message is { role: "user"; content: string } => (message as { role: string }).role === "user")
+        .map((message) => message.content)
+      expect(userTexts.filter((text) => text.split("\n").includes(current.content))).toHaveLength(1)
+      expect(userTexts.at(-1)?.endsWith(current.content)).toBe(true)
     }
   })
 })

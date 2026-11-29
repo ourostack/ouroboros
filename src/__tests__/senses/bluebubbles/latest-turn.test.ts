@@ -7,6 +7,7 @@ vi.mock("../../../nerves/runtime", () => ({ emitNervesEvent }))
 import {
   __resetBlueBubblesLatestTurnsForTests,
   awaitDeliveryAdmission,
+  awaitOlderObservations,
   beginObservationBatch,
   cancel,
   clearPending,
@@ -468,5 +469,82 @@ describe("BlueBubbles latest-turn registry", () => {
     const fresh = reserveObservation({ chatGuid: "pending-at-reset" })
     expect(fresh.ordinal).toBe(1)
     clearPending(fresh)
+  })
+
+  it("holds a newer arrival until an older live arrival in its chat takes the lane, then lets it go", async () => {
+    const chat = { chatGuid: "burst-chat", chatIdentifier: "ari@example.com" }
+    const older = reserveObservation(chat, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+    let released = false
+    const waiting = awaitOlderObservations(newer, chat).then(() => { released = true })
+    await Promise.resolve()
+    expect(released).toBe(false)
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.bluebubbles_older_observation_wait" }))
+
+    expect(promote(older, chat).status).toBe("promoted")
+    await waiting
+    expect(promote(newer, chat).status).toBe("promoted")
+  })
+
+  it("does not wait on recovery work, a parked arrival, another chat or an arrival with no route yet", async () => {
+    const chat = { chatGuid: "burst-chat", chatIdentifier: "ari@example.com" }
+    const recovery = reserveObservation(chat)
+    const parked = reserveObservation(chat, { live: true })
+    reactivateObservation(parked, { retained: true })
+    const otherChat = reserveObservation({ chatGuid: "other-chat" }, { live: true })
+    const unrouted = reserveObservation({}, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+
+    await expect(awaitOlderObservations(newer, chat)).resolves.toBeUndefined()
+    await expect(awaitOlderObservations(newer, {})).resolves.toBeUndefined()
+    for (const reservation of [recovery, parked, otherChat, unrouted, newer]) clearPending(reservation)
+  })
+
+  it("wakes a waiting arrival when the older one is parked, and waits again once that one is back in flight", async () => {
+    const chat = { chatGuid: "burst-chat" }
+    const older = reserveObservation(chat, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+    const waiting = awaitOlderObservations(newer, chat)
+    reactivateObservation(older, { retained: true })
+    await waiting
+
+    // A retry of the parked arrival is live again, so newer arrivals wait for it.
+    reactivateObservation(older)
+    clearPending(older)
+    reactivateObservation(older)
+    let released = false
+    const again = awaitOlderObservations(newer, chat).then(() => { released = true })
+    await Promise.resolve()
+    expect(released).toBe(false)
+    clearPending(older)
+    await again
+    clearPending(newer)
+  })
+
+  it("waits on an older arrival known only by an address already bound to this chat", async () => {
+    const chat = { chatGuid: "burst-chat", chatIdentifier: "ari@example.com" }
+    const binder = reserveObservation(chat)
+    expect(promote(binder, chat).status).toBe("promoted")
+    const older = reserveObservation({ chatIdentifier: "ari@example.com" }, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+    let released = false
+    const waiting = awaitOlderObservations(newer, { chatGuid: "burst-chat" }).then(() => { released = true })
+    await Promise.resolve()
+    expect(released).toBe(false)
+    clearPending(older)
+    await waiting
+    clearPending(newer)
+  })
+
+  it("stops waiting when its signal aborts", async () => {
+    const chat = { chatGuid: "burst-chat" }
+    const older = reserveObservation(chat, { live: true })
+    const newer = reserveObservation(chat, { live: true })
+    const controller = new AbortController()
+    const waiting = awaitOlderObservations(newer, chat, controller.signal)
+    controller.abort(new Error("shutdown"))
+    await expect(waiting).rejects.toThrow("shutdown")
+    clearPending(older)
+    clearPending(newer)
   })
 })
