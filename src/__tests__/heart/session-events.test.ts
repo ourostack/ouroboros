@@ -2221,6 +2221,34 @@ describe("session events", () => {
     expect(envelope.events[0]?.relations).toMatchObject({ replyToEventId: "evt-000040", threadRootEventId: "evt-000001", references: ["telegram-artifact:abc", "request:req-1"] })
   })
 
+  it("keeps a friend's message's transport id on its event, so a sense can find its own saved copy", async () => {
+    const { buildCanonicalSessionEnvelope, getIngressRelations, parseSessionEnvelope, stampIngressRelations } = await import("../../heart/session-events")
+    const message: OpenAI.ChatCompletionMessageParam = { role: "user", content: "ok" }
+    stampIngressRelations(message, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "GUID-1" })
+    expect(getIngressRelations(message)).toEqual({ replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "GUID-1" })
+    const reply: OpenAI.ChatCompletionMessageParam = { role: "assistant", content: "great" }
+    stampIngressRelations(reply, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "NOT-A-FRIEND-MESSAGE" })
+    const unnamed: OpenAI.ChatCompletionMessageParam = { role: "user", content: "no id" }
+    stampIngressRelations(unnamed, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: "" })
+    expect(getIngressRelations(unnamed)).not.toHaveProperty("inboundMessageId")
+    const { envelope } = buildCanonicalSessionEnvelope({
+      existing: null,
+      previousMessages: [],
+      currentMessages: [message, reply, unnamed],
+      trimmedMessages: [message, reply, unnamed],
+      recordedAt: "2026-08-29T18:00:00.000Z",
+      lastUsage: null,
+      state: null,
+      projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
+    })
+    expect(envelope.events.map((event) => event.provenance.inbound ?? null)).toEqual([{ messageId: "GUID-1" }, null, null])
+
+    const raw = JSON.parse(JSON.stringify(envelope))
+    raw.events[2].provenance.inbound = { messageId: 7 }
+    const parsed = parseSessionEnvelope(raw)!
+    expect(parsed.events.map((event) => event.provenance.inbound ?? null)).toEqual([{ messageId: "GUID-1" }, null, null])
+  })
+
   describe("findCommonPrefixLength skips system messages", () => {
     it("BUG PROOF: changing system prompt causes all messages to be re-created as new events", async () => {
       const { buildCanonicalSessionEnvelope } = await import("../../heart/session-events")

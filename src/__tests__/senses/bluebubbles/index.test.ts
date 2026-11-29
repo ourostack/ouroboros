@@ -10361,17 +10361,18 @@ describe("BlueBubbles sense runtime", () => {
   })
 
   it.each([
-    { copy: "its own copy, saved after it was sent", recordedAt: "2026-07-30T18:00:00.500Z", saved: false },
-    { copy: "the same words, saved before it was sent", recordedAt: "2026-07-30T17:00:00.000Z", saved: true },
-  ])("adds a passed-over message again only when the session lacks $copy", async ({ recordedAt, saved }) => {
-    // Each message is sent at 18:00:0N.
+    { copy: "its own copy", savedGuid: "RETRIED-0", saved: false },
+    { copy: "only the same words, from another message", savedGuid: "AN-EARLIER-OK", saved: true },
+  ])("adds a passed-over message again only when the session lacks $copy", async ({ savedGuid, saved }) => {
+    // A photo's description is fetched again on every repair and two "ok"s share their words, so only the GUID tells
+    // a message's own saved copy apart.
     const captures = await Promise.all(["ok", "see you there"].map((text, index) => makeStoredSemanticCapture({
       ...dmTopLevelPayload,
       data: { ...dmTopLevelPayload.data, guid: `RETRIED-${index}`, text, dateCreated: Date.parse(`2026-07-30T18:00:0${index}.000Z`) },
     }, { capturedAt: `2026-07-30T18:00:0${index}.000Z` })))
     mocks.listPendingSemanticCaptures.mockReturnValue(captures)
     let stored: any[] = [{ role: "user", content: "ok" }, { role: "assistant", content: "great" }]
-    const events = [{ role: "user", content: "ok", time: { recordedAt } }]
+    const events = [{ role: "user", content: "ok", provenance: { inbound: { messageId: savedGuid } } }]
     mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
     mocks.loadSession.mockImplementation(() => ({ messages: structuredClone(stored), events }))
     const bluebubbles = await import("../../../senses/bluebubbles")
@@ -10379,8 +10380,11 @@ describe("BlueBubbles sense runtime", () => {
     await bluebubbles.recoverCapturedBlueBubblesInboundMessages()
 
     expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
-    const okCount = stored.filter((message: any) => message.role === "user" && message.content === "ok").length
-    expect(okCount).toBe(saved ? 2 : 1)
+    const oks = stored.filter((message: any) => message.role === "user" && message.content === "ok")
+    expect(oks).toHaveLength(saved ? 2 : 1)
+    // Every message saved carries its GUID, so the next retry can find it.
+    expect(stored.filter((message: any) => message._ingressRelations).map((message: any) => message._ingressRelations.inboundMessageId))
+      .toEqual(saved ? ["RETRIED-0", "RETRIED-1"] : ["RETRIED-1"])
   })
 
   it("does not let a late same-key duplicate supersede an intervening newer turn, and still puts it in the session", async () => {

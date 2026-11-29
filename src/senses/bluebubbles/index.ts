@@ -26,7 +26,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { withSessionTurnLease, type SessionTurnLease } from "../../mind/session-transaction"
 import { drainOutboundRecords, isRecordedOutboundText, OUTBOUND_ORIGIN_LABELS, recordOutboundInSession } from "../../mind/outbound-record"
 import { resolveAlertKey } from "../../heart/awaiting/await-alert"
-import { extractEventText, type OutboundOrigin, type SessionEvent } from "../../heart/session-events"
+import { stampIngressRelations, type OutboundOrigin, type SessionEvent } from "../../heart/session-events"
 import {
   buildOrientationFrame,
   type OrientationConversationKind,
@@ -1025,14 +1025,11 @@ function sessionAlreadyAnsweredMessage(
 }
 
 /**
- * A superseded message's own earlier attempt may have saved it before its turn timed out or was shut down; that copy
- * was recorded after the message was sent. The same words sent earlier ("ok" yesterday) were recorded before it.
+ * A superseded message's own earlier attempt may have saved it before its turn timed out or was shut down. That copy
+ * carries the message's GUID; the same words in another message ("ok", "ok") do not.
  */
-function sessionSavedSinceSent(event: BlueBubblesNormalizedMessage, events: SessionEvent[] | undefined): boolean {
-  const text = extractMessageText(buildInboundContent(event))
-  return (events ?? []).some((saved) => (
-    saved.role === "user" && Date.parse(saved.time.recordedAt) >= event.timestamp && extractEventText(saved) === text
-  ))
+function sessionHoldsMessage(event: BlueBubblesNormalizedMessage, events: SessionEvent[] | undefined): boolean {
+  return (events ?? []).some((saved) => saved.provenance.inbound?.messageId === event.messageGuid)
 }
 
 /** Puts an overtaken message before the newer messages still waiting after the last reply, so they keep the order they were sent in. */
@@ -2331,7 +2328,7 @@ async function handleBlueBubblesNormalizedEvent(
       // a claim that the agent turn completed successfully.
       // Only a replay can find its own earlier copy; a first arrival never has one.
       const alreadySaved = replay && (superseded
-        ? sessionSavedSinceSent(event, existing?.events)
+        ? sessionHoldsMessage(event, existing?.events)
         : sessionAlreadyAnsweredMessage(event, existing?.messages ?? sessionMessages))
       const inboundSource: BlueBubblesInboundSource = alreadySaved ? "recovery-bootstrap" : source
       recordBlueBubblesInbound(agentName, event, inboundSource)
@@ -2358,6 +2355,7 @@ async function handleBlueBubblesNormalizedEvent(
         role: "user",
         content: buildInboundContent(event),
       }
+      stampIngressRelations(userMessage, { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: event.messageGuid })
       resolvedDeps.saveSession(
         sessPath,
         options.overtaken

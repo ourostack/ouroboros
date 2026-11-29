@@ -53,7 +53,13 @@ export interface SessionEventRelations {
   redactsEventId: string | null
 }
 
-export type SessionIngressRelations = Pick<SessionEventRelations, "replyToEventId" | "threadRootEventId" | "references">
+/**
+ * What the transport says about an inbound message as it is saved: its reply bindings, and the transport's own id for
+ * it, which lands on the event as `provenance.inbound` so a sense can tell its own saved copy from the same words.
+ */
+export type SessionIngressRelations = Pick<SessionEventRelations, "replyToEventId" | "threadRootEventId" | "references"> & {
+  inboundMessageId?: string
+}
 
 /** Who sent a message the agent delivered outside a live turn, such as a Shepherd notice. */
 export type OutboundOrigin = "shepherd" | "send_message" | "voice" | "reminder" | "proactive"
@@ -70,6 +76,8 @@ export interface SessionEventProvenance {
   sourceMessageIndex: number | null
   /** Present on a message recorded after the agent sent it from outside this conversation's turn. */
   outbound?: SessionEventOutbound
+  /** Present on a friend's message whose transport gave it an id (an iMessage GUID). */
+  inbound?: { messageId: string }
 }
 
 /**
@@ -1178,6 +1186,9 @@ export function getIngressRelations(msg: OpenAI.ChatCompletionMessageParam): Ses
     replyToEventId: typeof relations.replyToEventId === "string" ? relations.replyToEventId : null,
     threadRootEventId: typeof relations.threadRootEventId === "string" ? relations.threadRootEventId : null,
     references: Array.isArray(relations.references) ? relations.references.filter((item): item is string => typeof item === "string") : [],
+    ...(typeof relations.inboundMessageId === "string" && relations.inboundMessageId.length > 0
+      ? { inboundMessageId: relations.inboundMessageId }
+      : {}),
   }
 }
 
@@ -1255,6 +1266,7 @@ function buildEventFromMessage(
       captureKind,
       legacyVersion,
       sourceMessageIndex,
+      ...(role === "user" && ingressRelations?.inboundMessageId ? { inbound: { messageId: ingressRelations.inboundMessageId } } : {}),
     },
   }
 }
@@ -1437,6 +1449,8 @@ function normalizeSessionEvent(event: Record<string, unknown>, index: number, re
   const time = event.time as Record<string, unknown> | undefined
   const relations = event.relations as Record<string, unknown> | undefined
   const provenance = event.provenance as Record<string, unknown> | undefined
+  const inbound = provenance?.inbound as Record<string, unknown> | undefined
+  const inboundMessageId = typeof inbound?.messageId === "string" && inbound.messageId.length > 0 ? inbound.messageId : null
   const content = sanitizeConversationContent(role, normalizeContent(event.content))
   return {
     id: typeof event.id === "string" ? event.id : makeEventId(index + 1),
@@ -1470,6 +1484,7 @@ function normalizeSessionEvent(event: Record<string, unknown>, index: number, re
       ...(isSessionEventOutbound(provenance?.outbound)
         ? { outbound: { origin: provenance.outbound.origin, deliveryId: provenance.outbound.deliveryId } }
         : {}),
+      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId } } : {}),
     },
   }
 }
