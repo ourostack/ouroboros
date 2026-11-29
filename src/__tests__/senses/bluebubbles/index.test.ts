@@ -10360,6 +10360,29 @@ describe("BlueBubbles sense runtime", () => {
     ])
   })
 
+  it.each([
+    { copy: "its own copy, saved after it was sent", recordedAt: "2026-07-30T18:00:00.500Z", saved: false },
+    { copy: "the same words, saved before it was sent", recordedAt: "2026-07-30T17:00:00.000Z", saved: true },
+  ])("adds a passed-over message again only when the session lacks $copy", async ({ recordedAt, saved }) => {
+    // Each message is sent at 18:00:0N.
+    const captures = await Promise.all(["ok", "see you there"].map((text, index) => makeStoredSemanticCapture({
+      ...dmTopLevelPayload,
+      data: { ...dmTopLevelPayload.data, guid: `RETRIED-${index}`, text, dateCreated: Date.parse(`2026-07-30T18:00:0${index}.000Z`) },
+    }, { capturedAt: `2026-07-30T18:00:0${index}.000Z` })))
+    mocks.listPendingSemanticCaptures.mockReturnValue(captures)
+    let stored: any[] = [{ role: "user", content: "ok" }, { role: "assistant", content: "great" }]
+    const events = [{ role: "user", content: "ok", time: { recordedAt } }]
+    mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
+    mocks.loadSession.mockImplementation(() => ({ messages: structuredClone(stored), events }))
+    const bluebubbles = await import("../../../senses/bluebubbles")
+
+    await bluebubbles.recoverCapturedBlueBubblesInboundMessages()
+
+    expect(mocks.handleInboundTurn).toHaveBeenCalledTimes(1)
+    const okCount = stored.filter((message: any) => message.role === "user" && message.content === "ok").length
+    expect(okCount).toBe(saved ? 2 : 1)
+  })
+
   it("does not let a late same-key duplicate supersede an intervening newer turn, and still puts it in the session", async () => {
     let stored: any[] | null = null
     mocks.saveSession.mockImplementation((_path: string, messages: any[]) => { stored = structuredClone(messages) })
