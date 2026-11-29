@@ -145,7 +145,6 @@ it("replays the minimized reaction/orientation incident without duplicate work o
     const orientation = buildOrientationFrame({
       channel: "bluebubbles",
       messages: [{ role: "user", content: normalizedRequest.textForAgent }],
-      currentUserMessages: [{ role: "user", content: normalizedRequest.textForAgent }],
       source: {
         kind: "bluebubbles",
         authority: "presentation_only",

@@ -88,6 +88,7 @@ import { readBlueBubblesRuntimeState, touchBlueBubblesRuntimeHeartbeat, writeBlu
 import { findObsoleteBlueBubblesThreadSessions } from "./session-cleanup"
 import {
   awaitDeliveryAdmission,
+  awaitOlderObservations as awaitOlderLatestTurnObservations,
   beginObservationBatch,
   cancel as cancelLatestTurn,
   clearPending,
@@ -316,7 +317,7 @@ function suspendBlueBubblesSemanticObservation(
 ): void {
   generation.retry = true
   generation.retainedAtMs = Date.now()
-  reactivateObservation(generation.reservation)
+  reactivateObservation(generation.reservation, { retained: true })
 }
 
 function completeBlueBubblesSemanticObservation(
@@ -2401,7 +2402,6 @@ async function handleBlueBubblesNormalizedEvent(
       const orientationFrame = buildOrientationFrame({
         channel: "bluebubbles",
         messages: [...priorMessages, userMessage],
-        currentUserMessages: [userMessage],
         structuredOutputs: existing?.structuredOutputs ?? [],
         source: buildBlueBubblesOrientationSource(
           event,
@@ -3148,11 +3148,14 @@ function hasResolvedBlueBubblesRouting(event: BlueBubblesNormalizedEvent): boole
   return Boolean(event.chat.chatGuid?.trim() || event.chat.chatIdentifier?.trim())
 }
 
-function reserveBlueBubblesObservation(event: BlueBubblesNormalizedEvent): BlueBubblesObservationReservation {
+function reserveBlueBubblesObservation(
+  event: BlueBubblesNormalizedEvent,
+  options: { live?: boolean } = {},
+): BlueBubblesObservationReservation {
   return reserveObservation({
     chatGuid: event.chat.chatGuid,
     chatIdentifier: event.chat.chatIdentifier,
-  })
+  }, options)
 }
 
 function groupBlueBubblesObservationsByLane<T extends {
@@ -3653,6 +3656,10 @@ async function handleCapturedBlueBubblesSemanticEvent(
         fromMe: captured.normalized.fromMe,
         sender: captured.normalized.sender,
       }
+      await awaitOlderLatestTurnObservations(reservation, {
+        chatGuid: identityGroundedRepaired.chat.chatGuid,
+        chatIdentifier: identityGroundedRepaired.chat.chatIdentifier,
+      }, options.lifecycleSignal)
       const promotion = promoteLatestTurn(reservation, {
         chatGuid: identityGroundedRepaired.chat.chatGuid,
         chatIdentifier: identityGroundedRepaired.chat.chatIdentifier,
@@ -3906,7 +3913,7 @@ export async function handleBlueBubblesEvent(
 
   const scope = new BlueBubblesObservationScope()
   try {
-    const observationReservation = scope.own(reserveBlueBubblesObservation(normalized))
+    const observationReservation = scope.own(reserveBlueBubblesObservation(normalized, { live: true }))
     const captured = await captureBlueBubblesSemanticEvent(
       normalized,
       resolvedDeps,
@@ -4899,7 +4906,7 @@ export function createBlueBubblesWebhookHandler(
     const resolvedDeps = { ...defaultDeps, ...deps }
     // The scope outlives this request: it closes when the queued turn ends.
     const scope = new BlueBubblesObservationScope()
-    const observationReservation = scope.own(reserveBlueBubblesObservation(normalized))
+    const observationReservation = scope.own(reserveBlueBubblesObservation(normalized, { live: true }))
     let captured: BlueBubblesSemanticCaptureResult
     try {
       captured = await captureBlueBubblesSemanticEvent(

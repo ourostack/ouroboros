@@ -143,3 +143,59 @@ describe("a turn's messages never run together", () => {
     expect(sense.sent()).toEqual([`${NARRATION}\n\nFound four.\n\nAll bounces.\n\n${ANSWER}`])
   })
 })
+
+// Slugger on iMessage, 2026-11-29: three texts from Ari waited as three user messages, and Claude's API merged the
+// adjacent user turns with no separator, so the model read "small size^from rach". Every sense's turn goes through here.
+describe("the messages a person sends never run together", () => {
+  const BURST = [
+    "next piece of jewelry on my wishlist: small size",
+    "https://izakov.diamonds/collections/chai/products/14k-gold-hebrew-chai-baguette-diamond-necklace-charm\n[link preview attached]",
+    "^from rach :) have a good spot to note this?",
+  ]
+
+  beforeEach(async () => {
+    vi.resetModules()
+    mockCreate.mockReset()
+    const config = await import("../../heart/config")
+    config.resetConfigCache()
+    config.patchRuntimeConfig({ providers: { minimax: { apiKey: "test-key", model: "test-model" } } })
+  })
+
+  it("sends a burst to the provider as one user turn with each message on its own line, and keeps the session as sent", async () => {
+    const { runAgent } = await import("../../heart/core")
+    mockCreate.mockImplementationOnce(() => stream(chunk("noted")))
+    const messages: any[] = [
+      { role: "system", content: "system prompt" },
+      { role: "assistant", content: "Ready: Gatefold build 77" },
+      ...BURST.map((content) => ({ role: "user", content })),
+    ]
+    const sense = await blueBubbles()
+
+    await runAgent(messages, sense.callbacks, "bluebubbles", undefined, { toolContext: { signin: async () => undefined } })
+
+    const sent = mockCreate.mock.calls[0]![0].messages.filter((message: any) => message.role === "user")
+    expect(sent.map((message: any) => message.content)).toEqual([BURST.join("\n")])
+    expect(messages.filter((message) => message.role === "user").map((message) => message.content)).toEqual(BURST)
+  })
+
+  it("joins messages that carry pictures without losing a part, a line between each text", async () => {
+    const { joinAdjacentUserMessages } = await import("../../heart/core")
+    const image = { type: "image_url" as const, image_url: { url: "data:image/png;base64,AAAA" } }
+    const joined = joinAdjacentUserMessages([
+      { role: "assistant", content: "hi" },
+      { role: "user", content: "look" },
+      { role: "user", content: [{ type: "text", text: "at this" }, image] },
+      { role: "user", content: "and" },
+      { role: "user", content: [image] },
+      { role: "tool", tool_call_id: "t1", content: "result" },
+      { role: "user", content: "after a tool" },
+    ])
+
+    expect(joined).toEqual([
+      { role: "assistant", content: "hi" },
+      { role: "user", content: [{ type: "text", text: "look\nat this" }, image, { type: "text", text: "and" }, image] },
+      { role: "tool", tool_call_id: "t1", content: "result" },
+      { role: "user", content: "after a tool" },
+    ])
+  })
+})

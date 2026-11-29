@@ -9,6 +9,7 @@ import {
   labelPriorWorkSurface,
   priorWorkInstruction,
   renderOrientationFrame,
+  stampReplyingToText,
   withSpeakerTrust,
 } from "../../heart/orientation-frame"
 
@@ -338,23 +339,36 @@ describe("orientation frame", () => {
     expect(frame.priorAssistantReferents.at(-1)).toMatchObject({ label: "12", text: "option 12" })
   })
 
-  it("accepts explicit current user messages when the channel separates them from history", () => {
+  it("reads every message since the last reply as current speech, each on its own", () => {
     const frame = buildOrientationFrame({
       channel: "bluebubbles",
       messages: [
         { role: "assistant", content: "1. Keep minimax\n2. Switch to codex" },
-      ],
-      currentUserMessages: [
-        { role: "user", content: "the first one" },
+        { role: "user", content: "next piece of jewelry on my wishlist: small size" },
+        { role: "user", content: "https://izakov.diamonds/collections/chai\n[link preview attached]" },
+        { role: "user", content: "^from rach :) have a good spot to note this?" },
       ],
     })
 
-    expect(frame.currentUserSpeech).toEqual(["the first one"])
-    expect(frame.priorAssistantReferents).toEqual([
-      { kind: "ordered_list_item", label: "1", text: "Keep minimax" },
-      { kind: "ordered_list_item", label: "2", text: "Switch to codex" },
+    expect(frame.currentUserSpeech).toEqual([
+      "next piece of jewelry on my wishlist: small size",
+      "https://izakov.diamonds/collections/chai\n[link preview attached]",
+      "^from rach :) have a good spot to note this?",
     ])
-    expect(frame.signals).toContain("terse_referent")
+    expect(frame.priorAssistantReferents).toHaveLength(2)
+  })
+
+  it("takes what they replied to from the newest message, not an earlier unanswered one", () => {
+    const earlier: any = { role: "user", content: "the second one" }
+    stampReplyingToText(earlier, "1. Zurich\n2. Basel", "agent")
+    const frame = buildOrientationFrame({
+      channel: "bluebubbles",
+      messages: [{ role: "assistant", content: "1. Keep minimax\n2. Switch to codex" }, earlier, { role: "user", content: "also, lunch?" }],
+    })
+
+    expect(frame.currentUserSpeech).toEqual(["the second one", "also, lunch?"])
+    expect(frame.source?.replyingToText).toBeUndefined()
+    expect(frame.priorAssistantReferents.map((referent) => referent.text)).toEqual(["Keep minimax", "Switch to codex"])
   })
 
   it("renders empty speech and recent lane summaries for orientation-only turns", () => {
@@ -467,9 +481,6 @@ describe("orientation frame", () => {
     const frame = buildOrientationFrame({
       channel: "bluebubbles",
       messages: [
-        { role: "user", content: "Ari questioned their message: \"status update\"" },
-      ],
-      currentUserMessages: [
         { role: "user", content: "Ari questioned their message: \"status update\"" },
       ],
       speechKind: "reaction",
@@ -758,8 +769,6 @@ describe("orientation frame", () => {
       speechKind: "reaction",
       messages: [
         { role: "assistant", content: "1. Zurich\n2. Basel" },
-      ],
-      currentUserMessages: [
         { role: "user", content: 'loved your message: "actually that was the wrong one, hang on"' },
       ],
       structuredOutputs: [
@@ -788,8 +797,8 @@ describe("orientation frame", () => {
       speechKind: "reaction",
       messages: [
         { role: "assistant", content: "1. Keep minimax\n2. Switch to codex" },
+        { role: "user", content: "liked a message: \"correct\"" },
       ],
-      currentUserMessages: [{ role: "user", content: "liked a message: \"correct\"" }],
     })
 
     expect(frame.actionPolicy).toEqual({ mode: "normal" })
@@ -824,8 +833,7 @@ describe("orientation frame", () => {
     const reacted = renderOrientationFrame(buildOrientationFrame({
       channel: "bluebubbles",
       speechKind: "reaction",
-      messages: [],
-      currentUserMessages: [{ role: "user", content: 'loved your message: "shipped"' }],
+      messages: [{ role: "user", content: 'loved your message: "shipped"' }],
     }))
 
     expect(reacted).toContain("speech kind: reaction")

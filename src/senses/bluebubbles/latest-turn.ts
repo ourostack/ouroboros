@@ -45,6 +45,10 @@ interface PendingObservation {
   hints: Set<string>
   settled: Promise<void>
   settle: () => void
+  /** A webhook arrival being handled now, alongside the others; recovery works through its own lane in order. */
+  live?: boolean
+  /** Parked until recovery handles it, so nothing newer waits for it to arrive first. */
+  retained?: boolean
 }
 
 interface ChatLane {
@@ -62,6 +66,7 @@ const pending = new Map<number, PendingObservation>()
 const lanes = new Map<string, ChatLane>()
 const identifierBindings = new Map<string, string | typeof AMBIGUOUS_IDENTIFIER>()
 const reservationHints = new WeakMap<BlueBubblesObservationReservation, Set<string>>()
+const liveReservations = new WeakSet<BlueBubblesObservationReservation>()
 const batchReservations = new WeakMap<BlueBubblesObservationBatch, Set<number>>()
 const observationEpoch = `${new Date().toISOString()}/${randomUUID()}`
 let nextOrdinal = 0
@@ -109,6 +114,7 @@ function settlePending(ordinal: number): void {
 function createReservation(
   ordinal: number,
   input: BlueBubblesObservationHints,
+  live = false,
 ): BlueBubblesObservationReservation {
   const knownHints = new Set(observationHints(input))
   const reservation = Object.freeze({
@@ -119,6 +125,7 @@ function createReservation(
     },
   })
   reservationHints.set(reservation, knownHints)
+  if (live) liveReservations.add(reservation)
   let settle!: () => void
   const settled = new Promise<void>((resolve) => {
     settle = resolve
@@ -128,12 +135,17 @@ function createReservation(
     hints: new Set(knownHints),
     settled,
     settle,
+    live,
   })
   return reservation
 }
 
-export function reserveObservation(input: BlueBubblesObservationHints): BlueBubblesObservationReservation {
-  return createReservation(++nextOrdinal, input)
+/** `live` marks a webhook arrival, which newer arrivals in its chat wait for before they take the lane. */
+export function reserveObservation(
+  input: BlueBubblesObservationHints,
+  options: { live?: boolean } = {},
+): BlueBubblesObservationReservation {
+  return createReservation(++nextOrdinal, input, options.live === true)
 }
 
 export function beginObservationBatch(size: number): BlueBubblesObservationBatch {
@@ -170,8 +182,18 @@ export function clearPending(reservation: BlueBubblesObservationReservation): vo
   settlePending(reservation.ordinal)
 }
 
-export function reactivateObservation(reservation: BlueBubblesObservationReservation): void {
-  if (pending.has(reservation.ordinal)) return
+/** Makes a reservation pending again: in flight once more, or `retained` while it waits for recovery. */
+export function reactivateObservation(
+  reservation: BlueBubblesObservationReservation,
+  options: { retained?: boolean } = {},
+): void {
+  const existing = pending.get(reservation.ordinal)
+  if (existing && !(options.retained && !existing.retained)) {
+    existing.retained = options.retained
+    return
+  }
+  // Parking an in-flight observation settles it, which wakes newer arrivals waiting on it; it stays pending as retained.
+  if (existing) settlePending(reservation.ordinal)
   const knownHints = reservationHints.get(reservation)
   if (!knownHints) throw new Error("bluebubbles_observation_reservation_unknown")
   let settle!: () => void
@@ -183,6 +205,8 @@ export function reactivateObservation(reservation: BlueBubblesObservationReserva
     hints: new Set(knownHints),
     settled,
     settle,
+    live: liveReservations.has(reservation),
+    retained: options.retained,
   })
 }
 
@@ -288,14 +312,18 @@ export function isCurrent(capability: BlueBubblesLatestTurnCapability): boolean 
 
 function pendingIntersects(capability: InternalCapability, entry: PendingObservation): boolean {
   if (entry.reservation.ordinal <= capability.ordinal) return false
+  return pendingIntersectsChat(entry, capability.chatKey, capability.canonicalChat.chatGuid)
+}
+
+function pendingIntersectsChat(entry: PendingObservation, chatKey: string, chatGuid: string): boolean {
   const hasGuidHint = [...entry.hints].some((hint) => hint.startsWith("guid:"))
   if (entry.hints.size === 0) return true
   for (const hint of entry.hints) {
-    if (hint === capability.chatKey) return true
+    if (hint === chatKey) return true
     if (hint.startsWith("identifier:")) {
       const identifier = hint.slice("identifier:".length)
       const binding = identifierBindings.get(identifier)
-      if (binding === capability.canonicalChat.chatGuid) return true
+      if (binding === chatGuid) return true
       // An identifier-only observation can repair into any GUID lane. Until
       // that relation is proved, it is a temporary global delivery fence—not
       // an active shared chat lane. A direct GUID hint keeps paired events
@@ -367,6 +395,51 @@ export async function awaitDeliveryAdmission(
     await untilSettledOrAborted(blockers, signals)
   }
   return false
+}
+
+// Only an observation known to be in this chat holds it back. One without a route yet could be in any chat; it fences
+// delivery, but waiting on it here would stall every chat for its whole capture and repair.
+function provablyInChat(entry: PendingObservation, chatKey: string, chatGuid: string): boolean {
+  for (const hint of entry.hints) {
+    if (hint === chatKey) return true
+    if (hint.startsWith("identifier:") && identifierBindings.get(hint.slice("identifier:".length)) === chatGuid) return true
+  }
+  return false
+}
+
+/**
+ * Waits until every older observation that may belong to this chat has been promoted or settled, so a chat's messages
+ * take the lane, and reach its session, in the order they arrived. A message that needs a slow repair (a link preview)
+ * would otherwise lose the lane to the plain message after it and never reach the turn (Slugger, 2026-11-29). Only
+ * live webhook arrivals are waited for: recovery handles a chat newest first, one at a time, and an observation parked
+ * for recovery never holds newer ones back. Rejects with the reason when `signal` aborts.
+ */
+export async function awaitOlderObservations(
+  reservation: BlueBubblesObservationReservation,
+  input: BlueBubblesObservationHints,
+  signal?: AbortSignal,
+): Promise<void> {
+  const canonicalChat = resolveCanonicalChat(input)
+  if (!canonicalChat) return
+  const chatKey = guidAlias(canonicalChat.chatGuid)
+  const signals = signal ? [signal] : []
+  for (;;) {
+    signal?.throwIfAborted()
+    const blockers = [...pending.values()].filter((entry) => (
+      entry.reservation.ordinal < reservation.ordinal
+      && entry.live === true
+      && !entry.retained
+      && provablyInChat(entry, chatKey, canonicalChat.chatGuid)
+    ))
+    if (blockers.length === 0) return
+    emitNervesEvent({
+      component: "senses",
+      event: "senses.bluebubbles_older_observation_wait",
+      message: "waiting for older messages in this chat before taking the lane",
+      meta: { chatKey, ordinal: reservation.ordinal, olderCount: blockers.length },
+    })
+    await untilSettledOrAborted(blockers, signals)
+  }
 }
 
 /** Every observation still pending, oldest first. The sense's ownership audit checks each has an owner. */

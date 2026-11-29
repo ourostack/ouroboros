@@ -1375,6 +1375,39 @@ export function stripLastToolCalls(
 // adjacent to their originating assistant message).
 const TOOL_SCAN_BOUNDARY_ROLES: ReadonlySet<string> = new Set(["assistant", "user"])
 
+type UserContent = OpenAI.ChatCompletionUserMessageParam["content"];
+
+function joinUserContent(left: UserContent, right: UserContent): UserContent {
+  if (typeof left === "string" && typeof right === "string") return `${left}\n${right}`;
+  const leftParts = typeof left === "string" ? [{ type: "text" as const, text: left }] : [...left];
+  const rightParts = typeof right === "string" ? [{ type: "text" as const, text: right }] : [...right];
+  const last = leftParts.at(-1);
+  const first = rightParts[0];
+  if (last?.type === "text" && first?.type === "text") {
+    return [...leftParts.slice(0, -1), { ...last, text: `${last.text}\n${first.text}` }, ...rightParts.slice(1)];
+  }
+  return [...leftParts, ...rightParts];
+}
+
+// Each message a person sends stays its own line. Two user messages in a row (a burst that arrived while a turn ran,
+// a steering follow-up, a turn that ended without a reply) would otherwise reach the model run together: Claude's API
+// merges adjacent same-role turns with no separator, which is how Slugger read "small size^from rach" on 2026-11-29.
+// This builds the provider's request only; the session and the engine keep every message as it was.
+export function joinAdjacentUserMessages(
+  messages: OpenAI.ChatCompletionMessageParam[],
+): OpenAI.ChatCompletionMessageParam[] {
+  const joined: OpenAI.ChatCompletionMessageParam[] = [];
+  for (const message of messages) {
+    const previous = joined.at(-1);
+    if (message.role === "user" && previous?.role === "user") {
+      joined[joined.length - 1] = { ...previous, content: joinUserContent(previous.content, message.content) };
+    } else {
+      joined.push(message);
+    }
+  }
+  return joined;
+}
+
 // Repair orphaned tool_calls and tool results anywhere in the message history.
 // 1. If an assistant message has tool_calls but missing tool results, inject synthetic error results.
 // 2. If a tool result's tool_call_id doesn't match any tool_calls in a preceding assistant message, remove it.
@@ -2247,7 +2280,7 @@ async function runCountedTurn(
             : null;
         try {
           return await providerRuntime.streamTurn({
-            messages: attemptMessages,
+            messages: joinAdjacentUserMessages(attemptMessages),
             activeTools,
             // A step narrowed to one tool (a step report, a forced repeat) sends no held-back doors either.
             ...(deferralPool.length > 0 && activeTools === candidateActiveTools ? { deferredTools: deferralPool } : {}),
