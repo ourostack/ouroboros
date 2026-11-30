@@ -17,7 +17,7 @@ import type { SyncConfig } from "./config"
 import type { DaemonHealthState } from "./daemon/daemon-health"
 import type { BundleMeta } from "../mind/bundle-manifest"
 import type { Channel, FriendStore } from "@ouro.bot/friends"
-import type { BackgroundOperationRecord } from "./background-operations"
+import { listBackgroundOperations, type BackgroundOperationRecord } from "./background-operations"
 import type { FlightRecorderResume } from "../arc/flight-recorder"
 import type { ContextLossSentinelView } from "./context-loss-sentinel"
 
@@ -40,7 +40,6 @@ import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from 
 import { readHealth, getDefaultHealthPath } from "./daemon/daemon-health"
 import type { CodingSessionStatus } from "../repertoire/coding/types"
 import { buildAgentProviderVisibility, type AgentProviderVisibility } from "./provider-visibility"
-import { listVisibleBackgroundOperations } from "./mail-import-discovery"
 import { readFlightRecorderResume } from "../arc/flight-recorder"
 import { readContextLossSentinelView } from "./context-loss-sentinel"
 import { shepherdSenseStatus } from "./shepherd-config"
@@ -114,7 +113,6 @@ export interface BuildTurnContextInput {
   }
   channel: Channel
   friendStore: FriendStore
-  includeAmbientBackgroundDiscovery?: boolean
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -480,15 +478,9 @@ export async function buildTurnContext(input: BuildTurnContextInput): Promise<Tu
   /* v8 ignore stop */
   }
 
-  const backgroundOperations = listVisibleBackgroundOperations({
-    agentName,
-    agentRoot,
-    repoRoot: process.cwd(),
-    homeDir: process.env.HOME,
-    nowMs: Date.now(),
-    limit: 5,
-    includeAmbientDiscovery: input.includeAmbientBackgroundDiscovery,
-  })
+  // Only what is already recorded: a turn never scans the filesystem. Opening a folder like
+  // ~/Downloads can block in the kernel and freeze the sense (the mail sense finds new imports).
+  const backgroundOperations = listBackgroundOperations({ agentName, agentRoot, limit: 5 })
 
   // Private-runtime work state
   const innerWorkState = readInnerWorkState()

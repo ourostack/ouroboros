@@ -19,7 +19,6 @@ const {
   discoverMailImportFilePath,
   listDiscoveredMboxCandidates,
   listAmbientMailImportOperations,
-  listVisibleBackgroundOperations,
 } = await import("../../heart/mail-import-discovery")
 
 function tempDir(): string {
@@ -677,87 +676,5 @@ describe("mail import discovery", () => {
         }),
       }),
     ])
-  })
-
-  it("sorts visible background operations newest-first across persisted and ambient items", async () => {
-    const homeDir = tempDir()
-    const repoRoot = path.join(homeDir, "repo")
-    const agentRoot = path.join(homeDir, "AgentBundles", "slugger.ouro")
-    const operationsDir = path.join(agentRoot, "state", "background-operations")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.mkdirSync(operationsDir, { recursive: true })
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    fs.utimesSync(mboxPath, new Date("2026-04-24T06:00:00.000Z"), new Date("2026-04-24T06:00:00.000Z"))
-    mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "AgentBundles", "slugger.ouro", "state", "workspaces"))
-
-    fs.writeFileSync(path.join(operationsDir, "older.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      id: "older",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "succeeded",
-      summary: "older background op",
-      createdAt: "2026-04-24T05:00:00.000Z",
-      updatedAt: "2026-04-24T05:00:00.000Z",
-    }, null, 2)}\n`, "utf-8")
-    fs.writeFileSync(path.join(operationsDir, "newer.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      id: "newer",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "running",
-      summary: "newer background op",
-      createdAt: "2026-04-24T05:30:00.000Z",
-      updatedAt: "2026-04-24T05:30:00.000Z",
-    }, null, 2)}\n`, "utf-8")
-
-    expect(listVisibleBackgroundOperations({
-      agentName: "slugger",
-      agentRoot,
-      repoRoot,
-      homeDir,
-      nowMs: Date.parse("2026-04-24T06:01:00.000Z"),
-    }).map((operation) => operation.id)).toEqual([
-      "newer",
-      "older",
-    ])
-  })
-
-  it("returns only persisted operations when ambient discovery is disabled", async () => {
-    const homeDir = tempDir()
-    const repoRoot = path.join(homeDir, "repo")
-    const agentRoot = path.join(homeDir, "AgentBundles", "slugger.ouro")
-    const operationsDir = path.join(agentRoot, "state", "background-operations")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    fs.mkdirSync(operationsDir, { recursive: true })
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(
-      path.join(sandboxDir, "ambient.mbox"),
-      "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n",
-      "utf-8",
-    )
-    fs.writeFileSync(path.join(operationsDir, "persisted.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      id: "persisted",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "failed",
-      summary: "persisted failure",
-      createdAt: "2026-04-24T05:00:00.000Z",
-      updatedAt: "2026-04-24T05:00:00.000Z",
-    }, null, 2)}\n`, "utf-8")
-
-    expect(listVisibleBackgroundOperations({
-      agentName: "slugger",
-      agentRoot,
-      repoRoot,
-      homeDir,
-      includeAmbientDiscovery: false,
-    }).map((operation) => operation.id)).toEqual(["persisted"])
   })
 })

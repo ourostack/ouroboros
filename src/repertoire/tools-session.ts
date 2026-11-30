@@ -42,7 +42,7 @@ import {
 import type { ToolContext, ToolDefinition, VoiceCallAudioRequest } from "./tools-base";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
-import { listVisibleBackgroundOperations } from "../heart/mail-import-discovery";
+import { listBackgroundOperations } from "../heart/background-operations";
 import { placeTrustedFriendVoiceOutboundCall } from "../senses/voice/outbound";
 
 const NO_SESSION_FOUND_MESSAGE = "no session found for that friend/channel/key combination."
@@ -386,14 +386,7 @@ async function buildToolActiveWorkFrame(ctx?: ToolContext): Promise<ActiveWorkFr
       && obligation.origin.key === currentSession.key,
     )?.content ?? null
     : null
-  const backgroundOperations = listVisibleBackgroundOperations({
-    agentName: getAgentName(),
-    agentRoot,
-    repoRoot: process.cwd(),
-    homeDir: process.env.HOME,
-    nowMs: Date.now(),
-    limit: 5,
-  })
+  const backgroundOperations = listBackgroundOperations({ agentName: getAgentName(), agentRoot, limit: 5 })
 
   return buildActiveWorkFrame({
     currentSession,
