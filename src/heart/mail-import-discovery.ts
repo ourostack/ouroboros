@@ -1,11 +1,10 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { listBackgroundOperations, type BackgroundOperationRecord } from "./background-operations"
+import type { BackgroundOperationRecord } from "./background-operations"
 import * as identity from "./identity"
 
 const DEFAULT_RECENT_IMPORT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
-const DEFAULT_VISIBLE_BACKGROUND_OPERATION_LIMIT = 5
 const DEFAULT_VISIBLE_IMPORT_CANDIDATE_LIMIT = 3
 const DEFAULT_WORKTREE_POOL_SEARCH_DEPTH = 2
 const DEFAULT_AGENT_WORKSPACE_SCAN_LIMIT = 20
@@ -41,15 +40,6 @@ export interface AmbientMailImportOperationsInput extends MailImportDiscoverySea
   nowMs?: number
   recentWindowMs?: number
   candidateLimit?: number
-}
-
-export interface VisibleBackgroundOperationsInput extends AmbientMailImportOperationsInput {
-  limit?: number
-  includeAmbientDiscovery?: boolean
-}
-
-function sortBackgroundOperationsNewestFirst(left: BackgroundOperationRecord, right: BackgroundOperationRecord): number {
-  return Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
 }
 
 function recentImportFingerprint(candidates: DiscoveredMboxCandidate[]): string {
@@ -350,29 +340,4 @@ export function listAmbientMailImportOperations(input: AmbientMailImportOperatio
     updatedAt: new Date(newestCandidate.mtimeMs).toISOString(),
     spec: rendered.spec,
   }]
-}
-
-export function listVisibleBackgroundOperations(input: VisibleBackgroundOperationsInput): BackgroundOperationRecord[] {
-  const limit = input.limit ?? DEFAULT_VISIBLE_BACKGROUND_OPERATION_LIMIT
-  const persisted = listBackgroundOperations({
-    agentName: input.agentName,
-    agentRoot: input.agentRoot,
-    limit,
-  })
-  if (input.includeAmbientDiscovery === false) {
-    return persisted
-  }
-  const ambient = listAmbientMailImportOperations({
-    agentName: input.agentName,
-    agentRoot: input.agentRoot,
-    existingOperations: persisted,
-    repoRoot: input.repoRoot,
-    homeDir: input.homeDir,
-    nowMs: input.nowMs,
-    recentWindowMs: input.recentWindowMs,
-    candidateLimit: input.candidateLimit,
-  })
-  return [...persisted, ...ambient]
-    .sort(sortBackgroundOperationsNewestFirst)
-    .slice(0, limit)
 }

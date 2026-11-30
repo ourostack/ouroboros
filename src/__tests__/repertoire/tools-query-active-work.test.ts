@@ -109,7 +109,7 @@ const listCodingSessionsMock = vi.fn(() => [
     originSession: { friendId: "friend-1", channel: "bluebubbles", key: "chat:any;-;owner@example.test" },
   },
 ])
-const listVisibleBackgroundOperationsMock = vi.fn(() => [])
+const listBackgroundOperationsMock = vi.fn(() => [])
 const listExternalEventStatusMock = vi.fn(() => [])
 const listTelegramEffectsMock = vi.fn(() => [{
   id: "a".repeat(64),
@@ -225,8 +225,9 @@ vi.mock("../../repertoire/coding", () => ({
   })),
 }))
 
-vi.mock("../../heart/mail-import-discovery", () => ({
-  listVisibleBackgroundOperations: listVisibleBackgroundOperationsMock,
+vi.mock("../../heart/background-operations", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../heart/background-operations")>()),
+  listBackgroundOperations: listBackgroundOperationsMock,
 }))
 
 vi.mock("../../heart/external-events/router", async (importOriginal) => ({
@@ -348,8 +349,8 @@ describe("query_active_work tool", () => {
         originSession: { friendId: "friend-1", channel: "bluebubbles", key: "chat:any;-;owner@example.test" },
       },
     ])
-    listVisibleBackgroundOperationsMock.mockReset()
-    listVisibleBackgroundOperationsMock.mockImplementation(() => [])
+    listBackgroundOperationsMock.mockReset()
+    listBackgroundOperationsMock.mockImplementation(() => [])
     listExternalEventStatusMock.mockReset()
     listExternalEventStatusMock.mockReturnValue([])
   })
@@ -871,7 +872,7 @@ describe("query_active_work tool", () => {
   })
 
   it("reports whole-self status including active background operations", async () => {
-    listVisibleBackgroundOperationsMock.mockReturnValue([
+    listBackgroundOperationsMock.mockReturnValue([
       {
         schemaVersion: 1,
         id: "op_mail_import_1",

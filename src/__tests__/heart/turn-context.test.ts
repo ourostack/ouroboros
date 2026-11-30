@@ -195,9 +195,10 @@ vi.mock("../../heart/context-loss-sentinel", () => ({
   readContextLossSentinelView: (...args: any[]) => mockReadContextLossSentinelView(...args),
 }))
 
-const mockListVisibleBackgroundOperations = vi.fn().mockReturnValue([])
-vi.mock("../../heart/mail-import-discovery", () => ({
-  listVisibleBackgroundOperations: (...args: any[]) => mockListVisibleBackgroundOperations(...args),
+const mockListBackgroundOperations = vi.fn().mockReturnValue([])
+vi.mock("../../heart/background-operations", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../heart/background-operations")>()),
+  listBackgroundOperations: (...args: any[]) => mockListBackgroundOperations(...args),
 }))
 
 const mockExistsSync = vi.fn().mockReturnValue(false)
@@ -270,7 +271,7 @@ describe("buildTurnContext", () => {
     mockReadHealth.mockReturnValue(null)
     mockReadFlightRecorderResume.mockReturnValue(baseFlightRecorderResume)
     mockReadContextLossSentinelView.mockReturnValue(sentinelView)
-    mockListVisibleBackgroundOperations.mockReturnValue([])
+    mockListBackgroundOperations.mockReturnValue([])
     mockReadPrivateRuntimeRawData.mockReturnValue({
       pendingMessages: [],
       turns: [],
@@ -335,8 +336,8 @@ describe("buildTurnContext", () => {
     )
   })
 
-  it("includes visible background operations in the returned context", async () => {
-    mockListVisibleBackgroundOperations.mockReturnValue([
+  it("includes recorded background operations in the returned context", async () => {
+    mockListBackgroundOperations.mockReturnValue([
       {
         schemaVersion: 1,
         id: "ambient_mail_import_ready",
@@ -360,15 +361,13 @@ describe("buildTurnContext", () => {
     ])
   })
 
-  it("can suppress ambient background discovery for live turns", async () => {
-    await buildTurnContext({
-      ...makeInput(),
-      includeAmbientBackgroundDiscovery: false,
-    })
+  it("reads only recorded background operations and never scans the home folder", async () => {
+    await buildTurnContext(makeInput())
 
-    expect(mockListVisibleBackgroundOperations).toHaveBeenCalledWith(expect.objectContaining({
-      includeAmbientDiscovery: false,
-    }))
+    expect(mockListBackgroundOperations).toHaveBeenCalledTimes(1)
+    const [args] = mockListBackgroundOperations.mock.calls[0]!
+    expect(Object.keys(args).sort()).toEqual(["agentName", "agentRoot", "limit"])
+    expect(args.limit).toBe(5)
   })
 
   it("populates bridges from bridge manager", async () => {
