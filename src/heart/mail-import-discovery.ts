@@ -9,6 +9,7 @@ const DEFAULT_VISIBLE_BACKGROUND_OPERATION_LIMIT = 5
 const DEFAULT_VISIBLE_IMPORT_CANDIDATE_LIMIT = 3
 const DEFAULT_WORKTREE_POOL_SEARCH_DEPTH = 2
 const DEFAULT_AGENT_WORKSPACE_SCAN_LIMIT = 20
+const DEFAULT_DIRECTORY_READ_DEADLINE_MS = 2_000
 const SKIPPED_HOME_SCAN_DIRS = new Set([
   ".Trash",
   "Applications",
@@ -312,23 +313,15 @@ function summarizeAmbientImportCandidates(
   }
 }
 
-export function listAmbientMailImportOperations(input: AmbientMailImportOperationsInput): BackgroundOperationRecord[] {
+function ambientImportOperation(
+  input: AmbientMailImportOperationsInput,
+  candidates: DiscoveredMboxCandidate[],
+): BackgroundOperationRecord[] {
   const existingOperations = input.existingOperations ?? []
-  const hasLiveImport = existingOperations.some((operation) =>
-    operation.kind === "mail.import-mbox"
-    && (operation.status === "queued" || operation.status === "running"),
-  )
-  if (hasLiveImport) return []
-
   const nowMs = input.nowMs ?? Date.now()
   const recentWindowMs = input.recentWindowMs ?? DEFAULT_RECENT_IMPORT_WINDOW_MS
   const candidateLimit = input.candidateLimit ?? DEFAULT_VISIBLE_IMPORT_CANDIDATE_LIMIT
-  const recentCandidates = defaultMailImportDiscoveryDirs({
-    agentName: input.agentName,
-    repoRoot: input.repoRoot,
-    homeDir: input.homeDir,
-  })
-    .flatMap((dir) => listDiscoveredMboxCandidates(dir))
+  const recentCandidates = candidates
     .filter((candidate) => (nowMs - candidate.mtimeMs) <= recentWindowMs)
     .filter((candidate) => !existingOperations.some((operation) => candidateAlreadyCoveredByOperation(candidate, operation)))
     .sort((left, right) => right.mtimeMs - left.mtimeMs)
@@ -350,6 +343,90 @@ export function listAmbientMailImportOperations(input: AmbientMailImportOperatio
     updatedAt: new Date(newestCandidate.mtimeMs).toISOString(),
     spec: rendered.spec,
   }]
+}
+
+function hasLiveMailImport(existingOperations: BackgroundOperationRecord[] | undefined): boolean {
+  return (existingOperations ?? []).some((operation) =>
+    operation.kind === "mail.import-mbox"
+    && (operation.status === "queued" || operation.status === "running"),
+  )
+}
+
+export function listAmbientMailImportOperations(input: AmbientMailImportOperationsInput): BackgroundOperationRecord[] {
+  if (hasLiveMailImport(input.existingOperations)) return []
+  const candidates = defaultMailImportDiscoveryDirs({
+    agentName: input.agentName,
+    repoRoot: input.repoRoot,
+    homeDir: input.homeDir,
+  }).flatMap((dir) => listDiscoveredMboxCandidates(dir))
+  return ambientImportOperation(input, candidates)
+}
+
+// Directories that can block inside open(2) (macOS privacy-protected folders) are read through
+// the thread pool and abandoned at a deadline, so the caller's thread never waits on them.
+async function listDiscoveredMboxCandidatesWithin(
+  dir: string,
+  deadlineMs: number,
+): Promise<{ candidates: DiscoveredMboxCandidate[]; skipped: boolean }> {
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => resolve("deadline"), deadlineMs)
+  })
+  const read = (async (): Promise<DiscoveredMboxCandidate[]> => {
+    try {
+      const origin = classifyDiscoveredMboxOrigin(dir)
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true })
+      const files = entries.filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".mbox"))
+      return await Promise.all(files.map(async (entry) => {
+        const candidatePath = path.join(dir, entry.name)
+        const stat = await fs.promises.stat(candidatePath)
+        return {
+          path: candidatePath,
+          name: entry.name,
+          mtimeMs: stat.mtimeMs,
+          originKind: origin.originKind,
+          originLabel: origin.originLabel,
+        }
+      }))
+    } catch {
+      return []
+    }
+  })()
+  try {
+    const result = await Promise.race([read, deadline])
+    return result === "deadline" ? { candidates: [], skipped: true } : { candidates: result, skipped: false }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export interface AmbientMailImportScan {
+  operations: BackgroundOperationRecord[]
+  skippedDirs: string[]
+}
+
+// The mail sense's recurring scan: no $HOME walk, and every directory read is bounded by a deadline.
+export async function scanAmbientMailImportOperations(
+  input: AmbientMailImportOperationsInput & { directoryDeadlineMs?: number },
+): Promise<AmbientMailImportScan> {
+  if (hasLiveMailImport(input.existingOperations)) return { operations: [], skippedDirs: [] }
+  const repoRoot = path.resolve(input.repoRoot ?? process.cwd())
+  const homeDir = path.resolve(input.homeDir ?? os.homedir())
+  const dirs = [...new Set([
+    path.join(repoRoot, ".playwright-mcp"),
+    ...listAgentWorkspaceSandboxDirs(input.agentName),
+    path.join(homeDir, ".playwright-mcp"),
+    path.join(homeDir, "Downloads"),
+  ].map((dir) => path.resolve(dir)))]
+  const deadlineMs = input.directoryDeadlineMs ?? DEFAULT_DIRECTORY_READ_DEADLINE_MS
+  const reads = await Promise.all(dirs.map(async (dir) => ({
+    dir,
+    ...(await listDiscoveredMboxCandidatesWithin(dir, deadlineMs)),
+  })))
+  return {
+    operations: ambientImportOperation(input, reads.flatMap((read) => read.candidates)),
+    skippedDirs: reads.filter((read) => read.skipped).map((read) => read.dir),
+  }
 }
 
 export function listVisibleBackgroundOperations(input: VisibleBackgroundOperationsInput): BackgroundOperationRecord[] {

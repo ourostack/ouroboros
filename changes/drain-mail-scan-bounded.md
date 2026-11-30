@@ -1,0 +1,1 @@
+- The mail sense's recurring import scan no longer walks the home folder for `_worktrees` pools, and reads each remaining folder off the main thread with a 2-second deadline, so a folder that blocks on open (macOS privacy-protected folders on some Macs) is skipped and reported instead of freezing the sense. `ouro mail import-mbox --discover` is unchanged.

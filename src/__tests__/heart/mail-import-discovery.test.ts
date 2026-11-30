@@ -20,6 +20,7 @@ const {
   listDiscoveredMboxCandidates,
   listAmbientMailImportOperations,
   listVisibleBackgroundOperations,
+  scanAmbientMailImportOperations,
 } = await import("../../heart/mail-import-discovery")
 
 function tempDir(): string {
@@ -759,5 +760,83 @@ describe("mail import discovery", () => {
       homeDir,
       includeAmbientDiscovery: false,
     }).map((operation) => operation.id)).toEqual(["persisted"])
+  })
+
+  describe("bounded scan for the mail sense", () => {
+    function writeMbox(dir: string, name: string): string {
+      fs.mkdirSync(dir, { recursive: true })
+      const file = path.join(dir, name)
+      fs.writeFileSync(file, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
+      return file
+    }
+
+    it("finds recent archives without walking home folders for _worktrees pools", async () => {
+      const homeDir = tempDir()
+      const repoRoot = path.join(homeDir, "repo")
+      mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "no-workspaces"))
+      const downloads = writeMbox(path.join(homeDir, "Downloads"), "export.mbox")
+      writeMbox(path.join(homeDir, "Projects", "_worktrees", "wt", ".playwright-mcp"), "pooled.mbox")
+      fs.writeFileSync(path.join(homeDir, "Downloads", "notes.txt"), "not an archive", "utf-8")
+
+      const scan = await scanAmbientMailImportOperations({ agentName: "slugger", repoRoot, homeDir })
+
+      expect(scan.skippedDirs).toEqual([])
+      expect(scan.operations[0]?.spec?.candidatePaths).toEqual([downloads])
+    })
+
+    it("does nothing while an import is already running", async () => {
+      const homeDir = tempDir()
+      writeMbox(path.join(homeDir, "Downloads"), "export.mbox")
+      const scan = await scanAmbientMailImportOperations({
+        agentName: "slugger",
+        homeDir,
+        existingOperations: [{
+          schemaVersion: 1,
+          id: "live",
+          agentName: "slugger",
+          kind: "mail.import-mbox",
+          title: "mail import",
+          status: "running",
+          summary: "importing",
+          createdAt: "2026-04-24T05:00:00.000Z",
+          updatedAt: "2026-04-24T05:00:00.000Z",
+        }],
+      })
+      expect(scan).toEqual({ operations: [], skippedDirs: [] })
+    })
+
+    it("skips a folder that blocks on open at the deadline and still reads the others", async () => {
+      const homeDir = tempDir()
+      const repoRoot = path.join(homeDir, "repo")
+      mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "no-workspaces"))
+      const sandboxArchive = writeMbox(path.join(repoRoot, ".playwright-mcp"), "sandbox.mbox")
+      writeMbox(path.join(homeDir, "Downloads"), "blocked.mbox")
+      const blockedDir = path.join(homeDir, "Downloads")
+      const realReaddir = fs.promises.readdir.bind(fs.promises)
+      vi.spyOn(fs.promises, "readdir").mockImplementation(((dir: any, ...rest: any[]) =>
+        String(dir) === blockedDir ? new Promise(() => undefined) : (realReaddir as any)(dir, ...rest)) as any)
+
+      const scan = await scanAmbientMailImportOperations({
+        agentName: "slugger",
+        repoRoot,
+        homeDir,
+        directoryDeadlineMs: 25,
+      })
+
+      expect(scan.skippedDirs).toEqual([blockedDir])
+      expect(scan.operations[0]?.spec?.candidatePaths).toEqual([sandboxArchive])
+    })
+
+    it("falls back to the process working directory, the OS home and the default deadline", async () => {
+      const homeDir = tempDir()
+      vi.spyOn(os, "homedir").mockReturnValue(homeDir)
+      vi.spyOn(process, "cwd").mockReturnValue(path.join(homeDir, "cwd"))
+      mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "no-workspaces"))
+      const downloads = writeMbox(path.join(homeDir, "Downloads"), "export.mbox")
+
+      const scan = await scanAmbientMailImportOperations({ agentName: "slugger" })
+
+      expect(scan.operations[0]?.spec?.candidatePaths).toEqual([downloads])
+    })
   })
 })

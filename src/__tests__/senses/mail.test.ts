@@ -227,7 +227,7 @@ describe("mail sense runtime", () => {
 
     vi.resetModules()
     vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => {
+      scanAmbientMailImportOperations: async () => {
         throw "discovery boom"
       },
     }))
@@ -321,7 +321,7 @@ describe("mail sense runtime", () => {
 
     vi.resetModules()
     vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => [{
+      scanAmbientMailImportOperations: async () => ({ skippedDirs: [], operations: [{
         schemaVersion: 1,
         id: "op_mail_import_discovered_legacy",
         agentName: "slugger",
@@ -335,7 +335,7 @@ describe("mail sense runtime", () => {
           fingerprint: `legacy:${legacyMboxPath}`,
           candidatePaths: [legacyMboxPath],
         },
-      }],
+      }] }),
     }))
 
     try {
@@ -367,7 +367,7 @@ describe("mail sense runtime", () => {
 
     vi.resetModules()
     vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => [{
+      scanAmbientMailImportOperations: async () => ({ skippedDirs: [], operations: [{
         schemaVersion: 1,
         id: "op_mail_import_discovered_descriptor_legacy",
         agentName: "slugger",
@@ -398,7 +398,7 @@ describe("mail sense runtime", () => {
             },
           ],
         },
-      }],
+      }] }),
     }))
 
     try {
@@ -506,7 +506,7 @@ describe("mail sense runtime", () => {
 
     vi.resetModules()
     vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => {
+      scanAmbientMailImportOperations: async () => {
         throw new Error("discovery boom")
       },
     }))

@@ -7,7 +7,7 @@ import { readRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../
 import { getPrivateRuntimePendingDir, queuePendingMessage } from "../mind/pending"
 import { requestPrivateWake } from "../heart/daemon/socket-client"
 import { listBackgroundOperations } from "../heart/background-operations"
-import { listAmbientMailImportOperations } from "../heart/mail-import-discovery"
+import { scanAmbientMailImportOperations } from "../heart/mail-import-discovery"
 import { scanMailScreenerAttention } from "../mailroom/attention"
 import { readMailroomRegistry, resolveMailroomReader, type MailroomReaderResolution, type MailroomRuntimeConfig } from "../mailroom/reader"
 import { startMailroomIngress, type MailroomIngressServers, type MailroomSmtpIngressOptions } from "../mailroom/smtp-ingress"
@@ -372,14 +372,15 @@ export async function scanMailImportDiscoveryAttention(input: {
     agentRoot: getAgentRoot(input.agentName),
     limit: 10,
   })
-  const discovered = listAmbientMailImportOperations({
+  const scan = await scanAmbientMailImportOperations({
     agentName: input.agentName,
     agentRoot: getAgentRoot(input.agentName),
     existingOperations,
     repoRoot: getRepoRoot(),
     homeDir: process.env.HOME,
     nowMs,
-  })[0] ?? null
+  })
+  const discovered = scan.operations[0] ?? null
   const fingerprint = typeof discovered?.spec?.fingerprint === "string" && discovered.spec.fingerprint.trim().length > 0
     ? discovered.spec.fingerprint
     : null
@@ -418,6 +419,7 @@ export async function scanMailImportDiscoveryAttention(input: {
       agentName: input.agentName,
       queued: shouldQueue,
       candidateCount: candidatePaths.length,
+      skippedDirs: scan.skippedDirs,
       fingerprint,
     },
   })
