@@ -1,0 +1,1 @@
+- When a provider refuses a request with a bare 400 and the engine retries with corrected history, the retry now also trims older history to half the context window. A prompt that a character estimate undercounts past the provider's real limit (as on an inner dialog with a very long session) no longer fails all three attempts unchanged.

@@ -2979,6 +2979,32 @@ describe("runAgent tool loop guard", () => {
       expect(JSON.stringify(messages)).not.toContain("[runtime]")
     })
 
+    it("retries a refused request on half the window, keeping the current turn", async () => {
+      const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+      patchRuntimeConfig({ context: { maxTokens: 2000, contextMargin: 20 } })
+      try {
+        const old = (n: number): ChatCompletionMessageParam => ({ role: "user", content: `old-${n} ${"x".repeat(800)}` })
+        const messages: ChatCompletionMessageParam[] = [{ role: "system", content: "sys" }, old(1), old(2), old(3), { role: "user", content: "what now?" }]
+        const { runtime } = runtimeFor([], messages)
+        const requests: ChatCompletionMessageParam[][] = []
+        runtime.streamTurn = vi.fn(async (request) => {
+          requests.push(structuredClone(request.messages))
+          if (requests.length === 1) throw Object.assign(new Error("400 Bad Request"), { status: 400 })
+          return response("", [call("settle", "final", { answer: "ok", intent: "complete" })])
+        })
+        const { runAgent } = await import("../../heart/core")
+        const result = await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: runtime })
+        expect(result.outcome).toBe("settled")
+        expect(requests[0]).toHaveLength(5)
+        const retry = JSON.stringify(requests[1])
+        expect(retry).toContain("what now?")
+        expect(retry).not.toContain("old-1")
+        expect(retry).toContain("trimmed older history")
+      } finally {
+        resetConfigCache()
+      }
+    })
+
     it("corrects a refused request once; a provider that keeps refusing still ends the turn", async () => {
       vi.useFakeTimers()
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "hello" }]

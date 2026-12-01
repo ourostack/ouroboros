@@ -2341,9 +2341,15 @@ async function runCountedTurn(
             const detail = (error as Error).message
             attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
             repairOrphanedToolCalls(attemptMessages)
+            // A 400 with no body is often a prompt past the provider's real limit, which a character estimate undercounts: retry on half the window.
+            const { maxTokens: windowTokens, contextMargin: windowMargin } = getContextConfig(providerRuntime.model)
+            const halfWindow = Math.floor(windowTokens / 2)
+            const turnStart = currentTurnStart()
+            const tightened = new Set(trimMessages(attemptMessages, halfWindow, windowMargin, halfWindow * 2))
+            attemptMessages = attemptMessages.filter((message, index) => index >= turnStart || tightened.has(message))
             attemptMessages = [...attemptMessages, {
               role: "user",
-              content: `[runtime] The provider refused my last request (${detail}). The runtime dropped reasoning replayed from earlier turns and closed any tool call left without a result. I carry on with the turn from here.`,
+              content: `[runtime] The provider refused my last request (${detail}). The runtime dropped reasoning replayed from earlier turns, closed any tool call left without a result, and trimmed older history to half the window. I carry on with the turn from here.`,
             }]
             providerRuntime.resetTurnState(attemptMessages);
             emitNervesEvent({ level: "warn", component: "engine", event: "engine.rejected_request_recovered", message: "provider refused the request; retrying once with corrected history", meta: { provider: providerRuntime.id, model: providerRuntime.model, detail: String(detail).slice(0, 300) } })
