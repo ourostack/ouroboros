@@ -44,6 +44,7 @@ export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundar
   })
 }
 import { trimMessages } from "../mind/context";
+import { estimateTokensForMessages } from "../mind/token-estimate";
 import { withdrawDeferredReturn } from "../mind/pending";
 import {
   applyPromptBudget,
@@ -2311,7 +2312,9 @@ async function runCountedTurn(
           return await callProviderTurn()
         } catch (error) {
           if (error instanceof ProviderAttemptAbortError) throw error
-          if (isContextOverflow(error) && !overflowRetried) {
+          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one.
+          const refusedLarge = isRejectedRequest(error) && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
+          if ((isContextOverflow(error) || refusedLarge) && !overflowRetried) {
             overflowRetried = true;
             const protectedStart = currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
             const currentAttempt = attemptMessages.slice(protectedStart)

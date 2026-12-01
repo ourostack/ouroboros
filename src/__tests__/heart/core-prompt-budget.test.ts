@@ -268,6 +268,43 @@ describe("runAgent prompt budget integration", () => {
     expect(messages.filter((message) => original.includes(message))).toEqual(originalValues)
   })
 
+  it("treats a bare 400 on a request of half the window or more as an overflow and retries it trimmed", async () => {
+    mockLoadAgentConfig.mockReturnValue({
+      name: "testagent",
+      humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      context: { maxTokens: 300, contextMargin: 20 },
+    })
+    const payloads: OpenAI.ChatCompletionMessageParam[][] = []
+    mockCreate
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        throw Object.assign(new Error("400 Bad Request"), { status: 400 })
+      })
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        return makeStream(settleChunks("done"))
+      })
+    const current = { role: "user" as const, content: "current request" }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "old system" },
+      { role: "user", content: "historical request " + "h".repeat(400) },
+      { role: "assistant", content: "historical answer " + "a".repeat(400) },
+      current,
+    ]
+    const { runAgent } = await import("../../heart/core")
+
+    await runAgent(messages, callbacks(), "bluebubbles", undefined, {
+      skipKeptNotes: true,
+      requiredPromptEvidence: { currentUserMessage: current },
+    })
+
+    expect(payloads).toHaveLength(2)
+    expect(JSON.stringify(payloads[1]).length).toBeLessThan(JSON.stringify(payloads[0]).length)
+    expect(JSON.stringify(payloads[1])).not.toContain("The provider refused my last request")
+    expect(payloads[1]).toContain(current)
+  })
+
   it("rejects an oversized required floor before kept-note judging or the main provider", async () => {
     const predecessor = { role: "system" as const, content: "verified predecessor " + "p".repeat(260) }
     const current = { role: "user" as const, content: "current request " + "c".repeat(260) }

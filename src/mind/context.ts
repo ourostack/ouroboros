@@ -223,9 +223,10 @@ export function trimMessages(
   })
 
   const coldStart = actualTokenCount == null || actualTokenCount === 0
-  const overTokens = actualTokenCount != null && actualTokenCount > maxTokens
+  const overTokens = actualTokenCount != null && actualTokenCount > targetTokens
 
-  // We only trim when the provider reported that we overflowed the model context.
+  // We trim when the provider's measured count passes the target, so the margin is still free when history grows.
+  // Waiting for the whole window never trims: a request over it fails and reports no count.
   // If actualTokenCount is missing/0, we treat it as a cold start and do not trim.
   if (coldStart || !overTokens) {
     emitNervesEvent({
@@ -489,8 +490,8 @@ export function postTurnTrim(
   const currentMessages = sanitizeProviderMessages(messages)
   let tokenTrimmedMessages = trimMessages(currentMessages, maxTokens, contextMargin, usage?.input_tokens)
   const estimatedTokens = estimateTokensForMessages(tokenTrimmedMessages)
-  if (estimatedTokens > maxTokens) {
-    const targetTokens = Math.floor(maxTokens * (1 - contextMargin / 100))
+  const targetTokens = Math.floor(maxTokens * (1 - contextMargin / 100))
+  if (estimatedTokens > targetTokens) {
     const lastUser = tokenTrimmedMessages.findLastIndex((message) => message.role === "user")
     const lastAssistant = tokenTrimmedMessages.findLastIndex((message) => message.role === "assistant")
     const dropped = new Set<number>()
