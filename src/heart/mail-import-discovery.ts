@@ -6,18 +6,7 @@ import * as identity from "./identity"
 
 const DEFAULT_RECENT_IMPORT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_VISIBLE_IMPORT_CANDIDATE_LIMIT = 3
-const DEFAULT_WORKTREE_POOL_SEARCH_DEPTH = 2
 const DEFAULT_AGENT_WORKSPACE_SCAN_LIMIT = 20
-const SKIPPED_HOME_SCAN_DIRS = new Set([
-  ".Trash",
-  "Applications",
-  "Library",
-  "Movies",
-  "Music",
-  "Pictures",
-  "Public",
-  "node_modules",
-])
 
 export interface DiscoveredMboxCandidate {
   path: string
@@ -100,50 +89,10 @@ function classifyDiscoveredMboxOrigin(dir: string): Pick<DiscoveredMboxCandidate
       originLabel: "browser sandbox (.playwright-mcp)",
     }
   }
-  if (path.basename(normalizedDir) === "Downloads") {
-    return {
-      originKind: "downloads",
-      originLabel: "Downloads",
-    }
-  }
   return {
     originKind: "filesystem",
     originLabel: "filesystem",
   }
-}
-
-function findWorktreePools(rootDir: string, maxDepth: number): string[] {
-  const seen = new Set<string>()
-  const found: string[] = []
-
-  function visit(currentDir: string, depth: number): void {
-    if (depth > maxDepth || seen.has(currentDir)) return
-    seen.add(currentDir)
-
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(currentDir, { withFileTypes: true })
-    } catch {
-      return
-    }
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue
-      if (entry.name.startsWith(".") && entry.name !== ".playwright-mcp") continue
-      if (SKIPPED_HOME_SCAN_DIRS.has(entry.name)) continue
-
-      const childDir = path.join(currentDir, entry.name)
-      if (entry.name === "_worktrees") {
-        found.push(childDir)
-        continue
-      }
-
-      visit(childDir, depth + 1)
-    }
-  }
-
-  visit(rootDir, 0)
-  return found
 }
 
 function listAgentWorkspaceSandboxDirs(agentName: string | undefined): string[] {
@@ -160,21 +109,13 @@ function listAgentWorkspaceSandboxDirs(agentName: string | undefined): string[] 
     .map((workspaceDir) => path.join(workspaceDir, ".playwright-mcp"))
 }
 
-function listWorktreePoolSandboxDirs(homeDir: string): string[] {
-  return findWorktreePools(homeDir, DEFAULT_WORKTREE_POOL_SEARCH_DEPTH)
-    .flatMap((poolDir) => listChildDirs(poolDir))
-    .map((worktreeDir) => path.join(worktreeDir, ".playwright-mcp"))
-}
-
 export function defaultMailImportDiscoveryDirs(input: MailImportDiscoverySearchInput = {}): string[] {
   const repoRoot = path.resolve(input.repoRoot ?? process.cwd())
   const homeDir = path.resolve(input.homeDir ?? os.homedir())
   return [...new Set([
     path.join(repoRoot, ".playwright-mcp"),
     ...listAgentWorkspaceSandboxDirs(input.agentName),
-    ...listWorktreePoolSandboxDirs(homeDir),
     path.join(homeDir, ".playwright-mcp"),
-    path.join(homeDir, "Downloads"),
   ].map((dir) => path.resolve(dir)))]
 }
 
@@ -257,7 +198,7 @@ export function discoverMailImportFilePath(input: {
   const candidates = searchDirs.flatMap((dir) => listDiscoveredMboxCandidates(dir))
   const ranked = rankDiscoveredMboxCandidates(candidates, input.ownerEmail, input.source)
   if (ranked.length === 0) {
-    throw new Error(`could not discover an MBOX file in ${searchDirs.join(", ")}`)
+    throw new Error(`could not discover an MBOX file in ${searchDirs.join(", ")}; pass --file <path> for one saved elsewhere`)
   }
   const topScore = ranked[0]!.score
   const topCandidates = ranked.filter((candidate) => candidate.score === topScore)
