@@ -1,0 +1,1 @@
+- Bundle sync commits now use the bundle repo's own `user.email` when one is set (for example the work email a work-hosted bundle gets from its gitconfig), and fall back to `<agent>@ouro.local` only when none is set. Hosts that refuse pushes carrying another email no longer block bundle sync.

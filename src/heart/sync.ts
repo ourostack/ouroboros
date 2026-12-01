@@ -221,14 +221,31 @@ interface GitRun {
 }
 
 /**
+ * A bundle hosted on a work remote gets the owner's work email from the
+ * repo's own gitconfig (an includeIf on the remote URL), and the host may
+ * refuse pushes whose commits carry another email. So the agent's own email
+ * is only the fallback for a repo, container or empty HOME with none set.
+ */
+function repoHasUserEmail(agentRoot: string): boolean {
+  const env = gitEnv()
+  const run = spawnSync(resolveGitBinary(env), ["config", "--get", "user.email"], {
+    cwd: agentRoot,
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: SYNC_GIT_TIMEOUT_MS,
+  })
+  return run.status === 0 && run.stdout.toString().trim() !== ""
+}
+
+/**
  * Flags on every call. The identity: a container or an empty HOME has no
  * gitconfig. The rest: the owner's global gitconfig on the Mac must not
  * stash, replay recorded resolutions, run hooks or demand signatures.
  */
-function identityArgs(agentName: string): string[] {
+function identityArgs(agentRoot: string, agentName: string): string[] {
   return [
     "-c", `user.name=${agentName}`,
-    "-c", `user.email=${agentName}@ouro.local`,
+    ...(repoHasUserEmail(agentRoot) ? [] : ["-c", `user.email=${agentName}@ouro.local`]),
     "-c", "commit.gpgsign=false",
     "-c", "merge.autoStash=false",
     "-c", "rerere.enabled=false",
@@ -257,7 +274,7 @@ export function syncNetworkEnv(): NodeJS.ProcessEnv {
 
 function runGit(agentRoot: string, agentName: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): GitRun {
   const runEnv = gitEnv(env)
-  const run = spawnSync(resolveGitBinary(runEnv), [...identityArgs(agentName), ...args], {
+  const run = spawnSync(resolveGitBinary(runEnv), [...identityArgs(agentRoot, agentName), ...args], {
     cwd: agentRoot,
     env: runEnv,
     input,
@@ -318,7 +335,7 @@ function runGitAsync(
 ): Promise<AsyncGitRun> {
   return new Promise((resolve) => {
     const childEnv = syncNetworkEnv()
-    const child = spawn(resolveGitBinary(childEnv), [...identityArgs(agentName), ...args], {
+    const child = spawn(resolveGitBinary(childEnv), [...identityArgs(agentRoot, agentName), ...args], {
       cwd: agentRoot,
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
