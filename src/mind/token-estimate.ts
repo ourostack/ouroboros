@@ -118,3 +118,24 @@ export function estimateTokensForMessages(msgs: OpenAI.ChatCompletionMessagePara
   for (const msg of msgs) total += estimateTokensForMessage(msg)
   return total
 }
+
+const measuredScale = new Map<string, number>()
+
+/**
+ * Remember how many tokens the provider counted for a request we estimated, per model. Characters ÷ 4 undercounts
+ * (tool schemas, JSON and code tokenize denser), so budgets that trust it alone send requests over the window.
+ */
+export function learnTokenScale(model: string, measuredTokens: number, estimatedTokens: number): void {
+  if (!(measuredTokens > 0) || !(estimatedTokens > 0)) return
+  measuredScale.set(model, Math.max(1, measuredTokens / estimatedTokens))
+}
+
+/** Measured tokens per estimated token for this model, or the largest seen when no model is named; 1 until measured. */
+export function tokenScale(model?: string): number {
+  if (model !== undefined) return measuredScale.get(model) ?? 1
+  return Math.max(1, ...measuredScale.values())
+}
+
+export function resetTokenScaleForTests(): void {
+  measuredScale.clear()
+}

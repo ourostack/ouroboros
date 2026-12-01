@@ -26,7 +26,7 @@ import {
   writeSessionTransaction,
   type SessionTurnLease,
 } from "./session-transaction"
-import { estimateTokensForMessages } from "./token-estimate"
+import { estimateTokensForMessages, tokenScale } from "./token-estimate"
 
 export { detectDuplicateToolCallIds, migrateToolNames, repairSessionMessages, validateSessionMessages } from "../heart/session-events"
 
@@ -490,7 +490,10 @@ export function postTurnTrim(
   const currentMessages = sanitizeProviderMessages(messages)
   let tokenTrimmedMessages = trimMessages(currentMessages, maxTokens, contextMargin, usage?.input_tokens)
   const estimatedTokens = estimateTokensForMessages(tokenTrimmedMessages)
-  const targetTokens = Math.floor(maxTokens * (1 - contextMargin / 100))
+  // The measured count above covers only what was sent, which may be a trimmed request; the saved history is judged by
+  // its own estimate, scaled by what the provider measured an estimated token to be worth.
+  const scale = tokenScale()
+  const targetTokens = Math.floor(maxTokens * (1 - contextMargin / 100) / scale)
   if (estimatedTokens > targetTokens) {
     const lastUser = tokenTrimmedMessages.findLastIndex((message) => message.role === "user")
     const lastAssistant = tokenTrimmedMessages.findLastIndex((message) => message.role === "assistant")
@@ -502,14 +505,14 @@ export function postTurnTrim(
       for (const index of block.indices) dropped.add(index)
       remaining -= block.estimatedTokens
     }
-    tokenTrimmedMessages = remaining > maxTokens ? [] : tokenTrimmedMessages.filter((_message, index) => !dropped.has(index))
+    tokenTrimmedMessages = remaining > maxTokens / scale ? [] : tokenTrimmedMessages.filter((_message, index) => !dropped.has(index))
     emitNervesEvent({
       level: tokenTrimmedMessages.length === 0 ? "warn" : "info",
       event: "mind.step_end",
       component: "mind",
       message: "bounded post-turn projection using canonical token estimates",
       meta: {
-        maxTokens, targetTokens, estimated_before: estimatedTokens,
+        maxTokens, targetTokens, scale, estimated_before: estimatedTokens,
         estimated_after: estimateTokensForMessages(tokenTrimmedMessages),
         reported_input_tokens: usage?.input_tokens ?? null,
         emptyProjection: tokenTrimmedMessages.length === 0,

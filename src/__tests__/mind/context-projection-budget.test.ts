@@ -2,7 +2,7 @@ import type OpenAI from "openai"
 import { describe, expect, it, vi } from "vitest"
 import { buildCanonicalSessionEnvelope, projectProviderMessages } from "../../heart/session-events"
 import { postTurnTrim, type PostTurnPrepared, type UsageData } from "../../mind/context"
-import { estimateTokensForMessages } from "../../mind/token-estimate"
+import { estimateTokensForMessages, learnTokenScale, resetTokenScaleForTests } from "../../mind/token-estimate"
 
 vi.mock("../../heart/config", async (original) => ({
   ...await original<typeof import("../../heart/config")>(),
@@ -116,5 +116,28 @@ describe("D006 estimated post-turn projection budget", () => {
     expect(prepared.currentMessages).toEqual(canonical)
     expect(prepared.trimmedMessages).toEqual(canonical)
     expect(envelopeFor(prepared).projection.trimmed).toBe(false)
+  })
+
+  it("trims saved history to the target in measured tokens, even when the request it just sent was smaller", () => {
+    const messages: OpenAI.ChatCompletionMessageParam[] = []
+    for (let index = 0; index < 6; index++) {
+      messages.push({ role: "user", content: `old question ${index} ` + "q".repeat(100) }, { role: "assistant", content: `old answer ${index} ` + "a".repeat(100) })
+    }
+    messages.push({ role: "user", content: "current question" }, { role: "assistant", content: "current answer" })
+    // Under the 640-token target by characters alone, so without a measured scale nothing is dropped.
+    expect(estimateTokensForMessages(messages)).toBeLessThan(640)
+    expect(estimateTokensForMessages(messages)).toBeGreaterThan(320)
+    const usage = { input_tokens: 100, output_tokens: 1, reasoning_tokens: 0, total_tokens: 101 }
+    try {
+      learnTokenScale("model", 200, 100)
+      const prepared = postTurnTrim(messages, usage)
+      expect(estimateTokensForMessages(prepared.trimmedMessages)).toBeLessThanOrEqual(320)
+      expect(prepared.trimmedMessages.slice(-2)).toEqual([
+        { role: "user", content: "current question" },
+        { role: "assistant", content: "current answer" },
+      ])
+    } finally {
+      resetTokenScaleForTests()
+    }
   })
 })

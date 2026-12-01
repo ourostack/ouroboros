@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
 import type OpenAI from "openai"
-import { IMAGE_PART_ESTIMATED_TOKENS, estimateTokensForMessage, estimateTokensForMessages } from "../../mind/token-estimate"
+import { IMAGE_PART_ESTIMATED_TOKENS, estimateTokensForMessage, estimateTokensForMessages, learnTokenScale, resetTokenScaleForTests, tokenScale } from "../../mind/token-estimate"
 
 describe("token estimator", () => {
   it("estimates tokens for simple string content", () => {
@@ -166,5 +166,32 @@ describe("token estimator", () => {
 
     expect(estimateTokensForMessage(withImage(258_000))).toBe(estimateTokensForMessage(withImage(10)))
     expect(estimateTokensForMessage(withImage(258_000)) - estimateTokensForMessage(textOnly)).toBe(IMAGE_PART_ESTIMATED_TOKENS)
+  })
+})
+
+describe("measured token scale", () => {
+  it("starts at 1, learns per model and answers the largest when no model is named", () => {
+    resetTokenScaleForTests()
+    expect(tokenScale()).toBe(1)
+    expect(tokenScale("a")).toBe(1)
+    learnTokenScale("a", 600, 360)
+    learnTokenScale("b", 300, 100)
+    expect(tokenScale("a")).toBeCloseTo(600 / 360)
+    expect(tokenScale("b")).toBe(3)
+    expect(tokenScale()).toBe(3)
+    learnTokenScale("b", 120, 100)
+    expect(tokenScale("b")).toBeCloseTo(1.2)
+    resetTokenScaleForTests()
+  })
+
+  it("never scales below 1 and ignores counts it cannot use", () => {
+    resetTokenScaleForTests()
+    learnTokenScale("a", 50, 100)
+    expect(tokenScale("a")).toBe(1)
+    learnTokenScale("c", 0, 100)
+    learnTokenScale("d", 100, 0)
+    expect(tokenScale("c")).toBe(1)
+    expect(tokenScale("d")).toBe(1)
+    resetTokenScaleForTests()
   })
 })

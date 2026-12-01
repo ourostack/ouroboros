@@ -164,7 +164,7 @@ describe("runAgent prompt budget integration", () => {
       name: "testagent",
       humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
       agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
-      context: { maxTokens: 120, contextMargin: 20 },
+      context: { maxTokens: 160, contextMargin: 20 },
     })
     const config = await import("../../heart/config")
     config.resetConfigCache()
@@ -215,7 +215,7 @@ describe("runAgent prompt budget integration", () => {
     const providerMessages = mockCreate.mock.calls[0]![0].messages
     expect(JSON.stringify(providerMessages)).toContain("current question must be sent")
     expect(JSON.stringify(providerMessages)).not.toMatch(/historical request|historical answer/)
-    expect(estimatePromptBudgetTokens(providerMessages)).toBeLessThanOrEqual(84)
+    expect(estimatePromptBudgetTokens(providerMessages)).toBeLessThanOrEqual(112)
     for (const message of original) expect(messages).toContain(message)
     expect(messages.filter((message) => original.includes(message))).toEqual(originalValues)
   })
@@ -302,6 +302,49 @@ describe("runAgent prompt budget integration", () => {
     expect(payloads).toHaveLength(2)
     expect(JSON.stringify(payloads[1]).length).toBeLessThan(JSON.stringify(payloads[0]).length)
     expect(JSON.stringify(payloads[1])).not.toContain("The provider refused my last request")
+    expect(payloads[1]).toContain(current)
+  })
+
+  it("budgets the next request by the tokens the provider measured, not characters alone", async () => {
+    mockLoadAgentConfig.mockReturnValue({
+      name: "testagent",
+      humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      context: { maxTokens: 400, contextMargin: 20 },
+    })
+    const payloads: OpenAI.ChatCompletionMessageParam[][] = []
+    const { estimatePromptBudgetTokens } = await import("../../mind/prompt-budget")
+    mockCreate
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        // The provider counts three tokens for every one the characters suggest.
+        const measured = estimatePromptBudgetTokens(request.messages) * 3
+        return makeStream([
+          makeChunk(undefined, [{ index: 0, id: "call_look", function: { name: "no_such_tool", arguments: "{}" } }]),
+          { choices: [], usage: { prompt_tokens: measured, completion_tokens: 1, total_tokens: measured + 1 } },
+        ])
+      })
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        return makeStream(settleChunks("done"))
+      })
+    const current = { role: "user" as const, content: "current request" }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "old system" },
+      { role: "user", content: "historical request " + "h".repeat(300) },
+      { role: "assistant", content: "historical answer " + "a".repeat(300) },
+      current,
+    ]
+    const { runAgent } = await import("../../heart/core")
+
+    await runAgent(messages, callbacks(), "bluebubbles", undefined, {
+      skipKeptNotes: true,
+      requiredPromptEvidence: { currentUserMessage: current },
+    })
+
+    expect(payloads).toHaveLength(2)
+    expect(JSON.stringify(payloads[0])).toContain("historical answer")
+    expect(JSON.stringify(payloads[1])).not.toContain("historical answer")
     expect(payloads[1]).toContain(current)
   })
 
