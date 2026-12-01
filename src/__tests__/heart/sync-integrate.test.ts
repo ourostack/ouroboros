@@ -147,6 +147,15 @@ describe("bundle sync merges and never rebases or stashes", () => {
     expect(commitLocalChanges(agent, AGENT, "sync: post-turn update")).toEqual({ committed: false, skipped: [] })
   })
 
+  it("commits with the repo's own email when one is configured", () => {
+    const { agent } = setup()
+    git(agent, ["config", "user.email", "owner+work@example.com"])
+    write(agent, "journal/today.md", "hello\n")
+
+    expect(commitLocalChanges(agent, AGENT, "sync: post-turn update")).toEqual({ committed: true, skipped: [] })
+    expect(git(agent, ["log", "-1", "--format=%an <%ae>|%cn <%ce>"])).toBe("butler <owner+work@example.com>|butler <owner+work@example.com>")
+  })
+
   it("fast-forwards to the owner's commit", async () => {
     const { owner, agent } = setup()
     ownerCommitAndPush(owner, { "notes.md": "owner notes\n" })
