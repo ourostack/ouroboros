@@ -421,7 +421,8 @@ describe("prompt budget arbiter", () => {
       const small = withImage(imagePart(dataUrl(100)))
       const screenshot = withImage(imagePart(dataUrl(258_000)))
       expect(screenshot).toBe(small)
-      expect(screenshot).toBe(Math.ceil(("user".length + IMAGE_PART_ESTIMATED_TOKENS * 4) / 4))
+      // Every message also carries a fixed 10-token overhead.
+      expect(screenshot).toBe(10 + Math.ceil(("user".length + IMAGE_PART_ESTIMATED_TOKENS * 4) / 4))
       expect(withImage({ type: "input_image", image_url: dataUrl(258_000) })).toBe(small)
       expect(withImage({ type: "image", source: { type: "base64", data: "A".repeat(258_000) } })).toBe(small)
     })

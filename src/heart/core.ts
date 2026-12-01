@@ -44,7 +44,7 @@ export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundar
   })
 }
 import { trimMessages } from "../mind/context";
-import { estimateTokensForMessages } from "../mind/token-estimate";
+import { estimateTokensForMessages, learnTokenScale, tokenScale } from "../mind/token-estimate";
 import { withdrawDeferredReturn } from "../mind/pending";
 import {
   applyPromptBudget,
@@ -1589,6 +1589,11 @@ function buildAuthFailureGuidance(provider: ProviderId, model: string, agentName
 
 type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }
 
+/** The window in estimated tokens: the budget counts characters ÷ 4, so shrink it by what the provider measured those to be worth. */
+function budgetWindow(model: string): number {
+  return Math.floor(getContextConfig(model).maxTokens / tokenScale(model))
+}
+
 export async function runAgent(
   messages: OpenAI.ChatCompletionMessageParam[],
   callbacks: ChannelCallbacks,
@@ -1757,7 +1762,7 @@ async function runCountedTurn(
         requiredPromptEvidence: options.requiredPromptEvidence,
         provider: providerRuntime.id,
         model: providerRuntime.model,
-        contextWindowTokens: getContextConfig(providerRuntime.model).maxTokens,
+        contextWindowTokens: budgetWindow(providerRuntime.model),
       });
     } catch (error) {
       const invalidEvidenceError = error instanceof Error ? error : new Error(String(error));
@@ -2258,7 +2263,7 @@ async function runCountedTurn(
         requiredPromptEvidence: options?.requiredPromptEvidence,
         provider: providerRuntime.id,
         model: providerRuntime.model,
-        contextWindowTokens: getContextConfig(providerRuntime.model).maxTokens,
+        contextWindowTokens: budgetWindow(providerRuntime.model),
       }
       const canonicalBudget = applyPromptBudget({ ...budgetOptions, messages })
       const currentUserMessage = budgetOptions.requiredPromptEvidence?.currentUserMessage
@@ -2424,6 +2429,7 @@ async function runCountedTurn(
 
       // Track usage from the latest API call
       if (result.usage) lastUsage = result.usage;
+      if (result.usage) learnTokenScale(providerRuntime.model, result.usage.input_tokens, estimateTokensForMessages(attemptMessages));
 
       // SHARED: build CC-format assistant message from TurnResult
       const msg: OpenAI.ChatCompletionAssistantMessageParam = {

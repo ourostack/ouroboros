@@ -1,6 +1,6 @@
 import type OpenAI from "openai"
 import { emitNervesEvent } from "../nerves/runtime"
-import { IMAGE_PART_ESTIMATED_TOKENS, isImageContentPart } from "./token-estimate"
+import { estimateTokensForMessage, estimateTokensForMessages, isImageContentPart } from "./token-estimate"
 
 export const PROMPT_BUDGET_POLICY_VERSION = "prompt-budget/v1" as const
 export const PROMPT_BUDGET_FALLBACK_CONTEXT_WINDOW_TOKENS = 24_000
@@ -81,72 +81,11 @@ interface PromptBudgetItem {
   required?: "current-user" | "verified-predecessor"
 }
 
-const PROMPT_BUDGET_CHARS_PER_TOKEN = 4
-const IMAGE_PART_ESTIMATED_CHARACTERS = IMAGE_PART_ESTIMATED_TOKENS * PROMPT_BUDGET_CHARS_PER_TOKEN
 export const PROMPT_BUDGET_OMITTED_IMAGE_NOTE = "[image omitted to fit the prompt budget]"
 
-function contentCharacters(content: unknown): number {
-  if (typeof content === "string") return content.length
-  if (!content) return 0
-  if (Array.isArray(content)) {
-    return content.reduce((total, part) => {
-      if (typeof part === "string") return total + part.length
-      if (!part || typeof part !== "object") return total
-      if (isImageContentPart(part)) return total + IMAGE_PART_ESTIMATED_CHARACTERS
-      const record = part as Record<string, unknown>
-      if (typeof record.text === "string") return total + record.text.length
-      if (typeof record.content === "string") return total + record.content.length
-      try {
-        return total + JSON.stringify(record).length
-      } catch {
-        return total
-      }
-    }, 0)
-  }
-  if (typeof content === "object") {
-    const record = content as Record<string, unknown>
-    if (typeof record.text === "string") return record.text.length
-    if (typeof record.content === "string") return record.content.length
-    try {
-      return JSON.stringify(record).length
-    } catch {
-      return 0
-    }
-  }
-  return 0
-}
-
-function toolCallCharacters(toolCalls: unknown): number {
-  if (!Array.isArray(toolCalls)) return 0
-  let total = 0
-  for (const call of toolCalls) {
-    if (!call || typeof call !== "object") continue
-    const record = call as Record<string, unknown>
-    if (typeof record.id === "string") total += record.id.length
-    const fn = record.function
-    if (fn && typeof fn === "object") {
-      const fnRecord = fn as Record<string, unknown>
-      if (typeof fnRecord.name === "string") total += fnRecord.name.length
-      if (typeof fnRecord.arguments === "string") total += fnRecord.arguments.length
-    }
-  }
-  return total
-}
-
-export function estimatePromptBudgetTokensForMessage(message: OpenAI.ChatCompletionMessageParam): number {
-  const record = message as unknown as Record<string, unknown>
-  let characters = 0
-  if (typeof record.role === "string") characters += record.role.length
-  if (typeof record.name === "string") characters += record.name.length
-  if (typeof record.tool_call_id === "string") characters += record.tool_call_id.length
-  characters += contentCharacters(record.content)
-  characters += toolCallCharacters(record.tool_calls)
-  return Math.ceil(characters / PROMPT_BUDGET_CHARS_PER_TOKEN)
-}
-
-export function estimatePromptBudgetTokens(messages: OpenAI.ChatCompletionMessageParam[]): number {
-  return messages.reduce((total, message) => total + estimatePromptBudgetTokensForMessage(message), 0)
-}
+// One estimator for budgets and trims alike, so the measured token scale applies to both.
+export const estimatePromptBudgetTokensForMessage = estimateTokensForMessage
+export const estimatePromptBudgetTokens = estimateTokensForMessages
 
 function itemTokens(item: PromptBudgetItem): number {
   return estimatePromptBudgetTokens(item.messages)
