@@ -1,0 +1,2 @@
+- When a self-update install fails, the failure detail now keeps the last lines of npm's output (the actual error) instead of its leading deprecation warnings.
+- `ouro up` no longer says "up to date" when a release source did not answer and the newest answer is older than what is installed. It says the check was incomplete and names the sources that did not answer.

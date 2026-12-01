@@ -8443,7 +8443,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
           const wouldDowngrade = linkedVersionBeforeUp !== null && compareCliVersions(targetVersion, linkedVersionBeforeUp) < 0
           const needsActivation = !wouldDowngrade && (updateResult.available || linkedVersionBeforeUp !== targetVersion)
           if (wouldDowngrade) {
-            updateCheckStatus = `up to date (kept ${linkedVersionBeforeUp}; newest reachable release ${targetVersion} is older)`
+            updateCheckStatus = updateResult.unanswered && updateResult.unanswered.length > 0
+              ? `check incomplete (kept ${linkedVersionBeforeUp}; ${updateResult.unanswered.join(", ")} did not answer, and the newest release that did, ${targetVersion}, is older)`
+              : `up to date (kept ${linkedVersionBeforeUp}; newest reachable release ${targetVersion} is older)`
             emitNervesEvent({
               level: "warn",
               component: "daemon",

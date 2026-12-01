@@ -224,6 +224,21 @@ describe("ouro up: UpProgress integration", () => {
     expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", line)
   })
 
+  it("says the check was incomplete when a source did not answer and the others are older", async () => {
+    mocks.upProgressCompletePhase.mockClear()
+    const deps = makeDeps({
+      checkForCliUpdate: vi.fn(async () => ({ available: false, latestVersion: "0.1.0-alpha.70", unanswered: ["github", "npmjs"] })),
+      getCurrentCliVersion: vi.fn(() => "0.1.0-alpha.80"),
+    })
+
+    await runOuroCli(["up", "--latest"], deps)
+
+    expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith(
+      "update check",
+      "check incomplete (kept 0.1.0-alpha.80; github, npmjs did not answer, and the newest release that did, 0.1.0-alpha.70, is older)",
+    )
+  })
+
   it("calls completePhase with version when update is installed", async () => {
     mocks.upProgressCompletePhase.mockClear()
     const reExec = vi.fn(() => { throw new Error("__REEXEC__") }) as unknown as (args: string[]) => never

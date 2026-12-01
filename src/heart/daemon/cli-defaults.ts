@@ -966,13 +966,15 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       const { checkForUpdate } = await import("../versioning/update-checker")
       const { lookupLatestRelease, lookupAsRegistryJson } = await import("../versioning/release-sources")
       const { releaseSourceDeps } = await import("../versioning/self-update-defaults")
-      return checkForUpdate(getPackageVersion(), {
+      const checked = await checkForUpdate(getPackageVersion(), {
         fetchRegistryJson: async () => {
           lastReleaseLookup = await lookupLatestRelease({ ...releaseSourceDeps, lookupTimeoutMs: CLI_UPDATE_CHECK_TIMEOUT_MS - 500 })
           return lookupAsRegistryJson(lastReleaseLookup)
         },
         distTag: CLI_UPDATE_DIST_TAG,
       })
+      const unanswered = (lastReleaseLookup?.answers ?? []).filter((answer) => !answer.version).map((answer) => answer.source)
+      return unanswered.length > 0 ? { ...checked, unanswered } : checked
     },
     acquireSelfUpdateLock: () => acquireSelfUpdateLock(getOuroCliHome()),
     readVersionIntent: () => defaultReadVersionIntent(),
