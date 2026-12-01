@@ -27,7 +27,7 @@ import { agentHomeLabel, listAllBundleAgents, parseAgentHome, type AgentHome } f
 import { parsePresenceBlock } from "./presence"
 import type { DaemonHealthResult } from "./daemon"
 
-type GitExec = (command: string, args: string[], options: { cwd: string; stdio: "pipe"; timeout: number }) => Buffer | string
+type GitExec = (command: string, args: string[], options: { cwd: string; stdio: "pipe"; timeout: number; env: NodeJS.ProcessEnv }) => Buffer | string
 
 export interface MoveAgentHomeOptions {
   agent: string
@@ -129,7 +129,9 @@ export async function updateSyncedAgentJson(options: SyncedAgentJsonUpdate): Pro
   const configPath = path.join(agentRoot, "agent.json")
   const git = options.execFileSync ?? nodeExecFileSync
   const network = options.network ?? SYNC_NETWORK
-  const run = (args: string[]): string => git("git", args, { cwd: agentRoot, stdio: "pipe", timeout: 30_000 }).toString().trim()
+  // EMAIL is git's fallback, so a bundle whose gitconfig names an email (a work org's) commits with that one.
+  const env = { ...process.env, EMAIL: `${agent}@ouro.local` }
+  const run = (args: string[]): string => git("git", args, { cwd: agentRoot, stdio: "pipe", timeout: 30_000, env }).toString().trim()
 
   emitNervesEvent({
     component: "daemon",
@@ -234,7 +236,7 @@ export async function updateSyncedAgentJson(options: SyncedAgentJsonUpdate): Pro
 
       writeConfig(decision.next)
       try {
-        run(["-c", `user.name=${agent}`, "-c", `user.email=${agent}@ouro.local`, "commit", "-q", "-m", decision.commitMessage, "--", "agent.json"])
+        run(["-c", `user.name=${agent}`, "commit", "-q", "-m", decision.commitMessage, "--", "agent.json"])
       } catch (error) {
         fs.writeFileSync(configPath, config.text, "utf-8")
         return refuse(`could not commit the ${options.noun}, so nothing changed: ${errorText(error)}`)

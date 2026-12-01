@@ -221,14 +221,13 @@ interface GitRun {
 }
 
 /**
- * Flags on every call. The identity: a container or an empty HOME has no
+ * Flags on every call. The name: a container or an empty HOME has no
  * gitconfig. The rest: the owner's global gitconfig on the Mac must not
  * stash, replay recorded resolutions, run hooks or demand signatures.
  */
 function identityArgs(agentName: string): string[] {
   return [
     "-c", `user.name=${agentName}`,
-    "-c", `user.email=${agentName}@ouro.local`,
     "-c", "commit.gpgsign=false",
     "-c", "merge.autoStash=false",
     "-c", "rerere.enabled=false",
@@ -245,6 +244,15 @@ function gitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 /**
+ * git takes `EMAIL` only when no `user.email` is configured, so a bundle whose
+ * gitconfig gives it an email (a work org's identity, by its remote) commits
+ * with that one, and any other commits as the agent.
+ */
+function agentEmailEnv(agentName: string): NodeJS.ProcessEnv {
+  return { EMAIL: `${agentName}@ouro.local` }
+}
+
+/**
  * The environment of a fetch or push. When the container has the key mount,
  * git's ssh is the sync wrapper under sudo. `GIT_SSH_VARIANT=ssh` stops git
  * probing an unknown "sudo" with `-G`. Without the mount (the Mac, or before
@@ -256,7 +264,7 @@ export function syncNetworkEnv(): NodeJS.ProcessEnv {
 }
 
 function runGit(agentRoot: string, agentName: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): GitRun {
-  const runEnv = gitEnv(env)
+  const runEnv = gitEnv({ ...agentEmailEnv(agentName), ...env })
   const run = spawnSync(resolveGitBinary(runEnv), [...identityArgs(agentName), ...args], {
     cwd: agentRoot,
     env: runEnv,
@@ -317,7 +325,7 @@ function runGitAsync(
   signal: AbortSignal | undefined,
 ): Promise<AsyncGitRun> {
   return new Promise((resolve) => {
-    const childEnv = syncNetworkEnv()
+    const childEnv = { ...syncNetworkEnv(), ...agentEmailEnv(agentName) }
     const child = spawn(resolveGitBinary(childEnv), [...identityArgs(agentName), ...args], {
       cwd: agentRoot,
       env: childEnv,
