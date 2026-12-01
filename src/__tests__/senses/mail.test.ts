@@ -844,7 +844,7 @@ describe("mail sense runtime", () => {
     process.env.HOME = homeRoot
     const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
     const registryPath = path.join(agentRoot, "state", "mailroom", "registry.json")
-    const sandboxDir = path.join(homeRoot, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeRoot, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(path.dirname(registryPath), { recursive: true })
     fs.mkdirSync(sandboxDir, { recursive: true })

@@ -276,7 +276,7 @@ describe("mail tools", () => {
     process.env.HOME = homeRoot
     setAgentName("slugger")
     const bundleRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const downloadsDir = path.join(homeRoot, "Downloads")
+    const downloadsDir = path.join(homeRoot, ".playwright-mcp")
     const storePath = path.join(homeRoot, "mailroom")
     const registryPath = path.join(homeRoot, "registry.json")
     const archivePath = path.join(downloadsDir, "HEY-emails-owner@hey.example.mbox")
@@ -333,7 +333,7 @@ describe("mail tools", () => {
     process.env.HOME = homeRoot
     setAgentName("slugger")
     const bundleRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const downloadsDir = path.join(homeRoot, "Downloads")
+    const downloadsDir = path.join(homeRoot, ".playwright-mcp")
     const storePath = path.join(homeRoot, "mailroom")
     const registryPath = path.join(homeRoot, "registry.json")
     const archivePath = path.join(downloadsDir, "HEY-emails-owner@hey.example.mbox")

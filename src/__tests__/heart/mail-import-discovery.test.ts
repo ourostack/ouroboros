@@ -39,14 +39,11 @@ beforeEach(() => {
 })
 
 describe("mail import discovery", () => {
-  it("includes worktree-local and agent-workspace Playwright sandboxes in default discovery dirs", () => {
+  it("looks only in the repo's, the home folder's and the agent workspaces' Playwright sandboxes", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const worktreePool = path.join(homeDir, "Projects", "_worktrees")
-    const worktreeDir = path.join(worktreePool, "slugger-mail-fullmoon-mail")
     const agentWorkspacesRoot = path.join(homeDir, "AgentBundles", "slugger.ouro", "state", "workspaces")
     const workspaceDir = path.join(agentWorkspacesRoot, "workspace-1")
-    fs.mkdirSync(path.join(worktreeDir, ".playwright-mcp"), { recursive: true })
     fs.mkdirSync(path.join(workspaceDir, ".playwright-mcp"), { recursive: true })
     mockGetAgentRepoWorkspacesRoot.mockReturnValue(agentWorkspacesRoot)
 
@@ -56,63 +53,35 @@ describe("mail import discovery", () => {
       homeDir,
     })
 
-    expect(dirs).toEqual(expect.arrayContaining([
+    expect(dirs).toEqual([
       path.join(repoRoot, ".playwright-mcp"),
-      path.join(homeDir, ".playwright-mcp"),
-      path.join(homeDir, "Downloads"),
-      path.join(worktreeDir, ".playwright-mcp"),
       path.join(workspaceDir, ".playwright-mcp"),
-    ]))
+      path.join(homeDir, ".playwright-mcp"),
+    ])
   })
 
-  it("skips heavyweight home directories when scanning for nested _worktrees pools", () => {
+  it("never opens folders in the home folder such as Downloads, Desktop or a _worktrees pool", () => {
+    // Opening a folder like ~/Downloads can block in the kernel on macOS, which froze a sense (#2086).
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const allowedWorktreeDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail")
-    const skippedWorktreeDir = path.join(homeDir, "Pictures", "_worktrees", "should-not-scan")
-    fs.mkdirSync(path.join(allowedWorktreeDir, ".playwright-mcp"), { recursive: true })
-    fs.mkdirSync(path.join(skippedWorktreeDir, ".playwright-mcp"), { recursive: true })
-    // Hidden home directories (other than .playwright-mcp) are never scanned either.
-    const hiddenWorktreeDir = path.join(homeDir, ".cache", "_worktrees", "should-not-scan-hidden")
-    fs.mkdirSync(path.join(hiddenWorktreeDir, ".playwright-mcp"), { recursive: true })
+    for (const dir of [
+      path.join(homeDir, "Downloads"),
+      path.join(homeDir, "Desktop"),
+      path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp"),
+    ]) {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, "HEY-emails-owner-example-test.mbox"), "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
+    }
     mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "AgentBundles", "slugger.ouro", "state", "workspaces"))
-
-    const dirs = defaultMailImportDiscoveryDirs({
-      agentName: "slugger",
-      repoRoot,
-      homeDir,
-    })
-
-    expect(dirs).toContain(path.join(allowedWorktreeDir, ".playwright-mcp"))
-    expect(dirs).not.toContain(path.join(skippedWorktreeDir, ".playwright-mcp"))
-    expect(dirs).not.toContain(path.join(hiddenWorktreeDir, ".playwright-mcp"))
-  })
-
-  it("discovers a recent MBOX file inside a nested _worktrees Playwright sandbox", () => {
-    const homeDir = tempDir()
-    const repoRoot = path.join(homeDir, "repo")
-    const worktreeDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail")
-    const sandboxDir = path.join(worktreeDir, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    mockGetAgentRepoWorkspacesRoot.mockReturnValue(path.join(homeDir, "AgentBundles", "slugger.ouro", "state", "workspaces"))
-
-    const discoveredPath = discoverMailImportFilePath({
-      agentName: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      repoRoot,
-      homeDir,
-    })
-
-    expect(discoveredPath).toBe(mboxPath)
+    // Each folder holds an export, so reading any of them would find one.
+    expect(() => discoverMailImportFilePath({ agentName: "slugger", repoRoot, homeDir }))
+      .toThrow("pass --file <path> for one saved elsewhere")
   })
 
   it("surfaces ambient import readiness and suppresses it when a live import already exists", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -170,7 +139,7 @@ describe("mail import discovery", () => {
   it("suppresses ambient import readiness once the same archive already succeeded", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -207,7 +176,7 @@ describe("mail import discovery", () => {
   it("re-surfaces ambient import readiness when the archive file becomes newer than the last success", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -252,7 +221,7 @@ describe("mail import discovery", () => {
   it("still surfaces a candidate when a prior success has no comparable timestamp", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -293,7 +262,7 @@ describe("mail import discovery", () => {
   it("does not suppress ambient readiness for failed imports of the same archive", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -335,7 +304,7 @@ describe("mail import discovery", () => {
   it("ignores non-mail and malformed prior operations, but suppresses when the same archive is already queued", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -391,7 +360,7 @@ describe("mail import discovery", () => {
   it("ignores non-mail, mismatched-path, and failed same-path operations when deciding archive coverage", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     const otherPath = path.join(homeDir, "other-export.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
@@ -457,7 +426,7 @@ describe("mail import discovery", () => {
   it("falls back from invalid finishedAt to updatedAt when fileModifiedAt is absent", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -490,7 +459,7 @@ describe("mail import discovery", () => {
   it("uses comparable operation timestamps when fileModifiedAt is absent or non-string", () => {
     const homeDir = tempDir()
     const repoRoot = path.join(homeDir, "repo")
-    const sandboxDir = path.join(homeDir, "Projects", "_worktrees", "slugger-mail-fullmoon-mail", ".playwright-mcp")
+    const sandboxDir = path.join(homeDir, ".playwright-mcp")
     const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
     fs.mkdirSync(sandboxDir, { recursive: true })
     fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
@@ -563,11 +532,10 @@ describe("mail import discovery", () => {
       agentName: "slugger",
       repoRoot,
       homeDir: poolHome,
-    })).toEqual(expect.arrayContaining([
+    })).toEqual([
       path.join(repoRoot, ".playwright-mcp"),
       path.join(poolHome, ".playwright-mcp"),
-      path.join(poolHome, "Downloads"),
-    ]))
+    ])
   })
 
   it("falls back when the identity module does not expose getAgentRepoWorkspacesRoot", async () => {
@@ -586,11 +554,10 @@ describe("mail import discovery", () => {
       agentName: "slugger",
       repoRoot,
       homeDir,
-    })).toEqual(expect.arrayContaining([
+    })).toEqual([
       path.join(repoRoot, ".playwright-mcp"),
       path.join(homeDir, ".playwright-mcp"),
-      path.join(homeDir, "Downloads"),
-    ]))
+    ])
 
     vi.resetModules()
   })
@@ -608,8 +575,8 @@ describe("mail import discovery", () => {
       expect(dirs).toEqual(expect.arrayContaining([
         path.join(path.resolve(process.cwd()), ".playwright-mcp"),
         path.join(path.resolve(homeDir), ".playwright-mcp"),
-        path.join(path.resolve(homeDir), "Downloads"),
       ]))
+      expect(dirs).not.toContain(path.join(path.resolve(homeDir), "Downloads"))
     } finally {
       process.chdir(previousCwd)
       if (previousHome === undefined) delete process.env.HOME
