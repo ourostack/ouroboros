@@ -1,0 +1,1 @@
+Moving an agent's home to another machine now commits with the email the bundle's git setup gives it, as sync already does, and uses `<agent>@ouro.local` only when none is set. Before, a home move in a bundle hosted in a work organization made a commit its host could refuse, and every later sync push waited behind it.

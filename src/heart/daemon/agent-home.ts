@@ -234,7 +234,9 @@ export async function updateSyncedAgentJson(options: SyncedAgentJsonUpdate): Pro
 
       writeConfig(decision.next)
       try {
-        run(["-c", `user.name=${agent}`, "-c", `user.email=${agent}@ouro.local`, "commit", "-q", "-m", decision.commitMessage, "--", "agent.json"])
+        // A work org's remote can give the repo its email and refuse pushes that carry another, so ours is only the fallback.
+        const hasEmail = (() => { try { return run(["config", "--get", "user.email"]) !== "" } catch { return false } })()
+        run(["-c", `user.name=${agent}`, ...(hasEmail ? [] : ["-c", `user.email=${agent}@ouro.local`]), "commit", "-q", "-m", decision.commitMessage, "--", "agent.json"])
       } catch (error) {
         fs.writeFileSync(configPath, config.text, "utf-8")
         return refuse(`could not commit the ${options.noun}, so nothing changed: ${errorText(error)}`)
