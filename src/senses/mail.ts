@@ -330,7 +330,7 @@ function renderImportDiscoveryContent(
   return [
     "[Mail Import Ready]",
     "A local MBOX archive is ready for delegated-mail backfill.",
-    "This may live in a worktree-local Playwright sandbox rather than ~/Downloads.",
+    "It was found in a browser download folder (.playwright-mcp).",
     "",
     "recent candidates:",
     ...renderedCandidates,

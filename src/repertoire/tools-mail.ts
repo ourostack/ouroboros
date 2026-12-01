@@ -529,7 +529,7 @@ async function renderEmptyMailResult(input: {
       ...(divergence ? [divergence] : []),
       ...sourceGrantStatus,
       "interpretation: this is not evidence that the human's HEY inbox is empty; Agent Mail has not yet received or imported mail visible to this agent.",
-      `agent next move: guide setup from docs/agent-mail-setup.md. If HEY mail is needed, ensure the delegated hey alias exists, first try ouro mail import-mbox --agent ${input.agentId} --owner-email <human-email> --source hey --discover so Ouro can find a browser-downloaded export in .playwright-mcp or Downloads. Only ask the human for a file path if discovery cannot find a unique MBOX, then run ouro mail import-mbox --agent ${input.agentId} --owner-email <human-email> --source hey --file <mbox-path>. Verify with mail_recent and mail_search.`,
+      `agent next move: guide setup from docs/agent-mail-setup.md. If HEY mail is needed, ensure the delegated hey alias exists, first try ouro mail import-mbox --agent ${input.agentId} --owner-email <human-email> --source hey --discover so Ouro can find a browser-downloaded export in .playwright-mcp. Only ask the human for a file path if discovery cannot find a unique MBOX (an export saved anywhere else, such as Downloads, needs --file), then run ouro mail import-mbox --agent ${input.agentId} --owner-email <human-email> --source hey --file <mbox-path>. Verify with mail_recent and mail_search.`,
       "validation golden paths before claiming setup works:",
       "1. HEY archive to work object: import the human-provided HEY MBOX and use delegated mail to update a real work object, such as travel plans.",
       "2. Native mail and Screener: send and receive agent-native mail, confirm unknown senders enter Screener, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.",
@@ -879,7 +879,7 @@ function renderRecentArchiveStatus(agentId: string): string[] {
     .flatMap((dir) => listDiscoveredMboxCandidates(dir))
     .sort((left, right) => right.mtimeMs - left.mtimeMs)
     .slice(0, 5)
-  if (candidates.length === 0) return ["- none discovered in browser sandboxes or Downloads"]
+  if (candidates.length === 0) return ["- none discovered in browser sandboxes (.playwright-mcp)"]
   /* v8 ignore start -- branchy convergence helpers (operation + lane key + newestByLane) are exercised end-to-end via mail_status integration tests; leaf branches here are convergence-pass1 internals */
   const operationsByPath = new Map<string, BackgroundOperationRecord>()
   for (const candidate of candidates) {

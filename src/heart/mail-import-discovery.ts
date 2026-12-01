@@ -12,7 +12,7 @@ export interface DiscoveredMboxCandidate {
   path: string
   name: string
   mtimeMs: number
-  originKind: "playwright-sandbox" | "downloads" | "filesystem"
+  originKind: "playwright-sandbox" | "filesystem"
   originLabel: string
 }
 

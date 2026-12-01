@@ -532,11 +532,10 @@ describe("mail import discovery", () => {
       agentName: "slugger",
       repoRoot,
       homeDir: poolHome,
-    })).toEqual(expect.arrayContaining([
+    })).toEqual([
       path.join(repoRoot, ".playwright-mcp"),
       path.join(poolHome, ".playwright-mcp"),
-      path.join(poolHome, ".playwright-mcp"),
-    ]))
+    ])
   })
 
   it("falls back when the identity module does not expose getAgentRepoWorkspacesRoot", async () => {
@@ -555,11 +554,10 @@ describe("mail import discovery", () => {
       agentName: "slugger",
       repoRoot,
       homeDir,
-    })).toEqual(expect.arrayContaining([
+    })).toEqual([
       path.join(repoRoot, ".playwright-mcp"),
       path.join(homeDir, ".playwright-mcp"),
-      path.join(homeDir, ".playwright-mcp"),
-    ]))
+    ])
 
     vi.resetModules()
   })
