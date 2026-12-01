@@ -141,7 +141,7 @@ describe("moveAgentHomeHere", () => {
 
     expect(await move()).toEqual({ ok: true, changed: true, message: "slugger now lives on here-mac (here)" })
     expect(fixture.remoteHome()).toEqual({ machineId: HERE, machineName: "here-mac", since: "2026-10-10T12:00:00.000Z" })
-    expect(git(root, "log", "-1", "--format=%s")).toBe("home: slugger moves to here-mac")
+    expect(git(root, "log", "-1", "--format=%s|%an <%ae>")).toBe("home: slugger moves to here-mac|slugger <test@ouro.bot>")
     expect(git(root, "status", "--porcelain")).toBe("M notes.md\n?? scratch.md")
   })
 
@@ -165,6 +165,25 @@ describe("moveAgentHomeHere", () => {
     git(root, "commit", "-q", "-m", "seed")
     expect((await move()).message).toBe("slugger now lives on here-mac (here); the bundle has no remote, so only this machine sees the change")
     expect(git(root, "log", "-1", "--format=%s")).toBe("home: slugger moves to here-mac")
+  })
+
+  it("commits as the agent's own email when no gitconfig gives the bundle one", async () => {
+    const root = writeBundle(bundlesRoot, "slugger", agentConfig({ sync: { enabled: true, remote: " " } }))
+    git(root, "init", "-q")
+    git(root, "-c", "user.email=test@ouro.bot", "-c", "user.name=test", "add", "agent.json")
+    git(root, "-c", "user.email=test@ouro.bot", "-c", "user.name=test", "commit", "-q", "-m", "seed")
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, nosystem: process.env.GIT_CONFIG_NOSYSTEM }
+    process.env.GIT_CONFIG_GLOBAL = "/dev/null"
+    process.env.GIT_CONFIG_NOSYSTEM = "1"
+    try {
+      expect((await move()).ok).toBe(true)
+    } finally {
+      if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = saved.global
+      if (saved.nosystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+      else process.env.GIT_CONFIG_NOSYSTEM = saved.nosystem
+    }
+    expect(git(root, "log", "-1", "--format=%an <%ae>")).toBe("slugger <slugger@ouro.local>")
   })
 
   it("refuses when agent.json has uncommitted changes", async () => {
