@@ -63,6 +63,12 @@ export function githubTarballName(version: string): string {
   return `ouro.bot-cli-${version}.tgz`
 }
 
+/** The last lines say why npm stopped; the first ones are usually deprecation warnings. */
+function failureTail(text: string): string {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !/^npm warn\b/i.test(line))
+  return (lines.length === 0 ? text.split("\n")[0] : lines.slice(-3).join(" | ")).slice(0, 400)
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -185,7 +191,7 @@ export async function installRelease(
       })
       return source
     } catch (error) {
-      failures.push(`${source}: ${message(error).split("\n")[0]}`)
+      failures.push(`${source}: ${failureTail(message(error))}`)
     }
   }
   throw new Error(`could not install ${version} from any source (${failures.join("; ")})`)

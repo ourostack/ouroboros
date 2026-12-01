@@ -171,6 +171,18 @@ describe("installRelease", () => {
     expect(execFile).toHaveBeenCalledTimes(1)
   })
 
+  it("keeps the end of npm's output, not its leading deprecation warnings", async () => {
+    const execFile = vi.fn().mockRejectedValue(new Error("npm warn deprecated a@1\nnpm warn deprecated b@2\nnpm error code ETIMEDOUT\nnpm error network request failed"))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, "/h", { execFile, githubOnly: false }))
+      .rejects.toThrow("npm-registry: npm error code ETIMEDOUT | npm error network request failed; npmjs: npm error code ETIMEDOUT | npm error network request failed")
+  })
+
+  it("falls back to the first line when npm printed only warnings", async () => {
+    const execFile = vi.fn().mockRejectedValue(new Error("npm warn deprecated a@1\nnpm warn deprecated b@2"))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, "/h", { execFile }))
+      .rejects.toThrow("npm-registry: npm warn deprecated a@1; npmjs: npm warn deprecated a@1")
+  })
+
   it("tries npmjs directly last and reports every failure", async () => {
     const execFile = vi.fn().mockRejectedValue(new Error("E404"))
     await expect(installRelease("0.1.0-alpha.896", { latestVersion: "0.1.0-alpha.896", answers: [] }, "/h", { execFile }))

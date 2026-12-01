@@ -12,6 +12,8 @@ export interface CheckForUpdateResult {
   available: boolean
   latestVersion?: string
   error?: string
+  /** Release sources that did not answer, when the lookup knows. */
+  unanswered?: string[]
 }
 
 export interface StartUpdateCheckerOptions {
