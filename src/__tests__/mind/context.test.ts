@@ -114,6 +114,21 @@ describe("trimMessages", () => {
     expect(result).not.toBe(msgs) // new array
   })
 
+  it("trims once the measured count passes the target, before it reaches the window", async () => {
+    const { trimMessages } = await import("../../mind/context")
+    const msgs: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "old" },
+      { role: "assistant", content: "old answer" },
+      { role: "user", content: "new" },
+    ]
+    // Target is 64,000 (80% of 80,000); 70,000 measured is over it though under the window.
+    const result = trimMessages(msgs, 80000, 20, 70000)
+    expect(result.length).toBeLessThan(msgs.length)
+    expect(result[0].role).toBe("system")
+    expect(trimMessages(msgs, 80000, 20, 64000)).toEqual(msgs)
+  })
+
   it("system prompt (index 0) is always preserved", async () => {
     const { trimMessages } = await import("../../mind/context")
     const msgs: OpenAI.ChatCompletionMessageParam[] = [
