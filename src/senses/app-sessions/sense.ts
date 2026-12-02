@@ -81,14 +81,19 @@ export async function checkWatches(agentRoot: string, deliver: Deliver, now: num
   const afters: Record<string, string> = {}
   const observations: Record<string, { name?: string }> = {}
   let sidebar: Map<string, AppSessionRow> | null = null
+  // Every shepherd run opens a connection to the app, which calls GitHub; with nothing watched there is nothing to read.
+  const active = Object.entries(readWatches(agentRoot)).filter(([, entry]) => entry.until > now)
+  if (active.length === 0) {
+    updateWatches(agentRoot, {}, now)
+    return 0
+  }
   try {
     sidebar = new Map((await sessionRows()).map(row => [row.id, row]))
   } catch (error) {
     emitNervesEvent({ level: "warn", component: "senses", event: "senses.app_sessions_watch_error", message: "current sidebar identity unavailable; replies are historical only", meta: { error: (error as Error).message } })
   }
   let delivered = 0
-  for (const [id, entry] of Object.entries(readWatches(agentRoot))) {
-    if (entry.until <= now) continue
+  for (const [id, entry] of active) {
     try {
       const { after, replies } = await newReplies(id, entry)
       const current = sidebar?.get(id)
