@@ -2919,7 +2919,7 @@ async function handleBlueBubblesNormalizedEvent(
 
         const finalReply = result.messages?.findLast((message) => message.role === "assistant")
         const replyText = typeof finalReply?.content === "string" ? finalReply.content.trim() : ""
-        if (heldNoticeDelivery && replyText.length > 0 && heldNoticeDelivery.includedIn(replyText)) {
+        if (heldNoticeDelivery && replyText.length > 0) {
           heldNoticeDelivery.confirm()
           heldNoticesConfirmed = true
         }
