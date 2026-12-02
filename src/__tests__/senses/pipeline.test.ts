@@ -838,7 +838,7 @@ describe("handleInboundTurn", () => {
     })
 
     // A provider error fails the whole turn, so it never uses up the messages in it: a bare 400 for an oversized prompt
-    // once failed every inner turn for a day and set aside all 362 queued messages, an owner's request among them.
+    // once failed every private-runtime turn for a day and set aside all 362 queued messages, an owner's request among them.
     it.each([
       ["an error the provider did not classify", "unknown"],
       ["a network outage", "network-error"],
