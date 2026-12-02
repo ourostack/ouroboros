@@ -503,7 +503,9 @@ async function takeTimeToSocket(root, workDir, index) {
   }
 }
 
-async function measureIdleDaemon(root, workDir, idleSeconds) {
+async function measureIdleDaemon(root, parentDir, idleSeconds, index) {
+  // A directory per reading, so a later one never sees an earlier one's socket or snapshot file.
+  const workDir = path.join(parentDir, `d${index}`)
   const home = path.join(workDir, "daemon-home")
   fs.mkdirSync(home, { recursive: true })
   const socket = unixSocketPath(workDir)
@@ -528,25 +530,33 @@ async function measureIdleDaemon(root, workDir, idleSeconds) {
   return first
 }
 
-/** An agentless daemon per package root: idle memory once each, time to socket in takes that alternate between the roots. */
+/** Extra idle readings: one reading flipped the ratchet twice with no change to what the daemon loads (+11% RSS, +17% PSS on a lock-file-only PR and on a prompt-text PR). */
+const EXTRA_IDLE_TAKES = 2
+
+/** An agentless daemon per package root: idle memory as the median of several readings, time to socket in takes that alternate between the roots. */
 async function measureDaemon(roots, workDirs, idleSeconds) {
-  const firsts = []
-  for (const side of interleaveOrder(0, roots.length)) firsts[side] = await measureIdleDaemon(roots[side], workDirs[side], idleSeconds)
+  const idles = roots.map(() => [])
+  for (let i = 0; i <= EXTRA_IDLE_TAKES; i += 1) {
+    for (const side of interleaveOrder(i, roots.length)) idles[side].push(await measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
+  }
   // The extra takes start only after every idle daemon is gone, so they never compete with one.
-  const takes = firsts.map((first) => [first.firstMs])
+  const takes = idles.map((readings) => [readings[0].firstMs])
   for (let i = 1; i <= EXTRA_SOCKET_TAKES; i += 1) {
     for (const side of interleaveOrder(i, roots.length)) takes[side].push(await takeTimeToSocket(roots[side], workDirs[side], i))
   }
-  return firsts.map((first, side) => ({
-    readyMs: median(takes[side]),
-    takes: takes[side],
-    processes: first.memory.processes,
-    idleRssKb: first.memory.rssKb,
-    idlePssKb: first.memory.pssKb,
-    idleAnonKb: first.memory.anonKb,
-    modules: first.snapshot?.modules ?? null,
-    topPackages: topPackages(first.snapshot?.byPackage),
-  }))
+  return idles.map((readings, side) => {
+    const first = readings[0]
+    return {
+      readyMs: median(takes[side]),
+      takes: takes[side],
+      processes: first.memory.processes,
+      idleRssKb: median(readings.map((reading) => reading.memory.rssKb)),
+      idlePssKb: median(readings.map((reading) => reading.memory.pssKb)),
+      idleAnonKb: first.memory.anonKb,
+      modules: first.snapshot?.modules ?? null,
+      topPackages: topPackages(first.snapshot?.byPackage),
+    }
+  })
 }
 
 function writeExecutable(file, body) {

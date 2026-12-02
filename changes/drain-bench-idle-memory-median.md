@@ -1,0 +1,1 @@
+- The edge benchmark's agentless-daemon idle RSS and PSS are now the median of three readings per side instead of one, so a single high reading no longer fails the 5% memory ratchet on a change that loads nothing new (#2130).
