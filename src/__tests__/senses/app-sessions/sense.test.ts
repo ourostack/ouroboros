@@ -162,6 +162,13 @@ describe("the watch pass", () => {
     expect(await checkWatches(agentRoot, deliver, NOW)).toBe(0)
   })
 
+  it("starts no shepherd run when nothing is watched", async () => {
+    watchSession(agentRoot, ID, "Babysitter", AFTER, NOW - WATCH_WINDOW_MS - 1)
+    sessions([idle])
+    expect(await checkWatches(agentRoot, vi.fn(async () => undefined), NOW)).toBe(0)
+    expect(calls()).toEqual([])
+  })
+
   it("skips a watch that has run out", async () => {
     watchSession(agentRoot, ID, "Babysitter", AFTER, NOW - WATCH_WINDOW_MS - 1)
     messageLog([assistant("late", "2026-11-10T02:59:50.000Z")])

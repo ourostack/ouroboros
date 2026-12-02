@@ -1,0 +1,1 @@
+- The app-sessions sense no longer starts a shepherd run every 10 seconds when no Copilot app session is being watched. Each run opens a connection to the app, which calls GitHub; with nothing watched that was about 1,000 needless connections an hour.
