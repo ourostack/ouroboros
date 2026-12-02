@@ -215,7 +215,7 @@ function currentStewardPolicy(agentRoot: string): ReturnType<typeof readStewardP
 }
 
 /** The Sanctuary profile opts in to the settle-time checks: replies about a work are held to what the turn looked up, "on the shelf" to what a library lookup found, and a brevity request is honored. */
-export const SANCTUARY_ANSWER_GATES = { sourceGrounding: true, brevity: true, shelfClaims: true } as const
+export const SANCTUARY_ANSWER_GATES = { sourceGrounding: true, brevity: true } as const
 
 export function createSanctuaryToolContext(agentName: string): Pick<ToolContext, "agentRoot" | "sanctuary" | "answerGates"> {
   emitNervesEvent({

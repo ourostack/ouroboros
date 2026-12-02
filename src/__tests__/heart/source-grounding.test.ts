@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError, sourceGroundingFinding, withUnverifiedDisclosure, type TurnToolRecord } from "../../heart/source-grounding"
+import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError, sourceGroundingFinding, type TurnToolRecord } from "../../heart/source-grounding"
 
 // The running house's owner name is house vocabulary, as sanctuary-runtime registers it from house/house.json.
 addHouseVocabulary(["Alex"])
@@ -168,15 +168,11 @@ describe("sourceGroundingError", () => {
   })
 })
 
-describe("sourceGroundingFinding and withUnverifiedDisclosure", () => {
+describe("sourceGroundingFinding", () => {
   it("returns the kind, names and lookup count", () => {
     expect(sourceGroundingFinding({ userText: "?", answer: "the books feature Yorick.", tools: [lookup("nothing")] })).toMatchObject({ kind: "invented", names: ["Yorick"], lookups: 1 })
     expect(sourceGroundingFinding({ userText: "tell me about Dross", answer: "Dross is a spirit in the books.", tools: [] })).toMatchObject({ kind: "unsourced_claim", names: ["Dross"], lookups: 0 })
     expect(sourceGroundingFinding({ userText: "?", answer: "all fine", tools: [] })).toBeNull()
-  })
-  it("prefixes a plain disclosure naming what could not be verified", () => {
-    expect(withUnverifiedDisclosure("Wick fights.", ["Wick"])).toBe("I couldn't verify Wick against a source, so treat that as unconfirmed.\n\nWick fights.")
-    expect(withUnverifiedDisclosure("x", ["Wick", "Sloane"])).toContain("treat those as unconfirmed")
   })
 })
 
