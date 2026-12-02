@@ -1,0 +1,1 @@
+- Test-only: the A2A relayed-chat replay test no longer fails when random base64 in the sealed reply happens to contain "yes"; it now checks that no text part carries the reply and that the sender can open it.

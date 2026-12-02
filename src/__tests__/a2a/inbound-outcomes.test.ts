@@ -7,7 +7,7 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startFakeRelay, type FakeRelay } from "../test-helpers/fake-relay"
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunner, type A2ATurnRunnerInput } from "../../a2a/server"
 import { relaySend } from "../../a2a/relay-client"
-import { sealChatMessage } from "../../a2a/sealed-chat"
+import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { FileA2ATaskStore } from "../../a2a/task-store"
 import * as nervesRuntime from "../../nerves/runtime"
 import type { RelayConfig, RelayConfigStore } from "../../a2a/relay-inbox"
@@ -580,8 +580,19 @@ describe("A2A relayed inbound outcomes", () => {
     const taskDir = path.join(setup.peerBundle.agentRoot, "state", "a2a", "tasks")
     const [task] = fs.readdirSync(taskDir).map((name) => JSON.parse(fs.readFileSync(path.join(taskDir, name), "utf-8")) as A2ATask)
     expect(task?.status.state).toBe("TASK_STATE_COMPLETED")
-    expect(JSON.stringify(task?.status.message)).not.toContain("yes")
+    // The reply is sealed: no text part carries the plaintext, and only the sender can open it. (A substring check on the
+    // serialized envelope fails whenever random base64 happens to contain "yes".)
+    expect(task?.status.message?.parts.filter((part) => part.text !== undefined)).toEqual([])
+    const opened = await openChatMessage({ sodium, self: setup.sender, message: task!.status.message!, senderDid: setup.peer.did, senderEd25519Pub: setup.peer.ed25519Pub })
+    expect(opened).toMatchObject({ ok: true, text: "yes" })
   }, 30_000)
+
+  it("does not mistake base64 that spells the reply for plaintext in a sealed reply", () => {
+    // The nonce from main run 46914362692, which contains "yes" by chance.
+    const sealed = { parts: [{ kind: "data" as const, data: { sealed: { n: "u0P4Xgscyesx38ZHil30xj6asbrYTP8V" } } }] }
+    expect(JSON.stringify(sealed)).toContain("yes")
+    expect(sealed.parts.filter((part) => part.kind !== "data")).toEqual([])
+  })
 
   it("records a pending relayed chat as failed when its sender's friend record is gone", async () => {
     const setup = await relayedPeer("a2a-outcome-chat-unfriended")
