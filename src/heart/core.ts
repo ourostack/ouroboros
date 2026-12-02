@@ -43,7 +43,7 @@ export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundar
   })
 }
 import { trimMessages } from "../mind/context";
-import { estimateTokensForMessages, learnTokenScale, tokenScale } from "../mind/token-estimate";
+import { estimateTokensForMessages, isImageContentPart, learnTokenScale, tokenScale } from "../mind/token-estimate";
 import { withdrawDeferredReturn } from "../mind/pending";
 import {
   applyPromptBudget,
@@ -1494,6 +1494,8 @@ function isContextOverflow(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException).code;
   const msg = err.message || "";
   if (code === "context_length_exceeded") return true;
+  // 413: the request body is too big, which images replayed from earlier turns can do well inside the token window.
+  if ((err as { status?: unknown }).status === 413) return true;
   if (msg.includes("context_length_exceeded")) return true;
   if (msg.includes("context window exceeds limit")) return true;
   return false;
@@ -1517,6 +1519,18 @@ export function dropReplayedReasoning(
     if (!("_thinking_blocks" in record) && !("_reasoning_items" in record)) return message
     const { _thinking_blocks: _thinking, _reasoning_items: _reasoning, ...rest } = record
     return rest as unknown as OpenAI.ChatCompletionMessageParam
+  })
+}
+
+// Images from earlier turns were seen when they arrived; an overflow retry sends a note in their place, not their bytes again.
+export function dropReplayedImages(
+  messages: OpenAI.ChatCompletionMessageParam[],
+  keepFrom: number,
+): OpenAI.ChatCompletionMessageParam[] {
+  return messages.map((message, index) => {
+    if (index >= keepFrom || !Array.isArray(message.content) || !message.content.some((part) => isImageContentPart(part))) return message
+    const content = message.content.map((part) => isImageContentPart(part) ? { type: "text" as const, text: "[an image you saw in an earlier turn, not sent again]" } : part)
+    return { ...message, content } as OpenAI.ChatCompletionMessageParam
   })
 }
 
@@ -2314,6 +2328,7 @@ async function runCountedTurn(
             attemptMessages = requiredMessages.size === 0
               ? trimmed
               : overflowMessages.filter((message) => trimmedMessages.has(message) || requiredMessages.has(message));
+            attemptMessages = dropReplayedImages(attemptMessages, currentTurnStart());
             providerRuntime.resetTurnState(attemptMessages);
             callbacks.onError(new Error("context trimmed, retrying..."), "transient");
             return callProviderTurn()
