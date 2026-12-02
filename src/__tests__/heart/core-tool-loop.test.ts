@@ -3020,6 +3020,18 @@ describe("runAgent tool loop guard", () => {
       expect(result[3]).toBe(current)
     })
 
+    it("replaces only earlier turns' images with a note, leaving text and the current turn's images", async () => {
+      const { dropReplayedImages } = await import("../../heart/core")
+      const image = { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }
+      const text = { role: "user", content: "no images" } as ChatCompletionMessageParam
+      const earlier = { role: "user", content: [{ type: "text", text: "look" }, image] } as ChatCompletionMessageParam
+      const current = { role: "user", content: [image] } as ChatCompletionMessageParam
+      const result = dropReplayedImages([text, earlier, current], 2)
+      expect(result[0]).toBe(text)
+      expect(result[1]).toEqual({ role: "user", content: [{ type: "text", text: "look" }, { type: "text", text: "[an image you saw in an earlier turn, not sent again]" }] })
+      expect(result[2]).toBe(current)
+    })
+
     it.each(["text", "settle"] as const)("keeps %s rejections in one scratch block, consumes each correction, and preserves identical human text", async (kind) => {
       const correction = "Use current evidence."
       const secondCorrection = "Use the newly returned evidence."

@@ -305,6 +305,44 @@ describe("runAgent prompt budget integration", () => {
     expect(payloads[1]).toContain(current)
   })
 
+  it("retries a 413 without the images replayed from earlier turns, keeping the current turn's", async () => {
+    mockLoadAgentConfig.mockReturnValue({
+      name: "testagent",
+      humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      context: { maxTokens: 100000, contextMargin: 20 },
+    })
+    const payloads: OpenAI.ChatCompletionMessageParam[][] = []
+    mockCreate
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        throw Object.assign(new Error("413 Request Entity Too Large"), { status: 413 })
+      })
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        return makeStream(settleChunks("done"))
+      })
+    const image = (data: string) => ({ type: "image_url" as const, image_url: { url: `data:image/png;base64,${data}` } })
+    const current = { role: "user" as const, content: [{ type: "text" as const, text: "and this one?" }, image("CURRENT")] }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "old system" },
+      { role: "user", content: [{ type: "text", text: "look at this" }, image("EARLIER")] },
+      { role: "assistant", content: "a screenshot of a chat" },
+      current,
+    ]
+    const { runAgent } = await import("../../heart/core")
+
+    await runAgent(messages, callbacks(), "bluebubbles", undefined, {
+      skipKeptNotes: true,
+      requiredPromptEvidence: { currentUserMessage: current },
+    })
+
+    expect(payloads).toHaveLength(2)
+    expect(JSON.stringify(payloads[0])).toContain("EARLIER")
+    expect(JSON.stringify(payloads[1])).not.toContain("EARLIER")
+    expect(JSON.stringify(payloads[1])).toContain("CURRENT")
+  })
+
   it("budgets the next request by the tokens the provider measured, not characters alone", async () => {
     mockLoadAgentConfig.mockReturnValue({
       name: "testagent",
