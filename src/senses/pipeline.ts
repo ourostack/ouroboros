@@ -1117,7 +1117,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   let handedOffHeldNotices = false
   let turnActed = false
   let turnThrew = false
-  let turnFailedOnMessages = false
   try { syncConfig = getSyncConfig() } catch { /* config not available */ }
 
   // Wrap the turn body in try/finally so postTurnPush always runs — even on
@@ -1509,9 +1508,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // The turn reached its end: once postTurn has run, its pending messages are handled. A turn that errored, was
   // aborted or was superseded (a provider outage, a shutdown, a newer message) never got to them unless it acted.
   const turnFinished = result.outcome !== "errored" && result.outcome !== "aborted" && result.outcome !== "superseded"
-  // An error the provider did not classify may come from the messages themselves (one too large for the evidence
-  // budget, say), so it counts against them; outages, limits and auth failures do not.
-  turnFailedOnMessages = result.outcome === "errored" && result.errorClassification === "unknown"
   const persistTurn = async (...args: Parameters<InboundTurnInput["postTurn"]>): Promise<void> => {
     await input.postTurn(...args)
     if (turnFinished) {
@@ -1706,9 +1702,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     turnThrew = true
     throw error
   } finally {
-    // Pending messages a turn did not handle go back for the next turn; a throw or an unclassified error counts
-    // against them. After the first tool start the claim holds nothing, so this is a no-op.
-    pendingClaim?.release({ failed: turnThrew || turnFailedOnMessages })
+    // Pending messages a turn did not handle go back for the next turn. Only a throw counts against them: a provider
+    // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
+    // After the first tool start the claim holds nothing, so this is a no-op.
+    pendingClaim?.release({ failed: turnThrew })
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the
     // turn's edits are recorded before the reply goes out; the push runs on
