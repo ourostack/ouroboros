@@ -4275,7 +4275,7 @@ describe("Teams adapter - session persistence", () => {
     parseSlashCommandFn?: any
     dispatchFn?: any
     teamsChannelConfig?: any
-    heldNoticeDelivery?: { confirm: () => void; release: () => void; includedIn: (reply: string) => boolean }
+    heldNoticeDelivery?: { confirm: () => void; release: () => void }
   } = {}) {
     const {
       runAgentFn = vi.fn().mockResolvedValue({ usage: undefined }),
@@ -6773,9 +6773,9 @@ describe("Teams adapter - pipeline integration (U7)", () => {
   describe("held notice settlement", () => {
     const ctx = { signin: vi.fn(), aadObjectId: "aad-user-123", tenantId: "tenant-abc", displayName: "Test User" }
     const reply = "Welcome back. Meanwhile: the sign-ins expired."
-    const run = async (name: string, opts: { emit: () => unknown; includes?: boolean; speak?: boolean }) => {
+    const run = async (name: string, opts: { emit: () => unknown; speak?: boolean }) => {
       vi.resetModules()
-      const held = { confirm: vi.fn(), release: vi.fn(), includedIn: vi.fn().mockReturnValue(opts.includes ?? true) }
+      const held = { confirm: vi.fn(), release: vi.fn() }
       const replying = vi.fn().mockImplementation(async (msgs: any[], cb: any) => {
         if (opts.speak !== false) {
           cb.onTextChunk(reply)
@@ -6789,14 +6789,13 @@ describe("Teams adapter - pipeline integration (U7)", () => {
       return held
     }
 
-    it("confirms the notices when every reply chunk was acknowledged and covers them", async () => {
+    it("confirms the notices when every reply chunk was acknowledged", async () => {
       const held = await run("conv-held-acked", { emit: () => Promise.resolve() })
       expect(held.confirm).toHaveBeenCalledTimes(1)
       expect(held.release).not.toHaveBeenCalled()
     })
 
     it.each([
-      ["the reply does not cover them", "conv-held-uncovered", { emit: () => Promise.resolve(), includes: false }],
       ["the chunk is not acknowledged", "conv-held-unacked", { emit: () => undefined }],
       ["the chunk is rejected", "conv-held-failed", { emit: () => Promise.reject(new Error("403")) }],
       ["the reply is silent", "conv-held-silent", { emit: () => Promise.resolve(), speak: false }],

@@ -1347,14 +1347,14 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
     }
 
     // Flush any remaining accumulated text at end of turn. The held notices are settled only once this reached the
-    // person with a reply that the transport acknowledged and that covers them; anything less puts them back.
+    // person with a reply that the transport acknowledged; anything less puts them back.
     let delivered = false
     try {
       await callbacks.flush()
       const finalReply = result.messages?.findLast((message) => message.role === "assistant")
       const replyText = typeof finalReply?.content === "string" ? finalReply.content.trim() : ""
       delivered = callbacks.deliveryState() === "confirmed" && result.turnOutcome !== "superseded"
-        && replyText.length > 0 && (result.heldNoticeDelivery?.includedIn(replyText) ?? true)
+        && replyText.length > 0
     } finally {
       if (delivered) result.heldNoticeDelivery?.confirm()
       else result.heldNoticeDelivery?.release()
