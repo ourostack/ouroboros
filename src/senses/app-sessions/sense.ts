@@ -83,7 +83,10 @@ export async function checkWatches(agentRoot: string, deliver: Deliver, now: num
   let sidebar: Map<string, AppSessionRow> | null = null
   // Every shepherd run opens a connection to the app, which calls GitHub; with nothing watched there is nothing to read.
   const active = Object.entries(readWatches(agentRoot)).filter(([, entry]) => entry.until > now)
-  if (active.length === 0) return 0
+  if (active.length === 0) {
+    updateWatches(agentRoot, {}, now)
+    return 0
+  }
   try {
     sidebar = new Map((await sessionRows()).map(row => [row.id, row]))
   } catch (error) {

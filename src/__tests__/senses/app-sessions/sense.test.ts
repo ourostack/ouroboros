@@ -167,6 +167,7 @@ describe("the watch pass", () => {
     sessions([idle])
     expect(await checkWatches(agentRoot, vi.fn(async () => undefined), NOW)).toBe(0)
     expect(calls()).toEqual([])
+    expect(readWatches(agentRoot)).toEqual({})
   })
 
   it("skips a watch that has run out", async () => {
