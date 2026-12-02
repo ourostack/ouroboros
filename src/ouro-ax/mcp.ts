@@ -4,7 +4,7 @@ export type { McpCall, McpCallResult, McpOptions, McpTool };
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { checkInput, checkOwner, invocation, type Cli, type CommandDef, type Input } from "./ax-command.ts";
+import { checkInput, checkOwner, checkSwitch, invocation, type Cli, type CommandDef, type Input } from "./ax-command.ts";
 import { DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, effectAnnotations } from "./effects.ts";
 import { didYouMean, errorJson, errorLine, isAxError, type AxError, type AxErrorShape } from "./problem.ts";
 import { commandManifest } from "./help.ts";
@@ -148,6 +148,7 @@ function createMcpHandler(options: McpOptions): (message: unknown) => Promise<Re
       result = await inTurn(async () => {
         if (turn.cancelled) return null;
         await checkOwner(cli, cmd, input, callContext());
+        await checkSwitch(cli, cmd, callContext());
         return call(cmd, input);
       });
     } catch (e) {

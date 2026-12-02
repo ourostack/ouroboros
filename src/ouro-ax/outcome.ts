@@ -4,7 +4,7 @@ export type { AxRef, NextStep, Outcome, OutcomeExits, OutcomeFields, OutcomeHuma
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { ONLY_YOU, type Audience, type Effect } from "./effects.ts";
+import { AGENT_KINDS, agentKindWords, ONLY_YOU, type AgentKind, type Audience, type Effect } from "./effects.ts";
 import { preciseFailureProblem } from "./precise-copy.ts";
 import { errorLine, errorMessage, type AxErrorBody, type AxErrorShape } from "./problem.ts";
 import type { ExitTable } from "./exit-codes.ts";
@@ -57,12 +57,18 @@ interface Postcondition {
   how: string;
 }
 
-/** A durable record of the request: the id that finds it again, when, by whom and why. */
+/**
+ * A durable record of the request: the id that finds it again, when, by whom and why. `kind` says how the agent acted:
+ * as the person, or with its own identity, so a reader knows whose name others see.
+ *
+ * @claim "how the agent acted" registry/ouro/ax/outcome.test.mts verify:testExists(registry/ouro/ax/outcome.test.mts::a receipt's agent kind is checked, and the text says how the agent acted)
+ */
 interface Receipt {
   id: string;
   at: string;
   by: string;
   why: string | null;
+  kind?: AgentKind;
 }
 
 /** One next valid action: an exact command an agent can run, and why it would. */
@@ -214,6 +220,7 @@ function validateOutcome(v: unknown): Validation {
   const r: unknown = v.receipt;
   const rOk = r === null || (isRecord(r) && isText(r["id"]) && isText(r["at"]) && isText(r["by"]) && (r["why"] === null || typeof r["why"] === "string"));
   if (!rOk) errors.push("receipt needs id, at, by and why (or null)");
+  else if (isRecord(r) && r["kind"] !== undefined && !(AGENT_KINDS as readonly unknown[]).includes(r["kind"])) errors.push(`receipt.kind is ${AGENT_KINDS.map((k) => `"${k}"`).join(" or ")}`);
   const why = rOk && r !== null ? r["why"] : null;
   const hasReceipt = rOk && r !== null;
   const hasNext = Array.isArray(v.next) && v.next.length > 0;
@@ -268,8 +275,8 @@ function outcomeExit(o: Outcome, exits: ExitTable, names: OutcomeExits = DEFAULT
 }
 
 /**
- * The outcome as text for a person: the summary, what was checked (or why it is not checked yet), what only the person
- * can do, then the next steps.
+ * The outcome as text for a person: the summary, what was checked (or why it is not checked yet), the receipt (with who
+ * else sees an effect other people see), what only the person can do, then the next steps.
  * A refusal or failure with an error is the one error line, as every Ouro AX error is.
  *
  * @claim "as every Ouro AX error is" registry/ouro/ax/outcome.test.mts verify:testExists(registry/ouro/ax/outcome.test.mts::outcomeText: the summary, the check, the receipt, the person's step and the next steps; a refusal is its error line)
@@ -280,7 +287,10 @@ function outcomeText(o: Outcome, tool: string): string {
   const how = o.postcondition.how.replace(/[.\s]+$/, "");
   if (o.postcondition.checked && o.postcondition.holds !== null) lines.push(`Checked: ${how}${o.postcondition.holds === false ? " (it does not hold)" : ""}.`);
   else if (how !== "not checked") lines.push(`Not checked yet: ${how}.`);
-  if (o.receipt) lines.push(`Receipt: ${o.receipt.id}`);
+  if (o.receipt) {
+    const notes = [o.receipt.kind ? `${o.receipt.by} ${agentKindWords(o.receipt.kind)}` : "", o.effect === "others" && !o.audience.only ? `seen by ${o.audience.who.replace(/[.\s]+$/, "")}` : ""].filter(Boolean);
+    lines.push(`Receipt: ${o.receipt.id}${notes.length ? ` (${notes.join("; ")})` : ""}`);
+  }
   if (o.human) lines.push(`Needs the person: ${o.human.reason.replace(/[.\s]+$/, "")}. Then: ${o.human.resume.command}`);
   for (const n of o.next) lines.push(`Next: ${n.command}  (${n.why})`);
   return lines.join("\n");

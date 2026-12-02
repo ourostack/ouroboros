@@ -1,5 +1,5 @@
-export { audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER };
-export type { Audience, Effect, EffectHeadings };
+export { AGENT_KINDS, agentKindWords, audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER };
+export type { AgentKind, Audience, Effect, EffectHeadings };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
@@ -32,6 +32,19 @@ const WHY_PLACEHOLDER = "<who asked you, and what they said>";
 
 /** The flag that previews an "others" command's effect and audience without acting. */
 const DRY_RUN_FLAG = "dry-run";
+
+/**
+ * What kind of agent acts: `as-person` works as the person, so others see the person's name (with a label at most);
+ * `own-identity` is a colleague with its own account, so others see it as itself. A tool declares its agents' kinds with
+ * `defineCli({ agents })`, and a receipt says which one acted.
+ */
+const AGENT_KINDS = Object.freeze(["as-person", "own-identity"] as const);
+type AgentKind = (typeof AGENT_KINDS)[number];
+
+/** A kind in words a person reads: "works as the person" or "has its own identity". */
+function agentKindWords(kind: AgentKind): string {
+  return kind === "as-person" ? "works as the person" : "has its own identity";
+}
 
 /** MCP tool annotations for an effect, as [the MCP specification](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) defines them. */
 function effectAnnotations(effect: Effect, readOnly: boolean): { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean } {
