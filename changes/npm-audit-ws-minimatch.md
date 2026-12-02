@@ -1,0 +1,1 @@
+- Dependency security fixes: ws 8.23.1 (a memory-exhaustion denial of service through automatic pong replies), cross-spawn 7.1.2 and minimatch 11.0.10, with eslint and typescript-eslint moved to their patched minor releases.
