@@ -54,8 +54,9 @@ describe("daemon runtime logging", () => {
     expect(fs.existsSync(path.join(tmpRoot, "AgentBundles"))).toBe(false)
   })
 
-  async function configureForArgvAgent(agent: string, home: string, bundleExists: boolean) {
-    if (bundleExists) fs.mkdirSync(path.join(home, "AgentBundles", `${agent}.ouro`), { recursive: true })
+  async function configureForArgvAgent(agent: string, home: string, bundle: "none" | "folder only" | "agent") {
+    if (bundle !== "none") fs.mkdirSync(path.join(home, "AgentBundles", `${agent}.ouro`), { recursive: true })
+    if (bundle === "agent") fs.writeFileSync(path.join(home, "AgentBundles", `${agent}.ouro`, "agent.json"), "{}\n")
     vi.resetModules()
     vi.doMock("../../../heart/identity", async () => {
       const actual = await vi.importActual<typeof import("../../../heart/identity")>("../../../heart/identity")
@@ -70,15 +71,23 @@ describe("daemon runtime logging", () => {
 
   it("does not create a bundle for an --agent that names none", async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-missing-agent-logging-"))
-    await configureForArgvAgent("hook-standin", tmpRoot, false)
+    await configureForArgvAgent("hook-standin", tmpRoot, "none")
     const file = path.join(tmpRoot, ".ouro-cli", "daemon", "logs", "ouro.ndjson")
     expect(await waitForLogContent(file, "daemon.argv_agent_logging_test")).toContain("daemon.argv_agent_logging_test")
     expect(fs.existsSync(path.join(tmpRoot, "AgentBundles", "hook-standin.ouro"))).toBe(false)
   })
 
+  it("logs to the machine, not into a folder without agent.json, for an agent that lives on another machine", async () => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-stub-agent-logging-"))
+    await configureForArgvAgent("elsewhere", tmpRoot, "folder only")
+    const file = path.join(tmpRoot, ".ouro-cli", "daemon", "logs", "ouro.ndjson")
+    expect(await waitForLogContent(file, "daemon.argv_agent_logging_test")).toContain("daemon.argv_agent_logging_test")
+    expect(fs.readdirSync(path.join(tmpRoot, "AgentBundles", "elsewhere.ouro"))).toEqual([])
+  })
+
   it("still logs into the bundle of an --agent that exists", async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-real-agent-logging-"))
-    await configureForArgvAgent("real", tmpRoot, true)
+    await configureForArgvAgent("real", tmpRoot, "agent")
     const file = path.join(tmpRoot, "AgentBundles", "real.ouro", "state", "daemon", "logs", "ouro.ndjson")
     expect(await waitForLogContent(file, "daemon.argv_agent_logging_test")).toContain("daemon.argv_agent_logging_test")
   })
