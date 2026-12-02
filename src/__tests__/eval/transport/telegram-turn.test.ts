@@ -161,12 +161,12 @@ describe("runTelegramTurn", () => {
     expect(result.finalReply).toMatch(/\w/)
   }, 60_000)
 
-  it("holds a settle to the production answer checks: an unbacked shelf claim is sent back", async () => {
+  it("holds a settle to the production answer checks: a cast named from memory is sent back", async () => {
     const seen: ProviderTurnRequest[] = []
     const result = await runTelegramTurn({
-      agentRoot, prefix: [], userText: "Please put the almanac on my shelf.",
+      agentRoot, prefix: [], userText: "Who is in the cast of the new almanac film?",
       providerRuntime: scriptedRuntime([
-        { name: "settle", arguments: { answer: "The Harbour Almanac is on the shelf now.", intent: "complete" } },
+        { name: "settle", arguments: { answer: "The film has Philomena, Magma and Bunty in the cast.", intent: "complete" } },
         { name: "settle", arguments: { answer: "I haven't looked yet.", intent: "complete" } },
       ], seen),
     })

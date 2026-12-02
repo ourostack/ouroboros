@@ -1571,6 +1571,8 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
   if (relationshipScoped) {
     const authorizedPsyche = (options.relationshipProfileId?.startsWith("sanctuary-") === true || context?.friend?.capabilityProfileId?.startsWith("sanctuary-") === true)
       && options.relationshipContextScopes!.some((scope) => scope === "household.status" || scope === "household.policy" || scope === "household.private")
+    // The owner may ask which model is answering; other relationships never learn the provider.
+    const ownerScoped = authorizedPsyche && options.relationshipContextScopes!.includes("household.private")
     const result: SystemPrompt = {
       stable: [
         "# who i am",
@@ -1583,6 +1585,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         relationshipFriendContextSection(context),
         trustContextSection(context),
         SPEECH_TRANSCRIPT_GUIDANCE,
+        ownerScoped ? providerSection(channel) : "",
         productSection(),
         "# my tools",
         toolsSection(options),

@@ -4,8 +4,7 @@ import {
 } from "./config";
 import { loadAgentConfig } from "./identity";
 import { learnContextWindow } from "./model-limits";
-import { sourceGroundingFinding, withUnverifiedDisclosure, type TurnToolRecord } from "./source-grounding";
-import { shelfClaimError, withShelfDisclosure } from "./shelf-claims";
+import { sourceGroundingFinding, type TurnToolRecord } from "./source-grounding";
 import { briefStyleRequested, briefStyleViolation, savedCommunicationPreference } from "./reply-style";
 import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDoors, namesLoadedInHistory, partitionCatalog, recordFindTools, searchCatalog } from "../repertoire/tool-catalog";
 import { findToolsSkillNote } from "../repertoire/skill-search";
@@ -1112,7 +1111,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
 }
 
 const ANSWER_GATE_MAX_REJECTIONS = 2
-/** Brevity and shelf claims are retried once; after that the reply goes out (an unbacked shelf claim with a disclosure), because a real draft beats another lap. */
+/** Brevity is retried once; after that the reply goes out as written, because a real draft beats another lap. */
 const ANSWER_STYLE_MAX_RETRIES = 1
 
 function privateGateNote(reason: string): string {
@@ -1893,7 +1892,7 @@ async function runCountedTurn(
   const turnToolRecords: TurnToolRecord[] = [];
   // The engine pushes its own user messages mid-turn (steering, retry nudges); the person's turn ends where this one began.
   const turnStartLength = messages.length;
-  let groundingRejections = 0; let brevityRejections = 0; let shelfRejections = 0;
+  let groundingRejections = 0; let brevityRejections = 0;
   let lastRealDraft: string | null = null;
   const privateReturnHeldTokens = new Set<string>();
   // Once-per-turn flag for the fresh-work rest gate. Without this, an agent
@@ -1970,54 +1969,32 @@ async function runCountedTurn(
   // A rejected reply never reaches the person, and neither does the runtime's note about it: the retry gets the reason as a private
   // note, and a retry that only talks about that note is replaced by the last real draft (2026-10-11: "got it. dummy bad, no markdown,
   // no question at the end. just plain answer, cap it." went to Sam).
-  // `replacement` is the text to deliver instead of the answer, with any disclosure already applied; null delivers the answer as is.
+  // The runtime never writes into the reply itself: a draft that still fails once its retries are spent goes out as the agent wrote it
+  // (2026-12-01: prefixed lines like "I haven't checked the library for that yet" reached Ari, and the Butler had to call them nonsense).
+  // `replacement` is the text to deliver instead of the answer; null delivers the answer as is.
   const answerGateVerdict = (answer: string, intent?: string): { error: string | null; replacement: string | null } => {
     if (lastRealDraft !== null && GATE_NOTE_ECHO.test(answer)) {
       emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_echo_replaced", message: "a retry talked about the runtime's note instead of answering; delivering the last real draft", meta: { length: answer.length } })
-      return { error: null, replacement: disclosed(lastRealDraft, answerGateCheck(lastRealDraft, intent, true)) }
+      return { error: null, replacement: lastRealDraft }
     }
-    const verdict = answerGateCheck(answer, intent, false)
-    if (verdict.error) {
-      lastRealDraft = answer
-      return { error: privateGateNote(verdict.error), replacement: null }
-    }
-    const delivered = disclosed(answer, verdict)
-    return { error: null, replacement: delivered === answer ? null : delivered }
+    const error = answerGateCheck(answer, intent)
+    if (error) lastRealDraft = answer
+    return { error: error ? privateGateNote(error) : null, replacement: null }
   }
-  const disclosed = (answer: string, verdict: { unverifiedNames: readonly string[] | null; shelfUnverified: boolean }): string => {
-    const shelfChecked = verdict.shelfUnverified ? withShelfDisclosure(answer, turnToolRecords) : answer
-    return verdict.unverifiedNames ? withUnverifiedDisclosure(shelfChecked, verdict.unverifiedNames) : shelfChecked
-  }
-  // `final` grades a draft that is going out regardless: nothing is rejected, and what would have been is disclosed instead.
-  const answerGateCheck = (answer: string, intent: string | undefined, final: boolean): { error: string | null; unverifiedNames: readonly string[] | null; shelfUnverified: boolean } => {
+  const answerGateCheck = (answer: string, intent: string | undefined): string | null => {
     const gates = options?.requiredToolCalls ? undefined : options?.toolContext?.answerGates
-    const retriesLeft = !final && providerIterations < stepBudget - 1
+    const retriesLeft = providerIterations < stepBudget - 1
     let groundingError: string | null = null
-    let unverifiedNames: readonly string[] | null = null
-    const grounding = gates?.sourceGrounding ? sourceGroundingFinding({ answer, userText: userTexts(messages).join("\n"), latestUserText: latestUserMessageText(messages.slice(0, turnStartLength)), knownText: priorTurnsText(messages.slice(0, turnStartLength)), tools: turnToolRecords }) : null
+    const grounding = gates?.sourceGrounding && groundingRejections < ANSWER_GATE_MAX_REJECTIONS && retriesLeft
+      ? sourceGroundingFinding({ answer, userText: userTexts(messages).join("\n"), latestUserText: latestUserMessageText(messages.slice(0, turnStartLength)), knownText: priorTurnsText(messages.slice(0, turnStartLength)), tools: turnToolRecords })
+      : null
     if (grounding) {
-      if (groundingRejections < ANSWER_GATE_MAX_REJECTIONS && retriesLeft) {
-        groundingRejections += 1
-        groundingError = grounding.message
-        emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_rejected", message: "answer named things from a work that the turn did not look up; sending the model back", meta: { gate: "source_grounding", rejection: groundingRejections, cap: ANSWER_GATE_MAX_REJECTIONS, lookupsRun: grounding.lookups } })
-      } else {
-        unverifiedNames = grounding.names
-        emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_disclosed", message: "unsourced names survived the retries; delivering with a disclosure", meta: { gate: "source_grounding", names: grounding.names.length } })
-      }
-    }
-    let shelfError: string | null = null
-    let shelfUnverified = false
-    const shelfFinding = !groundingError && gates?.shelfClaims ? shelfClaimError(answer, turnToolRecords) : null
-    if (shelfFinding && shelfRejections < ANSWER_STYLE_MAX_RETRIES && retriesLeft) {
-      shelfRejections += 1
-      shelfError = shelfFinding
-      emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_rejected", message: "answer said something is on the shelf that no lookup this turn found there; sending the model back", meta: { gate: "shelf_claims", rejection: shelfRejections, cap: ANSWER_STYLE_MAX_RETRIES } })
-    } else if (shelfFinding) {
-      shelfUnverified = true
-      emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_disclosed", message: "an unbacked shelf claim survived the retry; delivering with a disclosure", meta: { gate: "shelf_claims" } })
+      groundingRejections += 1
+      groundingError = grounding.message
+      emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_rejected", message: "answer named things from a work that the turn did not look up; sending the model back", meta: { gate: "source_grounding", rejection: groundingRejections, cap: ANSWER_GATE_MAX_REJECTIONS, lookupsRun: grounding.lookups } })
     }
     let brevityError: string | null = null
-    if (!groundingError && !shelfError && gates?.brevity && !options?.toolContext?.context?.isGroupChat && brevityRejections < ANSWER_STYLE_MAX_RETRIES && retriesLeft
+    if (!groundingError && gates?.brevity && !options?.toolContext?.context?.isGroupChat && brevityRejections < ANSWER_STYLE_MAX_RETRIES && retriesLeft
       && briefStyleRequested(userTexts(messages), savedCommunicationPreference(options?.toolContext?.context?.friend))) {
       brevityError = briefStyleViolation(answer, intent)
       if (brevityError) {
@@ -2025,7 +2002,7 @@ async function runCountedTurn(
         emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_gate_rejected", message: "answer broke the person's brevity request; sending the model back", meta: { gate: "brevity", rejection: brevityRejections, cap: ANSWER_STYLE_MAX_RETRIES } })
       }
     }
-    return { error: groundingError ?? shelfError ?? brevityError, unverifiedNames, shelfUnverified }
+    return groundingError ?? brevityError
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()

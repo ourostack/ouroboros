@@ -4011,7 +4011,6 @@ describe("settle answer gates (opt-in per agent)", () => {
   const settleCall = (id: string, answer: string, intent = "complete") => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "settle", arguments: JSON.stringify({ answer, intent }) } }])])
   const INVENTED = "the show has Philomena, Magma and Bunty. same energy."
   const GROUNDED = "the books have Mensah and Gurathin. same energy."
-  const DISCLOSED = "I couldn't verify Philomena, Magma, Bunty against a source, so treat those as unconfirmed.\n\n" + INVENTED
   const searchTool = [{ type: "function", function: { name: "web_search", description: "search", parameters: { type: "object", properties: { query: { type: "string" } } } } }]
   const GATES = { sourceGrounding: true, brevity: true }
   const searchCall = (id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "web_search", arguments: JSON.stringify({ query: id }) } }])])
@@ -4039,29 +4038,22 @@ describe("settle answer gates (opt-in per agent)", () => {
       expect(visible.join("")).toBe(GROUNDED)
     })
 
-    it("rejects at most twice, then delivers the answer with a plain disclosure instead of the names as fact", async () => {
+    // 2026-12-01: runtime-written prefixes reached Ari as the Butler's words, and it had to call them nonsense.
+    it("rejects at most twice, then delivers the agent's own answer once, with nothing written into it", async () => {
       for (const id of ["a", "b", "c"]) mockCreate.mockReturnValueOnce(settleCall(id, INVENTED))
       const { result, visible } = await run({ gates: GATES })
       expect(result.outcome).toBe("settled")
       expect(mockCreate).toHaveBeenCalledTimes(3)
-      expect(visible.join("")).toBe(DISCLOSED)
+      expect(visible.join("")).toBe(INVENTED)
     })
 
-    it("clears text that was already streamed before it adds the disclosure", async () => {
-      for (const id of ["a", "b", "c"]) mockCreate.mockReturnValueOnce(settleCall(id, INVENTED))
-      const { result, visible } = await run({ gates: GATES })
-      expect(result.outcome).toBe("settled")
-      expect(visible.join("")).toContain("I couldn't verify")
-      expect(visible.join("").match(/Philomena/g)).toHaveLength(2)
-    })
-
-    it("never spends the last provider iteration on the retry, and discloses instead", async () => {
+    it("never spends the last provider iteration on the retry", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 0; i < MAX_PROVIDER_ITERATIONS - 2; i++) mockCreate.mockReturnValueOnce(searchCall(`look_${i}`))
       mockCreate.mockReturnValueOnce(settleCall("late", INVENTED))
       const { result, visible } = await run({ execTool: vi.fn(async () => "nothing useful"), gates: GATES })
       expect(result.outcome).toBe("settled")
-      expect(visible.at(-1)).toBe(DISCLOSED)
+      expect(visible.at(-1)).toBe(INVENTED)
     })
 
     it("treats names from earlier turns as known and arms the name rule from the latest message only", async () => {
@@ -4084,7 +4076,7 @@ describe("settle answer gates (opt-in per agent)", () => {
       const { result, visible } = await run({ gates: GATES, user: ["who is in the cast?"] })
       expect(result.outcome).toBe("settled")
       expect(mockCreate).toHaveBeenCalledTimes(3)
-      expect(visible.join("")).toContain("I couldn't verify bharadwaj")
+      expect(visible.join("")).toBe("**bharadwaj** — the reaper.")
     })
 
     // alpha.886 replay (session 9918e561): the model answered in plain text, no settle call, and the invented cast went out unchecked.
@@ -4100,11 +4092,11 @@ describe("settle answer gates (opt-in per agent)", () => {
       expect(visible.join("")).toBe(GROUNDED)
     })
 
-    it("discloses a plain-text reply that keeps naming unsourced things after the retries", async () => {
+    it("delivers a plain-text reply as written once the retries are spent", async () => {
       for (let i = 0; i < 3; i++) mockCreate.mockReturnValueOnce(makeStream([makeChunk(INVENTED)]))
       const { visible } = await run({ gates: GATES })
       expect(mockCreate).toHaveBeenCalledTimes(3)
-      expect(visible.join("")).toBe(DISCLOSED)
+      expect(visible.join("")).toBe(INVENTED)
     })
 
     it("holds a plain-text reply to an earlier brevity request", async () => {
@@ -4252,45 +4244,6 @@ describe("settle answer gates (opt-in per agent)", () => {
       mockCreate.mockReturnValueOnce(settleCall("d", "short."))
       const { visible } = await run({ gates: GATES, user: ["be brief", "name the murderbot characters"] })
       expect(visible.join("")).toBe("short.")
-    })
-  })
-
-  describe("shelf claims", () => {
-    const SHELF = { shelfClaims: true }
-    const mediaTool = [{ type: "function", function: { name: "media_search", description: "search", parameters: { type: "object", properties: { query: { type: "string" } } } } }]
-    const mediaCall = (id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "media_search", arguments: JSON.stringify({ query: "baywatch" }) } }])])
-    const found = JSON.stringify({ matched: 1, items: [{ title: "Baywatch", on_shelf: true }] })
-    const user = ["more"]
-
-    it("sends a shelf claim with no lookup back once, then delivers the plain answer", async () => {
-      mockCreate.mockReturnValueOnce(settleCall("claim", "the fall guy, bullet train. all on the shelf."))
-      mockCreate.mockReturnValueOnce(settleCall("plain", "the fall guy or bullet train. I can check if we have them."))
-      const { visible } = await run({ gates: SHELF, user })
-      expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("no library lookup this turn found what you named")
-      expect(visible.join("")).toBe("the fall guy or bullet train. I can check if we have them.")
-    })
-
-    it("passes a shelf claim for a title this turn found on the shelf", async () => {
-      mockCreate.mockReturnValueOnce(mediaCall("ms"))
-      mockCreate.mockReturnValueOnce(settleCall("ok", "baywatch (2017) is on the shelf."))
-      const { visible } = await run({ gates: SHELF, user, execTool: vi.fn(async () => found), extra: { tools: mediaTool } })
-      expect(mockCreate).toHaveBeenCalledTimes(2)
-      expect(visible.join("")).toBe("baywatch (2017) is on the shelf.")
-    })
-
-    const UNCHECKED = "I haven't checked the library for that yet, so I can't promise it's on the shelf.\n\nall on the shelf."
-    it("retries once only, then delivers the claim with a disclosure", async () => {
-      for (const id of ["a", "b"]) mockCreate.mockReturnValueOnce(settleCall(id, "all on the shelf."))
-      const { visible } = await run({ gates: SHELF, user })
-      expect(mockCreate).toHaveBeenCalledTimes(2)
-      expect(visible.join("")).toBe(UNCHECKED)
-    })
-
-    it("replaces a retry that answers the note with the last draft, disclosed", async () => {
-      mockCreate.mockReturnValueOnce(settleCall("a", "all on the shelf."))
-      mockCreate.mockReturnValueOnce(settleCall("b", "noted, the private note says not to claim the shelf."))
-      const { visible } = await run({ gates: SHELF, user })
-      expect(visible.join("")).toBe(UNCHECKED)
     })
   })
 })

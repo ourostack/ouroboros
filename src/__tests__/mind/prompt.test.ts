@@ -639,6 +639,15 @@ describe("buildSystem", () => {
       expect(result).toContain("## my standing rules\nnever do X\n\n# my tools")
     })
 
+    // 2026-12-01: asked "what model are you on?", the Butler could only guess from an old fallback notice in its history.
+    it("names the provider and model to the owner only in the relationship-scoped prompt", async () => {
+      withProduct("")
+      const { buildSystem, flattenSystemPrompt } = await load()
+      const owner = flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.private"], relationshipProfileId: "sanctuary-owner" }, scopedContext))
+      expect(owner).toMatch(/## my provider\n\S/)
+      expect(flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.status"], relationshipProfileId: "sanctuary-household" }, scopedContext))).not.toContain("## my provider")
+    })
+
     it("has no section when there is no PRODUCT.md", async () => {
       withProduct("")
       const { buildSystem, flattenSystemPrompt } = await load()

@@ -299,8 +299,3 @@ export function sourceGroundingFinding(input: { answer: string; userText: string
 export function sourceGroundingError(input: { answer: string; userText: string; tools: readonly TurnToolRecord[] }): string | null {
   return sourceGroundingFinding(input)?.message ?? null
 }
-
-/** When the model keeps naming unsourced things after the retries are spent, say so rather than deliver them as fact. */
-export function withUnverifiedDisclosure(answer: string, names: readonly string[]): string {
-  return `I couldn't verify ${names.join(", ")} against a source, so treat ${names.length === 1 ? "that" : "those"} as unconfirmed.\n\n${answer}`
-}
