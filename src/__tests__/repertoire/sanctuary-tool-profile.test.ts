@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import { resetIdentity, setAgentName } from "../../heart/identity"
-import { approvalPolicyForToolName, execTool, getToolsForChannel, resolveToolDefinition } from "../../repertoire/tools"
+import { approvalPolicyForToolName, execTool, getToolsForChannel, resolveToolDefinition, selectToolsForChannel } from "../../repertoire/tools"
 import { baseToolDefinitions } from "../../repertoire/tools-base"
 import { SANCTUARY_OWNER_ADDITIONS } from "../fixtures/sanctuary-containment"
 import { useButlerProduct } from "../test-helpers/butler-product"
@@ -30,7 +30,7 @@ const CHAT_TOOLS = ["react", "set_reply_target"]
 const FILE_TOOLS = ["send_file"]
 // Added to the owner in v19 with the home tools; the agent peer gets fetch_url alone.
 const OWNER_ONLY_HOME_TOOLS = ["ls", "note", "diary_write"]
-// Owner v24 and agent peer v14: the prompt lists the owner's skills and says to load them with load_skill, so the owner has it. It reads
+// Owner v24 and agent peer v14 (observe, the silent end to a reaction turn, joined the owner, household and agent peer in v25, v9 and v15): the prompt lists the owner's skills and says to load them with load_skill, so the owner has it. It reads
 // skill markdown the owner could already read with read_file.
 const SKILL_TOOLS = ["load_skill"]
 const withoutMediaMcp = (names: string[]) => names.filter((name) => !SANCTUARY_MEDIA_MCP_TOOLS.includes(name as typeof SANCTUARY_MEDIA_MCP_TOOLS[number]))
@@ -42,23 +42,23 @@ describe("Sanctuary active tool profile", () => {
     const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
     const owner = packaged.profiles["sanctuary-owner"]
     const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
-    expect(owner.version).toBe(24)
-    expect(owner.toolNames).toHaveLength(83)
-    expect(new Set(owner.toolNames).size).toBe(83)
+    expect(owner.version).toBe(25)
+    expect(owner.toolNames).toHaveLength(84)
+    expect(new Set(owner.toolNames).size).toBe(84)
     expect(owner.toolNames).toEqual(expect.arrayContaining(SKILL_TOOLS))
     expect(owner.toolNames).toEqual(expect.arrayContaining([...CHAT_TOOLS, ...FILE_TOOLS]))
     expect(owner.toolNames).toEqual(expect.arrayContaining([...HOUSE_CARE_TOOLS, ...SYNC_TOOLS]))
     expect(owner.toolNames).toContain("sanctuary_host_execute")
     expect(owner.toolNames).toEqual(expect.arrayContaining(SANCTUARY_OWNER_ADDITIONS))
     expect(owner.toolNames).toEqual(expect.arrayContaining([...SANCTUARY_MEDIA_MCP_TOOLS]))
-    expect(digest({ ...owner, version: 7, toolNames: withoutMediaMcp(owner.toolNames).filter((name: string) => name !== "sanctuary_host_execute" && name !== "report_failure" && !HOUSE_CARE_TOOLS.includes(name) && !SYNC_TOOLS.includes(name) && !SANCTUARY_OWNER_ADDITIONS.includes(name) && !CHAT_TOOLS.includes(name) && !FILE_TOOLS.includes(name) && !SKILL_TOOLS.includes(name)) })).toBe("19b06666b7f087ceddecc5c0721d4497fdabcb06b3bfee614092f9966bb3f8df")
+    expect(digest({ ...owner, version: 7, toolNames: withoutMediaMcp(owner.toolNames).filter((name: string) => name !== "sanctuary_host_execute" && name !== "report_failure" && name !== "observe" && !HOUSE_CARE_TOOLS.includes(name) && !SYNC_TOOLS.includes(name) && !SANCTUARY_OWNER_ADDITIONS.includes(name) && !CHAT_TOOLS.includes(name) && !FILE_TOOLS.includes(name) && !SKILL_TOOLS.includes(name)) })).toBe("19b06666b7f087ceddecc5c0721d4497fdabcb06b3bfee614092f9966bb3f8df")
     const household = packaged.profiles["sanctuary-household"]
     expect(household.toolNames).toEqual(expect.arrayContaining(CHAT_TOOLS))
     expect(household.toolNames).not.toContain("send_file")
     // v7 (spec R12) took unraid_restart_container off the household; v5 had it right after unraid_check_services.
     const withRestart = household.toolNames.flatMap((name: string) => (name === "unraid_check_services" ? [name, "unraid_restart_container"] : [name]))
     // v8 (spec R12b) gave the household the media MCP tools, after everything it had.
-    expect(digest({ ...household, version: 5, toolNames: withoutMediaMcp(withRestart).filter((name: string) => !CHAT_TOOLS.includes(name)) })).toBe("3e28129c914c45857e2f202ebd225a298354d1636d7a515d8f28818f8bdce19f")
+    expect(digest({ ...household, version: 5, toolNames: withoutMediaMcp(withRestart).filter((name: string) => name !== "observe" && !CHAT_TOOLS.includes(name)) })).toBe("3e28129c914c45857e2f202ebd225a298354d1636d7a515d8f28818f8bdce19f")
     expect(digest(packaged.profiles["sanctuary-event"])).toBe("84f54acd06d07c42c01bf0da29697c7ad07004df35d3d582cd367476c4404b56")
   })
 
@@ -73,8 +73,8 @@ describe("Sanctuary active tool profile", () => {
     expect(names).toContain("send_message")
     expect(names).toEqual(expect.arrayContaining(SYNC_TOOLS))
     expect(packaged.version).toBe(2)
-    expect(packaged.profiles["sanctuary-owner"].version).toBe(24)
-    expect(packaged.profiles["sanctuary-household"].version).toBe(8)
+    expect(packaged.profiles["sanctuary-owner"].version).toBe(25)
+    expect(packaged.profiles["sanctuary-household"].version).toBe(9)
     expect(packaged.profiles["sanctuary-event"].version).toBe(4)
     expect(packaged.profiles["sanctuary-owner"].toolNames).toEqual(expect.arrayContaining(names))
     expect(packaged.profiles["sanctuary-owner"].toolNames).toEqual(expect.arrayContaining(["external_event_disposition", "query_active_work", "query_cares", "care_manage", "await_condition", "resolve_await", "cancel_await"]))
@@ -105,10 +105,21 @@ describe("Sanctuary active tool profile", () => {
     const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
     const owner = packaged.profiles["sanctuary-owner"]
     const peer = packaged.profiles["sanctuary-agent-peer"]
-    expect(peer.version).toBe(14)
+    expect(peer.version).toBe(15)
     expect(peer.toolNames).toEqual(owner.toolNames.filter((name: string) => name !== "sanctuary_host_execute" && name !== "unraid_restart_container" && !SYNC_TOOLS.includes(name) && !OWNER_ONLY_HOME_TOOLS.includes(name)))
     expect(peer.contextScopes).toEqual(owner.contextScopes)
     expect(peer.effectScopes).toEqual(owner.effectScopes)
+  })
+
+  it("offers observe, the silent end to a reaction turn, to the owner, household and agent peer but not the event profile", () => {
+    setAgentName("sanctuary")
+    const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
+    for (const [id, channel, expected] of [["sanctuary-owner", "telegram", true], ["sanctuary-household", "telegram", true], ["sanctuary-agent-peer", "telegram", true], ["sanctuary-event", "inner", false]] as const) {
+      const selection = selectToolsForChannel(getChannelCapabilities(channel), undefined, undefined, new Set(["reasoning-effort"]), undefined, undefined, {
+        agentName: "sanctuary", relationshipAuthorization: { profileId: id, advertisedToolNames: packaged.profiles[id].toolNames },
+      })
+      expect(selection.engine.map((tool) => tool.function.name).includes("observe")).toBe(expected)
+    }
   })
 
   it("fails closed for a Sanctuary A2A turn without a relationship profile", () => {

@@ -2,7 +2,7 @@
   "version": 2,
   "profiles": {
     "sanctuary-owner": {
-      "version": 24,
+      "version": 25,
       "contextScopes": [
         "household.status",
         "household.policy",
@@ -43,6 +43,7 @@
         "send_message",
         "ponder",
         "rest",
+        "observe",
         "settle",
         "speak",
         "shell",
@@ -100,7 +101,7 @@
       ]
     },
     "sanctuary-household": {
-      "version": 8,
+      "version": 9,
       "contextScopes": [
         "household.status",
         "own_requests"
@@ -119,6 +120,7 @@
         "unraid_get_disks",
         "unraid_get_system",
         "unraid_check_services",
+        "observe",
         "settle",
         "speak",
         "react",
@@ -180,7 +182,7 @@
       ]
     },
     "sanctuary-agent-peer": {
-      "version": 14,
+      "version": 15,
       "toolNames": [
         "external_event_disposition",
         "query_active_work",
@@ -213,6 +215,7 @@
         "send_message",
         "ponder",
         "rest",
+        "observe",
         "settle",
         "speak",
         "shell",

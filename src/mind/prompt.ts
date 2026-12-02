@@ -1584,6 +1584,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         authorizedPsyche ? houseSection() : "",
         relationshipFriendContextSection(context),
         trustContextSection(context),
+        feedbackSignalSection(context),
         SPEECH_TRANSCRIPT_GUIDANCE,
         ownerScoped ? providerSection(channel) : "",
         productSection(),

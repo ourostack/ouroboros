@@ -266,7 +266,7 @@ export function selectToolsForChannel(
     ...(context?.noSend ? [] : [ponderTool]),
     ...(inner ? [restTool] : [observeTool, offersCheckBack ? settleCheckBackTool : settleTool]),
     ...(offersMidTurnSpeech(capabilities) ? [speakTool] : []),
-  ].filter((tool) => (!sanctuary || (knownSanctuaryProfile && tool.function.name !== "observe"))
+  ].filter((tool) => (!sanctuary || knownSanctuaryProfile)
     && (!relationship || relationship.advertisedToolNames.includes(tool.function.name))
     && (!context?.allowedEngineTools || context.allowedEngineTools.includes(tool.function.name)))
   return Object.freeze({
