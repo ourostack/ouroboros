@@ -132,11 +132,12 @@ function resolveLoggingPathTarget(explicit: string | undefined, homeDir?: string
   } catch {
     return { kind: "machine" }
   }
-  // An --agent argv naming no bundle (a typo, a stand-in) must not create one just to hold a log.
+  // An --agent argv naming no agent on this machine (a typo, a stand-in, an agent that lives elsewhere) must not
+  // create a bundle just to hold a log: a stub of logs and empty folders reads to other agents as that agent's records.
   const bundleRoot = homeDir
     ? path.join(homeDir, "AgentBundles", `${agentName}.ouro`)
     : getAgentRoot(agentName)
-  return fs.existsSync(bundleRoot) ? { kind: "agent", agentName } : { kind: "machine" }
+  return fs.existsSync(path.join(bundleRoot, "agent.json")) ? { kind: "agent", agentName } : { kind: "machine" }
 }
 
 export function configureDaemonRuntimeLogger(
