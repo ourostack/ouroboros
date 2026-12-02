@@ -1,0 +1,1 @@
+- Security fix: fast-xml-parser 5.12.1, which removes a quadratic-time denial of service in its XML validator. It is reached through the Azure Blob Storage client.
