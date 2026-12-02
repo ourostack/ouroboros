@@ -5,7 +5,7 @@ export type { CommandManifest, OverviewOptions };
 // first statement, which would take the JSDoc below with it.
 
 import { argUsage, BUILTIN_FLAGS, flagsOf, flagUsage, inputSchema, invocation, usageOf, type Cli, type CommandDef, type JsonSchema } from "./ax-command.ts";
-import { DRY_RUN_FLAG, WHY_FLAG } from "./effects.ts";
+import { agentKindWords, DRY_RUN_FLAG, WHY_FLAG } from "./effects.ts";
 import { shellWord } from "./problem.ts";
 import { voiceLines } from "./voice.ts";
 
@@ -96,7 +96,11 @@ function renderOverview(cli: Cli, options: OverviewOptions = {}): string {
   const person = theirsOnly.length ? [...wrap(`Only the person does these, never you: ${theirsOnly.join(", ")}. Why and where: ${cli.name} help --json.`, 0, 0, width), ""] : [];
   const def = cli.defaultCommand;
   const defaultUnder = (effect: "private" | "others") => (def && !def.hidden && def.effect === effect ? defaultLines(cli, def, width) : []);
-  return [...cli.about, "", cli.headings.private, ...defaultUnder("private"), ...mine.flatMap(line), "", `${cli.headings.others}${options.othersNote ?? ""}`, ...defaultUnder("others"), ...theirs.flatMap(line), "", ...person, ...footer, ""].join("\n");
+  const needing = Object.keys(cli.switches).map((name) => ({ name, commands: listed(cli).filter((c) => c.needs === name).map((c) => c.name) })).filter((s) => s.commands.length);
+  const switches = needing.length ? [...wrap(`Needs a switch only the person turns on: ${needing.map((s) => `${s.name} (${s.commands.join(", ")})`).join("; ")}. Refused while it is off.`, 0, 0, width), ""] : [];
+  const kinds = Object.entries(cli.agents);
+  const agents = kinds.length ? [...wrap(`Agents: ${kinds.map(([name, kind]) => `${name} ${agentKindWords(kind)}`).join("; ")}.`, 0, 0, width), ""] : [];
+  return [...cli.about, "", cli.headings.private, ...defaultUnder("private"), ...mine.flatMap(line), "", `${cli.headings.others}${options.othersNote ?? ""}`, ...defaultUnder("others"), ...theirs.flatMap(line), "", ...agents, ...switches, ...person, ...footer, ""].join("\n");
 }
 
 /** The default command's part of the overview: its usage and summary, then its arguments and flags with what they do. */
@@ -136,13 +140,25 @@ function definitionLines(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDT
   return ["Definition", ...wrap(`${cli.name} ${usageOf(cli, cmd)}`, 4, 2, width), ...argLines(cli, cmd, width), ...flagLines(cli, cmd, width)];
 }
 
-/** One command's whole help, from its definition alone. */
+/** The tool's own global flags (`--agent`, `--quiet`), a line apiece: the help of a command lists the ones it takes. */
+function sharedFlagLines(cli: Cli, width: number = DEFAULT_WIDTH): string[] {
+  const shared = Object.entries(cli.globalFlags).filter(([name]) => !(name in BUILTIN_FLAGS));
+  return shared.length ? ["", "Also takes", ...shared.flatMap(([name, spec]) => columns(flagUsage(name, spec), spec.description, width))] : [];
+}
+
+/**
+ * One command's whole help, from its definition alone, and under it the flags the tool gives every command.
+ *
+ * @claim "the flags the tool gives every command" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::every command's help lists the tool's global flags, so a shared flag is not learned from another command)
+ */
 function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string {
   const lines = [
     ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: run it only when a human asked you to, with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
+    ...(cmd.needs !== undefined ? [...wrap(`Needs the ${cmd.needs} switch, which only the person turns on, ${cli.switches[cmd.needs]!.how}. Refused while it is off.`, 0, 0, width), ""] : []),
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",
     ...definitionLines(cli, cmd, width),
+    ...sharedFlagLines(cli, width),
   ];
   if (cmd.output) lines.push("", "--json", ...wrap(cmd.output, 4, 2, width));
   if (cmd.examples?.length) lines.push("", "Examples", ...cmd.examples.map((x) => `  ${x}`));
@@ -168,6 +184,8 @@ interface CommandManifest {
   output: string | null;
   examples: readonly string[];
   hidden: boolean;
+  /** The switch the person owns that this command needs on; left out otherwise. */
+  needs?: string;
   /** `"self"` on a command an agent runs only on its own item (`--agent`); left out otherwise. */
   scope?: "self";
   /**
@@ -196,6 +214,7 @@ function commandManifest(cli: Cli, cmd: CommandDef): CommandManifest {
     examples: cmd.examples ?? [],
     hidden: cmd.hidden === true,
     ...(cmd.protocol ? { protocol: true as const } : {}),
+    ...(cmd.needs !== undefined ? { needs: cmd.needs } : {}),
     ...(cmd.self ? { scope: "self" as const } : {}),
     ...(cmd === cli.defaultCommand ? { single: true as const } : {}),
   };
@@ -212,6 +231,8 @@ function helpJson(cli: Cli) {
     about: cli.about,
     effects: { private: cli.headings.private, others: cli.headings.others },
     commands: cli.commands.map((c) => commandManifest(cli, c)),
+    switches: Object.entries(cli.switches).map(([name, s]) => ({ name, reason: s.reason, how: s.how, commands: cli.commands.filter((c) => c.needs === name).map((c) => c.name) })),
+    agents: Object.entries(cli.agents).map(([name, kind]) => ({ name, kind })),
     personOnly: Object.entries(cli.personOnly).map(([name, p]) => ({ name, reason: p.reason, how: p.how })),
     exitCodes: cli.exits.codes,
     voice: voiceLines(cli.voice),

@@ -1,12 +1,12 @@
-export { AGENT_FLAG, argUsage, BUILTIN_FLAGS, checkInput, checkOwner, commandWords, defineCli, defineCommand, exampleArgv, findCommand, flagsOf, flagUsage, inputSchema, invocation, parse, toArgv, usageOf };
-export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, Input, InputValue, JsonSchema, Meaning, Parsed, PersonOnly, RunContext, SelfScope };
+export { AGENT_FLAG, argUsage, BUILTIN_FLAGS, checkInput, checkOwner, checkSwitch, commandWords, defineCli, defineCommand, exampleArgv, findCommand, flagsOf, flagUsage, inputSchema, invocation, parse, switchStatus, toArgv, usageOf };
+export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, Input, InputValue, JsonSchema, Meaning, Parsed, PersonOnly, PersonSwitch, RunContext, SelfScope, SwitchStatus };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
 import { AxError, commandLine, didYouMean, shellWord } from "./problem.ts";
 import { BASE_EXIT_CODES, defineExitCodes, type ExitTable } from "./exit-codes.ts";
-import { DEFAULT_HEADINGS, DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, type Effect, type EffectHeadings } from "./effects.ts";
+import { AGENT_KINDS, DEFAULT_HEADINGS, DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, type AgentKind, type Effect, type EffectHeadings } from "./effects.ts";
 import { DEFAULT_OUTCOME_EXITS, type Outcome, type OutcomeExits } from "./outcome.ts";
 import { DEFAULT_WAIT_EXITS, type WaitExits } from "./wait.ts";
 import { checkVoice, type VoiceDef } from "./voice.ts";
@@ -131,6 +131,29 @@ interface PersonOnly {
   how: string;
 }
 
+/**
+ * A switch the person owns, such as Sending: while it is off, the commands that name it in `needs` are refused, and
+ * only the person turns it on. `reason` is one sentence to the agent ("You can't turn Sending on; only the person
+ * can."), `how` is where the person does it (`in Settings, under Sending`), and `on` reads its state. Help says which
+ * commands need it, `help --json` lists it under `switches`, the refusal (`switch-off`) carries the reason and how, and
+ * {@link switchStatus} gives a status command the same list with the switches' states.
+ *
+ * @claim "while it is off, the commands that name it in `needs` are refused" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a command that needs a switch the person owns is refused while it is off, before plan() or run(), and runs when it is on)
+ */
+interface PersonSwitch {
+  reason: string;
+  how: string;
+  on(ctx: RunContext): boolean | Promise<boolean>;
+}
+
+/** One switch's state, with the commands that need it: what a status command shows. */
+interface SwitchStatus {
+  name: string;
+  on: boolean;
+  how: string;
+  commands: string[];
+}
+
 type InputValue = string | number | boolean | readonly string[];
 type Input = Readonly<Record<string, InputValue>>;
 
@@ -177,6 +200,8 @@ interface CommandDef<R = unknown, C extends RunContext = RunContext> {
   aliases?: readonly string[];
   summary: string;
   effect: Effect;
+  /** The name of a switch the person owns (`switches`) this command needs on: it is refused while the switch is off. */
+  needs?: string;
   /** Marks a read, which changes nothing for anyone. */
   readOnly?: boolean;
   /** Whether --why is asked for; by default it is required where other people see the effect. */
@@ -242,6 +267,16 @@ interface CliDefBase {
    * @claim "could mean two effects" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::every refusal names the exact command to run instead)
    */
   ambiguous?: Readonly<Record<string, readonly Meaning[]>>;
+  /** The switches the person owns, by name (`Sending`); a command that names one in `needs` is refused while it is off. */
+  switches?: Readonly<Record<string, PersonSwitch>>;
+  /**
+   * The agents that act through the tool and how it acts, by the name the person knows it by: `{ Copilot: "as-person",
+   * Autopilot: "own-identity" }`. `help` lists them, `help --json` carries them under `agents`, and a receipt's `kind`
+   * says which one acted.
+   *
+   * @claim "`help` lists them" registry/ouro/ax/help.test.mts verify:testExists(registry/ouro/ax/help.test.mts::agent kinds are listed in the overview and in help --json)
+   */
+  agents?: Readonly<Record<string, AgentKind>>;
   /** Words only the person acts on, by the words an agent might try (`unmute`). */
   personOnly?: Readonly<Record<string, PersonOnly>>;
   /**
@@ -295,6 +330,8 @@ interface Cli<C extends RunContext = RunContext> {
   readonly headings: EffectHeadings;
   readonly globalFlags: Readonly<Record<string, FlagSpec>>;
   readonly ambiguous: Readonly<Record<string, readonly Meaning[]>>;
+  readonly switches: Readonly<Record<string, PersonSwitch>>;
+  readonly agents: Readonly<Record<string, AgentKind>>;
   readonly personOnly: Readonly<Record<string, PersonOnly>>;
   readonly groups: Readonly<Record<string, string>>;
   readonly outcomeExits: OutcomeExits;
@@ -401,6 +438,8 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
     headings: def.headings ?? DEFAULT_HEADINGS,
     globalFlags: def.voice && !def.globalFlags?.["quiet"] ? { ...def.globalFlags, quiet: QUIET_FLAG } : (def.globalFlags ?? {}),
     ambiguous: def.ambiguous ?? {},
+    switches: def.switches ?? {},
+    agents: def.agents ?? {},
     personOnly: def.personOnly ?? {},
     groups: def.groups ?? {},
     outcomeExits: def.outcomeExits ?? DEFAULT_OUTCOME_EXITS,
@@ -439,7 +478,15 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
     if (seen.has(word) || Object.hasOwn(cli.ambiguous, word)) throw new Error(`${def.name}: "${word}" is person-only and also a command or an ambiguous word. Fix: remove one.`);
     for (const key of ["reason", "how"] as const) if (typeof p[key] !== "string" || !p[key].trim() || /[\r\n]/.test(p[key])) throw new Error(`${def.name}: person-only "${word}" needs ${key}, one line. Fix: personOnly: { "${word}": { reason: "You can't <do it> for the person; only they can.", how: "<where the person does it>" } }.`);
   }
+  for (const [name, s] of Object.entries(cli.switches)) {
+    for (const key of ["reason", "how"] as const) if (typeof s[key] !== "string" || !s[key].trim() || /[\r\n]/.test(s[key])) throw new Error(`${def.name}: switch "${name}" needs ${key}, one line. Fix: switches: { "${name}": { reason: "You can't turn ${name} on; only the person can.", how: "<where the person does it>", on } }.`);
+    if (typeof s.on !== "function") throw new Error(`${def.name}: switch "${name}" needs on, which reads its state. Fix: switches: { "${name}": { reason, how, on: () => <whether it is on> } }.`);
+  }
+  for (const [name, kind] of Object.entries(cli.agents)) {
+    if (!name.trim() || /[\r\n]/.test(name) || !(AGENT_KINDS as readonly unknown[]).includes(kind)) throw new Error(`${def.name}: agent "${name}" has kind "${String(kind)}". Fix: agents: { "${name.trim() || "<name>"}": ${AGENT_KINDS.map((k) => `"${k}"`).join(" or ")} }.`);
+  }
   for (const cmd of cli.commands) {
+    if (cmd.needs !== undefined && !Object.hasOwn(cli.switches, cmd.needs)) throw new Error(`${def.name} ${cmd.name}: needs "${cmd.needs}", which is not one of the tool's switches. Fix: ${Object.keys(cli.switches).length ? `needs: ${Object.keys(cli.switches).map((n) => `"${n}"`).join(" or ")}` : `declare it with switches: { "${cmd.needs}": { reason, how, on } }`}.`);
     for (const example of cmd.examples ?? []) {
       const argv = exampleArgv(cli.name, example);
       if (!argv) continue;
@@ -776,6 +823,25 @@ const ambiguousWord = (cli: Cli, leading: readonly string[]) => longestKey(cli.a
 function personOnlyError(cli: Cli, word: string): AxError {
   const p = cli.personOnly[word]!;
   return new AxError({ code: "person-only", exit: usage(cli), thing: word, problem: `${p.reason.trim().replace(/[.\s]+$/, "")}. Ask the person, who does it ${p.how.trim().replace(/[.\s]+$/, "")}`, fix: null });
+}
+
+/**
+ * Refuses a call to a command that needs a switch the person owns while the switch is off (`switch-off`, the usage
+ * exit): it says which switch, why only the person turns it on and where, and gives no command to run. runCli,
+ * dispatch and the MCP server call it before plan() or run().
+ *
+ * @claim "Refuses a call to a command that needs a switch the person owns while the switch is off" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a command that needs a switch the person owns is refused while it is off, before plan() or run(), and runs when it is on)
+ */
+async function checkSwitch<C extends RunContext>(cli: Cli<C>, cmd: CommandDef<unknown, C>, ctx: C): Promise<void> {
+  if (cmd.needs === undefined) return;
+  const s = cli.switches[cmd.needs]!;
+  if (await s.on(ctx)) return;
+  throw new AxError({ code: "switch-off", exit: usage(cli), thing: cmd.name, problem: `${cmd.needs} is off, and only the person turns it on. ${s.reason.trim().replace(/[.\s]+$/, "")}. Ask the person, who does it ${s.how.trim().replace(/[.\s]+$/, "")}`, fix: null });
+}
+
+/** The switches the person owns, with their states and the commands that need them: what a status command shows. */
+async function switchStatus<C extends RunContext>(cli: Cli<C>, ctx: C): Promise<SwitchStatus[]> {
+  return Promise.all(Object.entries(cli.switches).map(async ([name, s]) => ({ name, on: await s.on(ctx), how: s.how, commands: cli.commands.filter((c) => c.needs === name).map((c) => c.name) })));
 }
 
 /**
