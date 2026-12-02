@@ -837,18 +837,20 @@ describe("handleInboundTurn", () => {
       expect(spread.settleOutputMode).toBe("final_only")
     })
 
+    // A provider error fails the whole turn, so it never uses up the messages in it: a bare 400 for an oversized prompt
+    // once failed every inner turn for a day and set aside all 362 queued messages, an owner's request among them.
     it.each([
-      ["counts the try for an error the provider did not classify", "unknown", true],
-      ["does not count the try for a network outage", "network-error", false],
-      ["does not count the try for a rate limit", "rate-limit", false],
-    ] as const)("%s", async (_case, errorClassification, failed) => {
+      ["an error the provider did not classify", "unknown"],
+      ["a network outage", "network-error"],
+      ["a rate limit", "rate-limit"],
+    ] as const)("does not count the try for %s", async (_case, errorClassification) => {
       const claim = claimOf()
       const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "errored", errorClassification }) })
 
       await handleInboundTurn(input)
 
       expect(claim.settle).not.toHaveBeenCalledWith()
-      expect(claim.release).toHaveBeenCalledWith({ failed })
+      expect(claim.release).toHaveBeenCalledWith({ failed: false })
     })
 
     it("settles an expired claimed pending message at once, so it is archived only once", async () => {
