@@ -1,0 +1,1 @@
+- The Butler can now stay silent after a reaction. A ❤ put on or taken off a message used to start a turn that had to answer in words, which sent unrelated replies into the middle of the conversation. The owner, household and agent-peer profiles now offer `observe` (profile versions 25, 9 and 15), and the Sanctuary prompt carries the feedback-signals guidance.

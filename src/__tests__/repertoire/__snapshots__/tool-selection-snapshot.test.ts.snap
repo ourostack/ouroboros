@@ -130,6 +130,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / a2a / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -210,6 +211,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / a2a / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -231,6 +233,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / a2a / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -294,6 +297,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / a2a / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -465,6 +469,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / cli / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -546,6 +551,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / cli / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -568,6 +574,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / cli / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -632,6 +639,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / cli / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -1132,6 +1140,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / mcp / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1212,6 +1221,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / mcp / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1233,6 +1243,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / mcp / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1296,6 +1307,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / mcp / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1466,6 +1478,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / none / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1546,6 +1559,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / none / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1567,6 +1581,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / none / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1630,6 +1645,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / none / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -1823,6 +1839,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / teams / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -1905,6 +1922,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / teams / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -1927,6 +1945,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / teams / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -1992,6 +2011,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / teams / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2168,6 +2188,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / telegram / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2252,6 +2273,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / telegram / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -2276,6 +2298,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / telegram / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2343,6 +2366,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / telegram / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2520,6 +2544,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / voice / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2601,6 +2626,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   },
   "slugger / voice / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -2623,6 +2649,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / voice / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2687,6 +2714,7 @@ exports[`every turn's tool menu > with no product loaded, as on a Mac or in dev 
   "slugger / voice / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -2742,6 +2770,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / a2a / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -2822,6 +2851,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / a2a / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -2843,6 +2873,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / a2a / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -3036,6 +3067,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / cli / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -3117,6 +3149,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / cli / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -3139,6 +3172,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / cli / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -3623,6 +3657,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / mcp / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -3703,6 +3738,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / mcp / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -3724,6 +3760,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / mcp / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -3916,6 +3953,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / none / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -3996,6 +4034,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / none / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -4017,6 +4056,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / none / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -4088,6 +4128,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / teams / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4170,6 +4211,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / teams / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -4192,6 +4234,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / teams / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4265,6 +4308,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / telegram / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4349,6 +4393,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / telegram / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -4373,6 +4418,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / telegram / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4448,6 +4494,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / voice / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4529,6 +4576,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "butler / voice / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -4551,6 +4599,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "butler / voice / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4623,6 +4672,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / a2a / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -4703,6 +4753,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / a2a / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -4724,6 +4775,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / a2a / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -4917,6 +4969,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / cli / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -4998,6 +5051,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / cli / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -5020,6 +5074,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / cli / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -5504,6 +5559,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / mcp / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5584,6 +5640,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / mcp / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5605,6 +5662,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / mcp / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5797,6 +5855,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / none / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5877,6 +5936,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / none / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5898,6 +5958,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / none / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -5969,6 +6030,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / teams / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6051,6 +6113,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / teams / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -6073,6 +6136,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / teams / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6146,6 +6210,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / telegram / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6230,6 +6295,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / telegram / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -6254,6 +6320,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / telegram / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6329,6 +6396,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / voice / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6410,6 +6478,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "sanctuary / voice / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -6432,6 +6501,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "sanctuary / voice / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -6625,6 +6695,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / a2a / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -6705,6 +6776,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / a2a / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -6726,6 +6798,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / a2a / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -6789,6 +6862,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / a2a / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -6960,6 +7034,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / cli / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -7041,6 +7116,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / cli / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -7063,6 +7139,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / cli / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -7127,6 +7204,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / cli / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -7627,6 +7705,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / mcp / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -7707,6 +7786,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / mcp / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -7728,6 +7808,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / mcp / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -7791,6 +7872,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / mcp / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -7961,6 +8043,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / none / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -8041,6 +8124,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / none / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -8062,6 +8146,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / none / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -8125,6 +8210,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / none / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
     ],
     "ordinary": [
@@ -8318,6 +8404,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / teams / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -8400,6 +8487,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / teams / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -8422,6 +8510,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / teams / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -8487,6 +8576,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / teams / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -8663,6 +8753,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / telegram / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -8747,6 +8838,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / telegram / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -8771,6 +8863,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / telegram / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -8838,6 +8931,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / telegram / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -9015,6 +9109,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / voice / sanctuary-agent-peer": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -9096,6 +9191,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   },
   "slugger / voice / sanctuary-household": {
     "engine": [
+      "observe",
       "settle",
       "speak",
     ],
@@ -9118,6 +9214,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / voice / sanctuary-owner": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
@@ -9182,6 +9279,7 @@ exports[`every turn's tool menu > with the Butler's product loaded, as on its im
   "slugger / voice / unknown-profile": {
     "engine": [
       "ponder",
+      "observe",
       "settle",
       "speak",
     ],
