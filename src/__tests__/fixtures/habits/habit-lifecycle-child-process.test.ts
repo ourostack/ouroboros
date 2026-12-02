@@ -105,6 +105,8 @@ describe.skipIf(childMode !== "coordination")(
         if (Date.now() - startedAt >= 10_000) throw new Error("habit lifecycle coordination release timed out")
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
+      // COMMIT needs exclusive access, so it must wait out a contender that still holds a read lock.
+      database.pragma("busy_timeout = 5000")
       database.exec("COMMIT")
       database.close()
       expect(fs.existsSync(paths.coordination)).toBe(true)
