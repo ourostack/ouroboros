@@ -140,6 +140,11 @@ export function createGithubCopilotProviderRuntime(
         };
         if (this.model) params.model = this.model;
         if (request.traceId) params.metadata = { trace_id: request.traceId };
+        // Copilot takes the effort as top-level `reasoning_effort` on /chat/completions and answers
+        // 400 invalid_reasoning_effort for a level the model doesn't list, so only a listed level is sent.
+        if (request.reasoningEffort && this.supportedReasoningEfforts?.includes(request.reasoningEffort)) {
+          params.reasoning_effort = request.reasoningEffort;
+        }
         // Copilot's Claude models think adaptively, and thinking only accepts
         // tool_choice "auto" or "none"; "required" fails every turn with a 400.
         // The engine already retries a turn that ends without a tool call.
