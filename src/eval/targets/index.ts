@@ -11,7 +11,7 @@
  */
 import { createGithubCopilotProviderRuntime } from "../../heart/providers/github-copilot"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
-import { apiBaseForHost, parseAccountPool, type PoolAccount } from "../../heart/providers/account-pool"
+import { apiBaseForHost, COPILOT_INTEGRATION_HEADERS, parseAccountPool, type PoolAccount } from "../../heart/providers/account-pool"
 import { directReading } from "../../heart/quota/fleet-readings"
 import type { QuotaReading } from "../../heart/quota/tranche"
 import type { GithubCopilotProviderConfig, MinimaxProviderConfig } from "../../heart/config"
@@ -131,7 +131,7 @@ export async function resolveTarget(spec: string, creds: TargetCredentials, deps
 /* v8 ignore start -- network and vault defaults: each wrapped function is tested in its own module @preserve */
 export function defaultTargetDeps(): TargetDeps {
   const getJson = async (url: string, token: string): Promise<unknown> => {
-    const response = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Copilot-Integration-Id": "vscode-chat" }, signal: AbortSignal.timeout(15_000) })
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...COPILOT_INTEGRATION_HEADERS }, signal: AbortSignal.timeout(15_000) })
     if (!response.ok) throw new Error(`${url} answered HTTP ${response.status}`)
     return response.json()
   }

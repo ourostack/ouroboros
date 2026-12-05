@@ -299,7 +299,7 @@ describe("createGithubCopilotProviderRuntime", () => {
     expect(params.tool_choice).toBe("required")
   })
 
-  it("Claude model: streamTurn calls streamChatCompletion", async () => {
+  it.each(["claude-sonnet-4.6", "gemini-4-neon"])("%s: streamTurn calls streamChatCompletion", async (model) => {
     await setupConfig({
       providers: {
         "github-copilot": { githubToken: "ghp_test123", baseUrl: "https://api.copilot.example.com" },
@@ -308,7 +308,7 @@ describe("createGithubCopilotProviderRuntime", () => {
     const turnResult = { content: "hello", toolCalls: [], outputItems: [] }
     mockStreamChatCompletion.mockResolvedValue(turnResult)
     const { createGithubCopilotProviderRuntime } = await import("../../../heart/providers/github-copilot")
-    const runtime = createGithubCopilotProviderRuntime("claude-sonnet-4.6")
+    const runtime = createGithubCopilotProviderRuntime(model)
     const callbacks = { onModelStart: vi.fn(), onModelStreamStart: vi.fn(), onTextChunk: vi.fn(), onReasoningChunk: vi.fn(), onToolStart: vi.fn(), onToolEnd: vi.fn(), onError: vi.fn() }
     const result = await runtime.streamTurn({
       messages: [{ role: "user", content: "hi" }],
@@ -539,19 +539,21 @@ describe("github-copilot tool result images", () => {
     expect(sent[0].headers.get("Copilot-Vision-Request")).toBe("true")
     expect(sent[0].headers.get("authorization")).toBe("Bearer ghp_test123")
     expect(sent[1].headers.get("Copilot-Vision-Request")).toBeNull()
+    expect(sent.map((request) => request.headers.get("Copilot-Integration-Id"))).toEqual(["copilot-developer-cli", "copilot-developer-cli"])
   })
 
-  it("adds the vision header for Responses input_image parts and leaves non-string bodies alone", async () => {
-    const { withCopilotVisionHeader } = await import("../../../heart/providers/github-copilot")
+  it("adds the vision header for Responses input_image parts only, and the integration header to every request", async () => {
+    const { withCopilotHeaders } = await import("../../../heart/providers/github-copilot")
     const base = vi.fn(async (_input: unknown, _init?: RequestInit) => new Response("{}"))
-    const wrapped = withCopilotVisionHeader(base as unknown as typeof fetch)
+    const wrapped = withCopilotHeaders(base as unknown as typeof fetch)
 
     await wrapped("https://x/responses", { body: JSON.stringify({ input: [{ role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AA" }] }] }) })
     await wrapped("https://x/responses")
     await wrapped("https://x/responses", { body: new Uint8Array([1]) as unknown as BodyInit })
 
     expect(new Headers(base.mock.calls[0][1]?.headers).get("Copilot-Vision-Request")).toBe("true")
-    expect(base.mock.calls[1][1]).toBeUndefined()
+    expect(new Headers(base.mock.calls[1][1]?.headers).get("Copilot-Vision-Request")).toBeNull()
     expect(new Headers(base.mock.calls[2][1]?.headers).get("Copilot-Vision-Request")).toBeNull()
+    expect(base.mock.calls.map((call) => new Headers(call[1]?.headers).get("Copilot-Integration-Id"))).toEqual(Array(3).fill("copilot-developer-cli"))
   })
 })

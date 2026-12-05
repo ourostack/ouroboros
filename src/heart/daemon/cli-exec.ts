@@ -227,6 +227,7 @@ import { PUBLIC_DAEMON_STARTUP_FAILURE_REASON } from "./daemon-bootstrap-startup
 import { pruneStaleEphemeralBundles } from "./stale-bundle-prune"
 import { CommandProgress, UpProgress } from "./up-progress"
 import { createProviderPingProgressReporter } from "./provider-ping-progress"
+import { COPILOT_INTEGRATION_HEADERS } from "../providers/account-pool"
 import type { PingResult, ProviderPingOptions } from "../provider-ping"
 import { recordProviderLaneReadiness } from "../provider-readiness-cache"
 import { listAllBundleAgents, listBundleSyncRows, listEnabledBundleAgents, listHomeBundleAgents } from "./agent-discovery"
@@ -1916,7 +1917,7 @@ export async function listGithubCopilotModels(
 ): Promise<GithubCopilotModel[]> {
   const url = `${baseUrl.replace(/\/+$/, "")}/models`
   const response = await fetchImpl(url, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, ...COPILOT_INTEGRATION_HEADERS },
   })
   if (!response.ok) {
     throw new Error(`model listing failed (HTTP ${response.status})`)

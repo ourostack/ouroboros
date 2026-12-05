@@ -9,6 +9,7 @@ import type {
   OpenAICompatibleProviderConfig,
 } from "./config"
 import { classifyHttpError } from "./providers/error-classification"
+import { COPILOT_INTEGRATION_HEADERS, githubCopilotUsesChatCompletions } from "./providers/account-pool"
 import { getDefaultModelForProvider } from "./provider-models"
 import { emitNervesEvent } from "../nerves/runtime"
 import {
@@ -156,11 +157,9 @@ export async function pingGithubCopilotModel(
   fetchImpl: typeof fetch = fetch,
 ): Promise<GithubCopilotModelPingResult> {
   const base = baseUrl.replace(/\/+$/, "")
-  const isClaude = model.startsWith("claude")
-  const url = isClaude ? `${base}/chat/completions` : `${base}/responses`
-  const body = isClaude
-    ? JSON.stringify(createChatPingRequest(model))
-    : JSON.stringify(createResponsePingRequest(model))
+  const chat = githubCopilotUsesChatCompletions(model)
+  const url = chat ? `${base}/chat/completions` : `${base}/responses`
+  const body = JSON.stringify(chat ? createChatPingRequest(model) : createResponsePingRequest(model))
 
   const attempt = await runProviderAttempt({
     operation: "model-ping",
@@ -178,6 +177,7 @@ export async function pingGithubCopilotModel(
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
+          ...COPILOT_INTEGRATION_HEADERS,
         },
         body,
       })
