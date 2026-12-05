@@ -343,6 +343,79 @@ describe("runAgent prompt budget integration", () => {
     expect(JSON.stringify(payloads[1])).toContain("CURRENT")
   })
 
+  it("recovers from a 413 on a later step of the turn, not only the first", async () => {
+    mockLoadAgentConfig.mockReturnValue({
+      name: "testagent",
+      humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      context: { maxTokens: 100000, contextMargin: 20 },
+    })
+    const tooLarge = () => { throw Object.assign(new Error("413 Request Entity Too Large"), { status: 413 }) }
+    const payloads: OpenAI.ChatCompletionMessageParam[][] = []
+    mockCreate
+      .mockImplementationOnce(tooLarge)
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        return makeStream([makeChunk(undefined, [{ index: 0, id: "call_look", function: { name: "no_such_tool", arguments: "{}" } }])])
+      })
+      .mockImplementationOnce(tooLarge)
+      .mockImplementationOnce((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+        payloads.push([...request.messages])
+        return makeStream(settleChunks("done"))
+      })
+    const current = { role: "user" as const, content: "current request" }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [{ role: "system", content: "old system" }, current]
+    const { runAgent } = await import("../../heart/core")
+
+    const result = await runAgent(messages, callbacks(), "bluebubbles", undefined, {
+      skipKeptNotes: true,
+      requiredPromptEvidence: { currentUserMessage: current },
+    })
+
+    expect(mockCreate).toHaveBeenCalledTimes(4)
+    expect(payloads).toHaveLength(2)
+    expect(JSON.stringify(payloads[1])).toContain("call_look")
+    expect(result.outcome).toBe("settled")
+  })
+
+  it("shrinks the request under a smaller byte budget after each 413 until it fits", async () => {
+    mockLoadAgentConfig.mockReturnValue({
+      name: "testagent",
+      humanFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      agentFacing: { provider: "minimax", model: "MiniMax-M2.7" },
+      context: { maxTokens: 100000, contextMargin: 20 },
+    })
+    const sizes: number[] = []
+    // A gateway that refuses any body over 200 KB, whatever its token count.
+    mockCreate.mockImplementation((request: { messages: OpenAI.ChatCompletionMessageParam[] }) => {
+      const size = JSON.stringify(request.messages).length
+      sizes.push(size)
+      if (size > 200_000) throw Object.assign(new Error("413 Request Entity Too Large"), { status: 413 })
+      return makeStream(settleChunks("done"))
+    })
+    const image = (data: string) => ({ type: "image_url" as const, image_url: { url: `data:image/png;base64,${data}` } })
+    const current = { role: "user" as const, content: "and now?" }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "old system" },
+      { role: "user", content: [{ type: "text", text: "look at this" }, image("E".repeat(300_000))] },
+      { role: "assistant", content: "a long log " + "L".repeat(250_000) },
+      current,
+    ]
+    const { runAgent } = await import("../../heart/core")
+
+    const result = await runAgent(messages, callbacks(), "bluebubbles", undefined, {
+      skipKeptNotes: true,
+      requiredPromptEvidence: { currentUserMessage: current },
+    })
+
+    expect(result.outcome).toBe("settled")
+    // First the earlier image goes, then (still too large) the oldest history.
+    expect(sizes).toHaveLength(3)
+    expect(sizes[1]).toBeLessThan(sizes[0])
+    expect(sizes.at(-1)).toBeLessThan(200_000)
+    expect(sizes.slice(0, -1).every((size) => size > 200_000)).toBe(true)
+  })
+
   it("budgets the next request by the tokens the provider measured, not characters alone", async () => {
     mockLoadAgentConfig.mockReturnValue({
       name: "testagent",
@@ -645,5 +718,129 @@ describe("runAgent prompt budget integration", () => {
       expect(userTexts.filter((text) => text.split("\n").includes(current.content))).toHaveLength(1)
       expect(userTexts.at(-1)?.endsWith(current.content)).toBe(true)
     }
+  })
+})
+
+describe("fitRequestBytes", () => {
+  const image = (data: string) => ({ type: "image_url" as const, image_url: { url: `data:image/png;base64,${data}` } })
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+
+  it("sends a request that already fits unchanged", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [{ role: "system", content: "s" }, { role: "user", content: "hi" }]
+    const fitted = fitRequestBytes(messages, 10_000, 1)
+    expect(fitted.messages).toEqual(messages)
+    expect(fitted.imagesDropped + fitted.messagesDropped + fitted.resultsShortened).toBe(0)
+  })
+
+  it("drops earlier turns' images first, oldest first, and keeps the history", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "s" },
+      { role: "user", content: [{ type: "text", text: "old" }, image("A".repeat(5000))] },
+      { role: "user", content: [{ type: "text", text: "newer" }, image("B".repeat(5000))] },
+      { role: "assistant", content: "seen" },
+      { role: "user", content: [{ type: "text", text: "now" }, image("C".repeat(5000))] },
+    ]
+    const fitted = fitRequestBytes(messages, 11_500, 4)
+    const text = JSON.stringify(fitted.messages)
+    expect(text).not.toContain("AAAA")
+    expect(text).toContain("BBBB")
+    expect(text).toContain("CCCC")
+    expect(fitted.imagesDropped).toBe(1)
+    expect(fitted.messages).toHaveLength(5)
+    expect(fitted.bytes).toBeLessThanOrEqual(11_500)
+    expect(bytes(fitted.messages)).toBeLessThanOrEqual(11_500)
+  })
+
+  it("then drops the oldest history with its tool results, leaves a note, and keeps the system prompt and current turn", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const current = { role: "user" as const, content: "current" }
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "system prompt" },
+      { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "t1", content: "x".repeat(3000) },
+      { role: "user", content: "middle " + "m".repeat(1000) },
+      { role: "assistant", content: "recent answer" },
+      current,
+    ]
+    const fitted = fitRequestBytes(messages, 1_600, 5)
+    expect(fitted.messages[0]).toEqual(messages[0])
+    expect(fitted.messages.at(-1)).toBe(current)
+    expect(fitted.messages.some((message) => message.role === "tool")).toBe(false)
+    expect(JSON.stringify(fitted.messages)).toContain("older conversation not sent")
+    expect(JSON.stringify(fitted.messages)).toContain("recent answer")
+    expect(fitted.messagesDropped).toBeGreaterThanOrEqual(2)
+    expect(bytes(fitted.messages)).toBeLessThanOrEqual(1_600)
+  })
+
+  it("last of all drops the current turn's images and cuts its longest tool result", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "s" },
+      { role: "user", content: [{ type: "text", text: "now" }, image("C".repeat(4000))] },
+      { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "t1", content: "r".repeat(6000) },
+    ]
+    const fitted = fitRequestBytes(messages, 2_000, 1)
+    expect(JSON.stringify(fitted.messages)).not.toContain("CCCC")
+    expect(fitted.imagesDropped).toBe(1)
+    expect(fitted.resultsShortened).toBeGreaterThanOrEqual(1)
+    expect(JSON.stringify(fitted.messages)).toContain("result cut here")
+    expect(fitted.messages).toHaveLength(4)
+    expect(bytes(fitted.messages)).toBeLessThanOrEqual(2_000)
+  })
+
+  it("stops when nothing is left to drop, sending what it must", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "system", content: "s".repeat(500) },
+      { role: "user", content: "u".repeat(500) },
+      { role: "tool", tool_call_id: "t", content: "" },
+    ]
+    const fitted = fitRequestBytes(messages, 100, 1)
+    expect(fitted.messages).toHaveLength(3)
+    expect(fitted.bytes).toBeGreaterThan(100)
+  })
+
+  it("cuts the longest of several tool results first", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const call = (id: string) => ({ role: "assistant" as const, content: null, tool_calls: [{ id, type: "function" as const, function: { name: "shell", arguments: "{}" } }] })
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "user", content: "now" },
+      call("t1"),
+      { role: "tool", tool_call_id: "t1", content: "a".repeat(3000) },
+      call("t2"),
+      { role: "tool", tool_call_id: "t2", content: "b".repeat(500) },
+    ]
+    const fitted = fitRequestBytes(messages, 2_000, 0)
+    expect((fitted.messages[2].content as string).length).toBeLessThan(3000)
+    expect(fitted.messages[4].content).toBe("b".repeat(500))
+  })
+
+  it("leaves a short tool result whole when cutting it would not make it shorter", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "user", content: "u".repeat(2000) },
+      { role: "tool", tool_call_id: "t", content: "r".repeat(60) },
+    ]
+    const fitted = fitRequestBytes(messages, 100, 0)
+    expect(fitted.messages[1].content).toBe("r".repeat(60))
+    expect(fitted.resultsShortened).toBe(0)
+  })
+
+  it("sends a current turn with no tool results as it is", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [{ role: "user", content: "u".repeat(2000) }]
+    expect(fitRequestBytes(messages, 100, 0).messages).toEqual(messages)
+  })
+
+  it("names each provider's request size limit", async () => {
+    const { maxRequestBytes, requestBytes } = await import("../../heart/core")
+    expect(maxRequestBytes("github-copilot")).toBe(4_000_000)
+    expect(maxRequestBytes("anthropic")).toBe(30_000_000)
+    expect(requestBytes(undefined)).toBe(0)
+    expect(requestBytes(() => 1)).toBe(0)
+    expect(requestBytes({ a: "é" })).toBe(10)
   })
 })
