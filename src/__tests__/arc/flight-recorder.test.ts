@@ -715,6 +715,66 @@ describe("Arc flight recorder", () => {
     }))
   })
 
+  it("keeps a finished ask as handled history until a new ask arrives", async () => {
+    const {
+      flightRecorderLatestPath,
+      formatFlightRecorderResume,
+      readFlightRecorderResume,
+      recordFlightRecorderEvent,
+    } = await import("../../arc/flight-recorder")
+
+    recordFlightRecorderEvent(agentRoot, {
+      kind: "post_turn_persisted",
+      recordedAt: "2026-12-05T14:40:35.000Z",
+      summary: "inbox turn delivered the Ready and rested",
+      currentAsk: "deliver this Ready to Ari: build 103",
+      currentAskHandled: true,
+      nextSafeAction: "continue the current held work",
+    })
+    let resume = readFlightRecorderResume(agentRoot)
+    expect(resume.currentAsk.handledAt).toBe("2026-12-05T14:40:35.000Z")
+    expect(resume.currentAsk.value).toBe("deliver this Ready to Ari: build 103")
+    let rendered = formatFlightRecorderResume(resume)
+    expect(rendered).not.toContain("current ask:")
+    expect(rendered).toContain("last ask (already handled at 2026-12-05T14:40:35.000Z; done, don't do it again): deliver this Ready to Ari: build 103")
+
+    // A later event that doesn't speak about the ask (a heartbeat, a note) keeps it handled.
+    recordFlightRecorderEvent(agentRoot, { kind: "agent_note", recordedAt: "2026-12-05T15:14:34.000Z", summary: "heartbeat rested" })
+    resume = readFlightRecorderResume(agentRoot)
+    expect(resume.currentAsk.handledAt).toBe("2026-12-05T14:40:35.000Z")
+    expect(JSON.parse(fs.readFileSync(flightRecorderLatestPath(agentRoot), "utf-8")).currentAsk.handledAt).toBe("2026-12-05T14:40:35.000Z")
+
+    // A new open ask replaces it and is current again.
+    recordFlightRecorderEvent(agentRoot, {
+      kind: "post_turn_persisted",
+      summary: "new ask still in progress",
+      currentAsk: "deliver this Ready to Ari: build 104",
+    })
+    resume = readFlightRecorderResume(agentRoot)
+    expect(resume.currentAsk.handledAt).toBeUndefined()
+    rendered = formatFlightRecorderResume(resume)
+    expect(rendered).toContain("current ask: deliver this Ready to Ari: build 104")
+
+    // Clearing the ask drops the handled mark too, and the flag alone is not recorded without an ask.
+    const cleared = recordFlightRecorderEvent(agentRoot, { kind: "post_turn_persisted", summary: "cleared", currentAsk: null, currentAskHandled: true })
+    expect(cleared.currentAskHandled).toBeUndefined()
+    expect(readFlightRecorderResume(agentRoot).currentAsk.handledAt).toBeUndefined()
+    const flagOnly = recordFlightRecorderEvent(agentRoot, { kind: "agent_note", summary: "flag without ask", currentAskHandled: true })
+    expect(flagOnly).not.toHaveProperty("currentAskHandled")
+  })
+
+  it("rejects latest state whose handled mark is not a timestamp string", async () => {
+    const { flightRecorderLatestPath, readFlightRecorderResume, recordFlightRecorderEvent } = await import("../../arc/flight-recorder")
+    recordFlightRecorderEvent(agentRoot, { kind: "post_turn_persisted", summary: "ok", currentAsk: "ask", nextSafeAction: "next" })
+    const latest = JSON.parse(fs.readFileSync(flightRecorderLatestPath(agentRoot), "utf-8"))
+    latest.currentAsk.handledAt = 42
+    fs.writeFileSync(flightRecorderLatestPath(agentRoot), `${JSON.stringify(latest)}\n`, "utf-8")
+
+    const resume = readFlightRecorderResume(agentRoot)
+    expect(resume.recorderHealth.status).toBe("degraded")
+    expect(resume.recorderHealth.issues[0]).toContain("invalid flight-recorder resume shape")
+  })
+
   it("records maximal events with optional Arc references and unknown event day", async () => {
     const { recordFlightRecorderEvent } = await import("../../arc/flight-recorder")
 
