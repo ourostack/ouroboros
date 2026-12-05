@@ -76,6 +76,14 @@ export function defaultMachineName(deps: {
   return name.toLowerCase().replace(/[^a-z0-9-]+/g, "-")
 }
 
+/** Copilot serves some models (Gemini among them) only to a named integration, and refuses them otherwise with `model_not_available_for_integrator`. */
+export const COPILOT_INTEGRATION_HEADERS = { "Copilot-Integration-Id": "copilot-developer-cli" } as const
+
+/** Copilot takes Claude and Gemini models on /chat/completions and the rest (GPT, Grok) on /responses. */
+export function githubCopilotUsesChatCompletions(model: string): boolean {
+  return /^(claude|gemini)/.test(model)
+}
+
 export function apiBaseForHost(host: string): string {
   return host === "github.com" ? "https://api.github.com" : `https://api.${host}`
 }

@@ -9,7 +9,7 @@ import type {
   OpenAICompatibleProviderConfig,
 } from "./config"
 import { classifyHttpError } from "./providers/error-classification"
-import { COPILOT_INTEGRATION_HEADERS, githubCopilotUsesChatCompletions } from "./providers/github-copilot"
+import { COPILOT_INTEGRATION_HEADERS, githubCopilotUsesChatCompletions } from "./providers/account-pool"
 import { getDefaultModelForProvider } from "./provider-models"
 import { emitNervesEvent } from "../nerves/runtime"
 import {

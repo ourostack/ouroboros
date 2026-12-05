@@ -7,20 +7,12 @@ import { streamChatCompletion, streamResponsesApi, toResponsesInput, toResponses
 import { getModelCapabilities } from "../model-capabilities";
 import { classifyHttpError } from "./error-classification";
 import * as path from "path";
-import { AccountPool, createPooledCaller, fetchDirectReadings, getAccountPool, parseAccountPool, type PooledCaller } from "./account-pool";
+import { AccountPool, COPILOT_INTEGRATION_HEADERS, createPooledCaller, fetchDirectReadings, getAccountPool, githubCopilotUsesChatCompletions, parseAccountPool, type PooledCaller } from "./account-pool";
 import { loadFleetQuota, mergeReadings, publishAgentBurn } from "../quota/fleet-readings";
 
 export const classifyGithubCopilotError = classifyHttpError
 
 const IMAGE_PART_PATTERN = /"type"\s*:\s*"(?:image_url|input_image)"/
-
-/** Copilot serves some models (Gemini among them) only to a named integration, and refuses them otherwise with `model_not_available_for_integrator`. */
-export const COPILOT_INTEGRATION_HEADERS = { "Copilot-Integration-Id": "copilot-developer-cli" } as const
-
-/** Copilot takes Claude and Gemini models on /chat/completions and the rest (GPT, Grok) on /responses. */
-export function githubCopilotUsesChatCompletions(model: string): boolean {
-  return /^(claude|gemini)/.test(model)
-}
 
 /**
  * Every Copilot request names its integration. Copilot rejects a request that contains images unless it also

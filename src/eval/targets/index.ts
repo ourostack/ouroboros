@@ -9,9 +9,9 @@
  * Each call costs the model's premium-request multiplier from Copilot's `/models` listing, or `--premium-multiplier`
  * when the listing has none. There is no default: without either the target refuses to start, before any call.
  */
-import { COPILOT_INTEGRATION_HEADERS, createGithubCopilotProviderRuntime } from "../../heart/providers/github-copilot"
+import { createGithubCopilotProviderRuntime } from "../../heart/providers/github-copilot"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
-import { apiBaseForHost, parseAccountPool, type PoolAccount } from "../../heart/providers/account-pool"
+import { apiBaseForHost, COPILOT_INTEGRATION_HEADERS, parseAccountPool, type PoolAccount } from "../../heart/providers/account-pool"
 import { directReading } from "../../heart/quota/fleet-readings"
 import type { QuotaReading } from "../../heart/quota/tranche"
 import type { GithubCopilotProviderConfig, MinimaxProviderConfig } from "../../heart/config"
