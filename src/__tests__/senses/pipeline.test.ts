@@ -431,6 +431,10 @@ describe("selectCheckpointCurrentAsk", () => {
   it("returns null without a current utterance or reaction", () => {
     expect(selectCheckpointCurrentAsk({ currentUserMessage: "   " })).toBeNull()
   })
+
+  it("leaves the recorded ask alone on a habit turn, whose message is its own prompt", () => {
+    expect(selectCheckpointCurrentAsk({ currentUserMessage: "## Arc resume\ncurrent ask: x", habitTurn: true })).toBeUndefined()
+  })
 })
 
 describe("handleInboundTurn", () => {
@@ -1387,6 +1391,8 @@ describe("handleInboundTurn", () => {
       continuityIngressTexts?: string[]
       orientationFrame?: RunAgentOptions["orientationFrame"]
       includeSecondObligation?: boolean
+      habitTurn?: boolean
+      priorAsk?: string
     }) {
       const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-current-ask-authority-"))
       const agentRootSpy = vi.spyOn(identity, "getAgentRoot" as any).mockReturnValue(agentRoot)
@@ -1425,6 +1431,14 @@ describe("handleInboundTurn", () => {
           recentClaimIds: ["claim-current-ask-authority"],
           unverifiedClaimIds: ["claim-current-ask-authority"],
         })
+        if (options.priorAsk) {
+          recordFlightRecorderEvent(agentRoot, {
+            kind: "post_turn_persisted",
+            summary: "an earlier turn finished its ask",
+            currentAsk: options.priorAsk,
+            currentAskHandled: true,
+          })
+        }
         mockBuildTurnContext.mockResolvedValue({
           ...defaultTurnContext(),
           pendingObligations: staleObligations,
@@ -1442,8 +1456,11 @@ describe("handleInboundTurn", () => {
               state: { mustResolveBeforeHandoff: true },
             }),
           },
-          runAgentOptions: options.orientationFrame
-            ? { orientationFrame: options.orientationFrame }
+          runAgentOptions: options.orientationFrame || options.habitTurn
+            ? {
+                ...(options.orientationFrame ? { orientationFrame: options.orientationFrame } : {}),
+                ...(options.habitTurn ? { toolContext: { habitSession: {} } as any } : {}),
+              }
             : undefined,
           runAgent: thrown
             ? vi.fn().mockRejectedValue(thrown)
@@ -1610,12 +1627,37 @@ describe("handleInboundTurn", () => {
       } else {
         expect(checkpoint.resume.blockedBecause).toEqual([])
       }
+      // A turn that replied, chose not to, or rested finished its ask: Arc keeps it only as handled history.
+      const handled = outcome === "settled" || outcome === "observed" || outcome === "rested"
+      expect(checkpoint.resume.currentAsk.handledAt).toBe(handled ? checkpoint.latestEvent.recordedAt : undefined)
       const savedState = checkpoint.postTurn.mock.calls[0]?.[4]
       const clearsContinuation = outcome === "settled"
         || outcome === "blocked"
         || outcome === "superseded"
         || outcome === "observed"
       expect(savedState?.mustResolveBeforeHandoff).toBe(clearsContinuation ? undefined : true)
+    })
+
+    it("keeps a delivered ask handled across a later habit turn instead of reviving it as current", async () => {
+      // Incident 2026-12-05: an inbox ask (deliver a Ready to Ari) was sent and the turn rested, but the next
+      // heartbeat saw it as "current ask" and sent the Ready again.
+      const deliveredAsk = "deliver this Ready to Ari: \"Ready: Gatefold build 103\""
+      const checkpoint = await recordCheckpointWithStaleObligation({
+        outcome: "rested",
+        habitTurn: true,
+        priorAsk: deliveredAsk,
+        messages: [{ role: "user", content: `## Arc resume\ncurrent ask: ${deliveredAsk}\n\nheartbeat body` }],
+        continuityIngressTexts: undefined,
+      })
+
+      expect(checkpoint.caught).toBeUndefined()
+      expect(checkpoint.latestEvent).not.toHaveProperty("currentAsk")
+      expect(checkpoint.resume.currentAsk.value).toBe(deliveredAsk)
+      expect(checkpoint.resume.currentAsk.handledAt).toEqual(expect.any(String))
+      const { formatFlightRecorderResume } = await import("../../arc/flight-recorder")
+      const rendered = formatFlightRecorderResume(checkpoint.resume)
+      expect(rendered).not.toContain("current ask:")
+      expect(rendered).toContain("don't do it again")
     })
 
     it("uses the canonical current reaction description instead of stale obligation text", async () => {

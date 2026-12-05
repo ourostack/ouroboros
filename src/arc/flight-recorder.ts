@@ -27,6 +27,8 @@ export interface FlightRecorderResume {
     value: string | null
     confidence: FlightRecorderConfidence
     sourceEventIds: string[]
+    /** When the turn that carried this ask finished it (settled, observed or rested). Absent while the ask is open. */
+    handledAt?: string
   }
   nextSafeAction: {
     value: string | null
@@ -77,6 +79,8 @@ export interface FlightRecorderEvent {
   sessionRef?: string
   summary: string
   currentAsk?: string | null
+  /** The turn that recorded `currentAsk` finished it, so the ask is history, not work to redo. */
+  currentAskHandled?: boolean
   nextSafeAction?: string | null
   stopBefore?: string[]
   blockedBecause?: string[]
@@ -281,6 +285,7 @@ function normalizeEvent(input: RecordFlightRecorderEventInput): FlightRecorderEv
     ...(input.sessionRef ? { sessionRef: input.sessionRef } : {}),
     summary: capStructuredRecordString(input.summary),
     ...(input.currentAsk !== undefined ? { currentAsk: input.currentAsk ? capStructuredRecordString(input.currentAsk) : null } : {}),
+    ...(input.currentAsk && input.currentAskHandled ? { currentAskHandled: true } : {}),
     ...(input.nextSafeAction !== undefined ? { nextSafeAction: input.nextSafeAction ? capStructuredRecordString(input.nextSafeAction) : null } : {}),
     ...(input.stopBefore ? { stopBefore: cappedArray(input.stopBefore)! } : {}),
     ...(input.blockedBecause ? { blockedBecause: cappedArray(input.blockedBecause)! } : {}),
@@ -346,6 +351,7 @@ export function isFlightRecorderResume(value: unknown): value is FlightRecorderR
     && isNullableString(currentAsk.value)
     && (currentAsk.confidence === "current" || currentAsk.confidence === "stale_risky" || currentAsk.confidence === "unknown")
     && isStringArray(currentAsk.sourceEventIds)
+    && (currentAsk.handledAt === undefined || typeof currentAsk.handledAt === "string")
     && !!nextSafeAction
     && typeof nextSafeAction === "object"
     && !Array.isArray(nextSafeAction)
@@ -728,6 +734,9 @@ function latestFromEvent(event: FlightRecorderEvent, previous: FlightRecorderRes
   const currentAskValue = event.currentAsk !== undefined ? event.currentAsk : previous.currentAsk.value
   const nextSafeActionValue = event.nextSafeAction !== undefined ? event.nextSafeAction : previous.nextSafeAction.value
   const currentAskSourceEventIds = event.currentAsk !== undefined ? [event.id] : previous.currentAsk.sourceEventIds
+  const currentAskHandledAt = event.currentAsk !== undefined
+    ? (event.currentAskHandled ? event.recordedAt : undefined)
+    : previous.currentAsk.handledAt
   const nextSafeActionSourceEventIds = event.nextSafeAction !== undefined ? [event.id] : previous.nextSafeAction.sourceEventIds
   const inheritedBlocker = event.blockedBecause === undefined && previous.blockedBecause.length > 0
   const lastSafeCheckpointEventIds = inheritedBlocker
@@ -747,6 +756,7 @@ function latestFromEvent(event: FlightRecorderEvent, previous: FlightRecorderRes
       value: currentAskValue,
       confidence: hasCurrentAsk ? "current" : "unknown",
       sourceEventIds: currentAskSourceEventIds,
+      ...(hasCurrentAsk && currentAskHandledAt ? { handledAt: currentAskHandledAt } : {}),
     },
     nextSafeAction: {
       value: nextSafeActionValue,
@@ -1329,7 +1339,13 @@ export function formatFlightRecorderResume(resume: FlightRecorderResume): string
   const lines = ["## Arc resume"]
   lines.push(`can continue: ${resume.canContinue ? "yes" : "no"}`)
   lines.push(`complete state: ${resume.hasCompleteState ? "yes" : "no"}`)
-  if (resume.currentAsk.value) lines.push(`current ask: ${resume.currentAsk.value}`)
+  if (resume.currentAsk.value) {
+    // A finished ask stays visible for orientation, but it is labelled as done so a later turn
+    // (a heartbeat, a resume) doesn't carry it out a second time.
+    lines.push(resume.currentAsk.handledAt
+      ? `last ask (already handled at ${resume.currentAsk.handledAt}; done, don't do it again): ${resume.currentAsk.value}`
+      : `current ask: ${resume.currentAsk.value}`)
+  }
   if (resume.nextSafeAction.value) lines.push(`next safe action: ${resume.nextSafeAction.value}`)
   if (resume.nextSafeAction.stopBefore.length > 0) lines.push(`stop before: ${resume.nextSafeAction.stopBefore.join(", ")}`)
   if (resume.blockedBecause.length > 0) lines.push(`blocked: ${resume.blockedBecause.join("; ")}`)

@@ -255,7 +255,12 @@ function latestUserAuthoredText(messages: ChatCompletionMessageParam[], continui
 export function selectCheckpointCurrentAsk(input: {
   currentUserMessage?: string
   orientationFrame?: OrientationFrame
-}): string | null {
+  /** A habit turn's message is the habit's own prompt (it embeds the Arc resume), not an ask. */
+  habitTurn?: boolean
+}): string | null | undefined {
+  // undefined leaves the recorded ask as it was, so a heartbeat neither nests its prompt into
+  // the Arc nor revives an ask an earlier turn already finished.
+  if (input.habitTurn) return undefined
   const frameSpeech = input.orientationFrame?.currentUserSpeech
     .map((speech) => speech.trim())
     .filter(Boolean)
@@ -268,6 +273,11 @@ export function selectCheckpointCurrentAsk(input: {
 
 function sessionRefForFlightRecorder(session: { friendId: string; channel: Channel; key: string }): string {
   return `${session.friendId}/${session.channel}/${session.key}`
+}
+
+/** A turn that ended in one of these finished what it was asked: it replied, chose not to, or rested. */
+function turnHandledItsAsk(outcome: RunAgentOutcome): boolean {
+  return outcome === "settled" || outcome === "observed" || outcome === "rested"
 }
 
 function isTerminalWithoutContinuation(outcome: RunAgentOutcome, hasActiveContinuation: boolean): boolean {
@@ -324,7 +334,7 @@ function readPostTurnFlightRecorderArcSnapshot(agentRoot: string): FlightRecorde
 function recordTurnFlightRecorderCheckpoint(input: {
   agentRoot: string
   currentSession: { friendId: string; channel: Channel; key: string; sessionPath: string }
-  currentAsk: string | null
+  currentAsk: string | null | undefined
   nextSafeAction: string | null
   outcome: RunAgentOutcome
   sessionPersisted: boolean
@@ -359,6 +369,7 @@ function recordTurnFlightRecorderCheckpoint(input: {
       ? `persisted ${input.currentSession.channel}/${input.currentSession.key} turn with outcome ${input.outcome}`
       : `runAgent threw before session persistence for ${input.currentSession.channel}/${input.currentSession.key}`,
     currentAsk: input.currentAsk,
+    ...(input.currentAsk && turnHandledItsAsk(input.outcome) ? { currentAskHandled: true } : {}),
     nextSafeAction,
     blockedBecause,
     stopBefore: blockedBecause.length > 0 ? ["acting on stale context"] : [],
@@ -1413,6 +1424,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   const checkpointCurrentAsk = selectCheckpointCurrentAsk({
     currentUserMessage: runAgentOptions.toolContext?.currentUserMessage ?? currentUserMessage,
     orientationFrame: runAgentOptions.orientationFrame,
+    habitTurn: Boolean(runAgentOptions.toolContext?.habitSession),
   })
 
   const runLedger = prepareInboundRunLedger({
