@@ -1534,6 +1534,110 @@ export function dropReplayedImages(
   })
 }
 
+// A provider's gateway refuses a request body over a size limit with 413, however few tokens it holds: images count for
+// few tokens and many bytes. Copilot accepted 4.75 MiB and refused 5 MiB for every model probed (2026-12-05), so its
+// requests stay under 4 MB. Other providers' limits are far higher; the default only stops a runaway body.
+const PROVIDER_MAX_REQUEST_BYTES: Partial<Record<ProviderId, number>> = { "github-copilot": 4_000_000 }
+const DEFAULT_MAX_REQUEST_BYTES = 30_000_000
+// The smallest request a run of 413s shrinks the budget to before the turn gives up.
+const MIN_REQUEST_BYTES = 65_536
+
+export function maxRequestBytes(provider: ProviderId): number {
+  return PROVIDER_MAX_REQUEST_BYTES[provider] ?? DEFAULT_MAX_REQUEST_BYTES
+}
+
+export function requestBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8")
+}
+
+const IMAGE_NOT_SENT = "[an image you saw earlier, not sent again to keep the request under the provider's size limit]"
+const OLDER_HISTORY_NOT_SENT = "[older conversation not sent this time to keep the request under the provider's size limit]"
+
+export interface FittedRequest {
+  messages: OpenAI.ChatCompletionMessageParam[]
+  imagesDropped: number
+  messagesDropped: number
+  resultsShortened: number
+  bytes: number
+}
+
+/**
+ * Fit a request under a byte budget so the provider never answers 413. In order, until it fits: images from earlier turns
+ * (oldest first), the oldest history before the current turn (a tool result goes with its call), images in the current
+ * turn (oldest first), then the longest tool results in the current turn, cut to fit. The current user message's text
+ * and the system prompt are always sent.
+ */
+export function fitRequestBytes(
+  input: OpenAI.ChatCompletionMessageParam[],
+  budget: number,
+  keepFrom: number,
+): FittedRequest {
+  let messages = [...input]
+  let current = Math.max(0, Math.min(keepFrom, messages.length))
+  // Kept as a running sum (a message's JSON plus its comma), so fitting a long history stays linear.
+  let bytes = 2 + messages.reduce((sum, message) => sum + requestBytes(message) + 1, 0)
+  const replace = (index: number, next: OpenAI.ChatCompletionMessageParam): void => {
+    bytes += requestBytes(next) - requestBytes(messages[index])
+    messages[index] = next
+  }
+  const fitted = { imagesDropped: 0, messagesDropped: 0, resultsShortened: 0 }
+  const done = (): FittedRequest => ({ messages, ...fitted, bytes })
+  if (bytes <= budget) return done()
+
+  const dropImages = (from: number, to: number): void => {
+    for (let index = from; index < to && bytes > budget; index++) {
+      const message = messages[index]
+      if (!Array.isArray(message.content) || !message.content.some((part) => isImageContentPart(part))) continue
+      const content = message.content.map((part) => isImageContentPart(part) ? { type: "text" as const, text: IMAGE_NOT_SENT } : part)
+      fitted.imagesDropped += message.content.filter((part) => isImageContentPart(part)).length
+      replace(index, { ...message, content } as OpenAI.ChatCompletionMessageParam)
+    }
+  }
+
+  dropImages(0, current)
+
+  // Oldest history first, never the system prompt; an assistant's tool results leave with it.
+  let notedAt = -1
+  while (bytes > budget) {
+    const first = messages.findIndex((message, index) => index < current && index !== notedAt && message.role !== "system")
+    if (first === -1) break
+    let end = first + 1
+    while (end < current && messages[end].role === "tool") end++
+    for (const removed of messages.splice(first, end - first)) bytes -= requestBytes(removed) + 1
+    fitted.messagesDropped += end - first
+    current -= end - first
+    if (notedAt === -1) {
+      const note: OpenAI.ChatCompletionMessageParam = { role: "user", content: OLDER_HISTORY_NOT_SENT }
+      messages.splice(first, 0, note)
+      bytes += requestBytes(note) + 1
+      notedAt = first
+      current += 1
+    }
+  }
+
+  dropImages(current, messages.length)
+
+  // Last: the current turn's own tool results, longest first, cut to what fits.
+  while (bytes > budget) {
+    let longest = -1
+    for (let index = current; index < messages.length; index++) {
+      const message = messages[index]
+      if (message.role !== "tool" || typeof message.content !== "string") continue
+      if (longest === -1 || (message.content.length > (messages[longest].content as string).length)) longest = index
+    }
+    if (longest === -1) break
+    const message = messages[longest] as OpenAI.ChatCompletionToolMessageParam & { content: string }
+    const over = bytes - budget
+    const keep = Math.max(0, message.content.length - over - 200)
+    if (keep >= message.content.length) break
+    const content = `${message.content.slice(0, keep)}\n[result cut here: the rest was ${message.content.length - keep} characters, over the provider's request size limit]`
+    if (content.length >= message.content.length) break
+    replace(longest, { ...message, content })
+    fitted.resultsShortened += 1
+  }
+  return done()
+}
+
 const RETRY_LABELS: Record<ProviderErrorClassification, string> = {
   "auth-failure": "auth error",
   "usage-limit": "usage limit",
@@ -1886,6 +1990,11 @@ async function runCountedTurn(
   let done = false;
   let lastUsage: UsageData | undefined;
   let overflowRetried = false;
+  // The share of the provider's request size limit this turn may use; each 413 halves it, and later steps keep it.
+  let requestByteScale = 1;
+  // After a 413, images from earlier turns stay out of every later request this turn: they were seen when they arrived.
+  let replayedImagesOff = false;
+  let lastRequestBytes = 0;
   let rejectedRequestRetried = false;
   let replayedReasoningDropped = false;
   let outcome: RunAgentOutcome = "settled";
@@ -2281,6 +2390,17 @@ async function runCountedTurn(
           : callbacks.settleOutputMode === "final_only" || relationship !== undefined
             ? createFinalOnlyTextBuffer(callbacks)
             : null;
+        // Every request fits the provider's size limit before it leaves: a 413 must never end the turn.
+        const fixedBytes = requestBytes(activeTools) + requestBytes(deferralPool) + requestBytes(structuredSystemPrompt) + 16_384
+        const byteBudget = Math.max(0, Math.floor(maxRequestBytes(providerRuntime.id) * requestByteScale) - fixedBytes)
+        if (replayedImagesOff) attemptMessages = dropReplayedImages(attemptMessages, currentTurnStart())
+        const fittedRequest = fitRequestBytes(attemptMessages, byteBudget, currentTurnStart())
+        lastRequestBytes = fittedRequest.bytes + fixedBytes
+        if (fittedRequest.imagesDropped + fittedRequest.messagesDropped + fittedRequest.resultsShortened > 0) {
+          attemptMessages = fittedRequest.messages
+          providerRuntime.resetTurnState(attemptMessages)
+          emitNervesEvent({ level: "info", component: "engine", event: "engine.request_bytes_fitted", message: "fitted the request under the provider's size limit", meta: { provider: providerRuntime.id, model: providerRuntime.model, budget: byteBudget, bytes: fittedRequest.bytes, imagesDropped: fittedRequest.imagesDropped, messagesDropped: fittedRequest.messagesDropped, resultsShortened: fittedRequest.resultsShortened, scale: requestByteScale } })
+        }
         try {
           return await providerRuntime.streamTurn({
             messages: joinAdjacentUserMessages(attemptMessages),
@@ -2308,6 +2428,14 @@ async function runCountedTurn(
           return await callProviderTurn()
         } catch (error) {
           if (error instanceof ProviderAttemptAbortError) throw error
+          // 413 is about bytes, not tokens: leave out earlier turns' images, then halve what this turn sends, until it fits.
+          if ((error as { status?: unknown }).status === 413 && (!replayedImagesOff || lastRequestBytes / 2 >= MIN_REQUEST_BYTES)) {
+            if (replayedImagesOff) requestByteScale = Math.min(requestByteScale / 2, lastRequestBytes / 2 / maxRequestBytes(providerRuntime.id))
+            replayedImagesOff = true
+            emitNervesEvent({ level: "warn", component: "engine", event: "engine.request_too_large_retry", message: "provider refused the request as too large; retrying under a smaller size budget", meta: { provider: providerRuntime.id, model: providerRuntime.model, scale: requestByteScale } })
+            callbacks.onError(new Error("request too large, sending less history and retrying..."), "transient");
+            return callProviderTurnWithOverflowRecovery()
+          }
           // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one.
           const refusedLarge = isRejectedRequest(error) && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
           if ((isContextOverflow(error) || refusedLarge) && !overflowRetried) {
