@@ -259,6 +259,46 @@ describe("createGithubCopilotProviderRuntime", () => {
     expect(runtime.capabilities.has("reasoning-effort")).toBe(true)
   })
 
+  it("gemini-4-neon offers the efforts Copilot lists for it, so the agent can set its own", async () => {
+    await setupConfig({
+      providers: {
+        "github-copilot": { githubToken: "ghp_test123", baseUrl: "https://api.copilot.example.com" },
+      },
+    })
+    const { createGithubCopilotProviderRuntime } = await import("../../../heart/providers/github-copilot")
+    const runtime = createGithubCopilotProviderRuntime("gemini-4-neon")
+    expect(runtime.capabilities.has("reasoning-effort")).toBe(true)
+    expect(runtime.supportedReasoningEfforts).toEqual(["low", "medium", "high", "xhigh"])
+  })
+
+  it.each([
+    ["gemini-4-neon", "xhigh", "xhigh"],
+    ["gemini-4-neon", "low", "low"],
+    ["claude-opus-5.5", "max", "max"],
+    ["gemini-4-neon", "max", undefined],
+    ["gemini-4-neon", undefined, undefined],
+    ["claude-unlisted-model", "medium", undefined],
+  ])("chat completions: %s with effort %s sends reasoning_effort %s", async (model, effort, sent) => {
+    await setupConfig({
+      providers: {
+        "github-copilot": { githubToken: "ghp_test123", baseUrl: "https://api.copilot.example.com" },
+      },
+    })
+    mockStreamChatCompletion.mockResolvedValue({ content: "", toolCalls: [], outputItems: [] })
+    const { createGithubCopilotProviderRuntime } = await import("../../../heart/providers/github-copilot")
+    const runtime = createGithubCopilotProviderRuntime(model)
+    const callbacks = { onModelStart: vi.fn(), onModelStreamStart: vi.fn(), onTextChunk: vi.fn(), onReasoningChunk: vi.fn(), onToolStart: vi.fn(), onToolEnd: vi.fn(), onError: vi.fn() }
+    await runtime.streamTurn({
+      messages: [{ role: "user", content: "hi" }],
+      activeTools: [],
+      callbacks,
+      reasoningEffort: effort,
+    })
+    const params = mockStreamChatCompletion.mock.calls[0][1] as Record<string, unknown>
+    expect(params.reasoning_effort).toBe(sent)
+    expect("reasoning_effort" in params).toBe(sent !== undefined)
+  })
+
   it("Claude model: a required tool choice is sent as auto because thinking rejects required", async () => {
     await setupConfig({
       providers: {

@@ -40,6 +40,12 @@ describe("model-capabilities", () => {
       expect(MODEL_CAPABILITIES["gpt-6-astra"]).toEqual({ reasoningEffort: CLAUDE_EFFORTS, phase: true, maxOutputTokens: 128000, contextWindowTokens: 400000, vision: true })
     })
 
+    it("has a gemini-4-neon row with the efforts Copilot's /models lists for it", async () => {
+      emitTestEvent("gemini-4-neon registry entry")
+      const { MODEL_CAPABILITIES } = await import("../../heart/model-capabilities")
+      expect(MODEL_CAPABILITIES["gemini-4-neon"]).toEqual({ reasoningEffort: ["low", "medium", "high", "xhigh"], maxOutputTokens: 65536, contextWindowTokens: 1048576, vision: true })
+    })
+
     it("has a gpt-5.5 row topping out at xhigh", async () => {
       emitTestEvent("gpt-5.5 registry entry")
       const { MODEL_CAPABILITIES } = await import("../../heart/model-capabilities")
