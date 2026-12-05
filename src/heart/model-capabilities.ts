@@ -127,6 +127,7 @@ export const MODEL_CAPABILITIES: Record<string, ModelCapabilities> = {
     contextWindowTokens: 400000,
     vision: true,
   },
+  "gemini-4-neon": { maxOutputTokens: 65536, contextWindowTokens: 1048576, vision: true },
   "MiniMax-Text-01": {
     vision: true,
   },

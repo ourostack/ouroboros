@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { getGithubCopilotConfig, type GithubCopilotProviderConfig } from "../config";
 import { emitNervesEvent } from "../../nerves/runtime";
-import type { ProviderCapability, ProviderErrorClassification, ProviderRuntime, ProviderTurnRequest } from "../core";
+import type { ProviderCapability, ProviderRuntime, ProviderTurnRequest } from "../core";
 import type { ResponseItem, TurnResult } from "../streaming";
 import { streamChatCompletion, streamResponsesApi, toResponsesInput, toResponsesTools, truncateResponsesFunctionCallOutput } from "../streaming";
 import { getModelCapabilities } from "../model-capabilities";
@@ -10,24 +10,28 @@ import * as path from "path";
 import { AccountPool, createPooledCaller, fetchDirectReadings, getAccountPool, parseAccountPool, type PooledCaller } from "./account-pool";
 import { loadFleetQuota, mergeReadings, publishAgentBurn } from "../quota/fleet-readings";
 
-export function classifyGithubCopilotError(error: Error): ProviderErrorClassification {
-  return classifyHttpError(error)
-}
-
+export const classifyGithubCopilotError = classifyHttpError
 
 const IMAGE_PART_PATTERN = /"type"\s*:\s*"(?:image_url|input_image)"/
 
+/** Copilot serves some models (Gemini among them) only to a named integration, and refuses them otherwise with `model_not_available_for_integrator`. */
+export const COPILOT_INTEGRATION_HEADERS = { "Copilot-Integration-Id": "copilot-developer-cli" } as const
+
+/** Copilot takes Claude and Gemini models on /chat/completions and the rest (GPT, Grok) on /responses. */
+export function githubCopilotUsesChatCompletions(model: string): boolean {
+  return /^(claude|gemini)/.test(model)
+}
+
 /**
- * Copilot rejects a request that contains images unless it carries `Copilot-Vision-Request: true`.
- * Add it only to requests whose JSON body holds an image part.
+ * Every Copilot request names its integration. Copilot rejects a request that contains images unless it also
+ * carries `Copilot-Vision-Request: true`, so that header goes only on requests whose JSON body holds an image part.
  */
-export function withCopilotVisionHeader(fetchImpl?: typeof fetch): typeof fetch {
+export function withCopilotHeaders(fetchImpl?: typeof fetch): typeof fetch {
   return (input, init) => {
-    const send = fetchImpl ?? globalThis.fetch
-    if (typeof init?.body !== "string" || !IMAGE_PART_PATTERN.test(init.body)) return send(input, init)
-    const headers = new Headers(init.headers)
-    headers.set("Copilot-Vision-Request", "true")
-    return send(input, { ...init, headers })
+    const headers = new Headers(init?.headers)
+    for (const [name, value] of Object.entries(COPILOT_INTEGRATION_HEADERS)) headers.set(name, value)
+    if (typeof init?.body === "string" && IMAGE_PART_PATTERN.test(init.body)) headers.set("Copilot-Vision-Request", "true")
+    return (fetchImpl ?? globalThis.fetch)(input, { ...init, headers })
   }
 }
 
@@ -52,7 +56,7 @@ export interface GithubCopilotRuntimeOwner {
 export function createGithubCopilotPooledCaller(config: GithubCopilotProviderConfig, owner?: GithubCopilotRuntimeOwner): PooledCaller<OpenAI> | null {
   const accounts = parseAccountPool(config.accountPool);
   if (accounts.length === 0) return null;
-  const makeClient = (account: { githubToken: string; baseUrl: string }) => new OpenAI({ apiKey: account.githubToken, baseURL: account.baseUrl, maxRetries: 0, fetch: withCopilotVisionHeader() });
+  const makeClient = (account: { githubToken: string; baseUrl: string }) => new OpenAI({ apiKey: account.githubToken, baseURL: account.baseUrl, maxRetries: 0, fetch: withCopilotHeaders() });
   if (!owner) return createPooledCaller(new AccountPool(accounts, { agent: "(unowned)", switchLog: "", appendLine: () => {} }), makeClient);
   const gist = config.fleetGistId && config.fleetGistToken ? { gistId: config.fleetGistId, token: config.fleetGistToken } : null;
   const pool = getAccountPool(accounts, {
@@ -93,7 +97,7 @@ export function createGithubCopilotProviderRuntime(
     );
   }
 
-  const isCompletionsModel = model.startsWith("claude");
+  const isCompletionsModel = githubCopilotUsesChatCompletions(model);
   const modelCaps = getModelCapabilities(model);
   const capabilities = new Set<ProviderCapability>();
   /* v8 ignore next -- branch: capability detection tested via unit test @preserve */
@@ -105,19 +109,30 @@ export function createGithubCopilotProviderRuntime(
     apiKey: config.githubToken,
     baseURL: config.baseUrl,
     maxRetries: 0,
-    fetch: withCopilotVisionHeader(),
+    fetch: withCopilotHeaders(),
   });
   const callModel = <T>(fallback: OpenAI, request: (client: OpenAI) => Promise<T>): Promise<T> =>
     pooled ? pooled.call((pooledClient) => request(pooledClient)) : request(fallback);
 
+  const shared = {
+    id: "github-copilot" as const,
+    model,
+    client,
+    capabilities,
+    supportedReasoningEfforts: modelCaps.reasoningEffort,
+    /* v8 ignore start -- network read: the parsing is tested via contextWindowFromModels @preserve */
+    async fetchContextWindow(this: ProviderRuntime, signal?: AbortSignal): Promise<number | undefined> {
+      const page = await callModel(this.client as OpenAI, (turnClient) => turnClient.models.list({ signal }))
+      return contextWindowFromModels(page.data, this.model)
+    },
+    /* v8 ignore stop */
+    classifyError: classifyGithubCopilotError,
+  };
+
   if (isCompletionsModel) {
-    // Chat completions path (Claude models via Copilot)
+    // Chat completions path (Claude and Gemini models via Copilot)
     return {
-      id: "github-copilot",
-      model,
-      client,
-      capabilities,
-      supportedReasoningEfforts: modelCaps.reasoningEffort,
+      ...shared,
       resetTurnState(_messages: OpenAI.ChatCompletionMessageParam[]): void {
         // No provider-owned turn state for chat-completions path.
       },
@@ -150,12 +165,6 @@ export function createGithubCopilotProviderRuntime(
         }
       },
       /* v8 ignore stop */
-      /* v8 ignore start -- network read: the parsing is tested via contextWindowFromModels @preserve */
-      async fetchContextWindow(signal?: AbortSignal): Promise<number | undefined> {
-        const page = await callModel(this.client as OpenAI, (turnClient) => turnClient.models.list({ signal }))
-        return contextWindowFromModels(page.data, this.model)
-      },
-      /* v8 ignore stop */
       /* v8 ignore start -- ping: tested via provider-ping.test.ts @preserve */
       async ping(signal?: AbortSignal): Promise<void> {
         await callModel(this.client as OpenAI, (turnClient) => turnClient.chat.completions.create(
@@ -164,10 +173,6 @@ export function createGithubCopilotProviderRuntime(
         ))
       },
       /* v8 ignore stop */
-      /* v8 ignore next 3 -- delegation: classification logic tested via classifyGithubCopilotError @preserve */
-      classifyError(error: Error): ProviderErrorClassification {
-        return classifyGithubCopilotError(error);
-      },
     };
   }
 
@@ -175,11 +180,7 @@ export function createGithubCopilotProviderRuntime(
   let nativeInput: ResponseItem[] | null = null;
   let nativeInstructions = "";
   return {
-    id: "github-copilot",
-    model,
-    client,
-    capabilities,
-    supportedReasoningEfforts: modelCaps.reasoningEffort,
+    ...shared,
     /* v8 ignore start -- responses path: tested via mock assertions in github-copilot.test.ts @preserve */
     resetTurnState(messages: OpenAI.ChatCompletionMessageParam[]): void {
       const { instructions, input } = toResponsesInput(messages);
@@ -219,12 +220,6 @@ export function createGithubCopilotProviderRuntime(
       }
     },
     /* v8 ignore stop */
-    /* v8 ignore start -- network read: the parsing is tested via contextWindowFromModels @preserve */
-    async fetchContextWindow(signal?: AbortSignal): Promise<number | undefined> {
-      const page = await callModel(this.client as OpenAI, (turnClient) => turnClient.models.list({ signal }))
-      return contextWindowFromModels(page.data, this.model)
-    },
-    /* v8 ignore stop */
     /* v8 ignore start -- ping: tested via provider-ping.test.ts @preserve */
     async ping(signal?: AbortSignal): Promise<void> {
       await callModel(this.client as OpenAI, (turnClient) => turnClient.responses.create(
@@ -233,9 +228,5 @@ export function createGithubCopilotProviderRuntime(
       ))
     },
     /* v8 ignore stop */
-    /* v8 ignore next 3 -- delegation: classification logic tested via classifyGithubCopilotError @preserve */
-    classifyError(error: Error): ProviderErrorClassification {
-      return classifyGithubCopilotError(error);
-    },
   };
 }

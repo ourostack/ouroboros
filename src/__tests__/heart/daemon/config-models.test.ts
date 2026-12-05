@@ -174,7 +174,9 @@ describe("listGithubCopilotModels", () => {
       { id: "gpt-4o", name: "GPT-4o", capabilities: ["chat"] },
       { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
     ]
-    const models = await listGithubCopilotModels("https://api.example.com", "tok", makeMockFetch(body))
+    const mockFetch = vi.fn(makeMockFetch(body))
+    const models = await listGithubCopilotModels("https://api.example.com", "tok", mockFetch as unknown as typeof fetch)
+    expect(mockFetch.mock.calls[0][1]).toMatchObject({ headers: { "Copilot-Integration-Id": "copilot-developer-cli" } })
     expect(models).toHaveLength(2)
     expect(models[0].id).toBe("gpt-4o")
     expect(models[0].capabilities).toEqual(["chat"])
@@ -427,18 +429,19 @@ describe("pingGithubCopilotModel", () => {
     expect(result).toEqual({ ok: true })
   })
 
-  it("uses /chat/completions for claude models", async () => {
-    emitTestEvent("pingGithubCopilotModel claude endpoint")
+  it.each(["claude-sonnet-4.6", "gemini-4-neon"])("uses /chat/completions for %s, naming the Copilot integration", async (model) => {
+    emitTestEvent("pingGithubCopilotModel chat endpoint")
     let requestedUrl = ""
-    let requestedBody = ""
+    let requestedInit: RequestInit = {}
     const mockFetch = (async (url: string, init: RequestInit) => {
       requestedUrl = url as string
-      requestedBody = init?.body as string
+      requestedInit = init
       return { ok: true, status: 200, json: async () => ({}) }
     }) as unknown as typeof fetch
-    await pingGithubCopilotModel("https://api.example.com", "tok", "claude-sonnet-4.6", mockFetch)
+    await pingGithubCopilotModel("https://api.example.com", "tok", model, mockFetch)
     expect(requestedUrl).toBe("https://api.example.com/chat/completions")
-    expect(JSON.parse(requestedBody)).toMatchObject({ model: "claude-sonnet-4.6", max_tokens: 1 })
+    expect(JSON.parse(requestedInit.body as string)).toMatchObject({ model, max_tokens: 1 })
+    expect(requestedInit.headers).toMatchObject({ "Copilot-Integration-Id": "copilot-developer-cli" })
   })
 
   it("uses /responses for non-claude models", async () => {
