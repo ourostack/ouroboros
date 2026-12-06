@@ -5407,7 +5407,7 @@ function stringField(record: Record<string, unknown>, key: string): string {
 
 interface TrackedMailOperation {
   record: BackgroundOperationRecord
-  running: (summary: string, detail?: string, progress?: { current?: number; total?: number; unit?: string }) => void
+  running: (summary: string) => void
   update: (
     summary: string,
     detail?: string,
@@ -5555,15 +5555,13 @@ function ensureTrackedMailOperation(input: {
   })
   return {
     record,
-    running: (summary, detail, progress) => {
+    running: (summary) => {
       markBackgroundOperationRunning({
         agentName: input.agentName,
         agentRoot,
         id: operationId,
         startedAt: cliNowIso(input.deps),
         summary,
-        ...(detail ? { detail } : {}),
-        ...(progress ? { progress } : {}),
       })
     },
     update: (summary, detail, progress) => {
