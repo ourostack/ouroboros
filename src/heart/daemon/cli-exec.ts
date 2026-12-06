@@ -5412,7 +5412,6 @@ interface TrackedMailOperation {
     summary: string,
     detail?: string,
     progress?: { current?: number; total?: number; unit?: string },
-    spec?: Record<string, unknown>,
   ) => void
   succeed: (summary: string, detail: string, result: Record<string, unknown>) => Promise<void>
   fail: (
@@ -5536,7 +5535,6 @@ function ensureTrackedMailOperation(input: {
   kind: "mail.backfill-indexes"
   title: string
   queuedSummary: string
-  spec?: Record<string, unknown>
 }): TrackedMailOperation | null {
   if (!input.operationId) return null
   const operationId = input.operationId
@@ -5554,7 +5552,6 @@ function ensureTrackedMailOperation(input: {
     title: input.title,
     summary: input.queuedSummary,
     createdAt: cliNowIso(input.deps),
-    ...(input.spec ? { spec: input.spec } : {}),
   })
   return {
     record,
@@ -5569,7 +5566,7 @@ function ensureTrackedMailOperation(input: {
         ...(progress ? { progress } : {}),
       })
     },
-    update: (summary, detail, progress, spec) => {
+    update: (summary, detail, progress) => {
       updateBackgroundOperation({
         agentName: input.agentName,
         agentRoot,
@@ -5578,7 +5575,6 @@ function ensureTrackedMailOperation(input: {
         updatedAt: cliNowIso(input.deps),
         ...(detail ? { detail } : {}),
         ...(progress ? { progress } : {}),
-        ...(spec ? { spec } : {}),
       })
     },
     succeed: async (summary, detail, result) => {
