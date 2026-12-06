@@ -176,9 +176,11 @@ function run(argv: readonly string[], env: Record<string, string>, timeoutMs: nu
     child.stdout.on("data", (d: Buffer) => (stdout += String(d)));
     child.stderr.on("data", (d: Buffer) => (stderr += String(d)));
     child.on("error", (e) => (stderr += e.message));
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
-      done({ code: timedOut ? null : code, stdout, stderr, timedOut });
+      // A native tool writing to a reader that has gone is ended by SIGPIPE, which is its quiet exit.
+      const quiet = closed && signal === "SIGPIPE";
+      done({ code: timedOut ? null : quiet ? 0 : code, stdout, stderr, timedOut });
     });
     // The program may exit before it reads its input; that is its answer, not the X-ray's error.
     /* node:coverage ignore next */
@@ -701,6 +703,15 @@ async function checkCli(ctx: Context) {
   }
   const overview = await call(["--help"]);
   const overviewLines = lines(overview.stdout);
+  // An overview that names `<cli> help all` by that exact command points at a page of rows in the overview's own form; the commands those rows head count as listed. Prose on that page does not.
+  const allListed = new Set<string>();
+  if (overviewLines.some((l) => l.includes(`${name} help all`))) {
+    const all = await call(["help", "all"]);
+    for (const l of lines(all.stdout)) {
+      const m = /^ {2,4}([a-z][\w-]*(?:, [a-z][\w-]*)*):? {2,}\S/.exec(l);
+      for (const w of m?.[1]?.split(", ") ?? []) allListed.add(w);
+    }
+  }
   // The overview into a pipe that is already closed: the tool should end quietly, not with a stack trace.
   await call(["--help"], null, opts.timeoutMs, true);
   /** The fixed voice lines the CLI declares (`help --json` `voice`), which a pipe or `--json` must not get. */
@@ -1322,7 +1333,7 @@ async function checkCli(ctx: Context) {
         if (word !== own && heads.has(word) && !namedBy.has(word)) namedBy.set(word, c.shown);
       }
     }
-    const unlisted = [...namedBy].filter(([word]) => !listedHeads.has(word));
+    const unlisted = [...namedBy].filter(([word]) => !listedHeads.has(word) && !allListed.has(word));
     for (const [word, where] of unlisted) rec.add("cli.named-is-listed", word, "fail", `\`${clip(where, 120)}\` names \`${name} ${word}\`, which ${name} --help does not list`);
     if (!unlisted.length) rec.add("cli.named-is-listed", `${namedBy.size} commands named`, "pass", namedBy.size ? `each is in --help: ${[...namedBy.keys()].join(", ")}` : "no output names a command");
   }
