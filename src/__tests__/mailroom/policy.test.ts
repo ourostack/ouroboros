@@ -44,12 +44,8 @@ afterEach(() => {
 })
 
 describe("mailroom policy", () => {
-  it("classifies delegated source mail as imbox and native unknown mail as screener", () => {
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+  it("classifies native unknown mail as screener and screened-in native mail as imbox", () => {
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const native = classifyMailPlacement({
       registry,
       recipient: "slugger@ouro.bot",
@@ -59,17 +55,6 @@ describe("mailroom policy", () => {
       placement: "screener",
       candidate: true,
       trustReason: "native agent mailbox default screener",
-    }))
-
-    const delegated = classifyMailPlacement({
-      registry,
-      recipient: "test.example.owner.slugger@ouro.bot",
-      sender: "travel@example.com",
-    })
-    expect(delegated).toEqual(expect.objectContaining({
-      placement: "imbox",
-      candidate: false,
-      trustReason: "delegated source grant hey",
     }))
 
     const nativeMailbox = registry.mailboxes[0]
@@ -83,24 +68,10 @@ describe("mailroom policy", () => {
       candidate: false,
       trustReason: "screened-in native agent mailbox",
     }))
-
-    delete (registry.sourceGrants[0] as { source?: string }).source
-    expect(classifyMailPlacement({
-      registry,
-      recipient: "test.example.owner.slugger@ouro.bot",
-      sender: "travel@example.com",
-    })).toEqual(expect.objectContaining({
-      placement: "imbox",
-      trustReason: `delegated source grant ${registry.sourceGrants[0].grantId}`,
-    }))
   })
 
   it("classifies sender policies and weak authentication without adding a second trust system", () => {
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     registry.senderPolicies = [
       buildSenderPolicy({
         agentId: "other",
@@ -137,15 +108,6 @@ describe("mailroom policy", () => {
         actor: familyActor,
         reason: "retained in recovery drawer",
         now: new Date("2026-04-21T15:01:00.000Z"),
-      }),
-      buildSenderPolicy({
-        agentId: "slugger",
-        scope: "source:hey",
-        match: { kind: "source", value: "hey" },
-        action: "quarantine",
-        actor: familyActor,
-        reason: "temporarily quarantine this delegated source",
-        now: new Date("2026-04-21T15:01:30.000Z"),
       }),
       buildSenderPolicy({
         agentId: "slugger",
@@ -186,16 +148,6 @@ describe("mailroom policy", () => {
       placement: "discarded",
       candidate: false,
       trustReason: "sender policy discard domain spam.example",
-    }))
-
-    expect(classifyMailPlacement({
-      registry,
-      recipient: "test.example.owner.slugger@ouro.bot",
-      sender: "travel@example.com",
-    })).toEqual(expect.objectContaining({
-      placement: "quarantine",
-      candidate: false,
-      trustReason: "sender policy quarantine source hey",
     }))
 
     expect(classifyMailPlacement({

@@ -10,7 +10,7 @@ import type { MailCompartmentKind, MailPlacement, PrivateMailEnvelope, StoredMai
  * encrypted form. Typed against the shared base so plaintext stored messages
  * and decrypted reader views both flow through naturally.
  */
-type SearchCacheMessageView = Pick<StoredMailMessageBase, "id" | "agentId" | "receivedAt" | "placement" | "compartmentKind" | "ownerEmail" | "source"> & {
+type SearchCacheMessageView = Pick<StoredMailMessageBase, "id" | "agentId" | "receivedAt" | "placement" | "compartmentKind"> & {
   bodyForm?: "plaintext" | "encrypted"
   privateEnvelope?: { keyId: string }
 }
@@ -27,8 +27,6 @@ export interface MailSearchCacheDocument {
   receivedAt: string
   placement: MailPlacement
   compartmentKind: MailCompartmentKind
-  ownerEmail?: string
-  source?: string
   from: string[]
   subject: string
   snippet: string
@@ -48,8 +46,6 @@ export interface MailSearchCacheDocument {
 export interface MailSearchCacheFilters {
   agentId: string
   placement?: MailPlacement
-  compartmentKind?: MailCompartmentKind
-  source?: string
   queryTerms?: string[]
   limit?: number
 }
@@ -57,8 +53,6 @@ export interface MailSearchCacheFilters {
 export interface MailSearchCoverageKey {
   agentId: string
   placement?: MailPlacement
-  compartmentKind?: MailCompartmentKind
-  source?: string
   storeKind: string
 }
 
@@ -134,8 +128,6 @@ function normalizedCoverageKey(key: MailSearchCoverageKey): MailSearchCoverageKe
     agentId: key.agentId,
     storeKind: key.storeKind,
     ...(key.placement ? { placement: key.placement } : {}),
-    ...(key.compartmentKind ? { compartmentKind: key.compartmentKind } : {}),
-    ...(key.source ? { source: key.source.toLowerCase() } : {}),
   }
 }
 
@@ -161,6 +153,12 @@ function readJsonDocument(filePath: string): MailSearchCacheDocument | null {
   } catch {
     return null
   }
+}
+
+/** Only the agent's own (native) mail is searchable; projections of retired delegated mail are skipped. */
+function readNativeDocument(filePath: string, agentId: string): MailSearchCacheDocument | null {
+  const document = readJsonDocument(filePath)
+  return document?.agentId === agentId && document.compartmentKind === "native" ? document : null
 }
 
 function readSkipReceipt(filePath: string): MailSearchSkipReceipt | null {
@@ -221,8 +219,8 @@ function loadCache(agentId: string, options?: MailSearchCacheOptions): Map<strin
   if (!fs.existsSync(dir)) return state.docs
   for (const entry of fs.readdirSync(dir)) {
     if (!entry.endsWith(".json")) continue
-    const document = readJsonDocument(path.join(dir, entry))
-    if (!document || document.agentId !== agentId) continue
+    const document = readNativeDocument(path.join(dir, entry), agentId)
+    if (!document) continue
     state.docs.set(document.messageId, document)
   }
   return state.docs
@@ -243,8 +241,6 @@ export function buildMailSearchCacheDocument(
     receivedAt: message.receivedAt,
     placement: message.placement,
     compartmentKind: message.compartmentKind,
-    ...(message.ownerEmail ? { ownerEmail: message.ownerEmail } : {}),
-    ...(message.source ? { source: message.source } : {}),
     from: [...privateEnvelope.from],
     subject: privateEnvelope.subject,
     snippet: privateEnvelope.snippet,
@@ -423,25 +419,15 @@ export function syncMailSearchCacheMetadata(message: SearchCacheMessageView, opt
     receivedAt: message.receivedAt,
     placement: message.placement,
     compartmentKind: message.compartmentKind,
-    ...(message.ownerEmail ? { ownerEmail: message.ownerEmail } : {}),
-    ...(message.source ? { source: message.source } : {}),
   }
   writeJsonAtomically(cachePath(message.agentId, message.id, options), updated)
   const state = cacheState(message.agentId, options)
   if (state.loaded) state.docs.set(updated.messageId, updated)
 }
 
-function sourceMatches(source: string | undefined, filter: string | undefined): boolean {
-  if (!filter) return true
-  if (!source) return false
-  return source.toLowerCase() === filter.toLowerCase()
-}
-
 function documentMatchesFilters(document: MailSearchCacheDocument, filters: MailSearchCacheFilters): boolean {
   const queryTerms = filters.queryTerms ?? []
   return (filters.placement ? document.placement === filters.placement : true)
-    && (filters.compartmentKind ? document.compartmentKind === filters.compartmentKind : true)
-    && sourceMatches(document.source, filters.source)
     && (queryTerms.length
       ? queryTerms.some((term) => document.searchText.includes(term))
       : true)
@@ -452,8 +438,8 @@ function* readCacheDocuments(agentId: string, options?: MailSearchCacheOptions):
   if (!fs.existsSync(dir)) return
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue
-    const document = readJsonDocument(path.join(dir, entry.name))
-    if (!document || document.agentId !== agentId) continue
+    const document = readNativeDocument(path.join(dir, entry.name), agentId)
+    if (!document) continue
     yield document
   }
 }
@@ -595,8 +581,6 @@ export function writeMailSearchCoverageRecord(
     meta: {
       agentId: document.agentId,
       placement: document.placement ?? null,
-      compartmentKind: document.compartmentKind ?? null,
-      source: document.source ?? null,
       storeKind: document.storeKind,
       visibleMessageCount: document.visibleMessageCount,
       decryptableMessageCount: document.decryptableMessageCount,

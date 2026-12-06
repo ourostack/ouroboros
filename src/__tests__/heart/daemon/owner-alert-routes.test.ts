@@ -9,7 +9,6 @@ import {
   type OwnerAlertRouteDeps,
 } from "../../../heart/daemon/owner-alert-routes"
 import type { MailroomReaderResolution } from "../../../mailroom/reader"
-import type { MailroomRegistry } from "../../../mailroom/core"
 
 type ReadyMailroom = Extract<MailroomReaderResolution, { ok: true }>
 
@@ -33,21 +32,11 @@ function mailroom(overrides: Partial<ReadyMailroom["config"]> = {}): ReadyMailro
   }
 }
 
-function registry(grants: Array<{ ownerEmail: string; enabled: boolean }>): MailroomRegistry {
-  return {
-    schemaVersion: 1,
-    domain: "example.test",
-    mailboxes: [],
-    sourceGrants: grants.map((grant, index) => ({ grantId: `g${index}`, agentId: "slugger", source: "hey", aliasAddress: "a@example.test", keyId: "k", publicKeyPem: "p", defaultPlacement: "imbox", ...grant })),
-  } as MailroomRegistry
-}
-
 function deps(overrides: OwnerAlertRouteDeps = {}): OwnerAlertRouteDeps & { createDraft: ReturnType<typeof vi.fn>; confirmSend: ReturnType<typeof vi.fn> } {
   return {
     listFriends: async () => [relative, owner],
     ownerUsername: () => "testuser",
     resolveMailroom: async () => mailroom(),
-    readRegistry: async () => registry([]),
     resolveTransport: () => ({ kind: "local-sink", sinkPath: "/dev/null" }),
     providerClient: async () => undefined,
     ...overrides,
@@ -58,26 +47,19 @@ function deps(overrides: OwnerAlertRouteDeps = {}): OwnerAlertRouteDeps & { crea
 
 describe("resolveOwnerAlertAddress", () => {
   it("uses the machine owner's own email-address id, never a relative's", async () => {
-    await expect(resolveOwnerAlertAddress("/bundle", mailroom().config, deps())).resolves.toBe("owner@example.test")
+    await expect(resolveOwnerAlertAddress("/bundle", deps())).resolves.toBe("owner@example.test")
   })
 
-  it("falls back to the owner of an enabled delegated mail source", async () => {
-    const d = deps({
-      listFriends: async () => [friend("owner", "family", [["local", "testuser"]]), relative],
-      readRegistry: async () => registry([{ ownerEmail: "off@example.test", enabled: false }, { ownerEmail: "Ari@Hey.example", enabled: true }]),
-    })
-    await expect(resolveOwnerAlertAddress("/bundle", mailroom().config, d)).resolves.toBe("ari@hey.example")
-  })
-
-  it("is null when neither names an address, and survives unreadable friends and registry", async () => {
-    await expect(resolveOwnerAlertAddress("/bundle", mailroom().config, deps({
+  it("is null when the owner's record names no address, and survives unreadable friends", async () => {
+    await expect(resolveOwnerAlertAddress("/bundle", deps({
       listFriends: async () => { throw "no friends dir" },
-      readRegistry: async () => { throw new Error("no registry") },
     }))).resolves.toBeNull()
-    await expect(resolveOwnerAlertAddress("/bundle", mailroom().config, deps({
+    await expect(resolveOwnerAlertAddress("/bundle", deps({
       listFriends: async () => [friend("odd", "family", [])].map((record) => ({ ...record, externalIds: undefined }) as unknown as FriendRecord),
       ownerUsername: () => null,
-      readRegistry: async () => ({ ...registry([]), sourceGrants: undefined }) as unknown as MailroomRegistry,
+    }))).resolves.toBeNull()
+    await expect(resolveOwnerAlertAddress("/bundle", deps({
+      listFriends: async () => [friend("owner", "family", [["local", "testuser"]]), relative],
     }))).resolves.toBeNull()
   })
 })

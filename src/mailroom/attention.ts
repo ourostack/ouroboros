@@ -3,7 +3,7 @@ import * as path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getAgentRoot } from "../heart/identity"
 import { getPrivateRuntimePendingDir, queuePendingMessage } from "../mind/pending"
-import type { MailCompartmentKind, MailScreenerCandidate, MailboxRole } from "./core"
+import type { MailScreenerCandidate } from "./core"
 import type { MailroomStore } from "./file-store"
 
 export interface MailScreenerAttentionState {
@@ -19,10 +19,6 @@ export interface MailScreenerAttentionQueued {
   senderDisplay: string
   recipient: string
   placement: MailScreenerCandidate["placement"]
-  mailboxRole: MailboxRole
-  compartmentKind: MailCompartmentKind
-  ownerEmail: string | null
-  source: string | null
   queuedAt: string
 }
 
@@ -85,16 +81,6 @@ function displaySender(candidate: MailScreenerCandidate): string {
   return candidate.senderEmail
 }
 
-function candidateCompartmentKind(candidate: MailScreenerCandidate): MailCompartmentKind {
-  return candidate.ownerEmail || candidate.source ? "delegated" : "native"
-}
-
-function candidateMailboxRole(candidate: MailScreenerCandidate): MailboxRole {
-  return candidateCompartmentKind(candidate) === "delegated"
-    ? "delegated-human-mailbox"
-    : "agent-native-mailbox"
-}
-
 function renderAttentionContent(candidate: MailScreenerCandidate): string {
   return [
     "[Mail Screener]",
@@ -104,8 +90,6 @@ function renderAttentionContent(candidate: MailScreenerCandidate): string {
     `sender: ${displaySender(candidate)}`,
     `recipient: ${candidate.recipient}`,
     `mailbox: ${candidate.mailboxId}`,
-    candidate.ownerEmail ? `delegated owner: ${candidate.ownerEmail}` : "source: native agent mailbox",
-    candidate.source ? `source: ${candidate.source}` : "",
     `trust reason: ${candidate.trustReason}`,
     "",
     "Use mail_screener to inspect the waiting sender list. Use mail_decide only with family-authorized judgment.",
@@ -114,7 +98,6 @@ function renderAttentionContent(candidate: MailScreenerCandidate): string {
 }
 
 function queuedSummary(candidate: MailScreenerCandidate, queuedAt: string): MailScreenerAttentionQueued {
-  const compartmentKind = candidateCompartmentKind(candidate)
   return {
     candidateId: candidate.id,
     messageId: candidate.messageId,
@@ -122,10 +105,6 @@ function queuedSummary(candidate: MailScreenerCandidate, queuedAt: string): Mail
     senderDisplay: candidate.senderDisplay,
     recipient: candidate.recipient,
     placement: candidate.placement,
-    mailboxRole: candidateMailboxRole(candidate),
-    compartmentKind,
-    ownerEmail: candidate.ownerEmail ?? null,
-    source: candidate.source ?? null,
     queuedAt,
   }
 }

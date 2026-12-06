@@ -387,11 +387,6 @@ function backgroundOperationPriority(operation: BackgroundOperationRecord): numb
   }
 }
 
-function backgroundOperationSpecText(spec: Record<string, unknown> | undefined, key: string): string {
-  const value = spec?.[key]
-  return typeof value === "string" ? value.trim() : ""
-}
-
 function selectPrimaryBackgroundOperation(frame: ActiveWorkFrame): BackgroundOperationRecord | null {
   const operations = frame.backgroundOperations ?? []
   if (operations.length === 0) return null
@@ -403,42 +398,6 @@ function selectPrimaryBackgroundOperation(frame: ActiveWorkFrame): BackgroundOpe
 }
 
 function formatBackgroundOperationNextAction(operation: BackgroundOperationRecord): string {
-  if (operation.kind === "mail.import-discovered") {
-    return "inspect the import-ready archive and start the matching mail import"
-  }
-  if (operation.kind === "mail.import-mbox") {
-    switch (operation.status) {
-      case "failed":
-        switch (operation.failure?.class?.trim()) {
-          case "transient-storage-read":
-            return "retry-safe once the transient storage/network issue clears"
-          case "mailroom-auth":
-          case "mailroom-config":
-            return "repair mail auth/config access, then retry"
-          case "source-grant-missing":
-          case "source-grant-ambiguous":
-            return "repair the delegated owner/source lane, then retry"
-          case "archive-discovery":
-          case "archive-ambiguity":
-          case "archive-missing":
-          case "archive-access":
-            return "materialize or point at the correct local archive, then retry"
-        }
-        if (operation.failure?.retryDisposition === "retry-safe") {
-          return "retry the failed mail import once the transient issue clears or the dependency answers again"
-        }
-        if (operation.failure?.retryDisposition === "investigate-first") {
-          return "inspect the failed mail import carefully, confirm the root cause, and then decide whether to retry"
-        }
-        return "inspect the failed mail import, fix the issue, and retry it"
-      case "queued":
-        return "queued — no action unless it stalls or i need live status"
-      case "running":
-        return "in flight — no action unless it stalls or i need live status"
-      case "succeeded":
-        return "caught up — no rerun needed unless a newer archive appears"
-    }
-  }
   switch (operation.status) {
     case "failed": return `repair the failed ${operation.title} operation and retry it`
     case "queued": return `let the queued ${operation.title} operation start, then re-check progress`
@@ -447,46 +406,11 @@ function formatBackgroundOperationNextAction(operation: BackgroundOperationRecor
   }
 }
 
-function formatMailImportRecoveryUniverse(operation: BackgroundOperationRecord): string | null {
-  const failureClass = operation.failure?.class?.trim()
-  if (!failureClass) return null
-  switch (failureClass) {
-    case "transient-storage-read":
-      return "transient dependency/read issue — safe to retry once storage/network answers again"
-    case "mailroom-auth":
-    case "mailroom-config":
-      return "mail auth/config issue — repair mail access or runtime config before retrying"
-    case "source-grant-missing":
-    case "source-grant-ambiguous":
-      return "delegated lane/registry issue — inspect owner/source linking before retrying"
-    case "archive-discovery":
-    case "archive-ambiguity":
-    case "archive-missing":
-    case "archive-access":
-      return "local archive/file issue — materialize or point at the right archive before retrying"
-    default:
-      return "unclassified import issue — inspect the recorded error before retrying"
-  }
-}
-
 function formatBackgroundOperationMeta(operation: BackgroundOperationRecord): string[] {
   const lines: string[] = [`operation: ${operation.id}`]
-  const filePath = backgroundOperationSpecText(operation.spec, "filePath")
-    || backgroundOperationSpecText(operation.spec, "newestCandidatePath")
-  if (filePath) lines.push(`file: ${filePath}`)
-  const originLabel = backgroundOperationSpecText(operation.spec, "fileOriginLabel")
-    || backgroundOperationSpecText(operation.spec, "newestCandidateOriginLabel")
-  if (originLabel) lines.push(`origin: ${originLabel}`)
-  const ownerEmail = backgroundOperationSpecText(operation.spec, "ownerEmail")
-  const source = backgroundOperationSpecText(operation.spec, "source")
-  if (ownerEmail || source) {
-    lines.push(`owner/source: ${ownerEmail || "unknown"} / ${source || "unknown"}`)
-  }
   if (operation.failure?.class?.trim()) lines.push(`failure class: ${operation.failure.class}`)
   if (operation.failure?.retryDisposition?.trim()) lines.push(`retry: ${operation.failure.retryDisposition}`)
   if (operation.failure?.hint?.trim()) lines.push(`recovery: ${operation.failure.hint}`)
-  const recoveryUniverse = operation.kind === "mail.import-mbox" ? formatMailImportRecoveryUniverse(operation) : null
-  if (recoveryUniverse) lines.push(`recovery universe: ${recoveryUniverse}`)
   if (operation.startedAt?.trim()) lines.push(`started: ${operation.startedAt}`)
   if (operation.finishedAt?.trim()) lines.push(`finished: ${operation.finishedAt}`)
   else if (operation.updatedAt?.trim()) lines.push(`updated: ${operation.updatedAt}`)

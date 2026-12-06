@@ -2,12 +2,9 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import type { AddressInfo } from "node:net"
 import { emitNervesEvent } from "../nerves/runtime"
-import { getAgentRoot, getRepoRoot } from "../heart/identity"
+import { getAgentRoot } from "../heart/identity"
 import { readRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../heart/runtime-credentials"
-import { getPrivateRuntimePendingDir, queuePendingMessage } from "../mind/pending"
-import { requestPrivateWake } from "../heart/daemon/socket-client"
-import { listBackgroundOperations } from "../heart/background-operations"
-import { listAmbientMailImportOperations } from "../heart/mail-import-discovery"
+import { getPrivateRuntimePendingDir } from "../mind/pending"
 import { scanMailScreenerAttention } from "../mailroom/attention"
 import { readMailroomRegistry, resolveMailroomReader, type MailroomReaderResolution, type MailroomRuntimeConfig } from "../mailroom/reader"
 import { startMailroomIngress, type MailroomIngressServers, type MailroomSmtpIngressOptions } from "../mailroom/smtp-ingress"
@@ -71,24 +68,6 @@ export interface MailSenseAppOptions {
   clearIntervalFn?: (timer: unknown) => void
 }
 
-interface MailImportDiscoveryState {
-  schemaVersion: 1
-  lastNotifiedFingerprint: string | null
-  updatedAt: string
-}
-
-interface MailImportDiscoveryScanResult {
-  queued: boolean
-  fingerprint: string | null
-  candidatePaths: string[]
-}
-
-interface ImportDiscoveryCandidateDescriptor {
-  path: string
-  originKind?: string
-  originLabel?: string
-}
-
 function readRegistry(registryPath: string): MailroomRegistry {
   return JSON.parse(fs.readFileSync(registryPath, "utf-8")) as MailroomRegistry
 }
@@ -116,18 +95,11 @@ function unverifiableCoverage(checkedAt: string, reason: string): MailKeyCoverag
  * the same silence this probe exists to end. Widening the match cannot produce
  * a false `absent` unless two agents differ only by case, which the store and
  * address resolvers could not tell apart either.
- *
- * Disabled source grants are excluded because `resolveMailAddress`
- * (`mailroom/core.ts`) refuses their alias outright, so no new mail can be
- * encrypted to their key and a missing private half is not a live gap.
  */
 function registryDeclaredKeyIds(registry: MailroomRegistry, agentName: string): string[] {
   const wanted = agentName.toLowerCase()
   const isThisAgent = (agentId: string): boolean => agentId.toLowerCase() === wanted
-  const declared = [
-    ...registry.mailboxes.filter((mailbox) => isThisAgent(mailbox.agentId)).map((mailbox) => mailbox.keyId),
-    ...registry.sourceGrants.filter((grant) => isThisAgent(grant.agentId) && grant.enabled).map((grant) => grant.keyId),
-  ]
+  const declared = registry.mailboxes.filter((mailbox) => isThisAgent(mailbox.agentId)).map((mailbox) => mailbox.keyId)
   return [...new Set(declared.filter((keyId) => keyId.trim().length > 0))]
 }
 
@@ -260,10 +232,6 @@ function attentionStatePath(agentName: string): string {
   return path.join(getAgentRoot(agentName), "state", "senses", "mail", "attention.json")
 }
 
-function importDiscoveryStatePath(agentName: string): string {
-  return path.join(getAgentRoot(agentName), "state", "senses", "mail", "import-discovery.json")
-}
-
 function writeRuntimeState(filePath: string, state: MailSenseRuntimeState): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, `${JSON.stringify(state, null, 2)}\n`, "utf-8")
@@ -273,160 +241,6 @@ function writeRuntimeState(filePath: string, state: MailSenseRuntimeState): void
     message: "mail sense runtime state written",
     meta: { agentName: state.agentName, status: state.status, lastQueuedCount: state.lastQueuedCount },
   })
-}
-
-function emptyImportDiscoveryState(updatedAt: string): MailImportDiscoveryState {
-  return {
-    schemaVersion: 1,
-    lastNotifiedFingerprint: null,
-    updatedAt,
-  }
-}
-
-function readImportDiscoveryState(filePath: string, updatedAt: string): MailImportDiscoveryState {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as Partial<MailImportDiscoveryState>
-    return {
-      schemaVersion: 1,
-      lastNotifiedFingerprint: typeof parsed.lastNotifiedFingerprint === "string" && parsed.lastNotifiedFingerprint.trim().length > 0
-        ? parsed.lastNotifiedFingerprint
-        : null,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : updatedAt,
-    }
-  } catch {
-    return emptyImportDiscoveryState(updatedAt)
-  }
-}
-
-function writeImportDiscoveryState(filePath: string, state: MailImportDiscoveryState): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, `${JSON.stringify(state, null, 2)}\n`, "utf-8")
-}
-
-function stringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-}
-
-function candidateDescriptors(value: unknown): ImportDiscoveryCandidateDescriptor[] {
-  if (!Array.isArray(value)) return []
-  return value
-    .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry))
-    .map((entry) => ({
-      path: typeof entry.path === "string" ? entry.path : "",
-      originKind: typeof entry.originKind === "string" ? entry.originKind : undefined,
-      originLabel: typeof entry.originLabel === "string" ? entry.originLabel : undefined,
-    }))
-    .filter((entry) => entry.path.trim().length > 0)
-}
-
-function renderImportDiscoveryContent(
-  candidatePaths: string[],
-  descriptors: ImportDiscoveryCandidateDescriptor[],
-): string {
-  const renderedCandidates = descriptors.length > 0
-    ? descriptors.map((descriptor) => `- [${descriptor.originLabel ?? descriptor.originKind ?? "filesystem"}] ${descriptor.path}`)
-    : candidatePaths.map((candidatePath) => `- ${candidatePath}`)
-  return [
-    "[Mail Import Ready]",
-    "A local MBOX archive is ready for delegated-mail backfill.",
-    "It was found in a browser download folder (.playwright-mcp).",
-    "",
-    "recent candidates:",
-    ...renderedCandidates,
-    "",
-    "If this matches an expected mailbox backfill, run `ouro mail import-mbox --discover --owner-email <email> --source hey --agent <agent>` first so Ouro can pick the matching archive or report ambiguity.",
-  ].join("\n")
-}
-
-function buildMailImportDiscoveryPrivateWakeOptions(input: {
-  agentName: string
-  fingerprint: string
-  candidatePaths: string[]
-}): NonNullable<Parameters<typeof requestPrivateWake>[2]> {
-  return {
-    reason: "mail import discovery private attention",
-    triggerSource: "mail-import-discovery",
-    budgetClass: "interactive",
-    idempotencyKey: `mail-import-discovery:${input.agentName}:${input.fingerprint}`,
-    originRefs: [
-      { kind: "mail-import-discovery", id: input.fingerprint },
-      ...input.candidatePaths.map((candidatePath) => ({ kind: "mail-import-candidate", id: candidatePath })),
-    ],
-  }
-}
-
-export async function scanMailImportDiscoveryAttention(input: {
-  agentName: string
-  pendingDir?: string
-  statePath?: string
-  now?: () => number
-}): Promise<MailImportDiscoveryScanResult> {
-  const nowMs = input.now?.() ?? Date.now()
-  const updatedAt = new Date(nowMs).toISOString()
-  const statePath = input.statePath ?? importDiscoveryStatePath(input.agentName)
-  const pendingDir = input.pendingDir ?? getPrivateRuntimePendingDir(input.agentName)
-  const state = readImportDiscoveryState(statePath, updatedAt)
-  const existingOperations = listBackgroundOperations({
-    agentName: input.agentName,
-    agentRoot: getAgentRoot(input.agentName),
-    limit: 10,
-  })
-  const discovered = listAmbientMailImportOperations({
-    agentName: input.agentName,
-    agentRoot: getAgentRoot(input.agentName),
-    existingOperations,
-    repoRoot: getRepoRoot(),
-    homeDir: process.env.HOME,
-    nowMs,
-  })[0] ?? null
-  const fingerprint = typeof discovered?.spec?.fingerprint === "string" && discovered.spec.fingerprint.trim().length > 0
-    ? discovered.spec.fingerprint
-    : null
-  const candidatePaths = stringArray(discovered?.spec?.candidatePaths)
-  const descriptors = candidateDescriptors(discovered?.spec?.candidateDescriptors)
-  const shouldQueue = Boolean(discovered && fingerprint && fingerprint !== state.lastNotifiedFingerprint)
-
-  if (shouldQueue && fingerprint) {
-    queuePendingMessage(pendingDir, {
-      from: "mailroom",
-      friendId: "self",
-      channel: "mail",
-      key: "import-ready",
-      content: renderImportDiscoveryContent(candidatePaths, descriptors),
-      timestamp: nowMs,
-      mode: "reflect",
-    })
-    await requestPrivateWake(input.agentName, undefined, buildMailImportDiscoveryPrivateWakeOptions({
-      agentName: input.agentName,
-      fingerprint,
-      candidatePaths,
-    })).catch(() => undefined)
-  }
-
-  writeImportDiscoveryState(statePath, {
-    schemaVersion: 1,
-    lastNotifiedFingerprint: shouldQueue ? fingerprint : state.lastNotifiedFingerprint,
-    updatedAt,
-  })
-
-  emitNervesEvent({
-    component: "senses",
-    event: "senses.mail_import_discovery_scanned",
-    message: "mail import discovery scanned",
-    meta: {
-      agentName: input.agentName,
-      queued: shouldQueue,
-      candidateCount: candidatePaths.length,
-      fingerprint,
-    },
-  })
-
-  return {
-    queued: shouldQueue,
-    fingerprint,
-    candidatePaths,
-  }
 }
 
 function closeServer(server: { close(callback: () => void): unknown }): Promise<void> {
@@ -471,7 +285,6 @@ export async function startMailSenseApp(options: MailSenseAppOptions): Promise<M
   const activeHttpPort = () => ingress ? serverPort(ingress.health) : null
   const runtimePath = runtimeStatePath(options.agentName)
   const attentionPath = attentionStatePath(options.agentName)
-  const importDiscoveryPath = importDiscoveryStatePath(options.agentName)
   let lastScanAt: string | null = null
   let lastQueuedCount = 0
   let lastKeyCoverage = unverifiableCoverage(new Date(now()).toISOString(), "mail key coverage not probed yet")
@@ -495,26 +308,6 @@ export async function startMailSenseApp(options: MailSenseAppOptions): Promise<M
         component: "senses",
         event: "senses.mail_sense_scan_error",
         message: "mail sense attention scan failed",
-        meta: { agentName: options.agentName, error: error instanceof Error ? error.message : String(error) },
-      })
-    }
-
-    try {
-      const importDiscovery = await scanMailImportDiscoveryAttention({
-        agentName: options.agentName,
-        pendingDir: getPrivateRuntimePendingDir(options.agentName),
-        statePath: importDiscoveryPath,
-        now,
-      })
-      if (importDiscovery.queued) {
-        queuedCount += 1
-      }
-    } catch (error) {
-      emitNervesEvent({
-        level: "error",
-        component: "senses",
-        event: "senses.mail_import_discovery_scan_error",
-        message: "mail import discovery scan failed",
         meta: { agentName: options.agentName, error: error instanceof Error ? error.message : String(error) },
       })
     }

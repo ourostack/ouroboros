@@ -210,7 +210,7 @@ describe("AzureBlobMailroomStore", () => {
 
   it("builds an order-independent canonical message-index fingerprint", () => {
     const newer = indexRecord({ id: "mail_new", receivedAt: "2026-08-10T00:00:00.000Z" })
-    const older = indexRecord({ id: "mail_old", compartmentKind: "delegated", source: "HEY", receivedAt: "2020-01-01T00:00:00.000Z" })
+    const older = indexRecord({ id: "mail_old", placement: "screener", receivedAt: "2020-01-01T00:00:00.000Z" })
 
     const forward = canonicalMailIndexRecordSnapshot([newer, older])
     const reversed = canonicalMailIndexRecordSnapshot([older, newer])
@@ -233,8 +233,6 @@ describe("AzureBlobMailroomStore", () => {
       .not.toBe(baseline.messageIndexFingerprint)
     expect(canonicalMailIndexRecordSnapshot([{ ...current, placement: "screener" }]).messageIndexFingerprint)
       .not.toBe(baseline.messageIndexFingerprint)
-    expect(canonicalMailIndexRecordSnapshot([{ ...current, source: "HEY" }]).messageIndexFingerprint)
-      .not.toBe(baseline.messageIndexFingerprint)
   })
 
   it("returns a deterministic canonical snapshot for an empty corpus", () => {
@@ -252,12 +250,12 @@ describe("AzureBlobMailroomStore", () => {
     })
     const names = [
       "message-index/slugger/8235587199999__native__imbox__~__mail_new.json",
-      "message-index/slugger/8395932799999__delegated__screener__hey__mail_dup.json",
-      "message-index/slugger/8295932799999__delegated__imbox__hey__mail_dup.json",
+      "message-index/slugger/8395932799999__native__screener__~__mail_dup.json",
+      "message-index/slugger/8295932799999__native__imbox__~__mail_dup.json",
       "message-index/slugger/8195932799999__native__imbox__~__mail_dup_two.json",
       "message-index/slugger/8095932799999__native__screener__~__mail_dup_two.json",
       "message-index/slugger/not-a-valid-index.json",
-      "message-index/slugger/7995932799999__delegated__imbox__%ZZ__mail_bad_source.json",
+      "message-index/slugger/7995932799999__delegated__imbox__hey__mail_retired_delegated.json",
     ]
     for (const name of names) {
       serviceClient.container.blobs.set(name, { data: Buffer.from("unused"), downloads: 0, uploads: 0, deletes: 0 })
@@ -309,13 +307,20 @@ describe("AzureBlobMailroomStore", () => {
       containerName: "mailroom",
     })
     serviceClient.container.blobs.set("messages/mail_indexed.json", {
-      data: Buffer.from(JSON.stringify({ id: "mail_indexed" })),
+      data: Buffer.from(JSON.stringify({ id: "mail_indexed", compartmentKind: "native" })),
+      downloads: 0,
+      uploads: 0,
+      deletes: 0,
+    })
+    serviceClient.container.blobs.set("messages/mail_retired_delegated.json", {
+      data: Buffer.from(JSON.stringify({ id: "mail_retired_delegated", compartmentKind: "delegated" })),
       downloads: 0,
       uploads: 0,
       deletes: 0,
     })
 
     await expect(store.getIndexedMessageById("mail_indexed")).resolves.toEqual(expect.objectContaining({ id: "mail_indexed" }))
+    await expect(store.getIndexedMessageById("mail_retired_delegated")).resolves.toBeNull()
     await expect(store.getIndexedMessageById("mail_missing")).resolves.toBeNull()
     expect(serviceClient.container.createCalls).toBe(0)
   })
@@ -663,7 +668,6 @@ describe("AzureBlobMailroomStore", () => {
       schemaVersion: 1 as const,
       domain: "ouro.bot",
       mailboxes: [...slugger.registry.mailboxes, ...other.registry.mailboxes],
-      sourceGrants: [],
     }
     const envelope = {
       mailFrom: "owner@example.test",
@@ -1004,9 +1008,8 @@ describe("AzureBlobMailroomStore", () => {
       uploads: 0,
       deletes: 0,
     })
-    const listed = await store.listMessages({ agentId: "slugger", placement: "screener", compartmentKind: "native", limit: 10 })
+    const listed = await store.listMessages({ agentId: "slugger", placement: "screener", limit: 10 })
     expect(listed.map((message) => message.id)).toEqual([second.message.id, created.message.id])
-    expect(await store.listMessages({ agentId: "slugger", source: "hey" })).toEqual([])
     expect(decryptMessages(listed, keys).map((message) => message.private.subject)).toEqual(["Later blob", "Blob proof"])
     expect(decryptBlobMessages(listed, keys)).toHaveLength(2)
     serviceClient.container.blobs.set("candidates/null.json", {
@@ -1717,45 +1720,59 @@ describe("AzureBlobMailroomStore", () => {
     )
   })
 
-  it("indexes delegated source tokens and skips malformed hosted index names", async () => {
+  it("indexes native mail with the no-source token and skips retired delegated and malformed hosted records", async () => {
     const serviceClient = new FakeBlobServiceClient()
     const store = new AzureBlobMailroomStore({
       serviceClient: serviceClient as unknown as BlobServiceClient,
       containerName: "mailroom",
     })
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "HEY/Primary Lane",
-      sourceTag: "hey",
-    })
-    const delegatedAlias = registry.sourceGrants[0]?.aliasAddress
-    if (!delegatedAlias) throw new Error("expected delegated alias")
-    const resolved = resolveMailAddress(registry, delegatedAlias)
-    if (!resolved) throw new Error("expected delegated mailbox")
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
+    const resolved = resolveMailAddress(registry, "slugger@ouro.bot")
+    if (!resolved) throw new Error("expected native mailbox")
 
-    const delegated = await store.putRawMessage({
+    serviceClient.container.blobs.set("messages/mail_retired_delegated.json", {
+      data: Buffer.from(JSON.stringify({
+        id: "mail_retired_delegated",
+        agentId: "slugger",
+        compartmentKind: "delegated",
+        placement: "imbox",
+        receivedAt: "2024-05-01T00:00:00.000Z",
+      })),
+      downloads: 0,
+      uploads: 0,
+      deletes: 0,
+    })
+    expect(await store.getMessage("mail_retired_delegated")).toBeNull()
+    expect(await store.listMessages({ agentId: "slugger" })).toEqual([])
+
+    const native = await store.putRawMessage({
       resolved,
       envelope: {
         mailFrom: "friend@example.com",
-        rcptTo: [delegatedAlias],
+        rcptTo: ["slugger@ouro.bot"],
       },
       rawMime: Buffer.from(
-        `From: Friend <friend@example.com>\r\nTo: ${delegatedAlias}\r\nSubject: Delegated indexed\r\n\r\nHello delegated.\r\n`,
+        "From: Friend <friend@example.com>\r\nTo: slugger@ouro.bot\r\nSubject: Native indexed\r\n\r\nHello native.\r\n",
       ),
       classification: {
         placement: "imbox",
-        trustReason: "delegated proof",
+        trustReason: "native proof",
         candidate: false,
       },
       receivedAt: new Date("2024-04-01T00:00:00Z"),
     })
 
-    const delegatedIndexName = [...serviceClient.container.blobs.keys()].find((name) => {
-      return name.startsWith("message-index/slugger/") && name.endsWith(`__${delegated.message.id}.json`)
+    const nativeIndexName = [...serviceClient.container.blobs.keys()].find((name) => {
+      return name.startsWith("message-index/slugger/") && name.endsWith(`__${native.message.id}.json`)
     })
-    expect(delegatedIndexName).toContain("__delegated__imbox__hey%2Fprimary%20lane__")
+    expect(nativeIndexName).toContain("__native__imbox__~__")
 
+    serviceClient.container.blobs.set("message-index/slugger/8295932799999__delegated__imbox__hey__mail_retired_delegated.json", {
+      data: Buffer.from("{}\n"),
+      downloads: 0,
+      uploads: 0,
+      deletes: 0,
+    })
     serviceClient.container.blobs.set("message-index/slugger/not-json.txt", {
       data: Buffer.from("{}\n"),
       downloads: 0,
@@ -1780,7 +1797,7 @@ describe("AzureBlobMailroomStore", () => {
       uploads: 0,
       deletes: 0,
     })
-    serviceClient.container.blobs.set("message-index/slugger/not-a-number__delegated__imbox__hey%2Fprimary%20lane__ghost.json", {
+    serviceClient.container.blobs.set("message-index/slugger/not-a-number__native__imbox__~__ghost.json", {
       data: Buffer.from("{}\n"),
       downloads: 0,
       uploads: 0,
@@ -1790,14 +1807,11 @@ describe("AzureBlobMailroomStore", () => {
     resetBlobCounters(serviceClient.container)
     const listed = await store.listMessages({
       agentId: "slugger",
-      compartmentKind: "delegated",
       placement: "imbox",
-      source: "hey/primary lane",
       limit: 5,
     })
 
-    expect(decryptMessages(listed, keys).map((message) => message.private.subject)).toEqual(["Delegated indexed"])
-    expect(listed[0]?.source).toBe("HEY/Primary Lane")
+    expect(decryptMessages(listed, keys).map((message) => message.private.subject)).toEqual(["Native indexed"])
     expect(totalDownloads(serviceClient.container, "messages/")).toBe(1)
   })
 

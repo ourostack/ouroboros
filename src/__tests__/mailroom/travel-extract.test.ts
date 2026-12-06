@@ -6,18 +6,14 @@ function message(input: {
   id: string
   subject: string
   text: string
-  source?: string
-  ownerEmail?: string
 }): DecryptedMailMessage {
   return {
     schemaVersion: 1,
     id: input.id,
     agentId: "slugger",
     mailboxId: "mailbox_slugger",
-    compartmentKind: input.ownerEmail ? "delegated" : "native",
-    compartmentId: input.ownerEmail ? "grant_slugger_hey" : "mailbox_slugger",
-    ...(input.ownerEmail ? { ownerEmail: input.ownerEmail } : {}),
-    ...(input.source ? { source: input.source } : {}),
+    compartmentKind: "native",
+    compartmentId: "mailbox_slugger",
     recipient: "slugger@ouro.bot",
     envelope: { mailFrom: "travel@example.com", rcptTo: ["slugger@ouro.bot"] },
     placement: "imbox",
@@ -48,8 +44,6 @@ describe("mail travel extraction", () => {
         id: "mail_departure",
         subject: "Departure reminder",
         text: "Departure: 2026-05-01 09:00\nConfirmation code: AB-123",
-        source: "hey",
-        ownerEmail: "owner@example.test",
       }),
       message({
         id: "mail_lodging",
@@ -67,8 +61,6 @@ describe("mail travel extraction", () => {
       expect.objectContaining({
         kind: "flight",
         messageId: "mail_departure",
-        source: "hey",
-        ownerEmail: "owner@example.test",
         summary: "flight departing 2026-05-01 09:00",
         fields: {
           departure: "2026-05-01 09:00",
@@ -78,8 +70,6 @@ describe("mail travel extraction", () => {
       expect.objectContaining({
         kind: "lodging",
         messageId: "mail_lodging",
-        source: null,
-        ownerEmail: null,
         summary: "lodging check-in 2026-05-02 check-out 2026-05-04",
         fields: {
           checkIn: "2026-05-02",

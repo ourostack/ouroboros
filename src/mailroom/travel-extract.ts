@@ -7,8 +7,6 @@ export interface MailTravelFact {
   kind: MailTravelFactKind
   messageId: string
   subject: string
-  source: string | null
-  ownerEmail: string | null
   summary: string
   fields: Record<string, string>
 }
@@ -34,8 +32,6 @@ function flightFact(message: DecryptedMailMessage): MailTravelFact | null {
     kind: "flight",
     messageId: message.id,
     subject: message.private.subject,
-    source: message.source ?? null,
-    ownerEmail: message.ownerEmail ?? null,
     summary: [
       fields.flightNumber ? `flight ${fields.flightNumber}` : "flight",
       fields.route ? fields.route : null,
@@ -61,8 +57,6 @@ function lodgingFact(message: DecryptedMailMessage): MailTravelFact | null {
     kind: "lodging",
     messageId: message.id,
     subject: message.private.subject,
-    source: message.source ?? null,
-    ownerEmail: message.ownerEmail ?? null,
     summary: [
       hotel ?? "lodging",
       checkIn ? `check-in ${checkIn}` : null,

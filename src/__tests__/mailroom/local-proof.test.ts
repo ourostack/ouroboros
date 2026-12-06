@@ -8,7 +8,6 @@ import { cacheRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from 
 import { provisionMailboxRegistry, type MailroomRegistry } from "../../mailroom/core"
 import { scanMailScreenerAttention } from "../../mailroom/attention"
 import { decryptMessages, FileMailroomStore, ingestRawMailToStore } from "../../mailroom/file-store"
-import { importMboxToStore } from "../../mailroom/mbox-import"
 import { createMailroomSmtpServer } from "../../mailroom/smtp-ingress"
 import { extractTravelFactsFromMail } from "../../mailroom/travel-extract"
 import { mailToolDefinitions } from "../../repertoire/tools-mail"
@@ -21,10 +20,6 @@ function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-mail-local-proof-"))
   tempRoots.push(dir)
   return dir
-}
-
-function fixtureMbox(): Buffer {
-  return fs.readFileSync(path.join(__dirname, "..", "fixtures", "hey-travel-export.mbox"))
 }
 
 function getFreePort(): Promise<number> {
@@ -135,7 +130,7 @@ afterEach(() => {
 })
 
 describe("Agent Mail local proof", () => {
-  it("proves import, SMTP ingress, Screener, tools, confirmed send, sense attention, and the mail audit in one isolated Slugger mailbox", async () => {
+  it("proves native travel mail, SMTP ingress, Screener, tools, confirmed send, sense attention, and the mail audit in one isolated Slugger mailbox", async () => {
     setAgentName("slugger")
     const root = tempDir()
     const storePath = path.join(root, "mailroom")
@@ -143,11 +138,7 @@ describe("Agent Mail local proof", () => {
     const sinkPath = path.join(root, "outbound", "sent.jsonl")
     const pendingDir = path.join(root, "pending", "self", "inner", "dialog")
     const attentionPath = path.join(root, "attention.json")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
     fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
     const store = new FileMailroomStore({ rootDir: storePath })
     cacheRuntimeCredentialConfig("slugger", {
@@ -160,20 +151,34 @@ describe("Agent Mail local proof", () => {
       },
     })
 
-    const imported = await importMboxToStore({
-      registry,
-      store,
-      agentId: "slugger",
-      rawMbox: fixtureMbox(),
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      importedAt: new Date("2026-04-21T21:00:00.000Z"),
-    })
-    expect(imported).toMatchObject({ scanned: 2, imported: 2, duplicates: 0 })
+    const screenedInRegistry: MailroomRegistry = {
+      ...registry,
+      mailboxes: registry.mailboxes.map((mailbox) => ({ ...mailbox, defaultPlacement: "imbox" as const })),
+    }
+    for (const travel of [
+      {
+        from: "Example Air <bookings@exampleair.test>",
+        subject: "Flight to London confirmed",
+        body: "Your flight EA 432 is confirmed.\r\nRoute: SFO -> LHR\r\nDeparture: May 14, 2026 8:15 AM\r\nArrival: May 15, 2026 2:30 AM\r\nConfirmation code: LDN42A",
+      },
+      {
+        from: "Example Lodging <hotel@examplelodging.test>",
+        subject: "Hotel booking confirmed for London",
+        body: "Hotel: The Agent House London\r\nCheck-in: May 15, 2026\r\nCheck-out: May 19, 2026\r\nConfirmation code: HTL900",
+      },
+    ]) {
+      const ingested = await ingestRawMailToStore({
+        registry: screenedInRegistry,
+        store,
+        envelope: { mailFrom: travel.from.replace(/^.*<|>$/g, ""), rcptTo: ["slugger@ouro.bot"] },
+        rawMime: rawMail({ ...travel, to: "slugger@ouro.bot" }),
+        receivedAt: new Date("2026-04-20T16:00:00.000Z"),
+      })
+      expect(ingested.accepted[0]).toMatchObject({ placement: "imbox" })
+    }
     const travelFacts = extractTravelFactsFromMail(decryptMessages(await store.listMessages({
       agentId: "slugger",
-      compartmentKind: "delegated",
-      source: "hey",
+      placement: "imbox",
     }), keys))
     expect(travelFacts).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "flight", fields: expect.objectContaining({ route: "SFO -> LHR" }) }),
@@ -315,17 +320,9 @@ describe("Agent Mail local proof", () => {
       trustReason: "sender policy discard email sales@noise.example",
     })
 
-    await expect(tool("mail_search").handler({
-      query: "LHR",
-      scope: "delegated",
-      source: "hey",
-      reason: "update travel plan from HEY shadow imbox",
-    }, friendContext())).resolves.toContain("delegated human mail requires family trust")
     const search = await tool("mail_search").handler({
       query: "LHR",
-      scope: "delegated",
-      source: "hey",
-      reason: "update travel plan from HEY shadow imbox",
+      reason: "update travel plan from the agent inbox",
     }, familyContext())
     expect(search).toContain("Flight to London confirmed")
     const messageId = /mail_[a-f0-9]+/.exec(String(search))?.[0]
@@ -365,10 +362,9 @@ describe("Agent Mail local proof", () => {
     expect(sent).toContain("Mail sent:")
     expect(fs.readFileSync(sinkPath, "utf-8")).toContain("Travel proof")
 
-    const imbox = await tool("mail_recent").handler({ placement: "imbox", scope: "native", reason: "audit native inbound" }, familyContext())
+    const imbox = await tool("mail_recent").handler({ placement: "imbox", reason: "audit native inbound" }, familyContext())
     expect(imbox).toContain("Follow-up proof")
-    const delegated = await tool("mail_recent").handler({ scope: "delegated", source: "hey", reason: "audit delegated import" }, familyContext())
-    expect(delegated).toContain("Flight to London confirmed")
+    expect(imbox).toContain("Flight to London confirmed")
     expect(await tool("mail_screener").handler({ reason: "audit screener is clear" }, familyContext())).not.toContain("new.sender@example.com")
     const accessLog = await tool("mail_access_log").handler({}, familyContext())
     expect(accessLog).toContain("audit native inbound")

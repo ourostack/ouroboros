@@ -83,20 +83,17 @@ import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versi
 import { syncNow } from "../sync"
 import type { SyncConfig } from "../config"
 import { ensureMailboxRegistry, type MailroomRegistry } from "../../mailroom/core"
-import { importMboxFileToStore } from "../../mailroom/mbox-import"
-import { parseMailroomConfig, readMailroomRegistry, resolveHostedMailAuthority, resolveMailroomReader, type MailroomRuntimeConfig } from "../../mailroom/reader"
+import { readMailroomRegistry, resolveHostedMailAuthority, resolveMailroomReader, type MailroomRuntimeConfig } from "../../mailroom/reader"
 import { queuePendingMessage } from "../../mind/pending"
 import {
   completeBackgroundOperation,
   failBackgroundOperation,
-  listBackgroundOperations,
   markBackgroundOperationRunning,
   readBackgroundOperation,
   startBackgroundOperation,
   updateBackgroundOperation,
   type BackgroundOperationRecord,
 } from "../background-operations"
-import { discoverMailImportFilePath } from "../mail-import-discovery"
 import { listSessionActivity } from "../session-activity"
 import { listTargetSessionCandidates } from "../target-resolution"
 import type { HabitSessionSummary } from "../habits/habit-session-summary"
@@ -679,7 +676,6 @@ type MissingAgentResolvableKind =
   | "dns.workflow"
   | "connect"
   | "account.ensure"
-  | "mail.import-mbox"
   | "mail.backfill-indexes"
   | "mail.sync-cache"
   | "mail.sweep-orphans"
@@ -817,7 +813,6 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "dns.workflow":
     case "connect":
     case "account.ensure":
-    case "mail.import-mbox":
     case "mail.sync-cache":
     case "mail.sweep-orphans":
     case "auth.run":
@@ -2072,7 +2067,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.import-mbox" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -4272,7 +4267,7 @@ async function buildConnectMenu(
       name: "Agent Mail",
       section: "Portable",
       status: mailStatus,
-      description: "Vault-coupled Mailroom mailbox and delegated source aliases.",
+      description: "Vault-coupled Mailroom mailbox for the agent's own mail.",
       nextAction: connectEntryNeedsAttention({
         option: "6",
         name: "Agent Mail",
@@ -4943,7 +4938,6 @@ async function executeConnectBlueBubbles(agent: string, deps: OuroCliDeps): Prom
 
 interface MailroomSetupOutcome {
   mailboxAddress: string
-  sourceAlias: string | null
   mode: "local" | "hosted"
   registryPath: string | null
   storePath: string | null
@@ -4960,7 +4954,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function readMailroomRegistryFromDisk(registryPath: string): MailroomRegistry | undefined {
   if (!fs.existsSync(registryPath)) return undefined
   const parsed = JSON.parse(fs.readFileSync(registryPath, "utf-8")) as unknown
-  if (!isPlainRecord(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.mailboxes) || !Array.isArray(parsed.sourceGrants)) {
+  if (!isPlainRecord(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.mailboxes)) {
     throw new Error(`mailroom registry at ${registryPath} is not a valid Mailroom registry`)
   }
   return parsed as unknown as MailroomRegistry
@@ -4980,10 +4974,8 @@ interface HostedMailControlEnsureResponse {
   ok?: boolean
   error?: string
   mailboxAddress?: unknown
-  sourceAlias?: unknown
   generatedPrivateKeys?: unknown
   mailbox?: unknown
-  sourceGrant?: unknown
   publicRegistry?: unknown
   blobStore?: unknown
 }
@@ -4991,7 +4983,6 @@ interface HostedMailControlEnsureResponse {
 interface HostedMissingMailKeys {
   keyIds: string[]
   rotateMailbox: boolean
-  rotateSourceGrant: boolean
 }
 
 function hostedMailControlConfig(config: RuntimeCredentialConfig): HostedMailControlConfig | null {
@@ -5010,6 +5001,7 @@ function cleanHostedMailroomBase(existingMailroom: Record<string, unknown> | und
   const base = { ...(existingMailroom ?? {}) }
   delete base.registryPath
   delete base.storePath
+  delete base.sourceAlias
   return base
 }
 
@@ -5031,27 +5023,13 @@ function responsePrivateKeys(value: unknown): Record<string, string> {
 }
 
 function requiredHostedKeyIds(body: HostedMailControlEnsureResponse): string[] {
-  return [body.mailbox, body.sourceGrant]
-    .filter(isPlainRecord)
-    .map((record) => stringField(record, "keyId"))
-    .filter((keyId) => keyId.length > 0)
+  const keyId = isPlainRecord(body.mailbox) ? stringField(body.mailbox, "keyId") : ""
+  return keyId ? [keyId] : []
 }
 
 function hostedMissingMailKeys(body: HostedMailControlEnsureResponse, keys: Record<string, string>): HostedMissingMailKeys {
-  const mailbox = isPlainRecord(body.mailbox) ? body.mailbox : undefined
-  const sourceGrant = isPlainRecord(body.sourceGrant) ? body.sourceGrant : undefined
-  const mailboxKeyId = mailbox ? stringField(mailbox, "keyId") : ""
-  const sourceKeyId = sourceGrant ? stringField(sourceGrant, "keyId") : ""
-  const missingMailbox = mailboxKeyId.length > 0 && !keys[mailboxKeyId]
-  const missingSourceGrant = sourceKeyId.length > 0 && !keys[sourceKeyId]
-  return {
-    keyIds: [
-      ...(missingMailbox ? [mailboxKeyId] : []),
-      ...(missingSourceGrant ? [sourceKeyId] : []),
-    ],
-    rotateMailbox: missingMailbox,
-    rotateSourceGrant: missingSourceGrant,
-  }
+  const missing = requiredHostedKeyIds(body).filter((keyId) => !keys[keyId])
+  return { keyIds: missing, rotateMailbox: missing.length > 0 }
 }
 
 /**
@@ -5059,12 +5037,10 @@ function hostedMissingMailKeys(body: HostedMailControlEnsureResponse, keys: Reco
  * registry cannot be consulted.
  *
  * `requiredHostedKeyIds` derives the asserted set from the ensure response
- * alone, so anything the response omits is never asserted — and the server
- * omits `sourceGrant` unless a source alias is in play. That is how the
- * 2026-07-24 gap passed: the registry declared a source-grant key, the vault
- * never received its private half, and setup reported success. The registry is
+ * alone, so anything the response omits is never asserted. The registry is
  * the authority on what mail is currently being encrypted to, so it is
- * consulted too.
+ * consulted too. Only the agent's own mailboxes count: delegated source grants
+ * are retired, and mail to them is no longer the agent's to read.
  *
  * Never throws. An unreachable registry degrades to the response-only
  * assertion, because refusing a setup that previously succeeded — on a machine
@@ -5094,10 +5070,10 @@ async function hostedRegistryDeclaredKeyIds(input: {
     })
     const wanted = input.agent.toLowerCase()
     const isThisAgent = (agentId: string): boolean => agentId.toLowerCase() === wanted
-    return [
-      ...registry.mailboxes.filter((mailbox) => isThisAgent(mailbox.agentId)).map((mailbox) => mailbox.keyId),
-      ...registry.sourceGrants.filter((grant) => isThisAgent(grant.agentId) && grant.enabled).map((grant) => grant.keyId),
-    ].filter((keyId) => keyId.trim().length > 0)
+    return registry.mailboxes
+      .filter((mailbox) => isThisAgent(mailbox.agentId))
+      .map((mailbox) => mailbox.keyId)
+      .filter((keyId) => keyId.trim().length > 0)
   } catch (error) {
     emitNervesEvent({
       level: "warn",
@@ -5143,33 +5119,13 @@ async function requestHostedMailControl(input: {
   return body
 }
 
-interface MailSourceSetupInput {
-  ownerEmail?: string
-  source?: string
-  noDelegatedSource?: boolean
+interface MailSetupInput {
   rotateMissingMailKeys?: boolean
-}
-
-async function promptDelegatedMailSource(deps: OuroCliDeps, input: MailSourceSetupInput = {}): Promise<{ ownerEmail: string; source: string }> {
-  if (input.noDelegatedSource) return { ownerEmail: "", source: "" }
-  if (input.ownerEmail !== undefined) {
-    const ownerEmail = input.ownerEmail.trim()
-    return {
-      ownerEmail,
-      source: ownerEmail ? (input.source?.trim() || "hey") : "",
-    }
-  }
-  const promptInput = requirePromptInput(deps, "Agent Mail setup")
-  const ownerEmail = (await promptInput("Delegated owner email for first source alias [blank to skip]: ")).trim()
-  const source = ownerEmail
-    ? ((await promptInput("Delegated source label [hey]: ")).trim() || "hey")
-    : ""
-  return { ownerEmail, source }
 }
 
 async function ensureAgentMailroom(
   agent: string,
-  input: { ownerEmail: string; source: string; rotateMissingMailKeys?: boolean },
+  input: MailSetupInput,
   deps: OuroCliDeps,
   progressLabel: string,
 ): Promise<MailroomSetupOutcome> {
@@ -5181,7 +5137,6 @@ async function ensureAgentMailroom(
   const progress = createHumanCommandProgress(deps, progressLabel)
   let stored: Awaited<ReturnType<typeof upsertRuntimeCredentialConfig>> | undefined
   let mailboxAddress = `${agent.toLowerCase()}@ouro.bot`
-  let sourceAlias: string | null = null
   let mode: MailroomSetupOutcome["mode"] = "local"
   let registryPath: string | null = path.join(mailStateDir, "registry.json")
   let storePath: string | null = mailStateDir
@@ -5202,11 +5157,7 @@ async function ensureAgentMailroom(
     if (hostedConfig) {
       progress.updateDetail("calling hosted Mail Control")
       const fetchImpl = deps.fetchImpl ?? fetch
-      const basePayload = {
-        agentId: agent,
-        ...(input.ownerEmail ? { ownerEmail: input.ownerEmail } : {}),
-        ...(input.source ? { source: input.source } : {}),
-      }
+      const basePayload = { agentId: agent }
       let body = await requestHostedMailControl({
         fetchImpl,
         config: hostedConfig,
@@ -5229,7 +5180,6 @@ async function ensureAgentMailroom(
           payload: {
             ...basePayload,
             rotateMailbox: missingKeys.rotateMailbox,
-            rotateSourceGrant: missingKeys.rotateSourceGrant,
             reason: "missing private mail keys in agent vault",
           },
           label: "key rotation",
@@ -5255,7 +5205,6 @@ async function ensureAgentMailroom(
       mailboxAddress = typeof body.mailboxAddress === "string" && body.mailboxAddress.trim()
         ? body.mailboxAddress.trim()
         : requiredResponseText(requiredResponseRecord(body.mailbox, "mailbox"), "canonicalAddress", "mailboxAddress")
-      sourceAlias = typeof body.sourceAlias === "string" && body.sourceAlias.trim() ? body.sourceAlias.trim() : null
       mode = "hosted"
       registryPath = null
       storePath = null
@@ -5267,7 +5216,6 @@ async function ensureAgentMailroom(
           ...cleanHostedMailroomBase(existingMailroom),
           mode,
           mailboxAddress,
-          sourceAlias,
           azureAccountUrl: requiredResponseText(blobStore, "azureAccountUrl", "blobStore.azureAccountUrl"),
           azureContainer: requiredResponseText(blobStore, "container", "blobStore.container"),
           registryAzureAccountUrl: requiredResponseText(publicRegistry, "azureAccountUrl", "publicRegistry.azureAccountUrl"),
@@ -5284,11 +5232,8 @@ async function ensureAgentMailroom(
         agentId: agent,
         registry: readMailroomRegistryFromDisk(registryPath!),
         keys: mailroomPrivateKeys(existingMailroom),
-        ownerEmail: input.ownerEmail || undefined,
-        source: input.source || undefined,
       })
       mailboxAddress = ensured.mailboxAddress
-      sourceAlias = ensured.sourceAlias
       fs.mkdirSync(path.dirname(registryPath!), { recursive: true })
       fs.mkdirSync(storePath!, { recursive: true })
       fs.writeFileSync(registryPath!, `${JSON.stringify(ensured.registry, null, 2)}\n`, "utf-8")
@@ -5317,27 +5262,25 @@ async function ensureAgentMailroom(
   /* v8 ignore next -- defensive: successful setup always stores before leaving the guarded block. @preserve */
   if (!stored) throw new Error("Mailroom setup did not store runtime credentials")
   const syncSummary = await pushAgentBundleAfterCliMutation(agent, deps)
-  return { mailboxAddress, sourceAlias, mode, registryPath, storePath, hostedControlUrl, blobStoreLabel, stored, syncSummary }
+  return { mailboxAddress, mode, registryPath, storePath, hostedControlUrl, blobStoreLabel, stored, syncSummary }
 }
 
-async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailSourceSetupInput = {}): Promise<string> {
+async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailSetupInput = {}): Promise<string> {
   writeConnectorIntro(deps, {
     title: "Connect Agent Mail",
-    subtitle: `${agent} gets a private Mailroom identity and delegated source lane.`,
-    summary: "Provision a vault-coupled mailbox, source alias, encrypted local store, and Mail sense.",
+    subtitle: `${agent} gets a private Mailroom identity.`,
+    summary: "Provision a vault-coupled mailbox, encrypted local store, and Mail sense.",
     sections: [
       {
         title: "Unlocks",
         lines: [
           "Private agent mail at the agent's canonical @ouro.bot address.",
-          "HEY/source aliases that stay labeled as delegated human mail.",
           "Bounded read tools with access logging.",
         ],
       },
       {
         title: "What you need",
         lines: [
-          "Optional owner email for the first delegated source alias.",
           "No mail password is printed or pasted; Ouro generates mail keys and stores private keys in the agent vault.",
         ],
       },
@@ -5355,9 +5298,7 @@ async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailS
       "The registry and encrypted local store live under the agent bundle state.",
     ],
   })
-  const setup = await promptDelegatedMailSource(deps, input)
   const outcome = await ensureAgentMailroom(agent, {
-    ...setup,
     ...(input.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }, deps, "connect mail")
   return writeCapabilityOutcome(deps, {
@@ -5365,7 +5306,6 @@ async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailS
     summary: `Agent Mail is ready for ${agent}.`,
     whatChanged: [
       `Mailbox: ${outcome.mailboxAddress}`,
-      ...(outcome.sourceAlias ? [`Delegated alias: ${outcome.sourceAlias}`] : []),
       ...(outcome.hostedControlUrl ? [`Hosted Mail Control: ${outcome.hostedControlUrl}`] : []),
       ...(outcome.blobStoreLabel ? [`Blob store: ${outcome.blobStoreLabel}`] : []),
       ...(outcome.registryPath ? [`Registry: ${outcome.registryPath}`] : []),
@@ -5377,14 +5317,10 @@ async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailS
     ],
     nextMoves: [
       "Run ouro up so the daemon picks up the Mail sense.",
-      outcome.sourceAlias
-        ? `Use ${outcome.sourceAlias} for HEY forwarding or Extensions after the SMTP ingress proof is accepted.`
-        : "Add delegated source aliases when you are ready to mirror human mail.",
     ],
     fallbackLines: [
       `Agent Mail connected for ${agent}`,
       `mailbox: ${outcome.mailboxAddress}`,
-      ...(outcome.sourceAlias ? [`delegated alias: ${outcome.sourceAlias}`] : []),
       ...(outcome.hostedControlUrl ? [`Hosted Mail Control: ${outcome.hostedControlUrl}`] : []),
       ...(outcome.blobStoreLabel ? [`Blob store: ${outcome.blobStoreLabel}`] : []),
       ...(outcome.registryPath ? [`registry: ${outcome.registryPath}`] : []),
@@ -5412,14 +5348,14 @@ async function executeAccountEnsure(
         title: "Account substrate",
         lines: [
           "runtime/config remains the private vault item for portable integration secrets.",
-          "Mailroom gets a private native mailbox and optional delegated source alias.",
+          "Mailroom gets a private native mailbox.",
           "agent.json records that the Mail sense is enabled.",
         ],
       },
       {
         title: "Human-only edges",
         lines: [
-          "This command does not perform browser auth, HEY forwarding, DNS edits, MX cutover, or autonomous sending enablement.",
+          "This command does not perform browser auth, DNS edits, MX cutover, or autonomous sending enablement.",
         ],
       },
     ],
@@ -5428,9 +5364,7 @@ async function executeAccountEnsure(
       "This creates or preserves runtime/config Mailroom coordinates and enables the Mail sense.",
     ],
   })
-  const setup = await promptDelegatedMailSource(deps, command)
   const outcome = await ensureAgentMailroom(command.agent, {
-    ...setup,
     ...(command.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }, deps, "account ensure")
   return writeCapabilityOutcome(deps, {
@@ -5439,7 +5373,6 @@ async function executeAccountEnsure(
     whatChanged: [
       "Vault item: runtime/config",
       `Mailbox: ${outcome.mailboxAddress}`,
-      ...(outcome.sourceAlias ? [`Delegated alias: ${outcome.sourceAlias}`] : []),
       ...(outcome.hostedControlUrl ? [`Hosted Mail Control: ${outcome.hostedControlUrl}`] : []),
       ...(outcome.blobStoreLabel ? [`Blob store: ${outcome.blobStoreLabel}`] : []),
       ...(outcome.registryPath ? [`Registry: ${outcome.registryPath}`] : []),
@@ -5450,14 +5383,12 @@ async function executeAccountEnsure(
     ],
     nextMoves: [
       "Run ouro up so the daemon picks up the Mail sense.",
-      "Import HEY MBOX mail only after the human has exported the file.",
       "Keep production MX and autonomous send disabled until the final explicit confirmation.",
     ],
     fallbackLines: [
       `Ouro work substrate ready for ${command.agent}`,
       "vault: runtime/config",
       `mailbox: ${outcome.mailboxAddress}`,
-      ...(outcome.sourceAlias ? [`delegated alias: ${outcome.sourceAlias}`] : []),
       ...(outcome.hostedControlUrl ? [`Hosted Mail Control: ${outcome.hostedControlUrl}`] : []),
       ...(outcome.blobStoreLabel ? [`Blob store: ${outcome.blobStoreLabel}`] : []),
       ...(outcome.registryPath ? [`registry: ${outcome.registryPath}`] : []),
@@ -5489,7 +5420,6 @@ interface TrackedMailOperation {
     summary: string,
     detail: string,
     remediation: string[],
-    failure?: { class: string; retryDisposition?: "retry-safe" | "fix-before-retry" | "investigate-first"; hint?: string },
   ) => Promise<void>
 }
 
@@ -5497,9 +5427,8 @@ function cliNowIso(deps: OuroCliDeps): string {
   return new Date(deps.now?.() ?? Date.now()).toISOString()
 }
 
-function makeBackgroundOperationId(kind: "mail.import-mbox" | "mail.backfill-indexes"): string {
-  const prefix = kind === "mail.import-mbox" ? "op_mail_import" : "op_mail_backfill"
-  return `${prefix}_${randomUUID().slice(0, 8)}`
+function makeBackgroundOperationId(): string {
+  return `op_mail_backfill_${randomUUID().slice(0, 8)}`
 }
 
 function buildMailOperationPrivateWakeCommand(
@@ -5534,14 +5463,8 @@ async function notifyMailOperation(
     `status: ${record.status}`,
     `summary: ${record.summary}`,
     `detail: ${record.detail}`,
-    ...(record.failure?.class ? [`failure class: ${record.failure.class}`] : []),
-    ...(record.failure?.retryDisposition ? [`retry: ${record.failure.retryDisposition}`] : []),
-    ...(record.failure?.hint ? [`recovery: ${record.failure.hint}`] : []),
     ...(record.error?.message ? [`error: ${record.error.message}`] : []),
     ...(record.remediation && record.remediation.length > 0 ? ["", "next steps:", ...record.remediation.map((step) => `- ${step}`)] : []),
-    ...(record.kind === "mail.import-mbox" && record.status === "succeeded"
-      ? ["", "do not rerun the same archive unless a newer export appears."]
-      : []),
     "",
     "Use query_active_work for the live background-work view before drilling into mail details.",
   ]
@@ -5610,7 +5533,7 @@ function ensureTrackedMailOperation(input: {
   agentName: string
   deps: OuroCliDeps
   operationId?: string
-  kind: "mail.import-mbox" | "mail.backfill-indexes"
+  kind: "mail.backfill-indexes"
   title: string
   queuedSummary: string
   spec?: Record<string, unknown>
@@ -5670,7 +5593,7 @@ function ensureTrackedMailOperation(input: {
       })
       await notifyMailOperation(input.agentName, { ...completed, detail }, input.deps)
     },
-    fail: async (error, summary, detail, remediation, failure) => {
+    fail: async (error, summary, detail, remediation) => {
       const failed = failBackgroundOperation({
         agentName: input.agentName,
         agentRoot,
@@ -5679,7 +5602,6 @@ function ensureTrackedMailOperation(input: {
         summary,
         detail,
         error: error instanceof Error ? error.message : String(error),
-        ...(failure ? { failure } : {}),
         remediation,
       })
       await notifyMailOperation(input.agentName, { ...failed, detail }, input.deps)
@@ -5688,7 +5610,7 @@ function ensureTrackedMailOperation(input: {
 }
 
 async function launchBackgroundMailCommand(
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" | "mail.backfill-indexes" }>,
+  command: Extract<ResolvedOuroCliCommand, { kind: "mail.backfill-indexes" }>,
   deps: OuroCliDeps,
   args: string[],
   title: string,
@@ -5699,7 +5621,7 @@ async function launchBackgroundMailCommand(
   if (!spawnBackgroundCli) {
     throw new Error("background CLI launch is not available in this runtime")
   }
-  const operationId = makeBackgroundOperationId(command.kind)
+  const operationId = makeBackgroundOperationId()
   const agentRoot = providerCliAgentRoot({ agent: command.agent }, deps)
   startBackgroundOperation({
     agentName: command.agent,
@@ -5734,427 +5656,6 @@ async function launchBackgroundMailCommand(
   ].join("\n")
   deps.writeStdout(message)
   return message
-}
-
-function buildMailImportOperationSpec(filePath: string, ownerEmail?: string, source?: string): Record<string, unknown> {
-  const stats = fs.statSync(filePath)
-  return {
-    filePath,
-    ...(ownerEmail ? { ownerEmail } : {}),
-    ...(source ? { source } : {}),
-    fileSizeBytes: stats.size,
-    fileModifiedAt: new Date(stats.mtimeMs).toISOString(),
-  }
-}
-
-function classifyMailImportFailure(error: unknown): {
-  failure: {
-    class: string
-    retryDisposition?: "retry-safe" | "fix-before-retry" | "investigate-first"
-    hint?: string
-  }
-  remediation: string[]
-} {
-  const message = error instanceof Error ? error.message : String(error)
-  const normalized = message.toLowerCase()
-  if (normalized.includes("auth_required:mailroom") || normalized.includes("cannot read mailroom config")) {
-    return {
-      failure: {
-        class: "mailroom-auth",
-        retryDisposition: "fix-before-retry",
-        hint: "mailroom credentials or vault access are unavailable; unlock or repair mail auth first",
-      },
-      remediation: [
-        "unlock or repair the owning agent vault/runtime config, then rerun the import",
-        "use query_active_work to confirm the failed operation has settled before retrying",
-      ],
-    }
-  }
-  if (
-    normalized.includes("missing mailroom config")
-    || normalized.includes("missing registrypath/storepath")
-    || normalized.includes("missing hosted registry coordinates")
-  ) {
-    return {
-      failure: {
-        class: "mailroom-config",
-        retryDisposition: "fix-before-retry",
-        hint: "mailroom runtime config is incomplete for this agent",
-      },
-      remediation: [
-        `rerun 'ouro connect mail --agent <agent>' or repair the stored mailroom runtime config`,
-        "retry the import only after the config repair is complete",
-      ],
-    }
-  }
-  if (normalized.includes("no enabled mailroom source grant found")) {
-    return {
-      failure: {
-        class: "source-grant-missing",
-        retryDisposition: "fix-before-retry",
-        hint: "the requested owner/source lane is not provisioned yet",
-      },
-      remediation: [
-        "create or repair the delegated source grant for the intended owner/source, then rerun the import",
-        "confirm the import is pointed at the intended owner/source before retrying",
-      ],
-    }
-  }
-  if (normalized.includes("multiple source grants found")) {
-    return {
-      failure: {
-        class: "source-grant-ambiguous",
-        retryDisposition: "fix-before-retry",
-        hint: "more than one source grant matches; the import needs a narrower owner/source target",
-      },
-      remediation: [
-        "rerun the import with explicit --owner-email and/or --source hints",
-        "confirm which delegated lane should receive this archive before retrying",
-      ],
-    }
-  }
-  if (normalized.includes("could not discover an mbox file")) {
-    return {
-      failure: {
-        class: "archive-discovery",
-        retryDisposition: "fix-before-retry",
-        hint: "no matching local archive was discovered in the known browser/download locations",
-      },
-      remediation: [
-        "check the recent browser/download artifact locations or pass --file with the exact archive path",
-        "retry only after the correct archive is visible locally",
-      ],
-    }
-  }
-  if (normalized.includes("multiple candidate mbox files found")) {
-    return {
-      failure: {
-        class: "archive-ambiguity",
-        retryDisposition: "fix-before-retry",
-        hint: "more than one plausible archive matches this import request",
-      },
-      remediation: [
-        "rerun with --file <path> or narrower owner/source hints so the archive choice is unambiguous",
-        "retry after confirming which archive is the intended one",
-      ],
-    }
-  }
-  if (normalized.includes("no such file:") || normalized.includes("enoent")) {
-    return {
-      failure: {
-        class: "archive-missing",
-        retryDisposition: "fix-before-retry",
-        hint: "the chosen archive path is not readable on disk anymore",
-      },
-      remediation: [
-        "re-check the local archive path or re-download the export before retrying",
-        "retry after the archive exists locally again",
-      ],
-    }
-  }
-  if (normalized.includes("permission denied") || normalized.includes("eacces") || normalized.includes("eperm")) {
-    return {
-      failure: {
-        class: "archive-access",
-        retryDisposition: "fix-before-retry",
-        hint: "the archive or backing store could not be read with current filesystem permissions",
-      },
-      remediation: [
-        "repair filesystem access to the archive or backing store, then rerun the import",
-        "retry after confirming the path is readable by Ouro",
-      ],
-    }
-  }
-  if (
-    normalized.includes("timed out")
-    || normalized.includes("socket closed early")
-    || normalized.includes("econnreset")
-    || normalized.includes("eai_again")
-  ) {
-    return {
-      failure: {
-        class: "transient-storage-read",
-        retryDisposition: "retry-safe",
-        hint: "likely transient hosted read failure",
-      },
-      remediation: [
-        "retry the import from the same archive after the transient storage/network issue clears",
-        "use query_active_work to confirm the failed operation has settled before retrying",
-      ],
-    }
-  }
-  return {
-    failure: {
-      class: "unknown-mail-import-failure",
-      retryDisposition: "investigate-first",
-      hint: "the import failed for a reason that does not match a known recovery class yet",
-    },
-    remediation: [
-      "inspect the recorded error and surrounding Mailroom/runtime state before retrying",
-      "retry only after the likely cause is understood or ruled out",
-    ],
-  }
-}
-
-function matchingMailImportOperation(
-  record: BackgroundOperationRecord,
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" }>,
-  filePath: string,
-): boolean {
-  if (record.kind !== "mail.import-mbox") return false
-  if ((record.spec?.filePath ?? null) !== filePath) return false
-  const expectedOwnerEmail = command.ownerEmail?.trim() ?? ""
-  const expectedSource = command.source?.trim() ?? ""
-  const recordOwnerEmail = typeof record.spec?.ownerEmail === "string" ? record.spec.ownerEmail.trim() : ""
-  const recordSource = typeof record.spec?.source === "string" ? record.spec.source.trim() : ""
-  return recordOwnerEmail === expectedOwnerEmail && recordSource === expectedSource
-}
-
-function latestComparableOperationTimestamp(record: BackgroundOperationRecord): number | null {
-  const candidates = [record.finishedAt, record.updatedAt]
-  for (const candidate of candidates) {
-    if (typeof candidate !== "string") continue
-    const parsed = Date.parse(candidate)
-    if (Number.isFinite(parsed)) return parsed
-  }
-  return null
-}
-
-function duplicateMailImportMessage(
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" }>,
-  filePath: string,
-  record: BackgroundOperationRecord,
-): string {
-  const lines = [
-    `Background mail import already ${record.status === "succeeded" ? "completed" : record.status} for ${command.agent}`,
-    `operation: ${record.id}`,
-    `filePath: ${filePath}`,
-    ...(command.ownerEmail ? [`ownerEmail: ${command.ownerEmail}`] : []),
-    ...(command.source ? [`source: ${command.source}`] : []),
-    `summary: ${record.summary}`,
-    ...(record.detail ? [`detail: ${record.detail}`] : []),
-  ]
-  if (record.status === "succeeded") {
-    lines.push("This archive has not changed since that import. Download a newer export before rerunning.")
-  } else {
-    lines.push(`${command.agent} will be woken on failure or completion.`)
-  }
-  return lines.join("\n")
-}
-
-function findExistingMailImportOperation(
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" }>,
-  deps: OuroCliDeps,
-  filePath: string,
-): BackgroundOperationRecord | null {
-  const agentRoot = providerCliAgentRoot({ agent: command.agent }, deps)
-  const currentFileMtimeMs = fs.statSync(filePath).mtimeMs
-  const operations = listBackgroundOperations({ agentName: command.agent, agentRoot, limit: 50 })
-  for (const record of operations) {
-    if (!matchingMailImportOperation(record, command, filePath)) continue
-    if (record.status === "queued" || record.status === "running") {
-      return record
-    }
-    if (record.status === "succeeded") {
-      const recordTimestamp = latestComparableOperationTimestamp(record)
-      if (recordTimestamp !== null && currentFileMtimeMs <= recordTimestamp) {
-        return record
-      }
-    }
-  }
-  return null
-}
-
-export function resolveMailImportFilePath(
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" }>,
-  deps: OuroCliDeps,
-): string {
-  if (command.filePath) {
-    return path.resolve(command.filePath)
-  }
-  if (!command.discover) {
-    throw new Error("mail import requires either --file <path> or --discover")
-  }
-  return discoverMailImportFilePath({
-    agentName: command.agent,
-    ownerEmail: command.ownerEmail,
-    source: command.source,
-    repoRoot: path.resolve(deps.getRepoCwd?.() ?? process.cwd()),
-    homeDir: deps.homeDir ?? os.homedir(),
-  })
-}
-
-async function executeMailImportMbox(
-  command: Extract<ResolvedOuroCliCommand, { kind: "mail.import-mbox" }>,
-  deps: OuroCliDeps,
-): Promise<string> {
-  if (!command.foreground) {
-    const filePath = resolveMailImportFilePath(command, deps)
-    if (!fs.existsSync(filePath)) {
-      throw new Error(`no such file: ${filePath}`)
-    }
-    const duplicate = findExistingMailImportOperation(command, deps, filePath)
-    if (duplicate) {
-      const message = duplicateMailImportMessage(command, filePath, duplicate)
-      deps.writeStdout(message)
-      return message
-    }
-    const spec = buildMailImportOperationSpec(filePath, command.ownerEmail, command.source)
-    return launchBackgroundMailCommand(
-      command,
-      deps,
-      [
-        "mail",
-        "import-mbox",
-        "--agent",
-        command.agent,
-        "--file",
-        filePath,
-        ...(command.ownerEmail ? ["--owner-email", command.ownerEmail] : []),
-        ...(command.source ? ["--source", command.source] : []),
-      ],
-      "mail import",
-      "queued delegated mail import",
-      spec,
-    )
-  }
-  const progress = createHumanCommandProgress(deps, "mail import")
-  let filePath: string | null = command.filePath ? path.resolve(command.filePath) : null
-  const trackedOperation = ensureTrackedMailOperation({
-    agentName: command.agent,
-    deps,
-    operationId: command.operationId,
-    kind: "mail.import-mbox",
-    title: "mail import",
-    queuedSummary: "queued delegated mail import",
-    spec: {
-      ...(filePath ? { filePath } : {}),
-      ...(command.ownerEmail ? { ownerEmail: command.ownerEmail } : {}),
-      ...(command.source ? { source: command.source } : {}),
-      ...(command.discover ? { discovery: true } : {}),
-    },
-  })
-  try {
-    trackedOperation?.running(
-      "resolving mail archive",
-      filePath ? `file: ${filePath}` : "mode: discover",
-      {
-        current: 0,
-        unit: "messages",
-      },
-    )
-    filePath = resolveMailImportFilePath(command, deps)
-    const spec = buildMailImportOperationSpec(filePath, command.ownerEmail, command.source)
-    trackedOperation?.running("reading Mailroom config", `file: ${filePath}`, {
-      current: 0,
-      unit: "messages",
-    })
-    trackedOperation?.update("reading Mailroom config", `file: ${filePath}`, {
-      current: 0,
-      unit: "messages",
-    }, spec)
-    progress.startPhase("reading Mailroom config")
-    const runtime = await refreshRuntimeCredentialConfig(command.agent, { preserveCachedOnFailure: true })
-    if (!runtime.ok) {
-      progress.end()
-      throw new Error(`cannot read Mailroom config from ${runtime.itemPath}: ${runtime.error}`)
-    }
-    const mailroom = parseMailroomConfig(runtime.config.mailroom)
-    if (!mailroom) {
-      progress.end()
-      throw new Error(`missing mailroom config for ${command.agent}; agent-runnable repair: 'ouro connect mail --agent ${command.agent}'`)
-    }
-    const hosted = Boolean(mailroom.azureAccountUrl)
-    if (hosted) {
-      const registryAzureAccountUrl = mailroom.registryAzureAccountUrl?.trim() ?? ""
-      const registryBlob = mailroom.registryBlob?.trim() ?? ""
-      if (!registryAzureAccountUrl || !registryBlob) {
-        progress.end()
-        throw new Error(`mailroom config for ${command.agent} is missing hosted registry coordinates; agent-runnable repair: 'ouro connect mail --agent ${command.agent}'`)
-      }
-    } else {
-      const registryPath = mailroom.registryPath?.trim() ?? ""
-      const storePath = mailroom.storePath?.trim() ?? ""
-      if (!registryPath || !storePath) {
-        progress.end()
-        throw new Error(`mailroom config for ${command.agent} is missing registryPath/storePath; agent-runnable repair: 'ouro connect mail --agent ${command.agent}'`)
-      }
-    }
-
-    const resolved = resolveMailroomReader(command.agent)
-    if (!resolved.ok) {
-      progress.end()
-      throw new Error(resolved.error)
-    }
-
-    progress.updateDetail("reading registry and MBOX")
-    trackedOperation?.update("reading registry and MBOX", `file: ${filePath}`)
-    const registry = await readMailroomRegistry(resolved.config)
-    progress.updateDetail("importing delegated mail")
-    trackedOperation?.update("importing delegated mail", `file: ${filePath}`)
-    const result = await importMboxFileToStore({
-      registry,
-      store: resolved.store,
-      agentId: command.agent,
-      filePath,
-      ownerEmail: command.ownerEmail,
-      source: command.source,
-      onProgress: (importProgress) => {
-        trackedOperation?.update(
-          "importing delegated mail",
-          `scanned ${importProgress.scanned} messages`,
-          {
-            current: importProgress.scanned,
-            unit: "messages",
-          },
-        )
-      },
-    })
-    progress.completePhase("reading Mailroom config", "imported")
-    progress.end()
-    const message = [
-      ...(command.discover ? [`Discovered MBOX: ${filePath}`] : []),
-      `Imported MBOX for ${command.agent}`,
-      `file: ${filePath}`,
-      `grant: ${result.sourceGrant.grantId} (${result.sourceGrant.source}; ${result.sourceGrant.ownerEmail})`,
-      `scanned: ${result.scanned}`,
-      `imported: ${result.imported}`,
-      `duplicates: ${result.duplicates}`,
-      `source fresh through: ${result.sourceFreshThrough ?? "unknown"}`,
-      "archive imports are historical; they do not create Screener wakeups.",
-      "body reads remain explicit through mail_recent/mail_search/mail_body and are access-logged.",
-    ].join("\n")
-    await trackedOperation?.succeed(
-      "imported delegated mail archive",
-      `scanned ${result.scanned}; imported ${result.imported}; duplicates ${result.duplicates}`,
-      {
-        scanned: result.scanned,
-        imported: result.imported,
-        duplicates: result.duplicates,
-        sourceFreshThrough: result.sourceFreshThrough,
-      },
-    )
-    deps.writeStdout(message)
-    return message
-  } catch (error) {
-    progress.end()
-    const classifiedFailure = classifyMailImportFailure(error)
-    const failureDetail = filePath
-      ? `file: ${filePath}`
-      : [
-          "mode: discover",
-          ...(command.ownerEmail ? [`owner: ${command.ownerEmail}`] : []),
-          ...(command.source ? [`source: ${command.source}`] : []),
-        ].join("; ")
-    await trackedOperation?.fail(
-      error,
-      "delegated mail import failed",
-      failureDetail,
-      classifiedFailure.remediation,
-      classifiedFailure.failure,
-    )
-    throw error
-  }
 }
 
 async function executeMailBackfillIndexes(
@@ -8325,9 +7826,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeAccountEnsure(command, deps)
   }
 
-  if (command.kind === "mail.import-mbox") {
-    return executeMailImportMbox(command, deps)
-  }
 
   if (command.kind === "mail.backfill-indexes") {
     return executeMailBackfillIndexes(command, deps)

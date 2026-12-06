@@ -875,44 +875,38 @@ describe("query_active_work tool", () => {
     listBackgroundOperationsMock.mockReturnValue([
       {
         schemaVersion: 1,
-        id: "op_mail_import_1",
-        kind: "mail.import-mbox",
-        title: "mail import",
+        id: "op_mail_backfill_1",
+        kind: "mail.backfill-indexes",
+        title: "mail index repair",
         status: "running",
         agentName: "slugger",
-        summary: "importing Ari's HEY archive",
-        detail: "scanned 500 of 16616 messages",
+        summary: "backfilling hosted message indexes",
+        detail: "indexed 500 of 16616",
         progress: {
           current: 500,
           total: 16616,
-          unit: "messages",
+          unit: "blobs",
         },
         failure: {
           class: "transient-storage-read",
           retryDisposition: "retry-safe",
           hint: "likely transient hosted read failure",
         },
-        spec: {
-          ownerEmail: "owner@example.test",
-          source: "hey",
-          filePath: "/tmp/.playwright-mcp/HEY-emails-owner-example-test.mbox",
-          fileOriginLabel: "browser sandbox (.playwright-mcp)",
-        },
         createdAt: "2026-04-23T22:40:00.000Z",
         startedAt: "2026-04-23T22:40:05.000Z",
         updatedAt: "2026-04-23T22:40:30.000Z",
         remediation: [
-          "retry the import from the same archive after fixing the failure",
+          "rerun the hosted index repair to retry remaining blobs",
         ],
       },
       {
         schemaVersion: 1,
-        id: "op_mail_import_done",
-        kind: "mail.import-mbox",
-        title: "mail import",
+        id: "op_mail_backfill_done",
+        kind: "mail.backfill-indexes",
+        title: "mail index repair",
         status: "succeeded",
         agentName: "slugger",
-        summary: "imported Ari's HEY archive",
+        summary: "hosted mail index repair finished",
         createdAt: "2026-04-23T22:00:00.000Z",
         finishedAt: "2026-04-23T22:10:00.000Z",
         updatedAt: "2026-04-23T22:10:00.000Z",
@@ -932,23 +926,19 @@ describe("query_active_work tool", () => {
     } as any)
 
     expect(result).toContain("## background operations")
-    expect(result).toContain("[running] mail import")
-    expect(result).toContain("operation: op_mail_import_1")
-    expect(result).toContain("importing Ari's HEY archive")
-    expect(result).toContain("scanned 500 of 16616 messages")
-    expect(result).toContain("file: /tmp/.playwright-mcp/HEY-emails-owner-example-test.mbox")
-    expect(result).toContain("origin: browser sandbox (.playwright-mcp)")
-    expect(result).toContain("owner/source: owner@example.test / hey")
+    expect(result).toContain("[running] mail index repair")
+    expect(result).toContain("operation: op_mail_backfill_1")
+    expect(result).toContain("backfilling hosted message indexes")
+    expect(result).toContain("indexed 500 of 16616")
     expect(result).toContain("started: 2026-04-23T22:40:05.000Z")
     expect(result).toContain("updated: 2026-04-23T22:40:30.000Z")
     expect(result).toContain("failure class: transient-storage-read")
     expect(result).toContain("retry: retry-safe")
     expect(result).toContain("recovery: likely transient hosted read failure")
-    expect(result).toContain("recovery universe: transient dependency/read issue — safe to retry once storage/network answers again")
-    expect(result).toContain("retry the import from the same archive after fixing the failure")
-    expect(result).toContain("[succeeded] mail import")
-    expect(result).toContain("imported Ari's HEY archive")
-    expect(result).toContain("next: in flight — no action unless it stalls or i need live status")
-    expect(result).toContain("next: caught up — no rerun needed unless a newer archive appears")
+    expect(result).toContain("rerun the hosted index repair to retry remaining blobs")
+    expect(result).toContain("[succeeded] mail index repair")
+    expect(result).toContain("hosted mail index repair finished")
+    expect(result).toContain("next: monitor the mail index repair operation and react when it changes")
+    expect(result).toContain("next: review the completed mail index repair operation and continue")
   })
 })

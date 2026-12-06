@@ -282,7 +282,7 @@ export interface FreshnessProbe {
  * files and must never be stat-walked by a health check.
  *
  * It is also the semantically *correct* signal here. A message's `receivedAt`
- * is when the mail was sent, not when this machine ingested it — an mbox
+ * is when the mail was sent, not when this machine ingested it — a
  * backfill writes month-old `receivedAt` values today — so parsing message
  * bodies would answer a different question than "is the pipe moving?".
  *

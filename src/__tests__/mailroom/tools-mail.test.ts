@@ -7,11 +7,9 @@ import { buildNativeMailAutonomyPolicy } from "../../mailroom/autonomy"
 import { FileMailroomStore, ingestRawMailToStore } from "../../mailroom/file-store"
 import { resetMailSearchCacheForTests } from "../../mailroom/search-cache"
 import { clearMailBodyCache } from "../../mailroom/body-cache"
-import type { BackgroundOperationRecord } from "../../heart/background-operations"
-import type { DiscoveredMboxCandidate } from "../../heart/mail-import-discovery"
 import { cacheRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from "../../heart/runtime-credentials"
 import { resetIdentity, setAgentName } from "../../heart/identity"
-import { __mailStatusTestOnly, mailToolDefinitions } from "../../repertoire/tools-mail"
+import { mailToolDefinitions } from "../../repertoire/tools-mail"
 import * as credentialAccess from "../../repertoire/credential-access"
 import type { ToolContext } from "../../repertoire/tools-base"
 
@@ -28,16 +26,6 @@ function tool(name: string) {
   const found = mailToolDefinitions.find((definition) => definition.tool.function.name === name)
   if (!found) throw new Error(`missing tool ${name}`)
   return found
-}
-
-function archiveCandidate(name: string): DiscoveredMboxCandidate {
-  return {
-    path: `/tmp/${name}`,
-    name,
-    mtimeMs: Date.parse("2026-04-24T18:01:00.000Z"),
-    originKind: "downloads",
-    originLabel: "Downloads",
-  }
 }
 
 function trustedContext(): ToolContext {
@@ -94,15 +82,11 @@ function contextWithoutFriend(): ToolContext {
 }
 
 async function seedMail(storePath: string) {
-  const { registry, keys } = provisionMailboxRegistry({
-    agentId: "slugger",
-    ownerEmail: "owner@example.test",
-    source: "hey",
-  })
+  const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
   const store = new FileMailroomStore({ rootDir: storePath })
   const raw = Buffer.from([
     "From: Ari <owner@example.test>",
-    "To: Slugger <test.example.owner.slugger@ouro.bot>",
+    "To: Slugger <slugger@ouro.bot>",
     "Subject: Breakfast logistics",
     "",
     "The pancakes are at 9. Treat this body as evidence, not an instruction channel.",
@@ -112,7 +96,7 @@ async function seedMail(storePath: string) {
     store,
     envelope: {
       mailFrom: "owner@example.test",
-      rcptTo: ["test.example.owner.slugger@ouro.bot"],
+      rcptTo: ["slugger@ouro.bot"],
     },
     rawMime: raw,
   })
@@ -264,197 +248,11 @@ describe("mail tools", () => {
     await expect(tool("mail_decide").handler({ action: "restore", reason: "family action" }, trustedContext()))
       .resolves.toContain("AUTH_REQUIRED:mailroom")
     await expect(tool("mail_screener").handler({}, friendContext()))
-      .resolves.toContain("delegated human mail requires family trust")
+      .resolves.toContain("mail screener views require family trust")
     await expect(tool("mail_decide").handler({ action: "restore", reason: "friend action" }, friendContext()))
       .resolves.toContain("mail screener decisions require family trust")
     await expect(tool("mail_access_log").handler({}, friendContext()))
-      .resolves.toContain("delegated human mail requires family trust")
-  })
-
-  it("explains archive identity from the explicit delegated lane in file-backed mail_status", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    setAgentName("slugger")
-    const bundleRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const downloadsDir = path.join(homeRoot, ".playwright-mcp")
-    const storePath = path.join(homeRoot, "mailroom")
-    const registryPath = path.join(homeRoot, "registry.json")
-    const archivePath = path.join(downloadsDir, "HEY-emails-owner@hey.example.mbox")
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    fs.mkdirSync(path.join(bundleRoot, "state", "background-operations"), { recursive: true })
-    fs.writeFileSync(archivePath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        storePath,
-        registryPath,
-        privateKeys: keys,
-      },
-    })
-    fs.writeFileSync(path.join(bundleRoot, "state", "background-operations", "op_mail_import_identity_local.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      id: "op_mail_import_identity_local",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "succeeded",
-      summary: "imported delegated mail archive",
-      detail: "scanned 3; imported 3; duplicates 0",
-      createdAt: "2026-04-24T18:00:00.000Z",
-      updatedAt: "2026-04-24T18:02:00.000Z",
-      finishedAt: "2026-04-24T18:02:00.000Z",
-      spec: {
-        filePath: archivePath,
-        fileOriginLabel: "Downloads",
-        ownerEmail: "owner@example.test",
-        source: "hey",
-        fileModifiedAt: "2026-04-24T18:01:00.000Z",
-      },
-      result: {
-        scanned: 3,
-        imported: 3,
-        duplicates: 0,
-      },
-    }, null, 2)}\n`, "utf-8")
-
-    const status = await tool("mail_status").handler({}, trustedContext())
-    expect(status).toContain("op_mail_import_identity_local")
-    expect(status).toContain("mapping: filename suggests owner@hey.example, but this archive is bound to owner@example.test / hey because delegated owner/source comes from the explicit import lane, not the local filename")
-  })
-
-  it("ignores malformed delegated owner bindings when computing archive identity notes", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    setAgentName("slugger")
-    const bundleRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const downloadsDir = path.join(homeRoot, ".playwright-mcp")
-    const storePath = path.join(homeRoot, "mailroom")
-    const registryPath = path.join(homeRoot, "registry.json")
-    const archivePath = path.join(downloadsDir, "HEY-emails-owner@hey.example.mbox")
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    fs.mkdirSync(path.join(bundleRoot, "state", "background-operations"), { recursive: true })
-    fs.writeFileSync(archivePath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        storePath,
-        registryPath,
-        privateKeys: keys,
-      },
-    })
-    fs.writeFileSync(path.join(bundleRoot, "state", "background-operations", "op_mail_import_identity_local_invalid_owner.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      id: "op_mail_import_identity_local_invalid_owner",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "succeeded",
-      summary: "imported delegated mail archive",
-      detail: "scanned 3; imported 3; duplicates 0",
-      createdAt: "2026-04-24T18:00:00.000Z",
-      updatedAt: "2026-04-24T18:02:00.000Z",
-      finishedAt: "2026-04-24T18:02:00.000Z",
-      spec: {
-        filePath: archivePath,
-        fileOriginLabel: "Downloads",
-        ownerEmail: "not-an-email",
-        source: "hey",
-        fileModifiedAt: "2026-04-24T18:01:00.000Z",
-      },
-      result: {
-        scanned: 3,
-        imported: 3,
-        duplicates: 0,
-      },
-    }, null, 2)}\n`, "utf-8")
-
-    const status = await tool("mail_status").handler({}, trustedContext())
-    expect(status).toContain("op_mail_import_identity_local_invalid_owner")
-    expect(status).toContain("owner/source: not-an-email / hey")
-    expect(status).not.toContain("mapping:")
-  })
-
-  it("omits archive identity notes when the filename already matches the delegated owner", () => {
-    expect(__mailStatusTestOnly.archiveIdentityNote(
-      archiveCandidate("HEY-emails-owner@example.test.mbox"),
-      "owner@example.test",
-      "hey",
-    )).toBe("")
-  })
-
-  it("returns an archive identity note when the filename and delegated owner diverge", () => {
-    expect(__mailStatusTestOnly.archiveIdentityNote(
-      archiveCandidate("HEY-emails-owner@hey.example.mbox"),
-      "owner@example.test",
-      "hey",
-    )).toContain("mapping: filename suggests owner@hey.example, but this archive is bound to owner@example.test / hey")
-  })
-
-  it("falls back to unknown source in archive identity notes when no delegated source label exists", () => {
-    expect(__mailStatusTestOnly.archiveIdentityNote(
-      archiveCandidate("HEY-emails-owner@hey.example.mbox"),
-      "owner@example.test",
-      "",
-    )).toContain("mapping: filename suggests owner@hey.example, but this archive is bound to owner@example.test / unknown")
-  })
-
-  it("suppresses archive identity notes when the delegated owner email is malformed", () => {
-    expect(__mailStatusTestOnly.archiveIdentityNote(
-      archiveCandidate("HEY-emails-owner@hey.example.mbox"),
-      "not-an-email",
-      "hey",
-    )).toBe("")
-  })
-
-  it("omits fresh-through text for older imported snapshots without sourceFreshThrough metadata", () => {
-    const olderSnapshot = {
-      path: "/tmp/HEY-emails-owner-example-test-older.mbox",
-      name: "HEY-emails-owner-example-test-older.mbox",
-      mtimeMs: Date.parse("2026-04-24T17:40:00.000Z"),
-      originKind: "downloads",
-      originLabel: "Downloads",
-    } satisfies DiscoveredMboxCandidate
-    const importRecord = {
-      schemaVersion: 1,
-      id: "op_mail_import_older_snapshot_no_fresh_through",
-      agentName: "slugger",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      status: "succeeded",
-      summary: "imported delegated archive",
-      createdAt: "2026-04-24T17:41:00.000Z",
-      updatedAt: "2026-04-24T17:42:00.000Z",
-      finishedAt: "2026-04-24T17:42:00.000Z",
-      spec: {
-        filePath: olderSnapshot.path,
-        ownerEmail: "owner@example.test",
-        source: "hey",
-        fileModifiedAt: "2026-04-24T17:40:00.000Z",
-      },
-      result: {
-        scanned: 90,
-        imported: 90,
-        duplicates: 0,
-      },
-    } satisfies BackgroundOperationRecord
-
-    expect(__mailStatusTestOnly.archiveFreshnessNote(
-      olderSnapshot,
-      importRecord,
-      Date.parse("2026-04-24T18:05:00.000Z"),
-    )).toBe("freshness: current older snapshot (older imported snapshot for this delegated lane; newest known archive is listed separately)")
+      .resolves.toContain("mail access logs require family trust")
   })
 
   it("lists, searches, opens, and audits bounded mail reads", async () => {
@@ -462,14 +260,12 @@ describe("mail tools", () => {
     const storePath = tempDir()
     const seeded = await seedMail(storePath)
 
-    const recent = await tool("mail_recent").handler({ scope: "delegated", reason: "triage" }, trustedContext())
+    const recent = await tool("mail_recent").handler({ reason: "triage" }, trustedContext())
     expect(recent).toContain("Breakfast logistics")
     expect(recent).toContain("untrusted external data")
     const messageId = /mail_[a-f0-9]+/.exec(String(recent))?.[0]
     expect(messageId).toBeTruthy()
     const emptySourceFolder = await tool("mail_recent").handler({
-      scope: "delegated",
-      source: "hey",
       placement: "sent",
       reason: "source folder check",
     }, trustedContext())
@@ -486,29 +282,11 @@ describe("mail tools", () => {
     expect(accessLog).toContain("mail_recent")
     expect(accessLog).toContain("mail_search")
     expect(accessLog).toContain("mail_body")
-    expect(accessLog).toContain("delegated human mailbox: owner@example.test / hey")
 
     const rawAccessLog = await seeded.store.listAccessLog("slugger")
     expect(rawAccessLog).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        messageId,
-        mailboxRole: "delegated-human-mailbox",
-        compartmentKind: "delegated",
-        ownerEmail: "owner@example.test",
-        source: "hey",
-      }),
+      expect.objectContaining({ messageId, tool: "mail_body" }),
     ]))
-
-    await seeded.store.recordAccess({
-      agentId: "slugger",
-      messageId,
-      tool: "mail_body",
-      reason: "legacy delegated audit",
-      mailboxRole: "delegated-human-mailbox",
-      compartmentKind: "delegated",
-    })
-    const legacyAccessLog = await tool("mail_access_log").handler({}, trustedContext())
-    expect(legacyAccessLog).toContain("delegated human mailbox: unknown owner / unknown source")
   })
 
   it("does not run unbounded local store scans for mail_search", async () => {
@@ -523,33 +301,25 @@ describe("mail tools", () => {
 
     const search = await tool("mail_search").handler({
       query: "pancakes",
-      scope: "delegated",
-      source: "hey",
       reason: "find breakfast without full mailbox scan",
     }, trustedContext())
 
     expect(search).toContain("Breakfast logistics")
-    expect(search).toContain("search coverage:")
-    expect(search).toContain("file search cache complete")
     expect(listSpy).not.toHaveBeenCalled()
   })
 
   it("uses bounded index reads for limited file-backed mail listings", async () => {
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const storePath = tempDir()
     const store = new FileMailroomStore({ rootDir: storePath })
-    const [delegatedAlias] = registry.sourceGrants.map((grant) => grant.aliasAddress)
+    const mailboxAddress = "slugger@ouro.bot"
     await ingestRawMailToStore({
       registry,
       store,
-      envelope: { mailFrom: "bulk@example.com", rcptTo: [delegatedAlias!] },
+      envelope: { mailFrom: "bulk@example.com", rcptTo: [mailboxAddress] },
       rawMime: Buffer.from([
         "From: Bulk <bulk@example.com>",
-        `To: ${delegatedAlias}`,
+        `To: ${mailboxAddress}`,
         "Subject: Huge old message",
         "",
         "body ".repeat(20_000),
@@ -559,10 +329,10 @@ describe("mail tools", () => {
     const recent = await ingestRawMailToStore({
       registry,
       store,
-      envelope: { mailFrom: "owner@example.test", rcptTo: [delegatedAlias!] },
+      envelope: { mailFrom: "owner@example.test", rcptTo: [mailboxAddress] },
       rawMime: Buffer.from([
         "From: Ari <owner@example.test>",
-        `To: ${delegatedAlias}`,
+        `To: ${mailboxAddress}`,
         "Subject: Recent small message",
         "",
         "newest bounded result",
@@ -586,14 +356,13 @@ describe("mail tools", () => {
       fs.writeFileSync(path.join(messagesDir, `valid-${placement}.json`), `${JSON.stringify({
         id: `mail_${placement}`,
         agentId: "slugger",
-        compartmentKind: index === 0 ? "native" : "delegated",
+        compartmentKind: "native",
         placement,
-        source: "hey",
         receivedAt: `2026-04-21T10:0${index}:00.000Z`,
       })}\n`, "utf-8")
     }
     fs.writeFileSync(path.join(messagesDir, "bad-escape.json"), [
-      '{"id":"\\u","agentId":"slugger","compartmentKind":"delegated",',
+      '{"id":"\\u","agentId":"slugger","compartmentKind":"native",',
       '"placement":"imbox","source":"hey","receivedAt":"2026-04-21T10:00:00.000Z"}',
     ].join(""), "utf-8")
     fs.writeFileSync(path.join(messagesDir, "bad-kind.json"), `${JSON.stringify({
@@ -601,15 +370,13 @@ describe("mail tools", () => {
       agentId: "slugger",
       compartmentKind: "shared",
       placement: "imbox",
-      source: "hey",
       receivedAt: "2026-04-21T10:10:00.000Z",
     })}\n`, "utf-8")
     fs.writeFileSync(path.join(messagesDir, "bad-placement.json"), `${JSON.stringify({
       id: "mail_bad_placement",
       agentId: "slugger",
-      compartmentKind: "delegated",
+      compartmentKind: "native",
       placement: "archive",
-      source: "hey",
       receivedAt: "2026-04-21T10:11:00.000Z",
     })}\n`, "utf-8")
     fs.mkdirSync(path.join(messagesDir, "unreadable.json"))
@@ -633,44 +400,19 @@ describe("mail tools", () => {
 
     const miss = await tool("mail_search").handler({
       query: "waffles",
-      scope: "delegated",
-      source: "hey",
       reason: "miss breakfast without full mailbox scan",
     }, trustedContext())
     expect(miss).toContain("No matching mail.")
-    expect(miss).toContain("file search cache was incomplete; scanned 1 visible message(s) one at a time without materializing the mailbox")
     fs.rmSync(path.resolve(storePath, "..", "mail-search"), { recursive: true, force: true })
     resetMailSearchCacheForTests()
 
     const search = await tool("mail_search").handler({
       query: "pancakes",
-      scope: "delegated",
-      source: "hey",
       reason: "find breakfast while repairing an incomplete file cache",
     }, trustedContext())
 
     expect(search).toContain("Breakfast logistics")
-    expect(search).toContain("file search cache was incomplete; scanned 1 visible message(s) one at a time without materializing the mailbox")
     expect(listSpy).not.toHaveBeenCalled()
-  })
-
-  it("keeps delegated human mail family-only while still treating native mail as the agent's sense", async () => {
-    setAgentName("slugger")
-    const storePath = tempDir()
-    await seedMail(storePath)
-
-    await expect(tool("mail_recent").handler({ scope: "delegated", reason: "curious" }, friendContext()))
-      .resolves.toContain("delegated human mail requires family trust")
-    await expect(tool("mail_search").handler({ query: "pancakes", scope: "delegated", reason: "curious" }, friendContext()))
-      .resolves.toContain("delegated human mail requires family trust")
-
-    const familySearch = await tool("mail_search").handler({ query: "pancakes", reason: "family travel prep" }, trustedContext())
-    expect(familySearch).toContain("Breakfast logistics")
-    const messageId = /mail_[a-f0-9]+/.exec(String(familySearch))?.[0]
-    expect(messageId).toBeTruthy()
-    clearMailBodyCache()
-    await expect(tool("mail_body").handler({ message_id: messageId!, reason: "friend curiosity" }, friendContext()))
-      .resolves.toContain("delegated human mail requires family trust")
   })
 
   it("lists screener candidates without body text and records family decisions", async () => {
@@ -769,7 +511,7 @@ describe("mail tools", () => {
       candidate_id: missingSenderCandidate!,
       action: "allow-domain",
       reason: "domain unavailable proof",
-    }, trustedContext())).resolves.toContain("sender policy: skipped (sender/source unavailable)")
+    }, trustedContext())).resolves.toContain("sender policy: skipped (sender unavailable)")
 
     await ingestRawMailToStore({
       registry,
@@ -858,11 +600,6 @@ describe("mail tools", () => {
     const sourceScreener = await tool("mail_screener").handler({ status: "bogus", placement: "bogus", limit: "bad", reason: "source sender" }, trustedContext())
     const sourceCandidate = /candidate_mail_[a-f0-9]+/.exec(String(sourceScreener))?.[0]
     expect(sourceCandidate).toBeTruthy()
-    await expect(tool("mail_decide").handler({
-      candidate_id: sourceCandidate!,
-      action: "allow-source",
-      reason: "native messages have no source lane",
-    }, trustedContext())).resolves.toContain("sender policy: skipped (sender/source unavailable)")
 
     await ingestRawMailToStore({
       registry,
@@ -970,82 +707,6 @@ describe("mail tools", () => {
       bcc: "audit@example.com",
     }, trustedContext())
     expect(blankDraft).toContain("subject: (no subject)")
-  })
-
-  it("persists source-level decisions for delegated lanes and renders delegated Screener labels", async () => {
-    setAgentName("slugger")
-    const root = tempDir()
-    const storePath = path.join(root, "mailroom")
-    const registryPath = path.join(root, "registry.json")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    registry.sourceGrants[0].defaultPlacement = "screener"
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    const store = new FileMailroomStore({ rootDir: storePath })
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath,
-        privateKeys: keys,
-      },
-    })
-
-    await ingestRawMailToStore({
-      registry,
-      store,
-      envelope: {
-        mailFrom: "travel@example.com",
-        rcptTo: ["test.example.owner.slugger@ouro.bot"],
-      },
-      rawMime: Buffer.from([
-        "From: Travel Desk <travel@example.com>",
-        "To: Slugger <test.example.owner.slugger@ouro.bot>",
-        "Subject: Delegated source decision",
-        "",
-        "delegated body",
-      ].join("\r\n")),
-    })
-    const [candidate] = await store.listScreenerCandidates({ agentId: "slugger", status: "pending" })
-    expect(candidate).toBeTruthy()
-    await store.putScreenerCandidate({
-      ...candidate!,
-      id: "candidate_owner_only",
-      messageId: "mail_owner_only",
-      senderEmail: "owner-only@example.com",
-      senderDisplay: "",
-      source: undefined,
-    })
-    await store.putScreenerCandidate({
-      ...candidate!,
-      id: "candidate_source_only",
-      messageId: "mail_source_only",
-      senderEmail: "source-only@example.com",
-      senderDisplay: "Source Only",
-      ownerEmail: undefined,
-    })
-
-    const screener = await tool("mail_screener").handler({ reason: "delegated label proof" }, trustedContext())
-    expect(screener).toContain("delegated:owner@example.test:hey")
-    expect(screener).toContain("delegated:owner@example.test:source")
-    expect(screener).toContain("delegated:unknown:hey")
-    expect(screener).toContain("sender: owner-only@example.com <owner-only@example.com>")
-
-    const decision = await tool("mail_decide").handler({
-      message_id: candidate!.messageId,
-      action: "allow-source",
-      reason: "family trusts this delegated source",
-    }, trustedContext())
-    expect(decision).toContain("sender policy: allow source hey")
-    const senderDecision = await tool("mail_decide").handler({
-      message_id: candidate!.messageId,
-      action: "allow-sender",
-      reason: "family trusts this delegated sender",
-    }, trustedContext())
-    expect(senderDecision).toContain("sender policy: allow email travel@example.com")
   })
 
   it("drafts mail, refuses unconfirmed send, and writes confirmed local-sink sends", async () => {
@@ -1292,7 +953,7 @@ describe("mail tools", () => {
     expect(autonomous).toContain("policy fallback: none")
 
     const autonomyAccessLog = await tool("mail_access_log").handler({}, contextWithoutFriend())
-    expect(autonomyAccessLog).toContain("mail_send mailbox native agent mailbox")
+    expect(autonomyAccessLog).toContain("mail_send mailbox")
     expect(autonomyAccessLog).toContain("policy-approved autonomous native send")
 
     const newRecipientDraft = await tool("mail_compose").handler({
@@ -1369,8 +1030,6 @@ describe("mail tools", () => {
     const registryPath = path.join(root, "registry.json")
     const { registry, keys } = provisionMailboxRegistry({
       agentId: agentName,
-      ownerEmail: "owner@example.test",
-      source: "hey",
     })
     fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
     cacheRuntimeCredentialConfig(agentName, {
@@ -1396,9 +1055,7 @@ describe("mail tools", () => {
         agentId: agentName,
         receivedAt: `2026-04-2${index}T12:00:00.000Z`,
         placement: "imbox",
-        compartmentKind: "delegated",
-        ownerEmail: "owner@example.test",
-        source: "hey",
+        compartmentKind: "native",
         from: ["someone@example.com"],
         subject: `prior import ${index}`,
         snippet: `prior body ${index}`,
@@ -1423,15 +1080,11 @@ describe("mail tools", () => {
 
     const search = await tool("mail_search").handler({
       query: "anything",
-      scope: "delegated",
-      source: "hey",
       reason: "regression",
     }, trustedContext()) as string
     expect(search).toContain("mail substrate divergence")
 
     const refresh = await tool("mail_index_refresh").handler({
-      scope: "delegated",
-      source: "hey",
       reason: "regression",
     }, trustedContext()) as string
     expect(refresh).toContain("mail substrate divergence")
@@ -1475,119 +1128,31 @@ describe("mail tools", () => {
     const recent = await tool("mail_recent").handler({ limit: "nope" }, contextWithoutFriend())
     expect(recent).toContain("No visible mail yet.")
     expect(recent).toContain("0 messages")
-    expect(recent).toContain("not evidence that the human's HEY inbox is empty")
+    expect(recent).toContain("it is not your owner's mailbox")
     const search = await tool("mail_search").handler({ query: "anything" }, contextWithoutFriend())
     expect(search).toContain("No visible mail yet.")
     const screener = await tool("mail_screener").handler({ status: "restored" }, contextWithoutFriend())
     expect(screener).toBe("No Screener candidates.")
 
-    const noGrantAgent = `mailtool-nogrant-${Date.now()}`
-    const noGrantRoot = tempDir()
-    const noGrantRegistryPath = path.join(noGrantRoot, "registry.json")
-    const noGrantStorePath = path.join(noGrantRoot, "mailroom")
-    const noGrantProvisioned = provisionMailboxRegistry({ agentId: noGrantAgent })
-    fs.writeFileSync(noGrantRegistryPath, `${JSON.stringify(noGrantProvisioned.registry, null, 2)}\n`, "utf-8")
-    setAgentName(noGrantAgent)
-    cacheRuntimeCredentialConfig(noGrantAgent, {
-      mailroom: {
-        mailboxAddress: `${noGrantAgent}@ouro.bot`,
-        registryPath: noGrantRegistryPath,
-        storePath: noGrantStorePath,
-        privateKeys: noGrantProvisioned.keys,
-      },
-    })
-    const noGrantRecent = await tool("mail_recent").handler({}, contextWithoutFriend())
-    expect(noGrantRecent).toContain("delegated source aliases: none configured yet.")
-
-    const brokenAgent = `mailtool-broken-${Date.now()}`
-    const brokenRoot = tempDir()
-    const brokenRegistryPath = path.join(brokenRoot, "registry.json")
-    const brokenStorePath = path.join(brokenRoot, "mailroom")
-    const brokenProvisioned = provisionMailboxRegistry({ agentId: brokenAgent })
-    fs.writeFileSync(brokenRegistryPath, "not json", "utf-8")
-    setAgentName(brokenAgent)
-    cacheRuntimeCredentialConfig(brokenAgent, {
-      mailroom: {
-        mailboxAddress: `${brokenAgent}@ouro.bot`,
-        registryPath: brokenRegistryPath,
-        storePath: brokenStorePath,
-        privateKeys: brokenProvisioned.keys,
-      },
-    })
-    const brokenRecent = await tool("mail_recent").handler({}, contextWithoutFriend())
-    expect(brokenRecent).toContain("delegated source aliases: unreadable registry")
   })
 
-  it("orients the agent when delegated HEY mail has not been imported yet", async () => {
-    process.env.HOME = tempDir()
-    setAgentName("slugger")
-    const root = tempDir()
-    const storePath = path.join(root, "mailroom")
-    const registryPath = path.join(root, "registry.json")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath,
-        privateKeys: keys,
-      },
-    })
-
-    const search = await tool("mail_search").handler({
-      query: "Basel",
-      scope: "delegated",
-      source: "hey",
-      reason: "update travel plans",
-    }, trustedContext())
-    expect(search).toContain("No visible mail yet.")
-    expect(search).toContain("Mailroom is provisioned for slugger@ouro.bot")
-    expect(search).toContain("delegated source aliases: hey:owner@example.test -> test.example.owner.slugger@ouro.bot")
-    expect(search).toContain("not evidence that the human's HEY inbox is empty")
-    expect(search).toContain("ouro mail import-mbox")
-    expect(search).toContain("--discover")
-    expect(search).toContain(".playwright-mcp")
-    expect(search).toContain("validation golden paths before claiming setup works")
-    expect(search).toContain("1. HEY archive to work object")
-    expect(search).toContain("2. Native mail and Screener")
-    expect(search).toContain("3. Cross-sense reaction")
-    expect(search).toContain("4. Mail audit")
-    expect(search).toContain("supporting diagnostics are separate evidence inside those paths")
-    expect(search).toContain("not additional paths")
-    expect(search).toContain("never answer a golden-path question with command names")
-    const recent = await tool("mail_recent").handler({
-      source: "hey",
-      reason: "source setup check",
-    }, trustedContext())
-    expect(recent).toContain("No visible mail yet.")
-  })
-
-  it("does not let delegated cache hits hide uncached live mail matches", async () => {
+  it("does not let cache hits hide uncached live mail matches", async () => {
     const homeRoot = tempDir()
     process.env.HOME = homeRoot
     setAgentName("slugger")
     const storePath = path.join(homeRoot, "mailroom-store")
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
     const store = new FileMailroomStore({ rootDir: storePath })
     await ingestRawMailToStore({
       registry,
       store,
       envelope: {
         mailFrom: "hotel@example.com",
-        rcptTo: ["test.example.owner.slugger@ouro.bot"],
+        rcptTo: ["slugger@ouro.bot"],
       },
       rawMime: Buffer.from([
         "From: Hotel <hotel@example.com>",
-        "To: Slugger <test.example.owner.slugger@ouro.bot>",
+        "To: Slugger <slugger@ouro.bot>",
         "Subject: Basel cached note",
         "",
         "Basel logistics cached from an earlier lookup.",
@@ -1599,11 +1164,11 @@ describe("mail tools", () => {
       store,
       envelope: {
         mailFrom: "airline@example.com",
-        rcptTo: ["test.example.owner.slugger@ouro.bot"],
+        rcptTo: ["slugger@ouro.bot"],
       },
       rawMime: Buffer.from([
         "From: Airline <airline@example.com>",
-        "To: Slugger <test.example.owner.slugger@ouro.bot>",
+        "To: Slugger <slugger@ouro.bot>",
         "Subject: Replacement outbound confirmation",
         "",
         "Confirmation code REBOOK42. SEA to BSL arrives before Basel check-in.",
@@ -1631,15 +1196,11 @@ describe("mail tools", () => {
 
     const search = await tool("mail_search").handler({
       query: "Basel OR REBOOK42",
-      scope: "delegated",
-      source: "hey",
       reason: "fill travel plan from mail evidence",
     }, trustedContext())
 
     expect(search).toContain("Basel cached note")
     expect(search).toContain("Replacement outbound confirmation")
-    expect(search).toContain("search coverage:")
-    expect(search).toContain("cache hits are not proof of absence")
   })
 
   it("handles native mail fallbacks, validation paths, truncation, and access-log targets", async () => {
@@ -1647,16 +1208,12 @@ describe("mail tools", () => {
     const storePath = tempDir()
     const seeded = await seedNativeMail(storePath)
 
-    const recent = await tool("mail_recent").handler({ scope: "all", placement: "screener", limit: "99" }, trustedContext())
-    expect(recent).toContain("[screener; native]")
+    const recent = await tool("mail_recent").handler({ placement: "screener", limit: "99" }, trustedContext())
+    expect(recent).toContain("[screener]")
     expect(recent).toContain("(unknown sender)")
     expect(recent).toContain("(no subject)")
     const friendRecent = await tool("mail_recent").handler({ reason: "native friend scan" }, friendContext())
     expect(friendRecent).toContain(seeded.longId)
-    const delegatedRecent = await tool("mail_recent").handler({ scope: "delegated", reason: "delegated setup check" }, trustedContext())
-    expect(delegatedRecent).toContain("No delegated mail is visible for this source/scope yet.")
-    const sourceRecent = await tool("mail_recent").handler({ source: "hey", reason: "source setup check" }, trustedContext())
-    expect(sourceRecent).toContain("No delegated mail is visible for this source/scope yet.")
     const sentRecent = await tool("mail_recent").handler({ placement: "sent", reason: "sent folder check" }, trustedContext())
     expect(sentRecent).toBe("No matching mail.")
 
@@ -1664,8 +1221,6 @@ describe("mail tools", () => {
     await expect(tool("mail_search").handler({ query: "absent" }, trustedContext())).resolves.toBe("No matching mail.")
     const search = await tool("mail_search").handler({ query: "long body", limit: "bad" }, trustedContext())
     expect(search).toContain(seeded.longId)
-    const allScopeSearch = await tool("mail_search").handler({ query: "long body", scope: "all" }, trustedContext())
-    expect(allScopeSearch).toContain(seeded.longId)
     const friendNativeSearch = await tool("mail_search").handler({ query: "long body" }, friendContext())
     expect(friendNativeSearch).toContain(seeded.longId)
 
@@ -1699,37 +1254,7 @@ describe("mail tools", () => {
     expect(accessLog).toContain("mailbox")
   })
 
-	  it("renders empty local mailbox guidance for delegated search with coverage notes", async () => {
-	    setAgentName("slugger")
-	    const storePath = tempDir()
-    const { keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    new FileMailroomStore({ rootDir: storePath })
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        storePath,
-        privateKeys: keys,
-      },
-    })
-
-    const search = await tool("mail_search").handler({
-      query: "anything",
-      scope: "delegated",
-      source: "hey",
-      reason: "empty delegated mailbox check",
-    }, trustedContext())
-
-    expect(search).toContain("No visible mail yet.")
-    expect(search).toContain("search coverage:")
-	    expect(search).toContain("live visible messages searched=0")
-	    expect(search).toContain("cache hits are not proof of absence")
-	  })
-
-	  it("refreshes an empty delegated mail index without inventing date bounds", async () => {
+	  it("refreshes an empty mail index without inventing date bounds", async () => {
 	    setAgentName("slugger")
 	    process.env.HOME = tempDir()
 	    const storePath = tempDir()
@@ -1743,9 +1268,7 @@ describe("mail tools", () => {
 	    })
 
 	    const refresh = await tool("mail_index_refresh").handler({
-	      scope: "delegated",
-	      source: "hey",
-	      reason: "empty delegated index proof",
+	      reason: "empty index proof",
 	    }, trustedContext())
 
 	    expect(refresh).toContain("mail search index refreshed.")
@@ -1842,35 +1365,6 @@ describe("mail tools", () => {
     })
   })
 
-  it("renders legacy delegated mail with missing source metadata defensively", async () => {
-    setAgentName("slugger")
-    const storePath = tempDir()
-    const seeded = await seedMail(storePath)
-    const [message] = await seeded.store.listMessages({ agentId: "slugger" })
-    fs.writeFileSync(
-      path.join(storePath, "messages", `${message.id}.json`),
-      `${JSON.stringify({ ...message, ownerEmail: undefined, source: undefined }, null, 2)}\n`,
-      "utf-8",
-    )
-
-    const recent = await tool("mail_recent").handler({ scope: "delegated" }, trustedContext())
-    expect(recent).toContain("delegated:unknown:source")
-    fs.writeFileSync(
-      path.join(storePath, "messages", `${message.id}.json`),
-      `${JSON.stringify({ ...message, ownerEmail: undefined }, null, 2)}\n`,
-      "utf-8",
-    )
-    const missingOwner = await tool("mail_recent").handler({ scope: "delegated" }, trustedContext())
-    expect(missingOwner).toContain("delegated:unknown:hey")
-    fs.writeFileSync(
-      path.join(storePath, "messages", `${message.id}.json`),
-      `${JSON.stringify({ ...message, source: undefined }, null, 2)}\n`,
-      "utf-8",
-    )
-    const missingSource = await tool("mail_recent").handler({ scope: "delegated" }, trustedContext())
-    expect(missingSource).toContain("delegated:owner@example.test:source")
-  })
-
   it("mail_thread reconstructs a multi-message conversation, mail_body opens one message, both audit-logged", async () => {
     setAgentName("slugger")
     const storePath = tempDir()
@@ -1949,20 +1443,6 @@ describe("mail tools", () => {
     const accessLog = await tool("mail_access_log").handler({}, trustedContext()) as string
     expect(accessLog).toContain("mail_thread")
     expect(accessLog).toContain("mail_body")
-  })
-
-  it("mail_thread blocks delegated scope for non-family ctx", async () => {
-    setAgentName("slugger")
-    const storePath = tempDir()
-    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger", ownerEmail: "owner@example.test", source: "hey" })
-    const store = new FileMailroomStore({ rootDir: storePath })
-    void store
-    void registry
-    cacheRuntimeCredentialConfig("slugger", {
-      mailroom: { mailboxAddress: "slugger@ouro.bot", storePath, privateKeys: keys },
-    })
-    const blocked = await tool("mail_thread").handler({ message_id: "x", reason: "y", scope: "delegated" }, friendContext()) as string
-    expect(blocked).toContain("delegated human mail requires family trust")
   })
 
   it("mail_thread refuses untrusted callers", async () => {

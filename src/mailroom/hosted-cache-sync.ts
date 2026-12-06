@@ -39,8 +39,6 @@ export interface HostedMailSearchCacheSyncInput {
   storeKind: string
   cacheOptions?: MailSearchCacheOptions
   placement?: MailPlacement
-  scope?: "native" | "delegated"
-  source?: string
   onProgress?: (progress: HostedMailSearchCacheSyncProgress) => void
 }
 
@@ -63,8 +61,6 @@ function filtersFor(input: HostedMailSearchCacheSyncInput): MailListFilters {
   return {
     agentId: input.agentId,
     ...(input.placement ? { placement: input.placement } : {}),
-    ...(input.scope ? { compartmentKind: input.scope } : {}),
-    ...(input.source ? { source: input.source } : {}),
   }
 }
 
@@ -75,13 +71,8 @@ function recordFor(message: StoredMailMessage): MailMessageIndexRecord {
     agentId: message.agentId,
     compartmentKind: message.compartmentKind,
     placement: message.placement,
-    ...(message.source ? { source: message.source } : {}),
     receivedAt: message.receivedAt,
   }
-}
-
-function sameOptionalText(left: string | undefined, right: string | undefined): boolean {
-  return (left ?? "").toLowerCase() === (right ?? "").toLowerCase()
 }
 
 export function mailSearchCacheDocumentMatchesRecord(
@@ -98,7 +89,6 @@ export function mailSearchCacheDocumentMatchesRecord(
     && document.receivedAt === record.receivedAt
     && document.placement === record.placement
     && document.compartmentKind === record.compartmentKind
-    && sameOptionalText(document.source, record.source)
     && document.textProjectionVersion === MAIL_SEARCH_TEXT_PROJECTION_VERSION
     && bodyProvenanceMatches
 }
@@ -109,7 +99,6 @@ function messageMatchesRecord(message: StoredMailMessage, record: MailMessageInd
     && message.receivedAt === record.receivedAt
     && message.placement === record.placement
     && message.compartmentKind === record.compartmentKind
-    && sameOptionalText(message.source, record.source)
 }
 
 async function scopedRecords(input: HostedMailSearchCacheSyncInput): Promise<MailMessageIndexRecord[]> {
@@ -210,8 +199,6 @@ async function reconcileRecords(
     for (const document of searchMailSearchCache({
       agentId: input.agentId,
       placement: input.placement,
-      compartmentKind: input.scope,
-      source: input.source,
     }, input.cacheOptions)) {
       canonicalDocuments.set(document.messageId, document)
     }
@@ -337,16 +324,12 @@ function writeCoverage(
   const cachedIds = new Set(searchMailSearchCache({
     agentId: input.agentId,
     placement: input.placement,
-    compartmentKind: input.scope,
-    source: input.source,
   }, input.cacheOptions).filter((document) => recordsById.has(document.messageId)).map((document) => document.messageId))
   return writeMailSearchCoverageRecord({
     schemaVersion: 1,
     agentId: input.agentId,
     storeKind: input.storeKind,
     ...(input.placement ? { placement: input.placement } : {}),
-    ...(input.scope ? { compartmentKind: input.scope } : {}),
-    ...(input.source ? { source: input.source } : {}),
     indexedAt: new Date().toISOString(),
     visibleMessageCount: records.length,
     cachedMessageCount: cachedIds.size,

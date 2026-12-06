@@ -309,9 +309,8 @@ export function usage(): string {
     "  ouro -v|--version",
     "  ouro auth [--agent <name>] [--provider <provider>]",
     "  ouro auth --agent <name> --provider anthropic --api-key-file <path> [--base-url <url>]",
-    "  ouro account ensure [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys]",
-    "  ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys]",
-    "  ouro mail import-mbox --file <path> [--owner-email <email>] [--source <label>] [--agent <name>] [--foreground]",
+    "  ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
+    "  ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys]",
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
@@ -1385,64 +1384,9 @@ function normalizeConnectTarget(value: string | undefined): "providers" | "perpl
   throw new Error("Usage: ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>]")
 }
 
-interface MailSourceFlagParse {
-  rest: string[]
-  ownerEmail?: string
-  source?: string
-  noDelegatedSource?: boolean
-  rotateMissingMailKeys?: boolean
-  hasMailSourceFlags: boolean
-}
-
-function extractMailSourceFlags(args: string[], usageText: string): MailSourceFlagParse {
-  const rest: string[] = []
-  let ownerEmail: string | undefined
-  let source: string | undefined
-  let noDelegatedSource = false
-  let rotateMissingMailKeys = false
-  let hasMailSourceFlags = false
-
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]
-    if (token === "--owner-email") {
-      if (args[i + 1] === undefined) throw new Error(usageText)
-      ownerEmail = args[++i]
-      hasMailSourceFlags = true
-      continue
-    }
-    if (token === "--source") {
-      if (args[i + 1] === undefined) throw new Error(usageText)
-      source = args[++i]
-      hasMailSourceFlags = true
-      continue
-    }
-    if (token === "--no-delegated-source") {
-      noDelegatedSource = true
-      hasMailSourceFlags = true
-      continue
-    }
-    if (token === "--rotate-missing-mail-keys") {
-      rotateMissingMailKeys = true
-      hasMailSourceFlags = true
-      continue
-    }
-    rest.push(token)
-  }
-
-  if (noDelegatedSource && (ownerEmail !== undefined || source !== undefined)) {
-    throw new Error("--no-delegated-source cannot be combined with --owner-email or --source")
-  }
-  if (source !== undefined && ownerEmail === undefined) {
-    throw new Error("--source requires --owner-email")
-  }
-  return {
-    rest,
-    ...(ownerEmail !== undefined ? { ownerEmail } : {}),
-    ...(source !== undefined ? { source } : {}),
-    ...(noDelegatedSource ? { noDelegatedSource: true } : {}),
-    ...(rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
-    hasMailSourceFlags,
-  }
+function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rotateMissingMailKeys: boolean } {
+  const rest = args.filter((token) => token !== "--rotate-missing-mail-keys")
+  return { rest, rotateMissingMailKeys: rest.length !== args.length }
 }
 
 // `ouro connect a2a` bind flags: where the listener binds and the URL its card advertises (D-038).
@@ -1472,14 +1416,14 @@ function extractA2AConnectFlags(args: string[]): { rest: string[]; host?: string
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys] [a2a: --host <address> --port <port> --public-url <url>]"
+  const usageText = "Usage: ouro connect [providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [a2a: --host <address> --port <port> --public-url <url>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const a2aFlags = extractA2AConnectFlags(afterAgent)
-  const mailFlags = extractMailSourceFlags(a2aFlags.rest, usageText)
+  const mailFlags = extractRotateMissingMailKeysFlag(a2aFlags.rest)
   if (mailFlags.rest.length > 1) throw new Error(usageText)
   const target = normalizeConnectTarget(mailFlags.rest[0])
-  if (mailFlags.hasMailSourceFlags && target !== "mail") {
-    throw new Error("Mail source flags require `ouro connect mail`.")
+  if (mailFlags.rotateMissingMailKeys && target !== "mail") {
+    throw new Error("--rotate-missing-mail-keys requires `ouro connect mail`.")
   }
   const hasA2AFlags = a2aFlags.host !== undefined || a2aFlags.port !== undefined || a2aFlags.publicUrl !== undefined
   if (hasA2AFlags && target !== "a2a") throw new Error("--host, --port and --public-url require `ouro connect a2a`.")
@@ -1490,16 +1434,13 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
     ...(a2aFlags.host !== undefined ? { a2aHost: a2aFlags.host } : {}),
     ...(a2aFlags.port !== undefined ? { a2aPort: a2aFlags.port } : {}),
     ...(a2aFlags.publicUrl !== undefined ? { a2aPublicUrl: a2aFlags.publicUrl } : {}),
-    ...(mailFlags.ownerEmail !== undefined ? { ownerEmail: mailFlags.ownerEmail } : {}),
-    ...(mailFlags.source !== undefined ? { source: mailFlags.source } : {}),
-    ...(mailFlags.noDelegatedSource ? { noDelegatedSource: true } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }
 
 function parseMailCommand(args: string[]): OuroCliCommand {
   const [sub, ...subArgs] = args
-  const usageText = "Usage: ouro mail import-mbox (--file <path>|--discover) [--owner-email <email>] [--source <label>] [--agent <name>] [--foreground]\n       ouro mail backfill-indexes [--agent <name>] [--foreground]\n       ouro mail sync-cache [--agent <name>]\n       ouro mail sweep-orphans [--agent <name>] [--live]"
+  const usageText = "Usage: ouro mail backfill-indexes [--agent <name>] [--foreground]\n       ouro mail sync-cache [--agent <name>]\n       ouro mail sweep-orphans [--agent <name>] [--live]"
   if (sub === "sweep-orphans") {
     const { agent, rest } = extractAgentFlag(subArgs)
     if (rest.some((token) => token !== "--live")) throw new Error(usageText)
@@ -1540,74 +1481,21 @@ function parseMailCommand(args: string[]): OuroCliCommand {
       ...(operationId ? { operationId } : {}),
     }
   }
-  if (sub !== "import-mbox") {
-    throw new Error(usageText)
-  }
-  const { agent, rest } = extractAgentFlag(subArgs)
-  let filePath: string | undefined
-  let discover = false
-  let ownerEmail: string | undefined
-  let source: string | undefined
-  let foreground = false
-  let operationId: string | undefined
-  for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i]
-    if (token === "--file" && rest[i + 1]) {
-      filePath = rest[++i]
-      continue
-    }
-    if (token === "--discover") {
-      discover = true
-      continue
-    }
-    if (token === "--owner-email" && rest[i + 1]) {
-      ownerEmail = rest[++i]
-      continue
-    }
-    if (token === "--source" && rest[i + 1]) {
-      source = rest[++i]
-      continue
-    }
-    if (token === "--foreground") {
-      foreground = true
-      continue
-    }
-    if (token === "--operation-id" && rest[i + 1]) {
-      operationId = rest[++i]
-      continue
-    }
-    throw new Error(usageText)
-  }
-  if ((filePath ? 1 : 0) + (discover ? 1 : 0) !== 1) {
-    throw new Error(usageText)
-  }
-  return {
-    kind: "mail.import-mbox",
-    ...(agent ? { agent } : {}),
-    ...(filePath ? { filePath } : {}),
-    ...(discover ? { discover: true } : {}),
-    ...(ownerEmail ? { ownerEmail } : {}),
-    ...(source ? { source } : {}),
-    ...(foreground ? { foreground: true } : {}),
-    ...(operationId ? { operationId } : {}),
-  }
+  throw new Error(usageText)
 }
 
 function parseAccountCommand(args: string[]): OuroCliCommand {
   const [sub, ...subArgs] = args
-  const usageText = "Usage: ouro account ensure [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys]"
+  const usageText = "Usage: ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]"
   if (sub !== "ensure") {
     throw new Error(usageText)
   }
   const { agent, rest: afterAgent } = extractAgentFlag(subArgs)
-  const mailFlags = extractMailSourceFlags(afterAgent, usageText)
+  const mailFlags = extractRotateMissingMailKeysFlag(afterAgent)
   if (mailFlags.rest.length > 0) throw new Error(usageText)
   return {
     kind: "account.ensure",
     ...(agent ? { agent } : {}),
-    ...(mailFlags.ownerEmail !== undefined ? { ownerEmail: mailFlags.ownerEmail } : {}),
-    ...(mailFlags.source !== undefined ? { source: mailFlags.source } : {}),
-    ...(mailFlags.noDelegatedSource ? { noDelegatedSource: true } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }

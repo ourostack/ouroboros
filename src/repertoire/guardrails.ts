@@ -635,8 +635,12 @@ const APP_SESSIONS_FAMILY_TOOLS = new Set([
   "list_sessions_and_chats", "get_sessions_status", "get_session", "send_session_message", "create_session", "answer_session_input", "respond_to_session_plan_v2", "archive_session",
   "navigate_to", "save_session_automation", "get_session_automation", "list_workflows", "run_workflow", "app_sessions_tail", "app_sessions_restart", "app_sessions_digest",
 ])
-const MAIL_FAMILY_TOOLS = new Set(["mail_screener", "mail_decide", "mail_access_log", "mail_send", "mail_index_refresh"])
-const MAIL_DELEGATED_READ_TOOLS = new Set(["mail_recent", "mail_search"])
+const MAIL_FAMILY_TOOLS: Record<string, string> = {
+  mail_screener: "mail screener views require family trust.",
+  mail_decide: "mail screener decisions require family trust.",
+  mail_access_log: "mail access logs require family trust.",
+  mail_send: "outbound mail sends require family trust.",
+}
 
 type AnsiShellAtom = string | null
 
@@ -1313,22 +1317,10 @@ function mailCacheSyncShellGuardrail(toolName: string, args: Record<string, stri
   return deny("hosted mail cache convergence requires family trust.")
 }
 
-function mailTrustGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
-  if (MAIL_FAMILY_TOOLS.has(toolName)) {
-    if (context.trustLevel === undefined || context.trustLevel === "family") return allow
-    if (toolName === "mail_send") return deny("outbound mail sends require family trust.")
-    return deny(toolName === "mail_decide"
-      ? "mail screener decisions require family trust."
-      : "delegated human mail requires family trust.")
-  }
-  if (MAIL_DELEGATED_READ_TOOLS.has(toolName)) {
-    const scope = (args.scope ?? "").trim().toLowerCase()
-    if (scope === "delegated" || scope === "all") {
-      if (context.trustLevel === undefined || context.trustLevel === "family") return allow
-      return deny("delegated human mail requires family trust.")
-    }
-  }
-  return allow
+function mailTrustGuardrail(toolName: string, context: GuardContext): GuardResult {
+  const reason = Object.hasOwn(MAIL_FAMILY_TOOLS, toolName) ? MAIL_FAMILY_TOOLS[toolName] : undefined
+  if (!reason || context.trustLevel === undefined || context.trustLevel === "family") return allow
+  return deny(reason)
 }
 
 function checkCredentialTrustGuardrails(toolName: string, context: GuardContext): GuardResult {
@@ -1379,7 +1371,7 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   const cacheSyncResult = mailCacheSyncShellGuardrail(toolName, args, context)
   if (!cacheSyncResult.allowed) return cacheSyncResult
 
-  const mailResult = mailTrustGuardrail(toolName, args, context)
+  const mailResult = mailTrustGuardrail(toolName, context)
   if (!mailResult.allowed) return mailResult
 
   if (SHEPHERD_FAMILY_TOOLS.has(toolName) && context.trustLevel !== "family") {

@@ -37,8 +37,8 @@ describe("mail tool registration and trust boundaries", () => {
     ]))
   })
 
-  it("keeps delegated human mail and Screener decisions at family trust", () => {
-    expect(guardInvocation("mail_recent", { scope: "native" }, {
+  it("lets trusted friends read the agent's mail and keeps Screener, audit and sends at family trust", () => {
+    expect(guardInvocation("mail_recent", {}, {
       readPaths: new Set(),
       trustLevel: "friend",
     }).allowed).toBe(true)
@@ -47,26 +47,24 @@ describe("mail tool registration and trust boundaries", () => {
       trustLevel: "friend",
     }).allowed).toBe(true)
 
-    const delegated = guardInvocation("mail_recent", { scope: "delegated" }, {
-      readPaths: new Set(),
-      trustLevel: "friend",
-    })
-    expect(delegated.allowed).toBe(false)
-    expect(delegated.reason).toContain("family")
-
     const screener = guardInvocation("mail_screener", {}, {
       readPaths: new Set(),
       trustLevel: "friend",
     })
     expect(screener.allowed).toBe(false)
-    expect(screener.reason).toContain("family")
+    expect(screener.reason).toBe("mail screener views require family trust.")
 
-    const indexRefresh = guardInvocation("mail_index_refresh", { scope: "delegated" }, {
+    const accessLog = guardInvocation("mail_access_log", {}, {
       readPaths: new Set(),
       trustLevel: "friend",
     })
-    expect(indexRefresh.allowed).toBe(false)
-    expect(indexRefresh.reason).toContain("family")
+    expect(accessLog.allowed).toBe(false)
+    expect(accessLog.reason).toBe("mail access logs require family trust.")
+
+    expect(guardInvocation("mail_index_refresh", {}, {
+      readPaths: new Set(),
+      trustLevel: "friend",
+    }).allowed).toBe(true)
 
     const decision = guardInvocation("mail_decide", {
       candidate_id: "candidate_mail_1",
@@ -89,10 +87,6 @@ describe("mail tool registration and trust boundaries", () => {
     }).allowed).toBe(true)
     expect(guardInvocation("mail_access_log", {}, {
       readPaths: new Set(),
-    }).allowed).toBe(true)
-    expect(guardInvocation("mail_search", { scope: "all" }, {
-      readPaths: new Set(),
-      trustLevel: "family",
     }).allowed).toBe(true)
 
     const send = guardInvocation("mail_send", {

@@ -27,7 +27,7 @@ const MESSAGE_INDEX_SORT_MAX_MS = 9_999_999_999_999
 const MESSAGE_INDEX_SORT_WIDTH = 13
 const MESSAGE_INDEX_NO_SOURCE = "~"
 // Bumped from 20s after real HEY-corpus validation revealed that
-// real-world mail bodies (HTML-heavy booking confirmations, MBOX-imported
+// real-world mail bodies (HTML-heavy booking confirmations, forwarded
 // large messages) regularly exceed the original 20s ceiling. 60s with 2
 // attempts = 120s max wait, which is closer to what Azure Blob actually
 // needs for cold reads of a few-MB message body. Index reads still fit
@@ -297,14 +297,6 @@ async function mapWithConcurrency<T, R>(
   return results
 }
 
-function encodeSourceToken(source?: string): string {
-  return source ? encodeURIComponent(source.toLowerCase()) : MESSAGE_INDEX_NO_SOURCE
-}
-
-function decodeSourceToken(token: string): string | undefined {
-  return token === MESSAGE_INDEX_NO_SOURCE ? undefined : decodeURIComponent(token)
-}
-
 function parseSortMs(receivedAt: string): number {
   const parsed = Date.parse(receivedAt)
   if (!Number.isFinite(parsed)) return 0
@@ -315,19 +307,18 @@ function messageIndexPrefix(agentId: string): string {
   return `${MESSAGE_INDEX_PREFIX}/${agentId}/`
 }
 
-function messageIndexBlobName(message: Pick<StoredMailMessage, "id" | "agentId" | "compartmentKind" | "placement" | "source" | "receivedAt">): string {
+function messageIndexBlobName(message: Pick<StoredMailMessage, "id" | "agentId" | "compartmentKind" | "placement" | "receivedAt">): string {
   const sortKey = String(MESSAGE_INDEX_SORT_MAX_MS - parseSortMs(message.receivedAt)).padStart(MESSAGE_INDEX_SORT_WIDTH, "0")
-  return `${messageIndexPrefix(message.agentId)}${sortKey}__${message.compartmentKind}__${message.placement}__${encodeSourceToken(message.source)}__${message.id}.json`
+  return `${messageIndexPrefix(message.agentId)}${sortKey}__${message.compartmentKind}__${message.placement}__${MESSAGE_INDEX_NO_SOURCE}__${message.id}.json`
 }
 
-function messageIndexRecord(message: Pick<StoredMailMessage, "id" | "agentId" | "compartmentKind" | "placement" | "source" | "receivedAt">): MailMessageIndexRecord {
+function messageIndexRecord(message: Pick<StoredMailMessage, "id" | "agentId" | "compartmentKind" | "placement" | "receivedAt">): MailMessageIndexRecord {
   return {
     schemaVersion: 1,
     id: message.id,
     agentId: message.agentId,
     compartmentKind: message.compartmentKind,
     placement: message.placement,
-    ...(message.source ? { source: message.source } : {}),
     receivedAt: message.receivedAt,
   }
 }
@@ -342,9 +333,9 @@ function parseMessageIndexBlobName(name: string): MailMessageIndexRecord | null 
   const id = idParts.join("__")
   if (!agentId || !sortKey || !compartmentKind || !placement || !sourceToken || !id) return null
   if (!/^\d{13}$/.test(sortKey)) return null
-  if (compartmentKind !== "native" && compartmentKind !== "delegated") return null
+  // Only the agent's own (native) mail is listed; records from the retired delegated compartment stay unread.
+  if (compartmentKind !== "native") return null
   if (!(["imbox", "screener", "discarded", "quarantine", "draft", "sent"] as const).includes(placement as MailPlacement)) return null
-  const decodedSource = decodeSourceToken(sourceToken)
   const receivedAtMs = MESSAGE_INDEX_SORT_MAX_MS - Number(sortKey)
   return {
     schemaVersion: 1,
@@ -352,7 +343,6 @@ function parseMessageIndexBlobName(name: string): MailMessageIndexRecord | null 
     agentId,
     compartmentKind,
     placement: placement as MailPlacement,
-    ...(decodedSource ? { source: decodedSource } : {}),
     receivedAt: new Date(receivedAtMs).toISOString(),
   }
 }
@@ -363,7 +353,6 @@ function canonicalIndexRecord(record: MailMessageIndexRecord) {
     receivedAt: record.receivedAt,
     placement: record.placement,
     compartmentKind: record.compartmentKind,
-    source: record.source?.toLowerCase() ?? null,
   }
 }
 
@@ -386,17 +375,14 @@ function canonicalMailIndexRecordOrder(left: MailMessageIndexRecord, right: Mail
   return JSON.stringify(canonicalIndexRecord(left)).localeCompare(JSON.stringify(canonicalIndexRecord(right)))
 }
 
-function sourceMatchesFilter(source: string | undefined, filter: string | undefined): boolean {
-  if (!filter) return true
-  if (!source) return false
-  return source.toLowerCase() === filter.toLowerCase()
+function nativeMessage(message: StoredMailMessage | null): StoredMailMessage | null {
+  return message?.compartmentKind === "native" ? message : null
 }
 
-function messageMatchesFilters<T extends Pick<MailMessageIndexRecord, "agentId" | "placement" | "compartmentKind" | "source">>(message: T, filters: MailListFilters): boolean {
+function messageMatchesFilters<T extends Pick<MailMessageIndexRecord, "agentId" | "placement" | "compartmentKind">>(message: T, filters: MailListFilters): boolean {
   return message.agentId === filters.agentId &&
-    (filters.placement ? message.placement === filters.placement : true) &&
-    (filters.compartmentKind ? message.compartmentKind === filters.compartmentKind : true) &&
-    sourceMatchesFilter(message.source, filters.source)
+    message.compartmentKind === "native" &&
+    (filters.placement ? message.placement === filters.placement : true)
 }
 
 export class AzureBlobMailroomStore implements MailroomStore {
@@ -823,7 +809,7 @@ export class AzureBlobMailroomStore implements MailroomStore {
 
   async getMessage(id: string): Promise<StoredMailMessage | null> {
     await this.ensureContainer()
-    const message = await downloadJson<StoredMailMessage>(this.messageBlob(id), this.blobOperationTimeoutMs)
+    const message = nativeMessage(await downloadJson<StoredMailMessage>(this.messageBlob(id), this.blobOperationTimeoutMs))
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_blob_store_message_read",
@@ -834,7 +820,7 @@ export class AzureBlobMailroomStore implements MailroomStore {
   }
 
   async getIndexedMessageById(id: string): Promise<StoredMailMessage | null> {
-    const message = await downloadIndexedJson<StoredMailMessage>(this.messageBlob(id), this.blobOperationTimeoutMs)
+    const message = nativeMessage(await downloadIndexedJson<StoredMailMessage>(this.messageBlob(id), this.blobOperationTimeoutMs))
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_blob_store_indexed_message_read",

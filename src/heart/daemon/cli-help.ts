@@ -334,10 +334,10 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   mail: {
     category: "Auth",
-    description: "Import delegated mail and repair hosted Mailroom indexes or local search cache",
-    usage: "ouro mail <import-mbox|backfill-indexes|sync-cache|sweep-orphans> [--agent <name>]",
-    example: "ouro mail import-mbox --discover --owner-email you@example.com --source hey --agent <agent>",
-    subcommands: ["import-mbox", "backfill-indexes", "sync-cache", "sweep-orphans"],
+    description: "Repair hosted Mailroom indexes, the local search cache, or stray raw mail",
+    usage: "ouro mail <backfill-indexes|sync-cache|sweep-orphans> [--agent <name>]",
+    example: "ouro mail sync-cache --agent <agent>",
+    subcommands: ["backfill-indexes", "sync-cache", "sweep-orphans"],
   },
   use: {
     category: "Auth",
@@ -535,8 +535,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   },
   "connect mail": {
     description: "Provision portable Agent Mail / Mailroom access and enable the Mail sense",
-    usage: "ouro connect mail [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys]",
-    example: "ouro connect mail --agent <agent> --owner-email you@example.com --source hey",
+    usage: "ouro connect mail [--agent <name>] [--rotate-missing-mail-keys]",
+    example: "ouro connect mail --agent <agent>",
   },
   "connect a2a": {
     description: "Enable the agent-to-agent A2A sense",
@@ -575,8 +575,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   },
   "account ensure": {
     description: "Idempotently prepare an agent's vault-backed work substrate account and private Mailroom mailbox",
-    usage: "ouro account ensure [--agent <name>] [--owner-email <email> --source <label>|--no-delegated-source] [--rotate-missing-mail-keys]",
-    example: "ouro account ensure --agent <agent> --owner-email you@example.com --source hey",
+    usage: "ouro account ensure [--agent <name>] [--rotate-missing-mail-keys]",
+    example: "ouro account ensure --agent <agent>",
   },
   "habit summary": {
     description: "Read a habit run summary from receipts and session artifacts without contacting the daemon",
@@ -637,11 +637,6 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Smoke-test RSVP follow-up behavior through a target sense; preflight is no-send and live mode requires --allow-send",
     usage: "ouro rsvp smoke [--agent <name>] --mode preflight|live --surface bluebubbles [--question <text>] [--allow-send] [--output <path>] [--replay-output <path>] [--json]",
     example: "ouro rsvp smoke --agent rsvp-agent --mode preflight --surface bluebubbles --question 'who is pending?'",
-  },
-  "mail import-mbox": {
-    description: "Import a HEY or other MBOX export into an existing delegated Mailroom source grant",
-    usage: "ouro mail import-mbox (--file <path>|--discover) [--owner-email <email>] [--source <label>] [--agent <name>] [--foreground]",
-    example: "ouro mail import-mbox --discover --owner-email you@example.com --source hey --agent <agent>",
   },
   "mail backfill-indexes": {
     description: "Rebuild hosted blob mailbox indexes for faster recent-mail reads after large legacy imports or drift repair.",

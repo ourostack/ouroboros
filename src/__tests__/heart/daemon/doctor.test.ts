@@ -2175,7 +2175,7 @@ describe("checkMailroom", () => {
     expect(cat.checks[0].detail).toContain("no mailboxes")
   })
 
-  it("passes with mailbox / grant / message counts when healthy", async () => {
+  it("passes with mailbox / message counts when healthy", async () => {
     const deps = createMockDeps({
       existsSync: existsFor([
         "/tmp/bundles",
@@ -2188,17 +2188,13 @@ describe("checkMailroom", () => {
         "/tmp/bundles/test.ouro/state/mailroom/messages": ["mail_a.json", "mail_b.json", "mail_c.json", "skip.txt"],
       }),
       readFileSync: readFileFor({
-        "/tmp/bundles/test.ouro/state/mailroom/registry.json": registryJson({
-          sourceGrants: [
-            { grantId: "g1", agentId: "test", ownerEmail: "x@y.com", source: "hey", aliasAddress: "x.test@ouro.bot", keyId: "k", publicKeyPem: "pem", defaultPlacement: "imbox", enabled: true },
-          ],
-        }),
+        "/tmp/bundles/test.ouro/state/mailroom/registry.json": registryJson({}),
       }),
     })
     const cat = await checkMailroom(deps)
     expect(cat.checks[0].status).toBe("pass")
     expect(cat.checks[0].detail).toContain("1 mailbox")
-    expect(cat.checks[0].detail).toContain("1 source grant")
+    expect(cat.checks[0].detail).not.toContain("source grant")
     expect(cat.checks[0].detail).toContain("3 messages")
   })
 
