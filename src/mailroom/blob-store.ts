@@ -280,7 +280,6 @@ async function mapWithConcurrency<T, R>(
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
-  if (items.length === 0) return []
   const results = new Array<R>(items.length)
   let nextIndex = 0
   const workerLoop = async () => {

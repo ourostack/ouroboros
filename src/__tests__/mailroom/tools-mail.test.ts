@@ -9,7 +9,7 @@ import { resetMailSearchCacheForTests } from "../../mailroom/search-cache"
 import { clearMailBodyCache } from "../../mailroom/body-cache"
 import { cacheRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from "../../heart/runtime-credentials"
 import { resetIdentity, setAgentName } from "../../heart/identity"
-import { mailToolDefinitions } from "../../repertoire/tools-mail"
+import { mailToolDefinitions, renderCachedMessageSummary } from "../../repertoire/tools-mail"
 import * as credentialAccess from "../../repertoire/credential-access"
 import type { ToolContext } from "../../repertoire/tools-base"
 
@@ -306,6 +306,29 @@ describe("mail tools", () => {
 
     expect(search).toContain("Breakfast logistics")
     expect(listSpy).not.toHaveBeenCalled()
+  })
+
+  it("renders a cached summary without sender, subject or a relevance hint", () => {
+    const document = {
+      schemaVersion: 1 as const,
+      messageId: "mail_bare",
+      agentId: "slugger",
+      receivedAt: "2026-04-21T12:00:00.000Z",
+      placement: "imbox" as const,
+      compartmentKind: "native" as const,
+      from: [],
+      subject: "",
+      snippet: "plain body",
+      textExcerpt: "plain body",
+      untrustedContentWarning: "untrusted",
+      searchText: "plain body",
+    }
+    const bare = renderCachedMessageSummary(document)
+    expect(bare).toContain("from: (unknown sender)")
+    expect(bare).toContain("subject: (no subject)")
+    expect(bare).not.toContain("matched on:")
+    expect(renderCachedMessageSummary(document, ["absent"])).not.toContain("matched on:")
+    expect(renderCachedMessageSummary(document, ["plain"])).toContain("matched on:")
   })
 
   it("searches a store without message index records by listing its messages", async () => {
