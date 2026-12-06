@@ -55,6 +55,9 @@ describe("resolveOwnerAlertAddress", () => {
       listFriends: async () => { throw "no friends dir" },
     }))).resolves.toBeNull()
     await expect(resolveOwnerAlertAddress("/bundle", deps({
+      listFriends: async () => { throw new Error("friends dir locked") },
+    }))).resolves.toBeNull()
+    await expect(resolveOwnerAlertAddress("/bundle", deps({
       listFriends: async () => [friend("odd", "family", [])].map((record) => ({ ...record, externalIds: undefined }) as unknown as FriendRecord),
       ownerUsername: () => null,
     }))).resolves.toBeNull()

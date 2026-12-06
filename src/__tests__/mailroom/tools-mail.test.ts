@@ -308,6 +308,51 @@ describe("mail tools", () => {
     expect(listSpy).not.toHaveBeenCalled()
   })
 
+  it("searches a store without message index records by listing its messages", async () => {
+    setAgentName("slugger")
+    const storePath = tempDir()
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
+    const store = new FileMailroomStore({ rootDir: storePath })
+    await ingestRawMailToStore({
+      registry,
+      store,
+      envelope: { mailFrom: "owner@example.test", rcptTo: ["slugger@ouro.bot"] },
+      rawMime: Buffer.from([
+        "From: Ari <owner@example.test>",
+        "To: Slugger <slugger@ouro.bot>",
+        "Subject: Waffle receipt",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/mixed; boundary=\"b1\"",
+        "",
+        "--b1",
+        "Content-Type: text/plain",
+        "",
+        "The waffles are paid for.",
+        "--b1",
+        "Content-Type: application/pdf",
+        "Content-Disposition: attachment; filename=\"receipt.pdf\"",
+        "Content-Transfer-Encoding: base64",
+        "",
+        "JVBERi0xLjQK",
+        "--b1--",
+      ].join("\r\n")),
+      ingest: { schemaVersion: 1, kind: "smtp" },
+    })
+    cacheRuntimeCredentialConfig("slugger", {
+      mailroom: { mailboxAddress: "slugger@ouro.bot", storePath, privateKeys: keys },
+    })
+    const prototype = FileMailroomStore.prototype as { listMessageIndexRecords?: unknown }
+    const original = prototype.listMessageIndexRecords
+    prototype.listMessageIndexRecords = undefined
+    try {
+      const search = await tool("mail_search").handler({ query: "waffles" }, trustedContext())
+      expect(search).toContain("Waffle receipt")
+      expect(search).toContain("attachments: 1")
+    } finally {
+      prototype.listMessageIndexRecords = original
+    }
+  })
+
   it("uses bounded index reads for limited file-backed mail listings", async () => {
     const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const storePath = tempDir()
@@ -378,6 +423,12 @@ describe("mail tools", () => {
       compartmentKind: "native",
       placement: "archive",
       receivedAt: "2026-04-21T10:11:00.000Z",
+    })}\n`, "utf-8")
+    fs.writeFileSync(path.join(messagesDir, "bad-missing-received.json"), `${JSON.stringify({
+      id: "mail_bad_missing",
+      agentId: "slugger",
+      compartmentKind: "native",
+      placement: "imbox",
     })}\n`, "utf-8")
     fs.mkdirSync(path.join(messagesDir, "unreadable.json"))
 
