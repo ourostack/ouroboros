@@ -4,20 +4,19 @@ import { importOptional } from "../heart/optional-packages"
 import type { TrustLevel } from "@ouro.bot/friends"
 
 export type MailPlacement = "imbox" | "screener" | "discarded" | "quarantine" | "draft" | "sent"
-export type MailCompartmentKind = "native" | "delegated"
+/** Every stored message is the agent's own (native) mail; the field stays on the wire format. */
+export type MailCompartmentKind = "native"
 export type MailAuthenticationState = "pass" | "fail" | "softfail" | "neutral" | "none" | "unknown"
 export type MailSenderPolicyAction = "allow" | "discard" | "quarantine"
-export type MailSenderPolicyScope = "all" | MailCompartmentKind | `source:${string}`
+export type MailSenderPolicyScope = "all" | MailCompartmentKind
 export type MailSenderPolicyMatch =
   | { kind: "email"; value: string }
   | { kind: "domain"; value: string }
-  | { kind: "source"; value: string }
   | { kind: "thread"; value: string }
 export type MailDecisionAction =
   | "link-friend"
   | "create-friend"
   | "allow-sender"
-  | "allow-source"
   | "allow-domain"
   | "allow-thread"
   | "discard"
@@ -35,7 +34,6 @@ export type MailOutboundStatus =
   | "quarantined"
   | "spam-filtered"
   | "failed"
-export type MailboxRole = "agent-native-mailbox" | "delegated-human-mailbox"
 export type MailSendAuthority = "agent-native"
 export type MailSendMode = "confirmed" | "autonomous"
 export type MailOutboundProvider = "local-sink" | "azure-communication-services"
@@ -47,7 +45,6 @@ export type MailOutboundDeliveryEventOutcome =
   | "quarantined"
   | "spam-filtered"
   | "failed"
-export type MailIngestKind = "smtp" | "mbox-import"
 export type MailAutonomyDecisionMode = "autonomous" | "confirmation-required" | "blocked" | "confirmed"
 export type MailAutonomyDecisionFallback = "CONFIRM_SEND" | "none"
 export type MailAutonomyDecisionCode =
@@ -58,7 +55,7 @@ export type MailAutonomyDecisionCode =
   | "recipient-not-allowed"
   | "recipient-limit-exceeded"
   | "autonomous-rate-limit"
-  | "delegated-send-as-human-not-authorized"
+  | "send-authority-not-agent-native"
   | "agent-mismatch"
   | "native-mailbox-mismatch"
   | "draft-not-sendable"
@@ -123,8 +120,6 @@ export interface MailScreenerCandidate {
   senderEmail: string
   senderDisplay: string
   recipient: string
-  source?: string
-  ownerEmail?: string
   placement: MailPlacement
   status: MailScreenerCandidateStatus
   trustReason: string
@@ -186,10 +181,7 @@ export interface MailOutboundRecord {
   id: string
   agentId: string
   status: MailOutboundStatus
-  mailboxRole?: MailboxRole
   sendAuthority?: MailSendAuthority
-  ownerEmail?: string | null
-  source?: string | null
   from: string
   to: string[]
   cc: string[]
@@ -240,23 +232,10 @@ export interface AgentMailboxRecord {
   defaultPlacement: MailPlacement
 }
 
-export interface SourceGrantRecord {
-  grantId: string
-  agentId: string
-  ownerEmail: string
-  source: string
-  aliasAddress: string
-  keyId: string
-  publicKeyPem: string
-  defaultPlacement: MailPlacement
-  enabled: boolean
-}
-
 export interface MailroomRegistry {
   schemaVersion: 1
   domain: string
   mailboxes: AgentMailboxRecord[]
-  sourceGrants: SourceGrantRecord[]
   senderPolicies?: MailSenderPolicyRecord[]
 }
 
@@ -269,9 +248,6 @@ export interface ResolvedMailAddress {
   keyId: string
   publicKeyPem: string
   defaultPlacement: MailPlacement
-  ownerEmail?: string
-  source?: string
-  grantId?: string
 }
 
 export interface MailEnvelopeInput {
@@ -307,10 +283,7 @@ export interface PrivateMailEnvelope {
 
 export interface MailIngestProvenance {
   schemaVersion: 1
-  kind: MailIngestKind
-  importedAt?: string
-  sourceFreshThrough?: string | null
-  attentionSuppressed?: boolean
+  kind: "smtp"
 }
 
 export type StoredMailBodyForm = "plaintext" | "encrypted"
@@ -322,9 +295,6 @@ export interface StoredMailMessageBase {
   mailboxId: string
   compartmentKind: MailCompartmentKind
   compartmentId: string
-  grantId?: string
-  ownerEmail?: string
-  source?: string
   recipient: string
   envelope: MailEnvelopeInput
   placement: MailPlacement
@@ -348,16 +318,6 @@ export interface StoredMailMessageEncrypted extends StoredMailMessageBase {
 }
 
 export type StoredMailMessage = StoredMailMessagePlaintext | StoredMailMessageEncrypted
-
-export interface MailProvenanceDescriptor {
-  mailboxRole: MailboxRole
-  mailboxLabel: string
-  agentId: string
-  ownerEmail: string | null
-  source: string | null
-  recipient: string
-  sendAsHumanAllowed: false
-}
 
 /**
  * Reader-side view of a stored mail message: metadata + decoded
@@ -384,12 +344,9 @@ export interface MailroomEnsureResult {
   registry: MailroomRegistry
   keys: Record<string, string>
   mailboxAddress: string
-  sourceAlias: string | null
   addedMailbox: boolean
-  addedSourceGrant: boolean
 }
 
-const LOCAL_PART_LIMIT = 64
 const SNIPPET_LIMIT = 240
 const RAW_OBJECT_PREFIX = "raw"
 
@@ -515,45 +472,6 @@ function safeAddressPart(value: string): string {
     .replace(/^-+|-+$/g, "")
 }
 
-export function reverseEmailRoute(ownerEmail: string): string {
-  const normalized = normalizeMailAddress(ownerEmail)
-  const [local, domain] = normalized.split("@")
-  const domainParts = domain.split(".").reverse().map(safeAddressPart).filter(Boolean)
-  const localParts = local.split(".").map(safeAddressPart).filter(Boolean)
-  const route = [...domainParts, ...localParts].join(".")
-  emitNervesEvent({
-    component: "senses",
-    event: "senses.mail_route_reversed",
-    message: "mail source route reversed",
-    meta: { ownerEmail: normalized, route },
-  })
-  return route
-}
-
-export function sourceAliasForOwner(input: {
-  ownerEmail: string
-  agentId: string
-  domain?: string
-  sourceTag?: string
-}): string {
-  const domain = (input.domain ?? "ouro.bot").toLowerCase()
-  const route = reverseEmailRoute(input.ownerEmail)
-  const agentPart = safeAddressPart(input.agentId) || "agent"
-  const sourcePart = input.sourceTag ? `.${safeAddressPart(input.sourceTag)}` : ""
-  const preferredLocal = `${route}${sourcePart}.${agentPart}`
-  const local = preferredLocal.length <= LOCAL_PART_LIMIT
-    ? preferredLocal
-    : `h-${crypto.createHash("sha256").update(preferredLocal).digest("hex").slice(0, 16)}.${agentPart}`
-  const alias = `${local}@${domain}`
-  emitNervesEvent({
-    component: "senses",
-    event: "senses.mail_alias_built",
-    message: "mail source alias built",
-    meta: { alias, hashed: local !== preferredLocal },
-  })
-  return alias
-}
-
 export function generateMailKeyPair(label: string): MailKeyPair {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -651,66 +569,13 @@ export function resolveMailAddress(registry: MailroomRegistry, address: string):
     }
   }
 
-  const grant = registry.sourceGrants.find((entry) => normalizeMailAddress(entry.aliasAddress) === normalized)
-  if (!grant || !grant.enabled) {
-    emitNervesEvent({
-      component: "senses",
-      event: "senses.mail_address_unresolved",
-      message: "mail address was not registered",
-      meta: { address: normalized },
-    })
-    return null
-  }
-  const owningMailbox = registry.mailboxes.find((entry) => entry.agentId === grant.agentId)
-  if (!owningMailbox) {
-    throw new Error(`Source grant ${grant.grantId} has no owning mailbox for agent ${grant.agentId}`)
-  }
   emitNervesEvent({
     component: "senses",
-    event: "senses.mail_address_resolved",
-    message: "mail address resolved to delegated source grant",
-    meta: { address: normalized, agentId: grant.agentId, kind: "delegated" },
+    event: "senses.mail_address_unresolved",
+    message: "mail address was not registered",
+    meta: { address: normalized },
   })
-  return {
-    address: normalized,
-    agentId: grant.agentId,
-    mailboxId: owningMailbox.mailboxId,
-    compartmentKind: "delegated",
-    compartmentId: grant.grantId,
-    grantId: grant.grantId,
-    ownerEmail: normalizeMailAddress(grant.ownerEmail),
-    source: grant.source,
-    keyId: grant.keyId,
-    publicKeyPem: grant.publicKeyPem,
-    defaultPlacement: grant.defaultPlacement,
-  }
-}
-
-export function describeMailProvenance(message: Pick<StoredMailMessage, "agentId" | "compartmentKind" | "ownerEmail" | "source" | "recipient">): MailProvenanceDescriptor {
-  if (message.compartmentKind === "delegated") {
-    const ownerEmail = message.ownerEmail ?? null
-    const source = message.source ?? null
-    const ownerLabel = ownerEmail ?? "unknown owner"
-    const sourceLabel = source ?? "unknown source"
-    return {
-      mailboxRole: "delegated-human-mailbox",
-      mailboxLabel: `${ownerLabel} / ${sourceLabel} delegated to ${message.agentId}`,
-      agentId: message.agentId,
-      ownerEmail,
-      source,
-      recipient: message.recipient,
-      sendAsHumanAllowed: false,
-    }
-  }
-  return {
-    mailboxRole: "agent-native-mailbox",
-    mailboxLabel: `${message.recipient} (native agent mail)`,
-    agentId: message.agentId,
-    ownerEmail: null,
-    source: null,
-    recipient: message.recipient,
-    sendAsHumanAllowed: false,
-  }
+  return null
 }
 
 function addressList(values: Array<{ address?: string; name?: string; group?: Array<{ address?: string; name?: string }> }> | undefined): string[] {
@@ -897,11 +762,9 @@ export async function buildStoredMailMessageMetadata(
   )
   const rawSha256 = crypto.createHash("sha256").update(input.rawMime).digest("hex")
   const placement = input.classification?.placement ?? input.resolved.defaultPlacement
-  const trustReason = input.classification?.trustReason ?? (input.resolved.compartmentKind === "delegated"
-    ? `delegated source grant ${input.resolved.source ?? input.resolved.compartmentId}`
-    : placement === "imbox"
-      ? "screened-in native agent mailbox"
-      : "native agent mailbox default screener")
+  const trustReason = input.classification?.trustReason ?? (placement === "imbox"
+    ? "screened-in native agent mailbox"
+    : "native agent mailbox default screener")
   const receivedAt = (input.receivedAt ?? new Date()).toISOString()
   const metadata = {
     schemaVersion: 1 as const,
@@ -910,9 +773,6 @@ export async function buildStoredMailMessageMetadata(
     mailboxId: input.resolved.mailboxId,
     compartmentKind: input.resolved.compartmentKind,
     compartmentId: input.resolved.compartmentId,
-    ...(input.resolved.grantId ? { grantId: input.resolved.grantId } : {}),
-    ...(input.resolved.ownerEmail ? { ownerEmail: input.resolved.ownerEmail } : {}),
-    ...(input.resolved.source ? { source: input.resolved.source } : {}),
     recipient: input.resolved.address,
     envelope: input.envelope,
     placement,
@@ -936,8 +796,6 @@ export async function buildStoredMailMessageMetadata(
         senderEmail: sender.email,
         senderDisplay: sender.display,
         recipient: metadata.recipient,
-        ...(metadata.source ? { source: metadata.source } : {}),
-        ...(metadata.ownerEmail ? { ownerEmail: metadata.ownerEmail } : {}),
         placement,
         status: "pending",
         trustReason,
@@ -1054,9 +912,6 @@ export function readDecryptedMailMessage(message: StoredMailMessage, privateKeys
 export function provisionMailboxRegistry(input: {
   agentId: string
   domain?: string
-  ownerEmail?: string
-  source?: string
-  sourceTag?: string
 }): { registry: MailroomRegistry; keys: Record<string, string> } {
   const domain = (input.domain ?? "ouro.bot").toLowerCase()
   const agentId = safeAddressPart(input.agentId) || "agent"
@@ -1069,45 +924,15 @@ export function provisionMailboxRegistry(input: {
     publicKeyPem: mailboxKey.publicKeyPem,
     defaultPlacement: "screener",
   }
-  const sourceGrants: SourceGrantRecord[] = []
-  const keys: Record<string, string> = { [mailboxKey.keyId]: mailboxKey.privateKeyPem }
-
-  if (input.ownerEmail) {
-    const grantKey = generateMailKeyPair(`${agentId}-${input.source ?? "source"}`)
-    const grant: SourceGrantRecord = {
-      grantId: `grant_${agentId}_${safeAddressPart(input.source ?? "source") || "source"}`,
-      agentId,
-      ownerEmail: normalizeMailAddress(input.ownerEmail),
-      source: input.source ?? "delegated",
-      aliasAddress: sourceAliasForOwner({
-        ownerEmail: input.ownerEmail,
-        agentId,
-        domain,
-        sourceTag: input.sourceTag,
-      }),
-      keyId: grantKey.keyId,
-      publicKeyPem: grantKey.publicKeyPem,
-      defaultPlacement: "imbox",
-      enabled: true,
-    }
-    sourceGrants.push(grant)
-    keys[grantKey.keyId] = grantKey.privateKeyPem
-  }
-
   emitNervesEvent({
     component: "senses",
     event: "senses.mail_registry_provisioned",
     message: "mail registry provisioned",
-    meta: { agentId, mailboxes: 1, sourceGrants: sourceGrants.length },
+    meta: { agentId, mailboxes: 1 },
   })
   return {
-    registry: {
-      schemaVersion: 1,
-      domain,
-      mailboxes: [mailbox],
-      sourceGrants,
-    },
-    keys,
+    registry: { schemaVersion: 1, domain, mailboxes: [mailbox] },
+    keys: { [mailboxKey.keyId]: mailboxKey.privateKeyPem },
   }
 }
 
@@ -1116,7 +941,6 @@ function cloneMailroomRegistry(registry: MailroomRegistry, domain: string): Mail
     schemaVersion: 1,
     domain,
     mailboxes: registry.mailboxes.map((mailbox) => ({ ...mailbox })),
-    sourceGrants: registry.sourceGrants.map((grant) => ({ ...grant })),
     ...(registry.senderPolicies ? { senderPolicies: registry.senderPolicies.map((policy) => ({ ...policy })) } : {}),
   }
 }
@@ -1132,32 +956,18 @@ function requireExistingPrivateKey(keys: Record<string, string>, keyId: string, 
   throw new Error(`Mailroom registry references ${keyId} for ${label}, but runtime/config is missing its private key`)
 }
 
-function sourceGrantId(input: { agentId: string; ownerEmail: string; source: string }): string {
-  const sourcePart = safeAddressPart(input.source) || "source"
-  const ownerHash = crypto.createHash("sha256").update(normalizeMailAddress(input.ownerEmail)).digest("hex").slice(0, 8)
-  return `grant_${input.agentId}_${sourcePart}_${ownerHash}`
-}
-
 export function ensureMailboxRegistry(input: {
   agentId: string
   domain?: string
   registry?: MailroomRegistry
   keys?: Record<string, string>
-  ownerEmail?: string
-  source?: string
-  sourceTag?: string
 }): MailroomEnsureResult {
   const domain = (input.registry?.domain ?? input.domain ?? "ouro.bot").toLowerCase()
   const agentId = safeAddressPart(input.agentId) || "agent"
   const keys: Record<string, string> = { ...(input.keys ?? {}) }
   const registry: MailroomRegistry = input.registry
     ? cloneMailroomRegistry(input.registry, domain)
-    : {
-        schemaVersion: 1,
-        domain,
-        mailboxes: [] as AgentMailboxRecord[],
-        sourceGrants: [] as SourceGrantRecord[],
-      }
+    : { schemaVersion: 1, domain, mailboxes: [] as AgentMailboxRecord[] }
 
   let addedMailbox = false
   let mailbox = registry.mailboxes.find((entry) => entry.agentId === agentId)
@@ -1178,60 +988,16 @@ export function ensureMailboxRegistry(input: {
     addedMailbox = true
   }
 
-  let sourceAlias: string | null = null
-  let addedSourceGrant = false
-  if (input.ownerEmail) {
-    const ownerEmail = normalizeMailAddress(input.ownerEmail)
-    const source = (input.source?.trim() || "hey").toLowerCase()
-    const existing = registry.sourceGrants.find((grant) =>
-      grant.agentId === agentId &&
-      normalizeMailAddress(grant.ownerEmail) === ownerEmail &&
-      grant.source.toLowerCase() === source)
-    if (existing) {
-      requireExistingPrivateKey(keys, existing.keyId, `source grant ${existing.aliasAddress}`)
-      sourceAlias = existing.aliasAddress
-    } else {
-      const grantKey = generateMailKeyPair(`${agentId}-${source}`)
-      sourceAlias = sourceAliasForOwner({
-        ownerEmail,
-        agentId,
-        domain,
-        sourceTag: input.sourceTag ?? (source === "hey" ? undefined : source),
-      })
-      registry.sourceGrants.push({
-        grantId: sourceGrantId({ agentId, ownerEmail, source }),
-        agentId,
-        ownerEmail,
-        source,
-        aliasAddress: sourceAlias,
-        keyId: grantKey.keyId,
-        publicKeyPem: grantKey.publicKeyPem,
-        defaultPlacement: "imbox",
-        enabled: true,
-      })
-      keys[grantKey.keyId] = grantKey.privateKeyPem
-      addedSourceGrant = true
-    }
-  }
-
   emitNervesEvent({
     component: "senses",
     event: "senses.mail_registry_ensured",
     message: "mail registry ensured",
-    meta: {
-      agentId,
-      addedMailbox,
-      addedSourceGrant,
-      mailboxes: registry.mailboxes.length,
-      sourceGrants: registry.sourceGrants.length,
-    },
+    meta: { agentId, addedMailbox, mailboxes: registry.mailboxes.length },
   })
   return {
     registry,
     keys,
     mailboxAddress: mailbox.canonicalAddress,
-    sourceAlias,
     addedMailbox,
-    addedSourceGrant,
   }
 }

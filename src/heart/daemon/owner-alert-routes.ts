@@ -1,7 +1,7 @@
 import * as path from "path"
 import { FileFriendStore, isLocalMachineOwnerIdentity, machineOwnerUsername, type FriendRecord } from "@ouro.bot/friends"
-import { normalizeMailAddress, type MailroomRegistry } from "../../mailroom/core"
-import { readMailroomRegistry, resolveMailroomReaderWithRefresh, type MailroomReaderResolution } from "../../mailroom/reader"
+import { normalizeMailAddress } from "../../mailroom/core"
+import { resolveMailroomReaderWithRefresh, type MailroomReaderResolution } from "../../mailroom/reader"
 import { confirmMailDraftSend, createMailDraft, resolveOutboundTransport } from "../../mailroom/outbound"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { OwnerAlertMessage, OwnerAlertRoute, OwnerAlertSend } from "./owner-channel-outage"
@@ -13,9 +13,8 @@ import type { OwnerAlertMessage, OwnerAlertRoute, OwnerAlertSend } from "./owner
  *
  * - Telegram: the Telegram sense's owner notice, the path sync uses.
  * - Mail: from the agent's native mailbox to the owner's address. The address is the owner's own `email-address` id on
- *   their friend record (the family friend linked to this machine's user, as the Shepherd owner notice finds them),
- *   else the owner of the agent's enabled delegated mail source in its mailroom registry. The text is the harness's,
- *   never a model's, and goes only to the owner, so it is sent as a system send recorded in the outbox; the mail
+ *   their friend record (the family friend linked to this machine's user, as the Shepherd owner notice finds them).
+ *   The text is the harness's, never a model's, and goes only to the owner, so it is sent as a system send recorded in the outbox; the mail
  *   autonomy policy's kill switch still stops it.
  */
 
@@ -23,7 +22,6 @@ export interface OwnerAlertRouteDeps {
   listFriends?: (agentRoot: string) => Promise<FriendRecord[]>
   ownerUsername?: () => string | null
   resolveMailroom?: (agent: string) => Promise<MailroomReaderResolution>
-  readRegistry?: (config: Extract<MailroomReaderResolution, { ok: true }>["config"]) => Promise<MailroomRegistry>
   createDraft?: typeof createMailDraft
   confirmSend?: typeof confirmMailDraftSend
   resolveTransport?: typeof resolveOutboundTransport
@@ -42,7 +40,6 @@ const defaults = {
   listFriends: (agentRoot: string) => new FileFriendStore(path.join(agentRoot, "friends")).listAll(),
   ownerUsername: machineOwnerUsername,
   resolveMailroom: resolveMailroomReaderWithRefresh,
-  readRegistry: readMailroomRegistry,
   createDraft: createMailDraft,
   confirmSend: confirmMailDraftSend,
   resolveTransport: resolveOutboundTransport,
@@ -68,7 +65,6 @@ function emailIds(friend: FriendRecord): string[] {
 /** The owner's mail address, or null when the agent's records name none. */
 export async function resolveOwnerAlertAddress(
   agentRoot: string,
-  config: Extract<MailroomReaderResolution, { ok: true }>["config"],
   deps: OwnerAlertRouteDeps = {},
 ): Promise<string | null> {
   const d = withDefaults(deps)
@@ -81,17 +77,7 @@ export async function resolveOwnerAlertAddress(
   }
   const owners = friends.filter((friend) => friend.trustLevel === "family" && idsOf(friend)
     .some((entry) => typeof entry?.provider === "string" && typeof entry.externalId === "string" && isLocalMachineOwnerIdentity(entry.provider, entry.externalId, username)))
-  const fromFriend = owners.flatMap(emailIds).sort()[0]
-  if (fromFriend) return fromFriend
-  try {
-    const registry = await d.readRegistry(config)
-    const grants = (registry.sourceGrants ?? []).filter((grant) => grant.enabled && grant.ownerEmail?.includes("@"))
-    const fromGrant = grants.map((grant) => normalizeMailAddress(grant.ownerEmail)).sort()[0]
-    if (fromGrant) return fromGrant
-  } catch (error) {
-    emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.owner_alert_registry_unreadable", message: "could not read the mailroom registry to find the owner's mail address", meta: { agentRoot, error: errorText(error) } })
-  }
-  return null
+  return owners.flatMap(emailIds).sort()[0] ?? null
 }
 
 export function createOwnerAlertMailSender(agent: string, agentRoot: string, deps: OwnerAlertRouteDeps = {}): OwnerAlertSend {
@@ -100,7 +86,7 @@ export function createOwnerAlertMailSender(agent: string, agentRoot: string, dep
     const resolved = await d.resolveMailroom(agent)
     if (!resolved.ok) throw new Error(`mail is not available: ${resolved.error}`)
     if (resolved.config.autonomousSendPolicy?.killSwitch) throw new Error("the mail autonomy kill switch is on")
-    const to = await resolveOwnerAlertAddress(agentRoot, resolved.config, deps)
+    const to = await resolveOwnerAlertAddress(agentRoot, deps)
     if (!to) throw new Error("no owner mail address: link the owner's email-address id on their friend record")
     // Transport and provider first, so a send that can't go out leaves no draft behind.
     const transport = d.resolveTransport(resolved.config)

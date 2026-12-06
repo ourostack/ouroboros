@@ -115,7 +115,6 @@ import {
   runOuroCli,
   type OuroCliDeps,
 } from "../../../heart/daemon/daemon-cli"
-import { resolveMailImportFilePath } from "../../../heart/daemon/cli-exec"
 import * as agentConfigCheck from "../../../heart/daemon/agent-config-check"
 import * as sessionActivity from "../../../heart/session-activity"
 import { pingGithubCopilotModel, pingProvider } from "../../../heart/provider-ping"
@@ -133,7 +132,7 @@ import {
 import * as runtimeCredentials from "../../../heart/runtime-credentials"
 import { resetRuntimeCredentialConfigCache } from "../../../heart/runtime-credentials"
 import { clearProviderReadinessCache, readProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
-import { provisionMailboxRegistry, type MailroomRegistry } from "../../../mailroom/core"
+import type { MailroomRegistry } from "../../../mailroom/core"
 
 const NOW = "2026-04-12T20:10:00.000Z"
 const mockPingProvider = vi.mocked(pingProvider)
@@ -180,11 +179,9 @@ function expectMailOperationPrivateWake(
   sendCommand: ReturnType<typeof vi.fn>,
   input: {
     operationId: string
-    kind?: "mail.import-mbox" | "mail.backfill-indexes"
     status?: "succeeded" | "failed"
   },
 ): void {
-  const operationKind = input.kind ?? "mail.import-mbox"
   const status = input.status ?? "succeeded"
   expect(sendCommand).toHaveBeenCalledWith("/tmp/test-socket", {
     kind: "private.wake",
@@ -195,7 +192,7 @@ function expectMailOperationPrivateWake(
     idempotencyKey: `mail-operation:Slugger:${input.operationId}:${status}`,
     originRefs: [
       { kind: "background-operation", id: input.operationId },
-      { kind: "mail-operation", id: operationKind },
+      { kind: "mail-operation", id: "mail.backfill-indexes" },
       { kind: "mail-operation-status", id: status },
     ],
   })
@@ -295,9 +292,7 @@ const HOSTED_MAIL_CONTROL_URL = "https://mail-control.ouro.test"
 const HOSTED_MAIL_CONTROL_TOKEN = "hosted-control-secret"
 const HOSTED_BLOB_ACCOUNT_URL = "https://stourotest.blob.core.windows.net"
 const HOSTED_NATIVE_KEY = "hosted-native-private-key"
-const HOSTED_SOURCE_KEY = "hosted-source-private-key"
 const HOSTED_ROTATED_NATIVE_KEY = "hosted-rotated-native-private-key"
-const HOSTED_ROTATED_SOURCE_KEY = "hosted-rotated-source-private-key"
 
 function writeHostedWorkSubstrateConfig(agentName: string, mailroom?: Record<string, unknown>): void {
   writeRuntimeConfig(agentName, {
@@ -360,12 +355,9 @@ function hostedEnsureResponse(overrides: Partial<Record<string, unknown>> = {}):
   return {
     ok: true,
     mailboxAddress: "slugger@ouro.bot",
-    sourceAlias: "test.example.owner.slugger@ouro.bot",
     addedMailbox: true,
-    addedSourceGrant: true,
     generatedPrivateKeys: {
       mail_slugger_native: HOSTED_NATIVE_KEY,
-      mail_slugger_hey: HOSTED_SOURCE_KEY,
     },
     mailbox: {
       agentId: "slugger",
@@ -373,16 +365,6 @@ function hostedEnsureResponse(overrides: Partial<Record<string, unknown>> = {}):
       canonicalAddress: "slugger@ouro.bot",
       keyId: "mail_slugger_native",
       defaultPlacement: "screener",
-    },
-    sourceGrant: {
-      grantId: "grant_slugger_hey_9f8b26a4",
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      aliasAddress: "test.example.owner.slugger@ouro.bot",
-      keyId: "mail_slugger_hey",
-      defaultPlacement: "imbox",
-      enabled: true,
     },
     publicRegistry: {
       kind: "azure-blob",
@@ -404,12 +386,9 @@ function hostedEnsureResponse(overrides: Partial<Record<string, unknown>> = {}):
 function hostedRotateResponse(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
   return hostedEnsureResponse({
     addedMailbox: false,
-    addedSourceGrant: false,
     rotatedMailbox: true,
-    rotatedSourceGrant: true,
     generatedPrivateKeys: {
       mail_slugger_native_rotated: HOSTED_ROTATED_NATIVE_KEY,
-      mail_slugger_hey_rotated: HOSTED_ROTATED_SOURCE_KEY,
     },
     mailbox: {
       agentId: "slugger",
@@ -417,16 +396,6 @@ function hostedRotateResponse(overrides: Partial<Record<string, unknown>> = {}):
       canonicalAddress: "slugger@ouro.bot",
       keyId: "mail_slugger_native_rotated",
       defaultPlacement: "screener",
-    },
-    sourceGrant: {
-      grantId: "grant_slugger_hey_9f8b26a4",
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      aliasAddress: "test.example.owner.slugger@ouro.bot",
-      keyId: "mail_slugger_hey_rotated",
-      defaultPlacement: "imbox",
-      enabled: true,
     },
     publicRegistry: {
       kind: "azure-blob",
@@ -1307,49 +1276,11 @@ describe("provider CLI command parsing", () => {
       agent: "Slugger",
       target: "workbench",
     })
-    expect(parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email", "owner@example.test", "--source", "hey"])).toEqual({
+    expect(parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--rotate-missing-mail-keys"])).toEqual({
       kind: "connect",
       agent: "Slugger",
       target: "mail",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    expect(parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email", "owner@example.test", "--source", "hey", "--rotate-missing-mail-keys"])).toEqual({
-      kind: "connect",
-      agent: "Slugger",
-      target: "mail",
-      ownerEmail: "owner@example.test",
-      source: "hey",
       rotateMissingMailKeys: true,
-    })
-    expect(parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--no-delegated-source"])).toEqual({
-      kind: "connect",
-      agent: "Slugger",
-      target: "mail",
-      noDelegatedSource: true,
-    })
-    expect(parseOuroCommand(["mail", "import-mbox", "--file", "/tmp/hey.mbox", "--owner-email", "owner@example.test", "--source", "hey", "--agent", "Slugger"])).toEqual({
-      kind: "mail.import-mbox",
-      agent: "Slugger",
-      filePath: "/tmp/hey.mbox",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    expect(parseOuroCommand(["mail", "import-mbox", "--file", "/tmp/hey.mbox", "--foreground", "--operation-id", "op-123"])).toEqual({
-      kind: "mail.import-mbox",
-      filePath: "/tmp/hey.mbox",
-      foreground: true,
-      operationId: "op-123",
-    })
-    expect(parseOuroCommand(["mail", "import-mbox", "--file", "/tmp/hey.mbox"])).toEqual({
-      kind: "mail.import-mbox",
-      filePath: "/tmp/hey.mbox",
-    })
-    expect(parseOuroCommand(["mail", "import-mbox", "--discover", "--owner-email", "owner@example.test", "--source", "hey"])).toEqual({
-      kind: "mail.import-mbox",
-      discover: true,
-      ownerEmail: "owner@example.test",
-      source: "hey",
     })
     expect(parseOuroCommand(["mail", "backfill-indexes", "--agent", "Slugger"])).toEqual({
       kind: "mail.backfill-indexes",
@@ -1371,40 +1302,23 @@ describe("provider CLI command parsing", () => {
       kind: "account.ensure",
       agent: "Slugger",
     })
-    expect(parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test", "--source", "hey"])).toEqual({
+    expect(parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--rotate-missing-mail-keys"])).toEqual({
       kind: "account.ensure",
       agent: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    expect(parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test", "--source", "hey", "--rotate-missing-mail-keys"])).toEqual({
-      kind: "account.ensure",
-      agent: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
       rotateMissingMailKeys: true,
-    })
-    expect(parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--no-delegated-source"])).toEqual({
-      kind: "account.ensure",
-      agent: "Slugger",
-      noDelegatedSource: true,
     })
     expect(parseOuroCommand(["account", "ensure"])).toEqual({
       kind: "account.ensure",
     })
     expect(() => parseOuroCommand(["connect", "perplexity", "bluebubbles", "--agent", "Slugger"])).toThrow("providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
     expect(() => parseOuroCommand(["connect", "unknown", "--agent", "Slugger"])).toThrow("providers|perplexity|embeddings|teams|bluebubbles|mail|voice|a2a|telegram|workbench")
-    expect(() => parseOuroCommand(["connect", "teams", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("Mail source flags require")
-    expect(() => parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email"])).toThrow("ouro connect")
-    expect(() => parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--source", "hey"])).toThrow("--source requires --owner-email")
-    expect(() => parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test", "--source"])).toThrow("ouro account ensure")
-    expect(() => parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--no-delegated-source", "--owner-email", "owner@example.test"])).toThrow("--no-delegated-source")
-    expect(() => parseOuroCommand(["mail"])).toThrow("ouro mail import-mbox")
-    expect(() => parseOuroCommand(["mail", "status"])).toThrow("ouro mail import-mbox")
-    expect(() => parseOuroCommand(["mail", "import-mbox", "--file"])).toThrow("ouro mail import-mbox")
-    expect(() => parseOuroCommand(["mail", "import-mbox", "--discover", "--file", "/tmp/hey.mbox"])).toThrow("ouro mail import-mbox")
-    expect(() => parseOuroCommand(["mail", "import-mbox", "--owner-email", "owner@example.test"])).toThrow("ouro mail import-mbox")
-    expect(() => parseOuroCommand(["mail", "backfill-indexes", "extra"])).toThrow("ouro mail import-mbox")
+    expect(() => parseOuroCommand(["connect", "teams", "--agent", "Slugger", "--rotate-missing-mail-keys"])).toThrow("--rotate-missing-mail-keys requires `ouro connect mail`.")
+    expect(() => parseOuroCommand(["connect", "mail", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro connect")
+    expect(() => parseOuroCommand(["account", "ensure", "--agent", "Slugger", "--owner-email", "owner@example.test"])).toThrow("ouro account ensure")
+    expect(() => parseOuroCommand(["mail"])).toThrow("ouro mail backfill-indexes")
+    expect(() => parseOuroCommand(["mail", "status"])).toThrow("ouro mail backfill-indexes")
+    expect(() => parseOuroCommand(["mail", "import-mbox", "--file", "/tmp/hey.mbox"])).toThrow("ouro mail backfill-indexes")
+    expect(() => parseOuroCommand(["mail", "backfill-indexes", "extra"])).toThrow("ouro mail backfill-indexes")
     expect(() => parseOuroCommand(["mail", "sync-cache", "--foreground"])).toThrow("ouro mail sync-cache")
     expect(() => parseOuroCommand(["mail", "sync-cache", "leftover"])).toThrow("ouro mail sync-cache")
     for (const malformedArgs of [
@@ -1937,16 +1851,17 @@ describe("provider CLI command execution", () => {
     const bundlesRoot = makeTempDir("provider-cli-connect-mail-bundles")
     const homeDir = makeTempDir("provider-cli-connect-mail-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const answers = ["owner@example.test", "hey"]
+    const promptInput = vi.fn(async () => "")
 
     const result = await runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => answers.shift() ?? "",
+      promptInput,
     }))
 
     expect(result).toContain("Agent Mail connected for Slugger")
     expect(result).toContain("mailbox: slugger@ouro.bot")
-    expect(result).toContain("delegated alias: test.example.owner.slugger@ouro.bot")
+    expect(result).not.toContain("delegated alias:")
+    expect(promptInput).not.toHaveBeenCalled()
     expect(result).toContain("private mail keys were not printed")
     expect(result).not.toContain("PRIVATE KEY")
     const stored = readRuntimeSecret("Slugger")
@@ -1956,26 +1871,22 @@ describe("provider CLI command execution", () => {
       storePath: path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom"),
     }))
     const privateKeys = (stored.config.mailroom as Record<string, unknown>).privateKeys as Record<string, string>
-    expect(Object.keys(privateKeys)).toEqual(expect.arrayContaining([
-      expect.stringMatching(/^mail_slugger-/),
-      expect.stringMatching(/^mail_slugger-native_/),
-    ]))
+    expect(Object.keys(privateKeys)).toEqual([expect.stringMatching(/^mail_slugger-native_/)])
     expect(Object.values(privateKeys).every((value) => value.includes("BEGIN PRIVATE KEY"))).toBe(true)
     const registryPath = (stored.config.mailroom as Record<string, unknown>).registryPath as string
-    const registry = JSON.parse(fs.readFileSync(registryPath, "utf-8")) as { sourceGrants: Array<Record<string, unknown>> }
-    expect(registry.sourceGrants[0]).toMatchObject({
+    const registry = JSON.parse(fs.readFileSync(registryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>>; sourceGrants?: unknown }
+    expect(registry.mailboxes[0]).toMatchObject({
       agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      aliasAddress: "test.example.owner.slugger@ouro.bot",
+      canonicalAddress: "slugger@ouro.bot",
     })
+    expect(registry.sourceGrants ?? []).toEqual([])
     expect(readAgentConfig(bundlesRoot, "Slugger").senses).toMatchObject({
       mail: { enabled: true },
     })
   })
 
-  it("connects Mail without a delegated source alias and preserves SerpentGuide as vaultless", async () => {
-    emitTestEvent("provider cli connect mail no delegated source")
+  it("reports bundle sync when connecting Mail and preserves SerpentGuide as vaultless", async () => {
+    emitTestEvent("provider cli connect mail bundle sync")
     const bundlesRoot = makeTempDir("provider-cli-connect-mail-no-source-bundles")
     const homeDir = makeTempDir("provider-cli-connect-mail-no-source-home")
     writeAgentConfig(bundlesRoot, "Slugger")
@@ -1989,7 +1900,6 @@ describe("provider CLI command execution", () => {
     }))
 
     expect(result).toContain("mailbox: slugger@ouro.bot")
-    expect(result).not.toContain("delegated alias:")
     expect(result).toContain("bundle sync: could not push bundle changes")
     await expect(runOuroCli(["connect", "mail", "--agent", "SerpentGuide"], makeCliDeps(homeDir, bundlesRoot, {
       promptInput: async () => "",
@@ -2012,102 +1922,7 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("mailbox: slugger@ouro.bot")
   })
 
-  it("lets agents run Mail setup non-interactively after collecting owner/source details", async () => {
-    emitTestEvent("provider cli connect mail noninteractive flags")
-    const bundlesRoot = makeTempDir("provider-cli-connect-mail-flags-bundles")
-    const homeDir = makeTempDir("provider-cli-connect-mail-flags-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-
-    const result = await runOuroCli([
-      "connect",
-      "mail",
-      "--agent",
-      "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-    }))
-
-    expect(result).toContain("Agent Mail connected for Slugger")
-    expect(result).toContain("mailbox: slugger@ouro.bot")
-    expect(result).toContain("delegated alias: test.example.owner.slugger@ouro.bot")
-    const stored = readRuntimeSecret("Slugger")
-    expect(stored.config.mailroom).toEqual(expect.objectContaining({
-      mailboxAddress: "slugger@ouro.bot",
-    }))
-  })
-
-  it("supports non-interactive Mail setup defaults for native-only and HEY source aliases", async () => {
-    emitTestEvent("provider cli connect mail noninteractive defaults")
-    const bundlesRoot = makeTempDir("provider-cli-connect-mail-defaults-bundles")
-    const homeDir = makeTempDir("provider-cli-connect-mail-defaults-home")
-    writeAgentConfig(bundlesRoot, "NativeOnly")
-    writeAgentConfig(bundlesRoot, "DefaultSource")
-    writeAgentConfig(bundlesRoot, "BlankSource")
-    writeAgentConfig(bundlesRoot, "BlankOwner")
-
-    const nativeOnly = await runOuroCli([
-      "account",
-      "ensure",
-      "--agent",
-      "NativeOnly",
-      "--no-delegated-source",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-    }))
-
-    expect(nativeOnly).toContain("mailbox: nativeonly@ouro.bot")
-    expect(nativeOnly).not.toContain("delegated alias:")
-
-    const defaultSource = await runOuroCli([
-      "account",
-      "ensure",
-      "--agent",
-      "DefaultSource",
-      "--owner-email",
-      "owner@example.test",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-    }))
-
-    expect(defaultSource).toContain("mailbox: defaultsource@ouro.bot")
-    expect(defaultSource).toContain("delegated alias: test.example.owner.defaultsource@ouro.bot")
-
-    const blankSource = await runOuroCli([
-      "account",
-      "ensure",
-      "--agent",
-      "BlankSource",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "   ",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-    }))
-
-    expect(blankSource).toContain("mailbox: blanksource@ouro.bot")
-    expect(blankSource).toContain("delegated alias: test.example.owner.blanksource@ouro.bot")
-
-    const blankOwner = await runOuroCli([
-      "account",
-      "ensure",
-      "--agent",
-      "BlankOwner",
-      "--owner-email",
-      "   ",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-    }))
-
-    expect(blankOwner).toContain("mailbox: blankowner@ouro.bot")
-    expect(blankOwner).not.toContain("delegated alias:")
-  })
-
-  it("preserves existing runtime config and defaults the delegated source label", async () => {
+  it("preserves existing runtime config when connecting Mail", async () => {
     emitTestEvent("provider cli connect mail preserves runtime")
     const bundlesRoot = makeTempDir("provider-cli-connect-mail-preserve-runtime-bundles")
     const homeDir = makeTempDir("provider-cli-connect-mail-preserve-runtime-home")
@@ -2117,68 +1932,41 @@ describe("provider CLI command execution", () => {
         perplexityApiKey: "pplx-secret",
       },
     })
-    const answers = ["owner@example.test", ""]
-
     const result = await runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => answers.shift() ?? "",
     }))
 
-    expect(result).toContain("delegated alias: test.example.owner.slugger@ouro.bot")
+    expect(result).toContain("mailbox: slugger@ouro.bot")
     const stored = readRuntimeSecret("Slugger")
     expect(stored.config.integrations).toEqual({ perplexityApiKey: "pplx-secret" })
-    const registryPath = (stored.config.mailroom as Record<string, unknown>).registryPath as string
-    const registry = JSON.parse(fs.readFileSync(registryPath, "utf-8")) as { sourceGrants: Array<Record<string, unknown>> }
-    expect(registry.sourceGrants[0]).toMatchObject({
-      source: "hey",
-      ownerEmail: "owner@example.test",
-    })
   })
 
-  it("keeps Mail setup idempotent across reruns and source-grant additions", async () => {
+  it("keeps Mail setup idempotent across reruns", async () => {
     emitTestEvent("provider cli connect mail idempotent")
     const bundlesRoot = makeTempDir("provider-cli-connect-mail-idempotent-bundles")
     const homeDir = makeTempDir("provider-cli-connect-mail-idempotent-home")
     writeAgentConfig(bundlesRoot, "Slugger")
 
-    const firstAnswers = ["", ""]
     await runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => firstAnswers.shift() ?? "",
     }))
     const firstStored = readRuntimeSecret("Slugger")
     const firstMailroom = firstStored.config.mailroom as Record<string, unknown>
     const firstPrivateKeys = firstMailroom.privateKeys as Record<string, string>
     const firstRegistryPath = firstMailroom.registryPath as string
-    const firstRegistry = JSON.parse(fs.readFileSync(firstRegistryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>>; sourceGrants: Array<Record<string, unknown>> }
-    expect(firstRegistry.sourceGrants).toHaveLength(0)
+    const firstRegistry = JSON.parse(fs.readFileSync(firstRegistryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>> }
 
-    const secondAnswers = ["owner@example.test", "hey"]
     const second = await runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => secondAnswers.shift() ?? "",
     }))
     expect(second).toContain("Agent Mail connected for Slugger")
     expect(second).toContain("mailbox: slugger@ouro.bot")
-    expect(second).toContain("delegated alias: test.example.owner.slugger@ouro.bot")
     const secondStored = readRuntimeSecret("Slugger")
     const secondMailroom = secondStored.config.mailroom as Record<string, unknown>
     expect(secondMailroom.registryPath).toBe(firstRegistryPath)
-    expect(secondMailroom.privateKeys).toEqual(expect.objectContaining(firstPrivateKeys))
-    const secondRegistry = JSON.parse(fs.readFileSync(firstRegistryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>>; sourceGrants: Array<Record<string, unknown>> }
+    expect(secondMailroom.privateKeys).toEqual(firstPrivateKeys)
+    const secondRegistry = JSON.parse(fs.readFileSync(firstRegistryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>> }
     expect(secondRegistry.mailboxes).toEqual(firstRegistry.mailboxes)
-    expect(secondRegistry.sourceGrants).toHaveLength(1)
-
-    const thirdAnswers = ["owner@example.test", "hey"]
-    await runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
-      now: () => Date.parse(NOW),
-      promptInput: async () => thirdAnswers.shift() ?? "",
-    }))
-    const thirdStored = readRuntimeSecret("Slugger")
-    const thirdMailroom = thirdStored.config.mailroom as Record<string, unknown>
-    const thirdRegistry = JSON.parse(fs.readFileSync(firstRegistryPath, "utf-8")) as { mailboxes: Array<Record<string, unknown>>; sourceGrants: Array<Record<string, unknown>> }
-    expect(thirdMailroom.privateKeys).toEqual(secondMailroom.privateKeys)
-    expect(thirdRegistry.sourceGrants).toHaveLength(1)
   })
 
   it("uses hosted Mail Control for production account setup and stores returned Blob coordinates", async () => {
@@ -2190,8 +1978,6 @@ describe("provider CLI command execution", () => {
     fetchMock.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
       expectHostedEnsureRequest(input, init, {
         agentId: "Slugger",
-        ownerEmail: "owner@example.test",
-        source: "hey",
       })
       return mockJsonResponse(hostedEnsureResponse())
     })
@@ -2201,10 +1987,6 @@ describe("provider CLI command execution", () => {
       "ensure",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2216,7 +1998,6 @@ describe("provider CLI command execution", () => {
     expect(result).toContain(`Blob store: ${HOSTED_BLOB_ACCOUNT_URL}/mailroom`)
     expect(result).toContain("private mail keys were not printed")
     expect(result).not.toContain(HOSTED_NATIVE_KEY)
-    expect(result).not.toContain(HOSTED_SOURCE_KEY)
     const stored = readRuntimeSecret("Slugger")
     expect(stored.config.workSubstrate).toEqual(expect.objectContaining({
       mode: "hosted",
@@ -2224,7 +2005,6 @@ describe("provider CLI command execution", () => {
     expect(stored.config.mailroom).toEqual(expect.objectContaining({
       mode: "hosted",
       mailboxAddress: "slugger@ouro.bot",
-      sourceAlias: "test.example.owner.slugger@ouro.bot",
       azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
       azureContainer: "mailroom",
       registryAzureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
@@ -2234,7 +2014,6 @@ describe("provider CLI command execution", () => {
       registryRevision: "1:1:777",
       privateKeys: {
         mail_slugger_native: HOSTED_NATIVE_KEY,
-        mail_slugger_hey: HOSTED_SOURCE_KEY,
       },
     }))
     expect(fs.existsSync(path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom", "registry.json"))).toBe(false)
@@ -2250,12 +2029,10 @@ describe("provider CLI command execution", () => {
     writeAgentConfig(bundlesRoot, "Slugger")
     const privateKeys = {
       mail_slugger_native: HOSTED_NATIVE_KEY,
-      mail_slugger_hey: HOSTED_SOURCE_KEY,
     }
     writeHostedWorkSubstrateConfig("Slugger", {
       mode: "hosted",
       mailboxAddress: "slugger@ouro.bot",
-      sourceAlias: "test.example.owner.slugger@ouro.bot",
       azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
       azureContainer: "mailroom",
       registryRevision: "1:1:700",
@@ -2264,12 +2041,9 @@ describe("provider CLI command execution", () => {
     fetchMock.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
       expectHostedEnsureRequest(input, init, {
         agentId: "Slugger",
-        ownerEmail: "owner@example.test",
-        source: "hey",
       })
       return mockJsonResponse(hostedEnsureResponse({
         addedMailbox: false,
-        addedSourceGrant: false,
         generatedPrivateKeys: {},
         publicRegistry: {
           kind: "azure-blob",
@@ -2287,10 +2061,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2322,8 +2092,6 @@ describe("provider CLI command execution", () => {
     fetchMock.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
       expectHostedEnsureRequest(input, init, {
         agentId: "Slugger",
-        ownerEmail: "owner@example.test",
-        source: "hey",
       })
       return mockJsonResponse(hostedEnsureResponse())
     })
@@ -2333,10 +2101,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2349,60 +2113,38 @@ describe("provider CLI command execution", () => {
     expect(mailroom.privateKeys).toEqual({
       mail_slugger_old: "old-key",
       mail_slugger_native: HOSTED_NATIVE_KEY,
-      mail_slugger_hey: HOSTED_SOURCE_KEY,
     })
   })
 
   // ── Assertion widening ──────────────────────────────────────────────────
   //
-  // requiredHostedKeyIds derives the asserted set from [body.mailbox,
-  // body.sourceGrant], so anything the ensure response omits is never asserted.
-  // The server omits sourceGrant unless a source alias is in play, which is how
-  // the 2026-07-24 gap slipped through: the registry declared
-  // mail_slugger-hey_6e7b4bfa34c0b826, the vault never received its private
-  // half, and setup reported success.
+  // requiredHostedKeyIds derives the asserted set from the ensure response's
+  // mailbox record alone, so anything the response omits is never asserted.
+  // The registry is consulted too, for this agent's own mailboxes: a key the
+  // registry declares but the vault never received must fail setup.
   //
   // Registry agentId is lowercase "slugger" while the CLI agent is "Slugger" —
   // the same divergence this repo's own hosted ensure fixture carries — so
   // these also pin the case-insensitive match.
-  function hostedRegistryFixture(keyIds: {
-    mailbox?: string
-    grants?: Array<{ keyId: string; agentId?: string }>
-  }): MailroomRegistry {
+  function hostedRegistryFixture(mailboxes: Array<{ keyId: string; agentId?: string }>): MailroomRegistry {
     return {
       schemaVersion: 1,
       domain: "ouro.bot",
-      mailboxes: keyIds.mailbox
-        ? [{
-            agentId: "slugger",
-            mailboxId: "mailbox_slugger",
-            canonicalAddress: "slugger@ouro.bot",
-            keyId: keyIds.mailbox,
-            publicKeyPem: "-----BEGIN PUBLIC KEY-----\n",
-            defaultPlacement: "screener",
-          }]
-        : [],
-      sourceGrants: (keyIds.grants ?? []).map((grant, index) => ({
-        grantId: `grant_${index}`,
-        agentId: grant.agentId ?? "slugger",
-        ownerEmail: "owner@example.test",
-        source: "hey",
-        aliasAddress: "test.example.owner.slugger@ouro.bot",
-        keyId: grant.keyId,
+      mailboxes: mailboxes.map((mailbox, index) => ({
+        agentId: mailbox.agentId ?? "slugger",
+        mailboxId: `mailbox_${index}`,
+        canonicalAddress: `${mailbox.agentId ?? "slugger"}@ouro.bot`,
+        keyId: mailbox.keyId,
         publicKeyPem: "-----BEGIN PUBLIC KEY-----\n",
-        defaultPlacement: "imbox",
-        enabled: true,
+        defaultPlacement: "screener",
       })),
     }
   }
 
-  function hostedEnsureWithoutSourceGrant(): Record<string, unknown> {
+  function hostedEnsureWithoutNewKeys(): Record<string, unknown> {
     return hostedEnsureResponse({
       addedMailbox: false,
-      addedSourceGrant: false,
       generatedPrivateKeys: {},
-      sourceAlias: undefined,
-      sourceGrant: undefined,
     })
   }
 
@@ -2416,7 +2158,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2436,12 +2177,12 @@ describe("provider CLI command execution", () => {
       azureContainer: "mailroom",
       privateKeys: { mail_slugger_native: HOSTED_NATIVE_KEY },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
 
-    await expect(runHostedConnectMail(homeDir, bundlesRoot, async () => hostedRegistryFixture({
-      mailbox: "mail_slugger_native",
-      grants: [{ keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
-    }))).rejects.toThrow("mail_slugger-hey_6e7b4bfa34c0b826")
+    await expect(runHostedConnectMail(homeDir, bundlesRoot, async () => hostedRegistryFixture([
+      { keyId: "mail_slugger_native" },
+      { keyId: "mail_slugger-native_6e7b4bfa34c0b826" },
+    ]))).rejects.toThrow("mail_slugger-native_6e7b4bfa34c0b826")
   })
 
   it("completes hosted setup when the registry declares only keys the vault already holds", async () => {
@@ -2456,20 +2197,19 @@ describe("provider CLI command execution", () => {
       azureContainer: "mailroom",
       privateKeys: {
         mail_slugger_native: HOSTED_NATIVE_KEY,
-        mail_slugger_hey: HOSTED_SOURCE_KEY,
       },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
 
-    await runHostedConnectMail(homeDir, bundlesRoot, async () => hostedRegistryFixture({
-      mailbox: "mail_slugger_native",
-      grants: [{ keyId: "mail_slugger_hey" }],
-    }))
+    await runHostedConnectMail(homeDir, bundlesRoot, async () => ({
+      ...hostedRegistryFixture([{ keyId: "mail_slugger_native" }]),
+      // A retired delegated source grant left in the registry is not this agent's key to hold.
+      sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger_hey", enabled: true }],
+    }) as MailroomRegistry)
 
     const mailroom = readRuntimeSecret("Slugger").config.mailroom as Record<string, unknown>
     expect(mailroom.privateKeys).toEqual({
       mail_slugger_native: HOSTED_NATIVE_KEY,
-      mail_slugger_hey: HOSTED_SOURCE_KEY,
     })
   })
 
@@ -2485,12 +2225,12 @@ describe("provider CLI command execution", () => {
       azureContainer: "mailroom",
       privateKeys: { mail_slugger_native: HOSTED_NATIVE_KEY },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
 
-    await runHostedConnectMail(homeDir, bundlesRoot, async () => hostedRegistryFixture({
-      mailbox: "mail_slugger_native",
-      grants: [{ keyId: "mail_codex-hey_deadbeef", agentId: "codex" }],
-    }))
+    await runHostedConnectMail(homeDir, bundlesRoot, async () => hostedRegistryFixture([
+      { keyId: "mail_slugger_native" },
+      { keyId: "mail_codex-native_deadbeef", agentId: "codex" },
+    ]))
 
     const mailroom = readRuntimeSecret("Slugger").config.mailroom as Record<string, unknown>
     expect(mailroom.privateKeys).toEqual({ mail_slugger_native: HOSTED_NATIVE_KEY })
@@ -2510,7 +2250,7 @@ describe("provider CLI command execution", () => {
       azureContainer: "mailroom",
       privateKeys: { mail_slugger_native: HOSTED_NATIVE_KEY },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
 
     await runHostedConnectMail(homeDir, bundlesRoot, async () => {
       throw new Error("registry blob unreachable")
@@ -2533,12 +2273,12 @@ describe("provider CLI command execution", () => {
       azureManagedIdentityClientId: "11111111-2222-3333-4444-555555555555",
       privateKeys: { mail_slugger_native: HOSTED_NATIVE_KEY },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
     const seen: Array<Record<string, unknown>> = []
 
     await runHostedConnectMail(homeDir, bundlesRoot, async (config) => {
       seen.push(config as unknown as Record<string, unknown>)
-      return hostedRegistryFixture({ mailbox: "mail_slugger_native" })
+      return hostedRegistryFixture([{ keyId: "mail_slugger_native" }])
     })
 
     expect(seen[0]).toEqual(expect.objectContaining({
@@ -2564,7 +2304,7 @@ describe("provider CLI command execution", () => {
       azureContainer: "mailroom",
       privateKeys: { mail_slugger_native: HOSTED_NATIVE_KEY },
     })
-    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutSourceGrant()))
+    fetchMock.mockImplementationOnce(async () => mockJsonResponse(hostedEnsureWithoutNewKeys()))
     const registrySpy = vi.spyOn(mailroomReader, "readMailroomRegistry").mockRejectedValue("bare string rejection")
 
     try {
@@ -2573,7 +2313,6 @@ describe("provider CLI command execution", () => {
         "mail",
         "--agent",
         "Slugger",
-        "--no-delegated-source",
       ], makeCliDeps(homeDir, bundlesRoot, {
         now: () => Date.parse(NOW),
         detectMode: () => "production",
@@ -2596,22 +2335,16 @@ describe("provider CLI command execution", () => {
     writeHostedWorkSubstrateConfig("Slugger", {
       mode: "hosted",
       mailboxAddress: "slugger@ouro.bot",
-      sourceAlias: "test.example.owner.slugger@ouro.bot",
       azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
       azureContainer: "mailroom",
-      privateKeys: {
-        mail_slugger_native: HOSTED_NATIVE_KEY,
-      },
+      privateKeys: {},
     })
     fetchMock.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
       expectHostedEnsureRequest(input, init, {
         agentId: "Slugger",
-        ownerEmail: "owner@example.test",
-        source: "hey",
       })
       return mockJsonResponse(hostedEnsureResponse({
         addedMailbox: false,
-        addedSourceGrant: false,
         generatedPrivateKeys: {},
       }))
     })
@@ -2621,10 +2354,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2640,7 +2369,6 @@ describe("provider CLI command execution", () => {
     writeHostedWorkSubstrateConfig("Slugger", {
       mode: "hosted",
       mailboxAddress: "slugger@ouro.bot",
-      sourceAlias: "test.example.owner.slugger@ouro.bot",
       azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
       azureContainer: "mailroom",
       privateKeys: {},
@@ -2649,22 +2377,16 @@ describe("provider CLI command execution", () => {
       .mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
         expectHostedEnsureRequest(input, init, {
           agentId: "Slugger",
-          ownerEmail: "owner@example.test",
-          source: "hey",
         })
         return mockJsonResponse(hostedEnsureResponse({
           addedMailbox: false,
-          addedSourceGrant: false,
-          generatedPrivateKeys: {},
+            generatedPrivateKeys: {},
         }))
       })
       .mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
         expectHostedRotateRequest(input, init, {
           agentId: "Slugger",
-          ownerEmail: "owner@example.test",
-          source: "hey",
           rotateMailbox: true,
-          rotateSourceGrant: true,
           reason: "missing private mail keys in agent vault",
         })
         return mockJsonResponse(hostedRotateResponse())
@@ -2675,10 +2397,6 @@ describe("provider CLI command execution", () => {
       "ensure",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
       "--rotate-missing-mail-keys",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
@@ -2688,16 +2406,14 @@ describe("provider CLI command execution", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(result).toContain("private mail keys were not printed")
     expect(result).not.toContain(HOSTED_ROTATED_NATIVE_KEY)
-    expect(result).not.toContain(HOSTED_ROTATED_SOURCE_KEY)
     const mailroom = readRuntimeSecret("Slugger").config.mailroom as Record<string, unknown>
     expect(mailroom.registryRevision).toBe("1:1:900")
     expect(mailroom.privateKeys).toEqual({
       mail_slugger_native_rotated: HOSTED_ROTATED_NATIVE_KEY,
-      mail_slugger_hey_rotated: HOSTED_ROTATED_SOURCE_KEY,
     })
   })
 
-  it("rotates a missing native hosted key through connect mail without creating a delegated source", async () => {
+  it("rotates a missing native hosted key through connect mail ", async () => {
     emitTestEvent("provider cli hosted mail control rotates native key through connect")
     const bundlesRoot = makeTempDir("provider-cli-hosted-rotate-native-connect-bundles")
     const homeDir = makeTempDir("provider-cli-hosted-rotate-native-connect-home")
@@ -2716,23 +2432,16 @@ describe("provider CLI command execution", () => {
         })
         return mockJsonResponse(hostedEnsureResponse({
           addedMailbox: false,
-          addedSourceGrant: false,
-          sourceAlias: undefined,
-          sourceGrant: undefined,
-          generatedPrivateKeys: {},
+            generatedPrivateKeys: {},
         }))
       })
       .mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
         expectHostedRotateRequest(input, init, {
           agentId: "Slugger",
           rotateMailbox: true,
-          rotateSourceGrant: false,
           reason: "missing private mail keys in agent vault",
         })
         return mockJsonResponse(hostedRotateResponse({
-          rotatedSourceGrant: false,
-          sourceAlias: undefined,
-          sourceGrant: undefined,
           generatedPrivateKeys: {
             mail_slugger_native_rotated: HOSTED_ROTATED_NATIVE_KEY,
           },
@@ -2752,7 +2461,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
       "--rotate-missing-mail-keys",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
@@ -2761,9 +2469,8 @@ describe("provider CLI command execution", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(result).toContain("Agent Mail connected for Slugger")
-    expect(result).not.toContain("Delegated alias:")
     const mailroom = readRuntimeSecret("Slugger").config.mailroom as Record<string, unknown>
-    expect(mailroom.sourceAlias).toBeNull()
+    expect(mailroom).not.toHaveProperty("sourceAlias")
     expect(mailroom.registryRevision).toBe("1:0:901")
     expect(mailroom.privateKeys).toEqual({
       mail_slugger_native_rotated: HOSTED_ROTATED_NATIVE_KEY,
@@ -2789,10 +2496,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2816,10 +2519,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2844,10 +2543,6 @@ describe("provider CLI command execution", () => {
         "mail",
         "--agent",
         "Slugger",
-        "--owner-email",
-        "owner@example.test",
-        "--source",
-        "hey",
       ], makeCliDeps(homeDir, bundlesRoot, {
         now: () => Date.parse(NOW),
         detectMode: () => "production",
@@ -2906,18 +2601,15 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
     }))
 
     expect(result).toContain("mailbox: slugger@ouro.bot")
-    expect(result).not.toContain("delegated alias:")
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(readRuntimeSecret("Slugger").config.mailroom).toEqual(expect.objectContaining({
       mode: "hosted",
-      sourceAlias: null,
       registryRevision: "1:0:601",
       privateKeys: {
         mail_slugger_native: HOSTED_NATIVE_KEY,
@@ -2945,10 +2637,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -2972,10 +2660,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -3005,7 +2689,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -3022,8 +2705,6 @@ describe("provider CLI command execution", () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse(hostedEnsureResponse({
       mailboxAddress: undefined,
       mailbox: undefined,
-      sourceAlias: undefined,
-      sourceGrant: undefined,
       generatedPrivateKeys: {},
     })))
 
@@ -3032,7 +2713,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -3058,10 +2738,6 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
@@ -3086,7 +2762,6 @@ describe("provider CLI command execution", () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({
       ok: true,
       addedMailbox: false,
-      addedSourceGrant: false,
       mailbox: {
         keyId: "mail_slugger_native",
         canonicalAddress: "slugger@ouro.bot",
@@ -3111,18 +2786,15 @@ describe("provider CLI command execution", () => {
       "mail",
       "--agent",
       "Slugger",
-      "--no-delegated-source",
     ], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
       detectMode: () => "production",
     }))
 
     expect(result).toContain("mailbox: slugger@ouro.bot")
-    expect(result).not.toContain("delegated alias:")
     const mailroom = readRuntimeSecret("Slugger").config.mailroom as Record<string, unknown>
     expect(mailroom).toEqual(expect.objectContaining({
       mailboxAddress: "slugger@ouro.bot",
-      sourceAlias: null,
       registryRevision: "1:0:600",
       privateKeys: {
         mail_slugger_native: HOSTED_NATIVE_KEY,
@@ -3135,17 +2807,13 @@ describe("provider CLI command execution", () => {
     const bundlesRoot = makeTempDir("provider-cli-account-ensure-bundles")
     const homeDir = makeTempDir("provider-cli-account-ensure-home")
     writeAgentConfig(bundlesRoot, "Nova")
-    const answers = ["owner@example.com", "hey"]
-
     const result = await runOuroCli(["account", "ensure", "--agent", "Nova"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => answers.shift() ?? "",
     }))
 
     expect(result).toContain("Ouro work substrate ready for Nova")
     expect(result).toContain("vault: runtime/config")
     expect(result).toContain("mailbox: nova@ouro.bot")
-    expect(result).toContain("delegated alias: com.example.owner.nova@ouro.bot")
     const stored = readRuntimeSecret("Nova")
     expect(stored.config.mailroom).toEqual(expect.objectContaining({
       mailboxAddress: "nova@ouro.bot",
@@ -3154,17 +2822,15 @@ describe("provider CLI command execution", () => {
       mail: { enabled: true },
     })
 
-    writeAgentConfig(bundlesRoot, "NoSource")
-    updateAgentConfig(bundlesRoot, "NoSource", (config) => {
+    writeAgentConfig(bundlesRoot, "Synced")
+    updateAgentConfig(bundlesRoot, "Synced", (config) => {
       config.sync = { enabled: true, remote: "origin" }
     })
-    const noSource = await runOuroCli(["account", "ensure", "--agent", "NoSource"], makeCliDeps(homeDir, bundlesRoot, {
+    const synced = await runOuroCli(["account", "ensure", "--agent", "Synced"], makeCliDeps(homeDir, bundlesRoot, {
       now: () => Date.parse(NOW),
-      promptInput: async () => "",
     }))
-    expect(noSource).toContain("mailbox: nosource@ouro.bot")
-    expect(noSource).not.toContain("delegated alias:")
-    expect(noSource).toContain("bundle sync: could not push bundle changes")
+    expect(synced).toContain("mailbox: synced@ouro.bot")
+    expect(synced).toContain("bundle sync: could not push bundle changes")
   })
 
   it("stops Mail setup before overwriting unreadable runtime credentials", async () => {
@@ -3173,11 +2839,8 @@ describe("provider CLI command execution", () => {
     const homeDir = makeTempDir("provider-cli-connect-mail-unreadable-home")
     writeAgentConfig(bundlesRoot, "Slugger")
     mockVaultDeps.rawSecrets.set("Slugger:runtime/config", "{")
-    const answers = ["owner@example.test", "hey"]
-
-    await expect(runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
-      promptInput: async () => answers.shift() ?? "",
-    }))).rejects.toThrow("cannot read existing runtime credentials")
+    await expect(runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot)))
+      .rejects.toThrow("cannot read existing runtime credentials")
   })
 
   it("stops Mail setup when an existing registry is malformed", async () => {
@@ -3188,7 +2851,7 @@ describe("provider CLI command execution", () => {
     const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
     fs.mkdirSync(mailStateDir, { recursive: true })
     const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, JSON.stringify({ schemaVersion: 1, mailboxes: [] }), "utf-8")
+    fs.writeFileSync(registryPath, JSON.stringify({ schemaVersion: 1 }), "utf-8")
     writeRuntimeConfig("Slugger", {
       mailroom: {
         mailboxAddress: "slugger@ouro.bot",
@@ -3201,457 +2864,6 @@ describe("provider CLI command execution", () => {
     await expect(runOuroCli(["connect", "mail", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
       promptInput: async () => "",
     }))).rejects.toThrow("is not a valid Mailroom registry")
-  })
-
-  it("imports delegated HEY mail from an MBOX into the Mailroom store", async () => {
-    emitTestEvent("provider cli mail import mbox")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
-      },
-    })
-    const mboxPath = path.join(mailStateDir, "hey.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Sat Apr 20 12:00:00 2026",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Shadow imbox hello",
-      "Message-ID: <hello@example.com>",
-      "Date: Mon, 20 Apr 2026 12:00:00 -0700",
-      "",
-      "This is the first delegated thread.",
-      "",
-    ].join("\n"), "utf-8")
-
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("Imported MBOX for Slugger")
-    expect(result).toContain("grant:")
-    expect(result).toContain("scanned: 1")
-    expect(result).toContain("imported: 1")
-    expect(result).toContain("source fresh through: 2026-04-20T19:00:00.000Z")
-    expect(result).toContain("archive imports are historical; they do not create Screener wakeups")
-    expect(result).toContain("body reads remain explicit")
-    expect(fs.readdirSync(path.join(mailStateDir, "messages")).some((name) => name.endsWith(".json"))).toBe(true)
-  })
-
-  it("discovers a recent HEY export in Playwright download sandboxes and imports it", async () => {
-    emitTestEvent("provider cli mail import discover playwright sandbox")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-discover-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-discover-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-discover-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
-      },
-    })
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Sat Apr 20 12:00:00 2026",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Primary HEY export",
-      "Message-ID: <primary@example.com>",
-      "Date: Mon, 20 Apr 2026 12:00:00 -0700",
-      "",
-      "Sandboxed browser export.",
-      "",
-    ].join("\n"), "utf-8")
-
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--discover",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-    }))
-
-    expect(result).toContain(`Discovered MBOX: ${mboxPath}`)
-    expect(result).toContain("Imported MBOX for Slugger")
-    expect(result).toContain("imported: 1")
-  })
-
-  it("fails with candidate guidance when MBOX discovery is ambiguous", async () => {
-    emitTestEvent("provider cli mail import discover ambiguous")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-discover-ambiguous-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-discover-ambiguous-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-discover-ambiguous-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const downloadsDir = path.join(homeDir, ".playwright-mcp")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    const first = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    const second = path.join(downloadsDir, "HEY-emails-owner.example.test-copy.mbox")
-    fs.writeFileSync(first, "", "utf-8")
-    fs.writeFileSync(second, "", "utf-8")
-    const sameTime = new Date("2026-04-24T03:08:00.000Z")
-    fs.utimesSync(first, sameTime, sameTime)
-    fs.utimesSync(second, sameTime, sameTime)
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--discover",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-    }))).rejects.toThrow("multiple candidate MBOX files found")
-  })
-
-  it("fails clearly when no MBOX can be discovered", async () => {
-    emitTestEvent("provider cli mail import discover missing")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-discover-missing-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-discover-missing-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-discover-missing-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--discover",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-    }))).rejects.toThrow("could not discover an MBOX file")
-  })
-
-  it("guards against malformed direct mail-import commands without a file or discovery mode", () => {
-    emitTestEvent("provider cli mail import malformed direct command")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-malformed-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-malformed-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-
-    expect(() => resolveMailImportFilePath({
-      kind: "mail.import-mbox",
-      agent: "Slugger",
-    } as any, makeCliDeps(homeDir, bundlesRoot))).toThrow("mail import requires either --file <path> or --discover")
-  })
-
-  it("falls back to process cwd and os.homedir when discovery deps omit explicit roots", () => {
-    emitTestEvent("provider cli mail import discover fallback roots")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-fallback-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-fallback-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-fallback-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const downloadsDir = path.join(homeDir, ".playwright-mcp")
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    const mboxPath = path.join(downloadsDir, "HEY-emails-owner-example-test.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    const originalCwd = process.cwd()
-    const originalHome = process.env.HOME
-    process.chdir(repoRoot)
-    process.env.HOME = homeDir
-
-    try {
-      expect(resolveMailImportFilePath({
-        kind: "mail.import-mbox",
-        agent: "Slugger",
-        discover: true,
-      } as any, makeCliDeps(homeDir, bundlesRoot, {
-        homeDir: undefined,
-        getRepoCwd: undefined,
-      }))).toBe(mboxPath)
-    } finally {
-      if (originalHome === undefined) {
-        delete process.env.HOME
-      } else {
-        process.env.HOME = originalHome
-      }
-      process.chdir(originalCwd)
-    }
-  })
-
-  it("falls back to recency when discovery hints do not match the exported filename", () => {
-    emitTestEvent("provider cli mail import discover hint mismatch")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-hint-mismatch-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-hint-mismatch-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-hint-mismatch-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    const olderPath = path.join(sandboxDir, "mail-export-older.mbox")
-    const newerPath = path.join(sandboxDir, "mail-export-newer.mbox")
-    fs.writeFileSync(olderPath, "", "utf-8")
-    fs.writeFileSync(newerPath, "", "utf-8")
-    const olderTime = new Date("2026-04-24T03:07:00.000Z")
-    const newerTime = new Date("2026-04-24T03:08:00.000Z")
-    fs.utimesSync(olderPath, olderTime, olderTime)
-    fs.utimesSync(newerPath, newerTime, newerTime)
-
-    expect(resolveMailImportFilePath({
-      kind: "mail.import-mbox",
-      agent: "Slugger",
-      discover: true,
-      ownerEmail: "someone@example.com",
-      source: "imap",
-    } as any, makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-    }))).toBe(newerPath)
-  })
-
-  it("reports unknown source freshness when an imported MBOX has no dated messages", async () => {
-    emitTestEvent("provider cli mail import mbox unknown freshness")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-unknown-freshness-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-unknown-freshness-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
-      },
-    })
-    const mboxPath = path.join(mailStateDir, "hey-undated.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Undated archive note",
-      "Message-ID: <undated@example.com>",
-      "",
-      "This archive export did not preserve a Date header.",
-      "",
-    ].join("\n"), "utf-8")
-
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("scanned: 1")
-    expect(result).toContain("imported: 1")
-    expect(result).toContain("source fresh through: unknown")
-    expect(result).toContain("archive imports are historical; they do not create Screener wakeups")
-  })
-
-  it("explains Mail MBOX import setup failures before touching the store", async () => {
-    emitTestEvent("provider cli mail import setup failures")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-failures-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-failures-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const mboxPath = path.join(mailStateDir, "hey.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    const deps = makeCliDeps(homeDir, bundlesRoot)
-    const command = ["mail", "import-mbox", "--agent", "Slugger", "--foreground", "--file", mboxPath]
-
-    await expect(runOuroCli(command, deps)).rejects.toThrow("cannot read Mailroom config")
-
-    writeRuntimeConfig("Slugger", { mailroom: null })
-    resetRuntimeCredentialConfigCache()
-    await expect(runOuroCli(command, deps)).rejects.toThrow("missing mailroom config for Slugger")
-
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    await expect(runOuroCli(command, deps)).rejects.toThrow("missing registryPath/storePath")
-
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
-        azureContainer: "mailroom",
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    await expect(runOuroCli(command, deps)).rejects.toThrow("missing hosted registry coordinates")
-
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
-        azureContainer: "mailroom",
-        registryAzureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    await expect(runOuroCli(command, deps)).rejects.toThrow("missing hosted registry coordinates")
-
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath: path.join(mailStateDir, "missing.json"),
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    await expect(runOuroCli(command, deps)).rejects.toThrow("no such file")
-  })
-
-  it("surfaces Mailroom reader resolution failures after config parsing", async () => {
-    emitTestEvent("provider cli mail import reader resolution failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-reader-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-reader-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const mboxPath = path.join(mailStateDir, "hey.mbox")
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    fs.writeFileSync(registryPath, JSON.stringify(provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    }).registry), "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-
-    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockReturnValue({
-      ok: false,
-      agentName: "Slugger",
-      reason: "misconfigured",
-      error: "AUTH_REQUIRED:mailroom -- synthetic reader failure for coverage",
-    })
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--file",
-      mboxPath,
-    ], makeCliDeps(homeDir, bundlesRoot))).rejects.toThrow("AUTH_REQUIRED:mailroom -- synthetic reader failure for coverage")
-
-    readerSpy.mockRestore()
-  })
-
-  it("accepts complete hosted Mail import registry coordinates before reader resolution", async () => {
-    emitTestEvent("provider cli mail import hosted reader resolution")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-hosted-reader-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-hosted-reader-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const mboxPath = path.join(mailStateDir, "hey.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        azureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
-        azureContainer: "mailroom",
-        registryAzureAccountUrl: HOSTED_BLOB_ACCOUNT_URL,
-        registryContainer: "mailroom",
-        registryBlob: "registry/mailroom.json",
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-
-    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockReturnValue({
-      ok: false,
-      agentName: "Slugger",
-      reason: "misconfigured",
-      error: "AUTH_REQUIRED:mailroom -- hosted reader failure after coordinate validation",
-    })
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--file",
-      mboxPath,
-    ], makeCliDeps(homeDir, bundlesRoot))).rejects.toThrow("AUTH_REQUIRED:mailroom -- hosted reader failure after coordinate validation")
-
-    readerSpy.mockRestore()
   })
 
   it("backfills hosted mail indexes through the Mail CLI", async () => {
@@ -3820,564 +3032,17 @@ describe("provider CLI command execution", () => {
     readerSpy.mockRestore()
   })
 
-  it("starts MBOX imports as background operations by default", async () => {
-    emitTestEvent("provider cli mail import background launch")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-background-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-background-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Started background mail import for Slugger")
-    expect(result).toContain("Slugger will be woken on failure or completion")
-    expect(result).toContain("Use query_active_work only when a live status check is actually needed.")
-    expect(spawnBackgroundCli).toHaveBeenCalledTimes(1)
-    expect(spawnBackgroundCli.mock.calls[0]?.[0]).toEqual(expect.arrayContaining([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-      "--foreground",
-      "--operation-id",
-    ]))
-
-    const operationsDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations")
-    const operationFiles = fs.readdirSync(operationsDir).filter((entry) => entry.endsWith(".json"))
-    expect(operationFiles).toHaveLength(1)
-    const record = JSON.parse(fs.readFileSync(path.join(operationsDir, operationFiles[0]!), "utf-8")) as {
-      kind: string
-      status: string
-      spec: Record<string, unknown>
-    }
-    expect(record.kind).toBe("mail.import-mbox")
-    expect(record.status).toBe("queued")
-    expect(record.spec).toEqual(expect.objectContaining({
-      filePath: mboxPath,
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      fileSizeBytes: 0,
-    }))
-    expect(typeof record.spec?.fileModifiedAt).toBe("string")
-  })
-
-  it("fails fast when a background MBOX import file path does not exist", async () => {
-    emitTestEvent("provider cli mail import background missing file")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-missing-file-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-missing-file-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-
-    const missingPath = path.join(agentRoot(bundlesRoot, "Slugger"), "missing.mbox")
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 999 }))
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      missingPath,
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))).rejects.toThrow(
-      `no such file: ${missingPath}`,
-    )
-
-    expect(spawnBackgroundCli).not.toHaveBeenCalled()
-  })
-
-  it("does not start a duplicate background MBOX import when the same archive already succeeded", async () => {
-    emitTestEvent("provider cli mail import background duplicate success")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-background-duplicate-success-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-background-duplicate-success-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-    fs.utimesSync(mboxPath, new Date("2026-04-24T05:40:00.000Z"), new Date("2026-04-24T05:40:00.000Z"))
-
-    const { startBackgroundOperation, completeBackgroundOperation } = await import("../../../heart/background-operations")
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_done",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:39:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    completeBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_done",
-      finishedAt: "2026-04-24T05:51:02.787Z",
-      summary: "imported delegated mail archive",
-      detail: "scanned 28352; imported 28352; duplicates 0",
-    })
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Background mail import already completed for Slugger")
-    expect(result).toContain("This archive has not changed since that import.")
-    expect(spawnBackgroundCli).not.toHaveBeenCalled()
-  })
-
-  it("allows rerunning a completed background MBOX import when the prior success has no comparable timestamp", async () => {
-    emitTestEvent("provider cli mail import background duplicate invalid timestamp")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-background-duplicate-invalid-timestamp-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-background-duplicate-invalid-timestamp-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-
-    const { startBackgroundOperation, completeBackgroundOperation } = await import("../../../heart/background-operations")
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_done_invalid",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:39:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    completeBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_done_invalid",
-      finishedAt: "2026-04-24T05:51:02.787Z",
-      summary: "imported delegated mail archive",
-      detail: "scanned 28352; imported 28352; duplicates 0",
-    })
-
-    const recordPath = path.join(
-      agentRoot(bundlesRoot, "Slugger"),
-      "state",
-      "background-operations",
-      "op_mail_import_done_invalid.json",
-    )
-    const record = JSON.parse(fs.readFileSync(recordPath, "utf-8")) as Record<string, unknown>
-    record.updatedAt = "not-a-date"
-    delete record.finishedAt
-    fs.writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, "utf-8")
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Started background mail import for Slugger")
-    expect(spawnBackgroundCli).toHaveBeenCalledTimes(1)
-  })
-
-  it("ignores mismatched or failed prior imports before reporting a running duplicate, and omits missing detail lines", async () => {
-    emitTestEvent("provider cli mail import duplicate matching filters")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-duplicate-filters-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-duplicate-filters-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-
-    const { startBackgroundOperation, markBackgroundOperationRunning, failBackgroundOperation } = await import("../../../heart/background-operations")
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_other_owner",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:40:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "other@example.com", source: "hey" },
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_other_owner",
-      startedAt: "2026-04-24T05:40:01.000Z",
-      summary: "importing other delegated mail",
-    })
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_failed",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:45:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    failBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_failed",
-      finishedAt: "2026-04-24T05:46:00.000Z",
-      summary: "delegated mail import failed",
-      detail: "temporary failure",
-      error: new Error("temporary failure"),
-      remediation: ["retry import"],
-    })
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_running_match",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:50:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_running_match",
-      startedAt: "2026-04-24T05:50:01.000Z",
-      summary: "importing delegated mail",
-    })
-
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("Background mail import already running for Slugger")
-    expect(result).toContain("operation: op_mail_import_running_match")
-    expect(result).not.toContain("detail:")
-  })
-
-  it("ignores non-mail, mismatched path, and mismatched owner/source records before accepting a matching duplicate without owner/source lines", async () => {
-    emitTestEvent("provider cli mail import duplicate matching branches")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-duplicate-branches-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-duplicate-branches-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    const otherPath = path.join(agentRoot(bundlesRoot, "Slugger"), "other-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-    fs.writeFileSync(otherPath, "hello", "utf-8")
-
-    const { startBackgroundOperation, markBackgroundOperationRunning } = await import("../../../heart/background-operations")
-    for (const record of [
-      {
-        id: "op_not_mail",
-        kind: "mail.backfill-indexes",
-        spec: { filePath: mboxPath },
-      },
-      {
-        id: "op_other_path",
-        kind: "mail.import-mbox",
-        spec: { filePath: otherPath },
-      },
-      {
-        id: "op_other_owner",
-        kind: "mail.import-mbox",
-        spec: { filePath: mboxPath, ownerEmail: "other@example.com" },
-      },
-      {
-        id: "op_other_source",
-        kind: "mail.import-mbox",
-        spec: { filePath: mboxPath, source: "imap" },
-      },
-      {
-        id: "op_match",
-        kind: "mail.import-mbox",
-        spec: { filePath: mboxPath },
-      },
-    ]) {
-      startBackgroundOperation({
-        agentName: "Slugger",
-        agentRoot: agentRoot(bundlesRoot, "Slugger"),
-        id: record.id,
-        kind: record.kind as any,
-        title: "mail import",
-        summary: "queued delegated mail import",
-        createdAt: "2026-04-24T05:40:00.000Z",
-        spec: record.spec,
-      })
-      markBackgroundOperationRunning({
-        agentName: "Slugger",
-        agentRoot: agentRoot(bundlesRoot, "Slugger"),
-        id: record.id,
-        startedAt: "2026-04-24T05:40:01.000Z",
-        summary: "importing delegated mail",
-      })
-    }
-
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-    ], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("Background mail import already running for Slugger")
-    expect(result).toContain("operation: op_match")
-    expect(result).not.toContain("ownerEmail:")
-    expect(result).not.toContain("source:")
-  })
-
-  it("does not start a duplicate background MBOX import when the same archive is already running", async () => {
-    emitTestEvent("provider cli mail import background duplicate running")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-background-duplicate-running-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-background-duplicate-running-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-
-    const { startBackgroundOperation, markBackgroundOperationRunning } = await import("../../../heart/background-operations")
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_running",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:55:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_running",
-      startedAt: "2026-04-24T05:55:01.000Z",
-      summary: "importing delegated mail",
-      detail: "scanned 500 messages",
-    })
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Background mail import already running for Slugger")
-    expect(result).toContain("Slugger will be woken on failure or completion.")
-    expect(spawnBackgroundCli).not.toHaveBeenCalled()
-  })
-
-  it("starts a new background MBOX import when prior records are non-mail, spec-less, mismatched-path, or failed matches", async () => {
-    emitTestEvent("provider cli mail import duplicate non-matching records")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-duplicate-non-matching-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-duplicate-non-matching-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    const otherPath = path.join(agentRoot(bundlesRoot, "Slugger"), "other-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-    fs.writeFileSync(otherPath, "hello", "utf-8")
-
-    const { startBackgroundOperation, markBackgroundOperationRunning, failBackgroundOperation } = await import("../../../heart/background-operations")
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_not_mail",
-      kind: "mail.backfill-indexes",
-      title: "mail backfill",
-      summary: "repairing indexes",
-      createdAt: "2026-04-24T05:40:00.000Z",
-      spec: { filePath: mboxPath },
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_not_mail",
-      startedAt: "2026-04-24T05:40:01.000Z",
-      summary: "repairing indexes",
-    })
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_missing_spec",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:41:00.000Z",
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_missing_spec",
-      startedAt: "2026-04-24T05:41:01.000Z",
-      summary: "importing delegated mail without stored spec",
-    })
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_other_path",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:42:00.000Z",
-      spec: { filePath: otherPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    markBackgroundOperationRunning({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_other_path",
-      startedAt: "2026-04-24T05:42:01.000Z",
-      summary: "importing other delegated mail",
-    })
-
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_failed_match",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:43:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    failBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_failed_match",
-      finishedAt: "2026-04-24T05:43:30.000Z",
-      summary: "delegated mail import failed",
-      detail: "temporary failure",
-      error: new Error("temporary failure"),
-      remediation: ["retry import"],
-    })
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Started background mail import for Slugger")
-    expect(spawnBackgroundCli).toHaveBeenCalledTimes(1)
-  })
-
-  it("allows rerunning a background MBOX import when the archive file is newer than the prior success", async () => {
-    emitTestEvent("provider cli mail import background duplicate newer file")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-background-duplicate-newer-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-background-duplicate-newer-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "hello", "utf-8")
-    fs.utimesSync(mboxPath, new Date("2026-04-24T05:52:00.000Z"), new Date("2026-04-24T05:52:00.000Z"))
-
-    const { startBackgroundOperation, completeBackgroundOperation } = await import("../../../heart/background-operations")
-    startBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_old",
-      kind: "mail.import-mbox",
-      title: "mail import",
-      summary: "queued delegated mail import",
-      createdAt: "2026-04-24T05:39:00.000Z",
-      spec: { filePath: mboxPath, ownerEmail: "owner@example.test", source: "hey" },
-    })
-    completeBackgroundOperation({
-      agentName: "Slugger",
-      agentRoot: agentRoot(bundlesRoot, "Slugger"),
-      id: "op_mail_import_old",
-      finishedAt: "2026-04-24T05:51:02.787Z",
-      summary: "imported delegated mail archive",
-      detail: "scanned 28352; imported 28352; duplicates 0",
-    })
-
-    const spawnBackgroundCli = vi.fn(async () => ({ pid: 43210 }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))
-
-    expect(result).toContain("Started background mail import for Slugger")
-    expect(spawnBackgroundCli).toHaveBeenCalledTimes(1)
-  })
-
   it("explains when this runtime cannot launch background mail commands", async () => {
     emitTestEvent("provider cli mail background unavailable")
     const bundlesRoot = makeTempDir("provider-cli-mail-background-unavailable-bundles")
     const homeDir = makeTempDir("provider-cli-mail-background-unavailable-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
 
     await expect(runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
-      "--file",
-      mboxPath,
     ], makeCliDeps(homeDir, bundlesRoot))).rejects.toThrow(
       "background CLI launch is not available in this runtime",
     )
@@ -4388,8 +3053,6 @@ describe("provider CLI command execution", () => {
     const bundlesRoot = makeTempDir("provider-cli-mail-background-spawn-failure-bundles")
     const homeDir = makeTempDir("provider-cli-mail-background-spawn-failure-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
 
     const spawnBackgroundCli = vi.fn(async () => {
       throw new Error("background spawn failed")
@@ -4397,11 +3060,9 @@ describe("provider CLI command execution", () => {
 
     await expect(runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
-      "--file",
-      mboxPath,
     ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))).rejects.toThrow(
       "background spawn failed",
     )
@@ -4416,7 +3077,7 @@ describe("provider CLI command execution", () => {
       remediation?: string[]
     }
     expect(record.status).toBe("failed")
-    expect(record.summary).toBe("mail import could not be started")
+    expect(record.summary).toBe("mail index repair could not be started")
     expect(record.error).toEqual({ message: "background spawn failed" })
     expect(record.remediation).toEqual(["retry the command once the local runtime is healthy"])
   })
@@ -4426,8 +3087,6 @@ describe("provider CLI command execution", () => {
     const bundlesRoot = makeTempDir("provider-cli-mail-background-spawn-failure-string-bundles")
     const homeDir = makeTempDir("provider-cli-mail-background-spawn-failure-string-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mboxPath = path.join(agentRoot(bundlesRoot, "Slugger"), "hey-export.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
 
     const spawnBackgroundCli = vi.fn(async () => {
       throw "spawn broke"
@@ -4435,11 +3094,9 @@ describe("provider CLI command execution", () => {
 
     await expect(runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
-      "--file",
-      mboxPath,
     ], makeCliDeps(homeDir, bundlesRoot, { spawnBackgroundCli } as Partial<OuroCliDeps>))).rejects.toThrow(
       "spawn broke",
     )
@@ -4450,102 +3107,6 @@ describe("provider CLI command execution", () => {
       error?: { message: string }
     }
     expect(record.error).toEqual({ message: "spawn broke" })
-  })
-
-  it("queues private attention when a tracked foreground MBOX import finishes under default-deny policy", async () => {
-    emitTestEvent("provider cli mail import completion wake")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const sluggerRoot = agentRoot(bundlesRoot, "Slugger")
-    writeJson(path.join(sluggerRoot, "friends", "friend-mcp.json"), {
-      id: "friend-mcp",
-      name: "Dev Tool User",
-      trustLevel: "friend",
-    })
-    writeJson(path.join(sluggerRoot, "friends", "friend-phone.json"), {
-      id: "friend-phone",
-      name: "Phone User",
-      trustLevel: "friend",
-    })
-    writeJson(path.join(sluggerRoot, "state", "sessions", "friend-mcp", "mcp", "session-1.json"), {
-      state: { lastFriendActivityAt: recentIso(5) },
-      messages: [{ role: "user", content: "keep me posted here" }],
-    })
-    writeJson(path.join(sluggerRoot, "state", "sessions", "friend-phone", "bluebubbles", "chat-any.json"), {
-      state: { lastFriendActivityAt: recentIso(1) },
-      messages: [{ role: "user", content: "text me if anything breaks" }],
-    })
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
-      },
-    })
-    const mboxPath = path.join(mailStateDir, "hey.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Thu Apr 20 12:00:00 2026",
-      "Date: Thu, 20 Apr 2026 12:00:00 -0700",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Status test",
-      "Message-ID: <status@example.com>",
-      "",
-      "Background operations should wake Slugger when they finish.",
-      "",
-    ].join("\n"), "utf-8")
-
-    const sendCommand = vi.fn(async () => ({
-      ok: true,
-      message: "private-runtime wake denied for Slugger: default policy",
-      data: {
-        decision: {
-          executable: false,
-          deniedReason: "default policy",
-        },
-      },
-    }))
-    const result = await runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--operation-id",
-      "op_mail_import_complete",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))
-
-    expect(result).toContain("Imported MBOX for Slugger")
-    const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_complete.json"),
-      "utf-8",
-    )) as { status: string; result?: Record<string, unknown> }
-    expect(record.status).toBe("succeeded")
-    expect(record.result).toMatchObject({ imported: 1, duplicates: 0, scanned: 1 })
-    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_import_complete" })
-    const mcpPending = readPendingMessages(sluggerRoot, "friend-mcp", "mcp", "session-1")
-    expect(mcpPending).toHaveLength(1)
-    expect(mcpPending[0]?.content).toContain("[Background Operation]")
-    expect(mcpPending[0]?.content).toContain("mail import finished.")
-    expect(mcpPending[0]?.content).toContain("operation: op_mail_import_complete")
-    expect(readPendingMessages(sluggerRoot, "friend-phone", "bluebubbles", "chat-any")).toEqual([])
   })
 
   it("falls back to the freshest outward target when no MCP session is live", async () => {
@@ -4563,158 +3124,120 @@ describe("provider CLI command execution", () => {
       state: { lastFriendActivityAt: recentIso(1) },
       messages: [{ role: "user", content: "text me if mail work changes" }],
     })
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
+    const refreshSpy = vi.spyOn(runtimeCredentials, "refreshRuntimeCredentialConfig").mockResolvedValue({
+      ok: true,
+      itemPath: "vault:Slugger:runtime/config",
+      config: { mailroom: {} },
+      revision: "runtime_test_backfill_local_tracked",
+      updatedAt: NOW,
     })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
+    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockReturnValue({
+      ok: true,
+      agentName: "Slugger",
+      config: {
         mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
+        storePath: "/tmp/mailroom",
+        privateKeys: { mail_slugger_primary: "secret" },
       },
+      store: {} as any,
+      storeKind: "file",
+      storeLabel: "/tmp/mailroom",
     })
-    const mboxPath = path.join(mailStateDir, "hey-fallback.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Thu Apr 20 12:00:00 2026",
-      "Date: Thu, 20 Apr 2026 12:00:00 -0700",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Fallback wake test",
-      "Message-ID: <fallback-status@example.com>",
-      "",
-      "Completion notices should land in the best available outward queue.",
-      "",
-    ].join("\n"), "utf-8")
 
     const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
     const result = await runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
       "--foreground",
       "--operation-id",
-      "op_mail_import_complete_fallback",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
+      "op_mail_backfill_complete_fallback",
     ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))
 
-    expect(result).toContain("Imported MBOX for Slugger")
-    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_import_complete_fallback" })
+    expect(result).toContain("Hosted mail index backfill not needed for Slugger")
+    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_backfill_complete_fallback" })
     const phonePending = readPendingMessages(sluggerRoot, "friend-phone", "bluebubbles", "chat-any")
     expect(phonePending).toHaveLength(1)
-    expect(phonePending[0]?.content).toContain("mail import finished.")
-    expect(phonePending[0]?.content).toContain("operation: op_mail_import_complete_fallback")
+    expect(phonePending[0]?.content).toContain("mail index repair finished.")
+    expect(phonePending[0]?.content).toContain("operation: op_mail_backfill_complete_fallback")
+    refreshSpy.mockRestore()
+    readerSpy.mockRestore()
   })
 
-  it("still completes a tracked foreground MBOX import when the legacy wake alias send fails", async () => {
+  it("still completes a tracked foreground mail operation when the wake send fails", async () => {
     emitTestEvent("provider cli mail import completion wake degraded")
     const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-degraded-bundles")
     const homeDir = makeTempDir("provider-cli-mail-import-operation-degraded-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
+    const refreshSpy = vi.spyOn(runtimeCredentials, "refreshRuntimeCredentialConfig").mockResolvedValue({
+      ok: true,
+      itemPath: "vault:Slugger:runtime/config",
+      config: { mailroom: {} },
+      revision: "runtime_test_backfill_local_tracked",
+      updatedAt: NOW,
     })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
+    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockReturnValue({
+      ok: true,
+      agentName: "Slugger",
+      config: {
         mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
+        storePath: "/tmp/mailroom",
+        privateKeys: { mail_slugger_primary: "secret" },
       },
+      store: {} as any,
+      storeKind: "file",
+      storeLabel: "/tmp/mailroom",
     })
-    const mboxPath = path.join(mailStateDir, "hey-degraded.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Thu Apr 20 12:00:00 2026",
-      "Date: Thu, 20 Apr 2026 12:00:00 -0700",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Wake degraded test",
-      "Message-ID: <wake-degraded@example.com>",
-      "",
-      "Import completion should still persist even if the wake ping fails.",
-      "",
-    ].join("\n"), "utf-8")
 
     const sendCommand = vi.fn(async () => {
       throw new Error("socket unavailable")
     })
     const result = await runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
       "--foreground",
       "--operation-id",
-      "op_mail_import_complete_degraded",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
+      "op_mail_backfill_complete_degraded",
     ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))
 
-    expect(result).toContain("Imported MBOX for Slugger")
+    expect(result).toContain("Hosted mail index backfill not needed for Slugger")
     const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_complete_degraded.json"),
+      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_backfill_complete_degraded.json"),
       "utf-8",
     )) as { status: string }
     expect(record.status).toBe("succeeded")
-    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_import_complete_degraded" })
+    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_backfill_complete_degraded" })
+    refreshSpy.mockRestore()
+    readerSpy.mockRestore()
   })
 
-  it("still completes a tracked foreground MBOX import when outward notification resolution fails", async () => {
+  it("still completes a tracked foreground mail operation when outward notification resolution fails", async () => {
     emitTestEvent("provider cli mail import completion target-resolution degraded")
     const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-target-resolution-bundles")
     const homeDir = makeTempDir("provider-cli-mail-import-operation-target-resolution-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const provisioned = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
+    const refreshSpy = vi.spyOn(runtimeCredentials, "refreshRuntimeCredentialConfig").mockResolvedValue({
+      ok: true,
+      itemPath: "vault:Slugger:runtime/config",
+      config: { mailroom: {} },
+      revision: "runtime_test_backfill_local_tracked",
+      updatedAt: NOW,
     })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisioned.registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
+    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockReturnValue({
+      ok: true,
+      agentName: "Slugger",
+      config: {
         mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: provisioned.keys,
+        storePath: "/tmp/mailroom",
+        privateKeys: { mail_slugger_primary: "secret" },
       },
+      store: {} as any,
+      storeKind: "file",
+      storeLabel: "/tmp/mailroom",
     })
-    const mboxPath = path.join(mailStateDir, "hey-target-resolution-degraded.mbox")
-    fs.writeFileSync(mboxPath, [
-      "From owner@example.test Thu Apr 20 12:00:00 2026",
-      "Date: Thu, 20 Apr 2026 12:00:00 -0700",
-      "From: Ari <owner@example.test>",
-      "To: Slugger <test.example.owner.slugger@ouro.bot>",
-      "Subject: Target resolution degraded test",
-      "Message-ID: <target-resolution-degraded@example.com>",
-      "",
-      "Import completion should persist even if outward notification routing explodes.",
-      "",
-    ].join("\n"), "utf-8")
 
     const activitySpy = vi.spyOn(sessionActivity, "listSessionActivity").mockImplementation(() => {
       throw new Error("session scan unavailable")
@@ -4722,29 +3245,25 @@ describe("provider CLI command execution", () => {
     const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
     const result = await runOuroCli([
       "mail",
-      "import-mbox",
+      "backfill-indexes",
       "--agent",
       "Slugger",
       "--foreground",
       "--operation-id",
-      "op_mail_import_complete_target_resolution_degraded",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
+      "op_mail_backfill_complete_target_resolution_degraded",
     ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))
 
-    expect(result).toContain("Imported MBOX for Slugger")
+    expect(result).toContain("Hosted mail index backfill not needed for Slugger")
     const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_complete_target_resolution_degraded.json"),
+      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_backfill_complete_target_resolution_degraded.json"),
       "utf-8",
     )) as { status: string }
     expect(record.status).toBe("succeeded")
-    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_import_complete_target_resolution_degraded" })
+    expectMailOperationPrivateWake(sendCommand, { operationId: "op_mail_backfill_complete_target_resolution_degraded" })
 
     activitySpy.mockRestore()
+    refreshSpy.mockRestore()
+    readerSpy.mockRestore()
   })
 
   it("records tracked foreground backfill failures and wakes the agent immediately", async () => {
@@ -4811,7 +3330,6 @@ describe("provider CLI command execution", () => {
     })
     expectMailOperationPrivateWake(sendCommand, {
       operationId: "op_mail_backfill_fail",
-      kind: "mail.backfill-indexes",
       status: "failed",
     })
     const mcpPending = readPendingMessages(sluggerRoot, "friend-mcp", "mcp", "session-2")
@@ -4932,7 +3450,6 @@ describe("provider CLI command execution", () => {
       })
       expectMailOperationPrivateWake(sendCommand, {
         operationId: "op_mail_backfill_complete",
-        kind: "mail.backfill-indexes",
       })
     } finally {
       refreshSpy.mockRestore()
@@ -4940,31 +3457,19 @@ describe("provider CLI command execution", () => {
     }
   })
 
-  it("records non-Error tracked foreground import failures without losing wakeability", async () => {
-    emitTestEvent("provider cli mail import tracked failure string")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-failure-string-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-failure-string-home")
+  it("records non-Error tracked foreground mail failures without losing wakeability", async () => {
+    emitTestEvent("provider cli mail backfill tracked failure string")
+    const bundlesRoot = makeTempDir("provider-cli-mail-backfill-operation-failure-string-bundles")
+    const homeDir = makeTempDir("provider-cli-mail-backfill-operation-failure-string-home")
     writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    }).registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    const mboxPath = path.join(mailStateDir, "tracked-failure-string.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
 
+    const refreshSpy = vi.spyOn(runtimeCredentials, "refreshRuntimeCredentialConfig").mockResolvedValue({
+      ok: true,
+      itemPath: "vault:Slugger:runtime/config",
+      config: { mailroom: {} },
+      revision: "runtime_test_backfill_failure_string",
+      updatedAt: NOW,
+    })
     const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockImplementation(() => {
       throw "reader exploded"
     })
@@ -4973,430 +3478,29 @@ describe("provider CLI command execution", () => {
     try {
       await expect(runOuroCli([
         "mail",
-        "import-mbox",
+        "backfill-indexes",
         "--agent",
         "Slugger",
         "--foreground",
         "--operation-id",
-        "op_mail_import_fail_string",
-        "--file",
-        mboxPath,
-      ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toThrow("reader exploded")
+        "op_mail_backfill_fail_string",
+      ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toBe("reader exploded")
 
       const record = JSON.parse(fs.readFileSync(
-        path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_string.json"),
+        path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_backfill_fail_string.json"),
         "utf-8",
-      )) as {
-        status: string
-        detail?: string
-        progress?: { current: number; unit: string }
-        error?: { message: string }
-      }
+      )) as { status: string; error?: { message: string } }
       expect(record.status).toBe("failed")
-      expect(record.detail).toBe(`file: ${mboxPath}`)
-      expect(record.progress).toEqual({ current: 0, unit: "messages" })
       expect(record.error).toEqual({ message: "reader exploded" })
       expectMailOperationPrivateWake(sendCommand, {
-        operationId: "op_mail_import_fail_string",
+        operationId: "op_mail_backfill_fail_string",
         status: "failed",
       })
     } finally {
+      refreshSpy.mockRestore()
       readerSpy.mockRestore()
     }
   })
-
-  it("classifies ambiguous tracked discovery failures so query_active_work can explain the repair", async () => {
-    emitTestEvent("provider cli mail import tracked ambiguity failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const downloadsDir = path.join(homeDir, ".playwright-mcp")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    const first = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    const second = path.join(downloadsDir, "HEY-emails-owner.example.test-copy.mbox")
-    fs.writeFileSync(first, "", "utf-8")
-    fs.writeFileSync(second, "", "utf-8")
-    const sameTime = new Date("2026-04-24T03:08:00.000Z")
-    fs.utimesSync(first, sameTime, sameTime)
-    fs.utimesSync(second, sameTime, sameTime)
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--operation-id",
-      "op_mail_import_fail_ambiguity",
-      "--discover",
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-      sendCommand,
-    }))).rejects.toThrow("multiple candidate MBOX files found")
-
-    const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_ambiguity.json"),
-      "utf-8",
-    )) as {
-      status: string
-      detail?: string
-      failure?: { class?: string; retryDisposition?: string; hint?: string }
-      remediation?: string[]
-    }
-    expect(record.status).toBe("failed")
-    expect(record.detail).toBe("mode: discover; owner: owner@example.test; source: hey")
-    expect(record.failure).toEqual({
-      class: "archive-ambiguity",
-      retryDisposition: "fix-before-retry",
-      hint: "more than one plausible archive matches this import request",
-    })
-    expect(record.remediation).toEqual([
-      "rerun with --file <path> or narrower owner/source hints so the archive choice is unambiguous",
-      "retry after confirming which archive is the intended one",
-    ])
-    expectMailOperationPrivateWake(sendCommand, {
-      operationId: "op_mail_import_fail_ambiguity",
-      status: "failed",
-    })
-  })
-
-  it("keeps tracked discovery failure detail compact when no owner/source hints were supplied", async () => {
-    emitTestEvent("provider cli mail import tracked ambiguity failure without hints")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-no-hints-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-no-hints-home")
-    const repoRoot = makeTempDir("provider-cli-mail-import-operation-failure-ambiguity-no-hints-repo")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const downloadsDir = path.join(homeDir, ".playwright-mcp")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.mkdirSync(downloadsDir, { recursive: true })
-    const first = path.join(sandboxDir, "HEY-emails-one.mbox")
-    const second = path.join(downloadsDir, "HEY-emails-two.mbox")
-    fs.writeFileSync(first, "", "utf-8")
-    fs.writeFileSync(second, "", "utf-8")
-    const sameTime = new Date("2026-04-24T03:10:00.000Z")
-    fs.utimesSync(first, sameTime, sameTime)
-    fs.utimesSync(second, sameTime, sameTime)
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--operation-id",
-      "op_mail_import_fail_ambiguity_no_hints",
-      "--discover",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      getRepoCwd: () => repoRoot,
-      sendCommand,
-    }))).rejects.toThrow("multiple candidate MBOX files found")
-
-    const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_ambiguity_no_hints.json"),
-      "utf-8",
-    )) as {
-      detail?: string
-      failure?: { class?: string }
-    }
-    expect(record.detail).toBe("mode: discover")
-    expect(record.failure?.class).toBe("archive-ambiguity")
-  })
-
-  it("classifies tracked archive-access failures when Mailroom reads hit permission problems", async () => {
-    emitTestEvent("provider cli mail import tracked archive access failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-failure-access-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-failure-access-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    }).registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    const mboxPath = path.join(mailStateDir, "tracked-failure-access.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-
-    const registrySpy = vi.spyOn(mailroomReader, "readMailroomRegistry").mockRejectedValue(new Error("permission denied"))
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    try {
-      await expect(runOuroCli([
-        "mail",
-        "import-mbox",
-        "--agent",
-        "Slugger",
-        "--foreground",
-        "--operation-id",
-        "op_mail_import_fail_access",
-        "--file",
-        mboxPath,
-      ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toThrow("permission denied")
-
-      const record = JSON.parse(fs.readFileSync(
-        path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_access.json"),
-        "utf-8",
-      )) as {
-        status: string
-        detail?: string
-        failure?: { class?: string; retryDisposition?: string; hint?: string }
-        remediation?: string[]
-      }
-      expect(record.status).toBe("failed")
-      expect(record.detail).toBe(`file: ${mboxPath}`)
-      expect(record.failure).toEqual({
-        class: "archive-access",
-        retryDisposition: "fix-before-retry",
-        hint: "the archive or backing store could not be read with current filesystem permissions",
-      })
-      expect(record.remediation).toEqual([
-        "repair filesystem access to the archive or backing store, then rerun the import",
-        "retry after confirming the path is readable by Ouro",
-      ])
-      expectMailOperationPrivateWake(sendCommand, {
-        operationId: "op_mail_import_fail_access",
-        status: "failed",
-      })
-    } finally {
-      registrySpy.mockRestore()
-    }
-  })
-
-  it("classifies tracked source-grant-missing failures so imports explain the repair", async () => {
-    emitTestEvent("provider cli mail import tracked source grant missing failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-source-grant-missing-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-source-grant-missing-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisionMailboxRegistry({
-      agentId: "Slugger",
-    }).registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    const mboxPath = path.join(mailStateDir, "tracked-failure-source-grant-missing.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--operation-id",
-      "op_mail_import_fail_source_grant_missing",
-      "--file",
-      mboxPath,
-      "--owner-email",
-      "owner@example.test",
-      "--source",
-      "hey",
-    ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toThrow("No enabled Mailroom source grant found")
-
-    const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_source_grant_missing.json"),
-      "utf-8",
-    )) as {
-      status: string
-      detail?: string
-      failure?: { class?: string; retryDisposition?: string; hint?: string }
-      remediation?: string[]
-    }
-    expect(record.status).toBe("failed")
-    expect(record.detail).toBe(`file: ${mboxPath}`)
-    expect(record.failure).toEqual({
-      class: "source-grant-missing",
-      retryDisposition: "fix-before-retry",
-      hint: "the requested owner/source lane is not provisioned yet",
-    })
-    expect(record.remediation).toEqual([
-      "create or repair the delegated source grant for the intended owner/source, then rerun the import",
-      "confirm the import is pointed at the intended owner/source before retrying",
-    ])
-    expectMailOperationPrivateWake(sendCommand, {
-      operationId: "op_mail_import_fail_source_grant_missing",
-      status: "failed",
-    })
-  })
-
-  it("classifies tracked source-grant ambiguity failures when imports need narrower owner/source hints", async () => {
-    emitTestEvent("provider cli mail import tracked source grant ambiguity failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-source-grant-ambiguity-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-source-grant-ambiguity-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const first = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const second = provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "ari+work@example.test",
-      source: "gmail",
-    })
-    const registry = {
-      ...first.registry,
-      sourceGrants: [
-        ...first.registry.sourceGrants,
-        second.registry.sourceGrants[0]!,
-      ],
-    }
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: first.keys,
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    const mboxPath = path.join(mailStateDir, "tracked-failure-source-grant-ambiguity.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    await expect(runOuroCli([
-      "mail",
-      "import-mbox",
-      "--agent",
-      "Slugger",
-      "--foreground",
-      "--operation-id",
-      "op_mail_import_fail_source_grant_ambiguity",
-      "--file",
-      mboxPath,
-    ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toThrow("Multiple source grants found")
-
-    const record = JSON.parse(fs.readFileSync(
-      path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_source_grant_ambiguity.json"),
-      "utf-8",
-    )) as {
-      status: string
-      detail?: string
-      failure?: { class?: string; retryDisposition?: string; hint?: string }
-      remediation?: string[]
-    }
-    expect(record.status).toBe("failed")
-    expect(record.detail).toBe(`file: ${mboxPath}`)
-    expect(record.failure).toEqual({
-      class: "source-grant-ambiguous",
-      retryDisposition: "fix-before-retry",
-      hint: "more than one source grant matches; the import needs a narrower owner/source target",
-    })
-    expect(record.remediation).toEqual([
-      "rerun the import with explicit --owner-email and/or --source hints",
-      "confirm which delegated lane should receive this archive before retrying",
-    ])
-    expectMailOperationPrivateWake(sendCommand, {
-      operationId: "op_mail_import_fail_source_grant_ambiguity",
-      status: "failed",
-    })
-  })
-
-  it("classifies tracked transient import failures as retry-safe", async () => {
-    emitTestEvent("provider cli mail import tracked transient failure")
-    const bundlesRoot = makeTempDir("provider-cli-mail-import-operation-failure-transient-bundles")
-    const homeDir = makeTempDir("provider-cli-mail-import-operation-failure-transient-home")
-    writeAgentConfig(bundlesRoot, "Slugger")
-    const mailStateDir = path.join(agentRoot(bundlesRoot, "Slugger"), "state", "mailroom")
-    fs.mkdirSync(mailStateDir, { recursive: true })
-    const registryPath = path.join(mailStateDir, "registry.json")
-    fs.writeFileSync(registryPath, `${JSON.stringify(provisionMailboxRegistry({
-      agentId: "Slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    }).registry, null, 2)}\n`, "utf-8")
-    writeRuntimeConfig("Slugger", {
-      mailroom: {
-        mailboxAddress: "slugger@ouro.bot",
-        registryPath,
-        storePath: mailStateDir,
-        privateKeys: { mail_slugger_primary: "secret" },
-      },
-    })
-    resetRuntimeCredentialConfigCache()
-    const mboxPath = path.join(mailStateDir, "tracked-failure-transient.mbox")
-    fs.writeFileSync(mboxPath, "", "utf-8")
-
-    const readerSpy = vi.spyOn(mailroomReader, "resolveMailroomReader").mockImplementation(() => {
-      throw new Error("socket closed early")
-    })
-    const sendCommand = vi.fn(async () => ({ ok: true, message: "ok" }))
-
-    try {
-      await expect(runOuroCli([
-        "mail",
-        "import-mbox",
-        "--agent",
-        "Slugger",
-        "--foreground",
-        "--operation-id",
-        "op_mail_import_fail_transient",
-        "--file",
-        mboxPath,
-      ], makeCliDeps(homeDir, bundlesRoot, { sendCommand }))).rejects.toThrow("socket closed early")
-
-      const record = JSON.parse(fs.readFileSync(
-        path.join(agentRoot(bundlesRoot, "Slugger"), "state", "background-operations", "op_mail_import_fail_transient.json"),
-        "utf-8",
-      )) as {
-        status: string
-        detail?: string
-        failure?: { class?: string; retryDisposition?: string; hint?: string }
-        remediation?: string[]
-      }
-      expect(record.status).toBe("failed")
-      expect(record.detail).toBe(`file: ${mboxPath}`)
-      expect(record.failure).toEqual({
-        class: "transient-storage-read",
-        retryDisposition: "retry-safe",
-        hint: "likely transient hosted read failure",
-      })
-      expect(record.remediation).toEqual([
-        "retry the import from the same archive after the transient storage/network issue clears",
-        "use query_active_work to confirm the failed operation has settled before retrying",
-      ])
-      expectMailOperationPrivateWake(sendCommand, {
-        operationId: "op_mail_import_fail_transient",
-        status: "failed",
-      })
-    } finally {
-      readerSpy.mockRestore()
-    }
-  })
-
 
   it("ouro use writes the selected agent.json provider lane after a successful live check", async () => {
     emitTestEvent("provider cli use writes agent provider selection")

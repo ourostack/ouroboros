@@ -155,8 +155,8 @@ export function evaluateNativeMailSendPolicy(input: EvaluateNativeMailSendPolicy
   if (input.draft.status !== "draft") {
     return blocked("draft-not-sendable", `Draft ${input.draft.id} is already ${input.draft.status}`)
   }
-  if (input.draft.mailboxRole === "delegated-human-mailbox" || input.draft.ownerEmail || input.draft.source || input.draft.sendAuthority !== "agent-native") {
-    return blocked("delegated-send-as-human-not-authorized", "Delegated human mail does not grant send-as-human authority")
+  if (input.draft.sendAuthority !== "agent-native") {
+    return blocked("send-authority-not-agent-native", "Only the agent's native mailbox can send")
   }
   if (safeAddressPart(input.draft.agentId) !== input.policy.agentId) {
     return blocked("agent-mismatch", `Draft belongs to ${input.draft.agentId}, not ${input.policy.agentId}`)

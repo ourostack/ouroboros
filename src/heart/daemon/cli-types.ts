@@ -65,9 +65,8 @@ export type OuroCliCommand =
   | { kind: "vault.item.status"; agent?: string; item: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "vault.item.list"; agent?: string; prefix?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "dns.workflow"; action: DnsWorkflowAction; agent?: string; bindingPath: string; outputPath?: string; backupPath?: string; yes?: boolean }
-  | { kind: "connect"; agent?: string; target?: ConnectTarget; ownerEmail?: string; source?: string; noDelegatedSource?: boolean; rotateMissingMailKeys?: boolean; a2aHost?: string; a2aPort?: number; a2aPublicUrl?: string }
-  | { kind: "account.ensure"; agent?: string; ownerEmail?: string; source?: string; noDelegatedSource?: boolean; rotateMissingMailKeys?: boolean }
-  | { kind: "mail.import-mbox"; agent?: string; filePath?: string; discover?: boolean; ownerEmail?: string; source?: string; foreground?: boolean; operationId?: string }
+  | { kind: "connect"; agent?: string; target?: ConnectTarget; rotateMissingMailKeys?: boolean; a2aHost?: string; a2aPort?: number; a2aPublicUrl?: string }
+  | { kind: "account.ensure"; agent?: string; rotateMissingMailKeys?: boolean }
   | { kind: "mail.backfill-indexes"; agent?: string; foreground?: boolean; operationId?: string }
   | { kind: "mail.sweep-orphans"; agent?: string; live?: boolean }
   | { kind: "mail.sync-cache"; agent?: string }

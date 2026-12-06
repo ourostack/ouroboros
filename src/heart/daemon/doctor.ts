@@ -179,16 +179,15 @@ function credentialKeyLeaks(raw: string): string[] {
 /**
  * Mail ingest thresholds.
  *
- * A delegated mailbox forwards a human's real inbox, so a full calendar day
- * with zero inbound mail is already anomalous — that is the warn line. Fail
- * waits until 72h so a genuinely quiet weekend on a low-traffic mailbox does
- * not hard-fail doctor; the 2026-05-10 outage would have failed on day four
- * instead of going unnoticed for seventy-seven. Override per agent with
+ * The agent's own mailbox gets only mail people send it, which is as bursty
+ * as chat, so it shares the chat surfaces' lines: warn at 72h, fail after a
+ * week. The 2026-05-10 outage would still have failed on day seven instead of
+ * going unnoticed for seventy-seven. Override per agent with
  * `senses.mail.freshness.{warnAfterHours,failAfterHours}` in `agent.json`.
  */
 export const DEFAULT_MAIL_INGEST_THRESHOLDS: FreshnessThresholds = {
-  warnAfterMs: 24 * FRESHNESS_HOUR_MS,
-  failAfterMs: 72 * FRESHNESS_HOUR_MS,
+  warnAfterMs: 72 * FRESHNESS_HOUR_MS,
+  failAfterMs: 7 * FRESHNESS_DAY_MS,
 }
 
 /**
@@ -1229,7 +1228,6 @@ export async function checkMailroom(deps: DoctorDeps): Promise<DoctorCategory> {
     }
     /* v8 ignore start -- defensive: registry shape is validated by mailroom code; non-array fallbacks are belt-and-suspenders @preserve */
     const mailboxes = Array.isArray(parsed.mailboxes) ? parsed.mailboxes : null
-    const sourceGrants = Array.isArray(parsed.sourceGrants) ? parsed.sourceGrants : []
     /* v8 ignore stop */
     if (!mailboxes || mailboxes.length === 0) {
       checks.push({ label: `${agentDir} mailroom`, status: "warn", detail: "registry.json has no mailboxes — provision via `ouro connect mail`" })
@@ -1241,7 +1239,7 @@ export async function checkMailroom(deps: DoctorDeps): Promise<DoctorCategory> {
     checks.push({
       label: `${agentDir} mailroom`,
       status: "pass",
-      detail: `${mailboxes.length} mailbox${mailboxes.length === 1 ? "" : "es"}, ${sourceGrants.length} source grant${sourceGrants.length === 1 ? "" : "s"}, ${listing.count} message${listing.count === 1 ? "" : "s"} stored (cumulative — not a liveness signal)`,
+      detail: `${mailboxes.length} mailbox${mailboxes.length === 1 ? "" : "es"}, ${listing.count} message${listing.count === 1 ? "" : "s"} stored (cumulative — not a liveness signal)`,
     })
     /* v8 ignore stop */
     const store = await resolveMailStore(agentDir)
@@ -1515,7 +1513,7 @@ async function hostedMailCacheAuthorityCheck(
  * The `messages/` directory mtime is both the cheapest and the most correct
  * option. Cheapest: one stat regardless of store size, and the production store
  * holds ~45k message files. Most correct: a message's `receivedAt` is when the
- * mail was *sent* (an mbox backfill writes month-old values today), so parsing
+ * mail was *sent* (a backfill writes month-old values today), so parsing
  * message bodies would answer a different question than "did this machine
  * ingest anything recently?".
  */

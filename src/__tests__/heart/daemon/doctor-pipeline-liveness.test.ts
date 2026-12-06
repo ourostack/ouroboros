@@ -133,17 +133,6 @@ function writeMailroom(agentRoot: string, fixture: MailroomFixture = {}): string
       publicKeyPem: "-----BEGIN PUBLIC KEY-----\nstub\n-----END PUBLIC KEY-----\n",
       defaultPlacement: "screener",
     }],
-    sourceGrants: [{
-      grantId: "grant_slugger_hey_31a41026",
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      aliasAddress: "test.example.owner.slugger@ouro.bot",
-      keyId: "mail_slugger-hey_4c628d031cbe560c",
-      publicKeyPem: "-----BEGIN PUBLIC KEY-----\nstub\n-----END PUBLIC KEY-----\n",
-      defaultPlacement: "imbox",
-      enabled: true,
-    }],
   }), "utf-8")
 
   const messageCount = fixture.messageCount ?? 3
@@ -151,8 +140,8 @@ function writeMailroom(agentRoot: string, fixture: MailroomFixture = {}): string
     fs.writeFileSync(path.join(messagesDir, `mail_${index}.json`), JSON.stringify({
       schemaVersion: 1,
       id: `mail_${index}`,
-      // `receivedAt` is when the mail was sent, not when it was ingested. An
-      // mbox backfill writes month-old values today, which is exactly why the
+      // `receivedAt` is when the mail was sent, not when it was ingested. A
+      // backfill writes month-old values today, which is exactly why the
       // liveness signal is the store's write time, not this field.
       receivedAt: "2026-04-14T20:41:57.000Z",
     }), "utf-8")
@@ -406,12 +395,12 @@ describe("checkMailroom mail-ingest liveness", () => {
 
   it("warns once ingestion has been quiet past the warn threshold", async () => {
     const bundlesRoot = makeBundlesRoot()
-    writeMailroom(writeAgent(bundlesRoot), { lastIngestAgoMs: 30 * HOUR_MS })
+    writeMailroom(writeAgent(bundlesRoot), { lastIngestAgoMs: 4 * DAY_MS })
 
     const check = findCheck((await checkMailroom(depsFor(bundlesRoot))).checks, "mail.ingest_liveness")
 
     expect(check.status).toBe("warn")
-    expect(check.detail).toContain("no mail ingested in 30 hours")
+    expect(check.detail).toContain("no mail ingested in 4 days")
     expect(check.detail).toContain("fix: mail is configured but nothing is arriving")
   })
 
@@ -424,7 +413,7 @@ describe("checkMailroom mail-ingest liveness", () => {
     const alive = findCheck(checks, "mail.ingest_liveness")
 
     expect(configured.status).toBe("pass")
-    expect(configured.detail).toContain("1 mailbox, 1 source grant, 3 messages stored")
+    expect(configured.detail).toContain("1 mailbox, 3 messages stored")
     expect(configured.detail).toContain("cumulative — not a liveness signal")
     expect(alive.status).toBe("fail")
     expect(alive.detail).toContain("mailbox configured; no mail ingested in 10 days")
@@ -547,7 +536,7 @@ describe("checkMailroom mail-ingest liveness", () => {
   it("falls back to defaults for a present unparseable agent.json and skips a task-only directory once it is removed", async () => {
     const bundlesRoot = makeBundlesRoot()
     const agentRoot = writeAgent(bundlesRoot)
-    writeMailroom(agentRoot, { lastIngestAgoMs: 30 * HOUR_MS })
+    writeMailroom(agentRoot, { lastIngestAgoMs: 4 * DAY_MS })
     fs.writeFileSync(path.join(agentRoot, "agent.json"), "{not json", "utf-8")
 
     expect(findCheck((await checkMailroom(depsFor(bundlesRoot))).checks, "mail.ingest_liveness").status).toBe("warn")
@@ -561,14 +550,14 @@ describe("checkMailroom mail-ingest liveness", () => {
     }])
   })
 
-  it("uses 24h/72h defaults, so a quiet weekend warns before it fails", () => {
-    expect(DEFAULT_MAIL_INGEST_THRESHOLDS).toEqual({ warnAfterMs: 24 * HOUR_MS, failAfterMs: 72 * HOUR_MS })
+  it("uses 72h/7d defaults, since the agent's own mailbox is as bursty as chat", () => {
+    expect(DEFAULT_MAIL_INGEST_THRESHOLDS).toEqual({ warnAfterMs: 72 * HOUR_MS, failAfterMs: 7 * DAY_MS })
   })
 
   it("keeps reading the local store when the runtime config says the reader is on local files", async () => {
     const bundlesRoot = makeBundlesRoot()
     const agentRoot = writeAgent(bundlesRoot)
-    writeMailroom(agentRoot, { lastIngestAgoMs: 30 * HOUR_MS })
+    writeMailroom(agentRoot, { lastIngestAgoMs: 4 * DAY_MS })
     // A fresh mirror must not rescue a local-mode agent: with no
     // `azureAccountUrl` the reader writes messages/, so messages/ is the truth.
     writeHostedMirror(agentRoot, { lastObservedAgoMs: 5 * 60 * 1000 })
@@ -577,7 +566,7 @@ describe("checkMailroom mail-ingest liveness", () => {
     const check = findCheck((await checkMailroom(depsFor(bundlesRoot))).checks, "mail.ingest_liveness")
 
     expect(check.status).toBe("warn")
-    expect(check.detail).toContain("no mail ingested in 30 hours")
+    expect(check.detail).toContain("no mail ingested in 4 days")
     expect(check.detail).toContain("state/mailroom/messages")
   })
 })
@@ -1213,13 +1202,13 @@ describe("checkMailroom mail-ingest liveness on the hosted Mailroom", () => {
     const warnRoot = makeBundlesRoot()
     const warnAgentRoot = writeAgent(warnRoot)
     writeMailroom(warnAgentRoot, { lastIngestAgoMs: HOUR_MS })
-    writeHostedMirror(warnAgentRoot, { lastObservedAgoMs: 30 * HOUR_MS })
+    writeHostedMirror(warnAgentRoot, { lastObservedAgoMs: 4 * DAY_MS })
     seedHostedMailRuntime()
 
     const warned = findCheck((await checkMailroom(depsFor(warnRoot))).checks, "mail.ingest_liveness")
 
     expect(warned.status).toBe("warn")
-    expect(warned.detail).toContain("no hosted mail observed locally in 30 hours")
+    expect(warned.detail).toContain("no hosted mail observed locally in 4 days")
     expect(warned.detail).toContain("fix: this liveness check measures recency only through this machine's local mirror")
 
     const failRoot = makeBundlesRoot()

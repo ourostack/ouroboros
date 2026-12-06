@@ -7,7 +7,6 @@ import {
   MissingPrivateMailKeyError,
   buildEncryptedStoredMailMessage,
   buildPlaintextStoredMailMessage,
-  buildStoredMailMessageMetadata,
   decryptMailPayload,
   encryptForMailKey,
   ensureMailboxRegistry,
@@ -16,8 +15,6 @@ import {
   provisionMailboxRegistry,
   readPrivateEnvelope,
   resolveMailAddress,
-  reverseEmailRoute,
-  sourceAliasForOwner,
   type StoredMailMessage,
 } from "../../mailroom/core"
 import { decryptMessages, FileMailroomStore, ingestRawMailToStore } from "../../mailroom/file-store"
@@ -34,7 +31,7 @@ function tempDir(): string {
 function sampleRawMail(subject = "Launch notes"): Buffer {
   return Buffer.from([
     "From: Ari <owner@example.test>",
-    "To: Slugger <test.example.owner.slugger@ouro.bot>",
+    "To: Slugger <slugger@ouro.bot>",
     `Subject: ${subject}`,
     "Message-ID: <mail-1@example.test>",
     "Date: Tue, 21 Apr 2026 08:00:00 -0700",
@@ -50,29 +47,9 @@ afterEach(() => {
 })
 
 describe("mailroom core", () => {
-  it("builds deterministic owner routes and hashes aliases that exceed email local-part limits", () => {
-    expect(reverseEmailRoute("owner@example.test")).toBe("test.example.owner")
-    expect(sourceAliasForOwner({ ownerEmail: "owner@example.test", agentId: "slugger" }))
-      .toBe("test.example.owner.slugger@ouro.bot")
-
-    const long = sourceAliasForOwner({
-      ownerEmail: "first.second.third.fourth.fifth@suspiciously.long.example.maildomain.test",
-      agentId: "slugger",
-      sourceTag: "hey",
-    })
-    expect(long).toMatch(/^h-[a-f0-9]{16}\.slugger@ouro\.bot$/)
-    expect(sourceAliasForOwner({ ownerEmail: "owner@example.test", agentId: "!!!" }))
-      .toBe("test.example.owner.agent@ouro.bot")
-
+  it("falls back to a generic agent address when the agent id has no address-safe characters", () => {
     const fallback = provisionMailboxRegistry({ agentId: "!!!" })
     expect(fallback.registry.mailboxes[0].canonicalAddress).toBe("agent@ouro.bot")
-    const defaultGrant = provisionMailboxRegistry({ agentId: "slugger", ownerEmail: "owner@example.test" })
-    expect(defaultGrant.registry.sourceGrants[0]).toEqual(expect.objectContaining({
-      grantId: "grant_slugger_source",
-      source: "delegated",
-    }))
-    const oddGrant = provisionMailboxRegistry({ agentId: "slugger", ownerEmail: "owner@example.test", source: "!!!" })
-    expect(oddGrant.registry.sourceGrants[0].grantId).toBe("grant_slugger_source")
   })
 
   it("rejects malformed email addresses before routing", () => {
@@ -87,28 +64,22 @@ describe("mailroom core", () => {
     expect(generateMailKeyPair("!!!").keyId).toMatch(/^mail_key_[a-f0-9]{16}$/)
   })
 
-  it("provisions native and delegated compartments and stores mail as readable plaintext on the local file store", async () => {
+  it("provisions the native mailbox and stores mail as readable plaintext on the local file store", async () => {
     const rootDir = tempDir()
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
     expect(registry.mailboxes[0].canonicalAddress).toBe("slugger@ouro.bot")
-    expect(registry.sourceGrants[0].aliasAddress).toBe("test.example.owner.slugger@ouro.bot")
+    expect(registry).not.toHaveProperty("sourceGrants")
 
     const native = resolveMailAddress(registry, "slugger@ouro.bot")
-    const delegated = resolveMailAddress(registry, "test.example.owner.slugger@ouro.bot")
     const missing = resolveMailAddress(registry, "unknown@ouro.bot")
     expect(native?.compartmentKind).toBe("native")
-    expect(delegated?.compartmentKind).toBe("delegated")
     expect(missing).toBeNull()
 
     const storePath = rootDir
     const store = new FileMailroomStore({ rootDir: storePath })
     const envelope = {
       mailFrom: "owner@example.test",
-      rcptTo: ["test.example.owner.slugger@ouro.bot", "unknown@ouro.bot"],
+      rcptTo: ["slugger@ouro.bot", "unknown@ouro.bot"],
       remoteAddress: "203.0.113.10",
     }
     const result = await ingestRawMailToStore({
@@ -122,44 +93,10 @@ describe("mailroom core", () => {
     expect(result.rejectedRecipients).toEqual(["unknown@ouro.bot"])
     expect(result.accepted[0].ingest).toEqual({ schemaVersion: 1, kind: "smtp" })
 
-    const nativeImport = await ingestRawMailToStore({
-      registry,
-      store,
-      envelope: {
-        mailFrom: "ops@example.com",
-        rcptTo: ["slugger@ouro.bot"],
-        remoteAddress: "mbox-import",
-      },
-      rawMime: Buffer.from([
-        "From: Ops <ops@example.com>",
-        "To: Slugger <slugger@ouro.bot>",
-        "Subject: Historical native notice",
-        "Message-ID: <native-import@example.com>",
-        "Date: Tue, 21 Apr 2026 09:00:00 -0700",
-        "",
-        "Historical notice.",
-      ].join("\r\n")),
-      receivedAt: new Date("2026-04-21T16:00:00.000Z"),
-      ingest: {
-        schemaVersion: 1,
-        kind: "mbox-import",
-        importedAt: "2026-04-22T20:00:00.000Z",
-        sourceFreshThrough: "2026-04-21T16:00:00.000Z",
-        attentionSuppressed: true,
-      },
-    })
-    expect(nativeImport.accepted[0].ingest).toEqual({
-      schemaVersion: 1,
-      kind: "mbox-import",
-      importedAt: "2026-04-22T20:00:00.000Z",
-      sourceFreshThrough: "2026-04-21T16:00:00.000Z",
-      attentionSuppressed: true,
-    })
-
     const duplicate = await ingestRawMailToStore({ registry, store, envelope, rawMime: sampleRawMail() })
     expect(duplicate.accepted[0].id).toBe(result.accepted[0].id)
 
-    const listed = await store.listMessages({ agentId: "slugger", placement: "imbox" })
+    const listed = await store.listMessages({ agentId: "slugger", placement: "screener" })
     expect(listed[0].bodyForm).toBe("plaintext")
     const decrypted = decryptMessages(listed, keys)
     expect(decrypted[0].private.subject).toBe("Launch notes")
@@ -196,73 +133,8 @@ describe("mailroom core", () => {
     expect(await store.listMailDecisions("nobody")).toEqual([])
   })
 
-  it("describes mailbox provenance in product terms shared with the hosted protocol", async () => {
-    const describeMailProvenance = (mailroomCore as unknown as {
-      describeMailProvenance?: (message: unknown) => unknown
-    }).describeMailProvenance
-    expect(describeMailProvenance).toBeTypeOf("function")
-    if (!describeMailProvenance) return
-
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const native = resolveMailAddress(registry, "slugger@ouro.bot")!
-    const delegated = resolveMailAddress(registry, "test.example.owner.slugger@ouro.bot")!
-    const nativeMessage = (await buildPlaintextStoredMailMessage({
-      resolved: native,
-      envelope: { mailFrom: "friend@example.com", rcptTo: ["slugger@ouro.bot"] },
-      rawMime: Buffer.from("From: Friend <friend@example.com>\r\nTo: slugger@ouro.bot\r\nSubject: Native\r\n\r\nbody"),
-    })).message
-    const delegatedMessage = (await buildPlaintextStoredMailMessage({
-      resolved: delegated,
-      envelope: { mailFrom: "owner@example.test", rcptTo: ["test.example.owner.slugger@ouro.bot"] },
-      rawMime: Buffer.from("From: Ari <owner@example.test>\r\nTo: test.example.owner.slugger@ouro.bot\r\nSubject: Delegated\r\n\r\nbody"),
-    })).message
-
-    expect(describeMailProvenance(nativeMessage)).toEqual({
-      mailboxRole: "agent-native-mailbox",
-      mailboxLabel: "slugger@ouro.bot (native agent mail)",
-      agentId: "slugger",
-      ownerEmail: null,
-      source: null,
-      recipient: "slugger@ouro.bot",
-      sendAsHumanAllowed: false,
-    })
-    expect(describeMailProvenance(delegatedMessage)).toEqual({
-      mailboxRole: "delegated-human-mailbox",
-      mailboxLabel: "owner@example.test / hey delegated to slugger",
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      recipient: "test.example.owner.slugger@ouro.bot",
-      sendAsHumanAllowed: false,
-    })
-    expect(describeMailProvenance({ ...delegatedMessage, ownerEmail: undefined, source: undefined })).toEqual({
-      mailboxRole: "delegated-human-mailbox",
-      mailboxLabel: "unknown owner / unknown source delegated to slugger",
-      agentId: "slugger",
-      ownerEmail: null,
-      source: null,
-      recipient: "test.example.owner.slugger@ouro.bot",
-      sendAsHumanAllowed: false,
-    })
-  })
-
-  it("covers defensive registry, attachment, and native imbox paths", async () => {
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
-    const brokenRegistry = {
-      ...registry,
-      mailboxes: [],
-    }
-    expect(() => resolveMailAddress(brokenRegistry, "test.example.owner.slugger@ouro.bot"))
-      .toThrow("has no owning mailbox")
-
+  it("covers attachment and native imbox paths", async () => {
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
     const native = resolveMailAddress(registry, "slugger@ouro.bot")
     if (!native) throw new Error("expected native mailbox")
     const imboxNative = { ...native, defaultPlacement: "imbox" as const }
@@ -428,38 +300,6 @@ describe("mailroom core", () => {
       senderDisplay: "not-an-email",
     }))
 
-    const delegated = resolveMailAddress(registry, "test.example.owner.slugger@ouro.bot")
-    if (!delegated) throw new Error("expected delegated mailbox")
-    const fallbackTrust = await buildPlaintextStoredMailMessage({
-      resolved: { ...delegated, source: undefined },
-      envelope: {
-        mailFrom: "owner@example.test",
-        rcptTo: ["test.example.owner.slugger@ouro.bot"],
-      },
-      rawMime: sampleRawMail("Fallback source"),
-    })
-    expect(fallbackTrust.message.trustReason).toBe(`delegated source grant ${delegated.compartmentId}`)
-
-    const delegatedCandidate = await buildPlaintextStoredMailMessage({
-      resolved: delegated,
-      envelope: {
-        mailFrom: "sender@example.com",
-        rcptTo: ["test.example.owner.slugger@ouro.bot"],
-      },
-      rawMime: sampleRawMail("Delegated screener"),
-      classification: {
-        placement: "screener",
-        candidate: true,
-        trustReason: "delegated test screener",
-        authentication: { spf: "pass", dkim: "pass", dmarc: "pass", arc: "none" },
-      },
-    })
-    expect(delegatedCandidate.message.authentication).toEqual({ spf: "pass", dkim: "pass", dmarc: "pass", arc: "none" })
-    expect(delegatedCandidate.candidate).toEqual(expect.objectContaining({
-      source: "hey",
-      ownerEmail: "owner@example.test",
-    }))
-
     // Encrypted builder path still throws when the matching key is absent.
     const encryptedForKeyTest = await buildEncryptedStoredMailMessage({
       resolved: native,
@@ -473,11 +313,7 @@ describe("mailroom core", () => {
   })
 
   it("captures In-Reply-To and References headers on ingest", async () => {
-    const { registry, keys } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const native = resolveMailAddress(registry, "slugger@ouro.bot")
     if (!native) throw new Error("expected native mailbox")
 
@@ -518,11 +354,7 @@ describe("mailroom core", () => {
   })
 
   it("preserves sender policies during ensure and fails fast when stored keys are missing", () => {
-    const provisioned = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const provisioned = provisionMailboxRegistry({ agentId: "slugger" })
     provisioned.registry.senderPolicies = [
       buildSenderPolicy({
         agentId: "slugger",
@@ -539,12 +371,8 @@ describe("mailroom core", () => {
       agentId: "slugger",
       registry: provisioned.registry,
       keys: provisioned.keys,
-      ownerEmail: "owner@example.test",
-      source: "hey",
     })
     expect(ensured.addedMailbox).toBe(false)
-    expect(ensured.addedSourceGrant).toBe(false)
-    expect(ensured.sourceAlias).toBe("test.example.owner.slugger@ouro.bot")
     expect(ensured.registry.senderPolicies).toEqual(provisioned.registry.senderPolicies)
     expect(ensured.registry.senderPolicies).not.toBe(provisioned.registry.senderPolicies)
 
@@ -557,36 +385,32 @@ describe("mailroom core", () => {
       keys: keysWithoutMailbox,
     })).toThrow("runtime/config is missing its private key")
 
-    const missingSourceKey = provisioned.registry.sourceGrants[0].keyId
-    const keysWithoutSource = { ...provisioned.keys }
-    delete keysWithoutSource[missingSourceKey]
-    expect(() => ensureMailboxRegistry({
-      agentId: "slugger",
-      registry: provisioned.registry,
-      keys: keysWithoutSource,
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })).toThrow("runtime/config is missing its private key")
-
-    const fresh = ensureMailboxRegistry({
-      agentId: "!!!",
-      ownerEmail: "owner@example.test",
-    })
+    const fresh = ensureMailboxRegistry({ agentId: "!!!" })
     expect(fresh.mailboxAddress).toBe("agent@ouro.bot")
-    expect(fresh.sourceAlias).toBe("test.example.owner.agent@ouro.bot")
+    expect(fresh.addedMailbox).toBe(true)
+  })
 
-    const calendar = ensureMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "calendar",
+  it("skips stored records from the retired delegated compartment on every file-store read", async () => {
+    const rootDir = tempDir()
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
+    const store = new FileMailroomStore({ rootDir })
+    const ingested = await ingestRawMailToStore({
+      registry,
+      store,
+      envelope: { mailFrom: "owner@example.test", rcptTo: ["slugger@ouro.bot"] },
+      rawMime: sampleRawMail(),
+      receivedAt: new Date("2026-04-21T15:00:00.000Z"),
     })
-    expect(calendar.sourceAlias).toBe("test.example.owner.calendar.slugger@ouro.bot")
+    const native = ingested.accepted[0]
+    const delegatedId = "mail_delegatedleftover"
+    fs.writeFileSync(
+      path.join(rootDir, "messages", `${delegatedId}.json`),
+      `${JSON.stringify({ ...native, id: delegatedId, compartmentKind: "delegated", compartmentId: "grant_slugger_hey" }, null, 2)}\n`,
+    )
 
-    const fallbackSource = ensureMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "!!!",
-    })
-    expect(fallbackSource.registry.sourceGrants[0].grantId).toContain("_source_")
+    expect(await store.getMessage(delegatedId)).toBeNull()
+    expect((await store.getMessage(native.id))?.id).toBe(native.id)
+    expect((await store.listMessages({ agentId: "slugger" })).map((message) => message.id)).toEqual([native.id])
+    expect((await store.listMessages({ agentId: "slugger", limit: 10 })).map((message) => message.id)).toEqual([native.id])
   })
 })

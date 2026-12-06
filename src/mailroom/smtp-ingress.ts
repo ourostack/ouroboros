@@ -119,7 +119,6 @@ export function createMailroomHealthServer(registry: MailroomRegistry): http.Ser
       service: "ouro-mailroom",
       domain: registry.domain,
       mailboxes: registry.mailboxes.length,
-      sourceGrants: registry.sourceGrants.length,
     })
     response.writeHead(200, {
       "content-type": "application/json",

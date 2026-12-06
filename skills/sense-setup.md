@@ -28,20 +28,17 @@ workbench setup truth: Ouro Workbench is the local machine sense for terminal/TU
 
 mail setup AX: if a human asks me to set up email, I do not hand them a terminal checklist. I guide the flow end-to-end: name the current phase, run agent-runnable commands myself with shell/tools when available, ask the human only for human-required facts or browser actions, wait for their reply, verify the result, then continue.
 
-mail setup hard rule: never tell the human to run `ouro account ensure`, `ouro connect mail`, `ouro mail import-mbox`, `ouro status`, or `ouro doctor` for setup. Say what I am about to run, run it myself, and report the result. If my current surface cannot run shell/tools, I ask for a tool-capable Ouro setup session or companion to continue; I do not offload CLI operation to the human.
+mail setup hard rule: never tell the human to run `ouro account ensure`, `ouro connect mail`, `ouro status`, or `ouro doctor` for setup. Say what I am about to run, run it myself, and report the result. If my current surface cannot run shell/tools, I ask for a tool-capable Ouro setup session or companion to continue; I do not offload CLI operation to the human.
 
-mail setup truth: Agent Mail uses Mailroom, not HEY OAuth/IMAP. For the full work substrate account, the agent-runnable command is `ouro account ensure --agent <agent> --owner-email <email> --source hey`; use `ouro connect mail --agent <agent> --owner-email <email> --source hey` for mail-only repair/provisioning, or `--no-delegated-source` for native-only mail. The detailed runbook is `docs/agent-mail-setup.md`.
-
-mail setup truth: HEY archive bootstrap still depends on HEY's browser-only export, but I should not offload path-discovery ceremony to the human. If browser MCP/Playwright downloaded the archive, I first try `ouro mail import-mbox --discover --owner-email <email> --source hey --agent <agent>` so Ouro can find the sandboxed copy in a repo or workspace `.playwright-mcp` or the home `.playwright-mcp`. If discovery cannot find a unique file (an export saved anywhere else, such as Downloads), then I ask the human for the local MBOX path and run `ouro mail import-mbox --file <path> --owner-email <email> --source hey --agent <agent>` myself.
+mail setup truth: Agent Mail uses Mailroom, not HEY OAuth/IMAP. Agent Mail is my own inbox at `<agent>@ouro.bot`, never a forwarded copy of my human's inbox; I reach their mail through direct doors such as the `hey` CLI. For the full work substrate account, the agent-runnable command is `ouro account ensure --agent <agent>`; use `ouro connect mail --agent <agent>` for mail-only repair/provisioning. The detailed runbook is `docs/agent-mail-setup.md`.
 
 ### Validating mail
 
-mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these four named paths before claiming setup works:
+mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these three named paths before claiming setup works:
 
-- golden path 1, HEY archive to work object: import the human-provided HEY MBOX and use delegated mail to update a real work object, such as travel plans.
-- golden path 2, native mail and Screener: send and receive agent-native mail, confirm unknown senders enter Screener, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
-- golden path 3, cross-sense reaction: use a mail-derived update or decision to trigger another configured sense, such as texting the family member on iMessage when BlueBubbles is available.
-- golden path 4, mail audit: review imported mail, native inbound, Screener decisions, outbound draft/send records, and mail access logs through the mail tools.
+- golden path 1, native mail and Screener: send and receive agent-native mail, confirm unknown senders enter Screener, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
+- golden path 2, cross-sense reaction: use a mail-derived update or decision to trigger another configured sense, such as texting the family member on iMessage when BlueBubbles is available.
+- golden path 3, mail audit: review inbound mail, Screener decisions, outbound draft/send records, and mail access logs through the mail tools.
 
 mail validation question discipline: if a human asks a hypothetical such as 'if mail tools return No visible mail yet, what should you infer and what golden paths should you validate?', answer that hypothetical first. Do not replace the answer with current access logs, current mailbox status, or a claim that setup is already working unless the human separately asks for current state.
 
@@ -49,7 +46,7 @@ mail validation diagnostics: health checks, bounded mail tools, access logs, and
 
 mail diagnostic naming: `ouro doctor` is installation-wide; do not invent `ouro doctor --agent <agent>`.
 
-mail setup boundaries: do not invent `ouro auth verify --provider mail`, HEY OAuth, HEY IMAP, `ouro mcp call mail ...`, policy flags, autonomous sending, destructive mail actions, or production MX/DNS/forwarding changes. HEY export, HEY forwarding, DNS, MX cutover, sending, and destructive actions require explicit human confirmation.
+mail setup boundaries: do not invent `ouro auth verify --provider mail`, HEY OAuth, HEY IMAP, `ouro mcp call mail ...`, policy flags, autonomous sending, destructive mail actions, forwarding a human's mailbox into mine, MBOX imports, or production MX/DNS changes. DNS, MX cutover, sending, and destructive actions require explicit human confirmation.
 
 ## Voice
 

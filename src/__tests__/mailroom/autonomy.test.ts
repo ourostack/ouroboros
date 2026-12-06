@@ -105,7 +105,6 @@ describe("native mail autonomy", () => {
     expect(sent).toEqual(expect.objectContaining({
       status: "sent",
       sendMode: "autonomous",
-      mailboxRole: "agent-native-mailbox",
       sendAuthority: "agent-native",
       policyDecision: expect.objectContaining({
         allowed: true,
@@ -180,7 +179,7 @@ describe("native mail autonomy", () => {
     expect(sinkEntries(sinkPath)).toHaveLength(1)
   })
 
-  it("enforces kill switch, recipient limits, rate limits, and delegated send-as-human blocks before transport", async () => {
+  it("enforces kill switch, recipient limits, rate limits, and non-native send authority blocks before transport", async () => {
     const root = tempDir()
     const store = new FileMailroomStore({ rootDir: path.join(root, "mailroom") })
     const sinkPath = path.join(root, "outbound-sink.jsonl")
@@ -277,36 +276,33 @@ describe("native mail autonomy", () => {
       now: () => new Date("2026-04-23T00:02:00.000Z"),
     })).rejects.toThrow("autonomy-kill-switch")
 
-    const delegated = await createMailDraft({
+    const nonNative = await createMailDraft({
       store,
       agentId: "slugger",
       from: "slugger@ouro.bot",
       to: ["owner@example.test"],
-      subject: "Delegated",
-      text: "Delegated send-as-human proof.",
+      subject: "Not native",
+      text: "Non-native send authority proof.",
       actor,
-      reason: "prove delegated send block",
+      reason: "prove non-native send block",
     })
     await store.upsertMailOutbound({
-      ...delegated,
-      mailboxRole: "delegated-human-mailbox",
+      ...nonNative,
       sendAuthority: "delegated-human" as never,
-      ownerEmail: "owner@example.test",
-      source: "hey",
       from: "owner@example.test",
     })
     await expect(confirmMailDraftSend({
       store,
       agentId: "slugger",
-      draftId: delegated.id,
+      draftId: nonNative.id,
       transport: { kind: "local-sink", sinkPath },
       confirmation: "",
       autonomous: true,
       autonomyPolicy: nativePolicy(),
       actor,
-      reason: "delegated send-as-human attempt",
+      reason: "non-native send attempt",
       now: () => new Date("2026-04-23T00:02:00.000Z"),
-    })).rejects.toThrow("delegated-send-as-human-not-authorized")
+    })).rejects.toThrow("send-authority-not-agent-native")
 
     expect(sinkEntries(sinkPath)).toHaveLength(1)
   })
@@ -318,10 +314,7 @@ describe("native mail autonomy", () => {
       id: "draft_1",
       agentId: "slugger",
       status: "draft" as const,
-      mailboxRole: "agent-native-mailbox" as const,
       sendAuthority: "agent-native" as const,
-      ownerEmail: null,
-      source: null,
       from: "slugger@ouro.bot",
       to: ["owner@example.test"],
       cc: [],
@@ -423,10 +416,7 @@ describe("native mail autonomy", () => {
       id: "draft_current",
       agentId: "slugger",
       status: "draft" as const,
-      mailboxRole: "agent-native-mailbox" as const,
       sendAuthority: "agent-native" as const,
-      ownerEmail: null,
-      source: null,
       from: "slugger@ouro.bot",
       to: ["slugger@ouro.bot"],
       cc: [],

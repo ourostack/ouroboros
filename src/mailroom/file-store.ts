@@ -14,7 +14,6 @@ import {
   type MailOutboundRecord,
   type MailPlacement,
   type MailroomRegistry,
-  type MailboxRole,
   type ResolvedMailAddress,
   type MailScreenerCandidate,
   type MailScreenerCandidateStatus,
@@ -31,10 +30,6 @@ export interface MailAccessLogEntry {
   tool: string
   reason: string
   session?: string
-  mailboxRole?: MailboxRole
-  compartmentKind?: MailCompartmentKind
-  ownerEmail?: string | null
-  source?: string | null
   accessedAt: string
 }
 
@@ -43,8 +38,6 @@ export type MailAccessLogListing = MailAccessLogEntry[] & { malformedEntriesSkip
 export interface MailListFilters {
   agentId: string
   placement?: MailPlacement
-  compartmentKind?: "native" | "delegated"
-  source?: string
   limit?: number
 }
 
@@ -54,7 +47,6 @@ export interface MailMessageIndexRecord {
   agentId: string
   compartmentKind: MailCompartmentKind
   placement: MailPlacement
-  source?: string
   receivedAt: string
 }
 
@@ -137,10 +129,9 @@ function parseJsonStringField(prefix: string, field: string): string | undefined
   }
 }
 
+/** Only the agent's own (native) mail is read; records from the retired delegated compartment stay unread. */
 function mailCompartmentKind(value: string | undefined): MailCompartmentKind | null {
-  if (value === "native") return value
-  if (value === "delegated") return value
-  return null
+  return value === "native" ? value : null
 }
 
 function mailPlacement(value: string | undefined): MailPlacement | null {
@@ -174,7 +165,6 @@ function readMessageIndexRecord(filePath: string): MailMessageIndexRecord | null
     const compartmentKind = mailCompartmentKind(parseJsonStringField(prefix, "compartmentKind"))
     const placement = mailPlacement(parseJsonStringField(prefix, "placement"))
     const receivedAt = parseJsonStringField(prefix, "receivedAt")
-    const source = parseJsonStringField(prefix, "source")
     if (!id || !agentId || !compartmentKind || !placement || !receivedAt) return null
     return {
       schemaVersion: 1,
@@ -182,12 +172,15 @@ function readMessageIndexRecord(filePath: string): MailMessageIndexRecord | null
       agentId,
       compartmentKind,
       placement,
-      ...(source ? { source } : {}),
       receivedAt,
     }
   } catch {
     return null
   }
+}
+
+function nativeMessage(message: StoredMailMessage | null): StoredMailMessage | null {
+  return message?.compartmentKind === "native" ? message : null
 }
 
 function writeJson(filePath: string, value: unknown): void {
@@ -207,17 +200,9 @@ function compareCandidatesNewestFirst(left: MailScreenerCandidate, right: MailSc
   return Date.parse(right.lastSeenAt) - Date.parse(left.lastSeenAt)
 }
 
-function sourceMatchesFilter(source: string | undefined, filter: string | undefined): boolean {
-  if (!filter) return true
-  if (!source) return false
-  return source.toLowerCase() === filter.toLowerCase()
-}
-
 function messageIndexMatchesFilters(message: MailMessageIndexRecord, filters: MailListFilters): boolean {
   return message.agentId === filters.agentId
     && (filters.placement ? message.placement === filters.placement : true)
-    && (filters.compartmentKind ? message.compartmentKind === filters.compartmentKind : true)
-    && sourceMatchesFilter(message.source, filters.source)
 }
 
 export class FileMailroomStore implements MailroomStore {
@@ -341,7 +326,7 @@ export class FileMailroomStore implements MailroomStore {
   }
 
   async getMessage(id: string): Promise<StoredMailMessage | null> {
-    const message = readJson<StoredMailMessage>(this.messagePath(id))
+    const message = nativeMessage(readJson<StoredMailMessage>(this.messagePath(id)))
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_store_message_read",
@@ -355,7 +340,7 @@ export class FileMailroomStore implements MailroomStore {
     if (typeof filters.limit === "number") {
       const records = await this.listMessageIndexRecords(filters)
       const messages = records
-        .map((record) => readJson<StoredMailMessage>(this.messagePath(record.id)))
+        .map((record) => nativeMessage(readJson<StoredMailMessage>(this.messagePath(record.id))))
         .filter((message): message is StoredMailMessage => message !== null)
       emitNervesEvent({
         component: "senses",
@@ -367,12 +352,10 @@ export class FileMailroomStore implements MailroomStore {
     }
     const messages = fs.readdirSync(this.messagesDir)
       .filter((name) => name.endsWith(".json"))
-      .map((name) => readJson<StoredMailMessage>(path.join(this.messagesDir, name)))
+      .map((name) => nativeMessage(readJson<StoredMailMessage>(path.join(this.messagesDir, name))))
       .filter((message): message is StoredMailMessage => message !== null)
       .filter((message) => message.agentId === filters.agentId)
       .filter((message) => filters.placement ? message.placement === filters.placement : true)
-      .filter((message) => filters.compartmentKind ? message.compartmentKind === filters.compartmentKind : true)
-      .filter((message) => sourceMatchesFilter(message.source, filters.source))
       .sort(compareNewestFirst)
     const limited = applyOptionalLimit(messages, filters.limit)
     emitNervesEvent({

@@ -195,8 +195,7 @@ describe("mail screener attention", () => {
     expect(result.queued).toEqual([
       expect.objectContaining({
         senderEmail: "unknown@example.com",
-        mailboxRole: "agent-native-mailbox",
-        compartmentKind: "native",
+        recipient: "slugger@ouro.bot",
       }),
     ])
     expect(pendingBodies(pendingDir).join("\n")).not.toContain("Quietly file this")
@@ -243,7 +242,7 @@ describe("mail screener attention", () => {
     expect(fs.existsSync(pendingDir)).toBe(false)
   })
 
-  it("renders delegated display names and tolerates partial attention state", async () => {
+  it("renders sender display names and tolerates partial attention state", async () => {
     const root = tempDir()
     const pendingDir = path.join(root, "pending", "self", "inner", "dialog")
     const statePath = path.join(root, "senses", "mail", "attention.json")
@@ -278,12 +277,10 @@ describe("mail screener attention", () => {
           messageId: "mail_display",
           senderEmail: "travel@example.com",
           senderDisplay: "Travel Desk",
-          recipient: "test.example.owner.slugger@ouro.bot",
-          source: "hey",
-          ownerEmail: "owner@example.test",
+          recipient: "slugger@ouro.bot",
           placement: "screener",
           status: "pending",
-          trustReason: "delegated test",
+          trustReason: "native display test",
           firstSeenAt: "2026-04-21T20:00:00.000Z",
           lastSeenAt: "2026-04-21T20:00:00.000Z",
           messageCount: 1,
@@ -301,22 +298,11 @@ describe("mail screener attention", () => {
 
     expect(result.queued).toHaveLength(2)
     expect(result.queued.map((entry) => entry.candidateId)).toEqual(["candidate_mail_display", "candidate_mail_later"])
-    expect(result.queued[0]).toEqual(expect.objectContaining({
-      mailboxRole: "delegated-human-mailbox",
-      compartmentKind: "delegated",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    }))
-    expect(result.queued[1]).toEqual(expect.objectContaining({
-      mailboxRole: "agent-native-mailbox",
-      compartmentKind: "native",
-      ownerEmail: null,
-      source: null,
-    }))
+    expect(result.queued[0]).toEqual(expect.objectContaining({ senderDisplay: "Travel Desk", recipient: "slugger@ouro.bot" }))
+    expect(result.queued[1]).toEqual(expect.objectContaining({ senderDisplay: "Later Sender" }))
     expect(result.state.notifiedCandidateIds).toEqual(["candidate_mail_display", "candidate_mail_later"])
     const bodies = pendingBodies(pendingDir).join("\n\n")
     expect(bodies).toContain("sender: Travel Desk <travel@example.com>")
-    expect(bodies).toContain("delegated owner: owner@example.test")
-    expect(bodies).toContain("source: hey")
+    expect(bodies).not.toContain("delegated")
   })
 })

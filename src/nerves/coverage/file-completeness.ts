@@ -71,7 +71,6 @@ const DISPATCH_EXEMPT_PATTERNS = [
   // A session's file path from its coordinates; each caller owns its observability.
   "heart/session-path",
   "arc/json-store",
-  "heart/mail-import-discovery",
   "repertoire/api-client",
   "repertoire/github-client",
   // The suffix that ends a tool's coded error; each tool module that uses it owns its own observability.

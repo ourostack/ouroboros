@@ -6,25 +6,9 @@ import { provisionMailboxRegistry } from "../../mailroom/core"
 import { FileMailroomStore, ingestRawMailToStore, type MailroomStore } from "../../mailroom/file-store"
 import { cacheRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from "../../heart/runtime-credentials"
 import { resetIdentity } from "../../heart/identity"
-import { scanMailImportDiscoveryAttention, startMailSenseApp, type MailKeyCoverage, type MailSenseApp } from "../../senses/mail"
+import { startMailSenseApp, type MailKeyCoverage, type MailSenseApp } from "../../senses/mail"
 import type { MailroomRegistry } from "../../mailroom/core"
 import * as nervesRuntime from "../../nerves/runtime"
-
-const mockRequestInnerWake = vi.fn(async () => null)
-const mockRequestPrivateWake = vi.fn(async () => null)
-
-vi.mock("../../heart/daemon/socket-client", () => ({
-  requestInnerWake: (...args: any[]) => mockRequestInnerWake(...args),
-  requestPrivateWake: (...args: any[]) => mockRequestPrivateWake(...args),
-}))
-
-vi.mock("../../heart/identity", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../heart/identity")>()
-  return {
-    ...actual,
-    getRepoRoot: () => path.join(process.env.HOME ?? os.homedir(), "repo"),
-  }
-})
 
 const tempRoots: string[] = []
 const originalHome = process.env.HOME
@@ -56,32 +40,11 @@ afterEach(() => {
   else process.env.HOME = originalHome
   resetIdentity()
   resetRuntimeCredentialConfigCache()
-  mockRequestInnerWake.mockReset()
-  mockRequestPrivateWake.mockReset()
   vi.restoreAllMocks()
   for (const dir of tempRoots.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
-
-function expectMailImportDiscoveryPrivateWake(input: {
-  agentName?: string
-  fingerprint: string
-  candidatePaths: string[]
-}): void {
-  const agentName = input.agentName ?? "slugger"
-  expect(mockRequestPrivateWake).toHaveBeenCalledWith(agentName, undefined, {
-    reason: "mail import discovery private attention",
-    triggerSource: "mail-import-discovery",
-    budgetClass: "interactive",
-    idempotencyKey: `mail-import-discovery:${agentName}:${input.fingerprint}`,
-    originRefs: [
-      { kind: "mail-import-discovery", id: input.fingerprint },
-      ...input.candidatePaths.map((candidatePath) => ({ kind: "mail-import-candidate", id: candidatePath })),
-    ],
-  })
-  expect(mockRequestInnerWake).not.toHaveBeenCalled()
-}
 
 describe("mail sense runtime", () => {
   it("starts ingress, scans Screener into inner pending attention, and writes runtime state", async () => {
@@ -214,353 +177,6 @@ describe("mail sense runtime", () => {
     await new Promise((resolve) => setImmediate(resolve))
     await app.stop()
     expect(close).toHaveBeenCalledTimes(2)
-  })
-
-  it("keeps the process alive when mail import discovery scanning fails", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const registryPath = path.join(agentRoot, "state", "mailroom", "registry.json")
-    fs.mkdirSync(path.dirname(registryPath), { recursive: true })
-    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-
-    vi.resetModules()
-    vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => {
-        throw "discovery boom"
-      },
-    }))
-
-    try {
-      const { startMailSenseApp: isolatedStartMailSenseApp } = await import("../../senses/mail")
-      const close = vi.fn((callback: () => void) => callback())
-      const fakeServer = (port: number) => ({
-        address: () => ({ address: "127.0.0.1", family: "IPv4", port }),
-        close,
-      })
-      const app = await isolatedStartMailSenseApp({
-        agentName: "slugger",
-        now: () => 1_777_000_000_000,
-        refreshRuntime: async () => ({
-          ok: true,
-          itemPath: "vault:slugger:runtime/config",
-          config: {},
-          revision: "test",
-          updatedAt: new Date(0).toISOString(),
-        }),
-        resolveReader: () => ({
-          ok: true,
-          agentName: "slugger",
-          config: {
-            mailboxAddress: "slugger@ouro.bot",
-            registryPath,
-            privateKeys: { key: "secret" },
-          },
-          store: {
-            listScreenerCandidates: async () => [],
-          } as unknown as MailroomStore,
-          storeKind: "file",
-          storeLabel: "fake",
-        }),
-        startIngress: () => ({
-          smtp: fakeServer(2525),
-          health: fakeServer(8080),
-        }) as never,
-        setIntervalFn: () => "timer",
-        clearIntervalFn: vi.fn(),
-      })
-
-      expect(readJson<{ status: string; lastQueuedCount: number }>(app.runtimeStatePath)).toEqual(expect.objectContaining({
-        status: "running",
-        lastQueuedCount: 0,
-      }))
-
-      await app.stop()
-      expect(close).toHaveBeenCalledTimes(2)
-    } finally {
-      vi.doUnmock("../../heart/mail-import-discovery")
-      vi.resetModules()
-    }
-  })
-
-  it("uses default import-discovery paths and repairs malformed saved timestamps", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const repoRoot = path.join(homeRoot, "repo")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    const statePath = path.join(agentRoot, "state", "senses", "mail", "import-discovery.json")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.mkdirSync(path.dirname(statePath), { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    fs.writeFileSync(statePath, `${JSON.stringify({
-      schemaVersion: 1,
-      lastNotifiedFingerprint: "older-fingerprint",
-      updatedAt: 42,
-    }, null, 2)}\n`, "utf-8")
-
-    const result = await scanMailImportDiscoveryAttention({ agentName: "slugger" })
-
-    expect(result.queued).toBe(true)
-    expect(result.candidatePaths).toEqual([mboxPath])
-    expect(pendingBodies(agentRoot)[0]).toContain(mboxPath)
-    expect(pendingBodies(agentRoot)[0]).toContain("browser sandbox (.playwright-mcp)")
-    expect(readJson<{ lastNotifiedFingerprint: string; updatedAt: string }>(statePath)).toEqual(expect.objectContaining({
-      lastNotifiedFingerprint: expect.stringContaining(mboxPath),
-      updatedAt: expect.any(String),
-    }))
-  })
-
-  it("renders legacy import-ready candidates when descriptor metadata is absent", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const legacyMboxPath = path.join(homeRoot, "legacy", "HEY-emails-owner-example-test.mbox")
-
-    vi.resetModules()
-    vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => [{
-        schemaVersion: 1,
-        id: "op_mail_import_discovered_legacy",
-        agentName: "slugger",
-        kind: "mail.import-discovered",
-        title: "mail import ready",
-        status: "pending",
-        summary: "legacy archive discovered",
-        createdAt: "2026-04-24T18:00:00.000Z",
-        updatedAt: "2026-04-24T18:00:00.000Z",
-        spec: {
-          fingerprint: `legacy:${legacyMboxPath}`,
-          candidatePaths: [legacyMboxPath],
-        },
-      }],
-    }))
-
-    try {
-      const { scanMailImportDiscoveryAttention: isolatedScanMailImportDiscoveryAttention } = await import("../../senses/mail")
-      const result = await isolatedScanMailImportDiscoveryAttention({
-        agentName: "slugger",
-        now: () => 1_777_000_000_000,
-      })
-
-      expect(result).toEqual({
-        queued: true,
-        fingerprint: `legacy:${legacyMboxPath}`,
-        candidatePaths: [legacyMboxPath],
-      })
-      expect(pendingBodies(agentRoot)[0]).toContain(`- ${legacyMboxPath}`)
-      expect(pendingBodies(agentRoot)[0]).not.toContain("[filesystem]")
-    } finally {
-      vi.doUnmock("../../heart/mail-import-discovery")
-      vi.resetModules()
-    }
-  })
-
-  it("normalizes partial legacy descriptor metadata for import-ready messages", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const downloadsPath = path.join(homeRoot, "Downloads", "HEY-emails-owner-example-test.mbox")
-    const filesystemPath = path.join(homeRoot, "archives", "ari-backfill.mbox")
-
-    vi.resetModules()
-    vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => [{
-        schemaVersion: 1,
-        id: "op_mail_import_discovered_descriptor_legacy",
-        agentName: "slugger",
-        kind: "mail.import-discovered",
-        title: "mail import ready",
-        status: "pending",
-        summary: "legacy descriptor archive discovered",
-        createdAt: "2026-04-24T18:05:00.000Z",
-        updatedAt: "2026-04-24T18:05:00.000Z",
-        spec: {
-          fingerprint: "legacy:descriptor",
-          candidatePaths: [downloadsPath, filesystemPath],
-          candidateDescriptors: [
-            {
-              path: 42,
-              originKind: "playwright-sandbox",
-              originLabel: "browser sandbox (.playwright-mcp)",
-            },
-            {
-              path: downloadsPath,
-              originKind: "downloads",
-              originLabel: 99,
-            },
-            {
-              path: filesystemPath,
-              originKind: { nested: true },
-              originLabel: null,
-            },
-          ],
-        },
-      }],
-    }))
-
-    try {
-      const { scanMailImportDiscoveryAttention: isolatedScanMailImportDiscoveryAttention } = await import("../../senses/mail")
-      await isolatedScanMailImportDiscoveryAttention({
-        agentName: "slugger",
-        now: () => 1_777_000_000_000,
-      })
-
-      const pending = pendingBodies(agentRoot)[0]
-      expect(pending).toContain(`- [downloads] ${downloadsPath}`)
-      expect(pending).toContain(`- [filesystem] ${filesystemPath}`)
-      expect(pending).not.toContain("browser sandbox (.playwright-mcp)] 42")
-    } finally {
-      vi.doUnmock("../../heart/mail-import-discovery")
-      vi.resetModules()
-    }
-  })
-
-  it("keeps discovery queueing alive when requestPrivateWake rejects", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const repoRoot = path.join(homeRoot, "repo")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    mockRequestPrivateWake.mockRejectedValueOnce(new Error("socket unavailable"))
-
-    const result = await scanMailImportDiscoveryAttention({ agentName: "slugger" })
-
-    expect(result.queued).toBe(true)
-    expect(pendingBodies(agentRoot)[0]).toContain(mboxPath)
-    expectMailImportDiscoveryPrivateWake({
-      fingerprint: result.fingerprint ?? "",
-      candidatePaths: [mboxPath],
-    })
-  })
-
-  it("keeps discovery attention queued when default policy denies private wake execution", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const repoRoot = path.join(homeRoot, "repo")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    mockRequestPrivateWake.mockResolvedValueOnce({
-      ok: true,
-      message: "private-runtime wake denied for slugger: default policy",
-      data: {
-        decision: {
-          executable: false,
-          deniedReason: "default policy",
-        },
-      },
-    })
-
-    const result = await scanMailImportDiscoveryAttention({ agentName: "slugger" })
-
-    expect(result.queued).toBe(true)
-    expect(pendingBodies(agentRoot)[0]).toContain("[Mail Import Ready]")
-    expect(pendingBodies(agentRoot)[0]).toContain(mboxPath)
-    expectMailImportDiscoveryPrivateWake({
-      fingerprint: result.fingerprint ?? "",
-      candidatePaths: [mboxPath],
-    })
-  })
-
-  it("writes import discovery attention to a custom pending dir when the daemon socket is unavailable", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const repoRoot = path.join(homeRoot, "repo")
-    const sandboxDir = path.join(repoRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    const customPendingDir = path.join(homeRoot, "custom", "pending", "mail-import")
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    mockRequestPrivateWake.mockResolvedValueOnce(null)
-
-    const result = await scanMailImportDiscoveryAttention({
-      agentName: "slugger",
-      pendingDir: customPendingDir,
-    })
-
-    expect(result.queued).toBe(true)
-    expect(pendingBodiesFromDir(customPendingDir)[0]).toContain("[Mail Import Ready]")
-    expect(pendingBodiesFromDir(customPendingDir)[0]).toContain(mboxPath)
-    expectMailImportDiscoveryPrivateWake({
-      fingerprint: result.fingerprint ?? "",
-      candidatePaths: [mboxPath],
-    })
-  })
-
-  it("keeps the process alive when mail import discovery scanning throws an Error instance", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const registryPath = path.join(agentRoot, "state", "mailroom", "registry.json")
-    fs.mkdirSync(path.dirname(registryPath), { recursive: true })
-    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-
-    vi.resetModules()
-    vi.doMock("../../heart/mail-import-discovery", () => ({
-      listAmbientMailImportOperations: () => {
-        throw new Error("discovery boom")
-      },
-    }))
-
-    try {
-      const { startMailSenseApp: isolatedStartMailSenseApp } = await import("../../senses/mail")
-      const close = vi.fn((callback: () => void) => callback())
-      const fakeServer = (port: number) => ({
-        address: () => ({ address: "127.0.0.1", family: "IPv4", port }),
-        close,
-      })
-      const app = await isolatedStartMailSenseApp({
-        agentName: "slugger",
-        now: () => 1_777_000_000_000,
-        refreshRuntime: async () => ({
-          ok: true,
-          itemPath: "vault:slugger:runtime/config",
-          config: {},
-          revision: "test",
-          updatedAt: new Date(0).toISOString(),
-        }),
-        resolveReader: () => ({
-          ok: true,
-          agentName: "slugger",
-          config: {
-            mailboxAddress: "slugger@ouro.bot",
-            registryPath,
-            privateKeys: { key: "secret" },
-          },
-          store: {
-            listScreenerCandidates: async () => [],
-          } as unknown as MailroomStore,
-          storeKind: "file",
-          storeLabel: "fake",
-        }),
-        startIngress: () => ({
-          smtp: fakeServer(2525),
-          health: fakeServer(8080),
-        }) as never,
-        setIntervalFn: () => "timer",
-        clearIntervalFn: vi.fn(),
-      })
-
-      expect(readJson<{ status: string; lastQueuedCount: number }>(app.runtimeStatePath)).toEqual(expect.objectContaining({
-        status: "running",
-        lastQueuedCount: 0,
-      }))
-
-      await app.stop()
-      expect(close).toHaveBeenCalledTimes(2)
-    } finally {
-      vi.doUnmock("../../heart/mail-import-discovery")
-      vi.resetModules()
-    }
   })
 
   it("fails fast when runtime mail config is unavailable or missing registryPath", async () => {
@@ -839,83 +455,6 @@ describe("mail sense runtime", () => {
     expect(close).toHaveBeenCalledTimes(2)
   })
 
-  it("queues and requests private attention once when a fresh worktree-local MBOX archive appears", async () => {
-    const homeRoot = tempDir()
-    process.env.HOME = homeRoot
-    const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
-    const registryPath = path.join(agentRoot, "state", "mailroom", "registry.json")
-    const sandboxDir = path.join(homeRoot, ".playwright-mcp")
-    const mboxPath = path.join(sandboxDir, "HEY-emails-owner-example-test.mbox")
-    fs.mkdirSync(path.dirname(registryPath), { recursive: true })
-    fs.mkdirSync(sandboxDir, { recursive: true })
-    fs.writeFileSync(mboxPath, "From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n", "utf-8")
-    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
-    fs.writeFileSync(registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf-8")
-    let intervalCallback: (() => void) | undefined
-    const close = vi.fn((callback: () => void) => callback())
-    const fakeServer = (port: number) => ({
-      address: () => ({ address: "127.0.0.1", family: "IPv4", port }),
-      close,
-    })
-    const store = {
-      listScreenerCandidates: vi.fn(async () => []),
-    } as unknown as MailroomStore
-
-    const app = await startMailSenseApp({
-      agentName: "slugger",
-      now: () => 1_777_000_000_000,
-      refreshRuntime: async () => ({
-        ok: true,
-        itemPath: "vault:slugger:runtime/config",
-        config: {},
-        revision: "test",
-        updatedAt: new Date(0).toISOString(),
-      }),
-      resolveReader: () => ({
-        ok: true,
-        agentName: "slugger",
-        config: {
-          mailboxAddress: "slugger@ouro.bot",
-          registryPath,
-          privateKeys: { key: "secret" },
-          attentionIntervalMs: 5_000,
-        },
-        store,
-        storeKind: "file",
-        storeLabel: "timer",
-      }),
-      startIngress: () => ({
-        smtp: fakeServer(2525),
-        health: fakeServer(8080),
-      }) as never,
-      setIntervalFn: (callback) => {
-        intervalCallback = callback
-        return "timer"
-      },
-      clearIntervalFn: vi.fn(),
-    })
-
-    const expectedFingerprint = `${mboxPath}:${fs.statSync(mboxPath).mtimeMs}`
-    expectMailImportDiscoveryPrivateWake({
-      fingerprint: expectedFingerprint,
-      candidatePaths: [mboxPath],
-    })
-    const firstPassBodies = pendingBodies(agentRoot)
-    expect(firstPassBodies).toHaveLength(1)
-    expect(firstPassBodies[0]).toContain("[Mail Import Ready]")
-    expect(firstPassBodies[0]).toContain(mboxPath)
-
-    intervalCallback?.()
-    await new Promise((resolve) => setImmediate(resolve))
-
-    expect(mockRequestPrivateWake).toHaveBeenCalledTimes(1)
-    expect(mockRequestInnerWake).not.toHaveBeenCalled()
-    expect(pendingBodies(agentRoot)).toHaveLength(1)
-
-    await app.stop()
-    expect(close).toHaveBeenCalledTimes(2)
-  })
-
   it("accepts listening server wrappers and address objects without numeric ports", async () => {
     const homeRoot = tempDir()
     process.env.HOME = homeRoot
@@ -985,7 +524,6 @@ describe("mail sense runtime", () => {
 
 function registryFixture(input: {
   mailboxes?: Array<{ agentId: string; keyId: string }>
-  sourceGrants?: Array<{ agentId: string; keyId: string; enabled?: boolean }>
 }): MailroomRegistry {
   return {
     schemaVersion: 1,
@@ -997,17 +535,6 @@ function registryFixture(input: {
       keyId: entry.keyId,
       publicKeyPem: "-----BEGIN PUBLIC KEY-----\n",
       defaultPlacement: "screener",
-    })),
-    sourceGrants: (input.sourceGrants ?? []).map((entry, index) => ({
-      grantId: `grant_${index}`,
-      agentId: entry.agentId,
-      ownerEmail: "owner@example.test",
-      source: "hey",
-      aliasAddress: `${entry.agentId.toLowerCase()}-hey@ouro.bot`,
-      keyId: entry.keyId,
-      publicKeyPem: "-----BEGIN PUBLIC KEY-----\n",
-      defaultPlacement: "screener",
-      enabled: entry.enabled ?? true,
     })),
   }
 }
@@ -1074,8 +601,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger-hey_4c628d031cbe560c" }],
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }, { agentId: "slugger", keyId: "mail_slugger-hey_4c628d031cbe560c" }],
       }),
     })
 
@@ -1102,8 +628,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }, { agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
       }),
     })
 
@@ -1141,7 +666,8 @@ describe("mail sense key coverage", () => {
     process.env.HOME = tempDir()
     const app = await startHostedMailSense({
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
+        mailboxes: [
+          { agentId: "slugger", keyId: "mail_slugger_native" }],
       }),
     })
 
@@ -1200,8 +726,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" },
           { agentId: "slugger", keyId: "mail_slugger-hey_blank" },
           { agentId: "slugger", keyId: "mail_slugger-hey_nonstring" },
         ],
@@ -1226,8 +751,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "" }],
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }, { agentId: "slugger", keyId: "" }],
       }),
     })
 
@@ -1271,8 +795,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "otheragent", keyId: "mail_otheragent_native" }],
-        sourceGrants: [{ agentId: "otheragent", keyId: "mail_otheragent-hey_deadbeef" }],
+        mailboxes: [{ agentId: "otheragent", keyId: "mail_otheragent_native" }, { agentId: "otheragent", keyId: "mail_otheragent-hey_deadbeef" }],
       }),
     })
 
@@ -1300,8 +823,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "Slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "SLUGGER", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
+        mailboxes: [{ agentId: "Slugger", keyId: "mail_slugger_native" }, { agentId: "SLUGGER", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
       }),
     })
 
@@ -1309,30 +831,6 @@ describe("mail sense key coverage", () => {
       status: "absent",
       declaredKeyIds: ["mail_slugger_native", "mail_slugger-hey_6e7b4bfa34c0b826"],
       absentKeyIds: ["mail_slugger-hey_6e7b4bfa34c0b826"],
-    }))
-
-    await app.stop()
-  })
-
-  it("ignores disabled source grants, whose alias the ingress already refuses", async () => {
-    process.env.HOME = tempDir()
-    const app = await startHostedMailSense({
-      vaultConfig: {
-        mailroom: {
-          mailboxAddress: "slugger@ouro.bot",
-          privateKeys: { mail_slugger_native: "PRIVATE" },
-        },
-      },
-      readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger-hey_retired", enabled: false }],
-      }),
-    })
-
-    expect(readCoverage(app)).toEqual(expect.objectContaining({
-      status: "covered",
-      declaredKeyIds: ["mail_slugger_native"],
-      absentKeyIds: [],
     }))
 
     await app.stop()
@@ -1390,8 +888,7 @@ describe("mail sense key coverage", () => {
         },
       },
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }, { agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
       }),
     })
 
@@ -1501,8 +998,7 @@ describe("mail sense key coverage", () => {
         storeLabel: "https://stourotest.blob.core.windows.net/mailroom",
       }),
       readRegistry: async () => registryFixture({
-        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }],
-        sourceGrants: [{ agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
+        mailboxes: [{ agentId: "slugger", keyId: "mail_slugger_native" }, { agentId: "slugger", keyId: "mail_slugger-hey_6e7b4bfa34c0b826" }],
       }),
       startIngress: vi.fn(),
       setIntervalFn: (callback) => {

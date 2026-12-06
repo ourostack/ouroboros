@@ -344,14 +344,6 @@ describe("getCommandHelp()", () => {
     expect(getCommandHelp("a2a serve")).toContain("ouro a2a serve [--agent <name>]")
   })
 
-  it("returns focused help for mail import-mbox", () => {
-    const result = getCommandHelp("mail import-mbox")
-
-    expect(result).not.toBeNull()
-    expect(result).toContain("ouro mail import-mbox (--file <path>|--discover)")
-    expect(result).toContain("--owner-email <email>")
-  })
-
   it("returns focused help for foreground hosted mail cache convergence", () => {
     const result = getCommandHelp("mail sync-cache")
     expect(result).toContain("ouro mail sync-cache [--agent <name>]")

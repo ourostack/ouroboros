@@ -117,9 +117,7 @@ function authenticationFailed(authentication?: MailAuthenticationSummary): boole
 
 function scopeMatches(policy: MailSenderPolicyRecord, resolved: ResolvedMailAddress): boolean {
   if (policy.scope === "all") return true
-  if (policy.scope === resolved.compartmentKind) return true
-  if (policy.scope.startsWith("source:")) return resolved.source?.toLowerCase() === policy.scope.slice("source:".length)
-  return false
+  return policy.scope === resolved.compartmentKind
 }
 
 function policyMatches(policy: MailSenderPolicyRecord, resolved: ResolvedMailAddress, sender: string | null): boolean {
@@ -127,7 +125,6 @@ function policyMatches(policy: MailSenderPolicyRecord, resolved: ResolvedMailAdd
   const match = normalizeMatch(policy.match)
   if (match.kind === "email") return sender === match.value
   if (match.kind === "domain") return senderDomain(sender) === match.value
-  if (match.kind === "source") return resolved.source?.toLowerCase() === match.value
   return false
 }
 
@@ -199,11 +196,9 @@ export function classifyResolvedMailPlacement(input: ClassifyResolvedMailPlaceme
   const classification: MailClassification = {
     placement,
     candidate: placement === "screener",
-    trustReason: input.resolved.compartmentKind === "delegated"
-      ? `delegated source grant ${input.resolved.source ?? input.resolved.compartmentId}`
-      : placement === "imbox"
-        ? "screened-in native agent mailbox"
-        : "native agent mailbox default screener",
+    trustReason: placement === "imbox"
+      ? "screened-in native agent mailbox"
+      : "native agent mailbox default screener",
     ...(input.authentication ? { authentication: input.authentication } : {}),
   }
   emitNervesEvent({

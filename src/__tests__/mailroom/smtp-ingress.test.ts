@@ -98,11 +98,7 @@ describe("mailroom smtp ingress", () => {
 
   it("rejects unknown recipients during RCPT TO and stores accepted messages", async () => {
     const rootDir = tempDir()
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const store = new FileMailroomStore({ rootDir })
     const server = createMailroomSmtpServer({ registry, store })
     const port = await listen(server)
@@ -118,9 +114,9 @@ describe("mailroom smtp ingress", () => {
     const accepted = await smtpSession(port, [
       "HELO localhost\r\n",
       "MAIL FROM:<owner@example.test>\r\n",
-      "RCPT TO:<test.example.owner.slugger@ouro.bot>\r\n",
+      "RCPT TO:<slugger@ouro.bot>\r\n",
       "DATA\r\n",
-      "From: Ari <owner@example.test>\r\nTo: test.example.owner.slugger@ouro.bot\r\nSubject: SMTP proof\r\n\r\nHello Slugger.\r\n.\r\n",
+      "From: Ari <owner@example.test>\r\nTo: slugger@ouro.bot\r\nSubject: SMTP proof\r\n\r\nHello Slugger.\r\n.\r\n",
       "QUIT\r\n",
     ])
     expect(accepted).toContain("250")
@@ -129,9 +125,9 @@ describe("mailroom smtp ingress", () => {
     const nullSender = await smtpSession(port, [
       "HELO localhost\r\n",
       "MAIL FROM:<>\r\n",
-      "RCPT TO:<test.example.owner.slugger@ouro.bot>\r\n",
+      "RCPT TO:<slugger@ouro.bot>\r\n",
       "DATA\r\n",
-      "From: Mailer Daemon <postmaster@example.com>\r\nTo: test.example.owner.slugger@ouro.bot\r\nSubject: Null sender\r\n\r\nDelivery status.\r\n.\r\n",
+      "From: Mailer Daemon <postmaster@example.com>\r\nTo: slugger@ouro.bot\r\nSubject: Null sender\r\n\r\nDelivery status.\r\n.\r\n",
       "QUIT\r\n",
     ])
     expect(nullSender).toContain("250")
@@ -158,11 +154,7 @@ describe("mailroom smtp ingress", () => {
   })
 
   it("surfaces data handling failures", async () => {
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const server = createMailroomSmtpServer({
       registry,
       store: new FileMailroomStore({ rootDir: tempDir() }),
@@ -172,7 +164,7 @@ describe("mailroom smtp ingress", () => {
     const transcript = await smtpSession(port, [
       "HELO localhost\r\n",
       "MAIL FROM:<owner@example.test>\r\n",
-      "RCPT TO:<test.example.owner.slugger@ouro.bot>\r\n",
+      "RCPT TO:<slugger@ouro.bot>\r\n",
       "DATA\r\n",
       "From: Ari <owner@example.test>\r\n\r\nToo large.\r\n.\r\n",
       "QUIT\r\n",
@@ -182,11 +174,7 @@ describe("mailroom smtp ingress", () => {
   })
 
   it("wraps non-Error store failures from SMTP DATA handling", async () => {
-    const { registry } = provisionMailboxRegistry({
-      agentId: "slugger",
-      ownerEmail: "owner@example.test",
-      source: "hey",
-    })
+    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
     const throwingStore = {
       async putRawMessage() {
         throw "string failure"
@@ -212,7 +200,7 @@ describe("mailroom smtp ingress", () => {
     const transcript = await smtpSession(port, [
       "HELO localhost\r\n",
       "MAIL FROM:<owner@example.test>\r\n",
-      "RCPT TO:<test.example.owner.slugger@ouro.bot>\r\n",
+      "RCPT TO:<slugger@ouro.bot>\r\n",
       "DATA\r\n",
       "From: Ari <owner@example.test>\r\n\r\nStore fails.\r\n.\r\n",
       "QUIT\r\n",
