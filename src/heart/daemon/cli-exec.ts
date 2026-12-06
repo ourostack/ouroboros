@@ -5615,7 +5615,6 @@ async function launchBackgroundMailCommand(
   args: string[],
   title: string,
   queuedSummary: string,
-  spec?: Record<string, unknown>,
 ): Promise<string> {
   const spawnBackgroundCli = deps.spawnBackgroundCli
   if (!spawnBackgroundCli) {
@@ -5631,7 +5630,6 @@ async function launchBackgroundMailCommand(
     title,
     summary: queuedSummary,
     createdAt: cliNowIso(deps),
-    ...(spec ? { spec } : {}),
   })
   try {
     await spawnBackgroundCli([process.argv[1]!, ...args, "--foreground", "--operation-id", operationId])
@@ -5650,7 +5648,6 @@ async function launchBackgroundMailCommand(
   const message = [
     `Started background ${title} for ${command.agent}`,
     `operation: ${operationId}`,
-    ...(spec ? Object.entries(spec).map(([key, value]) => `${key}: ${String(value)}`) : []),
     `${command.agent} will be woken on failure or completion.`,
     "Use query_active_work only when a live status check is actually needed.",
   ].join("\n")

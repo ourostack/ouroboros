@@ -111,6 +111,15 @@ describe("mailroom policy", () => {
       }),
       buildSenderPolicy({
         agentId: "slugger",
+        scope: "native",
+        match: { kind: "domain", value: "suspect.example" },
+        action: "quarantine",
+        actor: familyActor,
+        reason: "hold this domain for review",
+        now: new Date("2026-04-21T15:01:30.000Z"),
+      }),
+      buildSenderPolicy({
+        agentId: "slugger",
         scope: "all",
         match: { kind: "thread", value: "thread_1" },
         action: "allow",
@@ -148,6 +157,16 @@ describe("mailroom policy", () => {
       placement: "discarded",
       candidate: false,
       trustReason: "sender policy discard domain spam.example",
+    }))
+
+    expect(classifyMailPlacement({
+      registry,
+      recipient: "slugger@ouro.bot",
+      sender: "odd@suspect.example",
+    })).toEqual(expect.objectContaining({
+      placement: "quarantine",
+      candidate: false,
+      trustReason: "sender policy quarantine domain suspect.example",
     }))
 
     expect(classifyMailPlacement({

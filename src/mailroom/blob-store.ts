@@ -525,12 +525,7 @@ export class AzureBlobMailroomStore implements MailroomStore {
     try {
       for await (const item of this.container.listBlobsFlat({ prefix, abortSignal: operationTimeout.signal })) {
         totalNameCount += 1
-        let parsed: MailMessageIndexRecord | null = null
-        try {
-          parsed = parseMessageIndexBlobName(item.name)
-        } catch {
-          parsed = null
-        }
+        const parsed = parseMessageIndexBlobName(item.name)
         if (!parsed) {
           parseFailureCount += 1
           continue
