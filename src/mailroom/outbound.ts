@@ -244,7 +244,7 @@ function ensureRecipients(to: string[]): void {
 export function resolveOutboundTransport(config: unknown): MailOutboundTransport {
   const outbound = isRecord(config) && isRecord(config.outbound) ? config.outbound : null
   if (!outbound) {
-    throw new Error("outbound mail transport is not configured; human-required: set mailroom.outbound before confirmed sends")
+    throw new Error("outbound mail transport is not configured: set mailroom.outbound.transport, .endpoint, .senderAddress and .credentialItem with `ouro vault config set`, then restart the agent")
   }
   const transport = textField(outbound, "transport")
   if (transport === "local-sink") {
@@ -269,7 +269,7 @@ export function resolveOutboundTransport(config: unknown): MailOutboundTransport
       ...(fields ? { credentialFields: fields } : {}),
     }
   }
-  throw new Error("outbound mail transport is not configured; human-required: choose local-sink or azure-communication-services")
+  throw new Error("outbound mail transport is not configured: mailroom.outbound.transport must be local-sink or azure-communication-services")
 }
 
 export async function createMailDraft(input: CreateMailDraftInput): Promise<MailOutboundRecord> {

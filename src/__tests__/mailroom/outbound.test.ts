@@ -142,8 +142,9 @@ describe("mail outbound confirmed send", () => {
     })).rejects.toThrow("Autonomous mail sending requires an enabled native-agent policy")
   })
 
-  it("surfaces missing outbound transport as human-required setup", () => {
+  it("says how to set up a missing outbound transport", () => {
     expect(() => resolveOutboundTransport({})).toThrow("outbound mail transport is not configured")
+    expect(() => resolveOutboundTransport({})).toThrow("with `ouro vault config set`, then restart the agent")
     expect(() => resolveOutboundTransport({ outbound: { transport: "local-sink" } }))
       .toThrow("missing sinkPath")
     expect(() => resolveOutboundTransport({ outbound: { transport: "azure-communication-services" } }))
@@ -170,7 +171,7 @@ describe("mail outbound confirmed send", () => {
       endpoint: "https://mail.communication.azure.com",
     })
     expect(() => resolveOutboundTransport({ outbound: { transport: "smtp" } }))
-      .toThrow("choose local-sink or azure-communication-services")
+      .toThrow("must be local-sink or azure-communication-services")
   })
 
   it("keeps ACS credentials as explicit vault item bindings without parsing notes", () => {

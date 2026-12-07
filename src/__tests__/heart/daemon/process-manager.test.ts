@@ -253,6 +253,41 @@ describe("daemon process manager", () => {
     })
   })
 
+  it("rereads the vault on restart, so the new worker gets config written since the daemon started", async () => {
+    const first = new MockChild()
+    const second = new MockChild()
+    spawn.mockReturnValueOnce(first).mockReturnValueOnce(second)
+    now.mockReturnValue(1_000)
+    let cached: Record<string, unknown> = { mailroom: { mailboxAddress: "slugger@ouro.bot" } }
+    const refreshRuntimeCredentials = vi.fn(async () => {
+      cached = { mailroom: { mailboxAddress: "slugger@ouro.bot", outbound: { transport: "azure-communication-services" } } }
+    })
+    const manager = new DaemonProcessManager({
+      agents: [{
+        name: "slugger",
+        entry: "heart/agent-entry.js",
+        channel: "private-runtime",
+        autoStart: true,
+        getRuntimeCredentialBootstrap: () => ({ agentName: "slugger", machineId: "machine_test", runtimeConfig: cached }),
+        refreshRuntimeCredentials,
+      }],
+      spawn,
+      now,
+      setTimeoutFn,
+      clearTimeoutFn,
+    })
+
+    await manager.startAgent("slugger")
+    expect(refreshRuntimeCredentials).not.toHaveBeenCalled()
+    await manager.restartAgent("slugger")
+
+    expect(refreshRuntimeCredentials).toHaveBeenCalledTimes(1)
+    expect(second.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: "ouro.runtimeCredentialBootstrap",
+      runtimeConfig: { mailroom: { mailboxAddress: "slugger@ouro.bot", outbound: { transport: "azure-communication-services" } } },
+    }))
+  })
+
   it("tells a managed process which credential items the vault confirmed missing", async () => {
     const child = new MockChild()
     spawn.mockReturnValue(child)

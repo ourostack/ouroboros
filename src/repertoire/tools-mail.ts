@@ -38,9 +38,11 @@ import { getCredentialStore } from "./credential-access"
 import { canonicalMailIndexRecordSnapshot, type MailIndexRecordSnapshot } from "../mailroom/blob-store"
 import { syncHostedMailSearchCache } from "../mailroom/hosted-cache-sync"
 
+/** A message a list left out: its private key is missing (keyId), or it failed to decrypt for another reason. */
 interface MailDecryptSkip {
   messageId: string
-  keyId: string
+  keyId?: string
+  reason?: string
 }
 
 interface VisibleMailDecryptResult {
@@ -123,30 +125,43 @@ function decryptVisibleMessages(messages: StoredMailMessage[], privateKeys: Reco
     try {
       decrypted.push(decryptMessages([message], privateKeys)[0]!)
     } catch (error) {
+      // One message that won't open must not hide the rest of the list; mail_body still reports its error.
       const keyId = missingPrivateMailKeyId(error)
-      if (!keyId) throw error
-      skipped.push({ messageId: message.id, keyId })
+      /* v8 ignore next -- non-Error throw branch, as in missingPrivateMailKeyId @preserve */
+      const reason = error instanceof Error ? error.message : String(error)
+      skipped.push(keyId ? { messageId: message.id, keyId } : { messageId: message.id, reason })
       emitNervesEvent({
         component: "repertoire",
         event: "repertoire.mail_decrypt_skipped",
-        message: "mail message skipped because its private key is missing",
-        meta: { messageId: message.id, keyId },
+        message: keyId ? "mail message skipped because its private key is missing" : "mail message skipped because it failed to decrypt",
+        meta: { messageId: message.id, ...(keyId ? { keyId } : { reason }) },
       })
     }
   }
   return { decrypted, skipped }
 }
 
+function skipSample(skipped: MailDecryptSkip[], detail: (entry: MailDecryptSkip) => string | undefined): string {
+  const sample = skipped.slice(0, 3).map((entry) => `${entry.messageId} (${detail(entry)})`).join(", ")
+  return `${sample}${skipped.length > 3 ? `; ${skipped.length - 3} more` : ""}`
+}
+
 function renderDecryptSkips(skipped: MailDecryptSkip[]): string {
-  if (skipped.length === 0) return ""
-  const noun = skipped.length === 1 ? "message" : "messages"
-  const sample = skipped.slice(0, 3).map((entry) => `${entry.messageId} (${entry.keyId})`).join(", ")
-  const more = skipped.length > 3 ? `; ${skipped.length - 3} more` : ""
-  return [
-    `${skipped.length} mail ${noun} could not be decrypted because this agent's vault is missing private mail key material.`,
-    `skipped: ${sample}${more}`,
-    "recovery: restore the missing private key if available; hosted key rotation can repair future mail, but rotation cannot recover mail already encrypted to a lost private key.",
-  ].join("\n")
+  const missing = skipped.filter((entry) => entry.keyId)
+  const broken = skipped.filter((entry) => !entry.keyId)
+  const noun = (count: number) => (count === 1 ? "message" : "messages")
+  const lines: string[] = []
+  if (missing.length > 0) {
+    lines.push(
+      `${missing.length} mail ${noun(missing.length)} could not be decrypted because this agent's vault is missing private mail key material.`,
+      `skipped: ${skipSample(missing, (entry) => entry.keyId)}`,
+      "recovery: restore the missing private key if available; hosted key rotation can repair future mail, but rotation cannot recover mail already encrypted to a lost private key.",
+    )
+  }
+  if (broken.length > 0) {
+    lines.push(`${broken.length} mail ${noun(broken.length)} could not be decrypted: ${skipSample(broken, (entry) => entry.reason)}. mail_body on one shows its error.`)
+  }
+  return lines.join("\n")
 }
 
 function appendDecryptSkips(body: string, skipped: MailDecryptSkip[]): string {

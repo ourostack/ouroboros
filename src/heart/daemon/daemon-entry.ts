@@ -290,6 +290,11 @@ const processManager = new DaemonProcessManager({
     channel: "private-runtime",
     autoStart: config.autoStart,
     getRuntimeCredentialBootstrap: () => privateRuntimeCredentialBootstrapFor(agent),
+    /* v8 ignore next 4 -- wiring: the refreshes keep the cached config when the vault can't be read; both are unit-tested @preserve */
+    refreshRuntimeCredentials: async () => {
+      await refreshRuntimeCredentialConfig(agent, { preserveCachedOnFailure: true }).catch(() => undefined)
+      await refreshMachineRuntimeCredentialConfig(agent, daemonMachineId, { preserveCachedOnFailure: true }).catch(() => undefined)
+    },
   })),
   existsSync: fs.existsSync,
   /* v8 ignore next 4 -- wiring: delegates to checkAgentConfig which has full unit tests @preserve */
