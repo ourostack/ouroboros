@@ -1559,8 +1559,9 @@ describe("in-place authority upgrade", () => {
       expect(chowns().filter((args) => args.startsWith("-h "))).toEqual([`-h 0:0 ${f.p(`${bundle}/state/replay`)}`].filter(() => fs.existsSync(f.p(`${bundle}/state/replay`))))
     })
 
-    it("refuses state/replay when state itself is a link to somewhere else", async () => {
+    it("refuses state/replay when state itself is a link to somewhere else", () => withPhaseReport("state link", async (mark) => {
       const f = await upgradeFixture()
+      mark("fixture")
       const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "elsewhere-"))
       fs.mkdirSync(`${elsewhere}/replay`)
       fs.writeFileSync(`${elsewhere}/replay/window.json`, "{}")
@@ -1569,10 +1570,11 @@ describe("in-place authority upgrade", () => {
       fs.symlinkSync(elsewhere, f.p(`${bundle}/state`))
       try {
         await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference })
+        mark("upgrade")
         expect(chowns().filter((args) => args.startsWith("-h "))).toEqual([])
         expect(fs.existsSync(`${elsewhere}/replay/window.json`)).toBe(true)
       } finally { fs.rmSync(elsewhere, { recursive: true, force: true }) }
-    })
+    }))
 
     it("refuses a state/replay that is a regular file", async () => {
       const f = await upgradeFixture()

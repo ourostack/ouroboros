@@ -1,0 +1,1 @@
+- The sanctuary authority root-lifecycle test that refuses a `state` symlink now writes phase marks to stderr if it runs past 4.5 s, so a future timeout names where the time went. Test-only; the 5 s budget and assertions are unchanged.
