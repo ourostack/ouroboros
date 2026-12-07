@@ -8,20 +8,33 @@
 
 import * as fs from "fs"
 import * as path from "path"
+import { randomUUID } from "crypto"
+import { writeFileAtomicSync } from "../heart/atomic-file"
+import { emitNervesEvent } from "../nerves/runtime"
+
+function reportCorruptRecord(file: string, error: unknown): void {
+  emitNervesEvent({
+    level: "error",
+    component: "engine",
+    event: "engine.arc_record_unreadable",
+    message: "an arc record could not be read; it is left in place and skipped",
+    meta: { file, error: (error as Error).message },
+  })
+}
 
 /**
- * Generate a timestamped random ID.
+ * Generate a timestamped unique ID.
  * @param prefix Optional prefix (e.g. "care", "int"). Omit for plain timestamp IDs.
  */
 export function generateTimestampId(prefix?: string): string {
   const timestamp = Date.now()
-  const random = Math.random().toString(36).slice(2, 10)
+  const random = randomUUID().replace(/-/g, "").slice(0, 12)
   return prefix ? `${prefix}-${timestamp}-${random}` : `${timestamp}-${random}`
 }
 
 /**
  * Read all JSON files from a directory, parse each, and return an array.
- * Silently skips malformed files. Returns empty array if directory is missing.
+ * Skips malformed files, reporting each one. Returns empty array if directory is missing.
  */
 export function readJsonDir<T>(dir: string): T[] {
   if (!fs.existsSync(dir)) return []
@@ -38,11 +51,11 @@ export function readJsonDir<T>(dir: string): T[] {
   const records: T[] = []
 
   for (const file of jsonFiles) {
+    const filePath = path.join(dir, file)
     try {
-      const raw = fs.readFileSync(path.join(dir, file), "utf-8")
-      records.push(JSON.parse(raw) as T)
-    } catch {
-      // Skip malformed JSON files
+      records.push(JSON.parse(fs.readFileSync(filePath, "utf-8")) as T)
+    } catch (error) {
+      reportCorruptRecord(filePath, error)
     }
   }
 
@@ -51,13 +64,20 @@ export function readJsonDir<T>(dir: string): T[] {
 
 /**
  * Read a single JSON file by ID from a directory.
- * Returns null if the file doesn't exist or is unparseable.
+ * Returns null if the file doesn't exist; an unparseable file is reported and returns null.
  */
 export function readJsonFile<T>(dir: string, id: string): T | null {
+  const filePath = path.join(dir, `${id}.json`)
+  let raw: string
   try {
-    const raw = fs.readFileSync(path.join(dir, `${id}.json`), "utf-8")
-    return JSON.parse(raw) as T
+    raw = fs.readFileSync(filePath, "utf-8")
   } catch {
+    return null
+  }
+  try {
+    return JSON.parse(raw) as T
+  } catch (error) {
+    reportCorruptRecord(filePath, error)
     return null
   }
 }
@@ -74,11 +94,9 @@ export function readJsonFileOrThrow<T>(dir: string, id: string, label: string): 
 }
 
 /**
- * Write a record to a JSON file, creating the directory if needed.
+ * Write a record to a JSON file all at once, creating the directory if needed.
  */
 export function writeJsonFile<T>(dir: string, id: string, record: T): void {
-  fs.mkdirSync(dir, { recursive: true })
-  const filePath = path.join(dir, `${id}.json`)
-  fs.writeFileSync(filePath, JSON.stringify(record, null, 2), "utf-8")
+  writeFileAtomicSync(path.join(dir, `${id}.json`), JSON.stringify(record, null, 2))
 }
 

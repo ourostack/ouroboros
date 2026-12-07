@@ -131,6 +131,12 @@ vi.mock("../../senses/pipeline", () => ({
   handleInboundTurn: (...args: any[]) => mockHandleInboundTurn(...args),
 }))
 
+const mockApplyPause = vi.fn((..._args: unknown[]) => "Paused.")
+vi.mock("../../senses/notice-guard", async () => ({
+  ...await vi.importActual<typeof import("../../senses/notice-guard")>("../../senses/notice-guard"),
+  applyPauseCommand: (...args: unknown[]) => mockApplyPause(...args),
+}))
+
 const mockStatusAnswer = vi.fn()
 vi.mock("../../senses/app-sessions/digest", () => ({ statusAnswer: (...args: any[]) => mockStatusAnswer(...args) }))
 
@@ -190,6 +196,23 @@ describe("teams status answer", () => {
     mockStatusAnswer.mockReturnValue("**Ouroboros status**")
     await send("how's it going?")
     expect(mockStatusAnswer).not.toHaveBeenCalled()
+    expect(mockHandleInboundTurn).toHaveBeenCalled()
+  })
+
+  it("honors a pause from the owner with no model turn", async () => {
+    mockResolve.mockReset().mockResolvedValue(friend("family"))
+    mockApplyPause.mockClear()
+    const stream = await send("/pause 2h")
+    expect(mockApplyPause).toHaveBeenCalledWith("/tmp/mock-agent", { kind: "pause", durationMs: 7_200_000 })
+    expect(stream.emit).toHaveBeenCalledWith("Paused.")
+    expect(mockHandleInboundTurn).not.toHaveBeenCalled()
+  })
+
+  it("leaves a pause request from anyone but family to the agent", async () => {
+    mockResolve.mockReset().mockResolvedValue(friend("friend"))
+    mockApplyPause.mockClear()
+    await send("/pause")
+    expect(mockApplyPause).not.toHaveBeenCalled()
     expect(mockHandleInboundTurn).toHaveBeenCalled()
   })
 })
