@@ -15,6 +15,7 @@ import { formatKick, formatError } from "../mind/format"
 import { sessionPath, getTeamsConfig, getTeamsChannelConfig } from "../heart/config"
 import { loadSession, deleteSession, postTurnTrim, deferPostTurnPersist } from "../mind/context"
 import { statusAnswer } from "./app-sessions/digest"
+import { applyPauseCommand, evaluateOutboundNotice, parsePauseCommand } from "./notice-guard"
 import { createCommandRegistry, registerDefaultCommands, parseSlashCommand } from "./commands"
 import { createTraceId } from "../nerves"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -1118,6 +1119,15 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
   const resolvedContext = { ...await resolver.resolve(), isGroupChat: teamsContext?.isGroupChat }
   const friendId = resolvedContext.friend.id
 
+  // Pause and resume are honored with no model turn, so they work while a provider is out of quota.
+  if (resolvedContext.friend.trustLevel === "family") {
+    const pauseCommand = parsePauseCommand(text)
+    if (pauseCommand) {
+      await stream.emit(applyPauseCommand(owner.agentRoot, pauseCommand))
+      return
+    }
+  }
+
   // The owner's "how's it going?" is answered from the status digest with no model turn.
   if (resolvedContext.friend.trustLevel === "family") {
     const status = statusAnswer(text, owner.agentRoot, Date.now())
@@ -2028,6 +2038,8 @@ export interface ProactiveTeamsSessionSendParams {
 export interface ProactiveTeamsSessionSendResult {
   delivered: boolean
   reason?: "friend_not_found" | "trust_skip" | "missing_target" | "send_error" | "internal_content_blocked"
+  /** Set with `delivered: true` when the notice guard dropped or held the send on purpose. */
+  suppressed?: "duplicate" | "backoff" | "paused"
   delivery?: {
     state: "accepted" | "not_sent" | "unknown"
     conversationId?: string
@@ -2165,6 +2177,15 @@ export async function sendProactiveTeamsMessageToSession(
     }
     return { delivered: false, reason: "internal_content_blocked" }
   }
+
+  const notice = evaluateOutboundNotice({ agentRoot: getAgentRoot(), channel: `teams:${params.friendId}`, text: params.text })
+  if (notice.action !== "send") {
+    if (notice.action === "hold") {
+      try { holdNoticeForReturn(getAgentName(), params.friendId, params.text) } catch { return { delivered: false, reason: "send_error" } }
+    }
+    return { delivered: true, suppressed: notice.action === "hold" ? "paused" : notice.reason }
+  }
+  params = { ...params, text: notice.text }
 
   let conversationId: string | undefined
   let activityAttempted = false

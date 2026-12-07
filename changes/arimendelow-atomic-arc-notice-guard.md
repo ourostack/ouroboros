@@ -1,0 +1,3 @@
+- Obligations, cares and intentions are now written atomically, so a crash mid-write can no longer truncate them; unreadable records are reported in the logs instead of silently disappearing, and new record ids use real randomness.
+- Proactive Teams notices now pass a deterministic guard: identical notices inside five minutes are dropped, repeated errors (quota, missing file, timeout) back off 5m, 15m, 1h, 6h with a single "N held back" summary, so a notice flood can no longer happen.
+- The owner can say `/pause [duration]`, "stop checking [for 2 hours]" or `/resume` in Teams and it is honored immediately without a model turn, even when the provider is out of quota; notices raised while paused are held for the next return.

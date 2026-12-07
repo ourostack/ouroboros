@@ -16,6 +16,12 @@ vi.mock("../../mind/pending", async (original) => ({
   holdNoticeForReturn: heldReturns.hold,
 }))
 
+const noticeGuard = vi.hoisted(() => ({ evaluate: vi.fn((params: { text: string }) => ({ action: "send", text: params.text })) }))
+vi.mock("../../senses/notice-guard", async (original) => ({
+  ...await original<typeof import("../../senses/notice-guard")>(),
+  evaluateOutboundNotice: noticeGuard.evaluate,
+}))
+
 const outbound = vi.hoisted(() => ({ record: vi.fn(() => "recorded"), drain: vi.fn(() => 0) }))
 vi.mock("../../mind/outbound-record", async (original) => ({
   ...await original<typeof import("../../mind/outbound-record")>(),
@@ -1077,6 +1083,7 @@ describe("sendProactiveTeamsMessageToSession", () => {
 
   it("a delivered send stays delivered when it cannot be saved into the conversation", async () => {
     const identity = await import("../../heart/identity")
+    vi.mocked(identity.getAgentRoot).mockImplementationOnce(() => "/mock/agent/root") // the notice guard reads it first
     vi.mocked(identity.getAgentRoot).mockImplementationOnce(() => { throw new Error("no agent name") })
     const store = new FileFriendStore("/mock")
     vi.mocked(store.get).mockResolvedValue(makeFriend({ trustLevel: "family" }))
@@ -1086,6 +1093,7 @@ describe("sendProactiveTeamsMessageToSession", () => {
     }, { botApi: makeBotApi(), store })).toMatchObject({ delivered: true, delivery: { state: "accepted" } })
     const { emitNervesEvent } = await import("../../nerves/runtime")
     expect(vi.mocked(emitNervesEvent)).toHaveBeenCalledWith(expect.objectContaining({ level: "warn", event: "senses.teams_proactive_record_error" }))
+    vi.mocked(identity.getAgentRoot).mockImplementationOnce(() => "/mock/agent/root")
     vi.mocked(identity.getAgentRoot).mockImplementationOnce(() => { throw "no agent name" })
     expect(await teams.sendProactiveTeamsMessageToSession({
       friendId: "friend-uuid-1", sessionKey: "shepherd", text: "Again.",
@@ -1350,5 +1358,48 @@ describe("drainAndSendPendingTeams send_error accounting", () => {
         reason: "activity exploded",
       }),
     }))
+  })
+})
+
+describe("proactive Teams send behind the notice guard", () => {
+  const friendStore = () => ({ get: vi.fn().mockResolvedValue(makeFriend()), put: vi.fn(), delete: vi.fn(), findByExternalId: vi.fn(), hasAnyFriends: vi.fn(), listAll: vi.fn() })
+  const text = "Build 41 finished and is ready for you to look at."
+
+  it.each(["duplicate", "backoff"] as const)("counts a %s notice as handled and sends nothing", async (reason) => {
+    noticeGuard.evaluate.mockReturnValueOnce({ action: "suppress", reason })
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession({ friendId: "friend-uuid-1", sessionKey: "session", text }, { botApi, createFriendStore: () => friendStore() as any })
+    expect(result).toEqual({ delivered: true, suppressed: reason })
+    expect(noticeGuard.evaluate).toHaveBeenLastCalledWith(expect.objectContaining({ channel: "teams:friend-uuid-1", text }))
+    expect(botApi._mocks.activityCreate).not.toHaveBeenCalled()
+  })
+
+  it("keeps a notice for the return summary while notices are paused", async () => {
+    heldReturns.hold.mockReset()
+    noticeGuard.evaluate.mockReturnValueOnce({ action: "hold", reason: "paused" })
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession({ friendId: "friend-uuid-1", sessionKey: "session", text }, { botApi, createFriendStore: () => friendStore() as any })
+    expect(result).toEqual({ delivered: true, suppressed: "paused" })
+    expect(heldReturns.hold).toHaveBeenCalledWith("testagent", "friend-uuid-1", text)
+    expect(botApi._mocks.activityCreate).not.toHaveBeenCalled()
+  })
+
+  it("reports a send error when a paused notice cannot be kept", async () => {
+    heldReturns.hold.mockReset().mockImplementationOnce(() => { throw new Error("disk full") })
+    noticeGuard.evaluate.mockReturnValueOnce({ action: "hold", reason: "paused" })
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession({ friendId: "friend-uuid-1", sessionKey: "session", text }, { botApi: makeBotApi(), createFriendStore: () => friendStore() as any })
+    expect(result).toEqual({ delivered: false, reason: "send_error" })
+  })
+
+  it("sends the guard's text, which carries the count of notices held back", async () => {
+    noticeGuard.evaluate.mockReturnValueOnce({ action: "send", text: `${text}\n\n(2 similar notices were held back since the last one.)` })
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession({ friendId: "friend-uuid-1", sessionKey: "session", text }, { botApi, createFriendStore: () => friendStore() as any })
+    expect(result.delivered).toBe(true)
+    expect(botApi._mocks.activityCreate).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("2 similar notices") }))
   })
 })
