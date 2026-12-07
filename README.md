@@ -332,6 +332,12 @@ See [`skills/configure-dev-tools.md`](skills/configure-dev-tools.md) for the ful
   Operator smoke flow for bootstrap, daemon, hatch, chat, and messaging.
 - [`docs/auth-and-providers.md`](docs/auth-and-providers.md)
   Locked credential, provider selection, refresh, repair, and hatch bootstrap contract.
+- [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md)
+  Accepted architecture RFC for the Ouroboros v2 multi-crate Rust engine, Sense Protocol, and cutover plan.
+- [`docs/audits/2026-12-07-harness-core-audit.md`](docs/audits/2026-12-07-harness-core-audit.md)
+  Code-verified audit of the v1 harness core and competitor capability matrix.
+- [`docs/audits/2026-12-07-owned-dependencies-audit.md`](docs/audits/2026-12-07-owned-dependencies-audit.md)
+  Audit of owned dependencies, protocol drift, and Ouro AX lockstep notes.
 
 ## A Note To Future Maintainers
 
