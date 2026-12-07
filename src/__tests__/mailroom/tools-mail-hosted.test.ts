@@ -2661,22 +2661,24 @@ describe("hosted mail tools", () => {
     expect(body).toContain("rotation cannot recover")
   })
 
-  it("rethrows hosted decrypt errors from crypto corruption (Error without keyId)", async () => {
+  it("skips a corrupt message in hosted mail_recent but still fails mail_body on it", async () => {
     process.env.HOME = tempDir()
     setAgentName("slugger")
     const { buildEncryptedStoredMailMessage, provisionMailboxRegistry, resolveMailAddress } = await import("../../mailroom/core")
-    const { registry } = provisionMailboxRegistry({ agentId: "slugger" })
+    const { registry, keys } = provisionMailboxRegistry({ agentId: "slugger" })
     const native = resolveMailAddress(registry, "slugger@ouro.bot")
     if (!native) throw new Error("expected resolved")
-    const built = await buildEncryptedStoredMailMessage({
+    const build = (subject: string) => buildEncryptedStoredMailMessage({
       resolved: native,
       envelope: { mailFrom: "remote@example.com", rcptTo: ["slugger@ouro.bot"] },
-      rawMime: Buffer.from("From: r@example.com\r\nTo: slugger@ouro.bot\r\nSubject: x\r\n\r\nbody\r\n"),
+      rawMime: Buffer.from(`From: r@example.com\r\nTo: slugger@ouro.bot\r\nSubject: ${subject}\r\n\r\nbody\r\n`),
       receivedAt: new Date("2026-04-25T18:00:00.000Z"),
     })
+    const good = (await build("Readable neighbour")).message
+    const built = await build("x")
     if (built.message.bodyForm !== "encrypted") throw new Error("expected encrypted")
-    const matchingKeyId = built.message.privateEnvelope.keyId
-    const corruptKeys = { [matchingKeyId]: "not a real PEM" }
+    // Sealed for the mailbox key but with a wrapped key that no longer opens: the OAEP failure a bad sealer produces.
+    const corrupt = { ...built.message, privateEnvelope: { ...built.message.privateEnvelope, wrappedKey: Buffer.alloc(256, 7).toString("base64") } }
 
     const recordAccess = vi.fn(async () => ({
       id: "access_x", agentId: "slugger", tool: "mail_recent", reason: "corrupt", accessedAt: "2026-04-25T19:00:00.000Z",
@@ -2685,18 +2687,21 @@ describe("hosted mail tools", () => {
       resolveMailroomReader: () => ({
         ok: true,
         agentName: "slugger",
-        config: { mailboxAddress: "slugger@ouro.bot", privateKeys: corruptKeys },
-        store: { listMessages: async () => [built.message], getMessage: async () => built.message, recordAccess },
+        config: { mailboxAddress: "slugger@ouro.bot", privateKeys: keys },
+        store: { listMessages: async () => [good, corrupt], getMessage: async () => corrupt, recordAccess },
         storeKind: "azure-blob",
         storeLabel: "https://mail.example.invalid/mailroom",
       }),
     }))
 
     const { mailToolDefinitions } = await import("../../repertoire/tools-mail")
-    await expect(mailToolDefinitions.find((definition) => definition.tool.function.name === "mail_recent")!
-      .handler({ reason: "corrupt proof" }, trustedContext())).rejects.toThrow()
+    const recent = await mailToolDefinitions.find((definition) => definition.tool.function.name === "mail_recent")!
+      .handler({ reason: "corrupt proof" }, trustedContext())
+    expect(recent).toContain("Readable neighbour")
+    expect(recent).toContain(`1 mail message could not be decrypted: ${corrupt.id}`)
+    expect(recent).not.toContain("rotation cannot recover")
     await expect(mailToolDefinitions.find((definition) => definition.tool.function.name === "mail_body")!
-      .handler({ message_id: built.message.id, reason: "corrupt body" }, trustedContext())).rejects.toThrow()
+      .handler({ message_id: corrupt.id, reason: "corrupt body" }, trustedContext())).rejects.toThrow()
   })
 
   it("renders missing-key skip warnings with plural noun and 'more' overflow when many messages are skipped", async () => {

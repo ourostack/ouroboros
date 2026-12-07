@@ -26,6 +26,9 @@ export interface DaemonManagedAgent {
   getArgs?: () => string[]
   env?: Record<string, string>
   getRuntimeCredentialBootstrap?: () => RuntimeCredentialBootstrap | null
+  /** Rereads the agent's vault config into the daemon's cache. A restart calls it, so the new worker gets what
+   *  `ouro vault config set` or `ouro connect` wrote since the daemon last read the vault. */
+  refreshRuntimeCredentials?: () => Promise<void>
 }
 
 export interface DaemonAgentSnapshot {
@@ -877,6 +880,7 @@ export class DaemonProcessManager {
       state.startInFlight = false
       state.startAttemptedAtMs = null
     }
+    await state.config.refreshRuntimeCredentials?.()
     await this.stopAgent(agent)
     await this.startAgent(agent, options)
   }
