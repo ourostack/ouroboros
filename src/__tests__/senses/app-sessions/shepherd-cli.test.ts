@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
-  resolveShepherd, SHEPHERD_BIN_ENV, SHEPHERD_INSTALL, shepherd, ShepherdFailure, ShepherdUnavailableError,
+  resetShepherdVersionCache, resolveShepherd, SHEPHERD_BIN_ENV, SHEPHERD_INSTALL, shepherd, ShepherdFailure, ShepherdUnavailableError, versionAtLeast,
 } from "../../../senses/app-sessions/shepherd-cli"
 
 const FAKE = fileURLToPath(new URL("./fake-shepherd.mjs", import.meta.url))
@@ -14,6 +14,7 @@ let dir: string
 let fake: string
 
 beforeEach(() => {
+  resetShepherdVersionCache()
   root = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-cli-"))
   dir = path.join(root, "bin")
   fs.mkdirSync(dir)
@@ -107,7 +108,7 @@ describe("running a verb", () => {
 
   it("reports a verb that exits without reading its input, and that prints nothing, as having no JSON", async () => {
     const quitter = path.join(root, "quitter")
-    fs.writeFileSync(quitter, "#!/bin/sh\nexit 0\n")
+    fs.writeFileSync(quitter, "#!/bin/sh\n[ \"$1\" = version ] && echo '{\"version\":\"0.21.8\"}'\nexit 0\n")
     fs.chmodSync(quitter, 0o755)
     await expect(shepherd(["answer", "s1"], { answer: "x".repeat(2 * 1024 * 1024) }, { env: env(quitter) })).rejects.toMatchObject({ code: "no-json" })
   })
@@ -125,5 +126,38 @@ describe("running a verb", () => {
 
   it("says Shepherd is not installed when none is found", async () => {
     await expect(shepherd(["sessions"], undefined, { env: {}, home: root })).rejects.toThrow(`Shepherd is not installed`)
+  })
+})
+
+describe("the version check", () => {
+  it("compares versions, and rejects what is not one", () => {
+    expect(versionAtLeast("0.21.8")).toBe(true)
+    expect(versionAtLeast("v0.21.0")).toBe(true)
+    expect(versionAtLeast("1.0.0")).toBe(true)
+    expect(versionAtLeast("0.20.9")).toBe(false)
+    expect(versionAtLeast("0.8.1")).toBe(false)
+    expect(versionAtLeast("garbage")).toBe(false)
+    expect(versionAtLeast("0.21.8", "x")).toBe(false)
+  })
+
+  it("refuses a Shepherd older than the minimum, with how to install a current one", async () => {
+    replies({ version: { body: { version: "0.8.1" } } })
+    await expect(shepherd(["sessions"], undefined, { env: env() })).rejects.toMatchObject({ name: "ShepherdUnavailableError", message: expect.stringContaining("Shepherd 0.8.1 is older than the 0.21.0 this needs") })
+    expect(calls()).toEqual([])
+  })
+
+  it("refuses a Shepherd that reports no version, and checks again next time", async () => {
+    replies({ version: { body: { ok: false, code: "unknown-verb", error: "no such verb" } } })
+    await expect(shepherd(["sessions"], undefined, { env: env() })).rejects.toThrow("no version reported")
+    replies({ version: { body: { version: "0.21.8" } }, sessions: { body: { sessions: [] } } })
+    await expect(shepherd(["sessions"], undefined, { env: env() })).resolves.toEqual({ sessions: [] })
+  })
+
+  it("checks a Shepherd once, not before every verb", async () => {
+    replies({ sessions: { body: { sessions: [] } } })
+    await shepherd(["sessions"], undefined, { env: env() })
+    replies({ version: { body: { version: "0.1.0" } }, sessions: { body: { sessions: [] } } })
+    await shepherd(["sessions"], undefined, { env: env() })
+    expect(calls().map(call => call.argv[0])).toEqual(["sessions", "sessions"])
   })
 })

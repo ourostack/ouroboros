@@ -14,14 +14,19 @@ import { runCommand, type RunCommand } from "./run-command"
 
 /**
  * The app-sessions perception loop. Shepherd reads the app: every minute the sense takes the app's sessions from
- * `shepherd sessions` into the agent's state for its prompt and health. Every ten seconds it reads the recent messages of
- * each session the agent watches (`shepherd messages`), and a finished reply there comes to the agent as an inbound
+ * `shepherd sessions` into the agent's state for its prompt and health. Every thirty seconds (backing off to two minutes while the watched sessions sit idle) it reads the recent messages of
+ * each watched session (`shepherd messages`) that is busy or whose row changed, and a finished reply there comes to the agent as an inbound
  * message on its private runtime, the way Shepherd's returns do, so a conversation with another session works both ways.
  */
 export const SNAPSHOT_MS = 60_000
-export const WATCH_POLL_MS = 10_000
+/** The pause between watch passes while a watched session is busy or has just changed, and while nothing is watched (that pass spawns nothing). */
+export const WATCH_POLL_MS = 30_000
+/** The longest pause: a pass that finds every watched session idle and unchanged waits twice as long as the last, up to this. */
+export const WATCH_POLL_MAX_MS = 120_000
+/** An idle, unchanged session's messages are read anyway this often, in case a reply never moved its row's time. */
+export const WATCH_FORCE_READ_MS = 5 * 60_000
 export const APP_SESSIONS_WAKE_TRIGGER = "app-sessions"
-/** The messages a watch pass reads: a session's replies between two passes, ten seconds apart, are far fewer. */
+/** The messages a watch pass reads: a session's replies between two passes are far fewer. */
 const REPLY_COUNT = 50
 const INBOUND_TTL_MS = 24 * 3_600_000
 
@@ -76,13 +81,42 @@ export function privateRuntimeDeliver(agent: string, now: () => number): Deliver
   }
 }
 
-/** Read every watched session once; deliver what they finished saying. Returns how many passes delivered to the agent. */
-export async function checkWatches(agentRoot: string, deliver: Deliver, now: number): Promise<number> {
+/**
+ * What a watch loop remembers between passes, so a pass spawns one `shepherd sessions` and reads messages only where
+ * something moved. Every shepherd run opens a connection to the app, which calls GitHub, so idle sessions cost nothing.
+ */
+export interface WatchMemory {
+  seen: Map<string, { stamp: string; state: string; readAt: number }>
+  idlePasses: number
+  /** Set by the last pass: a watched session was busy, changed, or delivered. */
+  moved: boolean
+  /** Set by the last pass: at least one session was being watched. */
+  watching: boolean
+}
+
+export const newWatchMemory = (): WatchMemory => ({ seen: new Map(), idlePasses: 0, moved: false, watching: false })
+
+/** The pause before the next watch pass. */
+export function nextWatchDelay(memory: WatchMemory): number {
+  if (!memory.watching || memory.moved) {
+    memory.idlePasses = 0
+    return WATCH_POLL_MS
+  }
+  memory.idlePasses += 1
+  return Math.min(WATCH_POLL_MAX_MS, WATCH_POLL_MS * 2 ** memory.idlePasses)
+}
+
+/**
+ * Read the watched sessions; deliver what they finished saying. Returns how many passes delivered to the agent. With a
+ * `memory`, a session that is idle, unrenamed and unchanged since its last read is skipped.
+ */
+export async function checkWatches(agentRoot: string, deliver: Deliver, now: number, memory?: WatchMemory): Promise<number> {
   const afters: Record<string, string> = {}
   const observations: Record<string, { name?: string }> = {}
   let sidebar: Map<string, AppSessionRow> | null = null
   // Every shepherd run opens a connection to the app, which calls GitHub; with nothing watched there is nothing to read.
   const active = Object.entries(readWatches(agentRoot)).filter(([, entry]) => entry.until > now)
+  if (memory) { memory.moved = false; memory.watching = active.length > 0 }
   if (active.length === 0) {
     updateWatches(agentRoot, {}, now)
     return 0
@@ -95,9 +129,21 @@ export async function checkWatches(agentRoot: string, deliver: Deliver, now: num
   let delivered = 0
   for (const [id, entry] of active) {
     try {
-      const { after, replies } = await newReplies(id, entry)
       const current = sidebar?.get(id)
       const renamed = current && entry.name && current.name !== entry.name
+      const stamp = `${current?.updatedAt ?? ""}|${current?.lastActivity ?? ""}`
+      const prior = memory?.seen.get(id)
+      if (memory && current && current.state !== "idle") memory.moved = true
+      if (memory && current && prior && !renamed && current.state === "idle" && prior.state === "idle" && prior.stamp === stamp && now - prior.readAt < WATCH_FORCE_READ_MS) {
+        afters[id] = entry.after
+        observations[id] = { name: current.name }
+        continue
+      }
+      const { after, replies } = await newReplies(id, entry)
+      if (memory) {
+        memory.seen.set(id, { stamp, state: current?.state ?? "unknown", readAt: now })
+        if (!prior || prior.stamp !== stamp || replies.length > 0) memory.moved = true
+      }
       if (replies.length > 0 || renamed) {
         const identity = current
           ? `Observed at ${new Date(now).toISOString()}: current name ${JSON.stringify(current.name)}, state ${current.state}.${renamed ? ` Renamed from ${JSON.stringify(entry.name)}; prior work attribution may be stale, re-read the conversation.` : ""}`
@@ -173,6 +219,7 @@ export function startAppSessionsSense(options: AppSessionsSenseOptions): { stop:
   let stopped = false
   let cancelSnapshot: () => void
   let cancelWatch: (() => void) | null = null
+  const memory = newWatchMemory()
   let inFlight: Promise<unknown> = Promise.resolve()
   let waitingPoll: Promise<unknown> = Promise.resolve()
   const notifyOwner = options.notifyOwner ?? ownerNotifier(options.agentName, agentRoot)
@@ -188,10 +235,10 @@ export function startAppSessionsSense(options: AppSessionsSenseOptions): { stop:
   }
   const watchTick = (): void => {
     if (stopped) return
-    inFlight = checkWatches(agentRoot, deliver, now()).catch((error: Error) => {
+    inFlight = checkWatches(agentRoot, deliver, now(), memory).catch((error: Error) => {
       emitNervesEvent({ level: "warn", component: "senses", event: "senses.app_sessions_watch_error", message: "could not check the watched Copilot app sessions", meta: { error: error.message } })
     }).finally(() => {
-      if (!stopped) cancelWatch = schedule(watchTick, WATCH_POLL_MS)
+      if (!stopped) cancelWatch = schedule(watchTick, nextWatchDelay(memory))
     })
   }
   const digestTick = (): void => {

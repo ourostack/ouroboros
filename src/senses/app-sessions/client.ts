@@ -129,13 +129,24 @@ const housesitterMissing = (): { installed: false; message: string } => ({
   message: `Housesitter is not on this Mac, so the app was not restarted. Clone https://github.com/ourostack/housesitter to ~/code/housesitter, put \`housesitter\` on PATH, or set ${HOUSESITTER_ENV} to its bin/housesitter.mjs.`,
 })
 
+/** Stdout as one JSON object, else its last line that is one; Housesitter may print progress lines before its answer. */
+function lastJsonObject(stdout: string): Record<string, unknown> | null {
+  const text = stdout.trim()
+  for (const line of [text, ...text.split("\n").reverse()]) {
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch { /* not JSON: keep looking up the output */ }
+  }
+  return null
+}
+
 async function runHousesitter(args: string[], options: AppSessionsOptions): Promise<HousesitterResult<{ output: Record<string, unknown> }>> {
   const run = options.runFile ?? realRunFile
   const command = findHousesitter(options)
   if (!command) return housesitterMissing()
   const result = await run(command.file, [...command.args, "restart-copilot", ...args, "--json"], HOUSESITTER_WAIT_MS)
-  let output: Record<string, unknown> | null = null
-  try { output = JSON.parse(result.stdout) as Record<string, unknown> } catch { /* not JSON: housesitter refused or failed */ }
+  const output = lastJsonObject(result.stdout)
   // `--status` exits 1 for a failed run and `--detach` for a job launchd would not start; both still answer on stdout.
   const answered = output !== null && ("state" in output || output.ok === false)
   if (!output || (result.code !== 0 && !answered)) throw new Error(`housesitter failed: ${(result.stderr || result.stdout).trim().slice(0, 300)}`)
@@ -147,7 +158,7 @@ export async function restartEnqueue(why: string, by: string, options: AppSessio
   const result = await runHousesitter(["--resume", "--detach", "--why", `${why} (asked by ${by})`], options)
   emitNervesEvent({ component: "senses", event: "senses.app_sessions_restart_enqueued", message: "asked housesitter to restart the app", meta: { installed: result.installed, why } })
   if (!result.installed) return result
-  if (result.output.ok === false) throw new Error(`housesitter did not start the restart: ${String(result.output.error ?? "no reason given")}`)
+  if (result.output.ok === false) throw new Error(`housesitter did not start the restart: ${String(result.output.message ?? result.output.error ?? "no reason given")}`)
   return { installed: true, request: result.output }
 }
 

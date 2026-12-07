@@ -97,6 +97,9 @@ describe("restarting the app through housesitter", () => {
   it("reports a job launchd would not start", async () => {
     await expect(restartEnqueue("x", "y", { ...there, runFile: runner({ code: 1, stdout: '{"ok":false,"error":"Bootstrap failed"}' }) })).rejects.toThrow("housesitter did not start the restart: Bootstrap failed")
     await expect(restartEnqueue("x", "y", { ...there, runFile: runner({ code: 1, stdout: '{"ok":false}' }) })).rejects.toThrow("no reason given")
+    await expect(restartEnqueue("x", "y", { ...there, runFile: runner({ code: 1, stdout: '{"ok":false,"message":"a person is using the Mac"}' }) })).rejects.toThrow("housesitter did not start the restart: a person is using the Mac")
+    expect(await restartStatus({ ...there, runFile: runner({ code: 0, stdout: 'waiting for the app\n["not an object"]\n{"state":"running"}\n' }) })).toEqual({ installed: true, status: { state: "running" } })
+    expect(await restartStatus({ ...there, runFile: runner({ code: 0, stdout: '{\n  "state": "done"\n}\n' }) })).toEqual({ installed: true, status: { state: "done" } })
   })
 
   it("reads the restart's state, step and result, including a failed run that exits 1", async () => {

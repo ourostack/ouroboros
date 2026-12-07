@@ -198,7 +198,7 @@ describe("finding Shepherd", () => {
     process.env.PATH = ""
     process.env.HOME = root
     expect(await call(tools.listSessionsAndChatsTool)).toEqual({ error: expect.stringContaining("Shepherd is not installed"), code: "shepherd-not-installed" })
-    expect(await call(tools.listSessionsAndChatsTool)).toEqual({ error: expect.stringContaining("npx github:ourostack/shepherd#v0.8.1"), code: "shepherd-not-installed" })
+    expect(await call(tools.listSessionsAndChatsTool)).toEqual({ error: expect.stringContaining("npx github:ourostack/shepherd#v0.21.8"), code: "shepherd-not-installed" })
   })
 
   it("names a SHEPHERD_BIN that does not exist", async () => {

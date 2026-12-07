@@ -17,12 +17,13 @@ describe("ensureSkillManagement", () => {
     consoleErrorSpy = null
   })
 
-  function mockFs(opts: { existsSync?: (p: string) => boolean; readdirSync?: () => string[] }) {
+  function mockFs(opts: { existsSync?: (p: string) => boolean; readdirSync?: () => string[]; readFileSync?: () => string }) {
     vi.doMock("fs", () => ({
       existsSync: opts.existsSync ?? (() => true),
       readdirSync: opts.readdirSync ?? (() => ["slugger.ouro"]),
       writeFileSync: vi.fn(),
       mkdirSync: vi.fn(),
+      readFileSync: opts.readFileSync ?? (() => "# Skill"),
     }))
   }
 
@@ -76,11 +77,10 @@ describe("ensureSkillManagement", () => {
       readdirSync: () => ["solo.ouro"],
       writeFileSync: vi.fn(),
       mkdirSync: vi.fn(),
+      readFileSync: () => "# Content",
     }))
     mockIdentity()
     mockNerves()
-
-    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, text: async () => "# Content" })))
 
     const { ensureSkillManagement } = await import("../../../heart/daemon/skill-management-installer")
     await ensureSkillManagement()
@@ -88,7 +88,7 @@ describe("ensureSkillManagement", () => {
     vi.unstubAllGlobals()
   })
 
-  it("fetches and writes to all bundles missing the skill", async () => {
+  it("writes the bundled skill, with no network, to all bundles missing the skill", async () => {
     const written: string[] = []
     const existsSync = vi.fn((p: string) => {
       if (p === "/mock/AgentBundles") return true
@@ -98,52 +98,33 @@ describe("ensureSkillManagement", () => {
       existsSync,
       readdirSync: () => ["slugger.ouro", "other.ouro"],
       writeFileSync: vi.fn((p: string) => { written.push(p) }),
+      readFileSync: () => "# Skill Content",
       mkdirSync: vi.fn(),
     }))
     mockIdentity()
     mockNerves()
 
-    const mockFetch = vi.fn(async () => ({ ok: true, text: async () => "# Skill Content" }))
-    vi.stubGlobal("fetch", mockFetch)
+    const fetchSpy = vi.fn()
+    vi.stubGlobal("fetch", fetchSpy)
 
     const { ensureSkillManagement } = await import("../../../heart/daemon/skill-management-installer")
     await ensureSkillManagement()
 
-    expect(mockFetch).toHaveBeenCalledOnce()
+    expect(fetchSpy).not.toHaveBeenCalled()
     expect(written).toContain("/mock/AgentBundles/slugger.ouro/skills/skill-management.md")
     expect(written).toContain("/mock/AgentBundles/other.ouro/skills/skill-management.md")
 
     vi.unstubAllGlobals()
   })
 
-  it("warns and continues on network failure", async () => {
+  it("warns and continues when the bundled asset cannot be read", async () => {
     mockFs({
       existsSync: (p: string) => p === "/mock/AgentBundles" ? true : !String(p).includes("skill-management"),
       readdirSync: () => ["slugger.ouro"],
+      readFileSync: () => { throw new Error("asset unreadable") },
     })
     mockIdentity()
     const emitNervesEvent = mockNerves()
-
-    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("network timeout") }))
-
-    const { ensureSkillManagement } = await import("../../../heart/daemon/skill-management-installer")
-    await ensureSkillManagement()
-
-    expect(emitNervesEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ level: "warn", event: "daemon.skill_management_install_error" }),
-    )
-    vi.unstubAllGlobals()
-  })
-
-  it("warns on non-ok HTTP response", async () => {
-    mockFs({
-      existsSync: (p: string) => p === "/mock/AgentBundles" ? true : !String(p).includes("skill-management"),
-      readdirSync: () => ["slugger.ouro"],
-    })
-    mockIdentity()
-    const emitNervesEvent = mockNerves()
-
-    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 404 })))
 
     const { ensureSkillManagement } = await import("../../../heart/daemon/skill-management-installer")
     await ensureSkillManagement()
@@ -158,11 +139,10 @@ describe("ensureSkillManagement", () => {
     mockFs({
       existsSync: (p: string) => p === "/mock/AgentBundles" ? true : !String(p).includes("skill-management"),
       readdirSync: () => ["slugger.ouro"],
+      readFileSync: () => { throw "string error" },
     })
     mockIdentity()
     const emitNervesEvent = mockNerves()
-
-    vi.stubGlobal("fetch", vi.fn(async () => { throw "string error" }))
 
     const { ensureSkillManagement } = await import("../../../heart/daemon/skill-management-installer")
     await ensureSkillManagement()
