@@ -13,7 +13,9 @@ import { emitNervesEvent } from "../../nerves/runtime"
  * Shepherd is found as Housesitter's restart is: `SHEPHERD_BIN` if set, else `shepherd` on PATH, else the copy Housesitter
  * installs under its releases folder, run with this Node.
  */
-export const SHEPHERD_VERSION = "0.8.1"
+export const SHEPHERD_VERSION = "0.21.8"
+/** The oldest Shepherd whose verbs and JSON this reads. */
+export const SHEPHERD_MIN_VERSION = "0.21.0"
 export const SHEPHERD_BIN_ENV = "SHEPHERD_BIN"
 export const SHEPHERD_INSTALL = `npx github:ourostack/shepherd#v${SHEPHERD_VERSION}`
 /** Longer than a send's two-minute wait, so a slow send is answered rather than cut off here. */
@@ -109,6 +111,38 @@ function jsonResult(stdout: string): Record<string, unknown> | null {
   }
 }
 
+const versionParts = (version: string): number[] | null => {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version)
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
+}
+
+/** True when `version` is `minimum` or newer. */
+export function versionAtLeast(version: string, minimum: string = SHEPHERD_MIN_VERSION): boolean {
+  const have = versionParts(version)
+  const need = versionParts(minimum)
+  if (!have || !need) return false
+  for (let i = 0; i < 3; i += 1) if (have[i] !== need[i]) return have[i] > need[i]
+  return true
+}
+
+const checkedVersions = new Map<string, string>()
+
+/** Forget which Shepherds were checked, so the next call checks again. */
+export const resetShepherdVersionCache = (): void => checkedVersions.clear()
+
+/** Checks once per process, per Shepherd, that it is new enough; a failed check is not cached. */
+async function ensureVersion(command: ShepherdCommand, timeoutMs: number): Promise<void> {
+  const key = [command.file, ...command.prefix].join("\0")
+  if (checkedVersions.has(key)) return
+  const { stdout } = await runCommand(command, ["version", "--json"], null, Math.min(timeoutMs, 30_000))
+  const reported = jsonResult(stdout)?.version
+  const version = typeof reported === "string" ? reported : null
+  if (!version || !versionAtLeast(version)) {
+    throw new ShepherdUnavailableError(`Shepherd ${version ?? "(no version reported)"} is older than the ${SHEPHERD_MIN_VERSION} this needs`)
+  }
+  checkedVersions.set(key, version)
+}
+
 /**
  * Runs one Shepherd verb with `--json` and returns its JSON result. `input` is sent as the verb's one JSON object on
  * stdin. Throws ShepherdUnavailableError when no Shepherd is installed, and ShepherdFailure when the verb fails.
@@ -116,6 +150,7 @@ function jsonResult(stdout: string): Record<string, unknown> | null {
 export async function shepherd(verb: string[], input?: Record<string, unknown>, options: ShepherdRun = {}): Promise<Record<string, unknown>> {
   const command = resolveShepherd(options.env, options.home)
   if (!command) throw new ShepherdUnavailableError("Shepherd is not installed, so the GitHub Copilot app's sessions cannot be reached")
+  await ensureVersion(command, options.timeoutMs ?? SHEPHERD_TIMEOUT_MS)
   const why = options.why?.replace(/\s+/g, " ").trim().slice(0, 300)
   const args = [...verb, "--json", ...(why ? ["--why", why] : []), ...(input === undefined ? [] : ["--input", "-"])]
   const { code, stdout, stderr } = await runCommand(command, args, input === undefined ? null : JSON.stringify(input), options.timeoutMs ?? SHEPHERD_TIMEOUT_MS)

@@ -3,8 +3,8 @@ import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot } from "../identity"
 
-const SKILL_MANAGEMENT_URL =
-  "https://raw.githubusercontent.com/ourostack/ouroboros-skills/main/skills/skill-management/SKILL.md"
+/** The skill ships with this package (assets/ is in the published files), so installing it needs no network and is pinned to this version. */
+const SKILL_MANAGEMENT_ASSET = path.resolve(__dirname, "../../../assets/skill-management/SKILL.md")
 
 export async function ensureSkillManagement(): Promise<void> {
   const bundlesRoot = getAgentBundlesRoot()
@@ -23,24 +23,10 @@ export async function ensureSkillManagement(): Promise<void> {
   if (missing.length === 0) return
 
   // eslint-disable-next-line no-console -- terminal UX: visible install status
-  console.log("installing skill-management from ouroboros-skills...")
+  console.log("installing bundled skill-management...")
 
   try {
-    const response = await fetch(SKILL_MANAGEMENT_URL)
-    if (!response.ok) {
-      // eslint-disable-next-line no-console -- terminal UX: visible install status
-      console.error(`✗ failed to fetch skill-management (HTTP ${response.status})`)
-      emitNervesEvent({
-        level: "warn",
-        component: "daemon",
-        event: "daemon.skill_management_install_error",
-        message: "failed to fetch skill-management from GitHub",
-        meta: { status: response.status, url: SKILL_MANAGEMENT_URL },
-      })
-      return
-    }
-
-    const content = await response.text()
+    const content = fs.readFileSync(SKILL_MANAGEMENT_ASSET, "utf-8")
 
     for (const bundle of missing) {
       const skillsDir = path.join(bundlesRoot, bundle, "skills")
@@ -58,7 +44,7 @@ export async function ensureSkillManagement(): Promise<void> {
       level: "warn",
       component: "daemon",
       event: "daemon.skill_management_install_error",
-      message: "failed to install skill-management skill",
+      message: "failed to install the bundled skill-management skill",
       meta: { error: error instanceof Error ? error.message : String(error) },
     })
   }

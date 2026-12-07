@@ -20,7 +20,7 @@ gains the `app_sessions_*` tools.
 The tools are the ones a coordinating session of the app has, under the same names and in the same shapes.
 Each one runs the matching verb of Shepherd's `shepherd` CLI with `--json` (`src/senses/app-sessions/shepherd-cli.ts`);
 Shepherd owns the app's socket and database, and a failed verb comes back as its code, problem and fix. Without Shepherd
-installed the tools say so and how to install it (`npx github:ourostack/shepherd#v0.8.1`, or `SHEPHERD_BIN`).
+installed, or older than 0.21.0 (checked once with `shepherd version --json`), the tools say so and how to install it (`npx github:ourostack/shepherd#v0.21.8`, or `SHEPHERD_BIN`).
 
 | Tool | What it does |
 | --- | --- |
@@ -101,7 +101,7 @@ The sense process does these things:
   shown but not announced, and a notice that could not reach the owner is retried each minute. `ouro status` lists
   each as `waiting on you: 1a2b3c4d (Babysitter) for 5 min: run a shell command`. The prompt comes from the open
   `permission.requested` event in the session's own history, the same source that makes the session `waiting`.
-- Every ten seconds it reads the last 50 messages of each **watched** session (`shepherd messages`). Sending to a session
+- Every 30 seconds (backing off to two minutes while every watched session sits idle and unchanged) it lists the sessions once (`shepherd sessions`) and reads the last 50 messages (`shepherd messages`) of each **watched** session that is busy, renamed or changed since its last read, and of any session not read for five minutes. Every shepherd run opens a connection to the app, which calls GitHub, so idle sessions cost nothing. Sending to a session
   (or creating one with a first message) watches it for a day after the last write. A new assistant message in it is a
   reply: it is queued for the agent's private runtime and the runtime is woken (`triggerSource: "app-sessions"`), the way
   Shepherd's returns arrive. So a conversation with another session, such as a steward session, works both ways.

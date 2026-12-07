@@ -12,7 +12,7 @@ vi.mock("../../../heart/identity", async importActual => ({ ...(await importActu
 import { getPrivateRuntimePendingDir } from "../../../mind/pending"
 import {
   APP_SESSIONS_WAKE_TRIGGER, checkDigest, checkWatches, DIGEST_IDLE_MS, newReplies, privateRuntimeDeliver, recordSnapshot, replyContent, SNAPSHOT_MS,
-  startAppSessionsSense, WATCH_POLL_MS,
+  startAppSessionsSense, WATCH_POLL_MS, WATCH_POLL_MAX_MS, WATCH_FORCE_READ_MS, newWatchMemory, nextWatchDelay,
 } from "../../../senses/app-sessions/sense"
 import { appSessionsStateDir, readSnapshot, readWatches, watchSession, WATCH_MS as WATCH_WINDOW_MS } from "../../../senses/app-sessions/store"
 
@@ -162,6 +162,53 @@ describe("the watch pass", () => {
     expect(await checkWatches(agentRoot, deliver, NOW)).toBe(0)
   })
 
+  it("reads messages only where something moved, and backs off while every watched session is idle and unchanged", async () => {
+    watchSession(agentRoot, ID, "Babysitter", AFTER, NOW + 3_600_000)
+    const row = (status: string, updated: string) => ({ ...idle, updated_at: updated, activity: { status, why: "x" } })
+    const memory = newWatchMemory()
+    const deliver = vi.fn(async () => undefined)
+    const run = async (at: number): Promise<string[]> => {
+      fs.rmSync(path.join(shepherdDir, "calls.jsonl"), { force: true })
+      await checkWatches(agentRoot, deliver, at, memory)
+      return calls().map(call => call.argv[0]!)
+    }
+    replies({ sessions: { body: { sessions: [row("idle", "t1")] } }, messages: { body: { messages: [] } } })
+    expect(await run(NOW)).toEqual(["sessions", "messages"])
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MS)
+    expect(await run(NOW + 30_000)).toEqual(["sessions"])
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MS * 2)
+    expect(await run(NOW + 60_000)).toEqual(["sessions"])
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MAX_MS)
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MAX_MS)
+    expect(await run(NOW + WATCH_FORCE_READ_MS + 1)).toEqual(["sessions", "messages"])
+    replies({ sessions: { body: { sessions: [row("idle", "t2")] } }, messages: { body: { messages: [] } } })
+    expect(await run(NOW + WATCH_FORCE_READ_MS + 30_000)).toEqual(["sessions", "messages"])
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MS)
+    replies({ sessions: { body: { sessions: [row("busy", "t2")] } }, messages: { body: { messages: [assistant("done", new Date(NOW + 1000).toISOString())] } } })
+    expect(await run(NOW + WATCH_FORCE_READ_MS + 60_000)).toEqual(["sessions", "messages"])
+    expect(deliver).toHaveBeenCalledTimes(1)
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MS)
+    replies({ sessions: { body: { sessions: [{ ...row("idle", "t2"), name: "Renamed" }] } }, messages: { body: { messages: [] } } })
+    await run(NOW + WATCH_FORCE_READ_MS + 90_000)
+    expect(deliver).toHaveBeenCalledTimes(2)
+  })
+
+  it("still reads a watched session the sidebar no longer lists", async () => {
+    watchSession(agentRoot, ID, "Babysitter", AFTER, NOW + 3_600_000)
+    const memory = newWatchMemory()
+    replies({ sessions: { body: { sessions: [] } }, messages: { body: { messages: [] } } })
+    await checkWatches(agentRoot, vi.fn(async () => undefined), NOW, memory)
+    expect(calls().map(call => call.argv[0])).toEqual(["sessions", "messages"])
+    expect(memory.seen.get(ID)?.state).toBe("unknown")
+  })
+
+  it("polls at the base pace while nothing is watched", async () => {
+    const memory = newWatchMemory()
+    await checkWatches(agentRoot, vi.fn(async () => undefined), NOW, memory)
+    expect(nextWatchDelay(memory)).toBe(WATCH_POLL_MS)
+    expect(calls()).toEqual([])
+  })
+
   it("starts no shepherd run when nothing is watched", async () => {
     watchSession(agentRoot, ID, "Babysitter", AFTER, NOW - WATCH_WINDOW_MS - 1)
     sessions([idle])
@@ -261,7 +308,7 @@ describe("the status digest", () => {
 })
 
 describe("the sense", () => {
-  it("snapshots every minute and checks watches every ten seconds until stopped", async () => {
+  it("snapshots every minute and checks watches every thirty seconds until stopped", async () => {
     const scheduler = manualScheduler()
     const deliver = vi.fn(async () => undefined)
     const sense = startAppSessionsSense({ agentName: "slugger", agentRoot, client: { stateDir }, now: () => NOW, schedule: scheduler.schedule, deliver })
