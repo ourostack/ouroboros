@@ -13,6 +13,21 @@ vi.mock("fs", () => ({
   mkdirSync: vi.fn(),
 }))
 
+// Arc records are written through the atomic file helper; route it to the mocked
+// mkdirSync and writeFileSync so these tests keep asserting the directory, path and JSON.
+vi.mock("../../heart/atomic-file", async () => {
+  const fs = await import("fs")
+  const nodePath = await import("path")
+  const write = (filePath: string, contents: string) => {
+    fs.mkdirSync(nodePath.dirname(filePath), { recursive: true })
+    fs.writeFileSync(filePath, contents, "utf-8")
+  }
+  return {
+    writeFileAtomicSync: vi.fn(write),
+    writeJsonAtomicSync: vi.fn((filePath: string, value: unknown) => write(filePath, JSON.stringify(value, null, 2))),
+  }
+})
+
 import * as fs from "fs"
 import { emitNervesEvent } from "../../nerves/runtime"
 
