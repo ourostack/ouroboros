@@ -1,0 +1,136 @@
+//! `sense-a2a`: Signed Ed25519/X25519 A2A sense binary. Loads identity seeds strictly from OS
+//! keychain or agent vault (NEVER from plaintext key files on disk, closing `#1692`).
+
+use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::transport::{Connector, stdio_connector};
+use sense_a2a::crypto::A2AIdentity;
+use sense_a2a::keystore::{OsKeychainKeyStore, load_or_mint_seed, reject_plaintext_key_path};
+use sense_a2a::seen::FileSeenLedger;
+use sense_a2a::{A2AConfig, A2ASense};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const USAGE: &str = "usage: sense-a2a (--sense-socket <path> | --stdio) --token-file <path> \\
+--agent-name <name> --listen <addr:port> --public-url <url> --seen-dir <path> \\
+[--keychain-service <svc>] [--identity-id <id>]";
+
+struct StderrSink;
+
+impl TelemetrySink for StderrSink {
+    fn emit(&self, event: TelemetryEvent) {
+        if let Ok(line) = serde_json::to_string(&event) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Args {
+    socket: Option<String>,
+    stdio: bool,
+    token_file: Option<PathBuf>,
+    agent_name: Option<String>,
+    listen: Option<String>,
+    public_url: Option<String>,
+    seen_dir: Option<PathBuf>,
+    keychain_service: Option<String>,
+    identity_id: Option<String>,
+    plaintext_key_file: Option<PathBuf>,
+}
+
+fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args::default();
+    while let Some(flag) = it.next() {
+        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match flag.as_str() {
+            "--sense-socket" => a.socket = Some(val("--sense-socket")?),
+            "--stdio" => a.stdio = true,
+            "--token-file" => a.token_file = Some(val("--token-file")?.into()),
+            "--agent-name" => a.agent_name = Some(val("--agent-name")?),
+            "--listen" => a.listen = Some(val("--listen")?),
+            "--public-url" => a.public_url = Some(val("--public-url")?),
+            "--seen-dir" => a.seen_dir = Some(val("--seen-dir")?.into()),
+            "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
+            "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
+                a.plaintext_key_file = Some(val(&flag)?.into());
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn read_secret(path: &PathBuf, what: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {what} file: {}", e.kind()))?;
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{what} file is empty"));
+    }
+    Ok(trimmed)
+}
+
+fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
+    match (&a.socket, a.stdio) {
+        (Some(_), true) => Err("use either --sense-socket or --stdio, not both".into()),
+        (None, false) => Err("one of --sense-socket or --stdio is required".into()),
+        (None, true) => Ok(Arc::new(stdio_connector())),
+        #[cfg(unix)]
+        (Some(path), false) => Ok(Arc::new(ouro_sense_sdk::transport::unix_connector(
+            path.into(),
+        ))),
+        #[cfg(windows)]
+        (Some(name), false) => Ok(Arc::new(ouro_sense_sdk::transport::pipe_connector(
+            name.clone(),
+        ))),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let a = parse(std::env::args().skip(1))?;
+    if let Some(p) = &a.plaintext_key_file {
+        reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
+    }
+    let connector = host_connector(&a)?;
+    let sense_token = read_secret(&a.token_file.ok_or("--token-file is required")?, "token")?;
+    let agent_name = a.agent_name.ok_or("--agent-name is required")?;
+    let listen = a.listen.ok_or("--listen is required")?;
+    let public_url = a.public_url.ok_or("--public-url is required")?;
+    let seen_dir = a.seen_dir.ok_or("--seen-dir is required")?;
+
+    let svc = a.keychain_service.unwrap_or_else(|| "bot.ouro.a2a".into());
+    let id_key = a.identity_id.unwrap_or_else(|| agent_name.clone());
+    let store = OsKeychainKeyStore::new(&svc);
+    let seed = load_or_mint_seed(&store, &id_key).map_err(|e| e.to_string())?;
+    let identity = A2AIdentity::from_seed(seed);
+    let seen = Arc::new(
+        FileSeenLedger::open(&seen_dir, ouro_sense_sdk::now_ms())
+            .map_err(|e| format!("cannot open seen ledger: {e}"))?,
+    );
+    let cfg = A2AConfig::new(&agent_name, &listen, &public_url);
+    let sense = A2ASense::start(
+        cfg,
+        &sense_token,
+        identity,
+        seen,
+        None,
+        connector,
+        Arc::new(StderrSink),
+    )
+    .map_err(|e| format!("cannot start: {e}"))?;
+    sense.wait_for_shutdown();
+    sense.stop();
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sense-a2a: {e}\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

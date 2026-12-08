@@ -1,0 +1,251 @@
+use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::{
+    ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame, Limits,
+    NullSink, OutboundKind, OutboundParams, UiAction, UiStyle, method,
+};
+use sense_telegram::offset::{FileOffsetStore, OffsetStore};
+use sense_telegram::update::{ParsedUpdate, encode_approval_callback, parse_update};
+use sense_telegram::{TelegramConfig, TelegramSense};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn start_mock_tg() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
+    let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| std::io::Error::other("no ip"))?;
+    let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+    let calls_c = Arc::clone(&calls);
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            calls_c
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((url.clone(), parsed));
+            let resp = if url.ends_with("/sendMessage") {
+                json!({"ok": true, "result": {"message_id": 777}}).to_string()
+            } else {
+                json!({"ok": true, "result": true}).to_string()
+            };
+            let _ = req.respond(tiny_http::Response::from_string(resp));
+        }
+    });
+    Ok((addr, calls))
+}
+
+#[test]
+fn parses_callback_approval_and_atomic_offset_store_fails_loud_on_corruption() {
+    let cb = encode_approval_callback(Decision::Granted, "req-9", "abcdef1234");
+    let upd = json!({
+        "update_id": 42,
+        "callback_query": {
+            "id": "cq-1",
+            "from": {"id": 99},
+            "data": cb,
+            "message": {"message_id": 10, "chat": {"id": 500}}
+        }
+    });
+    let ParsedUpdate::Inbound { params, .. } = parse_update(&upd, 1000).unwrap() else {
+        panic!("expected inbound approval answer");
+    };
+    assert_eq!(
+        params.content_blocks,
+        vec![ContentBlock::ApprovalAnswer {
+            request_id: "req-9".into(),
+            digest: "abcdef1234".into(),
+            decision: Decision::Granted,
+        }]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offset.json");
+    let store = FileOffsetStore::new(path.clone());
+    assert_eq!(store.load().unwrap(), 0);
+    store.save(105).unwrap();
+    assert_eq!(store.load().unwrap(), 105);
+    // Corrupt file must fail loud instead of silently resetting to 0.
+    std::fs::write(&path, "{not-valid-json").unwrap();
+    assert!(store.load().is_err());
+}
+
+#[test]
+fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete() {
+    let (tg_addr, tg_calls) = start_mock_tg().unwrap();
+    let (host, connector) = MockHost::new("tok-tg", Limits::default(), true);
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "tg-hook-secret");
+    cfg.api_root = format!("http://{tg_addr}");
+    cfg.allow_loopback_http = true;
+    let sense =
+        TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    // Wrong webhook secret returns 401.
+    let unauth = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-Telegram-Bot-Api-Secret-Token", "bad")
+        .send_string("{}");
+    assert!(matches!(unauth, Err(ureq::Error::Status(401, _))));
+
+    // Authenticated inbound reaches host.
+    let update = json!({
+        "update_id": 1001,
+        "message": {
+            "message_id": 55,
+            "date": 1700000000,
+            "from": {"id": 4242, "is_bot": false},
+            "chat": {"id": 8888, "type": "private"},
+            "text": "ping telegram"
+        }
+    });
+    let resp = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-Telegram-Bot-Api-Secret-Token", "tg-hook-secret")
+        .send_string(&update.to_string())
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let frame = host
+        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .expect("inbound message should reach host");
+    let Frame::Request { params, .. } = frame else {
+        panic!("expected request");
+    };
+    assert_eq!(params["transport"], "telegram");
+    assert_eq!(params["conversation_id"], "8888");
+    assert_eq!(params["sender_external_id"], "4242");
+
+    // Outbound Composed UI renders inline_keyboard with approval digest callback.
+    let out = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "tg-out-1".into(),
+        transport: "telegram".into(),
+        conversation_id: "8888".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: String::new(),
+        composed_ui: Some(ComposedUi {
+            title: "Approve send?".into(),
+            body: "Confirm action".into(),
+            facts: vec![],
+            actions: vec![
+                UiAction {
+                    id: "ap1".into(),
+                    label: "Approve".into(),
+                    style: UiStyle::Primary,
+                    approval_digest: Some("deadbeef".into()),
+                },
+                UiAction {
+                    id: "ap1".into(),
+                    label: "Deny".into(),
+                    style: UiStyle::Destructive,
+                    approval_digest: Some("deadbeef".into()),
+                },
+            ],
+        }),
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &out, Some(60)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 60,
+            outcome: Ok(_)
+        })
+    ));
+
+    // Consequential channel.delete action executes ONLY after host sends matching ActionAuthorize.
+    let del_req = ActionRequest {
+        meta: host.meta(),
+        request_id: "del-1".into(),
+        action: ActionName::ChannelDelete,
+        args: json!({"conversation_id": "8888", "message_id": "777"}),
+        deadline: ouro_sense_sdk::now_ms() + 60_000,
+    };
+    let digest = del_req.digest();
+    assert!(host.push(method::ACTION_REQUEST, &del_req, None));
+    let auth = ActionAuthorize {
+        meta: host.meta(),
+        request_id: "del-1".into(),
+        decision: Decision::Granted,
+        approval_digest: Some(digest),
+        expires_at: ouro_sense_sdk::now_ms() + 60_000,
+    };
+    assert!(host.push(method::ACTION_AUTHORIZE, &auth, None));
+    let res = host
+        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
+        .expect("channel.delete should produce ActionResult after authorization");
+    let Frame::Notification { params, .. } = res else {
+        panic!("expected notification");
+    };
+    assert_eq!(params["status"], "ok");
+
+    let calls = tg_calls.lock().unwrap();
+    assert!(calls.iter().any(
+        |(u, b)| u.ends_with("/sendMessage") && b["reply_markup"]["inline_keyboard"].is_array()
+    ));
+    assert!(
+        calls
+            .iter()
+            .any(|(u, b)| u.ends_with("/deleteMessage") && b["message_id"] == 777)
+    );
+    drop(calls);
+
+    // Stream start -> final triggers editMessageText cleanly.
+    let s1 = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "tg-st-1".into(),
+        transport: "telegram".into(),
+        conversation_id: "8888".into(),
+        thread_id: None,
+        kind: OutboundKind::StreamStart,
+        stream_id: Some("tg-s1".into()),
+        text: "Drafting".into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &s1, Some(61)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 61,
+            outcome: Ok(_)
+        })
+    ));
+    let s2 = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "tg-st-2".into(),
+        transport: "telegram".into(),
+        conversation_id: "8888".into(),
+        thread_id: None,
+        kind: OutboundKind::StreamFinal,
+        stream_id: Some("tg-s1".into()),
+        text: "Final Telegram reply.".into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &s2, Some(62)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 62,
+            outcome: Ok(_)
+        })
+    ));
+    assert!(
+        tg_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(u, b)| u.ends_with("/editMessageText") && b["text"] == "Final Telegram reply.")
+    );
+
+    sense.stop();
+}

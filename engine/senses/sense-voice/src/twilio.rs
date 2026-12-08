@@ -1,0 +1,323 @@
+//! Twilio webhook signature verification, TwiML admission, and Media Streams frame handling.
+
+use crate::handler::VoiceHandler;
+use crate::{TRANSPORT_PSTN, VoiceConfig};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient};
+use ouro_voice_sense::auth::{
+    CallDirection, CallTokenClaims, CallTokenPurpose, PendingCallRecord, PendingCallRegistry,
+    ct_eq, is_safe_voice_id, mint_call_token, verify_call_token,
+};
+use ouro_voice_sense::floor::BargeInCancel;
+use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+
+const CALL_TOKEN_TTL_MS: u64 = 120_000;
+const STREAM_FAILURE_LINE: &str = "Sorry, I couldn't connect this call. Please try again.";
+
+/// Computes Twilio's `X-Twilio-Signature`: Base64(HMAC-SHA1(auth_token, url + sorted(k+v))).
+pub fn compute_twilio_signature(
+    auth_token: &str,
+    full_url: &str,
+    params: &BTreeMap<String, String>,
+) -> String {
+    let mut data = String::from(full_url);
+    for (k, v) in params {
+        data.push_str(k);
+        data.push_str(v);
+    }
+    let mac = hmac_sha1(auth_token.as_bytes(), data.as_bytes());
+    STANDARD.encode(mac)
+}
+
+/// Constant-time Twilio webhook signature check; fails closed when `auth_token` is empty.
+pub fn verify_twilio_signature(
+    auth_token: &str,
+    full_url: &str,
+    params: &BTreeMap<String, String>,
+    presented: Option<&str>,
+) -> bool {
+    if auth_token.trim().is_empty() {
+        return false;
+    }
+    let Some(got) = presented.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let expected = compute_twilio_signature(auth_token, full_url, params);
+    ct_eq(got.as_bytes(), expected.as_bytes())
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let d = Sha1::digest(key);
+        k[..20].copy_from_slice(&d);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha1::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+/// Parses `application/x-www-form-urlencoded` Twilio webhook bodies into a sorted map.
+pub fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in url::form_urlencoded::parse(body) {
+        map.insert(k.into_owned(), v.into_owned());
+    }
+    map
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn stream_failure_twiml() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Hangup/></Response>",
+        escape_xml(STREAM_FAILURE_LINE)
+    )
+}
+
+/// Admits a verified `/incoming` Twilio webhook: records identity server-side, mints a
+/// single-use `OuroToken`, and returns TwiML connecting either Media Streams or OpenAI SIP.
+pub fn admit_incoming_call(
+    cfg: &VoiceConfig,
+    pending: &PendingCallRegistry,
+    params: &BTreeMap<String, String>,
+    nonce: &str,
+    now: u64,
+) -> String {
+    if cfg.twilio_auth_token.trim().is_empty() {
+        return stream_failure_twiml();
+    }
+    let Some(call_sid) = params
+        .get("CallSid")
+        .map(|s| s.trim())
+        .filter(|s| is_safe_voice_id(s))
+    else {
+        return stream_failure_twiml();
+    };
+    let caller = params
+        .get("From")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    let line = params
+        .get("To")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let purpose = if cfg.sip_uri.is_some() {
+        CallTokenPurpose::Sip
+    } else {
+        CallTokenPurpose::Stream
+    };
+    let expires_at_ms = now.saturating_add(CALL_TOKEN_TTL_MS);
+    let claims = CallTokenClaims {
+        purpose,
+        agent_id: cfg.agent_id.clone(),
+        call_id: call_sid.into(),
+        direction: CallDirection::Inbound,
+        expires_at_ms,
+        nonce: nonce.into(),
+    };
+    let Ok(token) = mint_call_token(cfg.twilio_auth_token.as_bytes(), &claims) else {
+        return stream_failure_twiml();
+    };
+    if pending
+        .record(PendingCallRecord {
+            call_id: call_sid.into(),
+            agent_id: cfg.agent_id.clone(),
+            caller_external_id: caller,
+            dialed_line: line,
+            direction: CallDirection::Inbound,
+            nonce: nonce.into(),
+            expires_at_ms,
+        })
+        .is_err()
+    {
+        return stream_failure_twiml();
+    }
+
+    if let Some(sip_uri) = &cfg.sip_uri {
+        let sep = if sip_uri.contains('?') { "&" } else { "?" };
+        let target = format!(
+            "{sip_uri}{sep}X-Ouro-Agent={}&X-Ouro-Call-Token={}",
+            escape_xml(&cfg.agent_id),
+            escape_xml(&token)
+        );
+        return format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial><Sip>{target}</Sip></Dial></Response>"
+        );
+    }
+
+    let base = cfg.public_base_url.trim_end_matches('/');
+    let ws_url = base
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let stream_url = format!("{ws_url}/media-stream");
+    let ended_url = format!("{base}/stream-ended");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Connect action=\"{}\" method=\"POST\"><Stream url=\"{}\"><Parameter name=\"OuroToken\" value=\"{}\"/></Stream></Connect></Response>",
+        escape_xml(&ended_url),
+        escape_xml(&stream_url),
+        escape_xml(&token)
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaFrameOutcome {
+    Admitted { call_id: String, stream_sid: String },
+    Rejected(&'static str),
+    BargeIn(BargeInCancel),
+    Dtmf { call_id: String, digit: String },
+    Ended { call_id: String },
+    Noop,
+}
+
+/// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `stop`).
+/// Enforces single-use `OuroToken` admission on `start` and calibrated barge-in on `media`.
+pub fn handle_media_stream_frame(
+    frame: &Value,
+    cfg: &VoiceConfig,
+    pending: &PendingCallRegistry,
+    handler: &VoiceHandler,
+    client: Option<&SenseClient>,
+    active_call_id: &mut Option<String>,
+    now: u64,
+) -> MediaFrameOutcome {
+    let event = frame.get("event").and_then(Value::as_str).unwrap_or("");
+    match event {
+        "start" => {
+            let start = frame.get("start").and_then(Value::as_object);
+            let call_sid = start
+                .and_then(|s| s.get("callSid"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let stream_sid = start
+                .and_then(|s| s.get("streamSid"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let token = start
+                .and_then(|s| s.get("customParameters"))
+                .and_then(|p| p.get("OuroToken"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Ok(claims) = verify_call_token(
+                cfg.twilio_auth_token.as_bytes(),
+                token,
+                CallTokenPurpose::Stream,
+                &cfg.agent_id,
+                call_sid,
+                now,
+            ) else {
+                return MediaFrameOutcome::Rejected("invalid_stream_token");
+            };
+            let Ok(rec) = pending.consume(call_sid, &claims.nonce, now) else {
+                return MediaFrameOutcome::Rejected("replayed_or_unknown_call");
+            };
+            handler.register_call(
+                &rec.call_id,
+                TRANSPORT_PSTN,
+                &rec.caller_external_id,
+                Some(stream_sid),
+                now,
+            );
+            *active_call_id = Some(rec.call_id.clone());
+            MediaFrameOutcome::Admitted {
+                call_id: rec.call_id,
+                stream_sid: stream_sid.into(),
+            }
+        }
+        "media" => {
+            let Some(call_id) = active_call_id.as_deref() else {
+                return MediaFrameOutcome::Rejected("media_before_start");
+            };
+            let payload_b64 = frame
+                .get("media")
+                .and_then(|m| m.get("payload"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Ok(mulaw) = STANDARD.decode(payload_b64) else {
+                return MediaFrameOutcome::Noop;
+            };
+            let turn_id = format!("turn-{now}");
+            if let Some(cancel) = handler.on_inbound_mulaw(call_id, &mulaw, 20, &turn_id, now) {
+                if let Some(c) = client {
+                    let _ = c.send_barge_in(&cancel.host_event);
+                }
+                return MediaFrameOutcome::BargeIn(cancel);
+            }
+            MediaFrameOutcome::Noop
+        }
+        "dtmf" => {
+            let Some(call_id) = active_call_id.as_deref() else {
+                return MediaFrameOutcome::Rejected("dtmf_before_start");
+            };
+            let digit = frame
+                .get("dtmf")
+                .and_then(|d| d.get("digit"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if digit.is_empty() {
+                return MediaFrameOutcome::Noop;
+            }
+            if let Some(c) = client
+                && let Some(caller) = handler.caller_external_id(call_id)
+            {
+                let _ = c.send_inbound(&InboundParams {
+                    idempotency_key: format!("voice:dtmf:{call_id}:{now}:{digit}"),
+                    transport: TRANSPORT_PSTN.into(),
+                    conversation_id: call_id.into(),
+                    thread_id: None,
+                    sender_external_id: caller,
+                    sent_at: now,
+                    content_blocks: vec![ContentBlock::Text {
+                        text: format!("[DTMF {digit}]"),
+                    }],
+                    attachments: vec![],
+                    transport_meta: json!({
+                        "call_id": call_id,
+                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                        "dtmf_digit": digit,
+                    }),
+                });
+            }
+            MediaFrameOutcome::Dtmf {
+                call_id: call_id.into(),
+                digit,
+            }
+        }
+        "stop" => {
+            let Some(call_id) = active_call_id.take() else {
+                return MediaFrameOutcome::Noop;
+            };
+            let _ = handler.end_call(&call_id, "stream_stopped", now);
+            MediaFrameOutcome::Ended { call_id }
+        }
+        _ => MediaFrameOutcome::Noop,
+    }
+}

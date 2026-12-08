@@ -1,0 +1,236 @@
+//! Telegram Bot API HTTP client. Never includes the bot token in returned errors.
+
+use ouro_sense_sdk::{RpcError, code};
+use serde_json::{Value, json};
+use std::time::Duration;
+use url::Url;
+
+#[derive(Debug, Clone)]
+pub struct TelegramApiConfig {
+    pub api_root: String,
+    pub bot_token: String,
+    pub allow_loopback_http: bool,
+    pub timeout: Duration,
+}
+
+pub struct TelegramApi {
+    root: Url,
+    bot_token: String,
+    agent: ureq::Agent,
+}
+
+impl TelegramApi {
+    pub fn new(cfg: TelegramApiConfig) -> Result<Self, String> {
+        let mut root = Url::parse(cfg.api_root.trim()).map_err(|e| format!("bad api root: {e}"))?;
+        if cfg.bot_token.trim().is_empty() {
+            return Err("Telegram bot token must not be empty".into());
+        }
+        match root.scheme() {
+            "https" => {}
+            "http" if cfg.allow_loopback_http => {
+                let host = root.host_str().unwrap_or("");
+                if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+                    return Err("plain http is allowed only on loopback".into());
+                }
+            }
+            other => return Err(format!("unsupported scheme `{other}`")),
+        }
+        if !root.path().ends_with('/') {
+            let p = format!("{}/", root.path());
+            root.set_path(&p);
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(cfg.timeout)
+            .timeout_read(cfg.timeout)
+            .timeout(cfg.timeout)
+            .redirects(0)
+            .build();
+        Ok(Self {
+            root,
+            bot_token: cfg.bot_token,
+            agent,
+        })
+    }
+
+    pub fn call(&self, method_name: &str, body: &Value) -> Result<Value, RpcError> {
+        let mut url = self.root.clone();
+        let base_path = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base_path}/bot{}/{method_name}", self.bot_token));
+        let resp = self
+            .agent
+            .post(url.as_str())
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        match resp {
+            Ok(r) => parse_envelope(method_name, &r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(status, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                let desc = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                let c = if status == 429 || status >= 500 {
+                    code::RETRYABLE
+                } else {
+                    code::TERMINAL
+                };
+                Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+            }
+            Err(_) => Err(RpcError::new(
+                code::RETRYABLE,
+                format!("telegram {method_name}: transport failure"),
+            )),
+        }
+    }
+
+    pub fn send_message(
+        &self,
+        chat_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        inline_keyboard: Option<Value>,
+    ) -> Result<String, RpcError> {
+        let mut payload = json!({
+            "chat_id": parse_chat_id(chat_id),
+            "text": text,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(reply) = reply_to.and_then(|s| s.parse::<i64>().ok()) {
+                obj.insert("reply_parameters".into(), json!({"message_id": reply}));
+            }
+            if let Some(kb) = inline_keyboard {
+                obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
+            }
+        }
+        let res = self.call("sendMessage", &payload)?;
+        Ok(res
+            .get("message_id")
+            .and_then(Value::as_i64)
+            .map(|id| id.to_string())
+            .unwrap_or_default())
+    }
+
+    pub fn edit_message_text(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), RpcError> {
+        let mid = message_id
+            .parse::<i64>()
+            .map_err(|_| RpcError::new(code::TERMINAL, "invalid telegram message_id"))?;
+        let payload = json!({
+            "chat_id": parse_chat_id(chat_id),
+            "message_id": mid,
+            "text": text,
+        });
+        let _ = self.call("editMessageText", &payload)?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), RpcError> {
+        let mid = message_id
+            .parse::<i64>()
+            .map_err(|_| RpcError::new(code::TERMINAL, "invalid telegram message_id"))?;
+        let _ = self.call(
+            "deleteMessage",
+            &json!({"chat_id": parse_chat_id(chat_id), "message_id": mid}),
+        )?;
+        Ok(())
+    }
+
+    pub fn pin_chat_message(&self, chat_id: &str, message_id: &str) -> Result<(), RpcError> {
+        let mid = message_id
+            .parse::<i64>()
+            .map_err(|_| RpcError::new(code::TERMINAL, "invalid telegram message_id"))?;
+        let _ = self.call(
+            "pinChatMessage",
+            &json!({"chat_id": parse_chat_id(chat_id), "message_id": mid, "disable_notification": true}),
+        )?;
+        Ok(())
+    }
+
+    pub fn send_typing(&self, chat_id: &str) -> Result<(), RpcError> {
+        let _ = self.call(
+            "sendChatAction",
+            &json!({"chat_id": parse_chat_id(chat_id), "action": "typing"}),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), RpcError> {
+        let mid = message_id
+            .parse::<i64>()
+            .map_err(|_| RpcError::new(code::TERMINAL, "invalid telegram message_id"))?;
+        let _ = self.call(
+            "setMessageReaction",
+            &json!({
+                "chat_id": parse_chat_id(chat_id),
+                "message_id": mid,
+                "reaction": [{"type": "emoji", "emoji": emoji}],
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn answer_callback_query(&self, callback_query_id: &str, text: Option<&str>) {
+        let mut payload = json!({"callback_query_id": callback_query_id});
+        if let (Some(t), Some(obj)) = (text, payload.as_object_mut()) {
+            obj.insert("text".into(), json!(t));
+        }
+        let _ = self.call("answerCallbackQuery", &payload);
+    }
+
+    pub fn get_updates(&self, offset: u64, timeout_secs: u64) -> Result<Vec<Value>, RpcError> {
+        let payload = json!({
+            "offset": offset,
+            "timeout": timeout_secs,
+            "allowed_updates": ["message", "edited_message", "message_reaction", "callback_query"],
+        });
+        let res = self.call("getUpdates", &payload)?;
+        Ok(res.as_array().cloned().unwrap_or_default())
+    }
+}
+
+fn parse_chat_id(raw: &str) -> Value {
+    if let Ok(n) = raw.parse::<i64>() {
+        json!(n)
+    } else {
+        json!(raw)
+    }
+}
+
+fn parse_envelope(method_name: &str, raw: &str) -> Result<Value, RpcError> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| {
+        RpcError::new(
+            code::RETRYABLE,
+            format!("telegram {method_name}: invalid json"),
+        )
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+    }
+    let err_code = parsed
+        .get("error_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(500);
+    let desc = parsed
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown telegram error");
+    let c = if err_code == 429 || err_code >= 500 {
+        code::RETRYABLE
+    } else {
+        code::TERMINAL
+    };
+    Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+}
