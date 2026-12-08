@@ -1,0 +1,1272 @@
+//! Bearer-token-authenticated loopback HTTP/1.1 + RFC 6455 WebSocket Control API (`127.0.0.1`)
+//! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
+//! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
+
+use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, TurnRequest};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use ouro_core::policy::ApprovalAnswer;
+use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
+use ouro_mind::LaneName;
+use ouro_sense_host::host::Host;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HEADER_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 100;
+const MAX_CONNECTIONS: usize = 64;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DESCRIPTOR_REL_PATH: &str = "state/daemon.json";
+
+/// Machine-local runtime descriptor for a running `ouro-daemon` (`<bundle>/state/daemon.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonDescriptor {
+    pub pid: u32,
+    pub addr: String,
+    pub token: String,
+    pub agent: String,
+    pub started_at_ms: u64,
+}
+
+impl DaemonDescriptor {
+    pub fn path_for(bundle_root: &Path) -> PathBuf {
+        bundle_root.join(DESCRIPTOR_REL_PATH)
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+pub fn write_descriptor(bundle_root: &Path, desc: &DaemonDescriptor) -> std::io::Result<PathBuf> {
+    let path = DaemonDescriptor::path_for(bundle_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(desc)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
+    let text = std::fs::read_to_string(DaemonDescriptor::path_for(bundle_root)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn remove_descriptor(bundle_root: &Path) {
+    let _ = std::fs::remove_file(DaemonDescriptor::path_for(bundle_root));
+}
+
+/// Broadcast bus delivering live JSON event frames to every connected `WS /v1/events` subscriber.
+#[derive(Default)]
+pub struct EventBus {
+    subscribers: Mutex<Vec<(u64, Sender<String>)>>,
+    next_id: AtomicU64,
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe(&self) -> (u64, mpsc::Receiver<String>) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, tx));
+        (id, rx)
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(sub_id, _)| *sub_id != id);
+    }
+
+    pub fn publish(&self, event_type: &str, payload: Value, ts_ms: u64) {
+        let frame = json!({
+            "type": event_type,
+            "ts_ms": ts_ms,
+            "data": payload,
+        })
+        .to_string();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, tx)| tx.send(frame.clone()).is_ok());
+    }
+
+    pub fn close_all(&self) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub struct ControlConfig {
+    pub bind_addr: String,
+    /// Optional pre-seeded bearer token; if `None`, a 32-byte random hex token is minted.
+    pub bearer_token: Option<String>,
+    /// When true, writes `<bundle>/state/daemon.json` on bind and removes it on shutdown.
+    pub write_descriptor: bool,
+    pub default_lane: LaneName,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".into(),
+            bearer_token: None,
+            write_descriptor: true,
+            default_lane: LaneName::Outward,
+        }
+    }
+}
+
+struct ServerState {
+    daemon: Arc<Daemon>,
+    model: Arc<dyn ModelExecutor>,
+    sense_host: Option<Host>,
+    token: String,
+    default_lane: LaneName,
+    started_at_ms: u64,
+    events: Arc<EventBus>,
+    stop: Arc<AtomicBool>,
+    listen_addr: SocketAddr,
+    write_descriptor: bool,
+    active: AtomicUsize,
+}
+
+impl ServerState {
+    fn request_shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.daemon.flush_snapshots_now();
+        self.events.publish(
+            "shutdown",
+            json!({"ok": true}),
+            self.daemon.clock().now_ms(),
+        );
+        self.events.close_all();
+        if self.write_descriptor {
+            remove_descriptor(self.daemon.bundle().root());
+        }
+        let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(200));
+    }
+}
+
+pub struct ControlServer {
+    addr: SocketAddr,
+    token: String,
+    state: Arc<ServerState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ControlServer {
+    /// Starts the bearer-token-authenticated loopback HTTP/WebSocket Control API server.
+    /// Refuses any non-loopback bind address.
+    pub fn start(
+        daemon: Arc<Daemon>,
+        model: Arc<dyn ModelExecutor>,
+        sense_host: Option<Host>,
+        config: ControlConfig,
+    ) -> std::result::Result<Self, DaemonError> {
+        let resolved: Vec<SocketAddr> = config
+            .bind_addr
+            .to_socket_addrs()
+            .map_err(|e| {
+                DaemonError::ControlApi(format!("cannot resolve `{}`: {e}", config.bind_addr))
+            })?
+            .collect();
+        if resolved.is_empty() || resolved.iter().any(|a| !a.ip().is_loopback()) {
+            return Err(DaemonError::ControlApi(format!(
+                "refusing to bind non-loopback address `{}`",
+                config.bind_addr
+            )));
+        }
+        let listener = TcpListener::bind(resolved.as_slice()).map_err(|e| {
+            DaemonError::ControlApi(format!("bind `{}` failed: {e}", config.bind_addr))
+        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| DaemonError::ControlApi(format!("local_addr failed: {e}")))?;
+
+        let token = config
+            .bearer_token
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| random_hex(&OsRng, 32));
+        daemon.redactor().add_vault_value(&token);
+
+        let started_at_ms = daemon.clock().now_ms();
+        let stop = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(EventBus::new());
+        let state = Arc::new(ServerState {
+            daemon: Arc::clone(&daemon),
+            model,
+            sense_host,
+            token: token.clone(),
+            default_lane: config.default_lane,
+            started_at_ms,
+            events,
+            stop: Arc::clone(&stop),
+            listen_addr: addr,
+            write_descriptor: config.write_descriptor,
+            active: AtomicUsize::new(0),
+        });
+
+        if config.write_descriptor {
+            let desc = DaemonDescriptor {
+                pid: std::process::id(),
+                addr: addr.to_string(),
+                token: token.clone(),
+                agent: daemon.bundle().agent.name.clone(),
+                started_at_ms,
+            };
+            write_descriptor(daemon.bundle().root(), &desc).map_err(|e| {
+                DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
+            })?;
+        }
+
+        let accept_state = Arc::clone(&state);
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if accept_state.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(stream) = stream else { continue };
+                if accept_state.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    accept_state.active.fetch_sub(1, Ordering::SeqCst);
+                    let mut s = stream;
+                    let _ = write_http(
+                        &mut s,
+                        &HttpResp::json(
+                            503,
+                            "Service Unavailable",
+                            &json!({"error": {"code": "overloaded", "message": "too many concurrent control connections"}}),
+                        ),
+                    );
+                    continue;
+                }
+                let conn_state = Arc::clone(&accept_state);
+                std::thread::spawn(move || {
+                    handle_connection(&conn_state, stream);
+                    conn_state.active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        Ok(Self {
+            addr,
+            token,
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://{}/v1/events", self.addr)
+    }
+
+    pub fn bearer_token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn events(&self) -> Arc<EventBus> {
+        Arc::clone(&self.state.events)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.state.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn client(&self) -> ControlClient {
+        ControlClient::new(self.base_url(), self.token.clone())
+    }
+
+    pub fn shutdown(&mut self) {
+        self.state.request_shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct HttpReq {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpReq {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn query_param(&self, key: &str) -> Option<String> {
+        for pair in self.query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(percent_decode(v));
+            }
+        }
+        None
+    }
+}
+
+struct HttpResp {
+    code: u16,
+    reason: &'static str,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResp {
+    fn json(code: u16, reason: &'static str, value: &Value) -> Self {
+        Self {
+            code,
+            reason,
+            headers: vec![("Content-Type", "application/json".into())],
+            body: serde_json::to_vec(value).unwrap_or_default(),
+        }
+    }
+
+    fn err(code: u16, reason: &'static str, slug: &str, message: &str) -> Self {
+        Self::json(
+            code,
+            reason,
+            &json!({"ok": false, "error": {"code": slug, "message": message}}),
+        )
+    }
+}
+
+fn write_http(stream: &mut TcpStream, resp: &HttpResp) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason);
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.body.len()
+    ));
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()
+}
+
+fn read_line_capped(reader: &mut BufReader<TcpStream>) -> std::result::Result<String, HttpResp> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take(MAX_HEADER_LINE as u64 + 1)
+        .read_line(&mut line)
+        .map_err(|_| HttpResp::err(400, "Bad Request", "bad_request", "connection closed"))?;
+    if n == 0 {
+        return Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "bad_request",
+            "empty request",
+        ));
+    }
+    if line.len() > MAX_HEADER_LINE {
+        return Err(HttpResp::err(
+            431,
+            "Request Header Fields Too Large",
+            "header_too_large",
+            "header line exceeded limit",
+        ));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn read_http_request(reader: &mut BufReader<TcpStream>) -> std::result::Result<HttpReq, HttpResp> {
+    let req_line = read_line_capped(reader)?;
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "bad_request",
+            "malformed HTTP request line",
+        ));
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpResp::err(
+            505,
+            "HTTP Version Not Supported",
+            "http_version",
+            "only HTTP/1.x is supported",
+        ));
+    }
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line_capped(reader)?;
+        if line.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(HttpResp::err(
+                431,
+                "Request Header Fields Too Large",
+                "too_many_headers",
+                "header count exceeded limit",
+            ));
+        }
+        let (k, v) = line.split_once(':').ok_or_else(|| {
+            HttpResp::err(400, "Bad Request", "bad_header", "malformed HTTP header")
+        })?;
+        headers.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    let mut req = HttpReq {
+        method: method.to_string(),
+        path,
+        query,
+        headers,
+        body: Vec::new(),
+    };
+    if let Some(len_str) = req.header("content-length") {
+        let len = len_str.parse::<usize>().map_err(|_| {
+            HttpResp::err(
+                400,
+                "Bad Request",
+                "bad_content_length",
+                "invalid Content-Length",
+            )
+        })?;
+        if len > MAX_BODY_BYTES {
+            return Err(HttpResp::err(
+                413,
+                "Payload Too Large",
+                "payload_too_large",
+                "request body exceeded 1 MiB cap",
+            ));
+        }
+        let mut body = vec![0u8; len];
+        reader
+            .read_exact(&mut body)
+            .map_err(|_| HttpResp::err(400, "Bad Request", "truncated_body", "truncated body"))?;
+        req.body = body;
+    }
+    Ok(req)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim();
+    if bare.is_empty() {
+        return false;
+    }
+    if let Some(rest) = bare.strip_prefix('[') {
+        return rest.starts_with("::1]");
+    }
+    let name = bare.split(':').next().unwrap_or("");
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+fn origin_is_loopback(origin: &str) -> bool {
+    let stripped = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("ws://"))
+        .or_else(|| origin.strip_prefix("wss://"))
+        .unwrap_or("");
+    let authority = stripped.split('/').next().unwrap_or("");
+    is_loopback_host(authority)
+}
+
+fn loopback_headers_ok(req: &HttpReq) -> bool {
+    if let Some(host) = req.header("host")
+        && !is_loopback_host(host)
+    {
+        return false;
+    }
+    if let Some(origin) = req.header("origin")
+        && !origin_is_loopback(origin)
+    {
+        return false;
+    }
+    true
+}
+
+fn check_bearer(state: &ServerState, req: &HttpReq, allow_query: bool) -> bool {
+    if let Some(auth) = req.header("authorization")
+        && let Some(tok) = auth.strip_prefix("Bearer ")
+        && ct_eq(tok.trim().as_bytes(), state.token.as_bytes())
+    {
+        return true;
+    }
+    if allow_query
+        && let Some(tok) = req.query_param("token")
+        && ct_eq(tok.trim().as_bytes(), state.token.as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let req = match read_http_request(&mut reader) {
+        Ok(r) => r,
+        Err(resp) => {
+            let _ = write_http(&mut stream, &resp);
+            return;
+        }
+    };
+    if !loopback_headers_ok(&req) {
+        let _ = write_http(
+            &mut stream,
+            &HttpResp::err(
+                403,
+                "Forbidden",
+                "forbidden_origin",
+                "Host and Origin must be loopback",
+            ),
+        );
+        return;
+    }
+    if req.path == "/v1/events"
+        && req.method == "GET"
+        && req
+            .header("upgrade")
+            .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+    {
+        if !check_bearer(state, &req, true) {
+            let mut r = HttpResp::err(
+                401,
+                "Unauthorized",
+                "unauthorized",
+                "valid bearer token required for WS /v1/events",
+            );
+            r.headers.push(("WWW-Authenticate", "Bearer".into()));
+            let _ = write_http(&mut stream, &r);
+            return;
+        }
+        handle_websocket(state, &req, reader, stream);
+        return;
+    }
+    if !check_bearer(state, &req, false) {
+        let mut r = HttpResp::err(
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "Authorization: Bearer <token> header is required",
+        );
+        r.headers.push(("WWW-Authenticate", "Bearer".into()));
+        let _ = write_http(&mut stream, &r);
+        return;
+    }
+    let resp = dispatch_http(state, &req);
+    let _ = write_http(&mut stream, &resp);
+}
+
+fn parse_json_body(body: &[u8]) -> std::result::Result<Value, HttpResp> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        HttpResp::err(
+            400,
+            "Bad Request",
+            "invalid_json",
+            &format!("invalid JSON body: {e}"),
+        )
+    })
+}
+
+fn parse_lane_opt(v: Option<&str>, default: LaneName) -> std::result::Result<LaneName, HttpResp> {
+    match v {
+        None | Some("") => Ok(default),
+        Some("outward") => Ok(LaneName::Outward),
+        Some("inner") => Ok(LaneName::Inner),
+        Some(other) => Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "invalid_lane",
+            &format!("unknown lane `{other}`; use outward or inner"),
+        )),
+    }
+}
+
+fn parse_trust_opt(v: Option<&str>) -> std::result::Result<Trust, HttpResp> {
+    match v {
+        None | Some("") | Some("friend") => Ok(Trust::Friend),
+        Some("stranger") => Ok(Trust::Stranger),
+        Some("acquaintance") => Ok(Trust::Acquaintance),
+        Some("family") => Ok(Trust::Family),
+        Some(other) => Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "invalid_trust",
+            &format!("unknown trust `{other}`"),
+        )),
+    }
+}
+
+fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
+    let segs: Vec<&str> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (req.method.as_str(), segs.as_slice()) {
+        ("GET", ["v1", "health"]) => {
+            let now = state.daemon.clock().now_ms();
+            HttpResp::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+                    "agent": state.daemon.bundle().agent.name,
+                    "pid": std::process::id(),
+                    "uptime_ms": now.saturating_sub(state.started_at_ms),
+                    "paused": state.daemon.is_paused(),
+                }),
+            )
+        }
+        ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
+        {
+            Ok(data) => HttpResp::json(200, "OK", &data),
+            Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+        },
+        ("GET", ["v1", "conversations"]) => match state.daemon.list_conversations() {
+            Ok(data) => HttpResp::json(200, "OK", &data),
+            Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+        },
+        ("GET", ["v1", "conversations", id]) => {
+            let session = percent_decode(id);
+            match state.daemon.read_conversation(&session) {
+                Ok(data) => HttpResp::json(200, "OK", &data),
+                Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+            }
+        }
+        ("POST", ["v1", "conversations", id, "messages"]) => {
+            let session = percent_decode(id);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Some(message) = body
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_message",
+                    "`message` (non-empty string) is required",
+                );
+            };
+            let lane = match parse_lane_opt(
+                body.get("lane").and_then(Value::as_str),
+                state.default_lane,
+            ) {
+                Ok(l) => l,
+                Err(r) => return r,
+            };
+            let trust = match parse_trust_opt(body.get("trust").and_then(Value::as_str)) {
+                Ok(t) => t,
+                Err(r) => return r,
+            };
+            let mut turn_req = TurnRequest::new(&session, message);
+            turn_req.lane = lane;
+            turn_req.trust = trust;
+            turn_req.inbound_key = body
+                .get("inbound_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let now = state.daemon.clock().now_ms();
+            state.events.publish(
+                "turn_started",
+                json!({"session": session, "lane": lane.as_str()}),
+                now,
+            );
+            match state
+                .daemon
+                .run_turn_arc(&turn_req, Arc::clone(&state.model))
+            {
+                Ok(report) => {
+                    let event_name = if report.approval.is_some() {
+                        "approval_required"
+                    } else {
+                        "turn_completed"
+                    };
+                    let mut payload = report.to_json();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("session".into(), json!(session));
+                    }
+                    state.events.publish(
+                        event_name,
+                        payload.clone(),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(200, "OK", &payload)
+                }
+                Err(e) => {
+                    let status = match e {
+                        DaemonError::BundleNotReady(_) | DaemonError::LaneIncomplete(_) => 409,
+                        _ => 500,
+                    };
+                    let reason = if status == 409 {
+                        "Conflict"
+                    } else {
+                        "Internal Server Error"
+                    };
+                    HttpResp::err(status, reason, e.code(), &e.to_string())
+                }
+            }
+        }
+        ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
+            Ok(data) => HttpResp::json(200, "OK", &data),
+            Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+        },
+        ("GET", ["v1", "senses"]) => HttpResp::json(
+            200,
+            "OK",
+            &state.daemon.senses_snapshot(state.sense_host.as_ref()),
+        ),
+        ("GET", ["v1", "approvals"]) => match state.daemon.approvals_snapshot() {
+            Ok(data) => HttpResp::json(200, "OK", &data),
+            Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+        },
+        ("POST", ["v1", "approvals", id, "decide"]) => {
+            let checkpoint_id = percent_decode(id);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Some(digest) = body
+                .get("digest")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_digest",
+                    "`digest` is required to decide a digest-bound approval",
+                );
+            };
+            let Some(approved) = body.get("approved").and_then(Value::as_bool) else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_approved",
+                    "`approved` (boolean) is required",
+                );
+            };
+            let trust = match parse_trust_opt(body.get("trust").and_then(Value::as_str)) {
+                Ok(t) => t,
+                Err(r) => return r,
+            };
+            let lane = match parse_lane_opt(
+                body.get("lane").and_then(Value::as_str),
+                state.default_lane,
+            ) {
+                Ok(l) => l,
+                Err(r) => return r,
+            };
+            let session_override = body
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let answer = ApprovalAnswer {
+                checkpoint_id: checkpoint_id.clone(),
+                digest: digest.to_string(),
+                approved,
+                actor_trust: trust,
+            };
+            match state.daemon.decide_approval(
+                &answer,
+                session_override.as_deref(),
+                lane,
+                state.model.as_ref(),
+            ) {
+                Ok(report) => {
+                    let payload = report.to_json();
+                    state.events.publish(
+                        "approval_decided",
+                        json!({"checkpoint_id": checkpoint_id, "approved": approved, "result": payload}),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(200, "OK", &payload)
+                }
+                Err(e) => HttpResp::err(409, "Conflict", e.code(), &e.to_string()),
+            }
+        }
+        ("POST", ["v1", "actions", name]) => {
+            let action = percent_decode(name);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            if action == "shutdown" {
+                let s = Arc::clone(state);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    s.request_shutdown();
+                });
+                return HttpResp::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "action": "shutdown",
+                        "outcome": {
+                            "ax": "outcome/1",
+                            "action": "shutdown",
+                            "effect": "private",
+                            "audience": {"only": true, "who": "only you"},
+                            "target": {"kind": "daemon", "id": state.daemon.bundle().agent.name},
+                            "state": "done",
+                            "summary": "Daemon shutting down and flushing snapshots.",
+                            "postcondition": {"checked": false, "holds": null, "how": "shutdown scheduled"},
+                            "receipt": null,
+                            "next": [{"command": "ouro-v2 up --json", "why": "start the daemon again"}],
+                        }
+                    }),
+                );
+            }
+            match state.daemon.execute_action(
+                &action,
+                &body,
+                state.sense_host.as_ref(),
+                state.model.as_ref(),
+                state.default_lane,
+            ) {
+                Ok(res) => {
+                    state.events.publish(
+                        "action_executed",
+                        json!({"action": action, "state": res["outcome"]["state"]}),
+                        state.daemon.clock().now_ms(),
+                    );
+                    if action == "pause" || action == "resume" {
+                        state.events.publish(
+                            "pause_changed",
+                            json!({"paused": action == "pause"}),
+                            state.daemon.clock().now_ms(),
+                        );
+                    }
+                    HttpResp::json(200, "OK", &res)
+                }
+                Err(e) => {
+                    let status = match e {
+                        DaemonError::UnknownAction(_) => 404,
+                        DaemonError::InvalidActionInput(_) => 400,
+                        _ => 409,
+                    };
+                    let reason = match status {
+                        404 => "Not Found",
+                        400 => "Bad Request",
+                        _ => "Conflict",
+                    };
+                    HttpResp::err(status, reason, e.code(), &e.to_string())
+                }
+            }
+        }
+        ("GET", ["v1", "composed-ui", view]) => {
+            let view_name = percent_decode(view);
+            match state
+                .daemon
+                .composed_ui_view(&view_name, state.sense_host.as_ref())
+            {
+                Ok(tree) => HttpResp::json(200, "OK", &tree),
+                Err(msg) => HttpResp::err(404, "Not Found", "unknown_view", &msg),
+            }
+        }
+        _ => HttpResp::err(
+            404,
+            "Not Found",
+            "not_found",
+            &format!("no route for {} {}", req.method, req.path),
+        ),
+    }
+}
+
+// ---- RFC 6455 WebSocket (`WS /v1/events`) ---------------------------------------------------
+
+fn ws_accept_key(client_key: &str) -> String {
+    let mut sha = Sha1::new();
+    sha.update(client_key.trim().as_bytes());
+    sha.update(WS_GUID.as_bytes());
+    B64.encode(sha.finalize())
+}
+
+fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        frame.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut header = [0u8; 2];
+    reader.read_exact(&mut header)?;
+    let opcode = header[0] & 0x0f;
+    let masked = (header[1] & 0x80) != 0;
+    let mut len = u64::from(header[1] & 0x7f);
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext)?;
+        len = u64::from(u16::from_be_bytes(ext));
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext)?;
+        len = u64::from_be_bytes(ext);
+    }
+    if len > MAX_BODY_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "websocket frame too large",
+        ));
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m)?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload)?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Ok((opcode, payload))
+}
+
+fn handle_websocket(
+    state: &Arc<ServerState>,
+    req: &HttpReq,
+    mut reader: BufReader<TcpStream>,
+    mut stream: TcpStream,
+) {
+    let Some(key) = req.header("sec-websocket-key") else {
+        let _ = write_http(
+            &mut stream,
+            &HttpResp::err(
+                400,
+                "Bad Request",
+                "missing_ws_key",
+                "Sec-WebSocket-Key header is required",
+            ),
+        );
+        return;
+    };
+    let accept = ws_accept_key(key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let hello = json!({
+        "type": "hello",
+        "ts_ms": state.daemon.clock().now_ms(),
+        "data": {
+            "agent": state.daemon.bundle().agent.name,
+            "engine": ENGINE_NAME,
+            "paused": state.daemon.is_paused(),
+        }
+    })
+    .to_string();
+    let writer = Arc::new(Mutex::new(stream));
+    {
+        let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if w.write_all(&encode_ws_frame(0x1, hello.as_bytes()))
+            .is_err()
+            || w.flush().is_err()
+        {
+            return;
+        }
+    }
+
+    let (sub_id, rx) = state.events.subscribe();
+    let closed = Arc::new(AtomicBool::new(false));
+    let writer_clone = Arc::clone(&writer);
+    let closed_clone = Arc::clone(&closed);
+    let stop_clone = Arc::clone(&state.stop);
+
+    let push_thread = std::thread::spawn(move || {
+        while !closed_clone.load(Ordering::SeqCst) && !stop_clone.load(Ordering::SeqCst) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(msg) => {
+                    let frame = encode_ws_frame(0x1, msg.as_bytes());
+                    let mut w = writer_clone.lock().unwrap_or_else(PoisonError::into_inner);
+                    if w.write_all(&frame).is_err() || w.flush().is_err() {
+                        closed_clone.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+
+    while !closed.load(Ordering::SeqCst) && !state.stop.load(Ordering::SeqCst) {
+        match read_ws_frame(&mut reader) {
+            Ok((0x8, _)) => {
+                // Close frame
+                let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = w.write_all(&encode_ws_frame(0x8, &[]));
+                let _ = w.flush();
+                break;
+            }
+            Ok((0x9, payload)) => {
+                // Ping -> Pong
+                let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if w.write_all(&encode_ws_frame(0xA, &payload)).is_err() || w.flush().is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+
+    closed.store(true, Ordering::SeqCst);
+    state.events.unsubscribe(sub_id);
+    let _ = push_thread.join();
+}
+
+// ---- Loopback ControlClient (used by ouro-cli & tests) --------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ControlClient {
+    base_url: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl ControlClient {
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(10))
+            .build();
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: token.into(),
+            agent,
+        }
+    }
+
+    pub fn from_descriptor(desc: &DaemonDescriptor) -> Self {
+        Self::new(desc.base_url(), desc.token.clone())
+    }
+
+    pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call();
+        parse_client_resp(resp)
+    }
+
+    pub fn post(&self, path: &str, body: &Value) -> std::result::Result<(u16, Value), String> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        parse_client_resp(resp)
+    }
+
+    pub fn health(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/health"))
+    }
+
+    pub fn status(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/status"))
+    }
+
+    pub fn conversations(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/conversations"))
+    }
+
+    pub fn conversation(&self, id: &str) -> std::result::Result<Value, String> {
+        expect_200(self.get(&format!("/v1/conversations/{id}")))
+    }
+
+    pub fn post_message(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
+        expect_200(self.post(&format!("/v1/conversations/{id}/messages"), body))
+    }
+
+    pub fn obligations(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/obligations"))
+    }
+
+    pub fn senses(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/senses"))
+    }
+
+    pub fn approvals(&self) -> std::result::Result<Value, String> {
+        expect_200(self.get("/v1/approvals"))
+    }
+
+    pub fn decide_approval(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
+        expect_200(self.post(&format!("/v1/approvals/{id}/decide"), body))
+    }
+
+    pub fn action(&self, name: &str, body: &Value) -> std::result::Result<Value, String> {
+        expect_200(self.post(&format!("/v1/actions/{name}"), body))
+    }
+
+    pub fn composed_ui(&self, view: &str) -> std::result::Result<Value, String> {
+        expect_200(self.get(&format!("/v1/composed-ui/{view}")))
+    }
+
+    pub fn shutdown(&self) -> std::result::Result<Value, String> {
+        self.action("shutdown", &json!({}))
+    }
+}
+
+fn parse_client_resp(
+    resp: std::result::Result<ureq::Response, ureq::Error>,
+) -> std::result::Result<(u16, Value), String> {
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            let text = r.into_string().unwrap_or_default();
+            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+            Ok((status, v))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+            Ok((code, v))
+        }
+        Err(ureq::Error::Transport(t)) => Err(t.to_string()),
+    }
+}
+
+fn expect_200(
+    res: std::result::Result<(u16, Value), String>,
+) -> std::result::Result<Value, String> {
+    let (status, val) = res?;
+    if (200..300).contains(&status) {
+        Ok(val)
+    } else {
+        let msg = val
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed");
+        Err(format!("HTTP {status}: {msg}"))
+    }
+}

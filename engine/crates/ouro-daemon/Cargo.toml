@@ -10,9 +10,19 @@ ouro-core.workspace = true
 ouro-arc.workspace = true
 ouro-mind.workspace = true
 ouro-providers.workspace = true
+ouro-sandbox.workspace = true
+ouro-tools.workspace = true
+ouro-mcp.workspace = true
+ouro-sense-host.workspace = true
+ouro-sense-sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+base64.workspace = true
+ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

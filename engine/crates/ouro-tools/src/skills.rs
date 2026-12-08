@@ -280,7 +280,7 @@ impl SkillRegistryBuilder {
 }
 
 /// Merged, conflict-free view of all skills.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SkillRegistry {
     skills: BTreeMap<String, Skill>,
     shadowed: Vec<String>,
