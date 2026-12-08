@@ -1,11 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ouro_core::policy::ApprovalAnswer;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::MemorySink;
 use ouro_core::{
-    CancelToken, Effect, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, DaemonError, SyntheticModel, TurnRequest, provider_settings};
+use ouro_daemon::credentials::{
+    CredentialError, CredentialLookup, CredentialManager, CredentialSource, MemoryKeychain,
+};
+use ouro_daemon::{
+    Daemon, DaemonError, SyntheticModel, TurnRequest, build_lane_executor, provider_settings,
+};
+use ouro_mind::{Bundle, LaneName};
+use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -295,6 +304,163 @@ fn provider_names_map_to_adapters_and_unknown_names_are_refused() {
     }
     let err = provider_settings("nope", "x").unwrap_err();
     assert_eq!(err.code(), "provider_unsupported");
+}
+
+#[test]
+fn github_copilot_json_credential_uses_direct_ghe_bearer_and_redacts_inner_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "inner": {"provider": "github-copilot", "model": "gemini-4-neon"},
+        })),
+    );
+    let bundle = Bundle::load(&root).unwrap();
+
+    // 1. JSON credential with non-HTTPS non-loopback base_url is rejected fail-closed.
+    let bad_payload = json!({
+        "token": "opaque-secret-token-never-leak-777",
+        "base_url": "http://copilot-api.example.ghe.com"
+    })
+    .to_string();
+    let err = provider_settings("github-copilot", &bad_payload).unwrap_err();
+    assert_eq!(err.code(), "credential_error");
+    assert!(
+        !err.to_string()
+            .contains("opaque-secret-token-never-leak-777")
+    );
+
+    // 2. CredentialManager::store also rejects non-HTTPS non-loopback base_url and redacts inner tokens.
+    let redactor = Arc::new(SecretRedactor::new());
+    let keychain = Arc::new(MemoryKeychain::new());
+    let creds = CredentialManager::new("ghe-agent", Arc::clone(&redactor))
+        .with_keychain(Arc::clone(&keychain) as Arc<dyn ouro_daemon::KeychainBackend>);
+    assert!(matches!(
+        creds.store("github-copilot", &bad_payload),
+        Err(CredentialError::Invalid { .. })
+    ));
+
+    let ghe_token = "gho_ghe_direct_bearer_token_9876543210";
+    let ghe_payload = json!({
+        "token": ghe_token,
+        "base_url": "https://copilot-api.example.ghe.com"
+    })
+    .to_string();
+    assert_eq!(
+        creds.store("github-copilot", &ghe_payload).unwrap(),
+        CredentialSource::Keychain
+    );
+
+    // Also verify opaque (non-gho_) inner tokens in JSON payloads are registered with SecretRedactor.
+    let opaque_inner = "opaque-copilot-inner-secret-xyz987";
+    let opaque_payload = json!({
+        "githubToken": opaque_inner,
+        "baseUrl": "https://copilot-api.example.ghe.com"
+    })
+    .to_string();
+    let redactor2 = Arc::new(SecretRedactor::new());
+    let creds2 = CredentialManager::new("ghe-agent-2", Arc::clone(&redactor2))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    let resolved = creds2
+        .resolve(
+            "github-copilot",
+            &CredentialLookup {
+                inline: Some((opaque_payload.clone(), CredentialSource::Stdin)),
+                ..CredentialLookup::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved.source, CredentialSource::Stdin);
+    assert!(
+        !redactor2
+            .redact(&format!("error mentioning {opaque_inner}"))
+            .contains(opaque_inner),
+        "inner token from JSON credential must be redacted on its own"
+    );
+    assert!(
+        !redactor2
+            .redact(&format!("raw {opaque_payload}"))
+            .contains(opaque_inner),
+        "raw JSON credential must also be redacted"
+    );
+
+    // 3. provider_settings returns direct CopilotConfig with copilot-developer-cli.
+    let settings = provider_settings("github-copilot", &ghe_payload).unwrap();
+    let ProviderSettings::Copilot(cfg) = settings else {
+        panic!("expected ProviderSettings::Copilot");
+    };
+    assert_eq!(cfg.base_url, "https://copilot-api.example.ghe.com");
+    assert_eq!(cfg.integration_id, "copilot-developer-cli");
+    assert_eq!(cfg.credential_token(), ghe_token);
+
+    // 4. End-to-end build_lane_executor against FakeTransport makes ZERO calls to api.github.com
+    //    and succeeds on /models + /chat/completions for gemini-4-neon.
+    let transport = Arc::new(FakeTransport::new());
+    transport.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data":[{
+                "id":"gemini-4-neon",
+                "capabilities":{"limits":{"max_context_window_tokens":1048576,"max_output_tokens":65536},
+                "supports":{"tool_calls":true,"vision":true,"reasoning_effort":["low","medium","high"]}},
+                "supported_endpoints":["/chat/completions"]
+            }]}),
+        ),
+    );
+    transport.route(
+        "/chat/completions",
+        FakeResponse::sse(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello ghe\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    );
+    let exec = build_lane_executor(
+        &bundle.agent,
+        LaneName::Outward,
+        &creds,
+        &CredentialLookup::default(),
+        transport.clone(),
+        Arc::new(ManualClock::new(1_000)),
+        Arc::new(MemorySink::default()),
+    )
+    .unwrap();
+    let req = ModelRequest::new("outward", "gemini-4-neon", vec![Message::user_text("ping")]);
+    let mut text = String::new();
+    for ev in exec.complete(&req, &CancelToken::new()).unwrap() {
+        if let ModelEvent::TextDelta(chunk) = ev.unwrap() {
+            text.push_str(&chunk);
+        }
+    }
+    assert_eq!(text, "hello ghe");
+
+    let reqs = transport.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs.iter()
+            .all(|r| !r.url.contains("copilot_internal/v2/token"))
+    );
+    assert_eq!(reqs[0].url, "https://copilot-api.example.ghe.com/models");
+    assert_eq!(
+        reqs[0].header("authorization"),
+        Some("Bearer gho_ghe_direct_bearer_token_9876543210")
+    );
+    assert_eq!(
+        reqs[0].header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
+    assert_eq!(
+        reqs[1].url,
+        "https://copilot-api.example.ghe.com/chat/completions"
+    );
+    assert_eq!(
+        reqs[1].header("authorization"),
+        Some("Bearer gho_ghe_direct_bearer_token_9876543210")
+    );
+    assert_eq!(
+        reqs[1].header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
 }
 
 #[test]

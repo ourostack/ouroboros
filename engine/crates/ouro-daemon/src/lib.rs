@@ -89,6 +89,8 @@ pub enum DaemonError {
     UnsupportedProvider(String),
     #[error("provider `{provider}` needs a credential; run `ouro-v2 auth --provider {provider}`")]
     CredentialRequired { provider: String },
+    #[error("invalid credential for provider `{provider}`: {detail}")]
+    InvalidCredential { provider: String, detail: String },
     #[error("turn failed: {0}")]
     Turn(#[from] TurnError),
     #[error(transparent)]
@@ -117,6 +119,7 @@ impl DaemonError {
             Self::LaneIncomplete(_) => "lane_incomplete",
             Self::UnsupportedProvider(_) => "provider_unsupported",
             Self::CredentialRequired { .. } => "credential_required",
+            Self::InvalidCredential { .. } => "credential_error",
             Self::Turn(_) => "turn_failed",
             Self::Compaction(_) => "compaction_failed",
             Self::History { .. } => "history_unreadable",

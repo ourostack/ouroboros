@@ -1095,7 +1095,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 Err(e) => {
                     let status = match e {
                         DaemonError::UnknownAction(_) => 404,
-                        DaemonError::InvalidActionInput(_) => 400,
+                        DaemonError::InvalidActionInput(_)
+                        | DaemonError::InvalidCredential { .. } => 400,
                         _ => 409,
                     };
                     let reason = match status {
