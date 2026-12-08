@@ -60,7 +60,8 @@ pub use mcp_bridge::{
 };
 pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
 pub use sense_bridge::{
-    DaemonTurnRunner, build_sense_host, host_config_from_daemon, senses_snapshot,
+    DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
+    ensure_sense_token, host_config_from_daemon, sense_token_path, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub use tools::DaemonTools;
@@ -206,6 +207,8 @@ pub struct Daemon {
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    /// Live `ouro-sense-host::Host` attached when the daemon serves out-of-process sense plugins.
+    sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, and ACP.
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -281,8 +284,30 @@ impl Daemon {
             extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            sense_host: Arc::new(Mutex::new(None)),
             session_locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn attach_sense_host(&self, host: Host) {
+        *self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(host);
+    }
+
+    pub fn detach_sense_host(&self) {
+        *self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub fn sense_host(&self) -> Option<Host> {
+        self.sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
@@ -374,6 +399,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
             on_arc_write: Some(on_write),
+            sense_host: Arc::clone(&self.sense_host),
             extra: self.extra_tools.clone(),
         });
         // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
@@ -539,6 +565,12 @@ impl Daemon {
     }
 
     pub fn status_with_host(&self, sense_host: Option<&Host>) -> Result<Value> {
+        let attached = if sense_host.is_none() {
+            self.sense_host()
+        } else {
+            None
+        };
+        let effective_host = sense_host.or(attached.as_ref());
         let db = bundle_db_path(self.bundle.root());
         let mut records = serde_json::Map::new();
         let mut pending_approvals = 0usize;
@@ -589,7 +621,7 @@ impl Daemon {
             "pending_approvals": pending_approvals,
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
-            "senses": sense_bridge::senses_snapshot(self, sense_host),
+            "senses": sense_bridge::senses_snapshot(self, effective_host),
         }))
     }
 
@@ -708,7 +740,12 @@ impl Daemon {
     }
 
     pub fn senses_snapshot(&self, sense_host: Option<&Host>) -> Value {
-        sense_bridge::senses_snapshot(self, sense_host)
+        let attached = if sense_host.is_none() {
+            self.sense_host()
+        } else {
+            None
+        };
+        sense_bridge::senses_snapshot(self, sense_host.or(attached.as_ref()))
     }
 
     pub fn list_conversations(&self) -> Result<Value> {
@@ -858,6 +895,9 @@ impl Daemon {
             "pause" | "resume" => {
                 let paused = action == "pause";
                 self.set_paused(paused)?;
+                if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
+                    h.notify_pause(paused);
+                }
                 let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({
                     "ok": true,
@@ -1177,6 +1217,93 @@ impl Daemon {
                         "next": [{"command": "ouro-v2 approvals --json", "why": "check remaining approvals"}],
                     },
                     "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "delegate" => {
+                let task = input
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "`task` (non-empty string) is required".into(),
+                        )
+                    })?;
+                let session = input
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("mcp");
+                let lane = match input.get("lane").and_then(Value::as_str) {
+                    Some("inner") => LaneName::Inner,
+                    Some("outward") | None | Some("") => default_lane,
+                    Some(other) => {
+                        return Err(DaemonError::InvalidActionInput(format!(
+                            "unknown lane `{other}`; use outward or inner"
+                        )));
+                    }
+                };
+                let trust = match input.get("trust").and_then(Value::as_str) {
+                    Some("stranger") => Trust::Stranger,
+                    Some("acquaintance") => Trust::Acquaintance,
+                    Some("family") => Trust::Family,
+                    Some("friend") | None | Some("") => Trust::Friend,
+                    Some(other) => {
+                        return Err(DaemonError::InvalidActionInput(format!(
+                            "unknown trust `{other}`"
+                        )));
+                    }
+                };
+                let m = model_arc.ok_or_else(|| {
+                    DaemonError::ControlApi("delegate action requires shared model executor".into())
+                })?;
+                let data = self.delegate_subagent(session, task, lane, trust, m)?;
+                Ok(json!({
+                    "ok": true,
+                    "action": "delegate",
+                    "data": data,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "delegate",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "agent", "id": agent},
+                        "state": "done",
+                        "summary": "Delegated sub-agent task completed.",
+                        "postcondition": {"checked": true, "holds": true, "how": "ran isolated sub-agent and persisted record in arc"},
+                        "receipt": null,
+                        "next": [],
+                    },
+                }))
+            }
+            "search" => {
+                let query = input
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "`query` (non-empty string) is required".into(),
+                        )
+                    })?;
+                let data = self.search(query);
+                let count = data["matches"].as_array().map_or(0, Vec::len);
+                Ok(json!({
+                    "ok": true,
+                    "action": "search",
+                    "data": data,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "search",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "agent", "id": agent},
+                        "state": "done",
+                        "summary": format!("Found {count} memory match(es)."),
+                        "postcondition": {"checked": true, "holds": true, "how": "searched desk diary, notes, and arc records"},
+                        "receipt": null,
+                        "next": [],
+                    },
                 }))
             }
             "job-kill" => {

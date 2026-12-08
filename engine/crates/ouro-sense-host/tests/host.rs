@@ -689,3 +689,67 @@ fn a_reconnect_replaces_the_old_link_and_the_old_disconnect_does_not_remove_it()
     first_served.join().unwrap();
     assert!(rig.host.is_connected("voice"));
 }
+
+#[test]
+fn send_proactive_delivers_journals_dedupes_and_respects_pause_switch() {
+    let rig = rig_with(echo_runner(), |_| {});
+
+    // Disconnected sense fails cleanly.
+    let err = rig
+        .host
+        .send_proactive("chat", "conv-1", "hello", "pro-0")
+        .unwrap_err();
+    assert!(err.contains("not connected"), "{err}");
+
+    let (client, rec) = connected(&rig, text_caps());
+
+    // Connected sense delivers outbound message, journals receipt, and emits telemetry.
+    let msg_id = rig
+        .host
+        .send_proactive("chat", "conv-42", "proactive ping", "pro-1")
+        .unwrap();
+    assert!(!msg_id.is_empty());
+    assert_eq!(rec.texts(), vec!["proactive ping"]);
+    let eff = rig.store.get_side_effect("pro-1").unwrap().unwrap();
+    assert_eq!(eff.status, SideEffectStatus::Receipt);
+    let events = rig.sink.names();
+    assert!(events.iter().any(|n| n.ends_with("outbound_attempted")));
+    assert!(events.iter().any(|n| n.ends_with("outbound_delivered")));
+
+    // Idempotent replay with the same key returns cached receipt without sending twice.
+    let replay_id = rig
+        .host
+        .send_proactive("chat", "conv-42", "proactive ping", "pro-1")
+        .unwrap();
+    assert_eq!(replay_id, msg_id);
+    assert_eq!(rec.texts().len(), 1);
+
+    // Durable global pause switch blocks proactive outbound without sending.
+    rig.host.notices().set_paused(true, 100).unwrap();
+    let paused_err = rig
+        .host
+        .send_proactive("chat", "conv-42", "blocked while paused", "pro-2")
+        .unwrap_err();
+    assert!(paused_err.contains("paused"), "{paused_err}");
+    assert_eq!(rec.texts().len(), 1);
+
+    // Unpause globally, then pause per-sense -> blocked for that sense only.
+    rig.host.notices().set_paused(false, 200).unwrap();
+    rig.store.set_flag("paused:chat", true, 201).unwrap();
+    let sense_paused = rig
+        .host
+        .send_proactive("chat", "conv-42", "blocked per-sense", "pro-3")
+        .unwrap_err();
+    assert!(sense_paused.contains("paused"), "{sense_paused}");
+    assert_eq!(rec.texts().len(), 1);
+
+    rig.store.set_flag("paused:chat", false, 202).unwrap();
+    let after_resume = rig
+        .host
+        .send_proactive("chat", "conv-42", "after resume", "pro-4")
+        .unwrap();
+    assert!(!after_resume.is_empty());
+    assert_eq!(rec.texts(), vec!["proactive ping", "after resume"]);
+
+    client.shutdown();
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic cross-platform release packager and verifier for ouro-v2.
+"""Deterministic cross-platform release packager and verifier for ouro-v2 and sense binaries.
 
 Creates bit-for-bit reproducible `.tar.gz` (Unix) and `.zip` (Windows) archives
 with normalized timestamps, ownership, sorting, and permissions, plus GNU
@@ -7,10 +7,10 @@ with normalized timestamps, ownership, sorting, and permissions, plus GNU
 behaves identically on Linux, macOS, and Windows runners.
 
 Usage:
-  package-release.py package --binary <path> --target <triple> --version <ver> --format <tar.gz|zip> --out-dir <dir> [--license <path>]
+  package-release.py package --binary <path> [--binary <path>...] --target <triple> --version <ver> --format <tar.gz|zip> --out-dir <dir> [--license <path>]
   package-release.py checksums --dir <dir> --output <path>
-  package-release.py verify --dir <dir> --checksums <path>
-  package-release.py self-test --binary <path> [--license <path>]
+  package-release.py verify --dir <dir> --checksums <path> [--expect-binary <name>...]
+  package-release.py self-test --binary <path> [--binary <path>...] [--license <path>]
 """
 
 import argparse
@@ -27,6 +27,7 @@ import zipfile
 
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]+$")
 SAFE_TARGET_RE = re.compile(r"^[0-9A-Za-z_-]+$")
+SAFE_BINARY_RE = re.compile(r"^[0-9A-Za-z._-]+$")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s/\\]+)$")
 
 # Reproducible archive timestamps (Unix epoch for tar/gzip, DOS epoch for zip).
@@ -52,24 +53,50 @@ def validate_token(value: str, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
+def strip_exe_suffix(name: str) -> str:
+    return name[:-4] if name.lower().endswith(".exe") else name
+
+
+def normalize_binary_name(name: str, is_windows: bool) -> str:
+    base = strip_exe_suffix(name)
+    validate_token(base, SAFE_BINARY_RE, "binary name")
+    return f"{base}.exe" if is_windows else base
+
+
+def as_binary_list(binaries: pathlib.Path | list[pathlib.Path]) -> list[pathlib.Path]:
+    if isinstance(binaries, pathlib.Path):
+        return [binaries]
+    return list(binaries)
+
+
 def build_entries(
-    binary: pathlib.Path,
+    binaries: pathlib.Path | list[pathlib.Path],
     target: str,
     version: str,
     license_path: pathlib.Path | None,
 ) -> tuple[str, list[tuple[str, bytes, int]]]:
     validate_token(version, SAFE_VERSION_RE, "version")
     validate_token(target, SAFE_TARGET_RE, "target")
-    if not binary.is_file():
-        raise FileNotFoundError(f"binary not found: {binary}")
+    bin_list = as_binary_list(binaries)
+    if not bin_list:
+        raise ValueError("at least one --binary path is required")
 
     stem = f"ouro-v2-{version}-{target}"
-    is_windows = "windows" in target.lower() or binary.name.lower().endswith(".exe")
-    bin_name = "ouro-v2.exe" if is_windows else "ouro-v2"
+    is_windows = "windows" in target.lower() or any(
+        b.name.lower().endswith(".exe") for b in bin_list
+    )
 
-    entries: list[tuple[str, bytes, int]] = [
-        (f"{stem}/{bin_name}", binary.read_bytes(), 0o755),
-    ]
+    entries: list[tuple[str, bytes, int]] = []
+    seen_names: set[str] = set()
+    for binary in bin_list:
+        if not binary.is_file():
+            raise FileNotFoundError(f"binary not found: {binary}")
+        bin_name = normalize_binary_name(binary.name, is_windows)
+        if bin_name in seen_names:
+            raise ValueError(f"duplicate binary name in archive: {bin_name}")
+        seen_names.add(bin_name)
+        entries.append((f"{stem}/{bin_name}", binary.read_bytes(), 0o755))
+
     if license_path is not None:
         if not license_path.is_file():
             raise FileNotFoundError(f"license file not found: {license_path}")
@@ -125,14 +152,14 @@ def write_deterministic_zip(
 
 
 def package_archive(
-    binary: pathlib.Path,
+    binaries: pathlib.Path | list[pathlib.Path],
     target: str,
     version: str,
     fmt: str,
     out_dir: pathlib.Path,
     license_path: pathlib.Path | None,
 ) -> tuple[pathlib.Path, str]:
-    stem, entries = build_entries(binary, target, version, license_path)
+    stem, entries = build_entries(binaries, target, version, license_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     if fmt == "tar.gz":
         archive = out_dir / f"{stem}.tar.gz"
@@ -177,9 +204,13 @@ def assert_safe_member(name: str, archive_name: str) -> None:
         raise RuntimeError(f"{archive_name}: path traversal in member {name!r}")
 
 
-def inspect_archive(archive: pathlib.Path) -> None:
-    expected_bin = "ouro-v2.exe" if archive.name.endswith(".zip") else "ouro-v2"
-    found_bin = False
+def inspect_archive(
+    archive: pathlib.Path, expected_binaries: list[str] | None = None
+) -> None:
+    is_windows = archive.name.endswith(".zip")
+    raw_expected = expected_binaries if expected_binaries else ["ouro-v2"]
+    expected = {normalize_binary_name(name, is_windows) for name in raw_expected}
+    found: set[str] = set()
 
     if archive.name.endswith(".tar.gz"):
         with tarfile.open(archive, mode="r:gz") as tf:
@@ -189,14 +220,15 @@ def inspect_archive(archive: pathlib.Path) -> None:
                     raise RuntimeError(
                         f"{archive.name}: non-deterministic mtime {member.mtime} on {member.name}"
                     )
-                if member.name.endswith(f"/{expected_bin}"):
+                leaf = member.name.rsplit("/", 1)[-1]
+                if leaf in expected:
                     if member.size == 0:
                         raise RuntimeError(f"{archive.name}: binary {member.name} is empty")
                     if (member.mode & 0o111) == 0:
                         raise RuntimeError(
                             f"{archive.name}: binary {member.name} is not executable (mode {oct(member.mode)})"
                         )
-                    found_bin = True
+                    found.add(leaf)
     elif archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive, mode="r") as zf:
             for info in zf.infolist():
@@ -205,18 +237,26 @@ def inspect_archive(archive: pathlib.Path) -> None:
                     raise RuntimeError(
                         f"{archive.name}: non-deterministic date_time {info.date_time} on {info.filename}"
                     )
-                if info.filename.endswith(f"/{expected_bin}"):
+                leaf = info.filename.rsplit("/", 1)[-1]
+                if leaf in expected:
                     if info.file_size == 0:
                         raise RuntimeError(f"{archive.name}: binary {info.filename} is empty")
-                    found_bin = True
+                    found.add(leaf)
     else:
         raise RuntimeError(f"unsupported archive extension: {archive.name}")
 
-    if not found_bin:
-        raise RuntimeError(f"{archive.name}: missing expected binary `{expected_bin}`")
+    missing = sorted(expected - found)
+    if missing:
+        raise RuntimeError(
+            f"{archive.name}: missing expected binary(s): {', '.join(missing)}"
+        )
 
 
-def verify_checksums(directory: pathlib.Path, checksums_path: pathlib.Path) -> int:
+def verify_checksums(
+    directory: pathlib.Path,
+    checksums_path: pathlib.Path,
+    expected_binaries: list[str] | None = None,
+) -> int:
     lines = checksums_path.read_text(encoding="utf-8").splitlines()
     if not lines:
         raise RuntimeError(f"{checksums_path}: empty checksum file")
@@ -238,32 +278,48 @@ def verify_checksums(directory: pathlib.Path, checksums_path: pathlib.Path) -> i
             raise RuntimeError(
                 f"{filename}: SHA-256 mismatch (expected {expected_hash}, actual {actual_hash})"
             )
-        inspect_archive(archive)
+        inspect_archive(archive, expected_binaries=expected_binaries)
 
     return len(seen)
 
 
-def run_self_test(binary: pathlib.Path, license_path: pathlib.Path | None) -> None:
+def run_self_test(
+    binaries: pathlib.Path | list[pathlib.Path], license_path: pathlib.Path | None
+) -> None:
+    bin_list = as_binary_list(binaries)
+    expected_names = [strip_exe_suffix(b.name) for b in bin_list]
+
     with tempfile.TemporaryDirectory(prefix="ouro-v2-pkg-selftest-") as tmp:
         root = pathlib.Path(tmp)
         run_a = root / "run-a"
         run_b = root / "run-b"
 
-        # Verify bit-for-bit determinism across repeated packaging of .tar.gz and .zip
+        # Verify bit-for-bit determinism across repeated packaging of .tar.gz and .zip,
+        # including reversed input order for multi-binary archives.
         tar_a, tar_hash_a = package_archive(
-            binary, "x86_64-unknown-linux-gnu", "v2-0.0.0-dryrun", "tar.gz", run_a, license_path
+            bin_list, "x86_64-unknown-linux-gnu", "v2-0.0.0-dryrun", "tar.gz", run_a, license_path
         )
         tar_b, tar_hash_b = package_archive(
-            binary, "x86_64-unknown-linux-gnu", "v2-0.0.0-dryrun", "tar.gz", run_b, license_path
+            list(reversed(bin_list)),
+            "x86_64-unknown-linux-gnu",
+            "v2-0.0.0-dryrun",
+            "tar.gz",
+            run_b,
+            license_path,
         )
         if tar_hash_a != tar_hash_b or tar_a.read_bytes() != tar_b.read_bytes():
             raise RuntimeError("tar.gz packaging is not bit-for-bit deterministic")
 
         zip_a, zip_hash_a = package_archive(
-            binary, "x86_64-pc-windows-msvc", "v2-0.0.0-dryrun", "zip", run_a, license_path
+            bin_list, "x86_64-pc-windows-msvc", "v2-0.0.0-dryrun", "zip", run_a, license_path
         )
         zip_b, zip_hash_b = package_archive(
-            binary, "x86_64-pc-windows-msvc", "v2-0.0.0-dryrun", "zip", run_b, license_path
+            list(reversed(bin_list)),
+            "x86_64-pc-windows-msvc",
+            "v2-0.0.0-dryrun",
+            "zip",
+            run_b,
+            license_path,
         )
         if zip_hash_a != zip_hash_b or zip_a.read_bytes() != zip_b.read_bytes():
             raise RuntimeError("zip packaging is not bit-for-bit deterministic")
@@ -273,7 +329,7 @@ def run_self_test(binary: pathlib.Path, license_path: pathlib.Path | None) -> No
         if len(rows) != 2:
             raise RuntimeError(f"expected 2 checksum rows, got {len(rows)}")
 
-        verified = verify_checksums(run_a, sums)
+        verified = verify_checksums(run_a, sums, expected_binaries=expected_names)
         if verified != 2:
             raise RuntimeError(f"expected 2 verified archives, got {verified}")
 
@@ -282,7 +338,7 @@ def run_self_test(binary: pathlib.Path, license_path: pathlib.Path | None) -> No
         raw[-1] ^= 0xFF
         tar_a.write_bytes(bytes(raw))
         try:
-            verify_checksums(run_a, sums)
+            verify_checksums(run_a, sums, expected_binaries=expected_names)
         except RuntimeError as err:
             if "SHA-256 mismatch" not in str(err):
                 raise RuntimeError(f"unexpected tamper error: {err}") from err
@@ -290,7 +346,7 @@ def run_self_test(binary: pathlib.Path, license_path: pathlib.Path | None) -> No
             raise RuntimeError("verify_checksums failed to detect archive tampering")
 
         print(
-            f"package-release self-test: PASS (tar.gz={tar_hash_a[:16]}... zip={zip_hash_a[:16]}... tamper-check=ok)"
+            f"package-release self-test: PASS (binaries={len(bin_list)} tar.gz={tar_hash_a[:16]}... zip={zip_hash_a[:16]}... tamper-check=ok)"
         )
 
 
@@ -299,7 +355,7 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_pkg = sub.add_parser("package", help="Build one deterministic release archive")
-    p_pkg.add_argument("--binary", type=pathlib.Path, required=True)
+    p_pkg.add_argument("--binary", action="append", type=pathlib.Path, required=True)
     p_pkg.add_argument("--target", required=True)
     p_pkg.add_argument("--version", required=True)
     p_pkg.add_argument("--format", choices=["tar.gz", "zip"], required=True)
@@ -313,9 +369,10 @@ def main(argv: list[str]) -> int:
     p_ver = sub.add_parser("verify", help="Verify SHA256SUMS.txt and archive structure")
     p_ver.add_argument("--dir", type=pathlib.Path, required=True)
     p_ver.add_argument("--checksums", type=pathlib.Path, required=True)
+    p_ver.add_argument("--expect-binary", action="append", default=None)
 
     p_self = sub.add_parser("self-test", help="Verify deterministic packaging and tamper detection")
-    p_self.add_argument("--binary", type=pathlib.Path, required=True)
+    p_self.add_argument("--binary", action="append", type=pathlib.Path, required=True)
     p_self.add_argument("--license", type=pathlib.Path, default=None)
 
     args = parser.parse_args(argv)
@@ -329,7 +386,7 @@ def main(argv: list[str]) -> int:
         for digest, name in rows:
             print(f"{digest}  {name}")
     elif args.cmd == "verify":
-        count = verify_checksums(args.dir, args.checksums)
+        count = verify_checksums(args.dir, args.checksums, expected_binaries=args.expect_binary)
         print(f"verified {count} archive(s) against {args.checksums.name}")
     elif args.cmd == "self-test":
         run_self_test(args.binary, args.license)

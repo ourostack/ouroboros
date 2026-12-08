@@ -22,7 +22,8 @@ use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
-    SyntheticModel, TurnRequest, build_sense_host, read_descriptor, remove_descriptor,
+    SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host, default_sense_socket_path,
+    read_descriptor, remove_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -189,6 +190,10 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             Flag::str_opt("addr", "Loopback bind address (default: 127.0.0.1:0)"),
+            Flag::str_opt(
+                "sense-socket",
+                "Unix domain socket path for out-of-process senses (default: <bundle>/state/sense.sock)",
+            ),
             Flag::bool_opt(
                 "foreground",
                 "Run the daemon in the foreground until shutdown instead of detaching",
@@ -1006,6 +1011,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "pid": desc.pid,
             "addr": desc.addr,
             "url": desc.base_url(),
+            "sense_socket": desc.sense_socket,
             "already_running": true,
         }));
         out.next = vec![
@@ -1041,22 +1047,72 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let daemon = Arc::new(daemon);
-        let sense_host =
-            build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![]).ok();
+        let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
+            .ok()
+            .map(Arc::new);
+        let custom_sock = flag(p, "sense-socket");
+        let sock_path = custom_sock
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_sense_socket_path(&root));
+        let mut sense_socket_server: Option<SenseSocketServer> = None;
+        let mut sense_socket_str: Option<String> = None;
+        if let Some(ref host) = sense_host {
+            match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
+                Ok(srv) => {
+                    sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
+                    sense_socket_server = Some(srv);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported && custom_sock.is_none() => {}
+                Err(e) => {
+                    let o = OutcomeBuilder::failed(
+                        "up",
+                        AxErrorShape {
+                            code: "control_api_error".into(),
+                            exit: EXIT_ERROR,
+                            thing: "--sense-socket".into(),
+                            problem: format!(
+                                "cannot bind sense socket `{}`: {e}",
+                                sock_path.display()
+                            ),
+                            fix: Some(
+                                "remove any conflicting file or pass a writable `--sense-socket <path>`"
+                                    .into(),
+                            ),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    return ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    };
+                }
+            }
+        }
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         let server = match ControlServer::start(
             Arc::clone(&daemon),
             model,
-            sense_host,
+            sense_host.as_ref().map(|h| (**h).clone()),
             ControlConfig {
                 bind_addr,
                 bearer_token: None,
                 write_descriptor: true,
                 default_lane: lane,
+                sense_socket: sense_socket_str,
             },
         ) {
             Ok(s) => s,
             Err(e) => {
+                if let Some(mut srv) = sense_socket_server {
+                    srv.stop();
+                }
                 let o = daemon_error_outcome(
                     "up",
                     &e,
@@ -1077,6 +1133,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             let _ = daemon.flush_snapshots_if_due();
+        }
+        if let Some(mut srv) = sense_socket_server {
+            srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
@@ -1206,6 +1265,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "pid": desc.pid,
                 "addr": desc.addr,
                 "url": desc.base_url(),
+                "sense_socket": desc.sense_socket,
                 "already_running": false,
             }));
             out.next = vec![
@@ -1272,6 +1332,10 @@ fn build_background_up_args(
     if let Some(addr) = flag(p, "addr") {
         bg_args.push("--addr".into());
         bg_args.push(addr.into());
+    }
+    if let Some(sock) = flag(p, "sense-socket") {
+        bg_args.push("--sense-socket".into());
+        bg_args.push(sock.into());
     }
     if has(p, "synthetic") {
         bg_args.push("--synthetic".into());
@@ -2053,6 +2117,10 @@ fn execute(
                         obj.insert("daemon_running".into(), json!(daemon_running));
                         if let Some((desc, _)) = &live {
                             obj.insert("daemon_addr".into(), json!(desc.addr));
+                            if let Some(sock) = &desc.sense_socket {
+                                obj.entry("sense_socket".to_string())
+                                    .or_insert_with(|| json!(sock));
+                            }
                         }
                     }
                     let ready = data["ready"] == json!(true);
@@ -2616,22 +2684,28 @@ fn execute(
             }
         }
         "mcp-serve" => {
+            let live_client = live_client_for(daemon.bundle().root()).map(|(_, c)| c);
             if let Some(addr) = flag(p, "http") {
-                let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
-                    Ok(m) => m,
-                    Err(o) => {
-                        let text = o
-                            .error
-                            .as_ref()
-                            .map(|s| error_line(TOOL_NAME, s))
-                            .unwrap_or_default();
-                        return Ok(ExecResult::Outcome { outcome: o, text });
+                let driver = match live_client {
+                    Some(client) => serve::make_live_mcp_driver(daemon, client, lane, trust),
+                    None => {
+                        let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                            Ok(m) => m,
+                            Err(o) => {
+                                let text = o
+                                    .error
+                                    .as_ref()
+                                    .map(|s| error_line(TOOL_NAME, s))
+                                    .unwrap_or_default();
+                                return Ok(ExecResult::Outcome { outcome: o, text });
+                            }
+                        };
+                        serve::make_standalone_mcp_driver(daemon, model, lane, trust)
                     }
                 };
                 let token = flag(p, "token")
                     .map(str::to_string)
                     .unwrap_or_else(|| random_hex(&OsRng, 24));
-                let driver = serve::make_driver(daemon, model, lane, trust);
                 return Ok(match serve::serve_mcp_http(addr, driver, Some(token)) {
                     Ok(server) => {
                         let url = server.url();
@@ -2699,18 +2773,23 @@ fn execute(
                     text,
                 });
             };
-            let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
-                Ok(m) => m,
-                Err(o) => {
-                    let text = o
-                        .error
-                        .as_ref()
-                        .map(|s| error_line(TOOL_NAME, s))
-                        .unwrap_or_default();
-                    return Ok(ExecResult::Outcome { outcome: o, text });
+            let driver = match live_client {
+                Some(client) => serve::make_live_mcp_driver(daemon, client, lane, trust),
+                None => {
+                    let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                        Ok(m) => m,
+                        Err(o) => {
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            return Ok(ExecResult::Outcome { outcome: o, text });
+                        }
+                    };
+                    serve::make_standalone_mcp_driver(daemon, model, lane, trust)
                 }
             };
-            let driver = serve::make_driver(daemon, model, lane, trust);
             match serve::serve_mcp(driver, stdin, writer) {
                 Ok(()) => ExecResult::ProtocolDone,
                 Err(e) => {

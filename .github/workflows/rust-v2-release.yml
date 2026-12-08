@@ -83,26 +83,42 @@ jobs:
             exit 1
           fi
 
-      - name: Build stripped ouro-v2 binary
+      - name: Build stripped ouro-v2 and sense binaries
         working-directory: engine
         env:
           OURO_V2_VERSION: v2-dryrun
         run: |
-          cargo build --release --locked --bin ouro-v2
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          BUILD_ARGS=()
+          for b in "${BINS[@]}"; do
+            BUILD_ARGS+=(--bin "$b")
+          done
+          cargo build --release --locked "${BUILD_ARGS[@]}"
+          for b in "${BINS[@]}"; do
+            test -x "./target/release/$b"
+          done
           ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
           grep -qx 'ouro-v2 v2-dryrun' "$RUNNER_TEMP/version.txt"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       - name: Run deterministic packaging self-test and dry-run archive flow
         run: |
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          BIN_ARGS=()
+          EXPECT_ARGS=()
+          for b in "${BINS[@]}"; do
+            BIN_ARGS+=(--binary "engine/target/release/$b")
+            EXPECT_ARGS+=(--expect-binary "$b")
+          done
+
           python3 engine/tools/package-release.py self-test \
-            --binary engine/target/release/ouro-v2 \
+            "${BIN_ARGS[@]}" \
             --license LICENSE
 
           DRY_DIST="$RUNNER_TEMP/dryrun-dist"
           mkdir -p "$DRY_DIST"
           python3 engine/tools/package-release.py package \
-            --binary engine/target/release/ouro-v2 \
+            "${BIN_ARGS[@]}" \
             --target x86_64-unknown-linux-gnu \
             --version v2-dryrun \
             --format tar.gz \
@@ -115,7 +131,8 @@ jobs:
           (cd "$DRY_DIST" && sha256sum -c SHA256SUMS.txt)
           python3 engine/tools/package-release.py verify \
             --dir "$DRY_DIST" \
-            --checksums "$DRY_DIST/SHA256SUMS.txt"
+            --checksums "$DRY_DIST/SHA256SUMS.txt" \
+            "${EXPECT_ARGS[@]}"
 
       - name: Build and verify distroless engine/Dockerfile.v2
         run: |
@@ -185,27 +202,27 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             format: tar.gz
-            bin: ouro-v2
+            ext: ""
             smoke: true
           - runner: macos-15
             target: x86_64-apple-darwin
             format: tar.gz
-            bin: ouro-v2
+            ext: ""
             smoke: false
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             format: tar.gz
-            bin: ouro-v2
+            ext: ""
             smoke: true
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             format: tar.gz
-            bin: ouro-v2
+            ext: ""
             smoke: true
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             format: zip
-            bin: ouro-v2.exe
+            ext: ".exe"
             smoke: true
     steps:
       - name: Checkout
@@ -232,32 +249,51 @@ jobs:
           key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-${{ matrix.target }}-
 
-      - name: Build stripped release binary
+      - name: Build stripped release binaries
         working-directory: engine
         env:
           OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin ouro-v2
-          ls -lh "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          BUILD_ARGS=()
+          for b in "${BINS[@]}"; do
+            BUILD_ARGS+=(--bin "$b")
+          done
+          cargo build --release --locked --target "${{ matrix.target }}" "${BUILD_ARGS[@]}"
+          for b in "${BINS[@]}"; do
+            ls -lh "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+          done
 
-      - name: Smoke-verify binary
+      - name: Smoke-verify binaries
         working-directory: engine
         run: |
-          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          BIN="target/${{ matrix.target }}/release/ouro-v2${{ matrix.ext }}"
           if [ "${{ matrix.smoke }}" = "true" ]; then
             OUT=$("./$BIN" --version | tr -d '\r')
             echo "Version output: $OUT"
             test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }}"
             "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+            for b in "${BINS[@]}"; do
+              test -f "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+            done
           else
-            file "$BIN"
-            file "$BIN" | grep -q 'x86_64'
+            for b in "${BINS[@]}"; do
+              F="target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+              file "$F"
+              file "$F" | grep -q 'x86_64'
+            done
           fi
 
       - name: Package deterministic archive
         run: |
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          BIN_ARGS=()
+          for b in "${BINS[@]}"; do
+            BIN_ARGS+=(--binary "engine/target/${{ matrix.target }}/release/${b}${{ matrix.ext }}")
+          done
           python engine/tools/package-release.py package \
-            --binary "engine/target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            "${BIN_ARGS[@]}" \
             --target "${{ matrix.target }}" \
             --version "${{ needs.resolve-version.outputs.version }}" \
             --format "${{ matrix.format }}" \
@@ -330,6 +366,11 @@ jobs:
       - name: Generate and verify SHA256SUMS.txt
         run: |
           DIST="${{ runner.temp }}/release-dist"
+          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          EXPECT_ARGS=()
+          for b in "${BINS[@]}"; do
+            EXPECT_ARGS+=(--expect-binary "$b")
+          done
           python3 engine/tools/package-release.py checksums \
             --dir "$DIST" \
             --output "$DIST/SHA256SUMS.txt"
@@ -337,7 +378,8 @@ jobs:
           (cd "$DIST" && sha256sum -c SHA256SUMS.txt)
           python3 engine/tools/package-release.py verify \
             --dir "$DIST" \
-            --checksums "$DIST/SHA256SUMS.txt"
+            --checksums "$DIST/SHA256SUMS.txt" \
+            "${EXPECT_ARGS[@]}"
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v7

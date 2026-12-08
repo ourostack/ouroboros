@@ -30,7 +30,7 @@ pub use keystore::{
 pub use relay::{RelayClient, RelayConfig, RelayMessage};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};
-pub use server::A2AHttpServer;
+pub use server::{A2AHttpServer, DirectSendOptions, send_direct};
 
 pub const SENSE_ID: &str = "a2a";
 pub const TRANSPORT: &str = "a2a";

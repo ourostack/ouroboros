@@ -248,3 +248,87 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
 
     sense.stop();
 }
+
+#[test]
+fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_guid() {
+    assert!(sense_imessage::is_loopback_http_url(
+        "http://127.0.0.1:1234"
+    ));
+    assert!(sense_imessage::is_loopback_http_url(
+        "http://localhost:1234"
+    ));
+    assert!(sense_imessage::is_loopback_http_url("http://[::1]:1234"));
+    assert!(!sense_imessage::is_loopback_http_url(
+        "http://example.test:1234"
+    ));
+    assert!(!sense_imessage::is_loopback_http_url(
+        "https://127.0.0.1:1234"
+    ));
+
+    let (bb_addr, bb_calls) = start_mock_bb().unwrap();
+    let (host, connector) = MockHost::new("tok-bb-pro", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+
+    // IMessageConfig::new defaults allow_loopback_http = true for http://127.0.0.1 / http://localhost!
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    assert!(cfg.allow_loopback_http);
+
+    let remote_http = IMessageConfig::new(
+        "127.0.0.1:0",
+        "http://example.test:1234",
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    assert!(!remote_http.allow_loopback_http);
+
+    let sense =
+        IMessageSense::start(cfg, "tok-bb-pro", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+
+    // Proactive outbound send (no prior inbound webhook) to an existing chatGuid works cleanly.
+    let chat_guid = "iMessage;-;+15550100001";
+    let out = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "pro-imsg-1".into(),
+        transport: "imessage".into(),
+        conversation_id: chat_guid.into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Proactive check-in".into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &out, Some(77)));
+    let resp = host
+        .recv(Duration::from_secs(2))
+        .expect("proactive receipt");
+    match resp {
+        Frame::Response {
+            id: 77,
+            outcome: Ok(v),
+        } => {
+            assert_eq!(v["external_message_id"], "bb-sent-1");
+        }
+        other => panic!("expected Ok receipt, got {other:?}"),
+    }
+
+    let calls = bb_calls.lock().unwrap();
+    let sent = calls
+        .iter()
+        .find(|(u, _)| u.starts_with("/api/v1/message/text"))
+        .expect("POST /api/v1/message/text");
+    assert_eq!(sent.1["chatGuid"], chat_guid);
+    assert_eq!(sent.1["message"], "Proactive check-in");
+    assert!(sent.1.get("selectedMessageGuid").is_none());
+    drop(calls);
+
+    sense.stop();
+}

@@ -297,6 +297,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
             bearer_token: None,
             write_descriptor: true,
             default_lane: LaneName::Outward,
+            sense_socket: None,
         },
     )
     .unwrap();
@@ -714,6 +715,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
             bearer_token: None,
             write_descriptor: false,
             default_lane: LaneName::Outward,
+            sense_socket: None,
         },
     )
     .unwrap();
@@ -828,4 +830,261 @@ fn v1_bundle_with_legacy_plain_markdown_skills_boots_cleanly_and_passes_doctor()
     let skills = inspect["skills"].as_array().unwrap();
     assert!(skills.iter().any(|s| s == "skill-management"));
     assert!(skills.iter().any(|s| s == "research-notes"));
+}
+
+#[test]
+fn auto_minted_sense_tokens_and_explicit_token_sha256_are_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("tok-agent.ouro");
+    let explicit_sha = ouro_sense_host::config::token_digest("explicit-secret-token");
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "tok-agent",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {
+                "teams": {"enabled": true},
+                "a2a": {"enabled": true, "token_sha256": explicit_sha},
+                "mail": {"enabled": false}
+            }
+        })
+        .to_string(),
+    );
+    write_file(&root, "psyche/SOUL.md", "Keep tokens safe.");
+    let daemon = Daemon::open(&root).unwrap();
+
+    let cfg1 = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    let teams_binding = cfg1.binding("teams").expect("teams auto-minted");
+    let token_path = ouro_daemon::sense_token_path(&root, "teams").unwrap();
+    assert!(token_path.is_file());
+    let token_text = std::fs::read_to_string(&token_path).unwrap();
+    let token_trimmed = token_text.trim();
+    assert_eq!(token_trimmed.len(), 64, "32-byte random hex token");
+    assert_eq!(
+        teams_binding.token_sha256,
+        ouro_sense_host::config::token_digest(token_trimmed)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(token_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    // Subsequent calls reuse the same auto-minted token instead of rotating it.
+    let cfg2 = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    assert_eq!(
+        cfg2.binding("teams").unwrap().token_sha256,
+        teams_binding.token_sha256
+    );
+
+    // Explicit token_sha256 is honored without creating a token file.
+    assert_eq!(cfg1.binding("a2a").unwrap().token_sha256, explicit_sha);
+    assert!(
+        !ouro_daemon::sense_token_path(&root, "a2a")
+            .unwrap()
+            .exists()
+    );
+
+    // Disabled senses are not bound.
+    assert!(cfg1.binding("mail").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
+    use ouro_sense_sdk::telemetry::NullSink;
+    use ouro_sense_sdk::transport::unix_connector;
+    use ouro_sense_sdk::{
+        Capabilities, ClientConfig, DeliveryReceipt, OutboundParams, RpcError, SenseClient,
+        SenseHandler,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    struct CaptureHandler {
+        received: Mutex<Vec<OutboundParams>>,
+    }
+
+    impl SenseHandler for CaptureHandler {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let mut guard = self
+                .received
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(p);
+            let idx = guard.len();
+            Ok(DeliveryReceipt {
+                external_message_id: format!("ext-msg-{idx}"),
+                delivered_at: 1000,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+
+    let host = Arc::new(
+        build_sense_host(
+            Arc::clone(&daemon),
+            Arc::clone(&model),
+            LaneName::Outward,
+            vec![],
+        )
+        .unwrap(),
+    );
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+
+    // Refuses to overwrite a non-socket file at the socket path.
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    std::fs::write(&sock_path, "not a socket").unwrap();
+    assert!(ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).is_err());
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // Cleans up a stale socket file safely.
+    {
+        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(stale);
+    }
+    assert!(sock_path.exists());
+
+    let mut sock_server =
+        ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).unwrap();
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let mut server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::clone(&model),
+        Some((*host).clone()),
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            bearer_token: None,
+            write_descriptor: true,
+            default_lane: LaneName::Outward,
+            sense_socket: Some(sock_path.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+
+    // daemon.json and GET /v1/status both advertise sense_socket.
+    let desc = read_descriptor(&root).unwrap();
+    assert_eq!(
+        desc.sense_socket.as_deref(),
+        Some(sock_path.to_string_lossy().as_ref())
+    );
+    let client = server.client();
+    let st = client.status().unwrap();
+    assert_eq!(
+        st["sense_socket"].as_str(),
+        Some(sock_path.to_string_lossy().as_ref())
+    );
+
+    // Connect a real out-of-process-style SenseClient over the Unix socket with auto-minted token.
+    let token_path = ouro_daemon::sense_token_path(&root, "teams").unwrap();
+    let token = std::fs::read_to_string(&token_path).unwrap();
+    let handler = Arc::new(CaptureHandler {
+        received: Mutex::new(Vec::new()),
+    });
+    let sense_client = SenseClient::start(
+        ClientConfig::new("teams", token.trim(), Capabilities::default()),
+        Arc::new(unix_connector(sock_path.clone())),
+        Arc::clone(&handler) as Arc<dyn SenseHandler>,
+        Arc::new(NullSink),
+    );
+    assert!(sense_client.wait_connected(Duration::from_secs(3)));
+
+    // POST /v1/senses/teams/send delivers proactively and returns structured receipt.
+    let api_send = client
+        .send_sense_message(
+            "teams",
+            &json!({
+                "conversation_id": "19:conv-live@thread.v2",
+                "text": "hello via control api",
+                "idempotency_key": "api-k1"
+            }),
+        )
+        .unwrap();
+    assert_eq!(api_send["delivered"], true);
+    assert_eq!(api_send["sense"], "teams");
+    assert_eq!(api_send["conversation_id"], "19:conv-live@thread.v2");
+    assert_eq!(api_send["message_id"], "ext-msg-1");
+
+    // Built-in `send_message` tool works for Friend and Family trust and returns JSON receipt.
+    let mut friend_req = TurnRequest::new(
+        "proactive-s1",
+        r#"/tool send_message {"sense":"teams","conversation_id":"19:conv-live@thread.v2","text":"hello from tool"}"#,
+    );
+    friend_req.trust = Trust::Friend;
+    let tool_turn = daemon
+        .run_turn_arc(&friend_req, Arc::clone(&model))
+        .unwrap();
+    assert_eq!(tool_turn.status, "completed");
+    assert!(
+        tool_turn.text.contains(r#""delivered":true"#) && tool_turn.text.contains("ext-msg-2"),
+        "{}",
+        tool_turn.text
+    );
+
+    // Trust-gated: Stranger and Acquaintance are denied by policy.
+    for low_trust in [Trust::Stranger, Trust::Acquaintance] {
+        let mut denied_req = TurnRequest::new(
+            &format!("denied-{low_trust:?}"),
+            r#"/tool send_message {"sense":"teams","conversation_id":"19:conv-live@thread.v2","text":"blocked"}"#,
+        );
+        denied_req.trust = low_trust;
+        let turn = daemon
+            .run_turn_arc(&denied_req, Arc::clone(&model))
+            .unwrap();
+        assert!(
+            turn.text.contains("friend trust") || turn.text.contains("requires Friend"),
+            "expected trust denial for {low_trust:?}, got: {}",
+            turn.text
+        );
+    }
+
+    // Durable pause switch blocks both POST /v1/senses/:id/send (409) and tool send_message.
+    client.action("pause", &json!({})).unwrap();
+    let (paused_code, paused_body) = client
+        .post(
+            "/v1/senses/teams/send",
+            &json!({"conversation_id": "19:conv-live@thread.v2", "text": "while paused"}),
+        )
+        .unwrap();
+    assert_eq!(paused_code, 409, "{paused_body}");
+    client.action("resume", &json!({})).unwrap();
+
+    // Disconnected sense returns 503 cleanly.
+    let (disc_code, _) = client
+        .post(
+            "/v1/senses/imessage/send",
+            &json!({"conversation_id": "iMessage;-;+15550100001", "text": "offline"}),
+        )
+        .unwrap();
+    assert_eq!(disc_code, 503);
+
+    // POST /v1/actions/delegate runs subagent inside the live daemon.
+    let del = client
+        .action("delegate", &json!({"task": "check live delegate"}))
+        .unwrap();
+    assert_eq!(del["data"]["result"]["status"], "completed");
+
+    assert_eq!(handler.received.lock().unwrap().len(), 2);
+
+    sense_client.shutdown();
+    server.shutdown();
+    sock_server.stop();
+    assert!(!sock_path.exists());
 }

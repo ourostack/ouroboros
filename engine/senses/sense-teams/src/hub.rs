@@ -1,10 +1,14 @@
 //! State shared by the webhook (which learns conversations) and the outbound handler (which
 //! replies into them). Everything is bounded so a busy tenant cannot grow it forever.
 
+use crate::activity::{Account, url_allowed};
 use crate::card::ApprovalChoice;
 use crate::connector::ConversationRef;
 use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -74,11 +78,31 @@ impl<T> Bounded<T> {
     }
 }
 
+/// On-disk JSON entry for `--conversations-file`: enables proactive outbound sends on boot for
+/// known conversations and persists newly verified inbound `serviceUrl`s across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredConversationRef {
+    pub service_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+}
+
 pub struct Hub {
     conversations: Mutex<Bounded<ConversationRef>>,
     replies: Mutex<ReplyMap>,
     options: Mutex<Bounded<Vec<Option<ApprovalChoice>>>>,
     paused: AtomicBool,
+    conversations_file: Option<PathBuf>,
+    persisted: Mutex<BTreeMap<String, StoredConversationRef>>,
+    file_lock: Mutex<()>,
 }
 
 impl Default for Hub {
@@ -94,11 +118,136 @@ impl Hub {
             replies: Mutex::new(ReplyMap::new(4096)),
             options: Mutex::new(Bounded::new(1024)),
             paused: AtomicBool::new(false),
+            conversations_file: None,
+            persisted: Mutex::new(BTreeMap::new()),
+            file_lock: Mutex::new(()),
         }
+    }
+
+    /// Creates a `Hub` backed by `--conversations-file`, loading any pre-existing conversation
+    /// references immediately so proactive outbound Teams messages work right on boot.
+    pub fn with_conversations_file(
+        path: PathBuf,
+        allow_loopback_http: bool,
+        default_bot_id: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let mut hub = Self::new();
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let map: BTreeMap<String, StoredConversationRef> = serde_json::from_str(trimmed)
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid conversations file `{}`: {e}", path.display()),
+                        )
+                    })?;
+                let mut convs = lock(&hub.conversations);
+                let mut persisted = lock(&hub.persisted);
+                for (conv_id, entry) in map {
+                    if conv_id.trim().is_empty() {
+                        continue;
+                    }
+                    if !url_allowed(&entry.service_url, allow_loopback_http) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "disallowed service_url `{}` for conversation `{conv_id}`",
+                                entry.service_url
+                            ),
+                        ));
+                    }
+                    let bot_id = entry
+                        .bot_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| default_bot_id.map(str::to_string))
+                        .unwrap_or_default();
+                    convs.insert(
+                        &conv_id,
+                        ConversationRef {
+                            service_url: entry.service_url.clone(),
+                            bot: Account {
+                                id: bot_id,
+                                name: entry.bot_name.clone(),
+                                aad_object_id: None,
+                            },
+                            user: Account {
+                                id: entry.user_id.clone().unwrap_or_default(),
+                                name: entry.user_name.clone(),
+                                aad_object_id: None,
+                            },
+                        },
+                    );
+                    persisted.insert(conv_id, entry);
+                }
+            }
+        }
+        hub.conversations_file = Some(path);
+        Ok(hub)
+    }
+
+    pub fn conversations_file(&self) -> Option<&Path> {
+        self.conversations_file.as_deref()
     }
 
     pub fn remember(&self, conv_id: &str, r: ConversationRef) {
         lock(&self.conversations).insert(conv_id, r);
+    }
+
+    /// Remembers a verified inbound conversation reference and, if `--conversations-file` is
+    /// configured and the entry changed, atomically persists the updated map to disk.
+    pub fn remember_verified(
+        &self,
+        conv_id: &str,
+        r: ConversationRef,
+        tenant_id: Option<&str>,
+    ) -> std::io::Result<()> {
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let next = StoredConversationRef {
+            service_url: r.service_url.clone(),
+            bot_id: non_empty(&r.bot.id),
+            bot_name: r.bot.name.clone().filter(|s| !s.trim().is_empty()),
+            tenant_id: tenant_id.and_then(non_empty),
+            user_id: non_empty(&r.user.id),
+            user_name: r.user.name.clone().filter(|s| !s.trim().is_empty()),
+        };
+        lock(&self.conversations).insert(conv_id, r);
+        let Some(path) = &self.conversations_file else {
+            return Ok(());
+        };
+        let _io_guard = lock(&self.file_lock);
+        let snapshot = {
+            let mut persisted = lock(&self.persisted);
+            let mut merged = next;
+            if let Some(prev) = persisted.get(conv_id) {
+                if merged.bot_id.is_none() {
+                    merged.bot_id.clone_from(&prev.bot_id);
+                }
+                if merged.bot_name.is_none() {
+                    merged.bot_name.clone_from(&prev.bot_name);
+                }
+                if merged.tenant_id.is_none() {
+                    merged.tenant_id.clone_from(&prev.tenant_id);
+                }
+                if merged.user_id.is_none() {
+                    merged.user_id.clone_from(&prev.user_id);
+                }
+                if merged.user_name.is_none() {
+                    merged.user_name.clone_from(&prev.user_name);
+                }
+                if *prev == merged {
+                    return Ok(());
+                }
+            }
+            persisted.insert(conv_id.to_string(), merged);
+            persisted.clone()
+        };
+        write_conversations_atomic(path, &snapshot)
     }
 
     pub fn conversation(&self, conv_id: &str) -> Option<ConversationRef> {
@@ -136,6 +285,42 @@ impl Hub {
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
+}
+
+fn write_conversations_atomic(
+    path: &Path,
+    map: &BTreeMap<String, StoredConversationRef>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_vec_pretty(map)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("conversations.json");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&body)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 fn key(conv_id: &str, thread_id: Option<&str>) -> ThreadKey {

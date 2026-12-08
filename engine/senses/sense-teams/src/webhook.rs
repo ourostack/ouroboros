@@ -141,14 +141,21 @@ impl Webhook {
     }
 
     fn dispatch(&self, act: Activity) -> Reply {
-        if !act.conversation.id.is_empty() {
-            self.hub.remember(
+        if !act.conversation.id.is_empty()
+            && let Err(e) = self.hub.remember_verified(
                 &act.conversation.id,
                 crate::connector::ConversationRef {
                     service_url: act.service_url.clone(),
                     bot: act.recipient.clone(),
                     user: act.from.clone(),
                 },
+                act.tenant_id(),
+            )
+        {
+            self.emit(
+                "conversations_persist_failed",
+                Level::Warn,
+                &[("error", e.to_string().into())],
             );
         }
         let invoke_reply = if act.kind == "invoke" {

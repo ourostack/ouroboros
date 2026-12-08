@@ -977,6 +977,135 @@ impl Host {
         }
     }
 
+    /// Broadcasts a pause/resume notification to all connected senses.
+    pub fn notify_pause(&self, paused: bool) {
+        let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
+        for l in links {
+            let _ = l.notify(
+                method::PAUSE,
+                &PauseParams {
+                    meta: SenseLink::blank_meta(),
+                    paused,
+                },
+            );
+        }
+    }
+
+    /// Sends a proactive outbound message through a connected sense, respecting the durable
+    /// non-LLM pause switch and journaling the outbound side effect before delivery.
+    pub fn send_proactive(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Result<String, String> {
+        if sense_id.trim().is_empty() {
+            return Err("sense_id must not be empty".into());
+        }
+        if conversation_id.trim().is_empty() {
+            return Err("conversation_id must not be empty".into());
+        }
+        if text.trim().is_empty() {
+            return Err("text must not be empty".into());
+        }
+        if idempotency_key.trim().is_empty() {
+            return Err("idempotency_key must not be empty".into());
+        }
+        if self.inner.notices.is_paused().unwrap_or(false) {
+            return Err("outbound messaging is paused".into());
+        }
+        let sense_pause_key = format!("paused:{sense_id}");
+        if self.inner.store.flag(&sense_pause_key).unwrap_or(false) {
+            return Err(format!("sense `{sense_id}` is paused"));
+        }
+        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let binding = self.inner.config.binding(sense_id);
+        let transport = binding
+            .and_then(|b| b.transports.first().map(|t| t.transport.clone()))
+            .unwrap_or_else(|| sense_id.to_string());
+        let supports_idempotency = binding.is_some_and(|b| b.idempotent_outbound);
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: idempotency_key.into(),
+            transport,
+            conversation_id: conversation_id.into(),
+            thread_id: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: text.into(),
+            composed_ui: None,
+            attachments: Vec::new(),
+        };
+        let payload = serde_json::to_value(&params).unwrap_or(Value::Null);
+        let digest = digest_of(&payload);
+        let store = &self.inner.store;
+        store
+            .save_side_effect_payload(idempotency_key, &payload)
+            .map_err(|e| format!("failed to store outbound payload: {e}"))?;
+        match store
+            .begin_side_effect(
+                &SideEffectAttempt {
+                    idempotency_key,
+                    action: method::OUTBOUND,
+                    digest: &digest,
+                    supports_idempotency,
+                    can_reconcile: false,
+                },
+                self.now(),
+            )
+            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?
+        {
+            AttemptOutcome::Existing(rec) => {
+                if let Some(receipt) = rec.receipt {
+                    return Ok(receipt_message_id(&receipt, idempotency_key));
+                }
+                return Err(format!(
+                    "outbound `{idempotency_key}` already attempted without receipt; refusing duplicate send"
+                ));
+            }
+            AttemptOutcome::Started { .. } => {}
+        }
+        self.emit(
+            "outbound_attempted",
+            Level::Info,
+            &[
+                ("sense_id", json!(sense_id)),
+                ("conversation_id", json!(conversation_id)),
+                ("key", json!(idempotency_key)),
+            ],
+        );
+        match link.request(method::OUTBOUND, &params, SEND_TIMEOUT) {
+            Ok(v) => {
+                let _ = store.record_receipt(idempotency_key, &v, self.now());
+                let msg_id = receipt_message_id(&v, idempotency_key);
+                self.emit(
+                    "outbound_delivered",
+                    Level::Info,
+                    &[
+                        ("sense_id", json!(sense_id)),
+                        ("conversation_id", json!(conversation_id)),
+                        ("key", json!(idempotency_key)),
+                        ("message_id", json!(msg_id)),
+                    ],
+                );
+                Ok(msg_id)
+            }
+            Err(e) => {
+                self.emit(
+                    "outbound_uncertain",
+                    Level::Warn,
+                    &[
+                        ("sense_id", json!(sense_id)),
+                        ("key", json!(idempotency_key)),
+                        ("error", json!(e.to_string())),
+                    ],
+                );
+                Err(format!("sense `{sense_id}` failed to deliver: {e}"))
+            }
+        }
+    }
+
     // ---- recovery ------------------------------------------------------------------------
 
     fn owns_transport(&self, sense_id: &str, transport: &str) -> bool {
@@ -1244,6 +1373,14 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+}
+
+fn receipt_message_id(v: &Value, fallback: &str) -> String {
+    v.get("external_message_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback)
+        .to_string()
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {

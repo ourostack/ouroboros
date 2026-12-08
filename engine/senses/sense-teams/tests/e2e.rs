@@ -176,3 +176,67 @@ fn card_button_press_comes_back_as_approval_answer_with_same_digest() {
     );
     s.sense.stop();
 }
+
+#[test]
+fn conversations_file_enables_proactive_outbound_on_boot_and_persists_verified_inbound() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let fake = Fake::start();
+    let staging = tempfile::tempdir().unwrap();
+    let conv_file = staging.path().join("conversations.json");
+    let preseeded_id = "19:preseeded@thread.v2";
+    std::fs::write(
+        &conv_file,
+        serde_json::json!({
+            preseeded_id: {
+                "service_url": fake.url,
+                "bot_id": "28:bot-pre",
+                "bot_name": "Agent",
+                "tenant_id": "tenant-pre"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", staging.path().to_path_buf());
+    cfg.allow_loopback_http = true;
+    cfg.conversations_file = Some(conv_file.clone());
+    let sense = TeamsSense::start(
+        cfg,
+        "secret",
+        Arc::new(connector),
+        Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
+        Arc::new(StaticToken("bot-token".into())),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(T));
+    let url = format!("http://{}/api/messages", sense.local_addr().unwrap());
+
+    // Proactive outbound works IMMEDIATELY on boot without waiting for an inbound message.
+    let mut proactive = outbound("proactive hello on boot", "pro-boot-1", None);
+    proactive.conversation_id = preseeded_id.into();
+    assert!(host.push("sense.outbound", &proactive, Some(905)));
+    let posts = fake.wait_posts(1);
+    assert_eq!(posts[0].body["text"], "proactive hello on boot");
+    assert_eq!(posts[0].body["from"]["id"], "28:bot-pre");
+
+    // Unauthenticated inbound webhook MUST NOT persist into conversations_file.
+    let mut bad_act = message(&fake.url, "e-bad", "spoof");
+    bad_act["conversation"]["id"] = serde_json::json!("19:untrusted@thread.v2");
+    assert_eq!(webhook_post(&url, None, &bad_act), 401);
+
+    // Verified inbound webhook atomically persists the newly seen conversation to disk.
+    let act = message(&fake.url, "e-new", "hello verified");
+    assert_eq!(webhook_post(&url, Some(&bearer(&fake.url)), &act), 200);
+    next_inbound(&host);
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&conv_file).unwrap()).unwrap();
+    assert_eq!(saved[preseeded_id]["service_url"], fake.url);
+    assert_eq!(saved["19:conv-1@thread.v2"]["service_url"], fake.url);
+    assert_eq!(saved["19:conv-1@thread.v2"]["bot_id"], "28:bot-1");
+    assert_eq!(saved["19:conv-1@thread.v2"]["tenant_id"], "tenant-1");
+    assert!(saved.get("19:untrusted@thread.v2").is_none());
+
+    sense.stop();
+}

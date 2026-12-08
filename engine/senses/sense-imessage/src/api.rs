@@ -7,6 +7,15 @@ use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
+/// Returns true when `raw` explicitly uses plain `http://` targeting a loopback host
+/// (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
 #[derive(Debug, Clone)]
 pub struct BlueBubblesConfig {
     pub base_url: String,

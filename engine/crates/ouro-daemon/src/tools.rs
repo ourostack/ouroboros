@@ -15,12 +15,13 @@ use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::TelemetrySink;
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelExecutor, Rng, SpawnError,
+    CancelToken, Clock, ContentBlock, Effect, Message, ModelExecutor, OsRng, Rng, SpawnError,
     SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage, random_hex,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use ouro_sandbox::{Sandbox, SandboxSpec};
+use ouro_sense_host::host::Host;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry};
 use ouro_tools::{CompositeTools, FsTools, JobManager, ShellTools};
@@ -40,6 +41,7 @@ pub struct DaemonTools {
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    sense_host: Arc<Mutex<Option<Host>>>,
 }
 
 impl DaemonTools {
@@ -50,6 +52,7 @@ impl DaemonTools {
             clock,
             redactor: Arc::new(SecretRedactor::new()),
             on_arc_write: None,
+            sense_host: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -61,6 +64,59 @@ impl DaemonTools {
     pub fn with_arc_write_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_arc_write = Some(hook);
         self
+    }
+
+    pub fn with_sense_host(mut self, sense_host: Arc<Mutex<Option<Host>>>) -> Self {
+        self.sense_host = sense_host;
+        self
+    }
+
+    fn send_message(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`send_message` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let sense = input["sense"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`sense` (non-empty string) is required".to_string())?;
+        let conversation_id = input["conversation_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
+        let text = input["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "`text` (non-empty string) is required".to_string())?;
+        let host = self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))?;
+        let key_suffix = if call_id.trim().is_empty() {
+            format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8))
+        } else {
+            format!("{call_id}-{}", self.clock.now_ms())
+        };
+        let idempotency_key = format!("tool:send_message:{}:{key_suffix}", ctx.session_id);
+        let message_id = host.send_proactive(sense, conversation_id, text, &idempotency_key)?;
+        Ok(json!({
+            "delivered": true,
+            "sense": sense,
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+        })
+        .to_string())
     }
 
     fn arc_upsert(&self, input: &Value) -> Result<String, String> {
@@ -171,6 +227,20 @@ impl ToolExecutor for DaemonTools {
                 json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
             )
             .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "send_message",
+                "Send a proactive outbound message to a conversation through a connected sense (requires Friend or Family trust).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "sense": {"type": "string", "description": "Target sense id (e.g. teams, imessage, a2a, ahp)."},
+                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier."},
+                        "text": {"type": "string", "description": "Message text to deliver."}
+                    },
+                    "required": ["sense", "conversation_id", "text"]
+                }),
+            )
+            .with_effect(Effect::Write, false),
         ]
     }
 
@@ -204,6 +274,7 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`query` is required".to_string())
                 .map(|q| self.search(q).to_string()),
+            "send_message" => self.send_message(&call.input, &call.id, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id
@@ -296,6 +367,7 @@ pub struct BaseToolsSpec<'a> {
     pub clock: Arc<dyn Clock>,
     pub redactor: Arc<SecretRedactor>,
     pub on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub sense_host: Arc<Mutex<Option<Host>>>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -309,8 +381,9 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
         Arc::clone(&spec.sandbox),
         jobs_dir,
     ));
-    let mut daemon_tools =
-        DaemonTools::new(spec.bundle_root.to_path_buf(), spec.clock).with_redactor(spec.redactor);
+    let mut daemon_tools = DaemonTools::new(spec.bundle_root.to_path_buf(), spec.clock)
+        .with_redactor(spec.redactor)
+        .with_sense_host(spec.sense_host);
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(hook);
     }

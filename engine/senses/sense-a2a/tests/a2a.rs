@@ -404,3 +404,78 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
 
     sense.stop();
 }
+
+#[test]
+fn send_subcommand_discovers_agent_card_seals_envelope_and_prints_peer_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(FileSeenLedger::open(&dir.path().join("seen"), now_ms()).unwrap());
+    let server_id = A2AIdentity::generate().unwrap();
+    let (host, connector) = MockHost::new("tok-a2a-send", Limits::default(), true);
+    let cfg = A2AConfig::new("peer-agent", "127.0.0.1:0", "http://127.0.0.1");
+    let sense = A2ASense::start(
+        cfg,
+        "tok-a2a-send",
+        server_id.clone(),
+        seen,
+        None,
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    // Run the compiled `sense-a2a send` CLI with --ephemeral against the live A2A server.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sense-a2a"))
+        .args([
+            "send",
+            "--to",
+            &format!("http://{listen}"),
+            "--text",
+            "hello peer via cli",
+            "--agent-name",
+            "caller-agent",
+            "--ephemeral",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sense-a2a send failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["status"]["state"], "TASK_STATE_SUBMITTED");
+
+    let frame = host
+        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .expect("verified message from sense-a2a send should reach host");
+    let Frame::Request { params, .. } = frame else {
+        panic!("expected request");
+    };
+    assert_eq!(params["transport"], "a2a");
+    assert!(
+        params["sender_external_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("did:key:z")
+    );
+    assert_eq!(params["content_blocks"][0]["text"], "hello peer via cli");
+
+    // Plaintext key files remain forbidden in `send` subcommand too (#1692).
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_sense-a2a"))
+        .args([
+            "send",
+            "--to",
+            &format!("http://{listen}"),
+            "--text",
+            "nope",
+            "--key-file",
+            "/tmp/forbidden.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    sense.stop();
+}
