@@ -1,0 +1,692 @@
+//! Authenticated Sense Protocol client: handshake, auto-reconnect with capped exponential
+//! backoff, heartbeats, inbound backpressure credits, health status and structured telemetry.
+
+use crate::gate::{ActionGate, Admission, ReplayGuard};
+use crate::protocol::{
+    ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities, DeliveryReceipt,
+    Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta, InboundAck,
+    InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError,
+    TypingParams, code, method,
+};
+use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconnectPolicy {
+    pub base: Duration,
+    pub max: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            base: Duration::from_millis(250),
+            max: Duration::from_secs(30),
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    pub fn delay(&self, attempt: u32) -> Duration {
+        let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+        self.base.saturating_mul(factor).min(self.max)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub sense_id: String,
+    pub token: String,
+    pub capabilities: Capabilities,
+    pub max_inflight: u32,
+    pub reconnect: ReconnectPolicy,
+    pub request_timeout: Duration,
+    /// Overrides the host's advertised heartbeat interval (tests).
+    pub heartbeat_override: Option<Duration>,
+}
+
+impl ClientConfig {
+    pub fn new(sense_id: &str, token: &str, capabilities: Capabilities) -> Self {
+        Self {
+            sense_id: sense_id.into(),
+            token: token.into(),
+            capabilities,
+            max_inflight: 8,
+            reconnect: ReconnectPolicy::default(),
+            request_timeout: Duration::from_secs(30),
+            heartbeat_override: None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum ClientError {
+    #[error("not connected to the host")]
+    NotConnected,
+    #[error("host is saturated: no inbound credit free")]
+    Backpressure,
+    #[error("connection dropped before the host answered")]
+    Disconnected,
+    #[error("host did not answer in time")]
+    Timeout,
+    #[error("host rejected the request: {0}")]
+    Rejected(RpcError),
+    #[error("host sent an unexpected response: {0}")]
+    BadResponse(String),
+}
+
+/// The plugin's side of every host-to-plugin frame. Handlers run in order on the read thread
+/// (outbound streaming edits must not reorder), so they must not call `send_inbound`.
+pub trait SenseHandler: Send + Sync + 'static {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
+
+    fn typing(&self, _params: TypingParams) {}
+
+    fn reaction(&self, _params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "reactions are not supported"))
+    }
+
+    fn pause(&self, _paused: bool) {}
+
+    /// Runs on its own thread; consequential actions only arrive after authorization.
+    fn execute_action(&self, request: &ActionRequest) -> ActionResult {
+        ActionResult::error(
+            &request.request_id,
+            RpcError::new(code::UNSUPPORTED, "action is not implemented"),
+        )
+    }
+
+    fn cancel_action(&self, _request_id: &str) {}
+
+    fn shutdown(&self, _reason: &str) {}
+}
+
+struct Conn {
+    writer: Mutex<FrameWriter>,
+    pending: Mutex<HashMap<u64, Sender<Result<Value, RpcError>>>>,
+    next_id: AtomicU64,
+    dead: AtomicBool,
+    closer: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Conn {
+    fn send(&self, frame: &Frame) -> bool {
+        lock(&self.writer).send(frame).is_ok()
+    }
+
+    fn fail_pending(&self) {
+        for (_, tx) in lock(&self.pending).drain() {
+            let _ = tx.send(Err(RpcError::new(code::INTERNAL_ERROR, "disconnected")));
+        }
+    }
+}
+
+struct Shared {
+    config: ClientConfig,
+    handler: Arc<dyn SenseHandler>,
+    telemetry: Arc<dyn TelemetrySink>,
+    stop: AtomicBool,
+    state: Mutex<State>,
+    changed: Condvar,
+    counters: Mutex<BTreeMap<String, u64>>,
+}
+
+struct State {
+    conn: Option<Arc<Conn>>,
+    health: HealthStatus,
+    detail: Option<String>,
+    credits: u32,
+    inflight: u32,
+    paused: bool,
+    handshake: Option<HandshakeResult>,
+}
+
+impl Shared {
+    fn emit(&self, name: &str, level: Level, attrs: &[(&str, Value)]) {
+        let mut ev = TelemetryEvent::new("sense_sdk", name, level, now_ms())
+            .attr("sense_id", self.config.sense_id.as_str());
+        for (k, v) in attrs {
+            ev = ev.attr(k, v.clone());
+        }
+        self.telemetry.emit(ev);
+    }
+
+    fn bump(&self, name: &str) {
+        *lock(&self.counters).entry(name.into()).or_insert(0) += 1;
+    }
+
+    fn set_health(&self, status: HealthStatus, detail: Option<String>) {
+        let mut st = lock(&self.state);
+        st.health = status;
+        st.detail = detail;
+        self.changed.notify_all();
+    }
+
+    fn sleep_or_stop(&self, d: Duration) {
+        let deadline = Instant::now() + d;
+        let mut st = lock(&self.state);
+        while !self.stop.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            st = match self.changed.wait_timeout(st, deadline - now) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+}
+
+pub struct SenseClient {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SenseClient {
+    pub fn start(
+        config: ClientConfig,
+        connector: Arc<dyn Connector>,
+        handler: Arc<dyn SenseHandler>,
+        telemetry: Arc<dyn TelemetrySink>,
+    ) -> SenseClient {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                conn: None,
+                health: HealthStatus::NeedsConfig,
+                detail: Some("connecting".into()),
+                credits: 0,
+                inflight: 0,
+                paused: false,
+                handshake: None,
+            }),
+            changed: Condvar::new(),
+            counters: Mutex::new(BTreeMap::new()),
+            stop: AtomicBool::new(false),
+            config,
+            handler,
+            telemetry,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || supervise(&worker_shared, connector.as_ref()));
+        SenseClient {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn wait_connected(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.shared.state);
+        while st.conn.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = match self.shared.changed.wait_timeout(st, deadline - now) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        true
+    }
+
+    pub fn health(&self) -> (HealthStatus, Option<String>) {
+        let st = lock(&self.shared.state);
+        (st.health, st.detail.clone())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        lock(&self.shared.state).paused
+    }
+
+    pub fn handshake(&self) -> Option<HandshakeResult> {
+        lock(&self.shared.state).handshake.clone()
+    }
+
+    pub fn counters(&self) -> BTreeMap<String, u64> {
+        lock(&self.shared.counters).clone()
+    }
+
+    /// Reports health; the next heartbeat carries it to the host.
+    pub fn set_health(&self, status: HealthStatus, detail: Option<&str>) {
+        self.shared.set_health(status, detail.map(str::to_string));
+    }
+
+    /// Sends one inbound event and returns the host's acknowledgement. Fails fast with
+    /// `Backpressure` when the host's credit window is full; the caller may retry later with
+    /// the same idempotency key.
+    pub fn send_inbound(&self, params: &InboundParams) -> Result<InboundAck, ClientError> {
+        let conn = {
+            let mut st = lock(&self.shared.state);
+            let conn = st.conn.clone().ok_or(ClientError::NotConnected)?;
+            if st.credits == 0 {
+                self.shared.bump("backpressure");
+                self.shared.emit(
+                    "backpressure",
+                    Level::Warn,
+                    &[("inflight", Value::from(st.inflight))],
+                );
+                return Err(ClientError::Backpressure);
+            }
+            st.credits -= 1;
+            st.inflight += 1;
+            conn
+        };
+        let outcome = request(&conn, method::INBOUND, params, self.shared.config.request_timeout);
+        {
+            let mut st = lock(&self.shared.state);
+            st.credits += 1;
+            st.inflight = st.inflight.saturating_sub(1);
+        }
+        self.shared.bump("inbound_sent");
+        let value = outcome?;
+        serde_json::from_value(value).map_err(|e| ClientError::BadResponse(e.to_string()))
+    }
+
+    pub fn send_barge_in(&self, event: &BargeIn) -> Result<(), ClientError> {
+        let conn = lock(&self.shared.state)
+            .conn
+            .clone()
+            .ok_or(ClientError::NotConnected)?;
+        if conn.send(&Frame::notification(method::BARGE_IN, event)) {
+            Ok(())
+        } else {
+            Err(ClientError::Disconnected)
+        }
+    }
+
+    /// Stops reconnecting, closes the connection and joins the worker.
+    pub fn shutdown(mut self) {
+        self.stop_now();
+    }
+
+    fn stop_now(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(conn) = lock(&self.shared.state).conn.clone() {
+            (conn.closer)();
+        }
+        self.shared.changed.notify_all();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Drop for SenseClient {
+    fn drop(&mut self) {
+        self.stop_now();
+    }
+}
+
+fn request(
+    conn: &Conn,
+    method: &str,
+    params: &impl serde::Serialize,
+    timeout: Duration,
+) -> Result<Value, ClientError> {
+    let id = conn.next_id.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = mpsc::channel();
+    lock(&conn.pending).insert(id, tx);
+    if !conn.send(&Frame::request(id, method, params)) {
+        lock(&conn.pending).remove(&id);
+        return Err(ClientError::Disconnected);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) if e.message == "disconnected" && e.code == code::INTERNAL_ERROR => {
+            Err(ClientError::Disconnected)
+        }
+        Ok(Err(e)) if e.code == code::BACKPRESSURE => Err(ClientError::Backpressure),
+        Ok(Err(e)) => Err(ClientError::Rejected(e)),
+        Err(_) => {
+            lock(&conn.pending).remove(&id);
+            Err(ClientError::Timeout)
+        }
+    }
+}
+
+fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
+    let mut attempt = 0u32;
+    while !shared.stop.load(Ordering::SeqCst) {
+        shared.emit("connect_attempt", Level::Debug, &[("attempt", Value::from(attempt))]);
+        match connector.connect() {
+            Ok(connection) => match run_connection(shared, connection) {
+                ConnectionEnd::Established => attempt = 0,
+                ConnectionEnd::Failed => attempt = attempt.saturating_add(1),
+            },
+            Err(e) => {
+                shared.emit("connect_failed", Level::Warn, &[("error", Value::from(e.to_string()))]);
+                shared.set_health(HealthStatus::Error, Some(format!("connect failed: {e}")));
+                attempt = attempt.saturating_add(1);
+            }
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let delay = shared.config.reconnect.delay(attempt.saturating_sub(1));
+        shared.emit(
+            "reconnect_backoff",
+            Level::Info,
+            &[("delay_ms", Value::from(u64::try_from(delay.as_millis()).unwrap_or(0)))],
+        );
+        shared.bump("reconnects");
+        shared.sleep_or_stop(delay);
+    }
+}
+
+enum ConnectionEnd {
+    /// The handshake succeeded before the connection ended.
+    Established,
+    Failed,
+}
+
+fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd {
+    let Connection {
+        reader,
+        writer,
+        closer,
+    } = connection;
+    let mut frames = FrameReader::new(reader, 4 * 1024 * 1024);
+    let conn = Arc::new(Conn {
+        writer: Mutex::new(FrameWriter::new(writer)),
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        dead: AtomicBool::new(false),
+        closer,
+    });
+
+    let hello = HandshakeParams {
+        sense_id: shared.config.sense_id.clone(),
+        protocol_version: PROTOCOL_VERSION.into(),
+        capabilities: shared.config.capabilities.clone(),
+        max_inflight: shared.config.max_inflight,
+        token: shared.config.token.clone(),
+    };
+    if !conn.send(&Frame::request(0, method::HANDSHAKE, &hello)) {
+        shared.set_health(HealthStatus::Error, Some("handshake write failed".into()));
+        return ConnectionEnd::Failed;
+    }
+    let accepted = match frames.next_frame() {
+        Ok(Some(Frame::Response { id: 0, outcome: Ok(v) })) => {
+            serde_json::from_value::<HandshakeResult>(v).map_err(|e| e.to_string())
+        }
+        Ok(Some(Frame::Response { id: 0, outcome: Err(e) })) => Err(e.to_string()),
+        Ok(_) => Err("host did not answer the handshake".into()),
+        Err(e) => Err(e.to_string()),
+    };
+    let result = match accepted {
+        Ok(r) => r,
+        Err(reason) => {
+            shared.emit("handshake_rejected", Level::Error, &[("reason", Value::from(reason.clone()))]);
+            shared.set_health(HealthStatus::Error, Some(format!("handshake: {reason}")));
+            (conn.closer)();
+            return ConnectionEnd::Failed;
+        }
+    };
+    shared.emit("handshake_ok", Level::Info, &[("agent_id", Value::from(result.agent_id.clone()))]);
+    let heartbeat = result.limits.heartbeat_interval_ms;
+    let guard = Arc::new(Mutex::new(ReplayGuard::new(&result.session_nonce)));
+    {
+        let mut st = lock(&shared.state);
+        st.credits = shared.config.max_inflight.min(result.limits.max_inflight);
+        st.inflight = 0;
+        st.paused = result.paused;
+        st.conn = Some(Arc::clone(&conn));
+        st.handshake = Some(result);
+        st.health = HealthStatus::Ready;
+        st.detail = None;
+        shared.changed.notify_all();
+    }
+    if lock(&shared.state).paused {
+        shared.handler.pause(true);
+    }
+
+    let beat_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let interval = shared
+        .config
+        .heartbeat_override
+        .unwrap_or(Duration::from_millis(heartbeat.max(1)));
+    let beat = {
+        let shared = Arc::clone(shared);
+        let conn = Arc::clone(&conn);
+        let stop = Arc::clone(&beat_stop);
+        std::thread::spawn(move || heartbeat_loop(&shared, &conn, &stop, interval))
+    };
+
+    let gate = Arc::new(Mutex::new(ActionGate::default()));
+    read_loop(shared, &conn, &mut frames, &guard, &gate);
+
+    conn.dead.store(true, Ordering::SeqCst);
+    conn.fail_pending();
+    {
+        let (flag, cv) = &*beat_stop;
+        *lock(flag) = true;
+        cv.notify_all();
+    }
+    let _ = beat.join();
+    {
+        let mut st = lock(&shared.state);
+        st.conn = None;
+        if !shared.stop.load(Ordering::SeqCst) {
+            st.health = HealthStatus::Error;
+            st.detail = Some("disconnected".into());
+        }
+        shared.changed.notify_all();
+    }
+    shared.emit("disconnected", Level::Warn, &[]);
+    ConnectionEnd::Established
+}
+
+fn heartbeat_loop(
+    shared: &Shared,
+    conn: &Conn,
+    stop: &(Mutex<bool>, Condvar),
+    interval: Duration,
+) {
+    let (flag, cv) = stop;
+    loop {
+        let mut stopped = lock(flag);
+        if *stopped {
+            return;
+        }
+        stopped = match cv.wait_timeout(stopped, interval) {
+            Ok((g, _)) => g,
+            Err(e) => e.into_inner().0,
+        };
+        if *stopped {
+            return;
+        }
+        drop(stopped);
+        let report = {
+            let st = lock(&shared.state);
+            HealthReport {
+                status: st.health,
+                detail: st.detail.clone(),
+                inflight: st.inflight,
+                counters: lock(&shared.counters).clone(),
+            }
+        };
+        if !conn.send(&Frame::notification(method::HEALTH, &report)) {
+            return;
+        }
+        shared.bump("heartbeats");
+    }
+}
+
+fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
+    serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))
+}
+
+fn read_loop(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    frames: &mut FrameReader,
+    guard: &Arc<Mutex<ReplayGuard>>,
+    gate: &Arc<Mutex<ActionGate>>,
+) {
+    loop {
+        let frame = match frames.next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(ReadError::Frame(e)) => {
+                shared.emit("frame_rejected", Level::Warn, &[("error", Value::from(e.to_string()))]);
+                continue;
+            }
+            Err(_) => return,
+        };
+        match frame {
+            Frame::Response { id, outcome } => {
+                if let Some(tx) = lock(&conn.pending).remove(&id) {
+                    let _ = tx.send(outcome);
+                }
+            }
+            Frame::Request { id, method, params } => {
+                let outcome = guarded(shared, guard, &params).and_then(|()| {
+                    handle_request(shared, &method, &params)
+                });
+                let reply = match outcome {
+                    Ok(v) => Frame::Response {
+                        id,
+                        outcome: Ok(v),
+                    },
+                    Err(e) => Frame::err(id, e),
+                };
+                if !conn.send(&reply) {
+                    return;
+                }
+            }
+            Frame::Notification { method, params } => {
+                if guarded(shared, guard, &params).is_err() {
+                    continue;
+                }
+                handle_notification(shared, conn, gate, &method, &params);
+            }
+        }
+    }
+}
+
+fn guarded(shared: &Shared, guard: &Mutex<ReplayGuard>, params: &Value) -> Result<(), RpcError> {
+    let meta: HostMeta = parse(params)
+        .map_err(|_| RpcError::new(code::REPLAY, "host frame is missing its nonce and sequence"))?;
+    let verdict = lock(guard).check(&meta);
+    if let Err(e) = &verdict {
+        shared.bump("replay_rejected");
+        shared.emit("replay_rejected", Level::Warn, &[("reason", Value::from(e.message.clone()))]);
+    }
+    verdict
+}
+
+fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, RpcError> {
+    let to_value = |r: Result<DeliveryReceipt, RpcError>| {
+        r.and_then(|v| {
+            serde_json::to_value(v).map_err(|e| RpcError::new(code::INTERNAL_ERROR, e.to_string()))
+        })
+    };
+    match name {
+        method::OUTBOUND => {
+            let p: OutboundParams = parse(params)?;
+            shared.bump("outbound");
+            to_value(shared.handler.outbound(p))
+        }
+        method::REACTION => {
+            let p: ReactionParams = parse(params)?;
+            if !shared.config.capabilities.reactions {
+                return Err(RpcError::new(code::UNSUPPORTED, "reactions not declared"));
+            }
+            to_value(shared.handler.reaction(p))
+        }
+        other => Err(RpcError::new(
+            code::METHOD_NOT_FOUND,
+            format!("unknown method `{other}`"),
+        )),
+    }
+}
+
+fn handle_notification(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    gate: &Arc<Mutex<ActionGate>>,
+    name: &str,
+    params: &Value,
+) {
+    match name {
+        method::TYPING => {
+            if let Ok(p) = parse::<TypingParams>(params) {
+                shared.handler.typing(p);
+            }
+        }
+        method::PAUSE => {
+            if let Ok(p) = parse::<PauseParams>(params) {
+                lock(&shared.state).paused = p.paused;
+                shared.handler.pause(p.paused);
+            }
+        }
+        method::SHUTDOWN => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("host shutdown");
+            shared.handler.shutdown(reason);
+        }
+        method::ACTION_REQUEST => {
+            let Ok(req) = parse::<ActionRequest>(params) else {
+                return;
+            };
+            let admission = lock(gate).admit(req.clone(), &shared.config.capabilities, now_ms());
+            match admission {
+                Admission::Execute(r) => run_action(shared, conn, r),
+                Admission::AwaitAuthorization => {}
+                Admission::Refuse(e) => send_result(conn, &ActionResult::error(&req.request_id, e)),
+            }
+        }
+        method::ACTION_AUTHORIZE => {
+            let Ok(auth) = parse::<ActionAuthorize>(params) else {
+                return;
+            };
+            let verdict = lock(gate).authorize(&auth, now_ms());
+            match verdict {
+                Ok(r) => run_action(shared, conn, r),
+                Err(e) => send_result(conn, &ActionResult::error(&auth.request_id, e)),
+            }
+        }
+        method::ACTION_CANCEL => {
+            let Ok(c) = parse::<ActionCancel>(params) else {
+                return;
+            };
+            lock(gate).cancel(&c.request_id);
+            shared.handler.cancel_action(&c.request_id);
+            send_result(conn, &ActionResult::cancelled(&c.request_id));
+        }
+        _ => {}
+    }
+}
+
+fn run_action(shared: &Arc<Shared>, conn: &Arc<Conn>, request: ActionRequest) {
+    let shared = Arc::clone(shared);
+    let conn = Arc::clone(conn);
+    std::thread::spawn(move || {
+        let result = shared.handler.execute_action(&request);
+        send_result(&conn, &result);
+    });
+}
+
+fn send_result(conn: &Conn, result: &ActionResult) {
+    conn.send(&Frame::notification(method::ACTION_RESULT, result));
+}

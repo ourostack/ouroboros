@@ -1,0 +1,13 @@
+[package]
+name = "ouro-chat-sense"
+description = "Shared helpers for chat-channel senses: thread and reply mapping, typing keepalives, Markdown-safe chunking, reaction mapping, mobile formatting and throttled streaming edits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ouro-sense-sdk.workspace = true
+
+[lints]
+workspace = true

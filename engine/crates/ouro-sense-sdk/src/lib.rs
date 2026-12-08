@@ -1,0 +1,15 @@
+//! Sense Protocol v1 client SDK for first-party and third-party sense plugins.
+//!
+//! A plugin implements [`SenseHandler`], builds a [`SenseClient`] with a token the host issued
+//! for its `sense_id`, and calls [`SenseClient::send_inbound`] for each message it receives.
+//! The SDK owns authentication, reconnection, heartbeats, backpressure, replay protection and
+//! the authorize-before-execute gate for consequential actions.
+
+pub mod client;
+pub mod gate;
+pub mod protocol;
+pub mod testing;
+pub mod transport;
+
+pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
+pub use protocol::*;

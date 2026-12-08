@@ -370,6 +370,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ouro-chat-sense"
+version = "0.1.0"
+dependencies = [
+ "ouro-sense-sdk",
+]
+
+[[package]]
 name = "ouro-cli"
 version = "0.1.0"
 dependencies = [
@@ -454,6 +461,22 @@ dependencies = [
  "ouro-core",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "ouro-sense-host"
+version = "0.1.0"
+
+[[package]]
+name = "ouro-sense-sdk"
+version = "0.1.0"
+dependencies = [
+ "ouro-core",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]
@@ -628,6 +651,14 @@ dependencies = [
  "rustls-pki-types",
  "untrusted",
 ]
+
+[[package]]
+name = "sense-ahp"
+version = "0.1.0"
+
+[[package]]
+name = "sense-teams"
+version = "0.1.0"
 
 [[package]]
 name = "serde"
