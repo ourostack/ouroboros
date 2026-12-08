@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Rejects cycles and forbidden workspace edges (RFC 0001 section 2).
 
-Usage: check-dag.py <cargo-metadata-no-deps.json>
+Usage:
+  check-dag.py <cargo-metadata-no-deps.json>
+  check-dag.py                               (invokes `cargo metadata` directly)
 """
 import json
+import pathlib
+import subprocess
 import sys
 
 # Allowed direct workspace dependencies per crate.
@@ -29,12 +33,42 @@ ALLOWED = {
     "sense-voice": {"ouro-sense-sdk", "ouro-voice-sense"},
     "sense-a2a": {"ouro-sense-sdk"},
     "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp"},
+    # Layer 5 (CI & verification): strictly acyclic downward edges only.
+    "ouro-sim": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-sense-sdk", "ouro-sense-host"},
+    "ouro-eval": {
+        "ouro-core",
+        "ouro-arc",
+        "ouro-mind",
+        "ouro-sandbox",
+        "ouro-daemon",
+        "ouro-sense-sdk",
+        "ouro-sense-host",
+    },
 }
 
 
-def main(path):
-    with open(path) as handle:
-        meta = json.load(handle)
+def load_metadata(argv):
+    if len(argv) >= 2:
+        with open(argv[1]) as handle:
+            return json.load(handle)
+    manifest = pathlib.Path(__file__).resolve().parent.parent / "Cargo.toml"
+    out = subprocess.check_output(
+        [
+            "cargo",
+            "metadata",
+            "--manifest-path",
+            str(manifest),
+            "--format-version",
+            "1",
+            "--no-deps",
+        ],
+        text=True,
+    )
+    return json.loads(out)
+
+
+def main(argv):
+    meta = load_metadata(argv)
     members = {p["name"]: p for p in meta["packages"]}
     graph = {}
     errors = []
@@ -73,4 +107,4 @@ def main(path):
     print(f"dependency graph ok: {len(graph)} crates, acyclic, no forbidden edges")
 
 
-main(sys.argv[1])
+main(sys.argv)
