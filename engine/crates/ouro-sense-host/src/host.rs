@@ -306,6 +306,12 @@ impl Host {
             {
                 links.remove(&hello.sense_id);
             }
+            drop(links);
+            self.emit(
+                "handshake_failed",
+                Level::Warn,
+                &[("sense_id", json!(hello.sense_id))],
+            );
             return;
         }
         self.emit(

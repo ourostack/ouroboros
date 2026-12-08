@@ -85,6 +85,7 @@ pub struct Rig {
     pub dir: tempfile::TempDir,
     pub host: Host,
     pub store: ArcStore,
+    pub sink: Arc<MemorySink>,
 }
 
 pub fn config(dir: &std::path::Path) -> HostConfig {
@@ -130,15 +131,21 @@ pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)
         friend("bob", Trust::Friend, "chat-dm", "bob-ext"),
         friend("carol", Trust::Family, "phone", "+15550100"),
     ]);
+    let sink = Arc::new(MemorySink::default());
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
         friends: Arc::new(friends),
         runner,
         clock: Arc::new(SystemClock),
-        telemetry: Arc::new(MemorySink::default()),
+        telemetry: sink.clone(),
     });
-    Rig { dir, host, store }
+    Rig {
+        dir,
+        host,
+        store,
+        sink,
+    }
 }
 
 pub fn connect(

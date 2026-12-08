@@ -528,3 +528,152 @@ fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
     });
     client.shutdown();
 }
+
+/// Passes bytes through, but parks the first write until released, so a test can hold the host
+/// exactly between "about to answer the handshake" and "answered".
+struct GatedWriter {
+    inner: Box<dyn std::io::Write + Send>,
+    reached: std::sync::mpsc::Sender<()>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::io::Write for GatedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(release) = self.release.take() {
+            let _ = self.reached.send(());
+            let _ = release.recv();
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("peer gone"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hello(sense: &str, token: &str) -> Frame {
+    Frame::request(
+        1,
+        method::HANDSHAKE,
+        &HandshakeParams {
+            sense_id: sense.into(),
+            protocol_version: PROTOCOL_VERSION.into(),
+            capabilities: Capabilities {
+                actions: vec!["voice_pass".into()],
+                ..Capabilities::default()
+            },
+            max_inflight: 4,
+            token: token.into(),
+        },
+    )
+}
+
+#[test]
+fn a_sense_is_addressable_before_it_sees_its_handshake_answer_and_the_answer_comes_first() {
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |_| {});
+    let (mut plugin, host_end) = duplex();
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gated = ouro_sense_sdk::transport::Connection {
+        reader: host_end.reader,
+        writer: Box::new(GatedWriter {
+            inner: host_end.writer,
+            reached: reached_tx,
+            release: Some(release_rx),
+        }),
+        closer: host_end.closer,
+    };
+    let h = rig.host.clone();
+    std::thread::spawn(move || h.serve_connection(gated));
+    let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+    out.send(&hello("voice", "tok-voice")).unwrap();
+
+    // The host is parked inside the answer write: the plugin has seen nothing yet.
+    reached_rx.recv_timeout(T).unwrap();
+    assert!(rig.host.is_connected("voice"));
+
+    // An action issued now queues behind the answer; it must not overtake it.
+    let h = rig.host.clone();
+    let action = std::thread::spawn(move || {
+        h.request_action("voice", ActionName::VoicePass, json!({"to": "+15550123"}))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+
+    let mut frames = FrameReader::new(plugin.reader, 1 << 20);
+    assert!(matches!(
+        frames.next_frame().unwrap(),
+        Some(Frame::Response {
+            id: 1,
+            outcome: Ok(_)
+        })
+    ));
+    assert!(matches!(
+        frames.next_frame().unwrap(),
+        Some(Frame::Request { .. })
+    ));
+    drop(action);
+}
+
+#[test]
+fn a_failed_handshake_answer_leaves_no_link_and_says_so() {
+    use ouro_sense_sdk::transport::{FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |_| {});
+    let (mut plugin, host_end) = duplex();
+    let gone = ouro_sense_sdk::transport::Connection {
+        reader: host_end.reader,
+        writer: Box::new(FailingWriter),
+        closer: host_end.closer,
+    };
+    let h = rig.host.clone();
+    let served = std::thread::spawn(move || h.serve_connection(gone));
+    let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+    out.send(&hello("voice", "tok-voice")).unwrap();
+    served.join().unwrap();
+    assert!(!rig.host.is_connected("voice"));
+    assert!(
+        rig.sink
+            .names()
+            .iter()
+            .any(|n| n.ends_with("handshake_failed"))
+    );
+}
+
+#[test]
+fn a_reconnect_replaces_the_old_link_and_the_old_disconnect_does_not_remove_it() {
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |_| {});
+    let mut raw = |rig: &Rig| {
+        let (mut plugin, host_end) = duplex();
+        let h = rig.host.clone();
+        let served = std::thread::spawn(move || h.serve_connection(host_end));
+        let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+        out.send(&hello("voice", "tok-voice")).unwrap();
+        let mut frames = FrameReader::new(plugin.reader, 1 << 20);
+        assert!(matches!(
+            frames.next_frame().unwrap(),
+            Some(Frame::Response { outcome: Ok(_), .. })
+        ));
+        (out, frames, served)
+    };
+    let (first_out, first_frames, first_served) = raw(&rig);
+    let (_second_out, _second_frames, _second_served) = raw(&rig);
+    // The replacement closed the first link; its teardown has fully run once its thread ends.
+    drop(first_out);
+    drop(first_frames);
+    first_served.join().unwrap();
+    assert!(rig.host.is_connected("voice"));
+}
