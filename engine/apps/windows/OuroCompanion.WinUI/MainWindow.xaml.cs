@@ -359,7 +359,7 @@ public sealed partial class MainWindow : Window
             var json = JsonNode.Parse(view.GetRawText());
             if (json is not JsonObject objectValue)
                 throw new InvalidDataException("The composed view was not an object. Ask Ouro to return a valid composed view.");
-            var result = OuroCompanion.Core.OuroComposedResult.From(objectValue);
+            var result = Ouro.Actions.OuroComposedResult.From(objectValue);
             if (result is null)
                 throw new InvalidDataException("The daemon returned no structuredContent.ouro tree. Check the selected composed view and retry.");
             var catalog = CompanionComposedCatalog.Create();
