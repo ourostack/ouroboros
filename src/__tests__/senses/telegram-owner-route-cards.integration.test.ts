@@ -44,7 +44,7 @@ async function primaryAgent() {
   const stop = async () => { if (server) { await server.close(); server = null } }
   cleanups.push(stop)
   const cardUrl = new URL("/.well-known/agent-card.json", server.url).toString()
-  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, loadIdentity: async () => butler, send: (input) => import("../../a2a/client").then(({ sendSealedA2AChat }) => sendSealedA2AChat({ ...input, sodium })) })
+  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, loadIdentity: async () => butler, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
   return { route, heard, stop }
 }
 

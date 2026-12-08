@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 
 import type { ApprovalRequestPayload } from "../a2a/approval-request-wire"
-import { cardDid, fetchA2AAgentCard, sendSealedA2AChat, sendSealedApprovalRequest } from "../a2a/client"
+import { cardDid, deliverSealedA2AChat, fetchA2AAgentCard, sendSealedApprovalRequest } from "../a2a/client"
 import { loadSelfA2AIdentity } from "../a2a/identity"
 import { loadAgentConfig } from "../heart/identity"
 import type { DidKeyIdentity } from "@ouro.bot/friends/a2a-client"
@@ -37,7 +37,10 @@ export type OwnerRoute = ((item: OwnerRouteItem) => Promise<OwnerRouteOutcome>) 
   peerDid?: string
 }
 
-/** A route send that takes longer than this is abandoned, so Ari gets the card well inside its 5-minute window. */
+/**
+ * A route send that takes longer than this is abandoned, so Ari gets the card well inside its 5-minute window. The peer
+ * answers once it has taken the message, not after its turn, so only a peer that hangs comes near it.
+ */
 export const OWNER_ROUTE_SEND_TIMEOUT_MS = 15_000
 
 /** How often the Butler checks the peer, and how many failed checks in a row (15 minutes) count as down. */
@@ -105,13 +108,13 @@ export function createA2AOwnerRoute(options: {
   did: string
   loadIdentity: () => Promise<DidKeyIdentity>
   fetchCard?: typeof fetchA2AAgentCard
-  send?: typeof sendSealedA2AChat
+  send?: typeof deliverSealedA2AChat
   sendRequest?: typeof sendSealedApprovalRequest
   /** Tests: how long one send may take. */
   timeoutMs?: number
 }): OwnerRoute {
   const fetchCard = options.fetchCard ?? fetchA2AAgentCard
-  const send = options.send ?? sendSealedA2AChat
+  const send = options.send ?? deliverSealedA2AChat
   const sendRequest = options.sendRequest ?? sendSealedApprovalRequest
   /** null when the card at the address serves the pinned DID; otherwise why not. */
   const pinned = async (signal?: AbortSignal): Promise<string | null> => {

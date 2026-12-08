@@ -274,6 +274,48 @@ export interface SealedA2AChatReply {
   peerName: string
 }
 
+/** Seal `text` to the card's bound DID and build the SendMessage request; shared by the waiting and the non-waiting send. */
+async function sealedChatRequest(input: {
+  cardUrl: string
+  text: string
+  conversationId?: string
+  onBehalfOf?: "principal"
+  identity: DidKeyIdentity
+  sodium: Sodium
+  fetchImpl: typeof fetch
+  signal?: AbortSignal
+  /** Ask the peer to answer once it has taken the message, not after its turn (A2A `returnImmediately`, 0.3 `blocking: false`). */
+  returnImmediately?: boolean
+}) {
+  const card = await fetchA2AAgentCard(input.cardUrl, input.fetchImpl, input.signal)
+  const peerDid = cardDid(card)
+  if (!peerDid) throw new Error(`A2A card ${input.cardUrl} serves no DID; sealed chat needs one`)
+  const parsed = parseDidKey(peerDid)
+  if (!parsed || !verifyCardDidBinding({ card: { did: peerDid, url: input.cardUrl }, did: peerDid, didDoc: null })) {
+    throw new Error(`A2A card↔DID binding failed for ${peerDid}`)
+  }
+  const conversationId = input.conversationId ?? randomUUID()
+  const sealed = sealChatMessage({
+    sodium: input.sodium,
+    from: input.identity,
+    recipientDid: peerDid,
+    recipientEd25519Pub: parsed.ed25519Pub,
+    text: input.text,
+    conversationId,
+    ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}),
+  })
+  const request: A2AJsonRpcRequest = {
+    jsonrpc: "2.0",
+    id: randomUUID(),
+    method: "SendMessage",
+    params: {
+      message: { kind: "message", role: "ROLE_USER", messageId: randomUUID(), contextId: conversationId, parts: sealed.parts },
+      ...(input.returnImmediately ? { configuration: { returnImmediately: true, blocking: false } } : {}),
+    },
+  }
+  return { card, peerDid, peerEd25519Pub: parsed.ed25519Pub, endpointUrl: endpointForCard(card)!, conversationId, request }
+}
+
 /**
  * Talk to an A2A agent as a verified friend: seal `text` to the agent's card DID,
  * signed by `identity`, send it, and open the sealed reply. The card must serve a
@@ -291,45 +333,44 @@ export async function sendSealedA2AChat(input: {
   fetchImpl?: typeof fetch
   /** A durable seen ledger for replies (see `openChatMessage`). */
   seen?: SeenLedgerLike
-  /** Aborts the card fetch and the request, so a peer that hangs can't hold the caller. */
-  signal?: AbortSignal
 }): Promise<SealedA2AChatReply> {
   const fetchImpl = input.fetchImpl ?? fetch
   const sodium = input.sodium ?? await ready()
-  const card = await fetchA2AAgentCard(input.cardUrl, fetchImpl, input.signal)
-  const peerDid = cardDid(card)
-  if (!peerDid) throw new Error(`A2A card ${input.cardUrl} serves no DID; sealed chat needs one`)
-  const parsed = parseDidKey(peerDid)
-  if (!parsed || !verifyCardDidBinding({ card: { did: peerDid, url: input.cardUrl }, did: peerDid, didDoc: null })) {
-    throw new Error(`A2A card↔DID binding failed for ${peerDid}`)
-  }
-  const endpointUrl = endpointForCard(card)!
-  const conversationId = input.conversationId ?? randomUUID()
-  const sealed = sealChatMessage({
-    sodium,
-    from: input.identity,
-    recipientDid: peerDid,
-    recipientEd25519Pub: parsed.ed25519Pub,
-    text: input.text,
-    conversationId,
-    ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}),
-  })
-  const request: A2AJsonRpcRequest = {
-    jsonrpc: "2.0",
-    id: randomUUID(),
-    method: "SendMessage",
-    params: { message: { kind: "message", role: "ROLE_USER", messageId: randomUUID(), contextId: conversationId, parts: sealed.parts } },
-  }
+  const { card, peerDid, peerEd25519Pub, endpointUrl, conversationId, request } = await sealedChatRequest({ ...input, sodium, fetchImpl })
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_start", message: "sending sealed A2A chat message", meta: { endpointUrl, peerDid } })
-  const rpc = await postJsonRpc(endpointUrl, request, fetchImpl, "1.0", input.signal ? { signal: input.signal } : {})
+  const rpc = await postJsonRpc(endpointUrl, request, fetchImpl, "1.0")
   if ("error" in rpc) throw new A2ARpcError(rpc.error)
   const task = rpc.result as A2ATask
   const replyMessage = task?.status?.message as A2AMessage | undefined
   if (!replyMessage) throw new Error("A2A chat returned no reply message")
-  const opened = await openChatMessage({ sodium, self: input.identity, message: replyMessage, senderDid: peerDid, senderEd25519Pub: parsed.ed25519Pub, ...(input.seen ? { seen: input.seen } : {}) })
+  const opened = await openChatMessage({ sodium, self: input.identity, message: replyMessage, senderDid: peerDid, senderEd25519Pub: peerEd25519Pub, ...(input.seen ? { seen: input.seen } : {}) })
   if (!opened.ok) throw replyRefusedError("chat", opened.reason)
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_end", message: "received sealed A2A chat reply", meta: { endpointUrl, peerDid, taskId: task.id } })
   return { text: opened.text, conversationId, taskId: task.id, peerDid, peerName: card.name }
+}
+
+/**
+ * Hand a sealed chat message to an A2A agent without waiting for its turn: the peer answers once it has taken the
+ * message, so this returns when the message is delivered, not when it is answered. For notices that need no reply.
+ */
+export async function deliverSealedA2AChat(input: {
+  cardUrl: string
+  text: string
+  identity: DidKeyIdentity
+  sodium?: Sodium
+  fetchImpl?: typeof fetch
+  /** Aborts the card fetch and the request, so a peer that hangs can't hold the caller. */
+  signal?: AbortSignal
+}): Promise<{ taskId: string }> {
+  const fetchImpl = input.fetchImpl ?? fetch
+  const sodium = input.sodium ?? await ready()
+  const { peerDid, endpointUrl, request } = await sealedChatRequest({ ...input, sodium, fetchImpl, returnImmediately: true })
+  const rpc = await postJsonRpc(endpointUrl, request, fetchImpl, "1.0", { strict: true, ...(input.signal ? { signal: input.signal } : {}) })
+  if ("error" in rpc) throw new A2ARpcError(rpc.error)
+  const taskId = (rpc.result as A2ATask | undefined)?.id
+  if (typeof taskId !== "string") throw new Error("A2A chat delivery returned no task")
+  emitNervesEvent({ component: "channels", event: "channel.a2a_chat_delivered", message: "the peer took a sealed A2A chat message", meta: { endpointUrl, peerDid, taskId } })
+  return { taskId }
 }
 
 /**

@@ -22,6 +22,7 @@ import type { FriendRecord } from "@ouro.bot/friends"
 import { isMissionResultDataPart, receiveInboundMissionResult } from "./mission-result-wire"
 import { delegationStoresFor } from "./delegation-stores"
 import { FileA2ATaskStore } from "./task-store"
+import { openIntakeDedupe } from "./intake-dedupe"
 import { admitDelegatedCommand, delegationRefusalGuidance, shieldDelegatedBanner, type A2ADelegationOptions, type DelegatedCommandContext } from "./delegated-command"
 import { receiveRefusalError } from "./refusals"
 import { startRelayInbox, type RelayConfigStore, type RelayInboxHandle, type RelayOwnerNotifier, type RelayTimers } from "./relay-inbox"
@@ -109,8 +110,11 @@ export interface A2AServerHandle {
   close(): Promise<void>
 }
 
-/** Where an inbound came from: a direct POST, whose sender waits on the HTTP reply, or the relay inbox, whose sender does not. */
-type A2AInboundOrigin = "direct" | "relay"
+/**
+ * Where an inbound came from: a direct POST, whose sender waits on the HTTP reply; a direct POST that asked to be
+ * answered once taken (`accepted`); or the relay inbox. Only a `direct` sender waits, so only its turn is not replayed.
+ */
+type A2AInboundOrigin = "direct" | "accepted" | "relay"
 
 /**
  * One inbound turn as plain data, written to the inbound journal before the turn runs, so the next process can replay
@@ -130,6 +134,8 @@ interface A2AInboundRecord {
   /** The verified or plain text, before the server adds any banner. */
   text: string
   verifiedChat?: { did: string; friendId?: string; onBehalfOf?: "principal"; bindingId?: string; issuedAt?: string }
+  /** The dedupe key this message took at intake, given back if it fails. */
+  dedupe?: { entry: string; ask: string }
 }
 
 type A2ATurnStopReason = "canceled" | "shutdown" | "deadline"
@@ -354,6 +360,12 @@ function isTerminalTaskState(state: A2ATask["status"]["state"]): boolean {
     || state === "rejected"
 }
 
+/** Whether the sender asked to be answered once the message is taken, not after the turn (A2A `returnImmediately`, 0.3 `blocking: false`). */
+function returnsImmediately(params: unknown): boolean {
+  const configuration = (params as { configuration?: { returnImmediately?: unknown; blocking?: unknown } | null }).configuration
+  return configuration?.returnImmediately === true || configuration?.blocking === false
+}
+
 function accessTokenFromParams(params: unknown): string | undefined {
   /* v8 ignore next -- GetTask/CancelTask validate object params before token extraction; this keeps direct helper use defensive @preserve */
   if (!params || typeof params !== "object" || Array.isArray(params)) return undefined
@@ -502,6 +514,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
   const agentRoot = options.agentRoot ?? getAgentRoot(options.agentName)
   const taskStore = new FileA2ATaskStore(agentRoot)
   const journal = openInboundJournal<A2AInboundRecord>(agentRoot, "a2a")
+  const dedupe = openIntakeDedupe(agentRoot)
   // Taken before the server listens: anything journaled after this belongs to this process's own live turns.
   const leftOver = journal.pending()
   const turnTimeoutMs = options.turnTimeoutMs ?? A2A_TURN_TIMEOUT_MS
@@ -572,11 +585,24 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const reply = fromRoute
       ? await (options.forwardApprovalAnswer ?? forwardApprovalAnswer)({ socketPath: approvalRelaySocketPath(agentRoot), message: inbound })
       : RELAY_REFUSED
+    return answerAtIntake(rpcId, inbound, reply, responseStyle, { did: senderDid, ed25519Pub: pinned.ed25519Pub, conversationId })
+  }
+
+  /** Answer a message without a turn: a completed task, its reply sealed to a verified sender. */
+  const answerAtIntake = (
+    rpcId: A2AJsonRpcRequest["id"],
+    inbound: A2AMessage,
+    reply: string,
+    responseStyle: A2AResponseStyle,
+    sealTo?: { did: string; ed25519Pub: Uint8Array; conversationId?: string },
+  ): A2AJsonRpcResponse => {
     // The signed conversation id, never the outer contextId: friends has already held it to its length limit.
-    const responseParts = sealChatMessage({
-      sodium: inboundShareDeps!.sodium, from: options.identity!, recipientDid: senderDid, recipientEd25519Pub: pinned.ed25519Pub,
-      text: reply, ...(conversationId ? { conversationId } : {}),
-    }).parts
+    const responseParts = sealTo
+      ? sealChatMessage({
+        sodium: inboundShareDeps!.sodium, from: options.identity!, recipientDid: sealTo.did, recipientEd25519Pub: sealTo.ed25519Pub,
+        text: reply, ...(sealTo.conversationId ? { conversationId: sealTo.conversationId } : {}),
+      }).parts
+      : undefined
     const accessToken = randomUUID()
     const task = taskFor({ taskId: randomUUID(), accessTokenHash: accessTokenHash(accessToken), contextId: inbound.contextId ?? "default", inbound, state: "TASK_STATE_COMPLETED", response: reply, responseParts })
     taskStore.put(task, accessTokenScope(accessToken))
@@ -628,7 +654,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     let verifiedPeerAgentId: string | undefined
     let verifiedPeerName: string | undefined
     let verifiedShareText: string | undefined
-    let verifiedChat: { did: string; friend?: FriendRecord; onBehalfOf?: "principal"; bindingId?: string; issuedAt?: string } | undefined
+    let verifiedChat: { did: string; friend?: FriendRecord; onBehalfOf?: "principal"; bindingId?: string; issuedAt?: string; conversationId?: string } | undefined
     if (inbound && inboundShareDeps && messageHasDataPart(inbound)) {
       const bridged = await receiveInboundShare(inbound, inboundShareDeps)
       if (bridged.outcome === "rejected") {
@@ -650,7 +676,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
           verifiedShareText = bridged.message.text
           /* v8 ignore next -- a completed chat always has a friend record: an unknown DID reads as stranger and the message is refused @preserve */
           verifiedPeerName = bridged.friend?.name ?? bridged.verifiedDid
-          verifiedChat = { did: bridged.verifiedDid, friend: bridged.friend, ...(bridged.message.onBehalfOf ? { onBehalfOf: bridged.message.onBehalfOf } : {}), bindingId: bridged.bindingId, issuedAt: bridged.message.issuedAt }
+          verifiedChat = { did: bridged.verifiedDid, friend: bridged.friend, ...(bridged.message.onBehalfOf ? { onBehalfOf: bridged.message.onBehalfOf } : {}), bindingId: bridged.bindingId, issuedAt: bridged.message.issuedAt, conversationId: bridged.message.conversationId }
         } else {
           verifiedShareText = `[a2a] received ${bridged.friendsKind} (${bridged.status}) from ${bridged.verifiedDid}`
         }
@@ -669,6 +695,14 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     // unauthenticated sentinel (text path, behavior-preserved).
     const peerAgentId = verifiedPeerAgentId ?? untrustedTurnPeerExternalId()
     const peerName = verifiedPeerName ?? senderHint.name
+    // A delegated command is checked and run on its own terms; anything else naming a dedupe key it already took with the same ask is answered here.
+    const dedupeId = verifiedChat?.onBehalfOf === "principal" ? null : dedupe.identify(peerAgentId, text)
+    if (dedupeId && dedupe.taken(dedupeId)) {
+      emitNervesEvent({ component: "channels", event: "channel.a2a_intake_duplicate", message: "answered a repeat of an A2A message already taken under its dedupe key, without a turn", meta: { agentName: options.agentName, peerAgentId, dedupeKey: dedupeId.key } })
+      const reply = `Already have this: a message with dedupe key "${dedupeId.key}" and the same ask arrived before, so no new turn ran. Change the ask to send it as new.`
+      const pinned = verifiedChat ? inboundShareDeps!.pinStore.get(verifiedChat.did)! : undefined
+      return answerAtIntake(rpc.id, inbound, reply, responseStyle, pinned ? { did: verifiedChat!.did, ed25519Pub: pinned.ed25519Pub, conversationId: verifiedChat!.conversationId } : undefined)
+    }
     const continuationToken = accessTokenFromParams(rpc.params)
     const continuationTask = inbound.taskId && continuationToken
       ? taskStore.get(inbound.taskId, accessTokenScope(continuationToken))
@@ -683,8 +717,9 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const taskId = continuationTask?.id ?? randomUUID()
     const accessToken = continuationToken && continuationTask ? continuationToken : randomUUID()
     const clientTaskId = continuationTask ? taskA2AMetadata(continuationTask).clientTaskId as string | undefined : inbound.taskId
+    const immediate = origin === "direct" && verifiedChat?.onBehalfOf !== "principal" && returnsImmediately(rpc.params)
     const record: A2AInboundRecord = {
-      origin,
+      origin: immediate ? "accepted" : origin,
       responseStyle,
       taskId,
       accessTokenHash: accessTokenHash(accessToken),
@@ -697,11 +732,19 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       text,
       // Absent fields drop out when the record is written as JSON.
       ...(verifiedChat ? { verifiedChat: { did: verifiedChat.did, friendId: verifiedChat.friend?.id, onBehalfOf: verifiedChat.onBehalfOf, bindingId: verifiedChat.bindingId, issuedAt: verifiedChat.issuedAt } } : {}),
+      ...(dedupeId ? { dedupe: { entry: dedupeId.entry, ask: dedupeId.ask } } : {}),
     }
     // Written down before anything runs, so a process that dies from here on leaves it pending, not lost.
     const inboundId = randomUUID()
     journal.record(inboundId, record)
-    return runInboundTurn(rpc.id, inboundId, record, { accessToken, friend: verifiedChat?.friend })
+    if (record.dedupe) dedupe.take(record.dedupe)
+    if (!immediate) return runInboundTurn(rpc.id, inboundId, record, { accessToken, friend: verifiedChat?.friend })
+    // Taken: the sender hears so now, and the turn runs off the request. Its outcome is journaled and on the task.
+    const working = taskFor({ taskId, accessTokenHash: record.accessTokenHash, contextId, inbound, state: "TASK_STATE_WORKING", clientTaskId: record.clientTaskId, previousTask: record.previousTask })
+    taskStore.put(working, accessTokenScope(accessToken))
+    /* v8 ignore next -- runInboundTurn records every failure itself and never rejects @preserve */
+    void runInboundTurn(null, inboundId, record, { accessToken, friend: verifiedChat?.friend }).catch(() => undefined)
+    return jsonResponse(rpc.id, publicTask(working, accessToken, responseStyle, true))
   }
 
   /**
@@ -711,6 +754,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
    */
   const recordFailure = (inboundId: string, record: A2AInboundRecord, detail: string): void => {
     if (!journal.get(inboundId)) return
+    if (record.dedupe) dedupe.forget(record.dedupe)
     const task = taskFor({
       taskId: record.taskId,
       accessTokenHash: record.accessTokenHash,
@@ -835,12 +879,13 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       const stop = controller.signal.aborted ? (controller.signal.reason as A2ATurnStopped).reason : undefined
       if (stop === "canceled") {
         // CancelTask already wrote the CANCELED task; the turn's end must not overwrite it.
+        if (record.dedupe) dedupe.forget(record.dedupe)
         journal.settle(inboundId, "canceled")
         return respondWith(taskStore.get(record.taskId, tokenScope)!)
       }
       const spokeEntry = journal.get(inboundId)
       const spoke = spokeEntry?.spoke === true
-      if (stop === "shutdown" && record.origin === "relay" && !spoke) {
+      if (stop === "shutdown" && record.origin !== "direct" && !spoke) {
         // Nobody waits on a relayed message's reply: it stays pending, and the next process runs it again. A clean
         // shutdown is not the turn failing, so it gives its attempt back; only crashes use attempts up.
         journal.refundAttempt(inboundId)
