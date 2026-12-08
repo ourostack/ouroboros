@@ -21,6 +21,8 @@ members = [
     "senses/sense-mail",
     "senses/sense-voice",
     "senses/sense-a2a",
+    "crates/ouro-sim",
+    "crates/ouro-eval",
 ]
 
 [workspace.package]
@@ -51,6 +53,7 @@ ouro-daemon = { path = "crates/ouro-daemon" }
 ouro-sense-sdk = { path = "crates/ouro-sense-sdk" }
 ouro-chat-sense = { path = "crates/ouro-chat-sense" }
 ouro-voice-sense = { path = "crates/ouro-voice-sense" }
+ouro-sense-host = { path = "crates/ouro-sense-host" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

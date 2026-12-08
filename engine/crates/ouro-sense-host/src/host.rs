@@ -28,7 +28,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -103,6 +103,7 @@ struct Inner {
     links: Mutex<HashMap<String, Arc<SenseLink>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
+    active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -145,6 +146,7 @@ impl Host {
                 links: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
+                active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
@@ -289,6 +291,9 @@ impl Host {
             out,
             closer,
         ));
+        // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
+        // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
+        let (retries, replays) = self.plan_recovery(&hello.sense_id);
         // Registered before the plugin can see the answer: a sense that has seen its handshake
         // succeed is already addressable by `request_action`.
         let mut replaced = None;
@@ -319,10 +324,10 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
-        {
+        if !retries.is_empty() || !replays.is_empty() {
             let host = self.clone();
             let link = Arc::clone(&link);
-            std::thread::spawn(move || host.recover_for(&link));
+            std::thread::spawn(move || host.execute_recovery(&link, retries, replays));
         }
         while let Ok(Some(frame)) = frames.next_frame() {
             self.on_frame(&link, frame);
@@ -447,6 +452,9 @@ impl Host {
     }
 
     fn enqueue(&self, job: Job) {
+        if !lock(&self.inner.active_keys).insert(job.key.clone()) {
+            return;
+        }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let start = {
@@ -487,6 +495,7 @@ impl Host {
                 );
                 self.alert("turn_panic", &key, "a turn worker panicked");
             }
+            lock(&self.inner.active_keys).remove(&key);
             self.inner.queued.fetch_sub(1, Ordering::SeqCst);
             let (m, cv) = &self.inner.idle;
             let _g = lock(m);
@@ -958,68 +967,104 @@ impl Host {
     /// Stop-and-reconcile after a crash or reconnect: finish what is provably safe, surface
     /// the rest, never send something twice on a guess.
     pub fn recover_for(&self, link: &Arc<SenseLink>) {
+        let (retries, replays) = self.plan_recovery(&link.sense_id);
+        self.execute_recovery(link, retries, replays);
+    }
+
+    fn plan_recovery(&self, sense_id: &str) -> (Vec<(String, OutboundParams)>, Vec<Job>) {
         let store = &self.inner.store;
         let now = self.now();
-        let Ok(effects) = store.recover_side_effects(now) else {
-            return;
-        };
-        for eff in effects {
-            let payload = store
-                .side_effect_payload(&eff.idempotency_key)
-                .ok()
-                .flatten();
-            let params = payload
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<OutboundParams>(v.clone()).ok());
-            let Some(params) = params else {
-                self.alert(
-                    "outbound_unknown",
-                    &eff.idempotency_key,
-                    "no stored payload to resend",
-                );
-                continue;
-            };
-            if !self.owns_transport(&link.sense_id, &params.transport) {
-                continue;
-            }
-            match eff.decision {
-                RecoveryDecision::RetrySameKey => {
-                    if store.retry_with_same_key(&eff.idempotency_key, now).is_ok() {
-                        self.send_journaled(link, &eff.idempotency_key, &params);
-                    }
-                }
-                RecoveryDecision::NeedsReconcile | RecoveryDecision::Unknown => {
+        let mut retries = Vec::new();
+        let mut replays = Vec::new();
+        if let Ok(effects) = store.recover_side_effects(now) {
+            for eff in effects {
+                let payload = store
+                    .side_effect_payload(&eff.idempotency_key)
+                    .ok()
+                    .flatten();
+                let params = payload
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<OutboundParams>(v.clone()).ok());
+                let Some(params) = params else {
+                    self.alert(
+                        "outbound_unknown",
+                        &eff.idempotency_key,
+                        "no stored payload to resend",
+                    );
+                    continue;
+                };
+                if matches!(eff.decision, RecoveryDecision::Unknown) {
                     self.alert(
                         "outbound_unknown",
                         &eff.idempotency_key,
                         "a send was in flight at the crash and the sense cannot confirm it; not resending",
                     );
+                    continue;
+                }
+                if !self.owns_transport(sense_id, &params.transport) {
+                    continue;
+                }
+                match eff.decision {
+                    RecoveryDecision::RetrySameKey => {
+                        retries.push((eff.idempotency_key, params));
+                    }
+                    RecoveryDecision::NeedsReconcile | RecoveryDecision::Unknown => {
+                        self.alert(
+                            "outbound_unknown",
+                            &eff.idempotency_key,
+                            "a send was in flight at the crash and the sense cannot confirm it; not resending",
+                        );
+                    }
                 }
             }
         }
-        let Ok(turns) = store.recover_incomplete(self.inner.config.max_turn_attempts) else {
-            return;
-        };
-        for key in turns.abandoned {
-            self.alert("turn_abandoned", &key, "too many failed attempts");
-        }
-        for t in turns.replay {
-            let owner = t.payload.get("sense_id").and_then(Value::as_str);
-            if owner != Some(link.sense_id.as_str()) {
-                continue;
+        // Only inspect incomplete turns when no live turn is currently active for another sense,
+        // or skip any key already active so live turns are never double-enqueued.
+        if let Ok(turns) = store.recover_incomplete(self.inner.config.max_turn_attempts) {
+            for key in turns.abandoned {
+                self.alert("turn_abandoned", &key, "too many failed attempts");
             }
-            let Some(params) = t
-                .payload
-                .get("params")
-                .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())
-            else {
-                continue;
-            };
-            self.enqueue(Job {
-                sense_id: link.sense_id.clone(),
-                key: t.inbound_key,
-                params,
-            });
+            let active = lock(&self.inner.active_keys).clone();
+            for t in turns.replay {
+                if active.contains(&t.inbound_key) {
+                    continue;
+                }
+                let owner = t.payload.get("sense_id").and_then(Value::as_str);
+                if owner != Some(sense_id) {
+                    continue;
+                }
+                let Some(params) = t
+                    .payload
+                    .get("params")
+                    .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())
+                else {
+                    continue;
+                };
+                replays.push(Job {
+                    sense_id: sense_id.to_string(),
+                    key: t.inbound_key,
+                    params,
+                });
+            }
+        }
+        (retries, replays)
+    }
+
+    fn execute_recovery(
+        &self,
+        link: &Arc<SenseLink>,
+        retries: Vec<(String, OutboundParams)>,
+        replays: Vec<Job>,
+    ) {
+        let store = &self.inner.store;
+        let now = self.now();
+        for (key, params) in retries {
+            if store.retry_with_same_key(&key, now).is_ok() {
+                self.send_journaled(link, &key, &params);
+            }
+        }
+        for job in replays {
+            self.enqueue(job);
         }
     }
 

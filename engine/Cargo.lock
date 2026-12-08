@@ -732,6 +732,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ouro-eval"
+version = "0.1.0"
+dependencies = [
+ "ouro-arc",
+ "ouro-core",
+ "ouro-daemon",
+ "ouro-mind",
+ "ouro-sandbox",
+ "ouro-sense-host",
+ "ouro-sense-sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "ouro-mcp"
 version = "0.1.0"
 dependencies = [
@@ -804,6 +821,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "ouro-sim"
+version = "0.1.0"
+dependencies = [
+ "ouro-arc",
+ "ouro-core",
+ "ouro-mind",
+ "ouro-sense-host",
+ "ouro-sense-sdk",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

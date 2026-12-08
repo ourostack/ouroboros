@@ -1,0 +1,92 @@
+name: rust-v2-sim
+
+# Deterministic seeded fault-injection simulation (ouro-sim) + behavioral evals &
+# resource-budget telemetry (ouro-eval). Runs 16 seeds on PRs / merge_group and
+# the full 400-seed matrix on pushes to main.
+
+on:
+  pull_request:
+    paths:
+      - "engine/**"
+      - ".github/workflows/rust-v2-sim.yml"
+  merge_group:
+  push:
+    branches:
+      - main
+    paths:
+      - "engine/**"
+      - ".github/workflows/rust-v2-sim.yml"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Number of deterministic seeds to run in ouro-sim"
+        required: false
+        default: "400"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v2-sim-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  sim-and-eval:
+    name: ouro-sim & ouro-eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-sim-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-sim-${{ runner.os }}-
+
+      - name: Acyclic DAG check
+        run: python3 tools/check-dag.py
+
+      - name: Format & clippy (ouro-sim, ouro-eval)
+        run: |
+          cargo fmt --all --check
+          cargo clippy -p ouro-sim -p ouro-eval --all-targets --locked -- -D warnings
+
+      - name: Seeded fault-injection simulation (ouro-sim)
+        env:
+          OURO_SIM_SEEDS: ${{ github.event_name == 'workflow_dispatch' && inputs.seeds || (github.event_name == 'push' && '400' || '16') }}
+        run: |
+          echo "Running ouro-sim with OURO_SIM_SEEDS=$OURO_SIM_SEEDS"
+          cargo test -p ouro-sim --locked -- --nocapture
+
+      - name: Behavioral evaluation suite (ouro-eval)
+        run: |
+          cargo test -p ouro-eval --locked
+          cargo run --release --locked -p ouro-eval -- run --json
+
+      - name: Resource budget report (ouro-eval bench)
+        run: |
+          cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 500 > "$RUNNER_TEMP/budget.json"
+          cat "$RUNNER_TEMP/budget.json"
+          {
+            echo "### Ouroboros v2 Resource Budget Report"
+            echo '```json'
+            cat "$RUNNER_TEMP/budget.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
