@@ -1,0 +1,3 @@
+# Preserve exact LF bytes inside pinned Agent Plugins 1.0 trees so
+# ouro-plugin-tree/1 SHA-256 digests match identically across Linux, macOS, and Windows.
+plugins/** text eol=lf
