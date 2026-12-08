@@ -1,0 +1,223 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ouro_arc::{ArcStore, JobStatus, NewJob};
+use ouro_core::exec::*;
+use ouro_core::hooks::Hooks;
+use ouro_core::message::*;
+use ouro_core::policy::PolicyEngine;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::subagent::*;
+use ouro_core::telemetry::NullSink;
+use ouro_core::turn::TurnConfig;
+use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
+use ouro_tools::*;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        bundle_id: "b".into(),
+        session_id: "s".into(),
+        trust: Trust::Friend,
+        approved: false,
+        subagent_depth: 0,
+    }
+}
+
+fn run(tools: &dyn ToolExecutor, name: &str, input: Value) -> ToolOutcome {
+    tools.execute(&ToolCall { id: "c".into(), name: name.into(), input }, &ctx())
+}
+
+#[test]
+fn fs_tools_read_write_edit_glob_grep() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsTools::new(dir.path());
+    assert!(!run(&fs, "write_file", json!({"path": "src/a.txt", "content": "one\ntwo\nthree\n"})).is_error);
+    let read = run(&fs, "read_file", json!({"path": "src/a.txt", "offset": 2, "limit": 1}));
+    assert!(read.content.contains("two") && !read.content.contains("one"), "{}", read.content);
+    assert!(!run(&fs, "edit_file", json!({"path": "src/a.txt", "old": "two", "new": "2"})).is_error);
+    assert!(std::fs::read_to_string(dir.path().join("src/a.txt")).unwrap().contains("\n2\n"));
+    let missing = run(&fs, "edit_file", json!({"path": "src/a.txt", "old": "zzz", "new": "y"}));
+    assert!(missing.is_error);
+    run(&fs, "write_file", json!({"path": "src/b.txt", "content": "x\nx\n"}));
+    let ambiguous = run(&fs, "edit_file", json!({"path": "src/b.txt", "old": "x", "new": "y"}));
+    assert!(ambiguous.is_error && ambiguous.content.contains("2 places"));
+    assert!(!run(&fs, "edit_file", json!({"path": "src/b.txt", "old": "x", "new": "y", "replace_all": true})).is_error);
+    let glob = run(&fs, "glob", json!({"pattern": "**/*.txt"}));
+    assert!(glob.content.contains("src/a.txt") && glob.content.contains("src/b.txt"));
+    assert_eq!(run(&fs, "glob", json!({"pattern": "*.txt"})).content, "no matches");
+    let grep = run(&fs, "grep", json!({"pattern": "thr+ee", "glob": "src/*.txt"}));
+    assert_eq!(grep.content, "src/a.txt:3:three");
+}
+
+#[test]
+fn fs_tools_refuse_paths_outside_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("s.txt"), "secret").unwrap();
+    let fs = FsTools::new(dir.path());
+    for path in ["../x.txt".to_string(), outside.path().join("s.txt").to_string_lossy().into_owned()] {
+        let r = run(&fs, "read_file", json!({"path": path}));
+        assert!(r.is_error, "{path}: {}", r.content);
+        assert!(run(&fs, "write_file", json!({"path": path, "content": "x"})).is_error);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let r = run(&fs, "read_file", json!({"path": "link/s.txt"}));
+        assert!(r.is_error && r.content.contains("outside"), "{}", r.content);
+    }
+}
+
+fn manager(dir: &Path, sandbox: Arc<Sandbox>) -> Arc<JobManager> {
+    let store = Arc::new(ArcStore::open(&dir.join("state/ouro.db")).unwrap());
+    Arc::new(JobManager::new(store, sandbox, dir.join("jobs")))
+}
+
+fn spec() -> SandboxSpec {
+    SandboxSpec::locked_down("workspace").network(NetworkScope::Deny)
+}
+
+fn can_sandbox(work: &Path) -> bool {
+    Sandbox::detect().select(&spec().reads(work).writes(work)).is_ok()
+}
+
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn shell_runs_in_the_sandbox_or_refuses_typed() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, manager(state.path(), Arc::new(Sandbox::detect())));
+    let out = run(&shell, "shell", json!({"command": "echo hello"}));
+    if can_sandbox(work.path()) {
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["exit_code"], 0);
+        assert!(v["stdout"].as_str().unwrap().contains("hello"));
+        let leak = run(&shell, "shell", json!({"command": "echo x > /tmp/ouro-shell-leak-test"}));
+        let v: Value = serde_json::from_str(&leak.content).unwrap();
+        assert_ne!(v["exit_code"], 0);
+    } else {
+        assert!(out.is_error && out.content.contains("sandbox_unavailable"), "{}", out.content);
+    }
+    assert!(run(&shell, "shell", json!({"command": "ls", "cwd": "../.."})).is_error);
+}
+
+#[test]
+fn background_jobs_survive_a_restart_and_can_be_killed() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    if !can_sandbox(work.path()) {
+        return;
+    }
+    let sandbox = Arc::new(Sandbox::detect());
+    let first = manager(state.path(), sandbox.clone());
+    let spec = spec().reads(work.path()).writes(work.path());
+    let long = first.start(&spec, "echo started; sleep 60", work.path()).unwrap();
+    let quick = first.start(&spec, "echo quick; exit 3", work.path()).unwrap();
+    assert!(wait_for(|| first.status(&quick).unwrap().status == JobStatus::Exited));
+    assert_eq!(first.status(&quick).unwrap().exit_code, Some(3));
+    drop(first);
+
+    // A new manager over the same database stands in for the restarted daemon.
+    let second = manager(state.path(), sandbox);
+    assert!(second.reconcile().unwrap().is_empty());
+    let job = second.status(&long).unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    assert!(wait_for(|| second.log_tail(&second.status(&long).unwrap(), 100).contains("started")));
+    let killed = second.kill(&long).unwrap();
+    assert_eq!(killed.status, JobStatus::Killed);
+    assert!(wait_for(|| !ouro_sandbox::is_alive(job.pid)));
+}
+
+#[test]
+fn reconcile_finalizes_finished_jobs_and_marks_vanished_ones_dead() {
+    let state = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArcStore::open(&state.path().join("state/ouro.db")).unwrap());
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let new = |id: &str| NewJob {
+        job_id: id.into(),
+        pid,
+        pgid: Some(pid),
+        start_time_ns: 0,
+        command: "x".into(),
+        sandbox_profile: "seatbelt:test".into(),
+        log_path: state.path().join("none.log").to_string_lossy().into_owned(),
+    };
+    store.register_job(&new("job-finished")).unwrap();
+    store.register_job(&new("job-vanished")).unwrap();
+    std::fs::create_dir_all(state.path().join("jobs/job-finished")).unwrap();
+    std::fs::write(state.path().join("jobs/job-finished/exit"), "7").unwrap();
+    let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), state.path().join("jobs"));
+    assert_eq!(jobs.reconcile().unwrap(), vec!["job-vanished".to_string()]);
+    let finished = store.get_job("job-finished").unwrap().unwrap();
+    assert_eq!((finished.status, finished.exit_code), (JobStatus::Exited, Some(7)));
+    assert_eq!(store.get_job("job-vanished").unwrap().unwrap().status, JobStatus::Dead);
+    assert!(matches!(jobs.status("nope"), Err(JobError::Unknown(_))));
+}
+
+struct Scripted(Mutex<VecDeque<Vec<ModelEvent>>>);
+impl ModelExecutor for Scripted {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let next = self.0.lock().unwrap().pop_front().unwrap_or_default();
+        Ok(Box::new(next.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "the answer is 42").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let shell = ShellTools::new(dir.path(), spec(), sandbox.clone(), manager(state.path(), sandbox));
+    let base = base_tools(FsTools::new(dir.path()), shell);
+    let script = vec![
+        vec![
+            ModelEvent::Block(ContentBlock::tool_use("r1", "read_file", json!({"path": "note.txt"}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![ModelEvent::TextDelta("42".into()), ModelEvent::Stop(StopReason::EndTurn)],
+    ];
+    let spawner = Arc::new(LoopSubagentSpawner::new(SubagentRuntime {
+        model: Arc::new(Scripted(Mutex::new(script.into()))),
+        tools: base.clone(),
+        policy: PolicyEngine::default(),
+        hooks: Arc::new(Hooks::empty()),
+        redactor: Arc::new(SecretRedactor::new()),
+        clock: Arc::new(SystemClock),
+        rng: Arc::new(OsRng),
+        telemetry: Arc::new(NullSink),
+        base: TurnConfig::new("b", "s", "outward", "m"),
+        max_depth: 1,
+    }));
+    let tools = with_subagents(base, spawner.clone());
+    let names: Vec<_> = tools.descriptors().into_iter().map(|d| d.name).collect();
+    for want in ["shell", "read_file", "subagent_spawn", "subagent_status", "subagent_cancel"] {
+        assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
+    }
+    let spawned = run(tools.as_ref(), "subagent_spawn", json!({"task": "find the answer", "allowed_tools": ["read_file"]}));
+    assert!(!spawned.is_error, "{}", spawned.content);
+    let id = serde_json::from_str::<Value>(&spawned.content).unwrap()["id"].as_str().unwrap().to_string();
+    let result = spawner.wait(&SubagentHandle { id }).unwrap();
+    assert_eq!(result.status, SubagentStatus::Completed);
+    assert_eq!(result.summary, "42");
+    assert_eq!(result.evidence_refs, vec!["r1".to_string()]);
+    // A tool outside the base set is refused, never silently dropped.
+    assert!(run(tools.as_ref(), "nope", json!({})).is_error);
+}

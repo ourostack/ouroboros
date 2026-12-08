@@ -1,0 +1,21 @@
+[package]
+name = "ouro-mcp"
+description = "Ouroboros v2 MCP 2025-11-25 client and server, ACP server, and Desk MCP launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ouro-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

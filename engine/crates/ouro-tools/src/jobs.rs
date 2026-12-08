@@ -1,0 +1,212 @@
+//! Background jobs that survive daemon restarts. Every job is registered in the `ouro-arc`
+//! SQLite WAL (pid, process group, start-time token, log path) before this call returns, and
+//! its process leads its own group, so a restarted daemon re-attaches to live jobs, finalizes
+//! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
+
+use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
+use ouro_core::{OsRng, random_hex};
+use ouro_sandbox::{
+    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, inspect_process,
+    kill_tree,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobError {
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
+    #[error("job registry: {0}")]
+    Registry(String),
+    #[error("unknown job `{0}`")]
+    Unknown(String),
+    #[error("job files: {0}")]
+    Io(String),
+}
+
+impl From<ouro_arc::ArcError> for JobError {
+    fn from(e: ouro_arc::ArcError) -> Self {
+        JobError::Registry(e.to_string())
+    }
+}
+
+pub struct JobManager {
+    store: Arc<ArcStore>,
+    sandbox: Arc<Sandbox>,
+    dir: PathBuf,
+}
+
+/// The registry column is a signed 64-bit integer, so the token keeps 63 bits.
+fn token(raw: u64) -> u64 {
+    raw & (i64::MAX as u64)
+}
+
+fn exit_file(dir: &Path, id: &str) -> PathBuf {
+    dir.join(id).join("exit")
+}
+
+fn read_exit(dir: &Path, id: &str) -> Option<i32> {
+    std::fs::read_to_string(exit_file(dir, id)).ok()?.trim().parse().ok()
+}
+
+/// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
+/// still remove it.
+fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
+    let runtime = match job.sandbox_profile.split(':').next()? {
+        "container-docker" => ContainerRuntime::Docker,
+        "container-podman" => ContainerRuntime::Podman,
+        _ => return None,
+    };
+    Some(ContainerHandle {
+        runtime,
+        name: format!("ouro-{}", job.job_id),
+    })
+}
+
+impl JobManager {
+    /// `dir` holds one folder per job (log and exit-code files); keep it under agent state.
+    pub fn new(store: Arc<ArcStore>, sandbox: Arc<Sandbox>, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            store,
+            sandbox,
+            dir: dir.into(),
+        }
+    }
+
+    fn alive(&self, job: &JobRecord) -> bool {
+        match inspect_process(job.pid) {
+            Some(info) => !info.zombie && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns),
+            None => false,
+        }
+    }
+
+    /// Re-attaches after a restart. Live jobs stay `running`; finished ones take their recorded
+    /// exit code; the rest become `dead`. Returns the ids marked dead.
+    pub fn reconcile(&self) -> Result<Vec<String>, JobError> {
+        for job in self.store.list_jobs(Some(JobStatus::Running))? {
+            if !self.alive(&job) {
+                self.finalize(&job);
+            }
+        }
+        Ok(self.store.mark_orphans_dead(&|j| self.alive(j))?)
+    }
+
+    fn finalize(&self, job: &JobRecord) {
+        if let Some(code) = read_exit(&self.dir, &job.job_id) {
+            let _ = self
+                .store
+                .set_job_status(&job.job_id, job.generation, JobStatus::Exited, Some(code));
+        }
+    }
+
+    /// Starts `command` in the background under `spec` and returns its job id. The job
+    /// directory is added to the writable scope so the exit code can be recorded.
+    pub fn start(&self, spec: &SandboxSpec, command: &str, cwd: &Path) -> Result<String, JobError> {
+        let id = format!("job-{}", random_hex(&OsRng, 6));
+        let job_dir = self.dir.join(&id);
+        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
+        let log = job_dir.join("out.log");
+        let exit = exit_file(&self.dir, &id);
+        let spec = spec.clone().writes(&job_dir);
+        let cmd = if cfg!(windows) {
+            CommandSpec::new("cmd", &["/C", command], cwd)
+        } else {
+            CommandSpec::new(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "/bin/sh -c \"$1\"; printf '%s' \"$?\" > \"$2\"",
+                    "ouro-job",
+                    command,
+                    &exit.to_string_lossy(),
+                ],
+                cwd,
+            )
+        };
+        let mut cmd = cmd;
+        cmd.container_name = Some(format!("ouro-{id}"));
+        let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
+        let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));
+        let registered = self.store.register_job(&NewJob {
+            job_id: id.clone(),
+            pid: detached.pid,
+            pgid: Some(detached.pgid),
+            start_time_ns: token,
+            command: command.to_string(),
+            sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
+            log_path: log.to_string_lossy().into_owned(),
+        });
+        if let Err(e) = registered {
+            kill_tree(detached.pid, detached.container.as_ref());
+            let _ = detached.child.wait();
+            return Err(e.into());
+        }
+        let store = Arc::clone(&self.store);
+        let dir = self.dir.clone();
+        let job_id = id.clone();
+        std::thread::spawn(move || {
+            let status = detached.child.wait().ok();
+            let code = read_exit(&dir, &job_id).or_else(|| status.and_then(|s| s.code()));
+            if let Ok(Some(job)) = store.get_job(&job_id)
+                && job.status == JobStatus::Running
+            {
+                let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
+            }
+        });
+        Ok(id)
+    }
+
+    /// The job's record, refreshed first when it claims to run but the process is gone.
+    pub fn status(&self, id: &str) -> Result<JobRecord, JobError> {
+        let mut job = self
+            .store
+            .get_job(id)?
+            .ok_or_else(|| JobError::Unknown(id.into()))?;
+        if job.status == JobStatus::Running && !self.alive(&job) {
+            self.finalize(&job);
+            self.store.mark_orphans_dead(&|j| j.job_id != id || self.alive(j))?;
+            job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| JobError::Unknown(id.into()))?;
+        }
+        Ok(job)
+    }
+
+    pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {
+        Ok(self.store.list_jobs(None)?)
+    }
+
+    /// Kills the whole process tree and records `killed`; a finished job is left as it ended.
+    pub fn kill(&self, id: &str) -> Result<JobRecord, JobError> {
+        let job = self.status(id)?;
+        if job.status != JobStatus::Running {
+            return Ok(job);
+        }
+        // Record first so the monitor thread cannot relabel the death as an ordinary exit.
+        let _ = self
+            .store
+            .set_job_status(id, job.generation, JobStatus::Killed, None);
+        kill_tree(job.pid, container_of(&job).as_ref());
+        self.status(id)
+    }
+
+    /// The last `max_bytes` of the job's log.
+    pub fn log_tail(&self, job: &JobRecord, max_bytes: usize) -> String {
+        let bytes = std::fs::read(&job.log_path).unwrap_or_default();
+        let start = bytes.len().saturating_sub(max_bytes);
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    }
+
+    pub fn describe(&self, job: &JobRecord, tail_bytes: usize) -> Value {
+        json!({
+            "job_id": job.job_id,
+            "status": job.status.as_str(),
+            "exit_code": job.exit_code,
+            "command": job.command,
+            "sandbox": job.sandbox_profile,
+            "log_tail": self.log_tail(job, tail_bytes),
+        })
+    }
+}

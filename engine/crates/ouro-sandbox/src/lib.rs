@@ -1,0 +1,160 @@
+//! `ouro-sandbox`: every shell command and local subprocess runs through here, never bare
+//! `exec` (RFC 0001 section 4.7).
+//!
+//! * [`SandboxSpec`] declares a profile: filesystem allowlists, a [`NetworkScope`], limits and
+//!   whether a verified container may stand in.
+//! * [`Sandbox::detect`] probes what this host can really enforce (Seatbelt on macOS,
+//!   Landlock plus seccomp on Linux, Windows), running canary processes that must see reads,
+//!   writes and connections outside the profile fail. [`Capabilities::to_json`] is the
+//!   `ouro doctor` view.
+//! * [`Sandbox::run`] and [`Sandbox::spawn_detached`] refuse with a typed
+//!   [`SandboxError::Unavailable`] naming the missing guarantee when the profile cannot be
+//!   enforced. A container is used only when the profile allows it and its own canary passed.
+//!   There is no silent downgrade to partial or no isolation.
+
+mod canary;
+mod container;
+mod exec;
+mod landlock;
+mod paths;
+mod probe;
+mod procinfo;
+mod seatbelt;
+mod seccomp;
+mod spec;
+mod windows;
+
+use ouro_core::CancelToken;
+use std::path::Path;
+use std::sync::OnceLock;
+
+pub use container::{RealContainerProbe, args as container_args, container_path};
+pub use exec::{ContainerHandle, Detached, Launch, RunOutput, kill_tree};
+pub use landlock::{
+    MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
+    write_rights,
+};
+pub use paths::{ResolvedPaths, canonical, resolve as resolve_paths, system_read_paths};
+pub use probe::{
+    Capabilities, CanaryResult, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
+    Selection, SeatbeltProbe, WindowsProbe, container_report, landlock_report, seatbelt_report,
+    windows_report,
+};
+pub use procinfo::{ProcInfo, inspect as inspect_process, is_alive, kill_group, parse_linux_stat, parse_ps};
+pub use seatbelt::profile as seatbelt_profile;
+pub use seccomp::{FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter};
+pub use spec::*;
+
+#[cfg(target_os = "linux")]
+pub use landlock::abi_version as landlock_abi_version;
+
+struct RealSeatbeltProbe;
+
+impl SeatbeltProbe for RealSeatbeltProbe {
+    fn sandbox_exec_present(&self) -> bool {
+        Path::new(seatbelt::SANDBOX_EXEC).exists()
+    }
+
+    fn canary(&self) -> CanaryResult {
+        canary::run_canary(&|s, c| seatbelt::prepare(s, c), true)
+    }
+}
+
+fn native_report() -> Option<BackendReport> {
+    match HostOs::current() {
+        HostOs::Macos => Some(seatbelt_report(&RealSeatbeltProbe)),
+        #[cfg(target_os = "linux")]
+        HostOs::Linux => Some(landlock_report(&landlock::RealLandlockProbe)),
+        HostOs::Windows => Some(windows_report(&windows::RealWindowsProbe)),
+        _ => None,
+    }
+}
+
+/// The result of probing this host's native backend, computed once per process.
+fn native_cached() -> &'static Option<BackendReport> {
+    static NATIVE: OnceLock<Option<BackendReport>> = OnceLock::new();
+    NATIVE.get_or_init(native_report)
+}
+
+pub struct Sandbox {
+    caps: Capabilities,
+}
+
+impl Sandbox {
+    /// Probes this host's native backend (cached per process).
+    pub fn detect() -> Self {
+        Self::with_capabilities(Capabilities {
+            os: HostOs::current(),
+            native: native_cached().clone(),
+            containers: Vec::new(),
+        })
+    }
+
+    pub fn with_capabilities(caps: Capabilities) -> Self {
+        Self { caps }
+    }
+
+    /// Verifies a container backend with canaries and records the result.
+    pub fn probe_container(&mut self, config: &ContainerConfig) {
+        self.probe_container_with(config, &RealContainerProbe);
+    }
+
+    pub fn probe_container_with(&mut self, config: &ContainerConfig, probe: &dyn ContainerProbe) {
+        let report = container_report(config, probe);
+        self.caps.containers.retain(|(c, _)| c != config);
+        self.caps.containers.push((config.clone(), report));
+    }
+
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    pub fn select(&self, spec: &SandboxSpec) -> Result<Selection, SandboxError> {
+        self.caps.select(spec)
+    }
+
+    fn launch(&self, spec: &SandboxSpec, cmd: &CommandSpec) -> Result<(Launch, bool), SandboxError> {
+        let selection = self.select(spec)?;
+        let container_config = match &spec.container {
+            ContainerPolicy::Fallback(c) | ContainerPolicy::Only(c) => Some(c),
+            ContainerPolicy::Never => None,
+        };
+        let launch = match (&selection.backend, container_config) {
+            (BackendKind::Container { .. }, Some(config)) => container::prepare(config, spec, cmd)?,
+            (BackendKind::Seatbelt, _) => seatbelt::prepare(spec, cmd)?,
+            #[cfg(target_os = "linux")]
+            (BackendKind::Landlock, _) => landlock::prepare(spec, cmd)?,
+            (BackendKind::Windows, _) => windows::prepare(spec, cmd)?,
+            (other, _) => {
+                return Err(SandboxError::Unavailable {
+                    missing: vec![format!("backend {} cannot run on this host", other.name())],
+                });
+            }
+        };
+        Ok((launch, selection.fell_back))
+    }
+
+    /// Runs `cmd` to completion under `spec`, honoring the timeout and `cancel`.
+    pub fn run(
+        &self,
+        spec: &SandboxSpec,
+        cmd: &CommandSpec,
+        cancel: &CancelToken,
+        overflow_dir: Option<&Path>,
+    ) -> Result<RunOutput, SandboxError> {
+        let (launch, fell_back) = self.launch(spec, cmd)?;
+        exec::run(launch, fell_back, &spec.limits, cancel, overflow_dir)
+    }
+
+    /// Starts `cmd` under `spec` with output appended to `log` and returns at once. The child
+    /// leads its own process group, so it outlives this process and can be killed as a tree.
+    pub fn spawn_detached(
+        &self,
+        spec: &SandboxSpec,
+        cmd: &CommandSpec,
+        log: &Path,
+    ) -> Result<Detached, SandboxError> {
+        let (launch, fell_back) = self.launch(spec, cmd)?;
+        exec::spawn_detached(launch, fell_back, log)
+    }
+}

@@ -1,0 +1,596 @@
+//! MCP client: handshake, a single dispatcher thread, typed primitives, cached lists.
+
+mod config;
+mod connect;
+mod executor;
+mod handler;
+mod http;
+mod sse;
+mod stdio;
+mod transport;
+mod types;
+
+pub use config::*;
+pub use connect::*;
+pub use executor::McpToolExecutor;
+pub use handler::{ClientHandler, DefaultHandler};
+pub use http::{HttpTransport, HttpTransportOptions};
+pub use sse::{SseEvent, SseParser, read_events};
+pub use stdio::{RestartBudget, StdioTransport};
+pub use transport::{ChannelPeer, ChannelTransport, Transport};
+pub use types::*;
+
+use crate::error::{McpError, Result};
+use crate::jsonrpc::{
+    Incoming, METHOD_NOT_FOUND, RpcError, classify, notification, request, response_err,
+    response_ok,
+};
+use crate::util::lock;
+use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
+use ouro_core::CancelToken;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_PAGES: usize = 1000;
+
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub client_name: String,
+    pub client_version: String,
+    pub request_timeout: Duration,
+    pub roots: Vec<Root>,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            client_name: "ouroboros".into(),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            request_timeout: Duration::from_secs(30),
+            roots: Vec::new(),
+        }
+    }
+}
+
+struct Cache<T> {
+    items: Vec<T>,
+    loaded: bool,
+    stale: bool,
+    generation: u64,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            loaded: false,
+            stale: false,
+            generation: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ServerState {
+    capabilities: Value,
+    info: Value,
+    instructions: Option<String>,
+    protocol_version: String,
+}
+
+type Pending = Sender<std::result::Result<Value, RpcError>>;
+
+struct Inner {
+    transport: Box<dyn Transport>,
+    handler: Arc<dyn ClientHandler>,
+    options: ClientOptions,
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<u64, Pending>>,
+    server: Mutex<ServerState>,
+    roots: Mutex<Vec<Root>>,
+    subscribers: Mutex<Vec<Sender<ClientEvent>>>,
+    tools: Mutex<Cache<Tool>>,
+    resources: Mutex<Cache<Resource>>,
+    prompts: Mutex<Cache<Prompt>>,
+    stop: AtomicBool,
+    closed: AtomicBool,
+    reinit: Mutex<()>,
+}
+
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+impl Client {
+    /// Starts the dispatcher and performs the `initialize` handshake.
+    pub fn connect(
+        transport: Box<dyn Transport>,
+        handler: Arc<dyn ClientHandler>,
+        options: ClientOptions,
+    ) -> Result<Client> {
+        let inbound = transport
+            .take_inbound()
+            .ok_or_else(|| McpError::Transport("transport inbound stream already taken".into()))?;
+        let inner = Arc::new(Inner {
+            transport,
+            handler,
+            roots: Mutex::new(options.roots.clone()),
+            options,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            server: Mutex::new(ServerState::default()),
+            subscribers: Mutex::new(Vec::new()),
+            tools: Mutex::new(Cache::default()),
+            resources: Mutex::new(Cache::default()),
+            prompts: Mutex::new(Cache::default()),
+            stop: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            reinit: Mutex::new(()),
+        });
+        let dispatcher = Arc::clone(&inner);
+        std::thread::spawn(move || dispatcher.run(inbound));
+        let client = Client { inner };
+        client.inner.handshake()?;
+        Ok(client)
+    }
+
+    pub fn server_capabilities(&self) -> Value {
+        lock(&self.inner.server).capabilities.clone()
+    }
+
+    pub fn server_info(&self) -> Value {
+        lock(&self.inner.server).info.clone()
+    }
+
+    pub fn instructions(&self) -> Option<String> {
+        lock(&self.inner.server).instructions.clone()
+    }
+
+    pub fn protocol_version(&self) -> String {
+        lock(&self.inner.server).protocol_version.clone()
+    }
+
+    pub fn events(&self) -> Receiver<ClientEvent> {
+        let (tx, rx) = channel();
+        lock(&self.inner.subscribers).push(tx);
+        rx
+    }
+
+    /// A raw request with automatic session recovery.
+    pub fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.inner.request(method, params, None)
+    }
+
+    pub fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancelToken,
+    ) -> Result<Value> {
+        self.inner.request(method, params, Some(cancel))
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.inner.transport.send(&notification(method, params))
+    }
+
+    pub fn ping(&self) -> Result<()> {
+        self.request("ping", Value::Null).map(|_| ())
+    }
+
+    pub fn list_tools(&self) -> Result<Vec<Tool>> {
+        self.inner.list("tools/list", "tools")
+    }
+
+    /// Cached tool list; refetched first when a `list_changed` notification marked it stale.
+    pub fn tools(&self) -> Result<Vec<Tool>> {
+        self.inner
+            .cached_list(&self.inner.tools, "tools/list", "tools")
+    }
+
+    pub fn tools_stale(&self) -> bool {
+        let c = lock(&self.inner.tools);
+        c.stale || !c.loaded
+    }
+
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
+        self.call_tool_with(name, arguments, None)
+    }
+
+    pub fn call_tool_cancellable(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancel: &CancelToken,
+    ) -> Result<ToolResult> {
+        self.call_tool_with(name, arguments, Some(cancel))
+    }
+
+    fn call_tool_with(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ToolResult> {
+        let params = json!({"name": name, "arguments": arguments});
+        decode(self.inner.request("tools/call", params, cancel)?)
+    }
+
+    pub fn list_resources(&self) -> Result<Vec<Resource>> {
+        self.inner.list("resources/list", "resources")
+    }
+
+    pub fn resources(&self) -> Result<Vec<Resource>> {
+        self.inner
+            .cached_list(&self.inner.resources, "resources/list", "resources")
+    }
+
+    pub fn list_resource_templates(&self) -> Result<Vec<ResourceTemplate>> {
+        self.inner
+            .list("resources/templates/list", "resourceTemplates")
+    }
+
+    pub fn read_resource(&self, uri: &str) -> Result<Vec<ResourceContents>> {
+        let v = self.request("resources/read", json!({"uri": uri}))?;
+        decode_field(&v, "contents")
+    }
+
+    pub fn subscribe_resource(&self, uri: &str) -> Result<()> {
+        self.request("resources/subscribe", json!({"uri": uri}))
+            .map(|_| ())
+    }
+
+    pub fn unsubscribe_resource(&self, uri: &str) -> Result<()> {
+        self.request("resources/unsubscribe", json!({"uri": uri}))
+            .map(|_| ())
+    }
+
+    pub fn list_prompts(&self) -> Result<Vec<Prompt>> {
+        self.inner.list("prompts/list", "prompts")
+    }
+
+    pub fn prompts(&self) -> Result<Vec<Prompt>> {
+        self.inner
+            .cached_list(&self.inner.prompts, "prompts/list", "prompts")
+    }
+
+    pub fn get_prompt(&self, name: &str, arguments: Value) -> Result<PromptResult> {
+        decode(self.request("prompts/get", json!({"name": name, "arguments": arguments}))?)
+    }
+
+    /// `completion/complete`, for servers that advertise the `completions` capability.
+    pub fn complete(&self, params: Value) -> Result<Value> {
+        self.request("completion/complete", params)
+    }
+
+    /// Replaces the roots served to the server and announces the change.
+    pub fn set_roots(&self, roots: Vec<Root>) -> Result<()> {
+        *lock(&self.inner.roots) = roots;
+        self.notify("notifications/roots/list_changed", Value::Null)
+    }
+
+    pub fn close(&self) {
+        self.inner.shutdown();
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.inner.shutdown();
+    }
+}
+
+fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).map_err(|e| McpError::Protocol(format!("malformed result: {e}")))
+}
+
+fn decode_field<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Vec<T>> {
+    match v.get(key) {
+        Some(items) => decode(items.clone()),
+        None => Err(McpError::Protocol(format!("result is missing `{key}`"))),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ListKind {
+    Tools,
+    Resources,
+    Prompts,
+}
+
+impl Inner {
+    fn run(self: Arc<Self>, inbound: Receiver<Value>) {
+        while !self.stop.load(Ordering::SeqCst) {
+            match inbound.recv_timeout(Duration::from_millis(50)) {
+                Ok(v) => self.route(v),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        lock(&self.pending).clear();
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.closed.store(true, Ordering::SeqCst);
+        self.transport.close();
+        lock(&self.pending).clear();
+    }
+
+    fn route(self: &Arc<Self>, value: Value) {
+        match classify(value) {
+            Ok(Incoming::Response { id, outcome }) => {
+                let waiter = id.as_u64().and_then(|n| lock(&self.pending).remove(&n));
+                if let Some(tx) = waiter {
+                    let _ = tx.send(outcome);
+                }
+            }
+            Ok(Incoming::Request { id, method, params }) => {
+                let me = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let reply = match me.answer(&method, &params) {
+                        Ok(r) => response_ok(id, r),
+                        Err(e) => response_err(id, &e),
+                    };
+                    let _ = me.transport.send(&reply);
+                });
+            }
+            Ok(Incoming::Notification { method, params }) => self.on_notification(&method, &params),
+            Err(_) => {}
+        }
+    }
+
+    fn answer(&self, method: &str, params: &Value) -> std::result::Result<Value, RpcError> {
+        match method {
+            "ping" => Ok(json!({})),
+            "roots/list" => {
+                let roots: Vec<Value> = lock(&self.roots)
+                    .iter()
+                    .map(|r| match &r.name {
+                        Some(n) => json!({"uri": r.uri, "name": n}),
+                        None => json!({"uri": r.uri}),
+                    })
+                    .collect();
+                Ok(json!({"roots": roots}))
+            }
+            "sampling/createMessage" => self.handler.create_message(params),
+            "elicitation/create" => Ok(self.handler.elicit(params)),
+            other => Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("client does not implement `{other}`"),
+            )),
+        }
+    }
+
+    fn emit(&self, event: ClientEvent) {
+        lock(&self.subscribers).retain(|s| s.send(event.clone()).is_ok());
+    }
+
+    fn on_notification(self: &Arc<Self>, method: &str, params: &Value) {
+        let kind = match method {
+            "notifications/tools/list_changed" => {
+                Some((ListKind::Tools, ClientEvent::ToolsChanged))
+            }
+            "notifications/resources/list_changed" => {
+                Some((ListKind::Resources, ClientEvent::ResourcesChanged))
+            }
+            "notifications/prompts/list_changed" => {
+                Some((ListKind::Prompts, ClientEvent::PromptsChanged))
+            }
+            _ => None,
+        };
+        if let Some((kind, event)) = kind {
+            self.mark_stale(kind);
+            self.emit(event);
+            let me = Arc::clone(self);
+            std::thread::spawn(move || me.refresh(kind));
+        } else if method == "notifications/resources/updated" {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            self.emit(ClientEvent::ResourceUpdated(uri.to_string()));
+        } else if method == "notifications/progress" {
+            self.emit(ClientEvent::Progress(params.clone()));
+        } else if method == "notifications/message" {
+            self.emit(ClientEvent::Log(params.clone()));
+        }
+        self.handler.on_notification(method, params);
+    }
+
+    fn mark_stale(&self, kind: ListKind) {
+        fn mark<T>(c: &Mutex<Cache<T>>) {
+            let mut c = lock(c);
+            c.stale = true;
+            c.generation += 1;
+        }
+        match kind {
+            ListKind::Tools => mark(&self.tools),
+            ListKind::Resources => mark(&self.resources),
+            ListKind::Prompts => mark(&self.prompts),
+        }
+    }
+
+    fn refresh(&self, kind: ListKind) {
+        let _ = match kind {
+            ListKind::Tools => self
+                .cached_list(&self.tools, "tools/list", "tools")
+                .map(|_| ()),
+            ListKind::Resources => self
+                .cached_list(&self.resources, "resources/list", "resources")
+                .map(|_| ()),
+            ListKind::Prompts => self
+                .cached_list(&self.prompts, "prompts/list", "prompts")
+                .map(|_| ()),
+        };
+    }
+
+    fn cached_list<T: DeserializeOwned + Clone>(
+        &self,
+        cache: &Mutex<Cache<T>>,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<T>> {
+        let generation = {
+            let c = lock(cache);
+            if c.loaded && !c.stale {
+                return Ok(c.items.clone());
+            }
+            c.generation
+        };
+        let items: Vec<T> = self.list(method, key)?;
+        let mut c = lock(cache);
+        c.items = items.clone();
+        c.loaded = true;
+        // A notification that arrived while fetching leaves the cache stale for the next reader.
+        c.stale = c.generation != generation;
+        Ok(items)
+    }
+
+    /// Follows `nextCursor` pagination to the end.
+    fn list<T: DeserializeOwned>(&self, method: &str, key: &str) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => Value::Null,
+            };
+            let page = self.request(method, params, None)?;
+            out.extend(decode_field::<T>(&page, key)?);
+            match page.get("nextCursor").and_then(Value::as_str) {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+                _ => return Ok(out),
+            }
+        }
+        Err(McpError::Protocol(format!(
+            "`{method}` paginated without end"
+        )))
+    }
+
+    /// Sends a request; on an expired HTTP session re-initializes and retries once.
+    fn request(&self, method: &str, params: Value, cancel: Option<&CancelToken>) -> Result<Value> {
+        match self.request_once(method, &params, cancel) {
+            Err(McpError::SessionExpired) => {
+                {
+                    let _guard = lock(&self.reinit);
+                    self.transport.reset_session();
+                    self.handshake()?;
+                }
+                for kind in [ListKind::Tools, ListKind::Resources, ListKind::Prompts] {
+                    self.mark_stale(kind);
+                }
+                self.request_once(method, &params, cancel)
+            }
+            other => other,
+        }
+    }
+
+    fn request_once(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(McpError::Closed);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = channel();
+        lock(&self.pending).insert(id, tx);
+        if let Err(e) = self.transport.send(&request(id, method, params.clone())) {
+            lock(&self.pending).remove(&id);
+            return Err(e);
+        }
+        let deadline = Instant::now() + self.options.request_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = if cancel.is_some() {
+                remaining.min(Duration::from_millis(25))
+            } else {
+                remaining
+            };
+            match rx.recv_timeout(slice) {
+                Ok(Ok(v)) => return Ok(v),
+                Ok(Err(e)) => return Err(McpError::Rpc(e)),
+                Err(RecvTimeoutError::Disconnected) => return Err(McpError::Closed),
+                Err(RecvTimeoutError::Timeout) => {
+                    let cancelled = cancel.is_some_and(CancelToken::is_cancelled);
+                    if cancelled || Instant::now() >= deadline {
+                        lock(&self.pending).remove(&id);
+                        // `initialize` must never be cancelled (spec).
+                        if method != "initialize" {
+                            let reason = if cancelled {
+                                "cancelled by caller"
+                            } else {
+                                "timed out"
+                            };
+                            let _ = self.transport.send(&notification(
+                                "notifications/cancelled",
+                                json!({"requestId": id, "reason": reason}),
+                            ));
+                        }
+                        return Err(if cancelled {
+                            McpError::Cancelled
+                        } else {
+                            McpError::Timeout {
+                                method: method.to_string(),
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn capabilities(&self) -> Value {
+        let mut caps = json!({"roots": {"listChanged": true}});
+        if self.handler.supports_sampling() {
+            caps["sampling"] = json!({});
+        }
+        if self.handler.supports_elicitation() {
+            caps["elicitation"] = json!({"form": {}});
+        }
+        caps
+    }
+
+    fn handshake(&self) -> Result<()> {
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": self.capabilities(),
+            "clientInfo": {
+                "name": self.options.client_name,
+                "version": self.options.client_version,
+            },
+        });
+        let result = self.request_once("initialize", &params, None)?;
+        let version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::Protocol("initialize result has no protocolVersion".into()))?
+            .to_string();
+        if !SUPPORTED_VERSIONS.contains(&version.as_str()) {
+            return Err(McpError::Protocol(format!(
+                "server speaks unsupported protocol version `{version}`"
+            )));
+        }
+        {
+            let mut s = lock(&self.server);
+            s.capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
+            s.info = result.get("serverInfo").cloned().unwrap_or(Value::Null);
+            s.instructions = result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(String::from);
+            s.protocol_version = version.clone();
+        }
+        self.transport.set_protocol_version(&version);
+        self.transport
+            .send(&notification("notifications/initialized", Value::Null))?;
+        self.transport.start_listener();
+        Ok(())
+    }
+}

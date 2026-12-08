@@ -12,8 +12,11 @@ ALLOWED = {
     "ouro-arc": {"ouro-core"},
     "ouro-mind": {"ouro-core", "ouro-arc"},
     "ouro-providers": {"ouro-core"},
+    "ouro-sandbox": {"ouro-core"},
+    "ouro-mcp": {"ouro-core"},
+    "ouro-tools": {"ouro-core", "ouro-arc", "ouro-sandbox"},
     "ouro-daemon": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers"},
-    "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon"},
+    "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp"},
 }
 
 

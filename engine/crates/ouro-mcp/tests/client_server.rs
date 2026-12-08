@@ -1,0 +1,338 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{TestBackend, server};
+use ouro_core::{CancelToken, Effect, ToolCall, ToolContext, ToolExecutor, Trust};
+use ouro_mcp::{
+    ChangeKind, ChannelTransport, Client, ClientEvent, ClientHandler, ClientOptions,
+    DefaultHandler, McpError, Root, ToolSpec, serve_in_memory,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn connect(options: ClientOptions) -> (Arc<Client>, Arc<TestBackend>) {
+    let backend = TestBackend::new();
+    let srv = server(Arc::clone(&backend));
+    let (transport, peer) = ChannelTransport::pair();
+    serve_in_memory(&srv, peer);
+    let client = Client::connect(Box::new(transport), Arc::new(DefaultHandler), options).unwrap();
+    (Arc::new(client), backend)
+}
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        bundle_id: "b".into(),
+        session_id: "s".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+    }
+}
+
+fn call(name: &str, input: Value) -> ToolCall {
+    ToolCall {
+        id: "1".into(),
+        name: name.into(),
+        input,
+    }
+}
+
+#[test]
+fn handshake_negotiates_and_reports_server() {
+    let (client, _b) = connect(ClientOptions::default());
+    assert_eq!(client.protocol_version(), "2025-11-25");
+    assert_eq!(client.server_info()["name"], "test-server");
+    assert_eq!(client.instructions().as_deref(), Some("be nice"));
+    assert!(client.server_capabilities().get("tools").is_some());
+    client.ping().unwrap();
+}
+
+#[test]
+fn tools_list_and_call() {
+    let (client, _b) = connect(ClientOptions::default());
+    let names: Vec<_> = client
+        .tools()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(names.contains(&"echo".to_string()));
+    let ok = client.call_tool("echo", json!({"text": "hi"})).unwrap();
+    assert_eq!(ok.text(), "hi");
+    assert!(!ok.is_error);
+    let bad = client.call_tool("fail", json!({})).unwrap();
+    assert!(bad.is_error);
+    let err = client.call_tool("nope", json!({})).unwrap_err();
+    assert!(matches!(err, McpError::Rpc(_)));
+}
+
+#[test]
+fn executor_maps_names_effects_and_errors() {
+    let (client, _b) = connect(ClientOptions::default());
+    let exec = McpToolExecutor::new().with_server("My Srv", Arc::clone(&client), true);
+    let by_name =
+        |d: &[ouro_core::ToolDescriptor], n: &str| d.iter().find(|t| t.name == n).cloned().unwrap();
+    let d = exec.descriptors();
+    assert_eq!(by_name(&d, "mcp__My_Srv__echo").effect, Effect::Read);
+    assert_eq!(by_name(&d, "mcp__My_Srv__save").effect, Effect::Write);
+    let wipe = by_name(&d, "mcp__My_Srv__wipe");
+    assert_eq!(wipe.effect, Effect::Consequential);
+    assert!(wipe.confirm);
+
+    let untrusted = McpToolExecutor::new().with_server("s", client, false);
+    let d = untrusted.descriptors();
+    assert_eq!(by_name(&d, "mcp__s__echo").effect, Effect::Write);
+
+    let out = exec.execute(&call("mcp__My_Srv__echo", json!({"text": "yo"})), &ctx());
+    assert_eq!((out.content.as_str(), out.is_error), ("yo", false));
+    let out = exec.execute(&call("mcp__My_Srv__echo", json!({})), &ctx());
+    assert!(out.is_error && out.content.contains("text"));
+    let out = exec.execute(&call("mcp__My_Srv__fail", json!({})), &ctx());
+    assert!(out.is_error && out.content.contains("it broke"));
+    assert!(exec.execute(&call("mcp__x__y", json!({})), &ctx()).is_error);
+}
+
+use ouro_mcp::McpToolExecutor;
+
+#[test]
+fn list_changed_marks_stale_and_refreshes() {
+    let (client, backend) = connect(ClientOptions::default());
+    let events = client.events();
+    let before = client.tools().unwrap().len();
+    backend.extra_tools.lock().unwrap().push(ToolSpec::new(
+        "added",
+        "new",
+        json!({"type": "object"}),
+    ));
+    backend.change_tx.send(ChangeKind::Tools).unwrap();
+    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(event, ClientEvent::ToolsChanged);
+    let after = client.tools().unwrap();
+    assert_eq!(after.len(), before + 1);
+    assert!(after.iter().any(|t| t.name == "added"));
+}
+
+#[test]
+fn cancellation_sends_notification_and_stops_the_call() {
+    let (client, _b) = connect(ClientOptions::default());
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = client
+        .call_tool_cancellable("slow", json!({}), &cancel)
+        .unwrap_err();
+    assert_eq!(err, McpError::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    client.ping().unwrap();
+}
+
+#[test]
+fn request_timeout_is_reported() {
+    let options = ClientOptions {
+        request_timeout: Duration::from_millis(150),
+        ..ClientOptions::default()
+    };
+    let (client, _b) = connect(options);
+    let err = client.call_tool("slow", json!({})).unwrap_err();
+    assert!(matches!(err, McpError::Timeout { .. }), "{err:?}");
+}
+
+struct Scripted {
+    sampling: bool,
+}
+
+impl ClientHandler for Scripted {
+    fn supports_sampling(&self) -> bool {
+        self.sampling
+    }
+}
+
+/// Plays the server by hand to exercise server-initiated requests.
+fn manual_server(
+    client_roots: Vec<Root>,
+    handler: Arc<dyn ClientHandler>,
+) -> (
+    Client,
+    std::sync::mpsc::Receiver<Value>,
+    std::sync::mpsc::Sender<Value>,
+    Value,
+) {
+    let (transport, peer) = ChannelTransport::pair();
+    let to_client = peer.to_client.clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let from_client = peer.from_client;
+    let (init_tx, init_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(msg) = from_client.recv() {
+            if msg["method"] == "initialize" {
+                let _ = init_tx.send(msg.clone());
+                let _ = to_client.send(common::init_result(&msg["id"]));
+            } else {
+                let _ = seen_tx.send(msg);
+            }
+        }
+    });
+    let reply_tx = peer.to_client;
+    let options = ClientOptions {
+        roots: client_roots,
+        ..ClientOptions::default()
+    };
+    let client = Client::connect(Box::new(transport), handler, options).unwrap();
+    let init = init_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    (client, seen_rx, reply_tx, init)
+}
+
+fn next_non_notification(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
+    loop {
+        let m = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if m.get("id").is_some() {
+            return m;
+        }
+    }
+}
+
+#[test]
+fn initialize_advertises_only_what_the_client_handles() {
+    let (_c, _seen, _tx, init) = manual_server(
+        vec![Root::new("file:///work", Some("work"))],
+        Arc::new(DefaultHandler),
+    );
+    let p = &init["params"];
+    assert_eq!(p["protocolVersion"], "2025-11-25");
+    assert!(p["capabilities"].get("roots").is_some());
+    assert!(p["capabilities"].get("sampling").is_none());
+    assert!(p["capabilities"].get("elicitation").is_none());
+    let (_c, _seen, _tx, init) = manual_server(vec![], Arc::new(Scripted { sampling: true }));
+    assert!(init["params"]["capabilities"].get("sampling").is_some());
+}
+
+#[test]
+fn server_requests_are_answered_with_safe_defaults() {
+    let (client, seen, tx, _init) = manual_server(
+        vec![Root::new("file:///work", Some("work"))],
+        Arc::new(DefaultHandler),
+    );
+    let ask = |id: u64, method: &str| {
+        tx.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}))
+            .unwrap();
+        next_non_notification(&seen)
+    };
+    let roots = ask(100, "roots/list");
+    assert_eq!(roots["result"]["roots"][0]["uri"], "file:///work");
+    let sampling = ask(101, "sampling/createMessage");
+    assert!(
+        sampling["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("refused")
+    );
+    let elicit = ask(102, "elicitation/create");
+    assert_eq!(elicit["result"]["action"], "decline");
+    let ping = ask(103, "ping");
+    assert!(ping.get("result").is_some());
+    let unknown = ask(104, "frobnicate");
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    client
+        .set_roots(vec![Root::new("file:///other", None)])
+        .unwrap();
+    let changed = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(changed["method"], "notifications/roots/list_changed");
+    let roots = ask(105, "roots/list");
+    assert_eq!(roots["result"]["roots"][0]["uri"], "file:///other");
+}
+
+#[test]
+fn unsupported_server_version_fails_the_handshake() {
+    let (transport, peer) = ChannelTransport::pair();
+    std::thread::spawn(move || {
+        if let Ok(msg) = peer.from_client.recv() {
+            let _ = peer.to_client.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{
+                "protocolVersion":"1999-01-01","capabilities":{},"serverInfo":{"name":"x","version":"1"}}}));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    let err = Client::connect(
+        Box::new(transport),
+        Arc::new(DefaultHandler),
+        ClientOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, McpError::Protocol(_)));
+}
+
+#[test]
+fn resources_and_prompts_round_trip_with_app_views() {
+    use ouro_mcp::{AppView, OuroBackend, TurnDriver, TurnResult};
+    struct D;
+    impl TurnDriver for D {
+        fn run_turn(&self, _s: &str, m: &str) -> ouro_mcp::Result<TurnResult> {
+            Ok(TurnResult {
+                status: "ok".into(),
+                text: format!("heard {m}"),
+                approval: None,
+            })
+        }
+        fn status(&self) -> Value {
+            json!({"healthy": true})
+        }
+        fn search(&self, q: &str) -> Value {
+            json!([q])
+        }
+        fn delegate(&self, t: &str) -> Value {
+            json!({"task": t})
+        }
+    }
+    let srv = ouro_mcp::McpServer::new(Arc::new(OuroBackend::new(D)));
+    let (transport, peer) = ChannelTransport::pair();
+    serve_in_memory(&srv, peer);
+    let client = Client::connect(
+        Box::new(transport),
+        Arc::new(DefaultHandler),
+        ClientOptions::default(),
+    )
+    .unwrap();
+
+    let tools = client.tools().unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+    for n in [
+        "ouro_send_message",
+        "ouro_status",
+        "ouro_search",
+        "ouro_delegate",
+    ] {
+        assert!(names.contains(&n), "{n}");
+    }
+    let status = tools.iter().find(|t| t.name == "ouro_status").unwrap();
+    assert_eq!(
+        status.meta.as_ref().unwrap()["ui"]["resourceUri"],
+        "ui://ouro/status"
+    );
+    let res = client.resources().unwrap();
+    let view = res.iter().find(|r| r.uri == "ui://ouro/status").unwrap();
+    assert_eq!(view.mime_type.as_deref(), Some("text/html;profile=mcp-app"));
+    let contents = client.read_resource("ui://ouro/status").unwrap();
+    let html = contents[0].text.as_deref().unwrap();
+    assert!(html.contains("<html") && !html.contains("http://") && !html.contains("https://"));
+    assert!(matches!(
+        client.read_resource("ui://missing"),
+        Err(McpError::Rpc(_))
+    ));
+
+    let said = client
+        .call_tool("ouro_send_message", json!({"message": "yo"}))
+        .unwrap();
+    assert!(said.text().contains("heard yo"));
+    let st = client.call_tool("ouro_status", json!({})).unwrap();
+    assert_eq!(st.structured_content.unwrap()["healthy"], true);
+    let missing = client.call_tool("ouro_send_message", json!({})).unwrap();
+    assert!(missing.is_error);
+    let _ = AppView::new("ui://x", "x", "<html></html>");
+}
