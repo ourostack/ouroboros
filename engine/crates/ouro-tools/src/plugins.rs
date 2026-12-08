@@ -13,7 +13,7 @@
 //!   "skills": "skills",
 //!   "mcpServers": {"srv": {"command": "bin/srv", "args": [], "env": {}, "cwd": "."}},
 //!   "hooks": "hooks.json",
-//!   "ouro": {"contract": "computer-use/1"}
+//!   "extensions": {"bot.ouro.plugin": {"contract": "computer-use/1"}}
 //! }
 //! ```
 //!
@@ -24,8 +24,10 @@
 //!   `{"mcpServers": {...}}` or the bare map). Servers from `mcp.json` and
 //!   `.mcp.json` at the plugin root are merged in; duplicate names are errors.
 //!   A server is either `{command, args, env, cwd}` or `{url, headers, type}`.
-//! * `hooks` is a relative path to an existing file; `ouro.contract` is
-//!   `<id>/<n>`.
+//! * `hooks` is a relative path to an existing file; the contract (`<id>/<n>`)
+//!   is read from `extensions["bot.ouro.plugin"].contract` (preferred, strict
+//!   Agent Plugins 1.0.0) with backwards-compatible fallback to legacy
+//!   top-level `ouro.contract`.
 //!
 //! # Containment
 //!
@@ -488,7 +490,31 @@ pub fn load_plugin(root: &Path) -> Result<Plugin, PluginError> {
         Some(_) => return Err(invalid(&manifest_path, "`hooks` must be a path string")),
     };
 
-    let contract = match obj.get("ouro") {
+    let ext_contract = match obj.get("extensions") {
+        None => None,
+        Some(Value::Object(extensions)) => match extensions.get("bot.ouro.plugin") {
+            None => None,
+            Some(Value::Object(ouro_ext)) => match ouro_ext.get("contract") {
+                None => None,
+                Some(Value::String(c)) if valid_contract(c) => Some(c.clone()),
+                Some(_) => {
+                    return Err(invalid(
+                        &manifest_path,
+                        "`extensions[\"bot.ouro.plugin\"].contract` must look like `<id>/<n>`",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(invalid(
+                    &manifest_path,
+                    "`extensions[\"bot.ouro.plugin\"]` must be an object",
+                ));
+            }
+        },
+        Some(_) => return Err(invalid(&manifest_path, "`extensions` must be an object")),
+    };
+
+    let legacy_contract = match obj.get("ouro") {
         None => None,
         Some(Value::Object(ouro)) => match ouro.get("contract") {
             None => None,
@@ -502,6 +528,8 @@ pub fn load_plugin(root: &Path) -> Result<Plugin, PluginError> {
         },
         Some(_) => return Err(invalid(&manifest_path, "`ouro` must be an object")),
     };
+
+    let contract = ext_contract.or(legacy_contract);
 
     Ok(Plugin {
         name,

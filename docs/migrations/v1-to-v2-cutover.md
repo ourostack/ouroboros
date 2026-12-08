@@ -137,7 +137,7 @@ Core `engine/` contains zero Sanctuary/Butler, RSVP, Trips, Commerce/Stripe, or 
 | Commerce / Stripe / Flights | `plugins/commerce/` | `state/commerce/checkouts/`, `state/commerce/access-log.jsonl` (enforces Ouro Actions `consequential` & `person-only` consent classes) | [`plugins/commerce/MIGRATION.md`](../../plugins/commerce/MIGRATION.md) |
 | Optional macOS Computer Use | `plugins/hackamore-bridge/` | Optional macOS-only (`darwin`), pinned upstream `ourostack/hackamore` `v0.1.435` (`0913335df87920bf8a6e1945135a81a97398c42a`) | [`plugins/hackamore-bridge/MIGRATION.md`](../../plugins/hackamore-bridge/MIGRATION.md) |
 
-> **Loader alignment note for `hackamore`:** `plugins/hackamore-bridge/plugin.json` conforms strictly to Agent Plugins 1.0.0 (`extensions["bot.ouro.plugin"].contract = "computer-use/1"`). Align `engine/crates/ouro-tools/src/plugins.rs` to read `extensions["bot.ouro.plugin"].contract` in addition to legacy top-level `ouro.contract` before activating `ouro_tools::hackamore::resolve()` on strict 1.0.0 manifests.
+> **Loader & CLI alignment note:** `plugins/hackamore-bridge/plugin.json` conforms strictly to Agent Plugins 1.0.0 (`extensions["bot.ouro.plugin"].contract = "computer-use/1"`), which `engine/crates/ouro-tools/src/plugins.rs` reads preferentially (with backwards-compatible fallback to legacy top-level `ouro.contract`) when activating `ouro_tools::hackamore::resolve()`. `ouro-v2 mcp-serve` accepts both `--agent <name>` (resolving `OURO_AGENT_HOME` / `~/AgentBundles/<name>.ouro`, matching `plugins/ouroboros-agent/mcp.json`) and explicit `--bundle <path>` (which takes precedence).
 
 ---
 

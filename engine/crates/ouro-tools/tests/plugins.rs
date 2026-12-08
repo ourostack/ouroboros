@@ -609,3 +609,134 @@ fn hackamore_resolution() {
         assert!(!status.requires_confirmation("hack"));
     }
 }
+
+#[test]
+fn contract_prefers_extensions_bot_ouro_plugin_with_legacy_ouro_fallback() {
+    // Strict Agent Plugins 1.0.0 extensions["bot.ouro.plugin"].contract
+    let ext_only = manifest_with(
+        r#""extensions":{"bot.ouro.plugin":{"schemaVersion":1,"contract":"computer-use/1"}}"#,
+    );
+    assert_eq!(
+        load_plugin(ext_only.path()).unwrap().contract.as_deref(),
+        Some("computer-use/1")
+    );
+
+    // Preferred over legacy top-level ouro.contract when both are present
+    let both = manifest_with(
+        r#""extensions":{"bot.ouro.plugin":{"contract":"trips/2"}},"ouro":{"contract":"trips/1"}"#,
+    );
+    assert_eq!(
+        load_plugin(both.path()).unwrap().contract.as_deref(),
+        Some("trips/2")
+    );
+
+    // Falls back to legacy ouro.contract when extensions["bot.ouro.plugin"] omits contract
+    let fallback = manifest_with(
+        r#""extensions":{"bot.ouro.plugin":{"schemaVersion":1}},"ouro":{"contract":"rsvp/1"}"#,
+    );
+    assert_eq!(
+        load_plugin(fallback.path()).unwrap().contract.as_deref(),
+        Some("rsvp/1")
+    );
+
+    // Unrelated extension namespaces do not interfere
+    let other_ns = manifest_with(r#""extensions":{"com.example.other":{"enabled":true}}"#);
+    assert_eq!(load_plugin(other_ns.path()).unwrap().contract, None);
+
+    // Malformed extensions / bot.ouro.plugin / contract are rejected
+    for bad in [
+        r#""extensions":"not-an-object""#,
+        r#""extensions":{"bot.ouro.plugin":"not-an-object"}"#,
+        r#""extensions":{"bot.ouro.plugin":{"contract":"bad"}}"#,
+        r#""extensions":{"bot.ouro.plugin":{"contract":"Not-Kebab/1"}}"#,
+        r#""extensions":{"bot.ouro.plugin":{"contract":123}}"#,
+    ] {
+        let dir = manifest_with(bad);
+        assert!(
+            matches!(
+                load_plugin(dir.path()),
+                Err(PluginError::InvalidManifest { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn loads_all_repo_v2_plugins_contracts_and_marketplace_sha256_tree_digests() {
+    let plugins_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../plugins")
+        .canonicalize()
+        .expect("repo plugins/ directory must exist");
+
+    let marketplace_text = fs::read_to_string(plugins_root.join("marketplace.json"))
+        .expect("plugins/marketplace.json must be readable");
+    let marketplace: serde_json::Value =
+        serde_json::from_str(&marketplace_text).expect("marketplace.json must parse");
+    let catalog = marketplace["plugins"]
+        .as_array()
+        .expect("marketplace.json plugins array");
+
+    let expected = [
+        ("ouroboros-agent", "ouroboros-agent", "ouroboros-agent/1"),
+        ("sanctuary-butler", "sanctuary-butler", "sanctuary-butler/1"),
+        ("rsvp", "rsvp", "rsvp/1"),
+        ("trips", "trips", "trips/1"),
+        ("commerce", "commerce", "commerce/1"),
+        ("hackamore-bridge", "hackamore", "computer-use/1"),
+    ];
+    assert_eq!(catalog.len(), expected.len());
+
+    let mut loaded_plugins = Vec::with_capacity(expected.len());
+    for (dir_name, expected_name, expected_contract) in expected {
+        let dir = plugins_root.join(dir_name);
+        let plugin =
+            load_plugin(&dir).unwrap_or_else(|e| panic!("failed to load plugin `{dir_name}`: {e}"));
+        assert_eq!(plugin.name, expected_name, "{dir_name}");
+        assert_eq!(
+            plugin.contract.as_deref(),
+            Some(expected_contract),
+            "{dir_name}"
+        );
+        assert!(
+            !plugin.skills.is_empty(),
+            "{dir_name} should expose at least one skill"
+        );
+        assert!(
+            !plugin.mcp_servers.is_empty(),
+            "{dir_name} should expose at least one MCP server"
+        );
+
+        let digest = tree_digest(&dir)
+            .unwrap_or_else(|e| panic!("tree_digest failed for `{dir_name}`: {e}"));
+        let entry = catalog
+            .iter()
+            .find(|e| e["name"].as_str() == Some(expected_name))
+            .unwrap_or_else(|| panic!("marketplace.json missing `{expected_name}`"));
+        assert_eq!(
+            entry["version"].as_str(),
+            Some(plugin.version.as_str()),
+            "{dir_name} version"
+        );
+        assert_eq!(
+            entry["contract"].as_str(),
+            Some(expected_contract),
+            "{dir_name} contract"
+        );
+        assert_eq!(
+            entry["integrity"]["sha256"].as_str(),
+            Some(digest.as_str()),
+            "{dir_name} SHA-256 tree hash"
+        );
+
+        loaded_plugins.push(plugin);
+    }
+
+    // Strict Agent Plugins 1.0.0 hackamore-bridge manifest activates HackamoreStatus::Available.
+    let status = hackamore::resolve(&loaded_plugins);
+    let HackamoreStatus::Available { server, .. } = &status else {
+        panic!("expected HackamoreStatus::Available for repo hackamore-bridge, got {status:?}");
+    };
+    assert_eq!(server.name, "hackamore");
+    assert!(status.requires_confirmation("hackamore"));
+}

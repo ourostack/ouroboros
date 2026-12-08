@@ -1,0 +1,39 @@
+# Minimal multi-stage container for Ouroboros v2 (ouro-v2).
+# Builder uses Debian 12 (bookworm) with the repo-pinned Rust 1.100.1 toolchain
+# so glibc matches gcr.io/distroless/cc-debian12:nonroot.
+
+FROM rust:1.100.1-slim-bookworm AS builder
+
+ARG VERSION=""
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+ENV CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="-C debuginfo=0" \
+    OURO_V2_VERSION="${VERSION}"
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY senses ./senses
+
+RUN cargo build --release --locked --bin ouro-v2 \
+  && chmod 0755 /src/target/release/ouro-v2 \
+  && /src/target/release/ouro-v2 --version
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+LABEL org.opencontainers.image.source="https://github.com/ourostack/ouroboros"
+LABEL org.opencontainers.image.description="Ouroboros v2 Rust engine CLI and daemon (ouro-v2)"
+LABEL org.opencontainers.image.licenses="MIT"
+
+COPY --from=builder /src/target/release/ouro-v2 /usr/local/bin/ouro-v2
+
+# Verify the stripped binary runs cleanly under distroless nonroot (no shell).
+RUN ["/usr/local/bin/ouro-v2", "--version"]
+
+ENTRYPOINT ["/usr/local/bin/ouro-v2"]
+CMD ["help"]

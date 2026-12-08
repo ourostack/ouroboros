@@ -26,9 +26,9 @@ use ouro_daemon::{
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -116,7 +116,11 @@ struct Command {
 
 const BUNDLE: Flag = Flag::str_opt(
     "bundle",
-    "Path to the .ouro bundle (default: the current directory)",
+    "Path to the .ouro bundle (default: the current directory; overrides --agent)",
+);
+const AGENT: Flag = Flag::str_opt(
+    "agent",
+    "Agent name to resolve under OURO_AGENT_HOME or ~/AgentBundles/<name>.ouro (overridden by --bundle)",
 );
 const LANE: Flag = Flag::enum_opt(
     "lane",
@@ -144,6 +148,7 @@ const ALLOW_ENV: Flag = Flag::bool_opt(
 
 const SERVE_MCP_FLAGS: &[Flag] = &[
     BUNDLE,
+    AGENT,
     LANE,
     TRUST,
     SYNTHETIC,
@@ -337,12 +342,14 @@ const COMMANDS: &[Command] = &[
         protocol: true,
         flags: SERVE_MCP_FLAGS,
         refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
             "bundle_not_ready",
             "credential_required",
             "provider_unsupported",
             "serve_failed",
         ],
-        example: "ouro-v2 mcp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
+        example: "ouro-v2 mcp-serve --agent default --synthetic",
     },
     Command {
         name: "acp-serve",
@@ -505,7 +512,8 @@ pub fn help_json() -> Value {
         },
         "global_flags": [
             {"name": "--json", "description": "Print one single-line JSON document on stdout instead of text."},
-            {"name": "--help", "description": "Show command help."}
+            {"name": "--help", "description": "Show command help."},
+            {"name": "--version", "description": "Print the ouro-v2 version."}
         ],
         "commands": COMMANDS.iter().map(command_manifest).collect::<Vec<_>>(),
         "switches": [],
@@ -574,6 +582,7 @@ fn any_flag_takes_value(name: &str) -> bool {
 fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     let mut json = false;
     let mut help_flag = false;
+    let mut version_flag = false;
     let mut words: Vec<&str> = Vec::new();
     let mut raw_flags: Vec<(String, Option<String>)> = Vec::new();
     let mut i = 0;
@@ -583,6 +592,8 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             json = true;
         } else if a == "--help" || a == "-h" {
             help_flag = true;
+        } else if a == "--version" || a == "-V" {
+            version_flag = true;
         } else if let Some(rest) = a.strip_prefix("--") {
             if let Some((name, val)) = rest.split_once('=') {
                 raw_flags.push((name.to_string(), Some(val.to_string())));
@@ -601,7 +612,25 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
         i += 1;
     }
 
-    if help_flag || words.is_empty() {
+    if help_flag {
+        return Ok(Parsed {
+            json,
+            command: "help".into(),
+            invoked_as: "help".into(),
+            flags: BTreeMap::new(),
+        });
+    }
+
+    if version_flag && words.is_empty() && raw_flags.is_empty() {
+        return Ok(Parsed {
+            json,
+            command: "version".into(),
+            invoked_as: "version".into(),
+            flags: BTreeMap::new(),
+        });
+    }
+
+    if words.is_empty() {
         return Ok(Parsed {
             json,
             command: "help".into(),
@@ -1432,6 +1461,273 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
     }
 }
 
+pub fn cli_version() -> &'static str {
+    match option_env!("OURO_V2_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentResolveError {
+    InvalidName {
+        name: String,
+        reason: String,
+    },
+    NotFound {
+        name: String,
+        searched: Vec<PathBuf>,
+        available: Vec<String>,
+    },
+}
+
+fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)> {
+    let text = std::fs::read_to_string(bundle_dir.join("agent.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let obj = value.as_object()?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_library = obj.get("kind").and_then(Value::as_str) == Some("library");
+    Some((name, is_library))
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let vars = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let vars = ["HOME", "USERPROFILE"];
+    vars.iter().find_map(|key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn env_agent_home() -> Option<PathBuf> {
+    std::env::var_os("OURO_AGENT_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves `--agent <name>` against `OURO_AGENT_HOME` (when set) or `~/AgentBundles/<name>.ouro`.
+///
+/// Discovery order:
+/// 1. When `agent_home` (`OURO_AGENT_HOME`) is set:
+///    - If `agent_home` itself is a `.ouro` bundle (`agent_home/agent.json` exists) matching `<name>`
+///      (or `<name> == "default"`), return `agent_home`.
+///    - Search `agent_home` and `agent_home/AgentBundles` for `<name>.ouro/agent.json` (or a
+///      `*.ouro` bundle whose `agent.json` `"name"` matches `<name>`).
+/// 2. Otherwise search `<user_home>/AgentBundles` for `<name>.ouro/agent.json` (or a `*.ouro`
+///    bundle whose `agent.json` `"name"` matches `<name>`).
+/// 3. For `<name> == "default"`, if no `default.ouro` exists and the searched root(s) hold
+///    exactly one non-library `.ouro` bundle, resolve to that unique bundle.
+pub fn resolve_agent_bundle(
+    name: &str,
+    agent_home: Option<&Path>,
+    user_home: Option<&Path>,
+) -> std::result::Result<PathBuf, AgentResolveError> {
+    let trimmed = name.trim();
+    let stem = trimmed.strip_suffix(".ouro").unwrap_or(trimmed);
+    if stem.is_empty() {
+        return Err(AgentResolveError::InvalidName {
+            name: name.to_string(),
+            reason: "agent name must not be empty".into(),
+        });
+    }
+    if stem == "."
+        || stem == ".."
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains('\0')
+        || stem.contains("..")
+        || stem.contains(':')
+    {
+        return Err(AgentResolveError::InvalidName {
+            name: name.to_string(),
+            reason: "agent name must be a plain bundle name without path separators or `..`".into(),
+        });
+    }
+
+    let expected_dir = format!("{stem}.ouro");
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = agent_home {
+        if home.join("agent.json").is_file() {
+            let meta = read_bundle_manifest_meta(home);
+            let dir_matches = home
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n == expected_dir);
+            let name_matches = meta
+                .as_ref()
+                .and_then(|(n, _)| n.as_deref())
+                .is_some_and(|n| n == stem);
+            if stem == "default" || dir_matches || name_matches {
+                return Ok(home.to_path_buf());
+            }
+        }
+        search_roots.push(home.to_path_buf());
+        let nested = home.join("AgentBundles");
+        if nested.is_dir() {
+            search_roots.push(nested);
+        }
+    } else if let Some(home) = user_home {
+        search_roots.push(home.join("AgentBundles"));
+    }
+
+    let mut available_set: BTreeSet<String> = BTreeSet::new();
+    let mut non_library_bundles: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for root in &search_roots {
+        let direct = root.join(&expected_dir);
+        if direct.join("agent.json").is_file() {
+            return Ok(direct);
+        }
+
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.ends_with(".ouro"))
+                    && p.join("agent.json").is_file()
+            })
+            .collect();
+        dirs.sort();
+
+        for bundle_path in dirs {
+            let meta = read_bundle_manifest_meta(&bundle_path);
+            let dir_stem = bundle_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|n| n.strip_suffix(".ouro"))
+                .unwrap_or_default()
+                .to_string();
+            let manifest_name = meta.as_ref().and_then(|(n, _)| n.clone());
+            let is_library = meta.as_ref().is_some_and(|(_, lib)| *lib);
+
+            if manifest_name.as_deref() == Some(stem) {
+                return Ok(bundle_path);
+            }
+            if !is_library {
+                if !dir_stem.is_empty() {
+                    available_set.insert(dir_stem);
+                }
+                if seen_paths.insert(bundle_path.clone()) {
+                    non_library_bundles.push(bundle_path);
+                }
+            }
+        }
+    }
+
+    if stem == "default" && non_library_bundles.len() == 1 {
+        return Ok(non_library_bundles.remove(0));
+    }
+
+    Err(AgentResolveError::NotFound {
+        name: stem.to_string(),
+        searched: search_roots,
+        available: available_set.into_iter().collect(),
+    })
+}
+
+fn resolve_bundle_dir(
+    p: &Parsed,
+) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
+    if let Some(bundle) = flag(p, "bundle") {
+        return Ok(PathBuf::from(bundle));
+    }
+    if let Some(agent_name) = flag(p, "agent") {
+        let agent_home = env_agent_home();
+        let user_home = user_home_dir();
+        return match resolve_agent_bundle(agent_name, agent_home.as_deref(), user_home.as_deref()) {
+            Ok(path) => Ok(path),
+            Err(AgentResolveError::InvalidName { name, reason }) => Err(Err(Usage {
+                thing: format!("--agent {name}"),
+                problem: reason,
+                fix: format!(
+                    "pass a valid agent name like `{TOOL_NAME} {} --agent default` or specify `--bundle <path/to/agent.ouro>`",
+                    p.command
+                ),
+                valid: vec!["--agent <name>".into(), "--bundle <path>".into()],
+            })),
+            Err(AgentResolveError::NotFound {
+                name,
+                searched,
+                available,
+            }) => {
+                let searched_str: Vec<String> =
+                    searched.iter().map(|d| d.display().to_string()).collect();
+                let where_text = if searched_str.is_empty() {
+                    "standard bundle locations (HOME/USERPROFILE and OURO_AGENT_HOME are unset)"
+                        .to_string()
+                } else {
+                    searched_str.join(", ")
+                };
+                let problem = if name == "default" && available.len() > 1 {
+                    format!(
+                        "multiple agent bundles exist in {where_text} ({}) and none is named `default`",
+                        available.join(", ")
+                    )
+                } else {
+                    format!("no .ouro bundle found for agent `{name}` in {where_text}")
+                };
+                let fix = if !available.is_empty() {
+                    let choices = available
+                        .iter()
+                        .map(|a| format!("--agent {a}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "choose an available agent ({choices}) or pass `--bundle <path/to/agent.ouro>`"
+                    )
+                } else if let Some(first) = searched.first() {
+                    format!(
+                        "pass `--bundle <path/to/agent.ouro>`, set OURO_AGENT_HOME, or create `{}`",
+                        first
+                            .join(format!("{name}.ouro"))
+                            .join("agent.json")
+                            .display()
+                    )
+                } else {
+                    "pass `--bundle <path/to/agent.ouro>` or set OURO_AGENT_HOME to your AgentBundles directory".into()
+                };
+                let valid = if available.is_empty() {
+                    None
+                } else {
+                    Some(available.clone())
+                };
+                Err(Ok(Box::new(OutcomeBuilder::failed(
+                    &p.command,
+                    AxErrorShape {
+                        code: "agent_not_found".into(),
+                        exit: EXIT_ERROR,
+                        thing: format!("--agent {name}"),
+                        problem,
+                        fix: Some(fix),
+                        actor: Some("agent-runnable".into()),
+                        valid,
+                        detail: Some(json!({
+                            "agent": name,
+                            "searched": searched_str,
+                            "available": available,
+                        })),
+                    },
+                ))))
+            }
+        };
+    }
+    Ok(PathBuf::from("."))
+}
+
 fn execute(
     p: &Parsed,
     stdin: &mut dyn Read,
@@ -1449,10 +1745,40 @@ fn execute(
         });
     }
 
+    if p.command == "version" {
+        let version = cli_version();
+        let text = format!("{TOOL_NAME} {version}");
+        let mut out = OutcomeBuilder::done("version", &text);
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(true),
+            how: "reported compiled ouro-v2 version".into(),
+        };
+        out.data = Some(json!({
+            "tool": TOOL_NAME,
+            "version": version,
+        }));
+        return Ok(ExecResult::Outcome {
+            outcome: Box::new(out),
+            text,
+        });
+    }
+
     let lane = parse_lane(p);
     let trust = parse_trust(p);
-    let bundle_dir = flag(p, "bundle").unwrap_or(".");
-    let daemon = match Daemon::open(bundle_dir) {
+    let bundle_dir = match resolve_bundle_dir(p) {
+        Ok(dir) => dir,
+        Err(Ok(o)) => {
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return Ok(ExecResult::Outcome { outcome: o, text });
+        }
+        Err(Err(usage)) => return Err(usage),
+    };
+    let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
             let o = daemon_error_outcome(

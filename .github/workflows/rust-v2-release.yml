@@ -1,0 +1,378 @@
+name: rust-v2-release
+
+# Cross-platform release packaging for Ouroboros v2 (ouro-v2):
+# - Tag pushes (`v2-*`): builds stripped binaries across macOS (arm64 + x86_64),
+#   Linux (x86_64 + native arm64), and Windows (x86_64), verifies engine/Dockerfile.v2
+#   on native linux/amd64 and linux/arm64, emits deterministic archives + SHA256SUMS.txt,
+#   attests SLSA build provenance, and publishes a GitHub Release.
+# - Manual `workflow_dispatch` (optional `version` input): runs the full cross-platform
+#   build + packaging + checksum verification without publishing a GitHub Release.
+# - Pull requests touching release packaging or Dockerfile.v2: runs a lightweight Linux
+#   packaging + Dockerfile.v2 dry-run without publishing.
+
+on:
+  push:
+    tags:
+      - "v2-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (e.g. v2-0.1.0); defaults to v2-0.0.0-<short-sha>"
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/rust-v2-release.yml"
+      - "engine/Dockerfile.v2"
+      - "engine/.dockerignore"
+      - "engine/tools/package-release.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v2-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-C debuginfo=0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Lightweight PR validation: proves the packaging script, deterministic archive +
+  # SHA256SUMS.txt flow, and distroless engine/Dockerfile.v2 actually build and run
+  # without publishing any artifacts or releases.
+  pr-dry-run:
+    name: packaging & Dockerfile.v2 dry-run
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-dryrun-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-dryrun-
+
+      - name: Check packager syntax
+        run: python3 -m py_compile engine/tools/package-release.py
+
+      - name: Verify Cargo.lock has only public crates.io sources
+        run: |
+          BAD=$(grep -E '^source =' engine/Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Non-public registry source in engine/Cargo.lock: $BAD"
+            exit 1
+          fi
+
+      - name: Build stripped ouro-v2 binary
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: v2-dryrun
+        run: |
+          cargo build --release --locked --bin ouro-v2
+          ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
+          grep -qx 'ouro-v2 v2-dryrun' "$RUNNER_TEMP/version.txt"
+          ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+
+      - name: Run deterministic packaging self-test and dry-run archive flow
+        run: |
+          python3 engine/tools/package-release.py self-test \
+            --binary engine/target/release/ouro-v2 \
+            --license LICENSE
+
+          DRY_DIST="$RUNNER_TEMP/dryrun-dist"
+          mkdir -p "$DRY_DIST"
+          python3 engine/tools/package-release.py package \
+            --binary engine/target/release/ouro-v2 \
+            --target x86_64-unknown-linux-gnu \
+            --version v2-dryrun \
+            --format tar.gz \
+            --out-dir "$DRY_DIST" \
+            --license LICENSE
+          python3 engine/tools/package-release.py checksums \
+            --dir "$DRY_DIST" \
+            --output "$DRY_DIST/SHA256SUMS.txt"
+          cat "$DRY_DIST/SHA256SUMS.txt"
+          (cd "$DRY_DIST" && sha256sum -c SHA256SUMS.txt)
+          python3 engine/tools/package-release.py verify \
+            --dir "$DRY_DIST" \
+            --checksums "$DRY_DIST/SHA256SUMS.txt"
+
+      - name: Build and verify distroless engine/Dockerfile.v2
+        run: |
+          docker build \
+            --build-arg VERSION=v2-dryrun \
+            -f engine/Dockerfile.v2 \
+            -t ouro-v2:dryrun \
+            engine
+
+          VER_OUT=$(docker run --rm ouro-v2:dryrun --version)
+          echo "Container --version: $VER_OUT"
+          test "$VER_OUT" = "ouro-v2 v2-dryrun"
+
+          docker run --rm ouro-v2:dryrun help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+
+          EXPOSED=$(docker image inspect ouro-v2:dryrun --format '{{json .Config.ExposedPorts}}')
+          echo "ExposedPorts: $EXPOSED"
+          test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"
+
+          USER_CFG=$(docker image inspect ouro-v2:dryrun --format '{{.Config.User}}')
+          echo "User: $USER_CFG"
+          test "$USER_CFG" = "65532" -o "$USER_CFG" = "nonroot"
+
+  resolve-version:
+    name: resolve release version
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Resolve version and release mode
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="$GITHUB_REF_NAME"
+            IS_TAG="true"
+          else
+            IS_TAG="false"
+            if [ -n "$INPUT_VERSION" ]; then
+              VERSION="$INPUT_VERSION"
+            else
+              VERSION="v2-0.0.0-${GITHUB_SHA::7}"
+            fi
+          fi
+          if ! [[ "$VERSION" =~ ^v2-[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Release version '$VERSION' must match ^v2-[0-9A-Za-z._-]+$"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $VERSION (is_tag=$IS_TAG)"
+
+  build-binaries:
+    name: build (${{ matrix.target }})
+    needs: resolve-version
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            format: tar.gz
+            bin: ouro-v2
+            smoke: true
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            format: tar.gz
+            bin: ouro-v2
+            smoke: false
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            format: tar.gz
+            bin: ouro-v2
+            smoke: true
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            format: tar.gz
+            bin: ouro-v2
+            smoke: true
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            format: zip
+            bin: ouro-v2.exe
+            smoke: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain and target
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-${{ matrix.target }}-
+
+      - name: Build stripped release binary
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --bin ouro-v2
+          ls -lh "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+      - name: Smoke-verify binary
+        working-directory: engine
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ "${{ matrix.smoke }}" = "true" ]; then
+            OUT=$("./$BIN" --version | tr -d '\r')
+            echo "Version output: $OUT"
+            test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }}"
+            "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+          else
+            file "$BIN"
+            file "$BIN" | grep -q 'x86_64'
+          fi
+
+      - name: Package deterministic archive
+        run: |
+          python engine/tools/package-release.py package \
+            --binary "engine/target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.resolve-version.outputs.version }}" \
+            --format "${{ matrix.format }}" \
+            --out-dir "$RUNNER_TEMP/dist" \
+            --license LICENSE
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/ouro-v2-*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-container:
+    name: container (${{ matrix.arch }})
+    needs: resolve-version
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build and verify distroless engine/Dockerfile.v2
+        run: |
+          VERSION="${{ needs.resolve-version.outputs.version }}"
+          docker build \
+            --build-arg "VERSION=$VERSION" \
+            -f engine/Dockerfile.v2 \
+            -t "ouro-v2:${VERSION}-${{ matrix.arch }}" \
+            engine
+
+          VER_OUT=$(docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version)
+          echo "Container --version: $VER_OUT"
+          test "$VER_OUT" = "ouro-v2 $VERSION"
+
+          EXPOSED=$(docker image inspect "ouro-v2:${VERSION}-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')
+          test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"
+
+  release:
+    name: checksums, provenance & release
+    needs: [resolve-version, build-binaries, build-container]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/release-dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          DIST="${{ runner.temp }}/release-dist"
+          python3 engine/tools/package-release.py checksums \
+            --dir "$DIST" \
+            --output "$DIST/SHA256SUMS.txt"
+          cat "$DIST/SHA256SUMS.txt"
+          (cd "$DIST" && sha256sum -c SHA256SUMS.txt)
+          python3 engine/tools/package-release.py verify \
+            --dir "$DIST" \
+            --checksums "$DIST/SHA256SUMS.txt"
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ouro-v2-release-${{ needs.resolve-version.outputs.version }}
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attest build provenance (tag releases)
+        if: needs.resolve-version.outputs.is_tag == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-dist/ouro-v2-*.tar.gz
+            ${{ runner.temp }}/release-dist/ouro-v2-*.zip
+            ${{ runner.temp }}/release-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (tag releases)
+        if: needs.resolve-version.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          DIST="${{ runner.temp }}/release-dist"
+          EXTRA_FLAGS=()
+          if [[ "$VERSION" == *-alpha* || "$VERSION" == *-beta* || "$VERSION" == *-rc* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" --clobber
+          else
+            gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
+              --title "Ouroboros v2 $VERSION" \
+              --generate-notes \
+              --verify-tag \
+              "${EXTRA_FLAGS[@]}"
+          fi
