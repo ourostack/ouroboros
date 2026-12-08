@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions-tools 1.14.2",
+  "generator": "ouro-actions-tools 1.14.3",
   "set": "mailbox",
   "tools": [
     {
