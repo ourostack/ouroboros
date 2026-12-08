@@ -138,11 +138,34 @@ fn migration_1() -> String {
     sql
 }
 
+/// Notice backoff ladder state, durable control switches (pause/resume) and the payloads of
+/// journaled side effects, so a same-key retry after a crash resends exactly what was attempted.
+fn migration_2() -> String {
+    "CREATE TABLE IF NOT EXISTS notice_backoff (
+        channel TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        level INTEGER NOT NULL CHECK (level >= 0),
+        next_allowed_ms INTEGER NOT NULL,
+        suppressed_count INTEGER NOT NULL CHECK (suppressed_count >= 0),
+        PRIMARY KEY (channel, dedupe_key)
+    );
+    CREATE TABLE IF NOT EXISTS control_flags (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL CHECK (value IN (0,1)),
+        changed_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS side_effect_payloads (
+        idempotency_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL CHECK (json_valid(payload))
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub(crate) fn migrations() -> Vec<String> {
-    vec![migration_1()]
+    vec![migration_1(), migration_2()]
 }
 
 pub(crate) fn read_version(conn: &Connection) -> Result<u32> {

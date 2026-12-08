@@ -457,3 +457,107 @@ fn notices_dedup_and_rate_limit_with_manual_clock() {
     );
     assert_eq!(s.prune_notice_dedup(clock.now_ms() + 1).unwrap(), 4);
 }
+
+#[test]
+fn backoff_ladder_widens_summarizes_and_survives_reopen() {
+    const MIN: u64 = 60_000;
+    let b = bundle();
+    let s = store_in(b.path());
+    let p = BackoffPolicy::default();
+    let at = |t: u64| {
+        s.admit_backoff_notice("teams", "provider-429", t * MIN, &p)
+            .unwrap()
+    };
+
+    assert_eq!(at(0), BackoffDecision::Send { summarized: 0 });
+    assert_eq!(
+        at(1),
+        BackoffDecision::Suppressed {
+            next_allowed_ms: 5 * MIN
+        }
+    );
+    assert_eq!(
+        at(4),
+        BackoffDecision::Suppressed {
+            next_allowed_ms: 5 * MIN
+        }
+    );
+    // Step 2 (15 min), carrying the two held back, count cleared.
+    assert_eq!(at(5), BackoffDecision::Send { summarized: 2 });
+    assert_eq!(
+        at(19),
+        BackoffDecision::Suppressed {
+            next_allowed_ms: 20 * MIN
+        }
+    );
+    drop(s);
+    let s = store_in(b.path());
+    let at = |t: u64| {
+        s.admit_backoff_notice("teams", "provider-429", t * MIN, &p)
+            .unwrap()
+    };
+    assert_eq!(at(20), BackoffDecision::Send { summarized: 1 });
+    assert_eq!(at(80), BackoffDecision::Send { summarized: 0 });
+    // 6h cap repeats.
+    assert_eq!(at(440), BackoffDecision::Send { summarized: 0 });
+    assert_eq!(
+        at(441),
+        BackoffDecision::Suppressed {
+            next_allowed_ms: 800 * MIN
+        }
+    );
+    assert!(s.clear_backoff("teams", "provider-429").unwrap());
+    assert_eq!(at(442), BackoffDecision::Send { summarized: 0 });
+    assert!(!s.clear_backoff("teams", "other").unwrap());
+}
+
+#[test]
+fn backoff_is_scoped_per_channel_and_key() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let p = BackoffPolicy::default();
+    assert!(matches!(
+        s.admit_backoff_notice("a", "k", 0, &p).unwrap(),
+        BackoffDecision::Send { .. }
+    ));
+    assert!(matches!(
+        s.admit_backoff_notice("b", "k", 1, &p).unwrap(),
+        BackoffDecision::Send { .. }
+    ));
+    assert!(matches!(
+        s.admit_backoff_notice("a", "j", 1, &p).unwrap(),
+        BackoffDecision::Send { .. }
+    ));
+    assert!(matches!(
+        s.admit_backoff_notice("a", "k", 2, &p).unwrap(),
+        BackoffDecision::Suppressed { .. }
+    ));
+}
+
+#[test]
+fn control_flags_persist() {
+    let b = bundle();
+    let s = store_in(b.path());
+    assert!(!s.flag("paused").unwrap());
+    s.set_flag("paused", true, 5).unwrap();
+    drop(s);
+    let s = store_in(b.path());
+    assert!(s.flag("paused").unwrap());
+    s.set_flag("paused", false, 6).unwrap();
+    assert!(!s.flag("paused").unwrap());
+}
+
+#[test]
+fn side_effect_payload_is_kept_once_per_key() {
+    let b = bundle();
+    let s = store_in(b.path());
+    assert_eq!(s.side_effect_payload("k").unwrap(), None);
+    s.save_side_effect_payload("k", &json!({"text": "first"}))
+        .unwrap();
+    s.save_side_effect_payload("k", &json!({"text": "second"}))
+        .unwrap();
+    assert_eq!(
+        s.side_effect_payload("k").unwrap(),
+        Some(json!({"text": "first"}))
+    );
+}

@@ -33,7 +33,7 @@ fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
     assert_eq!(mode, "wal");
     drop(raw);
     let again = store_in(b.path());
-    assert_eq!(again.schema_version().unwrap(), 1);
+    assert_eq!(again.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
     assert_eq!(again.list("cares").unwrap().len(), 1);
 }
 
