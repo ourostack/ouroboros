@@ -10,7 +10,10 @@ use std::process::Command;
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 fn quote(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!("(subpath \"{text}\")")
 }
 
@@ -19,7 +22,11 @@ fn filters(paths: &[std::path::PathBuf]) -> String {
 }
 
 /// The SBPL text for a profile whose paths are already canonical.
-pub fn profile(resolved: &ResolvedPaths, system: &[std::path::PathBuf], network: NetworkScope) -> String {
+pub fn profile(
+    resolved: &ResolvedPaths,
+    system: &[std::path::PathBuf],
+    network: NetworkScope,
+) -> String {
     let mut p = String::from(
         "(version 1)\n(deny default)\n\
          (allow process-exec)\n(allow process-fork)\n\
@@ -42,7 +49,10 @@ pub fn profile(resolved: &ResolvedPaths, system: &[std::path::PathBuf], network:
     read.extend(resolved.read.iter().cloned());
     p.push_str(&format!("(allow file-read* {})\n", filters(&read)));
     if !resolved.write.is_empty() {
-        p.push_str(&format!("(allow file-write* {})\n", filters(&resolved.write)));
+        p.push_str(&format!(
+            "(allow file-write* {})\n",
+            filters(&resolved.write)
+        ));
     }
     match network {
         NetworkScope::Deny => {}

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 /// paths, so `/tmp` must become `/private/tmp` on macOS before it reaches a profile.
 pub fn canonical(path: &Path) -> Result<PathBuf, SandboxError> {
     let real = path.canonicalize().map_err(|e| {
-        SandboxError::InvalidSpec(format!("allowlist path {} is not usable: {e}", path.display()))
+        SandboxError::InvalidSpec(format!(
+            "allowlist path {} is not usable: {e}",
+            path.display()
+        ))
     })?;
     #[cfg(windows)]
     {

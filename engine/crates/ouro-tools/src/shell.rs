@@ -65,8 +65,14 @@ impl ShellTools {
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
             spec = spec.timeout_ms(ms);
         }
-        if a.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            let id = self.jobs.start(&spec, command, &cwd).map_err(|e| e.to_string())?;
+        if a.get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let id = self
+                .jobs
+                .start(&spec, command, &cwd)
+                .map_err(|e| e.to_string())?;
             return Ok(json!({
                 "job_id": id,
                 "note": "running in the background; poll with job_status, stop with job_kill"

@@ -243,7 +243,11 @@ mod sys {
         for (path, rights) in &plan.rules {
             let parent = open_path(path)?;
             let beneath = PathBeneath {
-                allowed_access: if path.is_dir() { *rights } else { file_only(*rights) },
+                allowed_access: if path.is_dir() {
+                    *rights
+                } else {
+                    file_only(*rights)
+                },
                 parent_fd: std::os::fd::AsRawFd::as_raw_fd(&parent),
             };
             // SAFETY: `beneath` is a live packed struct matching the kernel's
@@ -271,7 +275,9 @@ mod sys {
 
     pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxError> {
         let abi = abi_version().map_err(|why| SandboxError::Unavailable {
-            missing: vec![format!("landlock: the kernel reports no usable ABI ({why})")],
+            missing: vec![format!(
+                "landlock: the kernel reports no usable ABI ({why})"
+            )],
         })?;
         let resolved = crate::paths::resolve(spec)?;
         let plan = plan(abi, &resolved, &crate::paths::system_read_paths());
@@ -419,6 +425,12 @@ mod tests {
         assert_eq!(find("/usr"), Some(read_rights(3)));
         assert_eq!(find("/work"), Some(read_rights(3)));
         assert_eq!(find("/scratch"), Some(write_rights(3)));
-        assert_eq!(p.rules.iter().filter(|(path, _)| path == &PathBuf::from("/scratch")).count(), 1);
+        assert_eq!(
+            p.rules
+                .iter()
+                .filter(|(path, _)| path == &PathBuf::from("/scratch"))
+                .count(),
+            1
+        );
     }
 }

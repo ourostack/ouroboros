@@ -67,11 +67,17 @@ pub fn args(
     }
     for p in &resolved.read {
         if !resolved.write.contains(p) {
-            a.extend(["-v".into(), format!("{}:{}:ro", p.display(), container_path(p))]);
+            a.extend([
+                "-v".into(),
+                format!("{}:{}:ro", p.display(), container_path(p)),
+            ]);
         }
     }
     for p in &resolved.write {
-        a.extend(["-v".into(), format!("{}:{}:rw", p.display(), container_path(p))]);
+        a.extend([
+            "-v".into(),
+            format!("{}:{}:rw", p.display(), container_path(p)),
+        ]);
     }
     a.extend(["-w".into(), container_path(&cmd.cwd)]);
     for (k, v) in &cmd.env {
@@ -141,7 +147,11 @@ impl ContainerProbe for RealContainerProbe {
         if !o.runtime_ready {
             return o;
         }
-        o.image_present = succeeds(runtime, &["image", "inspect", "--format", "ok", &config.image]).is_some();
+        o.image_present = succeeds(
+            runtime,
+            &["image", "inspect", "--format", "ok", &config.image],
+        )
+        .is_some();
         if !o.image_present {
             return o;
         }
