@@ -236,19 +236,38 @@ impl A2AKeyStore for OsKeychainKeyStore {
         let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(seed));
         #[cfg(target_os = "macos")]
         {
-            let status = Command::new("security")
-                .args([
-                    "add-generic-password",
-                    "-U",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    identity_id,
-                    "-w",
-                    &encoded,
-                ])
-                .status()
+            use std::io::Write;
+            use std::process::Stdio;
+            fn quote_security_arg(s: &str) -> Result<String, KeyStoreError> {
+                if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                    return Err(KeyStoreError::Backend(
+                        "macos keychain value must not contain control newlines".into(),
+                    ));
+                }
+                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                Ok(format!("\"{escaped}\""))
+            }
+            let cmd = Zeroizing::new(format!(
+                "add-generic-password -U -s {} -a {} -w {}\n",
+                quote_security_arg(&self.service)?,
+                quote_security_arg(identity_id)?,
+                quote_security_arg(&encoded)?
+            ));
+            let mut child = Command::new("security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
                 .map_err(|e| KeyStoreError::Backend(format!("macos keychain write: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(cmd.as_bytes())
+                    .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
             if status.success() {
                 Ok(())
             } else {

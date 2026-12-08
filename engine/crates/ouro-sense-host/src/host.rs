@@ -72,6 +72,7 @@ struct Conv {
 #[derive(Clone)]
 struct PendingApproval {
     session_id: String,
+    out_key: String,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
 }
@@ -348,10 +349,8 @@ impl Host {
         );
     }
 
-    fn new_nonce(&self, sense_id: &str) -> String {
-        let n = self.inner.action_seq.fetch_add(1, Ordering::SeqCst);
-        let h = digest_of(&json!([sense_id, self.now(), n, std::process::id()]));
-        h[..32].to_string()
+    fn new_nonce(&self, _sense_id: &str) -> String {
+        ouro_core::random_hex(&ouro_core::OsRng, 16)
     }
 
     fn on_frame(&self, link: &Arc<SenseLink>, frame: Frame) {
@@ -718,10 +717,12 @@ impl Host {
             }
             TurnReply::NeedsApproval(prompt) => {
                 let ui = approval_card(&prompt);
+                let out_key = format!("out:{}:{}", ctx.job.key, ctx.sent + 1);
                 lock(&self.inner.approvals).insert(
                     ck.to_string(),
                     PendingApproval {
                         session_id: ctx.session_id.clone(),
+                        out_key,
                         prompt: prompt.clone(),
                         ui: ui.clone(),
                     },
@@ -819,9 +820,7 @@ impl Host {
         decision: Decision,
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
-        let Some(pending) =
-            pending.filter(|p| p.prompt.checkpoint_id == request_id && p.prompt.digest == digest)
-        else {
+        let Some(pending) = pending else {
             return self.deliver(
                 ctx,
                 OutboundKind::Message,
@@ -830,6 +829,29 @@ impl Host {
                 None,
             );
         };
+        if pending.prompt.expires_at_ms <= self.now() {
+            lock(&self.inner.approvals).remove(ck);
+            return self.deliver(
+                ctx,
+                OutboundKind::Message,
+                None,
+                "That approval expired, so I did nothing.",
+                None,
+            );
+        }
+        let id_matches = request_id == pending.prompt.checkpoint_id
+            || pending.ui.actions.iter().any(|a| a.id == request_id)
+            || request_id == format!("approval-{}", pending.out_key);
+        let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
+        if !id_matches || !digest_matches {
+            return self.deliver(
+                ctx,
+                OutboundKind::Message,
+                None,
+                "That approval isn't current, so I did nothing.",
+                None,
+            );
+        }
         if ctx.sender.effective < pending.prompt.min_trust {
             return self.deliver(
                 ctx,
@@ -844,7 +866,7 @@ impl Host {
         let reply = self.inner.runner.resume(
             &pending.session_id,
             &ApprovalDecision {
-                checkpoint_id: request_id.into(),
+                checkpoint_id: pending.prompt.checkpoint_id,
                 digest: digest.into(),
                 approved: decision == Decision::Granted,
                 actor_trust: ctx.sender.effective,
@@ -1224,6 +1246,17 @@ struct StreamState {
     buffer: String,
 }
 
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
     ComposedUi {
         title: "Approval needed".into(),
@@ -1242,7 +1275,7 @@ fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
             UiAction {
                 id: "deny".into(),
                 label: "Deny".into(),
-                style: UiStyle::Secondary,
+                style: UiStyle::Destructive,
                 approval_digest: Some(p.digest.clone()),
             },
         ],

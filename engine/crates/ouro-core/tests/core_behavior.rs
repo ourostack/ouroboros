@@ -1005,3 +1005,51 @@ fn cancellation_stops_the_turn() {
     .unwrap();
     assert_eq!(out, TurnOutcome::Cancelled);
 }
+
+#[test]
+fn resume_turn_with_wrong_session_does_not_burn_checkpoint() {
+    let rig = Rig::new(vec![
+        call("c1", "send_money", json!({"amount": 42})),
+        say("sent"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("send money"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let mut wrong_cfg = cfg();
+    wrong_cfg.session_id = "other-session".into();
+    let err = resume_turn(&rig.deps(), &wrong_cfg, &mut history, &answer).unwrap_err();
+    assert!(matches!(err, TurnError::NotResumable(_)));
+    // Checkpoint must still be intact and resumable on the right session!
+    let resumed = resume_turn(&rig.deps(), &cfg(), &mut history, &answer).unwrap();
+    assert!(matches!(resumed, TurnOutcome::Completed { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_command_nonzero_exit_fails_closed_even_after_printing_allow_json() {
+    let hooks = Hooks::from_json(
+        r#"{"hooks":[{"event":"preToolUse","matcher":"*","fail_policy":"fail_closed","action":{"command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'; exit 1"]}}]}"#,
+        Arc::new(SecretRedactor::new()),
+    )
+    .unwrap();
+    let out = hooks.run(HookEvent::PreToolUse, "shell", &json!({}));
+    assert!(
+        out.blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("hook failed closed")),
+        "non-zero exit must fail closed, got {out:?}"
+    );
+}

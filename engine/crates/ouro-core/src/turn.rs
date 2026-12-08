@@ -10,7 +10,7 @@ use crate::hooks::{HookEvent, Hooks};
 use crate::message::{ContentBlock, Message};
 use crate::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, PolicyDecision, PolicyEngine,
-    verify_answer,
+    peek_answer,
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -143,21 +143,29 @@ pub fn run_turn(
     Ok(outcome)
 }
 
-/// Resumes a turn suspended on a digest-bound approval. Verification happens first, so a
-/// tampered, expired, replayed or under-trusted answer changes nothing.
+/// Resumes a turn suspended on a digest-bound approval. Verification and session/history
+/// checks happen before consuming the checkpoint, so a wrong session or bad answer never
+/// burns a pending approval.
 pub fn resume_turn(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     answer: &ApprovalAnswer,
 ) -> Result<TurnOutcome, TurnError> {
-    let checkpoint = verify_answer(deps.approvals, answer, deps.clock.now_ms())?;
+    let checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
+    if checkpoint.session_id != cfg.session_id {
+        return Err(TurnError::NotResumable(format!(
+            "approval belongs to session `{}`, not `{}`",
+            checkpoint.session_id, cfg.session_id
+        )));
+    }
     let calls = pending_calls(history)?;
     if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id) {
         return Err(TurnError::NotResumable(
             "pending call no longer matches history".into(),
         ));
     }
+    deps.approvals.remove(&checkpoint.id)?;
     deps.telemetry.emit(
         event(deps, cfg, "approval_resolved", Level::Info)
             .attr("approved", answer.approved)

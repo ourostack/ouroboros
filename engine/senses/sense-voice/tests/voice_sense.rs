@@ -133,6 +133,27 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         .send_string(encoded_form);
     assert!(matches!(bad_tw, Err(ureq::Error::Status(401, _))));
 
+    // Unsigned /stream-ended must also return 401 (no live-call oracle).
+    let bad_end = ureq::post(&format!("http://{listen}/stream-ended"))
+        .set("X-Twilio-Signature", "forged")
+        .send_string("CallSid=CA777&CallStatus=completed");
+    assert!(matches!(bad_end, Err(ureq::Error::Status(401, _))));
+
+    // SIP TwiML escapes `&` as `&amp;` so XML is always well-formed.
+    let mut sip_cfg = cfg.clone();
+    sip_cfg.sip_uri = Some("sip:agent@example.test?transport=tls".into());
+    let sip_twiml = sense_voice::twilio::admit_incoming_call(
+        &sip_cfg,
+        sense.pending(),
+        &form,
+        "nonce-xml-test",
+        now_ms(),
+    );
+    assert!(
+        sip_twiml.contains("&amp;X-Ouro-Agent=") && sip_twiml.contains("&amp;X-Ouro-Call-Token="),
+        "expected XML-escaped &amp; in Sip URI: {sip_twiml}"
+    );
+
     let ok_tw = ureq::post(&format!("http://{listen}/incoming"))
         .set("X-Twilio-Signature", &sig)
         .send_string(encoded_form)

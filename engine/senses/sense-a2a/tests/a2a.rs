@@ -396,5 +396,11 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     assert_eq!(p2["content_blocks"][0]["request_id"], "ap-42");
     assert_eq!(p2["content_blocks"][0]["decision"], "denied");
 
+    // Extreme ISO-8601 timestamps return None cleanly without integer overflow panics.
+    assert_eq!(
+        sense_a2a::crypto::parse_iso8601_utc_ms("999999999999-01-01T00:00:00Z"),
+        None
+    );
+
     sense.stop();
 }

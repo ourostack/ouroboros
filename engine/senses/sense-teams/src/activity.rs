@@ -151,16 +151,92 @@ impl Activity {
     }
 }
 
-/// True for `https` URLs, and for loopback `http` only when `allow_loopback_http` is set.
+/// True for non-private `https` URLs, and for loopback `http`/`https` ONLY when
+/// `allow_loopback_http` is set (tests). Blocks loopback, RFC1918 private, link-local
+/// (including cloud metadata `169.254.169.254`), CGNAT, internal hostnames, and IPv4-mapped IPv6.
 pub fn url_allowed(url: &str, allow_loopback_http: bool) -> bool {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return host_of(url).is_some_and(|h| !h.is_empty());
+    let Some(host) = host_of(url).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let bare = host.trim_matches(['[', ']']);
+    let is_loopback_name = bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if lower.starts_with("http://") {
+        return allow_loopback_http && is_loopback_name;
     }
-    if allow_loopback_http && lower.starts_with("http://") {
-        return host_of(url).is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "[::1]");
+    if !lower.starts_with("https://") {
+        return false;
     }
-    false
+    if !allow_loopback_http {
+        if is_loopback_name || bare == "metadata.google.internal" || bare.ends_with(".internal") {
+            return false;
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+            && is_forbidden_ip(ip)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 0
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+/// Extracts `(host, port)` from an `http(s)` URL for DNS resolution and SSRF validation.
+pub fn host_and_port(url: &str) -> Option<(String, u16)> {
+    let origin = origin_of(url)?;
+    let (scheme, authority) = origin.split_once("://")?;
+    if authority.contains('@') {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if let Some(inner) = authority.strip_prefix('[') {
+        let (h, rest) = inner.split_once(']')?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if rest.is_empty() => default_port,
+            None => return None,
+        };
+        return Some((h.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None => Some((authority.to_string(), default_port)),
+    }
 }
 
 /// `scheme://host[:port]` of a URL, lowercased, used to decide whether to attach credentials.
@@ -199,14 +275,18 @@ pub fn encode_segment(s: &str) -> String {
     out
 }
 
-/// Parses an RFC 3339 timestamp to Unix milliseconds.
+/// Parses an RFC 3339 timestamp to Unix milliseconds with strict bounds and checked arithmetic.
 pub fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let (date, rest) = s.split_once(['T', 't'])?;
     let mut d = date.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let split = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
@@ -216,15 +296,27 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let hour: i64 = t.next()?.parse().ok()?;
     let min: i64 = t.next()?.parse().ok()?;
     let sec: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
     if !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let millis: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
     let offset_min = match zone.chars().next() {
-        None | Some('Z' | 'z') => 0,
+        None | Some('Z' | 'z') => 0i64,
         Some(sign) => {
             let (h, m) = zone[1..].split_once(':')?;
-            let total = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+            let oh = h.parse::<i64>().ok()?;
+            let om = m.parse::<i64>().ok()?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            let total = oh.checked_mul(60)?.checked_add(om)?;
             if sign == '-' { -total } else { total }
         }
     };
@@ -238,6 +330,11 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3600 + (min - offset_min) * 60 + sec;
-    u64::try_from(secs * 1000 + millis).ok()
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600)?
+        .checked_add((min - offset_min) * 60)?
+        .checked_add(sec)?;
+    let total_ms = secs.checked_mul(1000)?.checked_add(millis)?;
+    u64::try_from(total_ms).ok()
 }

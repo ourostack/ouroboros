@@ -14,8 +14,12 @@ pub struct FsTools {
     root: PathBuf,
 }
 
-/// Resolves `requested` against `root` and proves the result stays inside it.
+/// Resolves `requested` against `root` and proves the result stays inside it,
+/// rejecting traversal, escaping symlinks, and dangling symlinks fail-closed.
 pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
+    if requested.contains('\0') {
+        return Err("path contains NUL byte".into());
+    }
     let root = root
         .canonicalize()
         .map_err(|e| format!("workspace root is unavailable: {e}"))?;
@@ -30,26 +34,35 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
             other => lexical.push(other.as_os_str()),
         }
     }
-    // Canonicalize the deepest existing ancestor so symlinks cannot lead out of the root.
-    let mut existing = lexical.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
+    let rel = lexical
+        .strip_prefix(&root)
+        .map_err(|_| format!("`{requested}` is outside the workspace"))?;
+    let mut cur = root.clone();
+    let mut components = rel.components();
+    while let Some(comp) = components.next() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let real = cur.canonicalize().map_err(|_| {
+                    format!("`{requested}` traverses a dangling or unreadable symlink")
+                })?;
+                if !real.starts_with(&root) {
+                    return Err(format!("`{requested}` is outside the workspace"));
+                }
+                cur = real;
             }
-            _ => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for rest in components {
+                    cur.push(rest.as_os_str());
+                }
+                break;
+            }
+            Err(e) => return Err(format!("cannot resolve `{requested}`: {e}")),
         }
     }
-    let mut real = existing
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve `{requested}`: {e}"))?;
-    for name in tail.into_iter().rev() {
-        real.push(name);
-    }
-    if real.starts_with(&root) {
-        Ok(real)
+    if cur.starts_with(&root) {
+        Ok(cur)
     } else {
         Err(format!("`{requested}` is outside the workspace"))
     }

@@ -223,19 +223,36 @@ impl KeychainBackend for OsKeychain {
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            let status = Command::new("security")
-                .args([
-                    "add-generic-password",
-                    "-U",
-                    "-s",
-                    service,
-                    "-a",
-                    account,
-                    "-w",
-                    secret,
-                ])
-                .status()
+            use std::io::Write;
+            use std::process::Stdio;
+            fn quote_security_arg(s: &str) -> Result<String, String> {
+                if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                    return Err("macOS keychain value must not contain control newlines".into());
+                }
+                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                Ok(format!("\"{escaped}\""))
+            }
+            let cmd = Zeroizing::new(format!(
+                "add-generic-password -U -s {} -a {} -w {}\n",
+                quote_security_arg(service)?,
+                quote_security_arg(account)?,
+                quote_security_arg(secret)?
+            ));
+            let mut child = Command::new("security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
                 .map_err(|e| format!("macOS keychain write failed: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(cmd.as_bytes())
+                    .map_err(|e| format!("failed piping secret to macOS security: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("macOS keychain wait failed: {e}"))?;
             if status.success() {
                 Ok(())
             } else {

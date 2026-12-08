@@ -45,6 +45,10 @@ impl DedupeRing {
         }
     }
 
+    fn contains(&self, id: u64) -> bool {
+        self.set.contains(&id)
+    }
+
     fn insert(&mut self, id: u64) -> bool {
         if !self.set.insert(id) {
             return false;
@@ -115,22 +119,24 @@ impl Webhook {
         };
         let ParsedUpdate::Inbound {
             update_id,
-            params,
+            mut params,
             callback_query_id,
             message_id,
         } = parsed
         else {
             return (200, None, "ignored");
         };
-        if !lock(&self.seen).insert(update_id) {
+        if lock(&self.seen).contains(update_id) {
             return (200, None, "duplicate");
         }
+        resolve_tokenized_callback(&self.handler, &mut params);
         if let Some(mid) = message_id.as_deref() {
             self.handler
                 .observe_inbound(&params.conversation_id, params.thread_id.as_deref(), mid);
         }
         match self.sink.send_inbound(&params) {
             Ok(_) => {
+                lock(&self.seen).insert(update_id);
                 if let Some(cq_id) = callback_query_id.as_deref() {
                     self.api.answer_callback_query(cq_id, Some("Received"));
                 }
@@ -144,6 +150,20 @@ impl Webhook {
                 );
                 (503, None, "host unavailable")
             }
+        }
+    }
+}
+
+fn resolve_tokenized_callback(handler: &TelegramHandler, params: &mut InboundParams) {
+    for block in &mut params.content_blocks {
+        if let ouro_sense_sdk::ContentBlock::Text { text } = block
+            && let Some((decision, request_id, digest)) = handler.resolve_callback(text)
+        {
+            *block = ouro_sense_sdk::ContentBlock::ApprovalAnswer {
+                request_id,
+                digest,
+                decision,
+            };
         }
     }
 }
@@ -275,10 +295,11 @@ pub fn run_poll_loop(
                         }
                         ParsedUpdate::Inbound {
                             update_id,
-                            params,
+                            mut params,
                             callback_query_id,
                             message_id,
                         } => {
+                            resolve_tokenized_callback(handler, &mut params);
                             if let Some(mid) = message_id.as_deref() {
                                 handler.observe_inbound(
                                     &params.conversation_id,

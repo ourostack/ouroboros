@@ -6,7 +6,7 @@ namespace OuroCompanion.WinUI;
 
 internal static class CompanionComposedCatalog
 {
-    public const string Id = "ouro-companion";
+    public const string Id = "ouroboros.companion/1";
 
     public static OuroComposedCatalog Create()
     {
@@ -52,8 +52,14 @@ internal static class CompanionComposedCatalog
                 ["Text"] = new JsonObject(),
                 ["Badge"] = new JsonObject(),
                 ["Stack"] = new JsonObject(),
+                ["List"] = new JsonObject(),
+                ["DescriptionList"] = new JsonObject(),
+                ["Separator"] = new JsonObject(),
+                ["Alert"] = new JsonObject(),
                 ["ActionButton"] = new JsonObject(),
                 ["TextField"] = new JsonObject(),
+                ["Checkbox"] = new JsonObject(),
+                ["Select"] = new JsonObject(),
             },
             ["metadata"] = new JsonObject
             {

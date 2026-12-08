@@ -62,6 +62,10 @@ impl DedupeRing {
         }
     }
 
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
     fn insert(&mut self, key: &str) -> bool {
         if !self.set.insert(key.to_string()) {
             return false;
@@ -133,7 +137,7 @@ impl Webhook {
         else {
             return Reply::text(200, "ignored");
         };
-        if !lock(&self.seen).insert(&params.idempotency_key) {
+        if lock(&self.seen).contains(&params.idempotency_key) {
             return Reply::text(200, "duplicate");
         }
         if let Some(msg_guid) = params
@@ -166,7 +170,10 @@ impl Webhook {
             }
         }
         match self.sink.send_inbound(&params) {
-            Ok(_) => Reply::text(200, "ok"),
+            Ok(_) => {
+                lock(&self.seen).insert(&params.idempotency_key);
+                Reply::text(200, "ok")
+            }
             Err(ClientError::Backpressure) => Reply {
                 status: 429,
                 retry_after: Some(2),

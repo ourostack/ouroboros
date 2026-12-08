@@ -144,9 +144,21 @@ impl ApprovalStore for MemoryApprovalStore {
     }
 }
 
-/// Verifies exact digest, single-use, expiry and approver trust; consumes the checkpoint
-/// only when the answer is valid. A bad answer never burns a pending approval.
-pub fn verify_answer(
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates exact digest, expiry and approver trust without consuming the checkpoint
+/// (expired checkpoints are still removed). Callers that need extra precondition checks
+/// before consuming call this, then `store.remove(&cp.id)`.
+pub fn peek_answer(
     store: &dyn ApprovalStore,
     answer: &ApprovalAnswer,
     now_ms: u64,
@@ -158,12 +170,26 @@ pub fn verify_answer(
         store.remove(&checkpoint.id)?;
         return Err(ApprovalError::Expired);
     }
-    if answer.digest != checkpoint.digest || checkpoint.recompute_digest() != checkpoint.digest {
+    let recomputed = checkpoint.recompute_digest();
+    if !ct_eq(answer.digest.as_bytes(), checkpoint.digest.as_bytes())
+        || !ct_eq(recomputed.as_bytes(), checkpoint.digest.as_bytes())
+    {
         return Err(ApprovalError::DigestMismatch);
     }
     if answer.actor_trust < checkpoint.min_approver_trust {
         return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
     }
+    Ok(checkpoint)
+}
+
+/// Verifies exact digest, single-use, expiry and approver trust; consumes the checkpoint
+/// only when the answer is valid. A bad answer never burns a pending approval.
+pub fn verify_answer(
+    store: &dyn ApprovalStore,
+    answer: &ApprovalAnswer,
+    now_ms: u64,
+) -> Result<ApprovalCheckpoint, ApprovalError> {
+    let checkpoint = peek_answer(store, answer, now_ms)?;
     store.remove(&checkpoint.id)?;
     Ok(checkpoint)
 }

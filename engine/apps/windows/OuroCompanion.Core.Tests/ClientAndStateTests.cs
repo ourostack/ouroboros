@@ -170,6 +170,31 @@ public sealed class ClientAndStateTests
         Assert.Empty(viewModel.Approvals);
     }
 
+    [Fact]
+    public async Task Client_decodes_live_daemon_envelope_responses()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/health" => JsonResponse("""{"ok":true,"status":"ok","agent":"companion","paused":false}"""),
+            "/v1/status" => JsonResponse("""{"status":"ready","message":"Agent companion is ready","ready":true}"""),
+            "/v1/conversations" => JsonResponse("""{"conversations":[{"id":"c1","title":"c1","preview":"hi","unread":false,"messages":[]}]}"""),
+            "/v1/obligations" => JsonResponse("""{"outward":[{"id":"o1","title":"Follow up","status":"pending"}],"inner":[{"id":"o2","title":"Consolidate","status":"open"}],"total":2}"""),
+            "/v1/senses" => JsonResponse("""{"paused":false,"senses":[{"id":"teams","name":"teams","status":"configured","paused":false}]}"""),
+            "/v1/approvals" => JsonResponse("""{"approvals":[{"id":"cp-1","checkpoint_id":"cp-1","title":"Approve send","digest":"d1","summary":"Run send"}]}"""),
+            _ => JsonResponse("""{}"""),
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(handler));
+
+        await viewModel.RefreshAsync();
+
+        Assert.Equal("ok", viewModel.Health!.Status);
+        Assert.Equal("ready", viewModel.Status!.Status);
+        Assert.Single(viewModel.Conversations);
+        Assert.Equal(2, viewModel.Obligations.Count);
+        Assert.Single(viewModel.Senses);
+        Assert.Single(viewModel.Approvals);
+    }
+
     private static OuroDaemonClient CreateClient(HttpMessageHandler handler) =>
         new(new HttpClient(handler), new Uri("http://127.0.0.1:4318"), "secret");
 

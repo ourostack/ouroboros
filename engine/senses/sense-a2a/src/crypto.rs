@@ -298,6 +298,9 @@ pub fn verify_envelope_signature(envelope: &Value, signer_public: &[u8; 32]) -> 
     if proof.alg != "EdDSA" || proof.canon != "JCS" {
         return false;
     }
+    if decode_did_key(&proof.signer_did) != Some(*signer_public) {
+        return false;
+    }
     let Ok(sig_bytes) = STANDARD.decode(&proof.sig) else {
         return false;
     };
@@ -444,6 +447,9 @@ pub fn open_sealed_envelope(
     sealed: &SealedEnvelope,
     recipient: &A2AIdentity,
 ) -> Result<OpenedEnvelope, OpenError> {
+    if sealed.v != 1 || sealed.sealed.v != 1 {
+        return Err(OpenError::UnsealFailed);
+    }
     let e_pk_bytes = STANDARD
         .decode(&sealed.sealed.e_pk)
         .map_err(|_| OpenError::UnsealFailed)?;
@@ -613,7 +619,7 @@ pub fn check_envelope_binding(
         });
     }
 
-    let seen_key = format!("mid:{}:{id}", opened.from_agent_id);
+    let seen_key = format!("mid:{}:{id}", opened.signer_did);
     if seen.is_seen(&seen_key) {
         return BindingOutcome::Rejected(BindingRejection::Replayed);
     }
@@ -631,7 +637,7 @@ fn extract_issued_at_ms(env: &Value) -> Option<u64> {
     parse_iso8601_utc_ms(iso)
 }
 
-/// Parses `YYYY-MM-DDTHH:MM:SS(.sss)?Z` into Unix epoch milliseconds.
+/// Parses `YYYY-MM-DDTHH:MM:SS(.sss)?Z` into Unix epoch milliseconds safely (no overflow).
 pub fn parse_iso8601_utc_ms(text: &str) -> Option<u64> {
     let body = text.strip_suffix('Z')?;
     let (date, time) = body.split_once('T')?;
@@ -639,7 +645,11 @@ pub fn parse_iso8601_utc_ms(text: &str) -> Option<u64> {
     let y: i64 = dp.next()?.parse().ok()?;
     let mo: i64 = dp.next()?.parse().ok()?;
     let d: i64 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+    if dp.next().is_some()
+        || !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+    {
         return None;
     }
     let (hms, frac_str) = match time.split_once('.') {
@@ -650,7 +660,14 @@ pub fn parse_iso8601_utc_ms(text: &str) -> Option<u64> {
     let h: i64 = tp.next()?.parse().ok()?;
     let mi: i64 = tp.next()?.parse().ok()?;
     let s: i64 = tp.next()?.parse().ok()?;
-    if tp.next().is_some() || h > 23 || mi > 59 || s > 59 {
+    if tp.next().is_some()
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=59).contains(&s)
+    {
+        return None;
+    }
+    if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let frac: String = frac_str.chars().take(3).collect();
@@ -660,7 +677,12 @@ pub fn parse_iso8601_utc_ms(text: &str) -> Option<u64> {
         format!("{frac:0<3}").parse().ok()?
     };
     let days = days_from_civil(y, mo, d);
-    let total = days * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1_000 + millis;
+    let total = days
+        .checked_mul(86_400_000)?
+        .checked_add(h * 3_600_000)?
+        .checked_add(mi * 60_000)?
+        .checked_add(s * 1_000)?
+        .checked_add(millis)?;
     u64::try_from(total).ok()
 }
 

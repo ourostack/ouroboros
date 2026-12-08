@@ -1,6 +1,8 @@
 //! Activity to Sense Protocol inbound conversion, including attachment staging.
 
-use crate::activity::{Activity, origin_of, parse_rfc3339_ms, url_allowed};
+use crate::activity::{
+    Activity, host_and_port, is_forbidden_ip, origin_of, parse_rfc3339_ms, url_allowed,
+};
 use crate::card::choice_from_value;
 use crate::hub::Hub;
 use crate::token::TokenProvider;
@@ -262,19 +264,21 @@ impl StagerConfig {
 pub struct Stager {
     cfg: StagerConfig,
     tokens: Arc<dyn TokenProvider>,
-    agent: ureq::Agent,
+}
+
+struct PinnedResolver {
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl ureq::Resolver for PinnedResolver {
+    fn resolve(&self, _netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        Ok(self.addrs.clone())
+    }
 }
 
 impl Stager {
     pub fn new(cfg: StagerConfig, tokens: Arc<dyn TokenProvider>) -> Self {
-        Self {
-            cfg,
-            tokens,
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(60))
-                .redirects(0)
-                .build(),
-        }
+        Self { cfg, tokens }
     }
 
     /// Downloads each candidate; failures become structured errors rather than disappearing.
@@ -292,13 +296,35 @@ impl Stager {
     }
 
     fn fetch(&self, key: &str, index: usize, c: &Candidate) -> Result<AttachmentRef, String> {
+        use std::net::ToSocketAddrs;
         if !self.cfg.allowed_mimes.contains(&c.mime) {
             return Err(format!("media type {} is not allowed", c.mime));
         }
         if !url_allowed(&c.url, self.cfg.allow_loopback_http) {
             return Err("attachment url is not allowed".into());
         }
-        let mut req = self.agent.get(&c.url);
+        let (host, port) =
+            host_and_port(&c.url).ok_or_else(|| "attachment url has invalid host".to_string())?;
+        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| "attachment host resolution failed".to_string())?
+            .collect();
+        if addrs.is_empty() {
+            return Err("attachment host returned no addresses".into());
+        }
+        for addr in &addrs {
+            let allowed = (self.cfg.allow_loopback_http && addr.ip().is_loopback())
+                || !is_forbidden_ip(addr.ip());
+            if !allowed {
+                return Err("attachment url resolved to forbidden address".into());
+            }
+        }
+        let agent = ureq::AgentBuilder::new()
+            .resolver(PinnedResolver { addrs })
+            .timeout(Duration::from_secs(60))
+            .redirects(0)
+            .build();
+        let mut req = agent.get(&c.url);
         if c.needs_bot_token {
             let token = self
                 .tokens

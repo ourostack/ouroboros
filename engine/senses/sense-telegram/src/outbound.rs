@@ -122,6 +122,7 @@ pub struct TelegramHandler {
     paused: AtomicBool,
     replies: Mutex<ReplyMap>,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
+    callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
 }
@@ -141,9 +142,17 @@ impl TelegramHandler {
             paused: AtomicBool::new(false),
             replies: Mutex::new(ReplyMap::new(4096)),
             receipts: Mutex::new(BoundedMap::new(4096)),
+            callbacks: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Resolves a tokenized `ouro:tok:<hex>` Telegram callback payload back to its full
+    /// `(Decision, request_id, full_sha256_digest)` without truncating 64-char digests.
+    pub fn resolve_callback(&self, data: &str) -> Option<(Decision, String, String)> {
+        let tok = data.strip_prefix("ouro:tok:")?;
+        lock(&self.callbacks).get(tok).cloned()
     }
 
     pub fn observe_inbound(&self, chat_id: &str, thread_id: Option<&str>, message_id: &str) {
@@ -184,7 +193,7 @@ impl TelegramHandler {
 
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let (text, keyboard) = match &p.composed_ui {
-            Some(ui) => (render_ui_text(ui), build_inline_keyboard(ui)),
+            Some(ui) => (render_ui_text(ui), self.build_inline_keyboard(ui)),
             None => (p.text.clone(), None),
         };
         let parts = self.render(&text);
@@ -504,6 +513,46 @@ impl SenseHandler for TelegramHandler {
     }
 }
 
+impl TelegramHandler {
+    fn build_inline_keyboard(&self, ui: &ComposedUi) -> Option<Value> {
+        if ui.actions.is_empty() {
+            return None;
+        }
+        let row: Vec<Value> = ui
+            .actions
+            .iter()
+            .map(|a| {
+                let cb = match &a.approval_digest {
+                    Some(digest) => {
+                        let id_lower = a.id.to_ascii_lowercase();
+                        let is_deny = a.style == UiStyle::Destructive
+                            || matches!(
+                                id_lower.as_str(),
+                                "deny" | "denied" | "reject" | "decline" | "no" | "cancel"
+                            );
+                        let dec = if is_deny {
+                            Decision::Denied
+                        } else {
+                            Decision::Granted
+                        };
+                        let inline = encode_approval_callback(dec, &a.id, digest);
+                        if inline.len() <= 64 {
+                            inline
+                        } else {
+                            let tok = ouro_sense_sdk::random_token_hex(16);
+                            lock(&self.callbacks).insert(&tok, (dec, a.id.clone(), digest.clone()));
+                            format!("ouro:tok:{tok}")
+                        }
+                    }
+                    None => a.id.chars().take(64).collect(),
+                };
+                json!({"text": a.label, "callback_data": cb})
+            })
+            .collect();
+        Some(json!([row]))
+    }
+}
+
 fn render_ui_text(ui: &ComposedUi) -> String {
     let mut lines = vec![format!("**{}**", ui.title)];
     if !ui.body.trim().is_empty() {
@@ -513,31 +562,4 @@ fn render_ui_text(ui: &ComposedUi) -> String {
         lines.push(format!("- {}: {}", f.label, f.value));
     }
     lines.join("\n")
-}
-
-fn build_inline_keyboard(ui: &ComposedUi) -> Option<Value> {
-    if ui.actions.is_empty() {
-        return None;
-    }
-    let row: Vec<Value> = ui
-        .actions
-        .iter()
-        .map(|a| {
-            let cb = match &a.approval_digest {
-                Some(digest) => {
-                    let dec = if a.style == UiStyle::Destructive {
-                        Decision::Denied
-                    } else {
-                        Decision::Granted
-                    };
-                    encode_approval_callback(dec, &a.id, digest)
-                }
-                None => a.id.clone(),
-            };
-            // Telegram callback_data max is 64 bytes.
-            let cb_capped: String = cb.chars().take(64).collect();
-            json!({"text": a.label, "callback_data": cb_capped})
-        })
-        .collect();
-    Some(json!([row]))
 }

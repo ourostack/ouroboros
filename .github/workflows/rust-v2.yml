@@ -22,7 +22,7 @@ permissions:
 
 concurrency:
   group: rust-v2-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -33,6 +33,9 @@ jobs:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
     strategy:
       fail-fast: false
       matrix:
@@ -64,9 +67,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: AX conformance
-        run: cargo test -p ouro-cli --test ax_conformance --locked
-
-      - name: Acyclic layer check
+      - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest'
-        run: cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" && python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
+          python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
+          test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"

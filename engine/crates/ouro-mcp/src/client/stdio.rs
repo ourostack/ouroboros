@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 const STDERR_TAIL_BYTES: usize = 4096;
+const MAX_STDIO_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct StdioTransport {
     child: Mutex<Option<Child>>,
@@ -48,8 +49,24 @@ impl StdioTransport {
                 let mut buf = String::new();
                 loop {
                     buf.clear();
-                    if !matches!(lines.read_line(&mut buf), Ok(n) if n > 0) {
+                    let read = (&mut lines)
+                        .take(MAX_STDIO_LINE_BYTES.saturating_add(1))
+                        .read_line(&mut buf);
+                    if !matches!(read, Ok(n) if n > 0) {
                         return;
+                    }
+                    if (buf.len() as u64) > MAX_STDIO_LINE_BYTES {
+                        // Drain remaining bytes of the oversized line in bounded chunks.
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match lines.read(&mut chunk) {
+                                Ok(0) => return,
+                                Ok(n) if chunk[..n].contains(&b'\n') => break,
+                                Ok(_) => {}
+                                Err(_) => return,
+                            }
+                        }
+                        continue;
                     }
                     // Servers sometimes print banners on stdout; only JSON objects are messages.
                     if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(buf.trim())

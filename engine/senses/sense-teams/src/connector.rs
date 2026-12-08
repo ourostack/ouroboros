@@ -27,6 +27,7 @@ impl BotApi {
         Self {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(20))
+                .redirects(0)
                 .build(),
             tokens,
             allow_loopback_http,

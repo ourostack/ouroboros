@@ -14,3 +14,8 @@ pub mod transport;
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use protocol::*;
+
+/// Generates `bytes` of OS-CSPRNG randomness encoded as lowercase hex (for nonces and tokens).
+pub fn random_token_hex(bytes: usize) -> String {
+    ouro_core::random_hex(&ouro_core::OsRng, bytes)
+}

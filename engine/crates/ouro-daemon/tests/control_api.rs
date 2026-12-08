@@ -313,30 +313,66 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
     let no_auth_resp = ureq::get(&format!("{}/v1/health", server.base_url())).call();
     assert!(matches!(no_auth_resp, Err(ureq::Error::Status(401, _))));
 
-    // Non-loopback Origin is blocked with 403 (DNS rebinding defense).
-    let bad_origin = ureq::get(&format!("{}/v1/health", server.base_url()))
-        .set(
-            "Authorization",
-            &format!("Bearer {}", server.bearer_token()),
-        )
-        .set("Origin", "https://evil.example")
-        .call();
-    assert!(matches!(bad_origin, Err(ureq::Error::Status(403, _))));
+    // Non-loopback Origin and userinfo/IPv6 spoofing Origins are blocked with 403.
+    for bad_origin_val in [
+        "https://evil.example",
+        "http://127.0.0.1:80@evil.example",
+        "http://localhost:80@evil.example",
+        "http://[::1]@evil.example",
+        "http://[::1]evil.example",
+    ] {
+        let bad_origin = ureq::get(&format!("{}/v1/health", server.base_url()))
+            .set(
+                "Authorization",
+                &format!("Bearer {}", server.bearer_token()),
+            )
+            .set("Origin", bad_origin_val)
+            .call();
+        assert!(
+            matches!(bad_origin, Err(ureq::Error::Status(403, _))),
+            "expected 403 for Origin `{bad_origin_val}`"
+        );
+    }
+
+    // Query-string bearer token on WS /v1/events is rejected (no token leakage in URLs).
+    {
+        let mut ws_q = TcpStream::connect(server.local_addr()).unwrap();
+        ws_q.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req_q = format!(
+            "GET /v1/events?token={} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            server.bearer_token(),
+            server.local_addr()
+        );
+        ws_q.write_all(req_q.as_bytes()).unwrap();
+        let mut q_reader = BufReader::new(ws_q);
+        let mut q_status = String::new();
+        q_reader.read_line(&mut q_status).unwrap();
+        assert!(
+            q_status.contains("401 Unauthorized"),
+            "WS query token must be rejected: {q_status}"
+        );
+    }
 
     let client = server.client();
 
-    // Connect a real RFC 6455 WebSocket client to WS /v1/events.
+    // Connect a real RFC 6455 WebSocket client to WS /v1/events with Authorization: Bearer header.
     let mut ws = TcpStream::connect(server.local_addr()).unwrap();
     ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let ws_req = format!(
-        "GET /v1/events?token={} HTTP/1.1\r\n\
+        "GET /v1/events HTTP/1.1\r\n\
          Host: {}\r\n\
+         Authorization: Bearer {}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
          Sec-WebSocket-Version: 13\r\n\r\n",
-        server.bearer_token(),
-        server.local_addr()
+        server.local_addr(),
+        server.bearer_token()
     );
     ws.write_all(ws_req.as_bytes()).unwrap();
     let mut ws_reader = BufReader::new(ws.try_clone().unwrap());
@@ -655,6 +691,119 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
         status_resp["result"]["structuredContent"]["ouro"]["version"],
         "1"
     );
+}
+
+#[test]
+fn companion_wire_contract_actions_and_responses_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let ran = Arc::new(AtomicUsize::new(0));
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(Arc::new(ApprovalTool(Arc::clone(&ran)))),
+    );
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let mut server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::clone(&model),
+        None,
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            bearer_token: None,
+            write_descriptor: false,
+            default_lane: LaneName::Outward,
+        },
+    )
+    .unwrap();
+    let client = server.client();
+
+    // Companion reads health.status & status.status.
+    assert_eq!(client.health().unwrap()["status"], "ok");
+    assert_eq!(client.status().unwrap()["status"], "ready");
+
+    // Companion posts {"text": ...} to /v1/conversations/:id/messages and decodes id/role/text.
+    let msg = client
+        .post_message("chat/one", &json!({"text": "hello from companion"}))
+        .unwrap();
+    assert!(msg["id"].is_string());
+    assert_eq!(msg["role"], "assistant");
+    assert!(
+        msg["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello from companion")
+    );
+
+    // Companion decodes conversations, obligations, senses, approvals envelopes with expected fields.
+    let convs = client.conversations().unwrap();
+    let c0 = &convs["conversations"][0];
+    assert!(c0["title"].is_string() && c0["unread"].is_boolean());
+
+    let obls = client.obligations().unwrap();
+    assert!(obls["outward"][0]["title"].is_string());
+
+    let senses = client.senses().unwrap();
+    assert!(senses["senses"][0]["name"].is_string() && senses["senses"][0]["paused"].is_boolean());
+
+    // Companion invokes all 6 canonical ouro-v2.actions.mts snake_case actions!
+    assert_eq!(
+        client.action("get_status", &json!({})).unwrap()["status"],
+        "ready"
+    );
+    assert_eq!(
+        client.action("inspect_obligations", &json!({})).unwrap()["count"],
+        2
+    );
+    assert_eq!(
+        client
+            .action(
+                "set_sense_paused",
+                &json!({"senseId": "teams", "paused": true})
+            )
+            .unwrap()["paused"],
+        true
+    );
+    let updated_senses = client.senses().unwrap();
+    assert!(
+        updated_senses["senses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "teams" && s["paused"] == true)
+    );
+    let sent = client
+        .action(
+            "send_message",
+            &json!({"conversationId": "chat-2", "text": r#"/tool send_wire {"amount":99}"#}),
+        )
+        .unwrap();
+    assert!(sent["messageId"].is_string());
+
+    // Companion decides approval via {"decision": "approve", "digest": ...} (no trust field needed).
+    let approvals = client.approvals().unwrap();
+    let a0 = &approvals["approvals"][0];
+    let id = a0["id"].as_str().unwrap();
+    let digest = a0["digest"].as_str().unwrap();
+    assert!(a0["title"].is_string());
+    let decided = client
+        .decide_approval(id, &json!({"decision": "approve", "digest": digest}))
+        .unwrap();
+    assert_eq!(decided["status"], "completed");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+    // migrate_bundle rejects blank destination and succeeds on non-empty destination.
+    let (bad_code, _) = client
+        .post("/v1/actions/migrate_bundle", &json!({"destination": "  "}))
+        .unwrap();
+    assert_eq!(bad_code, 400);
+    let migrated = client
+        .action("migrate_bundle", &json!({"destination": "/tmp/dest"}))
+        .unwrap();
+    assert!(migrated["result"].is_string());
+
+    server.shutdown();
 }
 
 #[test]

@@ -163,13 +163,13 @@ pub fn admit_incoming_call(
 
     if let Some(sip_uri) = &cfg.sip_uri {
         let sep = if sip_uri.contains('?') { "&" } else { "?" };
-        let target = format!(
-            "{sip_uri}{sep}X-Ouro-Agent={}&X-Ouro-Call-Token={}",
-            escape_xml(&cfg.agent_id),
-            escape_xml(&token)
+        let raw_target = format!(
+            "{sip_uri}{sep}X-Ouro-Agent={}&X-Ouro-Call-Token={token}",
+            cfg.agent_id
         );
         return format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial><Sip>{target}</Sip></Dial></Response>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial><Sip>{}</Sip></Dial></Response>",
+            escape_xml(&raw_target)
         );
     }
 

@@ -399,6 +399,10 @@ public sealed partial class MainWindow : Window
             credential?.RetrievePassword();
             return credential?.Password;
         }
+        catch (COMException error) when (error.HResult == unchecked((int)0x80070490))
+        {
+            return null;
+        }
         catch (COMException error)
         {
             throw new InvalidOperationException("Windows Credential Locker could not read the Ouro daemon token. Check Credential Manager access.", error);

@@ -8,20 +8,48 @@ use crate::twilio::{
     admit_incoming_call, parse_form_urlencoded, stream_failure_twiml, verify_twilio_signature,
 };
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{SenseClient, now_ms};
+use ouro_sense_sdk::{SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::media::{MediaError, handle_audio};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const MAX_BODY_BYTES: usize = 512 * 1024;
+const MAX_SEEN_WEBHOOKS: usize = 8192;
+
+struct SeenWebhooks {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenWebhooks {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_SEEN_WEBHOOKS {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+}
 
 pub struct VoiceHttpServer {
     addr: SocketAddr,
@@ -35,8 +63,7 @@ struct ServerState {
     handler: Arc<VoiceHandler>,
     _client: Arc<SenseClient>,
     telemetry: Arc<dyn TelemetrySink>,
-    nonce_seq: AtomicU64,
-    seen_webhooks: Mutex<HashSet<String>>,
+    seen_webhooks: Mutex<SeenWebhooks>,
 }
 
 impl VoiceHttpServer {
@@ -61,8 +88,7 @@ impl VoiceHttpServer {
             handler,
             _client: client,
             telemetry,
-            nonce_seq: AtomicU64::new(1),
-            seen_webhooks: Mutex::new(HashSet::new()),
+            seen_webhooks: Mutex::new(SeenWebhooks::new()),
         });
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
@@ -179,13 +205,28 @@ fn serve_one(mut req: tiny_http::Request, st: &ServerState) {
                 );
                 return;
             }
-            let seq = st.nonce_seq.fetch_add(1, Ordering::SeqCst);
-            let nonce = format!("n-{}-{seq}", now_ms());
+            let nonce = random_token_hex(16);
             let twiml = admit_incoming_call(&st.cfg, &st.pending, &params, &nonce, now_ms());
             respond_xml(req, 200, twiml);
         }
         "/stream-ended" => {
             let params = parse_form_urlencoded(&body);
+            let sig = header_val(&req, "X-Twilio-Signature");
+            let full_url = format!(
+                "{}/stream-ended",
+                st.cfg.public_base_url.trim_end_matches('/')
+            );
+            if !verify_twilio_signature(
+                &st.cfg.twilio_auth_token,
+                &full_url,
+                &params,
+                sig.as_deref(),
+            ) {
+                let _ = req.respond(
+                    Response::from_string("unauthorized").with_status_code(StatusCode(401)),
+                );
+                return;
+            }
             let call_sid = params.get("CallSid").map(String::as_str).unwrap_or("");
             let status = params.get("CallStatus").map(String::as_str).unwrap_or("");
             if status == "failed" || st.handler.caller_external_id(call_sid).is_none() {

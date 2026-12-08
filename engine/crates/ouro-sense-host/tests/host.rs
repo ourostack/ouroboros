@@ -280,6 +280,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     wait_for("card", || rec.texts().len() == 1);
     let ui = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     assert_eq!(ui.actions[0].approval_digest.as_deref(), Some("dig1"));
+    assert_eq!(ui.actions[1].style, ouro_sense_sdk::UiStyle::Destructive);
     // A digest-bound answer for a different digest changes nothing.
     let mut stale = dm("b2", "");
     stale.content_blocks = vec![ContentBlock::ApprovalAnswer {
@@ -290,15 +291,26 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     client.send_inbound(&stale).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
     assert!(rec.texts()[1].contains("isn't current"));
+    // Card-style answers (Teams/Telegram send action id `"approve"`/`"deny"`, AHP sends `"approval-<out_key>"`)
+    // work when bound to the exact digest.
+    let mut wrong_id = dm("b2b", "");
+    wrong_id.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: "cp-wrong".into(),
+        digest: "dig1".into(),
+        decision: Decision::Granted,
+    }];
+    client.send_inbound(&wrong_id).unwrap();
+    wait_for("wrong id refused", || rec.texts().len() == 3);
+    assert!(rec.texts()[2].contains("isn't current"));
     let mut good = dm("b3", "");
     good.content_blocks = vec![ContentBlock::ApprovalAnswer {
-        request_id: "cp1".into(),
+        request_id: "deny".into(),
         digest: "dig1".into(),
         decision: Decision::Denied,
     }];
     client.send_inbound(&good).unwrap();
-    wait_for("denied", || rec.texts().len() == 3);
-    assert_eq!(rec.texts()[2], "approved=false");
+    wait_for("denied", || rec.texts().len() == 4);
+    assert_eq!(rec.texts()[3], "approved=false");
     client.shutdown();
 }
 
