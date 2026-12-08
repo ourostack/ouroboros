@@ -146,10 +146,11 @@ public struct OuroCompanionView: View {
             if let conversation = state.conversations.first(where: { $0.id == state.selectedConversationID }) {
                 OuroMessageList("Conversation with \(conversation.title)") {
                     ForEach(conversation.messages ?? []) { message in
-                        OuroMessage(role: OuroMessageRole(rawValue: message.role) ?? .assistant, name: message.role) {
+                        let role = messageRole(message.role)
+                        let name: String? = role == .user ? "You" : role == .assistant ? "Ouro" : nil
+                        OuroHX.OuroMessage(role: role, name: name) {
                             Text(message.text)
                         }
-                        .accessibilityLabel("\(message.role): \(message.text)")
                     }
                 }
                 OuroComposer("Message \(conversation.title)", text: $draft, placeholder: "Write a message") { text in
@@ -307,6 +308,14 @@ public struct OuroCompanionView: View {
             Text(subtitle).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func messageRole(_ role: String) -> OuroHX.OuroMessageRole {
+        switch role {
+        case "person", "user": .user
+        case "system": .system
+        default: .assistant
+        }
     }
 }
 
