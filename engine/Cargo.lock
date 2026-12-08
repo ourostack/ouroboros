@@ -721,14 +721,24 @@ dependencies = [
 name = "ouro-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ouro-arc",
  "ouro-core",
+ "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
+ "ouro-sandbox",
+ "ouro-sense-host",
+ "ouro-sense-sdk",
+ "ouro-tools",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "tempfile",
  "thiserror",
+ "ureq",
+ "zeroize",
 ]
 
 [[package]]

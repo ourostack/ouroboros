@@ -1,42 +1,77 @@
-//! The Ouroboros v2 daemon core: opens one `.ouro` bundle, wires mind, arc and a model, and runs
-//! journaled turns. Everything the CLI shows (`status`, `doctor`, `bundle inspect`,
-//! `migrate-arc`, `run-turn`) is a method here, so the CLI stays a thin renderer.
+//! The Ouroboros v2 daemon core: opens one `.ouro` bundle, wires mind, arc, sandboxed tools,
+//! Agent Plugins 1.0 + embedded `skill-management`, real in-process sub-agents, `ouro-sense-host`,
+//! `ouro-mcp`/`acp`, provider failover + Copilot token exchange, OS keychain/vault credentials,
+//! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
+pub mod composed_ui;
+pub mod control_api;
+pub mod credentials;
+pub mod mcp_bridge;
+pub mod providers;
+pub mod sense_bridge;
 pub mod synthetic;
 pub mod tools;
 
+use crate::composed_ui::{ViewSnapshot, build_view};
+use crate::credentials::{CredentialLookup, CredentialManager};
+use crate::providers::LaneExecutor;
+use crate::tools::{
+    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, DaemonTools,
+    build_base_tools,
+};
 use ouro_arc::{
-    ArcError, ArcStore, ImportReceipt, InboundEvent, TYPED_KINDS, TurnStart, bundle_db_path,
-    import_v1_arc,
+    ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, ImportReceipt,
+    InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::policy::{ApprovalAnswer, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{MemorySink, TelemetryEvent};
+use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn};
 use ouro_core::{
-    CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, SystemClock, ToolContext,
-    ToolExecutor, Trust, estimate_tokens,
+    CancelToken, Clock, Message, ModelExecutor, OsRng, SubagentSpec, SystemBlock, SystemClock,
+    ToolContext, ToolExecutor, Trust, estimate_tokens,
 };
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, Compactor,
     ContextBudget, Diagnostic, FileTranscriptSink, LaneName, Severity,
 };
-use ouro_providers::{
-    AnthropicConfig, CopilotConfig, OpenAiCompatConfig, ProviderSettings, ResponsesConfig,
-};
+use ouro_providers::{HttpTransport, TransportConfig, UreqTransport};
+use ouro_sandbox::Sandbox;
+use ouro_sense_host::host::Host;
+use ouro_tools::JobManager;
+use ouro_tools::with_subagents;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+pub use control_api::{
+    ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
+    remove_descriptor, write_descriptor,
+};
+pub use credentials::{
+    CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
+    MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
+};
+pub use mcp_bridge::{
+    DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
+};
+pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
+pub use sense_bridge::{
+    DaemonTurnRunner, build_sense_host, host_config_from_daemon, senses_snapshot,
+};
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
-pub use tools::DaemonTools;
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
+const PAUSE_CONTROL_FLAG: &str = "paused";
 const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Act through your tools; keep durable memory in the desk record.";
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +86,8 @@ pub enum DaemonError {
     LaneIncomplete(String),
     #[error("provider `{0}` is not supported by the v2 engine")]
     UnsupportedProvider(String),
+    #[error("provider `{provider}` needs a credential; run `ouro-v2 auth --provider {provider}`")]
+    CredentialRequired { provider: String },
     #[error("turn failed: {0}")]
     Turn(#[from] TurnError),
     #[error(transparent)]
@@ -61,10 +98,16 @@ pub enum DaemonError {
     Hooks(String),
     #[error("no stored history for session `{0}`, so there is nothing to approve")]
     NoPendingApproval(String),
+    #[error("control API error: {0}")]
+    ControlApi(String),
+    #[error("unknown action `{0}`")]
+    UnknownAction(String),
+    #[error("invalid action input: {0}")]
+    InvalidActionInput(String),
 }
 
 impl DaemonError {
-    /// Stable machine code the CLI maps to a refusal.
+    /// Stable machine code the CLI and Control API map to a refusal.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Bundle(_) => "bundle_unreadable",
@@ -72,11 +115,15 @@ impl DaemonError {
             Self::BundleNotReady(_) => "bundle_not_ready",
             Self::LaneIncomplete(_) => "lane_incomplete",
             Self::UnsupportedProvider(_) => "provider_unsupported",
+            Self::CredentialRequired { .. } => "credential_required",
             Self::Turn(_) => "turn_failed",
             Self::Compaction(_) => "compaction_failed",
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
+            Self::ControlApi(_) => "control_api_error",
+            Self::UnknownAction(_) => "unknown_action",
+            Self::InvalidActionInput(_) => "invalid_action_input",
         }
     }
 }
@@ -135,15 +182,36 @@ impl TurnReport {
     }
 }
 
+struct SharedState {
+    arc: Arc<ArcStore>,
+    jobs: Arc<JobManager>,
+    exporter: Arc<DebouncedSnapshotExporter>,
+    base_tools: Arc<dyn ToolExecutor>,
+}
+
 pub struct Daemon {
     bundle: Bundle,
+    workspace_root: PathBuf,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<MemorySink>,
-    tools: Box<dyn ToolExecutor>,
+    sandbox: Arc<Sandbox>,
+    extensions: BundleExtensions,
+    credentials: Arc<CredentialManager>,
+    /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
+    custom_tools: Option<Arc<dyn ToolExecutor>>,
+    /// Extra tool executors (such as MCP client tools) composed alongside built-in tools.
+    extra_tools: Vec<Arc<dyn ToolExecutor>>,
     policy: PolicyEngine,
+    /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
+    state: OnceLock<Arc<SharedState>>,
+    /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, and ACP.
+    session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
+/// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
+/// characters stay verbatim for compatibility; any sanitized or truncated id gets an 8-hex
+/// SHA-256 suffix so two distinct session ids can never collide.
 fn sanitize(session: &str) -> String {
     let clean: String = session
         .chars()
@@ -156,11 +224,17 @@ fn sanitize(session: &str) -> String {
         })
         .take(64)
         .collect();
-    if clean.is_empty() {
-        "session".into()
-    } else {
-        clean
+    if !session.is_empty() && clean == session {
+        return clean;
     }
+    let prefix = if clean.is_empty() {
+        "session".to_string()
+    } else {
+        clean.chars().take(55).collect()
+    };
+    let hash = Sha256::digest(session.as_bytes());
+    let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{suffix}")
 }
 
 fn counts(diagnostics: &[Diagnostic]) -> Value {
@@ -185,29 +259,59 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
 impl Daemon {
     pub fn open(bundle_dir: impl AsRef<Path>) -> Result<Self> {
         let bundle = Bundle::load(bundle_dir)?;
+        let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let tools = Box::new(DaemonTools::new(bundle.root().to_path_buf(), clock.clone()));
+        let redactor = Arc::new(SecretRedactor::new());
+        let extensions = BundleExtensions::load(bundle.root());
+        let credentials = Arc::new(CredentialManager::new(
+            bundle.agent.name.clone(),
+            Arc::clone(&redactor),
+        ));
+        let sandbox = Arc::new(Sandbox::detect());
         Ok(Self {
             bundle,
+            workspace_root,
             clock,
-            redactor: Arc::new(SecretRedactor::new()),
+            redactor,
             sink: Arc::new(MemorySink::default()),
-            tools,
+            sandbox,
+            extensions,
+            credentials,
+            custom_tools: None,
+            extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
+            state: OnceLock::new(),
+            session_locks: Mutex::new(HashMap::new()),
         })
     }
 
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace_root = workspace.into();
+        self
+    }
+
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.tools = Box::new(DaemonTools::new(
-            self.bundle.root().to_path_buf(),
-            clock.clone(),
-        ));
         self.clock = clock;
         self
     }
 
+    pub fn with_sandbox(mut self, sandbox: Arc<Sandbox>) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
     pub fn with_tools(mut self, tools: Box<dyn ToolExecutor>) -> Self {
-        self.tools = tools;
+        self.custom_tools = Some(Arc::from(tools));
+        self
+    }
+
+    pub fn with_extra_tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
+        self.extra_tools.push(tools);
         self
     }
 
@@ -215,12 +319,152 @@ impl Daemon {
         &self.bundle
     }
 
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub fn redactor(&self) -> Arc<SecretRedactor> {
+        Arc::clone(&self.redactor)
+    }
+
+    pub fn credentials(&self) -> &Arc<CredentialManager> {
+        &self.credentials
+    }
+
+    pub fn extensions(&self) -> &BundleExtensions {
+        &self.extensions
+    }
+
+    pub fn sandbox(&self) -> &Arc<Sandbox> {
+        &self.sandbox
+    }
+
+    pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
+        Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
+    }
+
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
         self.sink.events()
     }
 
-    fn arc(&self) -> Result<ArcStore> {
-        Ok(ArcStore::open_bundle(self.bundle.root())?)
+    fn ensure_state(&self) -> Result<&Arc<SharedState>> {
+        if let Some(s) = self.state.get() {
+            return Ok(s);
+        }
+        let arc = Arc::new(ArcStore::open_bundle(self.bundle.root())?);
+        let exporter = Arc::new(DebouncedSnapshotExporter::new(
+            (*arc).clone(),
+            self.bundle.root(),
+            DEFAULT_SNAPSHOT_DEBOUNCE_MS,
+            ExportOptions {
+                prune_stale: true,
+                require_state_ignored: false,
+            },
+            Arc::clone(&self.clock),
+        ));
+        let dirty_exporter = Arc::clone(&exporter);
+        let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            dirty_exporter.mark_dirty();
+        });
+        let (built_tools, jobs) = build_base_tools(BaseToolsSpec {
+            bundle_root: self.bundle.root(),
+            workspace_root: &self.workspace_root,
+            store: Arc::clone(&arc),
+            sandbox: Arc::clone(&self.sandbox),
+            clock: Arc::clone(&self.clock),
+            redactor: Arc::clone(&self.redactor),
+            on_arc_write: Some(on_write),
+            extra: self.extra_tools.clone(),
+        });
+        // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
+        let _ = jobs.reconcile();
+        let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
+        let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
+        let shared = Arc::new(SharedState {
+            arc,
+            jobs,
+            exporter,
+            base_tools,
+        });
+        let _ = self.state.set(shared);
+        // Safe: either our set succeeded or a concurrent caller set it first.
+        self.state
+            .get()
+            .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
+    }
+
+    pub fn arc_store(&self) -> Result<ArcStore> {
+        Ok((*self.ensure_state()?.arc).clone())
+    }
+
+    pub fn job_manager(&self) -> Result<Arc<JobManager>> {
+        Ok(Arc::clone(&self.ensure_state()?.jobs))
+    }
+
+    pub fn mark_snapshots_dirty(&self) {
+        if let Some(s) = self.state.get() {
+            s.exporter.mark_dirty();
+        }
+    }
+
+    pub fn flush_snapshots_if_due(&self) -> Result<Option<ExportReceipt>> {
+        match self.state.get() {
+            Some(s) => Ok(s.exporter.flush_if_due()?),
+            None => Ok(None),
+        }
+    }
+
+    pub fn flush_snapshots_now(&self) -> Result<Option<ExportReceipt>> {
+        match self.state.get() {
+            Some(s) => Ok(s.exporter.flush_now()?),
+            None => Ok(None),
+        }
+    }
+
+    pub fn export_snapshots(&self, options: ExportOptions) -> Result<ExportReceipt> {
+        let arc = self.arc_store()?;
+        Ok(export_snapshots_with_options(
+            &arc,
+            self.bundle.root(),
+            options,
+        )?)
+    }
+
+    /// Builds a [`LaneExecutor`] for `lane` using the daemon's credential manager, Copilot token
+    /// exchange, and opt-in single-lane `providerFallback` chain.
+    pub fn build_lane_executor(
+        &self,
+        lane: LaneName,
+        lookup: &CredentialLookup,
+    ) -> Result<LaneExecutor> {
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(UreqTransport::new(&TransportConfig::default()));
+        build_lane_executor(
+            &self.bundle.agent,
+            lane,
+            &self.credentials,
+            lookup,
+            transport,
+            Arc::clone(&self.clock),
+            self.telemetry_sink(),
+        )
+    }
+
+    pub fn is_paused(&self) -> bool {
+        let db = bundle_db_path(self.bundle.root());
+        if !db.exists() {
+            return false;
+        }
+        ArcStore::open_bundle(self.bundle.root())
+            .ok()
+            .and_then(|arc| arc.flag(PAUSE_CONTROL_FLAG).ok())
+            .unwrap_or(false)
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<bool> {
+        let arc = self.arc_store()?;
+        arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
+        Ok(paused)
     }
 
     pub fn inspect(&self) -> Value {
@@ -229,6 +473,26 @@ impl Daemon {
             let lane = b.agent.lane(l);
             json!({"provider": lane.provider, "model": lane.model, "complete": lane.is_complete()})
         };
+        let mut all_skills: Vec<String> = self.extensions.skill_names();
+        for s in &b.skills {
+            if !all_skills.contains(&s.name) {
+                all_skills.push(s.name.clone());
+            }
+        }
+        all_skills.sort();
+        let plugins: Vec<Value> = self
+            .extensions
+            .plugins
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "version": p.version,
+                    "skills": p.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                    "mcp_servers": p.mcp_servers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
         json!({
             "agent": b.agent.name,
             "engine_marker": b.meta.as_ref().and_then(|m| m.engine.clone()),
@@ -236,48 +500,549 @@ impl Daemon {
             "senses": b.agent.enabled_senses(),
             "psyche": b.psyche.iter().map(|p| p.name).collect::<Vec<_>>(),
             "habits": b.habits.iter().map(|h| h.title.clone()).collect::<Vec<_>>(),
-            "skills": b.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+            "skills": all_skills,
+            "plugins": plugins,
             "tasks": b.tasks,
             "diagnostics": b.diagnostics(),
         })
     }
 
     pub fn status(&self) -> Result<Value> {
+        self.status_with_host(None)
+    }
+
+    pub fn status_with_host(&self, sense_host: Option<&Host>) -> Result<Value> {
         let db = bundle_db_path(self.bundle.root());
         let mut records = serde_json::Map::new();
+        let mut pending_approvals = 0usize;
+        let mut running_jobs = 0usize;
         if db.exists() {
-            let arc = self.arc()?;
+            let arc = ArcStore::open_bundle(self.bundle.root())?;
             for kind in TYPED_KINDS {
                 records.insert((*kind).into(), json!(arc.list(kind)?.len()));
             }
+            pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
+            running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
         }
+        let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
         Ok(json!({
             "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
             "agent": self.bundle.agent.name,
             "ready": !self.bundle.has_errors(),
+            "paused": self.is_paused(),
             "diagnostics": counts(self.bundle.diagnostics()),
             "state": {"db_present": db.exists(), "records": records},
             "lanes_complete": {
                 "outward": self.bundle.agent.outward.is_complete(),
                 "inner": self.bundle.agent.inner.is_complete(),
             },
+            "skills_count": self.extensions.skill_names().len(),
+            "plugins_count": self.extensions.plugins.len(),
+            "pending_approvals": pending_approvals,
+            "running_jobs": running_jobs,
+            "snapshot_dirty": snapshot_dirty,
+            "senses": sense_bridge::senses_snapshot(self, sense_host),
         }))
     }
 
     pub fn doctor(&self) -> Value {
         let diagnostics = self.bundle.diagnostics();
+        let plugin_ok = self.extensions.plugin_diagnostics.is_empty();
         let checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle.agent.outward.is_complete()}),
             json!({"check": "inner_lane_complete", "ok": self.bundle.agent.inner.is_complete()}),
             json!({"check": "no_blocking_diagnostics", "ok": !self.bundle.has_errors()}),
+            json!({"check": "plugins_and_skills_valid", "ok": plugin_ok}),
         ];
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
-        json!({"ok": ok, "checks": checks, "diagnostics": diagnostics, "summary": counts(diagnostics)})
+        json!({
+            "ok": ok,
+            "checks": checks,
+            "diagnostics": diagnostics,
+            "plugin_diagnostics": self.extensions.plugin_diagnostics,
+            "sandbox": self.sandbox.capabilities().to_json(),
+            "summary": counts(diagnostics),
+        })
     }
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {
-        Ok(import_v1_arc(self.bundle.root(), &self.arc()?)?)
+        let arc = self.arc_store()?;
+        let receipt = import_v1_arc(self.bundle.root(), &arc)?;
+        self.mark_snapshots_dirty();
+        Ok(receipt)
+    }
+
+    pub fn search(&self, query: &str) -> Value {
+        let tools = DaemonTools::new(self.bundle.root().to_path_buf(), Arc::clone(&self.clock))
+            .with_redactor(Arc::clone(&self.redactor));
+        tools.search(query)
+    }
+
+    pub fn obligations_snapshot(&self) -> Result<Value> {
+        let db = bundle_db_path(self.bundle.root());
+        if !db.exists() {
+            return Ok(json!({"outward": [], "inner": [], "total": 0}));
+        }
+        let arc = ArcStore::open_bundle(self.bundle.root())?;
+        let map_rec =
+            |r: ouro_arc::Record| json!({"id": r.id, "generation": r.generation, "body": r.body});
+        let outward: Vec<Value> = arc
+            .list(KIND_OBLIGATIONS)?
+            .into_iter()
+            .map(map_rec)
+            .collect();
+        let inner: Vec<Value> = arc
+            .list(KIND_OBLIGATIONS_INNER)?
+            .into_iter()
+            .map(map_rec)
+            .collect();
+        let total = outward.len() + inner.len();
+        Ok(json!({"outward": outward, "inner": inner, "total": total}))
+    }
+
+    pub fn approvals_snapshot(&self) -> Result<Value> {
+        let db = bundle_db_path(self.bundle.root());
+        if !db.exists() {
+            return Ok(json!({"approvals": []}));
+        }
+        let arc = ArcStore::open_bundle(self.bundle.root())?;
+        let now = self.clock.now_ms();
+        let items: Vec<Value> = arc
+            .list_approvals(Some(now))?
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "checkpoint_id": c.id,
+                    "session_id": c.session_id,
+                    "tool": c.tool_call.name,
+                    "arguments": c.tool_call.input,
+                    "digest": c.digest,
+                    "expires_at_ms": c.expires_at_ms,
+                    "min_approver_trust": c.min_approver_trust,
+                })
+            })
+            .collect();
+        Ok(json!({"approvals": items}))
+    }
+
+    pub fn senses_snapshot(&self, sense_host: Option<&Host>) -> Value {
+        sense_bridge::senses_snapshot(self, sense_host)
+    }
+
+    pub fn list_conversations(&self) -> Result<Value> {
+        let dir = self.bundle.root().join("state").join("sessions");
+        let mut conversations = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(id) = fname.strip_suffix(".history.json") else {
+                    continue;
+                };
+                let history: Vec<Message> = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                let updated_at_ms = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                let last_preview = history
+                    .last()
+                    .map(|m| {
+                        self.redactor
+                            .redact(&m.text())
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                let last_role = history
+                    .last()
+                    .map(|m| format!("{:?}", m.role).to_lowercase());
+                conversations.push(json!({
+                    "id": id,
+                    "message_count": history.len(),
+                    "last_role": last_role,
+                    "last_preview": last_preview,
+                    "updated_at_ms": updated_at_ms,
+                }));
+            }
+        }
+        Ok(json!({"conversations": conversations}))
+    }
+
+    pub fn read_conversation(&self, session: &str) -> Result<Value> {
+        let history = self.load_history(session)?;
+        let messages: Vec<Value> = history
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": format!("{:?}", m.role).to_lowercase(),
+                    "text": self.redactor.redact(&m.text()),
+                    "blocks": m.content.len(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "id": session,
+            "message_count": messages.len(),
+            "messages": messages,
+        }))
+    }
+
+    pub fn composed_ui_view(
+        &self,
+        view: &str,
+        sense_host: Option<&Host>,
+    ) -> std::result::Result<Value, String> {
+        let snap = ViewSnapshot {
+            agent: self.bundle.agent.name.clone(),
+            status: self
+                .status_with_host(sense_host)
+                .map_err(|e| e.to_string())?,
+            conversations: self.list_conversations().map_err(|e| e.to_string())?,
+            obligations: self.obligations_snapshot().map_err(|e| e.to_string())?,
+            senses: self.senses_snapshot(sense_host),
+            approvals: self.approvals_snapshot().map_err(|e| e.to_string())?,
+            doctor: self.doctor(),
+        };
+        build_view(view, &snap)
+    }
+
+    /// Executes a declared Ouro Action on the daemon, returning a typed `outcome/1` +
+    /// `structuredContent.ouro` Composed UI tree.
+    pub fn execute_action(
+        &self,
+        action: &str,
+        input: &Value,
+        sense_host: Option<&Host>,
+        model: &dyn ModelExecutor,
+        default_lane: LaneName,
+    ) -> Result<Value> {
+        let agent = self.bundle.agent.name.clone();
+        match action {
+            "pause" | "resume" => {
+                let paused = action == "pause";
+                self.set_paused(paused)?;
+                let view = self.composed_ui_view("senses", sense_host).ok();
+                Ok(json!({
+                    "ok": true,
+                    "action": action,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": action,
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "agent", "id": agent},
+                        "state": "done",
+                        "summary": if paused { "Paused outbound notices without calling a model." } else { "Resumed outbound notices." },
+                        "postcondition": {"checked": true, "holds": self.is_paused() == paused, "how": "read control_flags.paused in state/ouro.db"},
+                        "receipt": null,
+                        "next": [{"command": "ouro-v2 senses --json", "why": "check sense and pause status"}],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "migrate-arc" => {
+                let receipt = self.migrate_arc()?;
+                let inserted: u64 = receipt.inserted.values().sum();
+                Ok(json!({
+                    "ok": true,
+                    "action": "migrate-arc",
+                    "data": {
+                        "importer_version": receipt.importer_version,
+                        "counts": receipt.counts,
+                        "inserted": receipt.inserted,
+                        "quarantined": receipt.quarantined,
+                    },
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "migrate-arc",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "bundle", "id": agent},
+                        "state": "done",
+                        "summary": format!("Imported {inserted} new record(s); {} quarantined.", receipt.quarantined.len()),
+                        "postcondition": {"checked": true, "holds": true, "how": "committed SQLite WAL transaction"},
+                        "receipt": null,
+                        "next": [{"command": "ouro-v2 status --json", "why": "inspect imported arc record counts"}],
+                    },
+                }))
+            }
+            "export-snapshots" => {
+                let prune_stale = input
+                    .get("prune_stale")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let require_state_ignored = input
+                    .get("require_state_ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let receipt = self.export_snapshots(ExportOptions {
+                    prune_stale,
+                    require_state_ignored,
+                })?;
+                Ok(json!({
+                    "ok": true,
+                    "action": "export-snapshots",
+                    "data": {
+                        "written": receipt.written,
+                        "unchanged": receipt.unchanged,
+                        "removed": receipt.removed,
+                        "skipped_modified": receipt.skipped_modified,
+                    },
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "export-snapshots",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "bundle", "id": agent},
+                        "state": "done",
+                        "summary": format!("Exported {} file(s), pruned {} stale file(s).", receipt.written.len(), receipt.removed.len()),
+                        "postcondition": {"checked": true, "holds": true, "how": "wrote deterministic arc snapshots atomically"},
+                        "receipt": null,
+                        "next": [{"command": "ouro-v2 status --json", "why": "verify bundle state"}],
+                    },
+                }))
+            }
+            "doctor" => {
+                let data = self.doctor();
+                let ok = data["ok"].as_bool().unwrap_or(false);
+                let view = self.composed_ui_view("doctor", sense_host).ok();
+                Ok(json!({
+                    "ok": true,
+                    "action": "doctor",
+                    "data": data,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "doctor",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "bundle", "id": agent},
+                        "state": "done",
+                        "summary": if ok { "All doctor checks passed." } else { "Doctor found bundle issues." },
+                        "postcondition": {"checked": true, "holds": ok, "how": "evaluated bundle, lanes, plugins, and sandbox"},
+                        "receipt": null,
+                        "next": [{"command": "ouro-v2 bundle inspect --json", "why": "inspect bundle lanes and files"}],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "status" => {
+                let data = self.status_with_host(sense_host)?;
+                let view = self.composed_ui_view("status", sense_host).ok();
+                Ok(json!({
+                    "ok": true,
+                    "action": "status",
+                    "data": data,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "status",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "agent", "id": agent},
+                        "state": "done",
+                        "summary": format!("Agent {agent} status retrieved."),
+                        "postcondition": {"checked": true, "holds": true, "how": "read live bundle and arc state"},
+                        "receipt": null,
+                        "next": [],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "send-message" | "run-turn" => {
+                let message = input
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "`message` (non-empty string) is required".into(),
+                        )
+                    })?;
+                let session = input
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("companion");
+                let mut req = TurnRequest::new(session, message);
+                req.lane = default_lane;
+                let r = self.run_turn(&req, model)?;
+                Ok(json!({
+                    "ok": true,
+                    "action": action,
+                    "data": r.to_json(),
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": action,
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "conversation", "id": session},
+                        "state": if r.approval.is_some() { "needs-human" } else { "done" },
+                        "summary": if r.approval.is_some() { "Turn paused awaiting digest-bound approval.".into() } else { format!("Turn {}: {}", r.status, r.text) },
+                        "postcondition": {"checked": true, "holds": r.approval.is_none(), "how": "saved conversation history"},
+                        "receipt": null,
+                        "next": [],
+                    },
+                }))
+            }
+            "decide-approval" => {
+                let checkpoint_id = input
+                    .get("checkpoint_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput("`checkpoint_id` is required".into())
+                    })?;
+                let digest = input.get("digest").and_then(Value::as_str).ok_or_else(|| {
+                    DaemonError::InvalidActionInput("`digest` is required".into())
+                })?;
+                let approved = input
+                    .get("approved")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput("`approved` (bool) is required".into())
+                    })?;
+                let answer = ApprovalAnswer {
+                    checkpoint_id: checkpoint_id.into(),
+                    digest: digest.into(),
+                    approved,
+                    actor_trust: Trust::Family,
+                };
+                let r = self.decide_approval(
+                    &answer,
+                    input.get("session").and_then(Value::as_str),
+                    default_lane,
+                    model,
+                )?;
+                let view = self.composed_ui_view("approvals", sense_host).ok();
+                Ok(json!({
+                    "ok": true,
+                    "action": "decide-approval",
+                    "data": r.to_json(),
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "decide-approval",
+                        "effect": "others",
+                        "audience": {"only": false, "who": "the agent and the approved tool's target"},
+                        "target": {"kind": "approval", "id": checkpoint_id},
+                        "state": "done",
+                        "summary": if approved { format!("Approved checkpoint {checkpoint_id}.") } else { format!("Denied checkpoint {checkpoint_id}.") },
+                        "postcondition": {"checked": true, "holds": true, "how": "verified digest and consumed single-use checkpoint"},
+                        "receipt": {
+                            "id": checkpoint_id,
+                            "at": self.clock.now_ms().to_string(),
+                            "by": "operator",
+                            "why": if approved { "approved via control API" } else { "denied via control API" },
+                        },
+                        "next": [{"command": "ouro-v2 approvals --json", "why": "check remaining approvals"}],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "job-kill" => {
+                let job_id = input.get("job_id").and_then(Value::as_str).ok_or_else(|| {
+                    DaemonError::InvalidActionInput("`job_id` is required".into())
+                })?;
+                let jobs = self.job_manager()?;
+                let job = jobs
+                    .kill(job_id)
+                    .map_err(|e| DaemonError::InvalidActionInput(e.to_string()))?;
+                Ok(json!({
+                    "ok": true,
+                    "action": "job-kill",
+                    "data": jobs.describe(&job, 2000),
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "job-kill",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "job", "id": job_id},
+                        "state": "done",
+                        "summary": format!("Job {job_id} is {}.", job.status.as_str()),
+                        "postcondition": {"checked": true, "holds": job.status != ouro_arc::JobStatus::Running, "how": "process group terminated and status recorded in arc"},
+                        "receipt": null,
+                        "next": [],
+                    },
+                }))
+            }
+            other => Err(DaemonError::UnknownAction(other.into())),
+        }
+    }
+
+    /// Spawns and runs an isolated in-process sub-agent through [`DaemonSubagentSpawner`].
+    pub fn delegate_subagent(
+        &self,
+        parent_session: &str,
+        task: &str,
+        lane: LaneName,
+        trust: Trust,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Result<Value> {
+        let model_name = self.lane_model(lane)?;
+        let shared = self.ensure_state()?;
+        let hooks = Arc::new(self.hooks()?);
+        let req = TurnRequest::new(parent_session, task);
+        let cfg = self.turn_config(&req, &model_name, &[], shared.base_tools.as_ref());
+        let allowed_tools: Vec<String> = shared
+            .base_tools
+            .descriptors()
+            .into_iter()
+            .filter(|d| d.name != "shell" || trust >= Trust::Friend)
+            .map(|d| d.name)
+            .collect();
+        let spawner = DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+            model,
+            tools: Arc::clone(&shared.base_tools),
+            policy: self.policy.clone(),
+            hooks,
+            redactor: Arc::clone(&self.redactor),
+            clock: Arc::clone(&self.clock),
+            rng: Arc::new(OsRng),
+            telemetry: self.telemetry_sink(),
+            store: Arc::clone(&shared.arc),
+            base: cfg,
+            max_depth: 2,
+        });
+        let parent_ctx = ToolContext {
+            bundle_id: self.bundle.agent.name.clone(),
+            session_id: parent_session.into(),
+            trust,
+            approved: false,
+            subagent_depth: 0,
+        };
+        let spec = SubagentSpec {
+            task: task.into(),
+            context_slice: Vec::new(),
+            allowed_tools,
+            max_steps: 8,
+            max_tokens: 20_000,
+            timeout_ms: 60_000,
+            sandbox_profile: "inherit".into(),
+        };
+        let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
+            .map_err(|e| DaemonError::ControlApi(e.to_string()))?;
+        let result = spawner.wait(&handle);
+        Ok(json!({
+            "id": handle.id,
+            "result": result,
+        }))
+    }
+
+    fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(session.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -321,7 +1086,7 @@ impl Daemon {
     fn hooks(&self) -> Result<Hooks> {
         let path = self.bundle.root().join("hooks.json");
         match std::fs::read_to_string(&path) {
-            Ok(text) => Hooks::from_json(&text, self.redactor.clone())
+            Ok(text) => Hooks::from_json(&text, Arc::clone(&self.redactor))
                 .map_err(|e| DaemonError::Hooks(e.to_string())),
             Err(_) => Ok(Hooks::empty()),
         }
@@ -344,7 +1109,13 @@ impl Daemon {
         )
     }
 
-    fn turn_config(&self, req: &TurnRequest, model: &str, history: &[Message]) -> TurnConfig {
+    fn turn_config(
+        &self,
+        req: &TurnRequest,
+        model: &str,
+        history: &[Message],
+        tools: &dyn ToolExecutor,
+    ) -> TurnConfig {
         let mut cfg = TurnConfig::new(
             &self.bundle.agent.name,
             &req.session,
@@ -355,7 +1126,7 @@ impl Daemon {
         let input = ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,
-            self.tools.descriptors(),
+            tools.descriptors(),
             history,
             self.budget(cfg.max_tokens),
         );
@@ -371,20 +1142,12 @@ impl Daemon {
     }
 
     /// Runs one journaled turn: inbound journal, turn attempt, optional compaction, the turn
-    /// loop, then durable history.
+    /// loop (with full built-in tools + sub-agents), then durable history.
     pub fn run_turn(&self, req: &TurnRequest, model: &dyn ModelExecutor) -> Result<TurnReport> {
-        if self.bundle.has_errors() {
-            return Err(DaemonError::BundleNotReady(
-                self.bundle
-                    .diagnostics()
-                    .iter()
-                    .filter(|d| d.severity == Severity::Error)
-                    .cloned()
-                    .collect(),
-            ));
-        }
+        self.check_ready()?;
         let model_name = self.lane_model(req.lane)?;
-        let arc = self.arc()?;
+        let shared = self.ensure_state()?;
+        let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
             .inbound_key
@@ -417,9 +1180,12 @@ impl Daemon {
                 ));
             }
         }
-        match self.attempt(req, &model_name, &arc, model, &key) {
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.attempt(req, &model_name, shared, model, &key, CancelToken::new()) {
             Ok(r) => {
                 arc.complete_turn(&key)?;
+                let _ = shared.exporter.flush_if_due();
                 Ok(r)
             }
             Err(e) => {
@@ -429,21 +1195,82 @@ impl Daemon {
         }
     }
 
+    /// Runs a turn WITHOUT recording an inbound/turn-attempt journal entry — used by
+    /// `ouro-sense-host::Host`, which already owns inbound and turn-attempt journaling.
+    pub fn run_turn_unjournaled(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        self.check_ready()?;
+        let model_name = self.lane_model(req.lane)?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = req
+            .inbound_key
+            .clone()
+            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
+        let result = self.attempt(req, &model_name, shared, model, &key, cancel)?;
+        let _ = shared.exporter.flush_if_due();
+        Ok(result)
+    }
+
+    fn check_ready(&self) -> Result<()> {
+        if self.bundle.has_errors() {
+            return Err(DaemonError::BundleNotReady(
+                self.bundle
+                    .diagnostics()
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .cloned()
+                    .collect(),
+            ));
+        }
+        Ok(())
+    }
+
     fn attempt(
         &self,
         req: &TurnRequest,
         model_name: &str,
-        arc: &ArcStore,
+        shared: &Arc<SharedState>,
         model: &dyn ModelExecutor,
         key: &str,
+        cancel: CancelToken,
     ) -> Result<TurnReport> {
         let mut history = self.load_history(&req.session)?;
-        let cfg = self.turn_config(req, model_name, &history);
-        let hooks = self.hooks()?;
-        let cancel = CancelToken::new();
+        let hooks = Arc::new(self.hooks()?);
+        let cfg_preview = self.turn_config(req, model_name, &history, shared.base_tools.as_ref());
+
+        // Wire live in-process sub-agent spawning when using the default built-in toolset.
+        // We use a synthetic child model fallback only if `model` is not `'static`; for
+        // `run_turn_with_arc` (or `SyntheticModel`) we run the real `model` in child threads!
+        let active_tools: Arc<dyn ToolExecutor> = if self.custom_tools.is_some() {
+            Arc::clone(&shared.base_tools)
+        } else {
+            let child_model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+            let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+                model: child_model,
+                tools: Arc::clone(&shared.base_tools),
+                policy: self.policy.clone(),
+                hooks: Arc::clone(&hooks),
+                redactor: Arc::clone(&self.redactor),
+                clock: Arc::clone(&self.clock),
+                rng: Arc::new(OsRng),
+                telemetry: self.telemetry_sink(),
+                store: Arc::clone(&shared.arc),
+                base: cfg_preview.clone(),
+                max_depth: 2,
+            }));
+            with_subagents(Arc::clone(&shared.base_tools), spawner)
+        };
+
+        let cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
         let compactor = Compactor::new(
             model,
-            self.tools.as_ref(),
+            active_tools.as_ref(),
             CompactionConfig::new(&cfg.lane, &cfg.model, self.budget(cfg.max_tokens)),
         );
         let tool_ctx = ToolContext {
@@ -463,16 +1290,142 @@ impl Daemon {
         )]);
         let compaction = compactor.compact(&mut history, &ctx)?;
         let rng = OsRng;
-        let deps = self.deps(model, &hooks, arc, &cancel, &rng);
+        let deps = self.deps(
+            model,
+            active_tools.as_ref(),
+            &hooks,
+            &shared.arc,
+            &cancel,
+            &rng,
+        );
         ouro_core::turn::session_start(&deps, &cfg);
         let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(&req.message))?;
         self.save_history(&req.session, &history)?;
         Ok(self.render(key, outcome, compaction.triggered))
     }
 
+    /// Runs a journaled turn using an `Arc<dyn ModelExecutor>` so in-process sub-agents spawned
+    /// during the turn share the EXACT same live provider/failover model!
+    pub fn run_turn_arc(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Result<TurnReport> {
+        self.check_ready()?;
+        let model_name = self.lane_model(req.lane)?;
+        let shared = self.ensure_state()?;
+        let arc = &shared.arc;
+        let now = self.clock.now_ms();
+        let key = req
+            .inbound_key
+            .clone()
+            .unwrap_or_else(|| format!("cli:{}:{now}", sanitize(&req.session)));
+        let payload = json!({"session": req.session, "message": req.message});
+        arc.record_inbound(
+            &InboundEvent {
+                transport: "cli",
+                idempotency_key: &key,
+                payload: &payload,
+            },
+            now,
+        )?;
+        match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { .. } => {}
+            TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
+            TurnStart::AlreadyCompleted => {
+                return Ok(report(
+                    &key,
+                    "duplicate",
+                    "already handled; the model was not called again",
+                ));
+            }
+            TurnStart::Exhausted { attempts } => {
+                return Ok(report(
+                    &key,
+                    "abandoned",
+                    &format!("gave up after {attempts} attempts"),
+                ));
+            }
+        }
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let res = (|| -> Result<TurnReport> {
+            let mut history = self.load_history(&req.session)?;
+            let hooks = Arc::new(self.hooks()?);
+            let cfg_preview =
+                self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
+            let active_tools: Arc<dyn ToolExecutor> = if self.custom_tools.is_some() {
+                Arc::clone(&shared.base_tools)
+            } else {
+                let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+                    model: Arc::clone(&model),
+                    tools: Arc::clone(&shared.base_tools),
+                    policy: self.policy.clone(),
+                    hooks: Arc::clone(&hooks),
+                    redactor: Arc::clone(&self.redactor),
+                    clock: Arc::clone(&self.clock),
+                    rng: Arc::new(OsRng),
+                    telemetry: self.telemetry_sink(),
+                    store: Arc::clone(&shared.arc),
+                    base: cfg_preview,
+                    max_depth: 2,
+                }));
+                with_subagents(Arc::clone(&shared.base_tools), spawner)
+            };
+            let cfg = self.turn_config(req, &model_name, &history, active_tools.as_ref());
+            let cancel = CancelToken::new();
+            let compactor = Compactor::new(
+                model.as_ref(),
+                active_tools.as_ref(),
+                CompactionConfig::new(&cfg.lane, &cfg.model, self.budget(cfg.max_tokens)),
+            );
+            let tool_ctx = ToolContext {
+                bundle_id: cfg.bundle_id.clone(),
+                session_id: cfg.session_id.clone(),
+                trust: cfg.trust,
+                approved: false,
+                subagent_depth: 0,
+            };
+            let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+            let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
+            ctx.overhead_tokens = estimate_tokens(&[Message::user_text(
+                cfg.system
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>(),
+            )]);
+            let compaction = compactor.compact(&mut history, &ctx)?;
+            let rng = OsRng;
+            let deps = self.deps(
+                model.as_ref(),
+                active_tools.as_ref(),
+                &hooks,
+                &shared.arc,
+                &cancel,
+                &rng,
+            );
+            ouro_core::turn::session_start(&deps, &cfg);
+            let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(&req.message))?;
+            self.save_history(&req.session, &history)?;
+            Ok(self.render(&key, outcome, compaction.triggered))
+        })();
+        match res {
+            Ok(r) => {
+                arc.complete_turn(&key)?;
+                let _ = shared.exporter.flush_if_due();
+                Ok(r)
+            }
+            Err(e) => {
+                arc.fail_turn(&key, &e.to_string(), MAX_TURN_ATTEMPTS)?;
+                Err(e)
+            }
+        }
+    }
+
     fn deps<'a>(
         &'a self,
         model: &'a dyn ModelExecutor,
+        tools: &'a dyn ToolExecutor,
         hooks: &'a Hooks,
         arc: &'a ArcStore,
         cancel: &'a CancelToken,
@@ -480,7 +1433,7 @@ impl Daemon {
     ) -> TurnDeps<'a> {
         TurnDeps {
             model,
-            tools: self.tools.as_ref(),
+            tools,
             hooks,
             policy: &self.policy,
             approvals: arc,
@@ -550,41 +1503,62 @@ impl Daemon {
         answer: &ApprovalAnswer,
         model: &dyn ModelExecutor,
     ) -> Result<TurnReport> {
+        self.resume_with_cancel(req, answer, model, CancelToken::new())
+    }
+
+    pub fn resume_with_cancel(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: &dyn ModelExecutor,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
         let model_name = self.lane_model(req.lane)?;
-        let arc = self.arc()?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut history = self.load_history(&req.session)?;
         if history.is_empty() {
             return Err(DaemonError::NoPendingApproval(req.session.clone()));
         }
-        let cfg = self.turn_config(req, &model_name, &history);
+        let cfg = self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
         let hooks = self.hooks()?;
-        let cancel = CancelToken::new();
         let rng = OsRng;
-        let deps = self.deps(model, &hooks, &arc, &cancel, &rng);
+        let deps = self.deps(
+            model,
+            shared.base_tools.as_ref(),
+            &hooks,
+            &shared.arc,
+            &cancel,
+            &rng,
+        );
         let outcome = resume_turn(&deps, &cfg, &mut history, answer)?;
         self.save_history(&req.session, &history)?;
+        let _ = shared.exporter.flush_if_due();
         Ok(self.render("resume", outcome, false))
     }
-}
 
-/// Maps a lane's provider name and a credential to adapter settings.
-pub fn provider_settings(provider: &str, credential: &str) -> Result<ProviderSettings> {
-    match provider {
-        "anthropic" => Ok(ProviderSettings::Anthropic(AnthropicConfig::new(
-            credential,
-        ))),
-        "openai" | "openai-compat" => Ok(ProviderSettings::OpenAiCompatible(
-            OpenAiCompatConfig::openai(credential),
-        )),
-        "openai-codex" => Ok(ProviderSettings::OpenAiResponses(ResponsesConfig::openai(
-            credential,
-        ))),
-        "minimax" => Ok(ProviderSettings::OpenAiCompatible(
-            OpenAiCompatConfig::minimax(credential, None),
-        )),
-        "github-copilot" | "copilot" => {
-            Ok(ProviderSettings::Copilot(CopilotConfig::new(credential)))
-        }
-        other => Err(DaemonError::UnsupportedProvider(other.into())),
+    /// Resolves the session from the pending approval checkpoint (unless overridden) and decides it.
+    pub fn decide_approval(
+        &self,
+        answer: &ApprovalAnswer,
+        session_override: Option<&str>,
+        lane: LaneName,
+        model: &dyn ModelExecutor,
+    ) -> Result<TurnReport> {
+        let shared = self.ensure_state()?;
+        let session = match session_override.filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => shared
+                .arc
+                .get(&answer.checkpoint_id)
+                .map_err(|e| DaemonError::Turn(TurnError::Approval(e)))?
+                .map(|cp| cp.session_id)
+                .ok_or_else(|| DaemonError::NoPendingApproval(answer.checkpoint_id.clone()))?,
+        };
+        let mut req = TurnRequest::new(&session, "");
+        req.lane = lane;
+        req.trust = answer.actor_trust;
+        self.resume(&req, answer, model)
     }
 }

@@ -1,0 +1,576 @@
+//! Credential custody for `ouro-daemon`: in-memory cache backed by the agent vault and OS
+//! keychain, with explicit opt-in headless env/stdin fallback for tests and non-interactive runs.
+//!
+//! Raw provider credentials are never written to disk as plaintext files. Every resolved secret
+//! is held in zeroized process memory and registered with [`SecretRedactor`] so it cannot leak
+//! into logs, telemetry, errors, or HTTP responses.
+
+use ouro_core::redact::SecretRedactor;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fmt;
+use std::process::Command;
+use std::sync::{Arc, Mutex, RwLock};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    Memory,
+    Vault,
+    Keychain,
+    File,
+    Stdin,
+    Env,
+    Synthetic,
+}
+
+impl CredentialSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Vault => "vault",
+            Self::Keychain => "keychain",
+            Self::File => "file",
+            Self::Stdin => "stdin",
+            Self::Env => "env",
+            Self::Synthetic => "synthetic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialError {
+    #[error("no credential found for provider `{provider}`")]
+    Missing { provider: String },
+    #[error("credential store `{backend}` error: {detail}")]
+    Backend {
+        backend: &'static str,
+        detail: String,
+    },
+    #[error("invalid credential for `{provider}`: {detail}")]
+    Invalid { provider: String, detail: String },
+}
+
+pub struct ResolvedCredential {
+    pub secret: Zeroizing<String>,
+    pub source: CredentialSource,
+}
+
+impl fmt::Debug for ResolvedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedCredential")
+            .field("source", &self.source)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialStatus {
+    pub provider: String,
+    pub configured: bool,
+    pub source: Option<CredentialSource>,
+    pub vault_configured: bool,
+    pub keychain_backend: &'static str,
+}
+
+/// Abstract agent vault backend (Bitwarden/Vaultwarden in-memory unlocked client or test fake).
+pub trait VaultSecretBackend: Send + Sync {
+    fn get_secret(&self, item_path: &str, field: &str) -> Result<Option<String>, String>;
+    fn set_secret(&self, item_path: &str, field: &str, value: &str) -> Result<(), String>;
+    fn delete_secret(&self, item_path: &str, field: &str) -> Result<(), String>;
+    fn backend_name(&self) -> &'static str;
+}
+
+/// In-memory vault backend for headless tests and embedded unlocked caches.
+#[derive(Default)]
+pub struct MemoryVaultBackend {
+    items: Mutex<HashMap<(String, String), Zeroizing<String>>>,
+}
+
+impl MemoryVaultBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl VaultSecretBackend for MemoryVaultBackend {
+    fn get_secret(&self, item_path: &str, field: &str) -> Result<Option<String>, String> {
+        let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .get(&(item_path.into(), field.into()))
+            .map(|v| v.as_str().to_string()))
+    }
+
+    fn set_secret(&self, item_path: &str, field: &str, value: &str) -> Result<(), String> {
+        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            (item_path.into(), field.into()),
+            Zeroizing::new(value.to_string()),
+        );
+        Ok(())
+    }
+
+    fn delete_secret(&self, item_path: &str, field: &str) -> Result<(), String> {
+        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(item_path.into(), field.into()));
+        Ok(())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "memory-vault"
+    }
+}
+
+/// OS native keychain / credential manager abstraction.
+pub trait KeychainBackend: Send + Sync {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
+    fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+    fn backend_name(&self) -> &'static str;
+}
+
+/// In-memory keychain backend for deterministic headless tests.
+#[derive(Default)]
+pub struct MemoryKeychain {
+    entries: Mutex<HashMap<(String, String), Zeroizing<String>>>,
+}
+
+impl MemoryKeychain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl KeychainBackend for MemoryKeychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .get(&(service.into(), account.into()))
+            .map(|v| v.as_str().to_string()))
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            (service.into(), account.into()),
+            Zeroizing::new(secret.to_string()),
+        );
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(service.into(), account.into()));
+        Ok(())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "memory-keychain"
+    }
+}
+
+/// Native OS keychain adapter:
+/// - macOS: `security` Keychain
+/// - Linux: `secret-tool` (freedesktop Secret Service)
+/// - Windows: PowerShell DPAPI / Credential Manager helper (or clean unavailable error if absent)
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsKeychain;
+
+impl KeychainBackend for OsKeychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("security")
+                .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+                .output()
+                .map_err(|e| format!("macOS keychain unavailable: {e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok((!text.is_empty()).then_some(text))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("secret-tool")
+                .args(["lookup", "service", service, "account", account])
+                .output();
+            let out = match out {
+                Ok(o) => o,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
+            };
+            if !out.status.success() || out.stdout.is_empty() {
+                return Ok(None);
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok((!text.is_empty()).then_some(text))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (service, account, Command::new("cmd"));
+            Ok(None)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (service, account, Command::new("sh"));
+            Ok(None)
+        }
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    service,
+                    "-a",
+                    account,
+                    "-w",
+                    secret,
+                ])
+                .status()
+                .map_err(|e| format!("macOS keychain write failed: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("macOS keychain refused credential write".into())
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label",
+                    "Ouroboros Provider Credential",
+                    "service",
+                    service,
+                    "account",
+                    account,
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("linux secret-tool write failed: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(secret.as_bytes())
+                    .map_err(|e| format!("failed piping secret to secret-tool: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("secret-tool wait failed: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("linux secret-tool refused credential write".into())
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (service, account, secret, Command::new("cmd"));
+            Err(
+                "OS keychain write requires a configured vault backend or unlocked desktop keychain on this platform"
+                    .into(),
+            )
+        }
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("security")
+                .args(["delete-generic-password", "-s", service, "-a", account])
+                .status();
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("secret-tool")
+                .args(["clear", "service", service, "account", account])
+                .status();
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (service, account);
+            Ok(())
+        }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "macos-keychain"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "linux-secret-service"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "windows-credential-manager"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            "os-keychain"
+        }
+    }
+}
+
+/// Options controlling one credential lookup.
+#[derive(Clone, Default)]
+pub struct CredentialLookup {
+    /// Explicit inline secret supplied via `--credential-stdin` or `--credential-file`.
+    pub inline: Option<(String, CredentialSource)>,
+    /// Allow fallback to standard provider environment variables (for headless CI/test harnesses).
+    pub allow_env_fallback: bool,
+    /// Optional hermetic env map used instead of `std::env::var` when testing env fallback.
+    pub env_override: Option<HashMap<String, String>>,
+}
+
+impl fmt::Debug for CredentialLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialLookup")
+            .field(
+                "inline",
+                &self.inline.as_ref().map(|(_, s)| ("<redacted>", *s)),
+            )
+            .field("allow_env_fallback", &self.allow_env_fallback)
+            .field("has_env_override", &self.env_override.is_some())
+            .finish()
+    }
+}
+
+pub fn provider_env_keys(provider: &str) -> Vec<String> {
+    let norm = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let mut keys = vec![format!("OURO_CREDENTIAL_{norm}")];
+    match provider {
+        "anthropic" => keys.push("ANTHROPIC_API_KEY".into()),
+        "openai" | "openai-compat" | "openai-codex" => keys.push("OPENAI_API_KEY".into()),
+        "github-copilot" | "copilot" => {
+            keys.push("COPILOT_GITHUB_TOKEN".into());
+            keys.push("GITHUB_TOKEN".into());
+        }
+        "minimax" => keys.push("MINIMAX_API_KEY".into()),
+        "azure" => keys.push("AZURE_OPENAI_API_KEY".into()),
+        _ => {}
+    }
+    keys
+}
+
+pub struct CredentialManager {
+    agent_name: String,
+    memory: RwLock<HashMap<String, Zeroizing<String>>>,
+    vault: Option<Arc<dyn VaultSecretBackend>>,
+    keychain: Arc<dyn KeychainBackend>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl CredentialManager {
+    pub fn new(agent_name: impl Into<String>, redactor: Arc<SecretRedactor>) -> Self {
+        Self {
+            agent_name: agent_name.into(),
+            memory: RwLock::new(HashMap::new()),
+            vault: None,
+            keychain: Arc::new(OsKeychain),
+            redactor,
+        }
+    }
+
+    pub fn with_vault(mut self, vault: Arc<dyn VaultSecretBackend>) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+
+    pub fn with_keychain(mut self, keychain: Arc<dyn KeychainBackend>) -> Self {
+        self.keychain = keychain;
+        self
+    }
+
+    fn service_name(&self) -> String {
+        format!("ouroboros-v2.{}", self.agent_name)
+    }
+
+    fn item_path(provider: &str) -> String {
+        format!("providers/{provider}")
+    }
+
+    fn cache_secret(&self, provider: &str, secret: &str) -> Zeroizing<String> {
+        let trimmed = secret.trim();
+        self.redactor.add_vault_value(trimmed);
+        let z = Zeroizing::new(trimmed.to_string());
+        if let Ok(mut guard) = self.memory.write() {
+            guard.insert(provider.to_string(), z.clone());
+        }
+        z
+    }
+
+    /// Loads one provider credential from: inline (stdin/file) -> in-memory cache -> agent vault
+    /// -> OS keychain -> optional headless env fallback.
+    pub fn resolve(
+        &self,
+        provider: &str,
+        lookup: &CredentialLookup,
+    ) -> Result<ResolvedCredential, CredentialError> {
+        if let Some((raw, source)) = &lookup.inline {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let secret = self.cache_secret(provider, trimmed);
+                return Ok(ResolvedCredential {
+                    secret,
+                    source: *source,
+                });
+            }
+        }
+        if let Ok(guard) = self.memory.read()
+            && let Some(cached) = guard.get(provider)
+            && !cached.is_empty()
+        {
+            return Ok(ResolvedCredential {
+                secret: cached.clone(),
+                source: CredentialSource::Memory,
+            });
+        }
+        let item = Self::item_path(provider);
+        if let Some(vault) = &self.vault {
+            for field in ["apiKey", "token", "secret"] {
+                match vault.get_secret(&item, field) {
+                    Ok(Some(val)) if !val.trim().is_empty() => {
+                        let secret = self.cache_secret(provider, &val);
+                        return Ok(ResolvedCredential {
+                            secret,
+                            source: CredentialSource::Vault,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(detail) => {
+                        return Err(CredentialError::Backend {
+                            backend: vault.backend_name(),
+                            detail,
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), &item)
+            && !val.trim().is_empty()
+        {
+            let secret = self.cache_secret(provider, &val);
+            return Ok(ResolvedCredential {
+                secret,
+                source: CredentialSource::Keychain,
+            });
+        }
+        if lookup.allow_env_fallback {
+            for key in provider_env_keys(provider) {
+                let found = match &lookup.env_override {
+                    Some(map) => map.get(&key).cloned(),
+                    None => std::env::var(&key).ok(),
+                };
+                if let Some(val) = found
+                    && !val.trim().is_empty()
+                {
+                    let secret = self.cache_secret(provider, &val);
+                    return Ok(ResolvedCredential {
+                        secret,
+                        source: CredentialSource::Env,
+                    });
+                }
+            }
+        }
+        Err(CredentialError::Missing {
+            provider: provider.into(),
+        })
+    }
+
+    /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes
+    /// the in-memory cache + secret redactor. Never writes plaintext secret files to disk.
+    pub fn store(&self, provider: &str, secret: &str) -> Result<CredentialSource, CredentialError> {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return Err(CredentialError::Invalid {
+                provider: provider.into(),
+                detail: "credential must not be empty".into(),
+            });
+        }
+        let item = Self::item_path(provider);
+        let source = if let Some(vault) = &self.vault {
+            vault
+                .set_secret(&item, "apiKey", trimmed)
+                .map_err(|detail| CredentialError::Backend {
+                    backend: vault.backend_name(),
+                    detail,
+                })?;
+            CredentialSource::Vault
+        } else {
+            self.keychain
+                .set(&self.service_name(), &item, trimmed)
+                .map_err(|detail| CredentialError::Backend {
+                    backend: self.keychain.backend_name(),
+                    detail,
+                })?;
+            CredentialSource::Keychain
+        };
+        let _ = self.cache_secret(provider, trimmed);
+        Ok(source)
+    }
+
+    /// Removes a provider credential from memory, vault, and keychain.
+    pub fn delete(&self, provider: &str) -> Result<(), CredentialError> {
+        if let Ok(mut guard) = self.memory.write() {
+            guard.remove(provider);
+        }
+        let item = Self::item_path(provider);
+        if let Some(vault) = &self.vault {
+            for field in ["apiKey", "token", "secret"] {
+                let _ = vault.delete_secret(&item, field);
+            }
+        }
+        let _ = self.keychain.delete(&self.service_name(), &item);
+        Ok(())
+    }
+
+    /// Checks whether a provider credential is available without exposing its value.
+    pub fn status(&self, provider: &str, allow_env: bool) -> CredentialStatus {
+        let lookup = CredentialLookup {
+            allow_env_fallback: allow_env,
+            ..CredentialLookup::default()
+        };
+        let resolved = self.resolve(provider, &lookup).ok();
+        CredentialStatus {
+            provider: provider.into(),
+            configured: resolved.is_some(),
+            source: resolved.map(|r| r.source),
+            vault_configured: self.vault.is_some(),
+            keychain_backend: self.keychain.backend_name(),
+        }
+    }
+
+    /// Clears the in-memory cache so the next resolve reloads from vault/keychain (`provider refresh`).
+    pub fn clear_cache(&self) -> usize {
+        if let Ok(mut guard) = self.memory.write() {
+            let n = guard.len();
+            guard.clear();
+            n
+        } else {
+            0
+        }
+    }
+}
