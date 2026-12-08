@@ -1045,61 +1045,59 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             };
         }
     };
-    let mut cmd = ProcessCommand::new(exe);
-    cmd.args(["up", "--foreground", "--bundle"])
-        .arg(&root)
-        .args(["--lane", lane.as_str()]);
+    let mut bg_args: Vec<String> = vec![
+        "up".into(),
+        "--foreground".into(),
+        "--bundle".into(),
+        root.to_string_lossy().into_owned(),
+        "--lane".into(),
+        lane.as_str().into(),
+    ];
     if let Some(addr) = flag(p, "addr") {
-        cmd.args(["--addr", addr]);
+        bg_args.push("--addr".into());
+        bg_args.push(addr.into());
     }
     if has(p, "synthetic") {
-        cmd.arg("--synthetic");
+        bg_args.push("--synthetic".into());
     }
     if has(p, "allow-env") {
-        cmd.arg("--allow-env");
+        bg_args.push("--allow-env".into());
     }
     if let Some(cf) = flag(p, "credential-file") {
-        cmd.args(["--credential-file", cf]);
+        bg_args.push("--credential-file".into());
+        bg_args.push(cf.into());
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let o = OutcomeBuilder::failed(
-                "up",
-                AxErrorShape {
-                    code: "spawn_failed".into(),
-                    exit: EXIT_ERROR,
-                    thing: "up".into(),
-                    problem: format!("failed to launch background daemon: {e}"),
-                    fix: Some(format!(
-                        "run `{TOOL_NAME} up --foreground --bundle {}`",
-                        root.display()
-                    )),
-                    actor: Some("agent-runnable".into()),
-                    valid: None,
-                    detail: None,
-                },
-            );
-            let text = o
-                .error
-                .as_ref()
-                .map(|s| error_line(TOOL_NAME, s))
-                .unwrap_or_default();
-            return ExecResult::Outcome {
-                outcome: Box::new(o),
-                text,
-            };
-        }
-    };
-    let child_pid = child.id();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let spawned = spawn_detached_daemon(&exe, &bg_args);
+    if let Err(e) = spawned {
+        let o = OutcomeBuilder::failed(
+            "up",
+            AxErrorShape {
+                code: "spawn_failed".into(),
+                exit: EXIT_ERROR,
+                thing: "up".into(),
+                problem: format!("failed to launch background daemon: {e}"),
+                fix: Some(format!(
+                    "run `{TOOL_NAME} up --foreground --bundle {}`",
+                    root.display()
+                )),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: None,
+            },
+        );
+        let text = o
+            .error
+            .as_ref()
+            .map(|s| error_line(TOOL_NAME, s))
+            .unwrap_or_default();
+        return ExecResult::Outcome {
+            outcome: Box::new(o),
+            text,
+        };
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Some((desc, _)) = live_client_for(&root)
-            && desc.pid == child_pid
-        {
+        if let Some((desc, _)) = live_client_for(&root) {
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.", desc.addr),
@@ -1147,7 +1145,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             code: "control_api_error".into(),
             exit: EXIT_ERROR,
             thing: "up".into(),
-            problem: "daemon did not report healthy on loopback within 5s".into(),
+            problem: "daemon did not report healthy on loopback within 15s".into(),
             fix: Some(format!(
                 "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
                 root.display()
@@ -1165,6 +1163,59 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     ExecResult::Outcome {
         outcome: Box::new(o),
         text,
+    }
+}
+
+/// Spawns the background daemon without leaking the caller's stdout/stderr pipes.
+///
+/// On Windows, `std::process::Command::spawn()` passes `bInheritHandles = TRUE` to
+/// `CreateProcessW`, which causes a long-lived child process to inherit piped stdout/stderr
+/// handles from callers like `Command::output()` and block EOF indefinitely. Launching via
+/// PowerShell `Start-Process` creates the daemon with `bInheritHandles = FALSE` and exits at once.
+fn spawn_detached_daemon(exe: &Path, args: &[String]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fn ps_quote(s: &str) -> String {
+            format!("'{}'", s.replace('\'', "''"))
+        }
+        let exe_q = ps_quote(&exe.to_string_lossy());
+        let arg_items: Vec<String> = args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') || a.contains('\t') {
+                    ps_quote(&format!("\"{}\"", a.replace('"', "\\\"")))
+                } else {
+                    ps_quote(a)
+                }
+            })
+            .collect();
+        let script = format!(
+            "Start-Process -WindowStyle Hidden -FilePath {exe_q} -ArgumentList @({})",
+            arg_items.join(", ")
+        );
+        let status = ProcessCommand::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "powershell Start-Process exited with {status}"
+            )))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ProcessCommand::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
     }
 }
 

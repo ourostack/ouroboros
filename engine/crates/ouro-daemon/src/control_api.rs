@@ -1066,6 +1066,9 @@ fn handle_websocket(
     }
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = reader
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(500)));
 
     let hello = json!({
         "type": "hello",

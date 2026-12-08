@@ -348,6 +348,24 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     let root = synthetic_bundle(dir.path());
     let b = root.to_str().unwrap();
     let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    struct DownGuard {
+        exe: &'static str,
+        bundle: String,
+    }
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(self.exe)
+                .args(["down", "--bundle", &self.bundle, "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _guard = DownGuard {
+        exe,
+        bundle: b.to_string(),
+    };
     let run_bin = |args: &[&str]| {
         Command::new(exe)
             .args(args)
