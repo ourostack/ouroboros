@@ -42,7 +42,10 @@ fn run_connection(server: &Arc<McpServer>, mut next: impl FnMut() -> Next, send:
                 Value::Null,
                 &RpcError::new(PARSE_ERROR, "parse error"),
             )),
-            Next::Message(msg) if is_request(&msg) => {
+            // `initialize` runs inline so requests pipelined behind it see an initialized session.
+            Next::Message(msg)
+                if is_request(&msg) && msg.get("method") != Some(&Value::from("initialize")) =>
+            {
                 if let Some(id) = msg.get("id") {
                     conn.begin(id);
                 }
