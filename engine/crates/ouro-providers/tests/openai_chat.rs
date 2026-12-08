@@ -1,0 +1,288 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use ouro_core::exec::{ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage};
+use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
+use ouro_providers::{
+    AzureConfig, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+const STREAM: &str = include_str!("fixtures/chat_text_tool_calls.sse");
+
+fn provider(t: &Arc<FakeTransport>) -> OpenAiCompatibleProvider {
+    OpenAiCompatibleProvider::new(
+        OpenAiCompatConfig::generic("compat", "https://compat.test/v1", "test-key"),
+        t.clone(),
+    )
+}
+
+#[test]
+fn assembles_text_and_parallel_tool_calls_across_chunks() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM).chunked(23));
+    let ev = events(&provider(&t), &req("m"));
+    assert_eq!(text_of(&ev), "Checking both.");
+    assert_eq!(
+        ev[2..],
+        [
+            ModelEvent::Block(ContentBlock::tool_use(
+                "call_a",
+                "read_file",
+                json!({"path":"a.txt"})
+            )),
+            ModelEvent::Block(ContentBlock::tool_use("call_b", "list_dir", json!({}))),
+            ModelEvent::Usage(Usage {
+                input_tokens: 100,
+                output_tokens: 30,
+                cache_read_tokens: 20,
+                cache_write_tokens: 0,
+            }),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    );
+}
+
+#[test]
+fn finish_reason_length_is_max_tokens_not_error() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+data: [DONE]\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    let ev = events(&provider(&t), &req("m"));
+    assert_eq!(text_of(&ev), "partial");
+    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+}
+
+#[test]
+fn truncated_tool_call_under_length_is_dropped_but_complete_ones_kept() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
+{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"ok\",\"arguments\":\"{}\"}},\
+{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"cut\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+data: [DONE]\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    let ev = events(&provider(&t), &req("m"));
+    let calls: Vec<_> = ev
+        .iter()
+        .filter(|e| matches!(e, ModelEvent::Block(_)))
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+}
+
+#[test]
+fn malformed_tool_arguments_without_truncation_are_invalid() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"t\",\"arguments\":\"{bad\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    assert!(matches!(
+        fail(&provider(&t), &req("m")),
+        ModelError::Invalid(_)
+    ));
+}
+
+#[test]
+fn stream_closing_without_finish_is_unavailable_and_done_not_required() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+    ));
+    assert!(fail(&provider(&t), &req("m")).is_outage());
+
+    // A server that closes after finish_reason without `[DONE]` still completes.
+    t.push(FakeResponse::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+    ));
+    let ev = events(&provider(&t), &req("m"));
+    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::EndTurn)));
+}
+
+#[test]
+fn in_stream_error_object_maps() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(
+        "data: {\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n",
+    ));
+    assert!(fail(&provider(&t), &req("m")).is_outage());
+}
+
+#[test]
+fn request_body_streams_with_more_than_eight_tools() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("m");
+    r.system = vec![SystemBlock::cached("sys a"), SystemBlock::plain("sys b")];
+    r.tools = (0..15)
+        .map(|i| ToolDescriptor::new(format!("t{i}"), "d", json!({"type":"object"})).deferred())
+        .collect();
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(b["stream"], json!(true));
+    assert_eq!(b["stream_options"], json!({"include_usage": true}));
+    assert_eq!(b["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(b["tools"][0]["function"]["name"], "t0");
+    assert_eq!(
+        b["messages"][0],
+        json!({"role":"system","content":"sys a\n\nsys b"})
+    );
+    assert_eq!(b["max_tokens"], json!(4096));
+    assert!(b.get("reasoning_effort").is_none());
+    let req0 = t.last_request().unwrap();
+    assert_eq!(req0.url, "https://compat.test/v1/chat/completions");
+    assert_eq!(req0.header("authorization"), Some("Bearer test-key"));
+}
+
+#[test]
+fn history_with_tool_calls_and_results_serializes_for_chat() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("m");
+    r.messages = vec![
+        Message::user_text("go"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "x".into(),
+                signature: Some("s".into()),
+            },
+            ContentBlock::text("calling"),
+            ContentBlock::tool_use("c1", "f", json!({"a":1})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("c1", "result", false),
+            ContentBlock::text("and also"),
+        ]),
+    ];
+    events(&provider(&t), &r);
+    let m = &body(&t, 0)["messages"];
+    assert_eq!(
+        m[1],
+        json!({"role":"assistant","content":"calling","tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]})
+    );
+    assert_eq!(
+        m[2],
+        json!({"role":"tool","tool_call_id":"c1","content":"result"})
+    );
+    assert_eq!(m[3], json!({"role":"user","content":"and also"}));
+    assert!(!m.to_string().contains("thinking"));
+}
+
+#[test]
+fn reasoning_effort_only_when_configured() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("o3");
+    r.thinking = Some(ThinkingConfig {
+        adaptive: false,
+        budget_tokens: Some(30_000),
+    });
+    events(&provider(&t), &r);
+    assert!(body(&t, 0).get("reasoning_effort").is_none());
+    let openai = OpenAiCompatibleProvider::new(OpenAiCompatConfig::openai("test-key"), t.clone());
+    events(&openai, &r);
+    let b = body(&t, 1);
+    assert_eq!(b["reasoning_effort"], "high");
+    assert!(b.get("max_tokens").is_none());
+    assert_eq!(b["max_completion_tokens"], json!(4096));
+}
+
+#[test]
+fn azure_uses_deployment_path_api_version_and_api_key_header() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let azure = OpenAiCompatibleProvider::azure(
+        &AzureConfig {
+            endpoint: "https://res.openai.azure.test".into(),
+            deployment: "my-gpt".into(),
+            api_version: "2024-10-21".into(),
+            api_key: "test-key".into(),
+        },
+        t.clone(),
+    );
+    events(&azure, &req("gpt-4o"));
+    let r = t.last_request().unwrap();
+    assert_eq!(
+        r.url,
+        "https://res.openai.azure.test/openai/deployments/my-gpt/chat/completions?api-version=2024-10-21"
+    );
+    assert_eq!(r.header("api-key"), Some("test-key"));
+    assert!(r.header("authorization").is_none());
+}
+
+#[test]
+fn minimax_config_streams_with_configurable_base_url() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    t.push(FakeResponse::sse(STREAM));
+    let mm =
+        OpenAiCompatibleProvider::new(OpenAiCompatConfig::minimax("test-key", None), t.clone());
+    let custom = OpenAiCompatibleProvider::new(
+        OpenAiCompatConfig::minimax("test-key", Some("https://mm.internal.test/v1")),
+        t.clone(),
+    );
+    assert_eq!(mm.name(), "minimax");
+    events(&mm, &req("MiniMax-M2"));
+    events(&custom, &req("MiniMax-M2"));
+    assert!(t.requests()[0].url.ends_with("/v1/chat/completions"));
+    assert_eq!(
+        t.requests()[1].url,
+        "https://mm.internal.test/v1/chat/completions"
+    );
+}
+
+#[test]
+fn reasoning_content_surfaces_as_thinking_delta() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+    ));
+    let ev = events(&provider(&t), &req("m"));
+    assert_eq!(ev[0], ModelEvent::ThinkingDelta("hmm".into()));
+}
+
+#[test]
+fn http_status_mapping_through_adapter() {
+    let cases: [(u16, serde_json::Value); 5] = [
+        (401, json!({"error":{"message":"bad key"}})),
+        (
+            429,
+            json!({"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}),
+        ),
+        (429, json!({"error":{"message":"slow"}})),
+        (503, json!({})),
+        (
+            400,
+            json!({"error":{"code":"context_length_exceeded","message":"too long"}}),
+        ),
+    ];
+    let mut kinds = Vec::new();
+    for (status, body) in cases {
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::json(status, &body).with_header("retry-after", "2"));
+        kinds.push(match fail(&provider(&t), &req("m")) {
+            ModelError::Invalid(_) => "invalid",
+            ModelError::QuotaExhausted(_) => "quota",
+            ModelError::RateLimited {
+                retry_after_ms: Some(2000),
+            } => "rate",
+            ModelError::Unavailable(_) => "unavailable",
+            ModelError::ContextOverflow(_) => "overflow",
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(
+        kinds,
+        ["invalid", "quota", "rate", "unavailable", "overflow"]
+    );
+}

@@ -1,0 +1,761 @@
+//! Inbound journal, bounded turn attempts, and the side-effect (`attempted` -> receipt) journal.
+//!
+//! Exactly-once delivery across a crash is impossible, so this promises at-least-once with
+//! detection: an `attempted` record without a receipt is never blindly retried.
+
+use crate::error::{ArcError, Result};
+use crate::store::{ArcStore, Tx};
+use crate::util::{day_from_ms, from_i64, to_i64};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStatus {
+    Pending,
+    Running,
+    Completed,
+    Abandoned,
+}
+
+impl TurnStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnStatus::Pending => "pending",
+            TurnStatus::Running => "running",
+            TurnStatus::Completed => "completed",
+            TurnStatus::Abandoned => "abandoned",
+        }
+    }
+
+    fn parse(s: &str, key: &str) -> Result<Self> {
+        Ok(match s {
+            "pending" => TurnStatus::Pending,
+            "running" => TurnStatus::Running,
+            "completed" => TurnStatus::Completed,
+            "abandoned" => TurnStatus::Abandoned,
+            other => {
+                return Err(corrupt(
+                    "turn_attempts",
+                    key,
+                    format!("unknown status `{other}`"),
+                ));
+            }
+        })
+    }
+}
+
+fn corrupt(table: &str, id: &str, detail: String) -> ArcError {
+    ArcError::CorruptRow {
+        table: table.into(),
+        id: id.into(),
+        detail,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InboundEvent<'a> {
+    pub transport: &'a str,
+    /// Transport idempotency key; include the transport in it (for example `teams:<message id>`).
+    pub idempotency_key: &'a str,
+    pub payload: &'a Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundOutcome {
+    Fresh { seq: u64 },
+    Duplicate { turn_status: TurnStatus },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnStart {
+    Started { attempt: u32 },
+    AlreadyRunning,
+    AlreadyCompleted,
+    Exhausted { attempts: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayTurn {
+    pub inbound_key: String,
+    pub transport: String,
+    pub payload: Value,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TurnRecovery {
+    /// Incomplete turns still under the attempt bound, in arrival order.
+    pub replay: Vec<ReplayTurn>,
+    /// Turns that hit the bound; they stay `abandoned` and visible, never silently dropped.
+    pub abandoned: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnAttempt {
+    pub inbound_key: String,
+    pub status: TurnStatus,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideEffectStatus {
+    Attempted,
+    Receipt,
+    Unknown,
+    /// Reconciliation or the operator confirmed the effect did not happen; re-attempt is safe.
+    Cleared,
+}
+
+impl SideEffectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SideEffectStatus::Attempted => "attempted",
+            SideEffectStatus::Receipt => "receipt",
+            SideEffectStatus::Unknown => "unknown",
+            SideEffectStatus::Cleared => "cleared",
+        }
+    }
+
+    fn parse(s: &str, key: &str) -> Result<Self> {
+        Ok(match s {
+            "attempted" => SideEffectStatus::Attempted,
+            "receipt" => SideEffectStatus::Receipt,
+            "unknown" => SideEffectStatus::Unknown,
+            "cleared" => SideEffectStatus::Cleared,
+            other => {
+                return Err(corrupt(
+                    "side_effect_journal",
+                    key,
+                    format!("unknown status `{other}`"),
+                ));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SideEffectAttempt<'a> {
+    pub idempotency_key: &'a str,
+    pub action: &'a str,
+    pub digest: &'a str,
+    /// The target deduplicates on the idempotency key, so a retry with the same key is safe.
+    pub supports_idempotency: bool,
+    /// A read path exists to check whether the effect landed.
+    pub can_reconcile: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideEffectRecord {
+    pub idempotency_key: String,
+    pub action: String,
+    pub digest: String,
+    pub supports_idempotency: bool,
+    pub can_reconcile: bool,
+    pub status: SideEffectStatus,
+    pub attempts: u32,
+    pub receipt: Option<Value>,
+    pub attempted_at_ms: u64,
+    pub resolved_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttemptOutcome {
+    /// Journaled and committed; the caller may now perform the external write.
+    Started { attempt: u32 },
+    /// A record already exists for this key; do not write without recovery/reconcile.
+    Existing(SideEffectRecord),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Target deduplicates on the key: retry with the identical key (call `retry_with_same_key`).
+    RetrySameKey,
+    /// Check the target for the effect, then call `reconcile`.
+    NeedsReconcile,
+    /// No idempotency and no read path: marked `unknown`, ask the operator before any resend.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideEffectRecovery {
+    pub idempotency_key: String,
+    pub action: String,
+    pub digest: String,
+    pub decision: RecoveryDecision,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReconcileResult {
+    Found(Value),
+    NotFound,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperatorResolution {
+    Delivered(Value),
+    NotDelivered,
+}
+
+fn side_effect_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SideEffectRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+    ))
+}
+
+const SE_COLS: &str = "action, digest, supports_idempotency, can_reconcile, status, attempts, \
+                       receipt, attempted_at_ms, resolved_at_ms";
+
+fn load_side_effect(tx: &Tx<'_>, key: &str) -> Result<Option<SideEffectRecord>> {
+    let raw = tx
+        .conn()
+        .query_row(
+            &format!("SELECT {SE_COLS} FROM side_effect_journal WHERE idempotency_key = ?1"),
+            params![key],
+            side_effect_row,
+        )
+        .optional()?;
+    raw.map(|row| build_side_effect(key, row)).transpose()
+}
+
+type SideEffectRow = (
+    String,
+    String,
+    bool,
+    bool,
+    String,
+    i64,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+fn build_side_effect(key: &str, row: SideEffectRow) -> Result<SideEffectRecord> {
+    let t = "side_effect_journal";
+    let (action, digest, supports, reconcile, status, attempts, receipt, at, resolved) = row;
+    Ok(SideEffectRecord {
+        idempotency_key: key.to_string(),
+        action,
+        digest,
+        supports_idempotency: supports,
+        can_reconcile: reconcile,
+        status: SideEffectStatus::parse(&status, key)?,
+        attempts: u32::try_from(from_i64(attempts, t, key, "attempts")?)
+            .map_err(|_| corrupt(t, key, "attempts out of range".into()))?,
+        receipt: receipt
+            .map(|s| serde_json::from_str(&s).map_err(|e| corrupt(t, key, e.to_string())))
+            .transpose()?,
+        attempted_at_ms: from_i64(at, t, key, "attempted_at_ms")?,
+        resolved_at_ms: resolved
+            .map(|v| from_i64(v, t, key, "resolved_at_ms"))
+            .transpose()?,
+    })
+}
+
+fn flight(tx: &Tx<'_>, now_ms: u64, name: &str, rec: &SideEffectRecord) -> Result<()> {
+    tx.append_flight_event(
+        &day_from_ms(now_ms),
+        &json!({
+            "event": name,
+            "idempotency_key": rec.idempotency_key,
+            "action": rec.action,
+            "digest": rec.digest,
+            "attempts": rec.attempts,
+            "at_ms": now_ms,
+        }),
+    )?;
+    Ok(())
+}
+
+fn set_side_effect(
+    tx: &Tx<'_>,
+    key: &str,
+    status: SideEffectStatus,
+    receipt: Option<&Value>,
+    now_ms: u64,
+) -> Result<()> {
+    tx.conn().execute(
+        "UPDATE side_effect_journal SET status = ?1, receipt = COALESCE(?2, receipt), \
+         resolved_at_ms = ?3, generation = generation + 1 WHERE idempotency_key = ?4",
+        params![
+            status.as_str(),
+            receipt.map(serde_json::to_string).transpose()?,
+            to_i64(now_ms, "now_ms")?,
+            key
+        ],
+    )?;
+    Ok(())
+}
+
+fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
+    load_side_effect(tx, key)?.ok_or_else(|| ArcError::NotFound {
+        kind: "side_effect_journal".into(),
+        id: key.into(),
+    })
+}
+
+fn not_allowed(key: &str, rec: &SideEffectRecord, wanted: &str) -> ArcError {
+    ArcError::Invalid {
+        what: "side-effect transition",
+        detail: format!("`{key}` is `{}`; {wanted}", rec.status.as_str()),
+    }
+}
+
+impl ArcStore {
+    /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
+    /// is a `Duplicate` and must not run a second turn.
+    pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {
+        self.transaction(|tx| {
+            let c = tx.conn();
+            let inserted = c.execute(
+                "INSERT OR IGNORE INTO inbound_journal (idempotency_key, transport, payload, received_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    ev.idempotency_key,
+                    ev.transport,
+                    serde_json::to_string(ev.payload)?,
+                    to_i64(now_ms, "now_ms")?
+                ],
+            )?;
+            if inserted == 1 {
+                let seq: i64 = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO turn_attempts (inbound_key, attempts, status, generation) \
+                     VALUES (?1, 0, 'pending', 1)",
+                    params![ev.idempotency_key],
+                )?;
+                return Ok(InboundOutcome::Fresh {
+                    seq: from_i64(seq, "inbound_journal", ev.idempotency_key, "seq")?,
+                });
+            }
+            let status: String = c.query_row(
+                "SELECT status FROM turn_attempts WHERE inbound_key = ?1",
+                params![ev.idempotency_key],
+                |r| r.get(0),
+            )?;
+            Ok(InboundOutcome::Duplicate {
+                turn_status: TurnStatus::parse(&status, ev.idempotency_key)?,
+            })
+        })
+    }
+
+    pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
+        self.transaction(|tx| load_turn(tx, inbound_key))
+    }
+
+    /// Starts an attempt, enforcing the bound: at `max_attempts` the turn is abandoned instead.
+    pub fn begin_turn(
+        &self,
+        inbound_key: &str,
+        max_attempts: u32,
+        now_ms: u64,
+    ) -> Result<TurnStart> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: inbound_key.into(),
+            })?;
+            match turn.status {
+                TurnStatus::Completed => Ok(TurnStart::AlreadyCompleted),
+                TurnStatus::Running => Ok(TurnStart::AlreadyRunning),
+                TurnStatus::Abandoned => Ok(TurnStart::Exhausted {
+                    attempts: turn.attempts,
+                }),
+                TurnStatus::Pending if turn.attempts >= max_attempts => {
+                    set_turn(
+                        tx,
+                        inbound_key,
+                        TurnStatus::Abandoned,
+                        turn.attempts,
+                        None,
+                        None,
+                    )?;
+                    Ok(TurnStart::Exhausted {
+                        attempts: turn.attempts,
+                    })
+                }
+                TurnStatus::Pending => {
+                    let attempt = turn.attempts + 1;
+                    set_turn(
+                        tx,
+                        inbound_key,
+                        TurnStatus::Running,
+                        attempt,
+                        Some(now_ms),
+                        None,
+                    )?;
+                    Ok(TurnStart::Started { attempt })
+                }
+            }
+        })
+    }
+
+    pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: inbound_key.into(),
+            })?;
+            if turn.status != TurnStatus::Running {
+                return Err(ArcError::Invalid {
+                    what: "turn transition",
+                    detail: format!("`{inbound_key}` is `{}`, not running", turn.status.as_str()),
+                });
+            }
+            set_turn(
+                tx,
+                inbound_key,
+                TurnStatus::Completed,
+                turn.attempts,
+                None,
+                None,
+            )
+        })
+    }
+
+    /// Records a failed attempt: back to `pending` under the bound, `abandoned` at it.
+    pub fn fail_turn(
+        &self,
+        inbound_key: &str,
+        error: &str,
+        max_attempts: u32,
+    ) -> Result<TurnStatus> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: inbound_key.into(),
+            })?;
+            let next = if turn.attempts >= max_attempts {
+                TurnStatus::Abandoned
+            } else {
+                TurnStatus::Pending
+            };
+            set_turn(tx, inbound_key, next, turn.attempts, None, Some(error))?;
+            Ok(next)
+        })
+    }
+
+    /// Startup recovery: every `pending`/`running` turn is incomplete. Under the bound it is
+    /// returned for replay (reset to `pending`); at the bound it is marked `abandoned`.
+    pub fn recover_incomplete(&self, max_attempts: u32) -> Result<TurnRecovery> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, t.attempts, i.transport, i.payload \
+                 FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.status IN ('pending','running') ORDER BY i.seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut out = TurnRecovery::default();
+            for (key, attempts, transport, payload) in rows {
+                let attempts =
+                    u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
+                        |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
+                    )?;
+                if attempts >= max_attempts {
+                    set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
+                    out.abandoned.push(key);
+                } else {
+                    set_turn(tx, &key, TurnStatus::Pending, attempts, None, None)?;
+                    let payload = serde_json::from_str(&payload)
+                        .map_err(|e| corrupt("inbound_journal", &key, e.to_string()))?;
+                    out.replay.push(ReplayTurn {
+                        inbound_key: key,
+                        transport,
+                        payload,
+                        attempts,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Journals `attempted` and commits it durably *before* the external write.
+    pub fn begin_side_effect(
+        &self,
+        a: &SideEffectAttempt<'_>,
+        now_ms: u64,
+    ) -> Result<AttemptOutcome> {
+        self.transaction(|tx| {
+            match load_side_effect(tx, a.idempotency_key)? {
+                None => {
+                    tx.conn().execute(
+                        "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+                         supports_idempotency, can_reconcile, status, attempts, attempted_at_ms, generation) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'attempted', 1, ?6, 1)",
+                        params![
+                            a.idempotency_key,
+                            a.action,
+                            a.digest,
+                            a.supports_idempotency,
+                            a.can_reconcile,
+                            to_i64(now_ms, "now_ms")?
+                        ],
+                    )?;
+                    let rec = require_side_effect(tx, a.idempotency_key)?;
+                    flight(tx, now_ms, "side_effect.attempted", &rec)?;
+                    Ok(AttemptOutcome::Started { attempt: 1 })
+                }
+                Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
+                    key: a.idempotency_key.into(),
+                }),
+                Some(rec) if rec.status == SideEffectStatus::Cleared => {
+                    let attempt = rec.attempts + 1;
+                    tx.conn().execute(
+                        "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
+                         attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \
+                         WHERE idempotency_key = ?3",
+                        params![attempt, to_i64(now_ms, "now_ms")?, a.idempotency_key],
+                    )?;
+                    let rec = require_side_effect(tx, a.idempotency_key)?;
+                    flight(tx, now_ms, "side_effect.attempted", &rec)?;
+                    Ok(AttemptOutcome::Started { attempt })
+                }
+                Some(rec) => Ok(AttemptOutcome::Existing(rec)),
+            }
+        })
+    }
+
+    /// Re-attempts a record left `attempted` using the identical key. Only targets that
+    /// deduplicate on the key qualify.
+    pub fn retry_with_same_key(&self, key: &str, now_ms: u64) -> Result<u32> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Attempted || !rec.supports_idempotency {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "same-key retry needs an `attempted` record on an idempotent target",
+                ));
+            }
+            let attempt = rec.attempts + 1;
+            tx.conn().execute(
+                "UPDATE side_effect_journal SET attempts = ?1, attempted_at_ms = ?2, \
+                 generation = generation + 1 WHERE idempotency_key = ?3",
+                params![attempt, to_i64(now_ms, "now_ms")?, key],
+            )?;
+            let rec = require_side_effect(tx, key)?;
+            flight(tx, now_ms, "side_effect.attempted", &rec)?;
+            Ok(attempt)
+        })
+    }
+
+    /// Journals the receipt after the write. Idempotent once a receipt exists.
+    pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            match rec.status {
+                SideEffectStatus::Receipt => Ok(()),
+                SideEffectStatus::Attempted | SideEffectStatus::Unknown => {
+                    set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+                    flight(
+                        tx,
+                        now_ms,
+                        "side_effect.receipt",
+                        &require_side_effect(tx, key)?,
+                    )
+                }
+                SideEffectStatus::Cleared => Err(not_allowed(
+                    key,
+                    &rec,
+                    "re-attempt before recording a receipt",
+                )),
+            }
+        })
+    }
+
+    /// Crash recovery over every `attempted` record that lacks a receipt. Never retries by
+    /// itself: it returns what is safe, and parks the rest as `unknown`.
+    pub fn recover_side_effects(&self, now_ms: u64) -> Result<Vec<SideEffectRecovery>> {
+        self.transaction(|tx| {
+            let keys: Vec<String> = {
+                let mut stmt = tx.conn().prepare(
+                    "SELECT idempotency_key FROM side_effect_journal WHERE status = 'attempted' \
+                     ORDER BY attempted_at_ms, idempotency_key",
+                )?;
+                stmt.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::new();
+            for key in keys {
+                let rec = require_side_effect(tx, &key)?;
+                let decision = if rec.supports_idempotency {
+                    RecoveryDecision::RetrySameKey
+                } else if rec.can_reconcile {
+                    RecoveryDecision::NeedsReconcile
+                } else {
+                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
+                    flight(
+                        tx,
+                        now_ms,
+                        "side_effect.unknown",
+                        &require_side_effect(tx, &key)?,
+                    )?;
+                    RecoveryDecision::Unknown
+                };
+                out.push(SideEffectRecovery {
+                    idempotency_key: key,
+                    action: rec.action,
+                    digest: rec.digest,
+                    decision,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Applies the outcome of checking the target for the effect.
+    pub fn reconcile(
+        &self,
+        key: &str,
+        result: ReconcileResult,
+        now_ms: u64,
+    ) -> Result<SideEffectStatus> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Attempted || !rec.can_reconcile {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "reconcile needs an `attempted` record with a read path",
+                ));
+            }
+            let (status, name, receipt) = match &result {
+                ReconcileResult::Found(r) => {
+                    (SideEffectStatus::Receipt, "side_effect.receipt", Some(r))
+                }
+                ReconcileResult::NotFound => {
+                    (SideEffectStatus::Cleared, "side_effect.cleared", None)
+                }
+                ReconcileResult::Inconclusive => {
+                    (SideEffectStatus::Unknown, "side_effect.unknown", None)
+                }
+            };
+            set_side_effect(tx, key, status, receipt, now_ms)?;
+            flight(tx, now_ms, name, &require_side_effect(tx, key)?)?;
+            Ok(status)
+        })
+    }
+
+    /// The operator (or approving friend) settles an `unknown` record.
+    pub fn resolve_unknown(
+        &self,
+        key: &str,
+        resolution: OperatorResolution,
+        now_ms: u64,
+    ) -> Result<SideEffectStatus> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Unknown {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "only `unknown` records need operator resolution",
+                ));
+            }
+            let (status, name, receipt) = match &resolution {
+                OperatorResolution::Delivered(r) => {
+                    (SideEffectStatus::Receipt, "side_effect.receipt", Some(r))
+                }
+                OperatorResolution::NotDelivered => {
+                    (SideEffectStatus::Cleared, "side_effect.cleared", None)
+                }
+            };
+            set_side_effect(tx, key, status, receipt, now_ms)?;
+            flight(tx, now_ms, name, &require_side_effect(tx, key)?)?;
+            Ok(status)
+        })
+    }
+
+    pub fn get_side_effect(&self, key: &str) -> Result<Option<SideEffectRecord>> {
+        self.transaction(|tx| load_side_effect(tx, key))
+    }
+
+    pub fn list_side_effects(
+        &self,
+        status: Option<SideEffectStatus>,
+    ) -> Result<Vec<SideEffectRecord>> {
+        self.transaction(|tx| {
+            let keys: Vec<String> = {
+                let mut stmt = tx.conn().prepare(
+                    "SELECT idempotency_key FROM side_effect_journal \
+                     WHERE (?1 IS NULL OR status = ?1) ORDER BY attempted_at_ms, idempotency_key",
+                )?;
+                stmt.query_map(params![status.map(SideEffectStatus::as_str)], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            keys.iter().map(|k| require_side_effect(tx, k)).collect()
+        })
+    }
+}
+
+fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
+    let raw = tx
+        .conn()
+        .query_row(
+            "SELECT attempts, status, last_error FROM turn_attempts WHERE inbound_key = ?1",
+            params![key],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    raw.map(|(attempts, status, last_error)| {
+        Ok(TurnAttempt {
+            inbound_key: key.to_string(),
+            status: TurnStatus::parse(&status, key)?,
+            attempts: u32::try_from(from_i64(attempts, "turn_attempts", key, "attempts")?)
+                .map_err(|_| corrupt("turn_attempts", key, "attempts out of range".into()))?,
+            last_error,
+        })
+    })
+    .transpose()
+}
+
+fn set_turn(
+    tx: &Tx<'_>,
+    key: &str,
+    status: TurnStatus,
+    attempts: u32,
+    started_ms: Option<u64>,
+    error: Option<&str>,
+) -> Result<()> {
+    tx.conn().execute(
+        "UPDATE turn_attempts SET status = ?1, attempts = ?2, \
+         last_started_ms = COALESCE(?3, last_started_ms), last_error = COALESCE(?4, last_error), \
+         generation = generation + 1 WHERE inbound_key = ?5",
+        params![
+            status.as_str(),
+            attempts,
+            started_ms.map(|v| to_i64(v, "now_ms")).transpose()?,
+            error,
+            key
+        ],
+    )?;
+    Ok(())
+}

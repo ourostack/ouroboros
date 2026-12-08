@@ -1,0 +1,505 @@
+//! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
+
+use crate::transport::{HttpRequest, HttpTransport};
+use crate::wire::send_checked;
+use ouro_core::exec::{Clock, ModelError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const DEFAULT_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+/// After a failed fetch, wait this long before asking again (so a dead endpoint is not hammered).
+pub const FAILURE_BACKOFF_MS: u64 = 60 * 1000;
+const MAX_MODELS: usize = 4096;
+const BODY_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointFamily {
+    ChatCompletions,
+    Responses,
+    Messages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldSource {
+    Discovered,
+    StaticFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Field<T> {
+    pub value: T,
+    pub source: FieldSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_window: Field<u32>,
+    pub max_output_tokens: Field<u32>,
+    pub vision: Field<bool>,
+    pub reasoning_effort: Field<bool>,
+    pub tool_calling: Field<bool>,
+    pub endpoint: Field<EndpointFamily>,
+}
+
+impl ModelInfo {
+    /// Names of the fields currently served from the static table (for `provider status`).
+    pub fn fallback_fields(&self) -> Vec<&'static str> {
+        let flags = [
+            ("context_window", self.context_window.source),
+            ("max_output_tokens", self.max_output_tokens.source),
+            ("vision", self.vision.source),
+            ("reasoning_effort", self.reasoning_effort.source),
+            ("tool_calling", self.tool_calling.source),
+            ("endpoint", self.endpoint.source),
+        ];
+        flags
+            .into_iter()
+            .filter(|(_, s)| *s == FieldSource::StaticFallback)
+            .map(|(n, _)| n)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticModel {
+    pub prefix: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub vision: bool,
+    pub reasoning_effort: bool,
+    pub tool_calling: bool,
+    pub endpoint: Option<EndpointFamily>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticTable {
+    pub default: StaticModel,
+    pub models: Vec<StaticModel>,
+}
+
+const STATIC_JSON: &str = include_str!("static_models.json");
+
+pub fn static_table() -> &'static StaticTable {
+    static TABLE: OnceLock<StaticTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(STATIC_JSON).unwrap_or_else(|_| StaticTable {
+            default: StaticModel {
+                prefix: String::new(),
+                context_window: 128_000,
+                max_output_tokens: 4096,
+                vision: false,
+                reasoning_effort: false,
+                tool_calling: true,
+                endpoint: None,
+            },
+            models: Vec::new(),
+        })
+    })
+}
+
+/// Longest-prefix match on the lowercased id (a `vendor/` prefix is ignored).
+pub fn static_lookup(model: &str) -> &'static StaticModel {
+    let id = model.to_ascii_lowercase();
+    let id = id.rsplit('/').next().unwrap_or(&id);
+    let table = static_table();
+    table
+        .models
+        .iter()
+        .filter(|m| id.starts_with(&m.prefix))
+        .max_by_key(|m| m.prefix.len())
+        .unwrap_or(&table.default)
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveryConfig {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Discovered {
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+    vision: Option<bool>,
+    reasoning_effort: Option<bool>,
+    tool_calling: Option<bool>,
+    endpoint: Option<EndpointFamily>,
+}
+
+fn first_u32(item: &Value, pointers: &[&str]) -> Option<u32> {
+    pointers.iter().find_map(|p| {
+        item.pointer(p)
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .and_then(|n| u32::try_from(n).ok())
+    })
+}
+
+fn flag(item: &Value, pointer: &str) -> Option<bool> {
+    match item.pointer(pointer)? {
+        Value::Bool(b) => Some(*b),
+        Value::Array(a) => Some(!a.is_empty()),
+        _ => None,
+    }
+}
+
+fn first_flag(item: &Value, pointers: &[&str]) -> Option<bool> {
+    pointers.iter().find_map(|p| flag(item, p))
+}
+
+fn array_has(item: &Value, pointer: &str, needle: &str) -> Option<bool> {
+    let a = item.pointer(pointer)?.as_array()?;
+    Some(a.iter().any(|v| v.as_str() == Some(needle)))
+}
+
+fn endpoint_of(path: &str) -> Option<EndpointFamily> {
+    let p = path.trim_end_matches('/');
+    if p.ends_with("/chat/completions") {
+        Some(EndpointFamily::ChatCompletions)
+    } else if p.ends_with("/responses") {
+        Some(EndpointFamily::Responses)
+    } else if p.ends_with("/messages") {
+        Some(EndpointFamily::Messages)
+    } else {
+        None
+    }
+}
+
+fn parse_model(item: &Value, preference: &[EndpointFamily]) -> Discovered {
+    let endpoint = item
+        .get("supported_endpoints")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter_map(endpoint_of)
+                .collect::<Vec<_>>()
+        })
+        .and_then(|supported| preference.iter().copied().find(|p| supported.contains(p)));
+    let vision = first_flag(
+        item,
+        &[
+            "/capabilities/supports/vision",
+            "/capabilities/vision",
+            "/capabilities/image_input/supported",
+            "/supports_vision",
+        ],
+    )
+    .or_else(|| array_has(item, "/architecture/input_modalities", "image"))
+    .or_else(|| {
+        item.pointer("/capabilities/limits/vision")
+            .map(|v| v.is_object())
+    });
+    Discovered {
+        context_window: first_u32(
+            item,
+            &[
+                "/capabilities/limits/max_context_window_tokens",
+                "/context_window",
+                "/context_length",
+                "/max_input_tokens",
+                "/top_provider/context_length",
+            ],
+        ),
+        max_output_tokens: first_u32(
+            item,
+            &[
+                "/capabilities/limits/max_output_tokens",
+                "/max_output_tokens",
+                "/max_completion_tokens",
+                "/max_tokens",
+                "/top_provider/max_completion_tokens",
+            ],
+        ),
+        vision,
+        reasoning_effort: first_flag(
+            item,
+            &[
+                "/capabilities/supports/reasoning_effort",
+                "/capabilities/thinking/supported",
+                "/supports_reasoning",
+            ],
+        )
+        .or_else(|| array_has(item, "/supported_parameters", "reasoning")),
+        tool_calling: first_flag(
+            item,
+            &[
+                "/capabilities/supports/tool_calls",
+                "/supports_function_calling",
+                "/supports_tools",
+            ],
+        )
+        .or_else(|| array_has(item, "/supported_parameters", "tools")),
+        endpoint,
+    }
+}
+
+fn parse_listing(body: &Value, preference: &[EndpointFamily]) -> HashMap<String, Discovered> {
+    let items = body
+        .get("data")
+        .or_else(|| body.get("models"))
+        .unwrap_or(body)
+        .as_array();
+    let mut out = HashMap::new();
+    for item in items.into_iter().flatten().take(MAX_MODELS) {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            out.insert(id.to_string(), parse_model(item, preference));
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct State {
+    models: HashMap<String, Discovered>,
+    fetched_at: Option<u64>,
+    last_failure: Option<(u64, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CatalogStatus {
+    pub provider: String,
+    pub has_discovery: bool,
+    pub discovered_models: usize,
+    pub fetched_at_ms: Option<u64>,
+    pub last_error: Option<String>,
+    /// True when the cached listing is older than the TTL (or was never fetched).
+    pub expired: bool,
+}
+
+pub struct ModelCatalog {
+    provider: String,
+    discovery: Option<DiscoveryConfig>,
+    default_endpoint: EndpointFamily,
+    transport: Arc<dyn HttpTransport>,
+    clock: Arc<dyn Clock>,
+    ttl_ms: u64,
+    preference: Vec<EndpointFamily>,
+    state: Mutex<State>,
+}
+
+impl ModelCatalog {
+    pub fn new(
+        provider: &str,
+        discovery: Option<DiscoveryConfig>,
+        default_endpoint: EndpointFamily,
+        transport: Arc<dyn HttpTransport>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            discovery,
+            default_endpoint,
+            transport,
+            clock,
+            ttl_ms: DEFAULT_TTL_MS,
+            preference: vec![
+                EndpointFamily::Messages,
+                EndpointFamily::Responses,
+                EndpointFamily::ChatCompletions,
+            ],
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Order in which a model's discovered `supported_endpoints` are picked.
+    pub fn with_endpoint_preference(mut self, preference: Vec<EndpointFamily>) -> Self {
+        self.preference = preference;
+        self
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fetch(&self, state: &mut State) -> Result<usize, ModelError> {
+        let now = self.clock.now_ms();
+        let result = self.fetch_listing();
+        match result {
+            Ok(models) => {
+                let n = models.len();
+                state.models = models;
+                state.fetched_at = Some(now);
+                state.last_failure = None;
+                Ok(n)
+            }
+            Err(e) => {
+                state.last_failure = Some((now, e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    fn fetch_listing(&self) -> Result<HashMap<String, Discovered>, ModelError> {
+        let Some(d) = &self.discovery else {
+            return Err(ModelError::Invalid(format!(
+                "{} has no model discovery endpoint",
+                self.provider
+            )));
+        };
+        let resp = send_checked(
+            self.transport.as_ref(),
+            HttpRequest::get(&d.url, d.headers.clone()),
+        )?;
+        let text = resp.read_body_capped(BODY_LIMIT);
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| ModelError::Invalid(format!("/models returned invalid JSON: {e}")))?;
+        Ok(parse_listing(&body, &self.preference))
+    }
+
+    /// Forces a re-fetch (the `ouro provider refresh` path); returns the number of models listed.
+    pub fn refresh(&self) -> Result<usize, ModelError> {
+        let mut state = self.state();
+        self.fetch(&mut state)
+    }
+
+    fn ensure_fresh(&self, state: &mut State) {
+        if self.discovery.is_none() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let fresh = state
+            .fetched_at
+            .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms);
+        let backing_off = state
+            .last_failure
+            .as_ref()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) < FAILURE_BACKOFF_MS);
+        if !fresh && !backing_off {
+            let _ = self.fetch(state);
+        }
+    }
+
+    /// Metadata for `model`: every field the provider reported is `Discovered`; omitted fields,
+    /// unlisted models and failed fetches fall back to the static table per field.
+    pub fn info(&self, model: &str) -> ModelInfo {
+        let discovered = {
+            let mut state = self.state();
+            self.ensure_fresh(&mut state);
+            state.models.get(model).cloned().unwrap_or_default()
+        };
+        let fallback = static_lookup(model);
+        fn pick<T: Copy>(found: Option<T>, fallback: T) -> Field<T> {
+            match found {
+                Some(value) => Field {
+                    value,
+                    source: FieldSource::Discovered,
+                },
+                None => Field {
+                    value: fallback,
+                    source: FieldSource::StaticFallback,
+                },
+            }
+        }
+        ModelInfo {
+            id: model.to_string(),
+            context_window: pick(discovered.context_window, fallback.context_window),
+            max_output_tokens: pick(discovered.max_output_tokens, fallback.max_output_tokens),
+            vision: pick(discovered.vision, fallback.vision),
+            reasoning_effort: pick(discovered.reasoning_effort, fallback.reasoning_effort),
+            tool_calling: pick(discovered.tool_calling, fallback.tool_calling),
+            endpoint: pick(
+                discovered.endpoint,
+                fallback.endpoint.unwrap_or(self.default_endpoint),
+            ),
+        }
+    }
+
+    /// Every listed model resolved through `info`, sorted by id.
+    pub fn list(&self) -> Vec<ModelInfo> {
+        let mut ids: Vec<String> = {
+            let mut state = self.state();
+            self.ensure_fresh(&mut state);
+            state.models.keys().cloned().collect()
+        };
+        ids.sort();
+        ids.iter().map(|id| self.info(id)).collect()
+    }
+
+    pub fn status(&self) -> CatalogStatus {
+        let state = self.state();
+        let now = self.clock.now_ms();
+        CatalogStatus {
+            provider: self.provider.clone(),
+            has_discovery: self.discovery.is_some(),
+            discovered_models: state.models.len(),
+            fetched_at_ms: state.fetched_at,
+            last_error: state.last_failure.as_ref().map(|(_, e)| e.clone()),
+            expired: state
+                .fetched_at
+                .is_none_or(|t| now.saturating_sub(t) >= self.ttl_ms),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_table_schema_is_complete_and_sane() {
+        let raw: Value = serde_json::from_str(STATIC_JSON).unwrap();
+        let mut entries: Vec<&Value> = raw["models"].as_array().unwrap().iter().collect();
+        entries.push(&raw["default"]);
+        for e in &entries {
+            let keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+            for required in [
+                "prefix",
+                "context_window",
+                "max_output_tokens",
+                "vision",
+                "reasoning_effort",
+                "tool_calling",
+                "endpoint",
+            ] {
+                assert!(keys.contains(&required), "{e} lacks {required}");
+            }
+        }
+        let table: StaticTable = serde_json::from_str(STATIC_JSON).unwrap();
+        assert_eq!(table.default.prefix, "");
+        let mut seen = std::collections::HashSet::new();
+        for m in table.models.iter().chain(std::iter::once(&table.default)) {
+            assert!(
+                seen.insert(m.prefix.clone()),
+                "duplicate prefix {}",
+                m.prefix
+            );
+            assert!(m.prefix == m.prefix.to_ascii_lowercase());
+            assert!(
+                (1_000..=10_000_000).contains(&m.context_window),
+                "{}",
+                m.prefix
+            );
+            assert!(m.max_output_tokens >= 256, "{}", m.prefix);
+            assert!(m.max_output_tokens <= m.context_window, "{}", m.prefix);
+        }
+        assert!(table.models.iter().all(|m| !m.prefix.is_empty()));
+    }
+
+    #[test]
+    fn static_lookup_longest_prefix_and_default() {
+        assert_eq!(static_lookup("gpt-5-codex-mini").prefix, "gpt-5-codex");
+        assert_eq!(static_lookup("GPT-5.1").prefix, "gpt-5");
+        assert_eq!(
+            static_lookup("vendor/claude-sonnet-4.5").prefix,
+            "claude-sonnet-4"
+        );
+        assert_eq!(static_lookup("totally-new-model").prefix, "");
+        assert_eq!(
+            static_lookup("gpt-5-codex").endpoint,
+            Some(EndpointFamily::Responses)
+        );
+    }
+}

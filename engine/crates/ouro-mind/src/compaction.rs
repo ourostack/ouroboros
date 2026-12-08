@@ -1,0 +1,753 @@
+//! Summarizing compaction with the mandatory `beforeTrim` flush (RFC 0001 §4.3).
+//!
+//! Order of every trim: select span -> persist raw transcript -> `beforeTrim` flush ->
+//! summarize (LLM, or the deterministic non-LLM fallback) -> replace the span. History is never
+//! emptied, and nothing leaves context before its raw transcript is stored.
+
+use crate::budget::ContextBudget;
+use crate::extract::{
+    SpanFacts, mechanical_summary_text, render_span, span_facts, truncate_output,
+};
+use crate::transcript::{TranscriptError, TranscriptSink};
+use ouro_core::{
+    CancelToken, CompactionKind, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest,
+    ModelResponse, Role, SystemBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    collect_response, estimate_tokens,
+};
+
+/// The only tools a `beforeTrim` turn may call: durable memory writes.
+pub const BEFORE_TRIM_TOOLS: [&str; 3] = ["desk_record_write", "arc_upsert", "friend_note_write"];
+
+/// Messages at the very end of the session an in-turn (region B) span must leave alone.
+const TAIL_KEEP: usize = 2;
+/// Room for the instruction text and role labels around a rendered span.
+const REQUEST_OVERHEAD_TOKENS: usize = 512;
+
+const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize ONLY the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add anything that is not in the span. Do not call tools.";
+
+const FLUSH_SYSTEM: &str = "beforeTrim memory flush. The messages below are about to leave your active context. Write anything not yet recorded that must survive (decisions, file paths, commitments, preferences, obligations, friend facts) using ONLY your durable memory write tools. If there is nothing new to save, reply with a short acknowledgement and call no tool. Reply silently: nothing you say is shown to anyone.";
+
+#[derive(Debug, Clone)]
+pub struct CompactionConfig {
+    pub lane: String,
+    pub model: String,
+    pub budget: ContextBudget,
+    /// Output budget of the summary request.
+    pub summary_max_tokens: u32,
+    /// Output budget of the `beforeTrim` turn.
+    pub flush_max_tokens: u32,
+    /// Hard-bound cap for one tool output, in bytes.
+    pub tool_output_cap_bytes: usize,
+    /// Trims one `compact` call may perform.
+    pub max_passes: usize,
+}
+
+impl CompactionConfig {
+    pub fn new(lane: &str, model: &str, budget: ContextBudget) -> Self {
+        let cap = (budget.context_window * 4 / 16).max(2_048);
+        Self {
+            lane: lane.into(),
+            model: model.into(),
+            budget,
+            summary_max_tokens: 2_048,
+            flush_max_tokens: 1_024,
+            tool_output_cap_bytes: cap,
+            max_passes: 4,
+        }
+    }
+
+    fn fit_limit_tokens(&self) -> usize {
+        self.budget
+            .context_window
+            .saturating_sub(self.summary_max_tokens as usize + REQUEST_OVERHEAD_TOKENS)
+    }
+}
+
+/// Per-call inputs: who is calling, where raw transcripts go, and what else fills the window.
+pub struct CompactionContext<'a> {
+    pub tool_ctx: &'a ToolContext,
+    pub sink: &'a dyn TranscriptSink,
+    /// Tokens the system prompt and tool catalog occupy next to the session.
+    pub overhead_tokens: usize,
+    /// Set false when the caller already knows the lane's provider is down (open breaker,
+    /// cooling quota): the compaction then spends zero provider calls.
+    pub provider_available: bool,
+    pub cancel: CancelToken,
+}
+
+impl<'a> CompactionContext<'a> {
+    pub fn new(tool_ctx: &'a ToolContext, sink: &'a dyn TranscriptSink) -> Self {
+        Self {
+            tool_ctx,
+            sink,
+            overhead_tokens: 0,
+            provider_available: true,
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompactionError {
+    /// The raw transcript could not be stored, so nothing was removed from the session.
+    #[error("raw transcript was not persisted, history left intact: {0}")]
+    Transcript(#[from] TranscriptError),
+    #[error("compaction cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackReason {
+    ProviderOutage(String),
+    InputExceedsModelLimit,
+    ProviderError(String),
+    EmptySummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlushOutcome {
+    Executed,
+    SkippedProviderUnavailable,
+    SkippedInputTooLarge,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedCall {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlushReport {
+    pub outcome: FlushOutcome,
+    /// Memory-write calls that ran.
+    pub executed: Vec<String>,
+    /// Calls outside the allow-list, answered with an error result and never executed.
+    pub refused: Vec<RefusedCall>,
+    /// Allowed calls whose tool reported an error.
+    pub failed: Vec<String>,
+}
+
+impl FlushReport {
+    fn skipped(outcome: FlushOutcome) -> Self {
+        Self {
+            outcome,
+            executed: Vec::new(),
+            refused: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassReport {
+    /// `[start, end)` indices in the session before the pass.
+    pub start: usize,
+    pub end: usize,
+    pub messages_replaced: usize,
+    pub kind: CompactionKind,
+    pub fallback: Option<FallbackReason>,
+    pub flush: FlushReport,
+    pub transcript: String,
+    /// Mechanical summaries inside the span that this pass re-summarized.
+    pub mechanical_inputs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Truncation {
+    pub message_index: usize,
+    pub original_bytes: usize,
+    pub original_lines: usize,
+    pub kept_bytes: usize,
+    pub transcript: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompactionReport {
+    pub triggered: bool,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub passes: Vec<PassReport>,
+    pub truncations: Vec<Truncation>,
+    pub provider_calls: u32,
+}
+
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+struct Summary {
+    kind: CompactionKind,
+    model: Option<String>,
+    text: String,
+    fallback: Option<FallbackReason>,
+}
+
+enum Failure {
+    Outage(String),
+    TooLarge,
+    Other(String),
+}
+
+fn classify(e: &ModelError) -> Result<Failure, CompactionError> {
+    match e {
+        ModelError::Cancelled => Err(CompactionError::Cancelled),
+        e if e.is_outage() => Ok(Failure::Outage(e.to_string())),
+        ModelError::ContextOverflow(_) => Ok(Failure::TooLarge),
+        e => Ok(Failure::Other(e.to_string())),
+    }
+}
+
+fn has_tool_result(m: &Message) -> bool {
+    m.content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+}
+
+fn summary_kind(m: &Message) -> Option<CompactionKind> {
+    m.content.iter().find_map(|b| match b {
+        ContentBlock::CompactionSummary { kind, .. } => Some(*kind),
+        _ => None,
+    })
+}
+
+fn summary_message(kind: CompactionKind, model: Option<String>, text: String) -> Message {
+    Message::user(vec![ContentBlock::CompactionSummary { kind, model, text }])
+}
+
+/// The current user turn: the last user message that is neither a tool result nor a summary.
+fn current_turn_index(session: &[Message]) -> usize {
+    session
+        .iter()
+        .rposition(|m| m.role == Role::User && !has_tool_result(m) && summary_kind(m).is_none())
+        .unwrap_or(session.len().saturating_sub(1))
+}
+
+/// Cut positions `b` where no `ToolUse` before `b` has its `ToolResult` at or after `b`.
+fn blocked_cuts(session: &[Message]) -> Vec<bool> {
+    let mut blocked = vec![false; session.len() + 1];
+    for (i, m) in session.iter().enumerate() {
+        for (id, _, _) in m.tool_uses() {
+            let result_at = session[i + 1..].iter().position(|later| {
+                later.content.iter().any(
+                    |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id),
+                )
+            });
+            if let Some(offset) = result_at {
+                for flag in &mut blocked[i + 1..=i + 1 + offset] {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    blocked
+}
+
+pub struct Compactor<'a> {
+    model: &'a dyn ModelExecutor,
+    tools: &'a dyn ToolExecutor,
+    config: CompactionConfig,
+}
+
+impl<'a> Compactor<'a> {
+    pub fn new(
+        model: &'a dyn ModelExecutor,
+        tools: &'a dyn ToolExecutor,
+        config: CompactionConfig,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &CompactionConfig {
+        &self.config
+    }
+
+    fn total_tokens(session: &[Message], ctx: &CompactionContext<'_>) -> usize {
+        ctx.overhead_tokens + estimate_tokens(session)
+    }
+
+    /// Compacts `session` when it has reached the soft threshold; otherwise a no-op report.
+    pub fn compact(
+        &self,
+        session: &mut Vec<Message>,
+        ctx: &CompactionContext<'_>,
+    ) -> Result<CompactionReport, CompactionError> {
+        let budget = &self.config.budget;
+        let (soft, hard) = (budget.soft_threshold(), budget.hard_threshold());
+        let mut report = CompactionReport {
+            tokens_before: Self::total_tokens(session, ctx),
+            ..CompactionReport::default()
+        };
+        report.tokens_after = report.tokens_before;
+        if session.is_empty() || report.tokens_before < soft {
+            return Ok(report);
+        }
+        report.triggered = true;
+        let latest_user = session
+            .get(current_turn_index(session))
+            .filter(|m| m.role == Role::User)
+            .cloned();
+        let mut provider_ok = ctx.provider_available;
+        let mut calls = 0u32;
+
+        if report.tokens_before >= hard {
+            self.truncate_outputs(session, self.config.tool_output_cap_bytes, ctx, &mut report)?;
+        }
+
+        for _ in 0..self.config.max_passes {
+            let total = Self::total_tokens(session, ctx);
+            if total < soft {
+                break;
+            }
+            let fit = if provider_ok {
+                self.config.fit_limit_tokens()
+            } else {
+                usize::MAX
+            };
+            let Some(span) = self.select_span(session, total, fit) else {
+                break;
+            };
+            let pass = self.trim_pass(session, span, ctx, &mut provider_ok, &mut calls)?;
+            let Some(pass) = pass else { break };
+            report.passes.push(pass);
+        }
+
+        if Self::total_tokens(session, ctx) >= hard {
+            let cap = (self.config.tool_output_cap_bytes / 4).max(256);
+            self.truncate_outputs(session, cap, ctx, &mut report)?;
+        }
+
+        ensure_non_empty(session, latest_user, "compaction left no history");
+        report.provider_calls = calls;
+        report.tokens_after = Self::total_tokens(session, ctx);
+        Ok(report)
+    }
+
+    /// Oldest tool-coherent span that brings the window under the target, or the largest span
+    /// whose summary request still fits the model. Protected: the latest LLM summary, the
+    /// current user turn and (in-turn) the last messages.
+    fn select_span(&self, session: &[Message], total: usize, fit_limit: usize) -> Option<Span> {
+        let n = session.len();
+        let current = current_turn_index(session);
+        let latest_summary = session.iter().rposition(|m| summary_kind(m).is_some());
+        // The latest LLM summary stays verbatim; once a second summary exists the next pass
+        // folds both into one, so summaries never pile up.
+        let summary_count = session.iter().filter(|m| summary_kind(m).is_some()).count();
+        let after_summary = match latest_summary {
+            Some(i)
+                if summary_kind(&session[i]) == Some(CompactionKind::Llm) && summary_count < 2 =>
+            {
+                i + 1
+            }
+            _ => 0,
+        };
+        let (start, end) = if after_summary < current {
+            (after_summary, current)
+        } else {
+            (after_summary.max(current + 1), n.saturating_sub(TAIL_KEEP))
+        };
+        if start >= end {
+            return None;
+        }
+        let min_end = session[start..end]
+            .iter()
+            .rposition(|m| summary_kind(m) == Some(CompactionKind::Mechanical))
+            .map_or(start + 1, |i| start + i + 1);
+
+        let blocked = blocked_cuts(session);
+        let target = self.config.budget.soft_threshold() / 2;
+        let summary_estimate = self.config.summary_max_tokens as usize;
+        let (mut cumulative, mut rendered, mut first_valid, mut largest_valid) =
+            (0usize, 0usize, None, None);
+        let (mut chosen, mut best_fit, mut chosen_tokens) = (None, None, 0usize);
+        for b in start + 1..=end {
+            cumulative += estimate_tokens(&session[b - 1..b]);
+            // What the request will really carry: the rendered text, not the raw blocks.
+            rendered += estimate_tokens(&[Message::user_text(render_span(&session[b - 1..b]))]);
+            if blocked[b] {
+                continue;
+            }
+            first_valid.get_or_insert((b, rendered));
+            largest_valid = Some((b, rendered));
+            if rendered <= fit_limit {
+                best_fit = Some(b);
+            }
+            if chosen.is_none()
+                && b >= min_end
+                && total.saturating_sub(cumulative) + summary_estimate <= target
+            {
+                chosen = Some(b);
+                chosen_tokens = rendered;
+            }
+        }
+        let (want, want_tokens) = match chosen {
+            Some(b) => (b, chosen_tokens),
+            None => largest_valid?,
+        };
+        let end = if want_tokens <= fit_limit {
+            want
+        } else if let Some(b) = best_fit {
+            b
+        } else {
+            first_valid?.0
+        };
+        Some(Span { start, end })
+    }
+
+    /// One trim. `None` means the pass made no progress and the session was left as it was.
+    fn trim_pass(
+        &self,
+        session: &mut Vec<Message>,
+        span: Span,
+        ctx: &CompactionContext<'_>,
+        provider_ok: &mut bool,
+        calls: &mut u32,
+    ) -> Result<Option<PassReport>, CompactionError> {
+        let before = Self::total_tokens(session, ctx);
+        let mechanical_inputs = session[span.start..span.end]
+            .iter()
+            .filter(|m| summary_kind(m) == Some(CompactionKind::Mechanical))
+            .count();
+        let pointer = ctx.sink.persist(
+            &ctx.tool_ctx.session_id,
+            "compaction",
+            &session[span.start..span.end],
+        )?;
+        let flush =
+            self.before_trim_flush(&session[span.start..span.end], ctx, provider_ok, calls)?;
+        let summary = self.summarize(
+            &session[span.start..span.end],
+            &pointer,
+            ctx,
+            provider_ok,
+            calls,
+        )?;
+
+        let replacement = summary_message(summary.kind, summary.model, summary.text);
+        let removed: Vec<Message> = session
+            .splice(span.start..span.end, [replacement])
+            .collect();
+        if Self::total_tokens(session, ctx) >= before {
+            // A summary larger than its span frees nothing; the raw transcript stays stored.
+            drop(session.splice(span.start..=span.start, removed));
+            return Ok(None);
+        }
+        Ok(Some(PassReport {
+            start: span.start,
+            end: span.end,
+            messages_replaced: span.end - span.start,
+            kind: summary_kind(&session[span.start]).unwrap_or(CompactionKind::Mechanical),
+            fallback: summary.fallback,
+            flush,
+            transcript: pointer,
+            mechanical_inputs,
+        }))
+    }
+
+    /// The silent `beforeTrim` turn: one model call restricted to durable memory writes.
+    /// It runs before every trim, even when the model has nothing to save.
+    fn before_trim_flush(
+        &self,
+        span: &[Message],
+        ctx: &CompactionContext<'_>,
+        provider_ok: &mut bool,
+        calls: &mut u32,
+    ) -> Result<FlushReport, CompactionError> {
+        if !*provider_ok {
+            return Ok(FlushReport::skipped(
+                FlushOutcome::SkippedProviderUnavailable,
+            ));
+        }
+        let allowed: Vec<ToolDescriptor> = self
+            .tools
+            .descriptors()
+            .into_iter()
+            .filter(|d| BEFORE_TRIM_TOOLS.contains(&d.name.as_str()))
+            .collect();
+        let rendered = render_span(span);
+        let mut request = ModelRequest::new(
+            &self.config.lane,
+            &self.config.model,
+            vec![Message::user_text(rendered)],
+        );
+        request.system = vec![SystemBlock::plain(FLUSH_SYSTEM)];
+        request.max_tokens = self.config.flush_max_tokens;
+        let tool_tokens = serde_json::to_string(&allowed).map_or(0, |s| s.len().div_ceil(4));
+        let needed = estimate_tokens(&request.messages)
+            + tool_tokens
+            + self.config.flush_max_tokens as usize
+            + REQUEST_OVERHEAD_TOKENS;
+        if needed > self.config.budget.context_window {
+            return Ok(FlushReport::skipped(FlushOutcome::SkippedInputTooLarge));
+        }
+        request.tools = allowed;
+
+        let response = match self.call(&request, ctx, calls) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(FlushReport::skipped(match classify(&e)? {
+                    Failure::Outage(_) => {
+                        *provider_ok = false;
+                        FlushOutcome::SkippedProviderUnavailable
+                    }
+                    Failure::TooLarge => FlushOutcome::SkippedInputTooLarge,
+                    Failure::Other(msg) => FlushOutcome::Failed(msg),
+                }));
+            }
+        };
+        let mut report = FlushReport::skipped(FlushOutcome::Executed);
+        for block in &response.blocks {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            let permitted = request.tools.iter().any(|d| d.name == *name);
+            if !permitted {
+                report.refused.push(RefusedCall {
+                    name: name.clone(),
+                    reason: format!(
+                        "tool `{name}` is not allowed during the beforeTrim flush; only {} may run",
+                        BEFORE_TRIM_TOOLS.join(", ")
+                    ),
+                });
+                continue;
+            }
+            let outcome = self.tools.execute(
+                &ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                },
+                ctx.tool_ctx,
+            );
+            if outcome.is_error {
+                report.failed.push(name.clone());
+            } else {
+                report.executed.push(name.clone());
+            }
+        }
+        Ok(report)
+    }
+
+    fn call(
+        &self,
+        request: &ModelRequest,
+        ctx: &CompactionContext<'_>,
+        calls: &mut u32,
+    ) -> Result<ModelResponse, ModelError> {
+        *calls += 1;
+        collect_response(self.model.complete(request, &ctx.cancel)?)
+    }
+
+    /// Summary of exactly this span: LLM when possible, deterministic otherwise.
+    fn summarize(
+        &self,
+        span: &[Message],
+        pointer: &str,
+        ctx: &CompactionContext<'_>,
+        provider_ok: &mut bool,
+        calls: &mut u32,
+    ) -> Result<Summary, CompactionError> {
+        let facts = span_facts(span);
+        let fallback = |reason: FallbackReason| Summary {
+            kind: CompactionKind::Mechanical,
+            model: None,
+            text: mechanical_summary_text(&facts, pointer),
+            fallback: Some(reason),
+        };
+        if !*provider_ok {
+            return Ok(fallback(FallbackReason::ProviderOutage(
+                "provider unavailable".into(),
+            )));
+        }
+        let rendered = render_span(span);
+        let mut request = ModelRequest::new(
+            &self.config.lane,
+            &self.config.model,
+            vec![Message::user_text(rendered)],
+        );
+        request.system = vec![SystemBlock::plain(SUMMARY_SYSTEM)];
+        request.max_tokens = self.config.summary_max_tokens;
+        if estimate_tokens(&request.messages) > self.config.fit_limit_tokens() {
+            return Ok(fallback(FallbackReason::InputExceedsModelLimit));
+        }
+        match self.call(&request, ctx, calls) {
+            Ok(response) => {
+                let body = cap_body(
+                    &response.text(),
+                    self.config.summary_max_tokens as usize * 4,
+                );
+                if body.trim().is_empty() {
+                    return Ok(fallback(FallbackReason::EmptySummary));
+                }
+                Ok(Summary {
+                    kind: CompactionKind::Llm,
+                    model: Some(self.config.model.clone()),
+                    text: llm_summary_text(body.trim(), &facts, pointer),
+                    fallback: None,
+                })
+            }
+            Err(e) => Ok(fallback(match classify(&e)? {
+                Failure::Outage(msg) => {
+                    *provider_ok = false;
+                    FallbackReason::ProviderOutage(msg)
+                }
+                Failure::TooLarge => FallbackReason::InputExceedsModelLimit,
+                Failure::Other(msg) => FallbackReason::ProviderError(msg),
+            })),
+        }
+    }
+
+    /// Hard bound: shortens oversized tool outputs, after storing the originals.
+    fn truncate_outputs(
+        &self,
+        session: &mut [Message],
+        cap: usize,
+        ctx: &CompactionContext<'_>,
+        report: &mut CompactionReport,
+    ) -> Result<(), CompactionError> {
+        let affected: Vec<usize> = session
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { content, .. }
+                        if truncate_output(content, cap, "").is_some())
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if affected.is_empty() {
+            return Ok(());
+        }
+        let originals: Vec<Message> = affected.iter().map(|&i| session[i].clone()).collect();
+        let pointer = ctx
+            .sink
+            .persist(&ctx.tool_ctx.session_id, "truncation", &originals)?;
+        for i in affected {
+            for block in &mut session[i].content {
+                if let ContentBlock::ToolResult { content, .. } = block
+                    && let Some(t) = truncate_output(content, cap, &pointer)
+                {
+                    report.truncations.push(Truncation {
+                        message_index: i,
+                        original_bytes: t.original_bytes,
+                        original_lines: t.original_lines,
+                        kept_bytes: t.kept_bytes,
+                        transcript: pointer.clone(),
+                    });
+                    *content = t.text;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A provider may ignore `max_tokens`; an overlong summary would defeat compaction, so cut it.
+fn cap_body(body: &str, max_bytes: usize) -> String {
+    if body.len() <= max_bytes {
+        return body.to_string();
+    }
+    let mut cut = max_bytes;
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n[summary cut at {cut} of {} bytes]",
+        &body[..cut],
+        body.len()
+    )
+}
+
+/// LLM text plus any extracted path or obligation id the model dropped.
+fn llm_summary_text(body: &str, facts: &SpanFacts, pointer: &str) -> String {
+    let missing = |items: &std::collections::BTreeSet<String>| -> Vec<String> {
+        items
+            .iter()
+            .filter(|i| !body.contains(i.as_str()))
+            .cloned()
+            .collect()
+    };
+    let mut text = format!(
+        "[LLM COMPACTION SUMMARY of {} messages]\n{body}",
+        facts.message_count
+    );
+    let files = missing(&facts.files);
+    if !files.is_empty() {
+        text.push_str(&format!(
+            "\nFiles also referenced: {}",
+            crate::extract::capped_list(files)
+        ));
+    }
+    let obligations = missing(&facts.obligations);
+    if !obligations.is_empty() {
+        text.push_str(&format!(
+            "\nObligation ids also referenced: {}",
+            crate::extract::capped_list(obligations)
+        ));
+    }
+    text.push_str(&format!("\nRaw transcript: {pointer}"));
+    text
+}
+
+/// Internal invariant: compaction never leaves `[]`. If it would, keep the latest user turn
+/// and a mechanical summary.
+pub(crate) fn ensure_non_empty(
+    session: &mut Vec<Message>,
+    latest_user: Option<Message>,
+    note: &str,
+) {
+    if !session.is_empty() {
+        return;
+    }
+    let facts = SpanFacts::default();
+    let mut text = mechanical_summary_text(&facts, "unavailable");
+    text.push_str(&format!("\nNote: {note}."));
+    session.push(summary_message(CompactionKind::Mechanical, None, text));
+    if let Some(user) = latest_user {
+        session.push(user);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_history_is_rebuilt_with_latest_user_and_mechanical_summary() {
+        let mut session = Vec::new();
+        ensure_non_empty(&mut session, Some(Message::user_text("hello")), "test");
+        assert_eq!(session.len(), 2);
+        assert_eq!(summary_kind(&session[0]), Some(CompactionKind::Mechanical));
+        assert_eq!(session[1].text(), "hello");
+    }
+
+    #[test]
+    fn non_empty_history_is_untouched() {
+        let mut session = vec![Message::user_text("a")];
+        ensure_non_empty(&mut session, None, "test");
+        assert_eq!(session.len(), 1);
+    }
+
+    #[test]
+    fn cuts_never_split_tool_use_from_result() {
+        let session = vec![
+            Message::user_text("q"),
+            Message::assistant(vec![ContentBlock::tool_use(
+                "t1",
+                "read",
+                serde_json::json!({}),
+            )]),
+            Message::user(vec![ContentBlock::tool_result("t1", "ok", false)]),
+            Message::assistant_text("done"),
+        ];
+        let blocked = blocked_cuts(&session);
+        assert_eq!(blocked, vec![false, false, true, false, false]);
+    }
+}

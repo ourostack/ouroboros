@@ -1,0 +1,162 @@
+//! OTel-compatible structured events and counts-only telemetry.
+
+use crate::redact::SecretRedactor;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn otel_severity(self) -> (u8, &'static str) {
+        match self {
+            Level::Debug => (5, "DEBUG"),
+            Level::Info => (9, "INFO"),
+            Level::Warn => (13, "WARN"),
+            Level::Error => (17, "ERROR"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub component: String,
+    pub name: String,
+    pub level: Level,
+    pub ts_ms: u64,
+    pub attrs: BTreeMap<String, Value>,
+}
+
+impl TelemetryEvent {
+    pub fn new(component: &str, name: &str, level: Level, ts_ms: u64) -> Self {
+        Self {
+            component: component.into(),
+            name: name.into(),
+            level,
+            ts_ms,
+            attrs: BTreeMap::new(),
+        }
+    }
+
+    pub fn attr(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.attrs.insert(key.into(), value.into());
+        self
+    }
+
+    /// OTLP/JSON `LogRecord` shape, ready for an exporter.
+    pub fn to_otlp_log(&self) -> Value {
+        let (number, text) = self.level.otel_severity();
+        let attributes: Vec<Value> = self
+            .attrs
+            .iter()
+            .map(|(k, v)| json!({ "key": k, "value": otlp_value(v) }))
+            .collect();
+        json!({
+            "timeUnixNano": (self.ts_ms as u128 * 1_000_000).to_string(),
+            "severityNumber": number,
+            "severityText": text,
+            "body": { "stringValue": format!("{}:{}", self.component, self.name) },
+            "attributes": attributes,
+        })
+    }
+}
+
+fn otlp_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => json!({ "stringValue": s }),
+        Value::Bool(b) => json!({ "boolValue": b }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) => json!({ "doubleValue": n }),
+        other => json!({ "stringValue": other.to_string() }),
+    }
+}
+
+pub trait TelemetrySink: Send + Sync {
+    fn emit(&self, event: TelemetryEvent);
+}
+
+#[derive(Default)]
+pub struct MemorySink(Mutex<Vec<TelemetryEvent>>);
+
+impl MemorySink {
+    pub fn events(&self) -> Vec<TelemetryEvent> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.events().into_iter().map(|e| e.name).collect()
+    }
+}
+
+impl TelemetrySink for MemorySink {
+    fn emit(&self, event: TelemetryEvent) {
+        if let Ok(mut g) = self.0.lock() {
+            g.push(event);
+        }
+    }
+}
+
+pub struct NullSink;
+
+impl TelemetrySink for NullSink {
+    fn emit(&self, _event: TelemetryEvent) {}
+}
+
+/// Scrubs every attribute through the redactor before the inner sink sees it.
+pub struct RedactingSink<S: TelemetrySink> {
+    inner: S,
+    redactor: std::sync::Arc<SecretRedactor>,
+}
+
+impl<S: TelemetrySink> RedactingSink<S> {
+    pub fn new(inner: S, redactor: std::sync::Arc<SecretRedactor>) -> Self {
+        Self { inner, redactor }
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: TelemetrySink> TelemetrySink for RedactingSink<S> {
+    fn emit(&self, mut event: TelemetryEvent) {
+        let attrs: Map<String, Value> = event.attrs.into_iter().collect();
+        let clean = self.redactor.redact_value(&Value::Object(attrs));
+        event.attrs = match clean {
+            Value::Object(m) => m.into_iter().collect(),
+            _ => BTreeMap::new(),
+        };
+        self.inner.emit(event);
+    }
+}
+
+/// Operational counts only: no message text ever enters this type.
+#[derive(Debug, Default)]
+pub struct Counters(Mutex<BTreeMap<String, u64>>);
+
+impl Counters {
+    pub fn incr(&self, key: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            *g.entry(key.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn get(&self, key: &str) -> u64 {
+        self.0
+            .lock()
+            .map(|g| g.get(key).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, u64> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}

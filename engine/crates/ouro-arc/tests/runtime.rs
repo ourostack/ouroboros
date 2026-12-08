@@ -1,0 +1,459 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{bundle, store_in};
+use ouro_arc::*;
+use ouro_core::exec::{Clock, ManualClock, SeqRng, ToolCall, Trust};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, verify_answer,
+};
+use serde_json::json;
+
+fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a> {
+    InboundEvent {
+        transport: "test",
+        idempotency_key: key,
+        payload,
+    }
+}
+
+#[test]
+fn duplicate_inbound_burst_yields_exactly_one_fresh() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let payload = json!({"text": "hi"});
+    let outcomes: Vec<_> = (0..10)
+        .map(|i| s.record_inbound(&inbound("test:m1", &payload), i).unwrap())
+        .collect();
+    let fresh = outcomes
+        .iter()
+        .filter(|o| matches!(o, InboundOutcome::Fresh { .. }))
+        .count();
+    assert_eq!(fresh, 1);
+    assert!(matches!(outcomes[0], InboundOutcome::Fresh { seq: 1 }));
+    assert!(outcomes[1..].iter().all(|o| *o
+        == InboundOutcome::Duplicate {
+            turn_status: TurnStatus::Pending
+        }));
+}
+
+#[test]
+fn duplicate_burst_across_threads_yields_one_fresh() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                s.record_inbound(&inbound("test:burst", &json!({})), 1)
+                    .unwrap()
+            })
+        })
+        .collect();
+    let fresh = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|o| matches!(o, InboundOutcome::Fresh { .. }))
+        .count();
+    assert_eq!(fresh, 1);
+}
+
+#[test]
+fn turn_attempts_are_bounded_and_completed_turns_never_rerun() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let p = json!({});
+    s.record_inbound(&inbound("k1", &p), 1).unwrap();
+    assert_eq!(
+        s.begin_turn("k1", 2, 2).unwrap(),
+        TurnStart::Started { attempt: 1 }
+    );
+    assert_eq!(s.begin_turn("k1", 2, 2).unwrap(), TurnStart::AlreadyRunning);
+    assert_eq!(s.fail_turn("k1", "boom", 2).unwrap(), TurnStatus::Pending);
+    assert_eq!(
+        s.begin_turn("k1", 2, 3).unwrap(),
+        TurnStart::Started { attempt: 2 }
+    );
+    assert_eq!(
+        s.fail_turn("k1", "boom again", 2).unwrap(),
+        TurnStatus::Abandoned
+    );
+    assert_eq!(
+        s.begin_turn("k1", 2, 4).unwrap(),
+        TurnStart::Exhausted { attempts: 2 }
+    );
+    assert_eq!(
+        s.turn_attempt("k1").unwrap().unwrap().last_error.as_deref(),
+        Some("boom again")
+    );
+
+    s.record_inbound(&inbound("k2", &p), 5).unwrap();
+    s.begin_turn("k2", 2, 5).unwrap();
+    s.complete_turn("k2").unwrap();
+    assert_eq!(
+        s.begin_turn("k2", 2, 6).unwrap(),
+        TurnStart::AlreadyCompleted
+    );
+    assert!(s.complete_turn("k2").is_err());
+    assert_eq!(
+        s.record_inbound(&inbound("k2", &p), 7).unwrap(),
+        InboundOutcome::Duplicate {
+            turn_status: TurnStatus::Completed
+        }
+    );
+}
+
+#[test]
+fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (i, k) in ["never-started", "crashed-once", "crashed-twice", "done"]
+        .iter()
+        .enumerate()
+    {
+        s.record_inbound(&inbound(k, &json!({"k": k})), i as u64)
+            .unwrap();
+    }
+    s.begin_turn("crashed-once", 2, 10).unwrap();
+    s.begin_turn("crashed-twice", 2, 10).unwrap();
+    s.fail_turn("crashed-twice", "x", 2).unwrap();
+    s.begin_turn("crashed-twice", 2, 11).unwrap();
+    s.begin_turn("done", 2, 12).unwrap();
+    s.complete_turn("done").unwrap();
+    // Crash: two turns were left `running`.
+    let rec = s.recover_incomplete(2).unwrap();
+    let keys: Vec<_> = rec
+        .replay
+        .iter()
+        .map(|r| (r.inbound_key.as_str(), r.attempts))
+        .collect();
+    assert_eq!(keys, vec![("never-started", 0), ("crashed-once", 1)]);
+    assert_eq!(rec.replay[0].payload, json!({"k": "never-started"}));
+    assert_eq!(rec.abandoned, vec!["crashed-twice".to_string()]);
+    assert_eq!(
+        s.turn_attempt("crashed-twice").unwrap().unwrap().status,
+        TurnStatus::Abandoned
+    );
+    assert_eq!(
+        s.turn_attempt("crashed-once").unwrap().unwrap().status,
+        TurnStatus::Pending
+    );
+    // Recovery is stable: nothing new is abandoned, replays stay replays.
+    let again = s.recover_incomplete(2).unwrap();
+    assert_eq!(again.replay.len(), 2);
+    assert!(again.abandoned.is_empty());
+}
+
+fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'a> {
+    SideEffectAttempt {
+        idempotency_key: key,
+        action: "send_message",
+        digest: "digest-1",
+        supports_idempotency: idem,
+        can_reconcile: reconcile,
+    }
+}
+
+#[test]
+fn attempted_without_receipt_is_never_blindly_retried() {
+    let b = bundle();
+    let s = store_in(b.path());
+    assert_eq!(
+        s.begin_side_effect(&attempt("idem", true, false), 100)
+            .unwrap(),
+        AttemptOutcome::Started { attempt: 1 }
+    );
+    s.begin_side_effect(&attempt("readable", false, true), 101)
+        .unwrap();
+    s.begin_side_effect(&attempt("blind", false, false), 102)
+        .unwrap();
+    s.begin_side_effect(&attempt("done", false, false), 103)
+        .unwrap();
+    s.record_receipt("done", &json!({"message_id": "m-9"}), 104)
+        .unwrap();
+
+    // A second begin for the same key does not authorise another write.
+    match s
+        .begin_side_effect(&attempt("blind", false, false), 105)
+        .unwrap()
+    {
+        AttemptOutcome::Existing(r) => assert_eq!(r.status, SideEffectStatus::Attempted),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        s.begin_side_effect(
+            &SideEffectAttempt {
+                digest: "other",
+                ..attempt("blind", false, false)
+            },
+            105
+        )
+        .unwrap_err(),
+        ArcError::DigestMismatch { .. }
+    ));
+
+    // Crash, then recovery.
+    let rec = s.recover_side_effects(200).unwrap();
+    let decisions: Vec<_> = rec
+        .iter()
+        .map(|r| (r.idempotency_key.as_str(), r.decision))
+        .collect();
+    assert_eq!(
+        decisions,
+        vec![
+            ("idem", RecoveryDecision::RetrySameKey),
+            ("readable", RecoveryDecision::NeedsReconcile),
+            ("blind", RecoveryDecision::Unknown),
+        ]
+    );
+    assert_eq!(
+        s.get_side_effect("blind").unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    assert_eq!(
+        s.get_side_effect("done").unwrap().unwrap().receipt,
+        Some(json!({"message_id": "m-9"}))
+    );
+    // `unknown` is parked: a second recovery does not hand it out again.
+    assert_eq!(s.recover_side_effects(201).unwrap().len(), 2);
+
+    // Same-key retry only for idempotent targets.
+    assert_eq!(s.retry_with_same_key("idem", 202).unwrap(), 2);
+    assert!(s.retry_with_same_key("readable", 202).is_err());
+    assert!(s.retry_with_same_key("blind", 202).is_err());
+
+    // Reconcile paths.
+    assert_eq!(
+        s.reconcile("readable", ReconcileResult::NotFound, 203)
+            .unwrap(),
+        SideEffectStatus::Cleared
+    );
+    assert_eq!(
+        s.begin_side_effect(&attempt("readable", false, true), 204)
+            .unwrap(),
+        AttemptOutcome::Started { attempt: 2 }
+    );
+    assert_eq!(
+        s.reconcile("readable", ReconcileResult::Found(json!({"id": 1})), 205)
+            .unwrap(),
+        SideEffectStatus::Receipt
+    );
+    assert!(
+        s.reconcile("blind", ReconcileResult::NotFound, 206)
+            .is_err()
+    );
+
+    // The operator settles the unknown one.
+    assert_eq!(
+        s.resolve_unknown("blind", OperatorResolution::NotDelivered, 207)
+            .unwrap(),
+        SideEffectStatus::Cleared
+    );
+    assert!(
+        s.resolve_unknown("blind", OperatorResolution::NotDelivered, 208)
+            .is_err()
+    );
+    s.record_receipt("idem", &json!({"ok": true}), 209).unwrap();
+    s.record_receipt("idem", &json!({"ok": true}), 210).unwrap();
+    assert!(
+        s.list_side_effects(Some(SideEffectStatus::Attempted))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Visible in the flight recorder.
+    let events = s.flight_events(&day_from_ms(100)).unwrap();
+    let names: Vec<_> = events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"side_effect.attempted".to_string()));
+    assert!(names.contains(&"side_effect.unknown".to_string()));
+    assert!(names.contains(&"side_effect.receipt".to_string()));
+    assert!(names.contains(&"side_effect.cleared".to_string()));
+}
+
+#[test]
+fn side_effect_attempt_survives_crash_before_receipt() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.begin_side_effect(&attempt("k", false, false), 1).unwrap();
+    std::mem::forget(s);
+    let s = store_in(b.path());
+    let rec = s.recover_side_effects(2).unwrap();
+    assert_eq!(rec[0].decision, RecoveryDecision::Unknown);
+}
+
+fn checkpoint(now: u64) -> ApprovalCheckpoint {
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "send".into(),
+        input: json!({"to": "x"}),
+    };
+    ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "bundle",
+        "sess-1",
+        &call,
+        now,
+        1000,
+        0,
+        vec![],
+    )
+}
+
+#[test]
+fn approval_store_round_trip_and_single_use_via_core_trait() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let store: &dyn ApprovalStore = &s;
+    let cp = checkpoint(0);
+    store.put(&cp).unwrap();
+    assert_eq!(store.get(&cp.id).unwrap().unwrap(), cp);
+    assert_eq!(store.get("missing").unwrap(), None);
+
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let bad = ApprovalAnswer {
+        digest: "0".repeat(64),
+        ..answer.clone()
+    };
+    assert_eq!(
+        verify_answer(store, &bad, 10).unwrap_err(),
+        ApprovalError::DigestMismatch
+    );
+    assert!(
+        store.get(&cp.id).unwrap().is_some(),
+        "a bad answer must not burn the approval"
+    );
+    assert_eq!(verify_answer(store, &answer, 10).unwrap(), cp);
+    assert!(
+        store.get(&cp.id).unwrap().is_none(),
+        "remove makes it single use"
+    );
+    assert!(matches!(
+        verify_answer(store, &answer, 11).unwrap_err(),
+        ApprovalError::Unknown(_)
+    ));
+
+    // The ledger is durable across a reopen.
+    let cp2 = checkpoint(5);
+    store.put(&cp2).unwrap();
+    drop(s);
+    assert_eq!(store_in(b.path()).get(&cp2.id).unwrap().unwrap(), cp2);
+}
+
+#[test]
+fn expired_approvals_are_purged() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.put(&checkpoint(0)).unwrap();
+    assert_eq!(s.purge_expired_approvals(999).unwrap(), 0);
+    assert_eq!(s.purge_expired_approvals(1000).unwrap(), 1);
+}
+
+fn job(id: &str, pid: u32) -> NewJob {
+    NewJob {
+        job_id: id.into(),
+        pid,
+        pgid: Some(pid),
+        start_time_ns: 1_000 + u64::from(pid),
+        command: "sleep 1".into(),
+        sandbox_profile: "default".into(),
+        log_path: format!("state/jobs/{id}.log"),
+    }
+}
+
+#[test]
+fn restart_marks_orphaned_jobs_dead() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.register_job(&job("job-alive", 10)).unwrap();
+    s.register_job(&job("job-gone", 11)).unwrap();
+    s.register_job(&job("job-reused-pid", 12)).unwrap();
+    s.register_job(&job("job-finished", 13)).unwrap();
+    s.set_job_status("job-finished", 1, JobStatus::Exited, Some(0))
+        .unwrap();
+    assert!(matches!(
+        s.set_job_status("job-finished", 1, JobStatus::Killed, None)
+            .unwrap_err(),
+        ArcError::Conflict {
+            expected: 1,
+            actual: 2,
+            ..
+        }
+    ));
+
+    // Liveness oracle: pid 10 is the same process; pid 12 was reused (start time differs).
+    let dead = s.mark_orphans_dead(&|j| j.pid == 10).unwrap();
+    assert_eq!(
+        dead,
+        vec!["job-gone".to_string(), "job-reused-pid".to_string()]
+    );
+    assert_eq!(
+        s.get_job("job-alive").unwrap().unwrap().status,
+        JobStatus::Running
+    );
+    assert_eq!(
+        s.get_job("job-gone").unwrap().unwrap().status,
+        JobStatus::Dead
+    );
+    assert_eq!(
+        s.get_job("job-finished").unwrap().unwrap().exit_code,
+        Some(0)
+    );
+    assert_eq!(s.list_jobs(Some(JobStatus::Running)).unwrap().len(), 1);
+    assert!(s.mark_orphans_dead(&|_| false).unwrap() == vec!["job-alive".to_string()]);
+    let rec = s.get_job("job-alive").unwrap().unwrap();
+    assert_eq!(
+        (rec.pgid, rec.start_time_ns, rec.sandbox_profile.as_str()),
+        (Some(10), 1010, "default")
+    );
+}
+
+#[test]
+fn notices_dedup_and_rate_limit_with_manual_clock() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let clock = ManualClock::new(1_000_000);
+    let policy = NoticePolicy {
+        dedup_window_ms: 60_000,
+        rate_window_ms: 10_000,
+        rate_limit: 2,
+    };
+    let admit = |ch: &str, key: &str| s.admit_notice(ch, key, clock.now_ms(), &policy).unwrap();
+
+    assert_eq!(admit("teams", "quota"), NoticeDecision::Send);
+    assert_eq!(admit("teams", "quota"), NoticeDecision::Duplicate);
+    assert_eq!(admit("teams", "quota"), NoticeDecision::Duplicate);
+    assert_eq!(s.suppressed_count("teams", "quota").unwrap(), 2);
+    assert_eq!(admit("other-channel", "quota"), NoticeDecision::Send);
+    assert_eq!(admit("teams", "digest"), NoticeDecision::Send);
+    // Duplicates did not consume rate budget; the third distinct notice is limited.
+    assert_eq!(admit("teams", "error-1"), NoticeDecision::RateLimited);
+    assert_eq!(admit("teams", "error-1"), NoticeDecision::RateLimited);
+
+    clock.advance(10_000);
+    assert_eq!(
+        admit("teams", "error-1"),
+        NoticeDecision::Send,
+        "new window, and the limited notice was never marked sent"
+    );
+    assert_eq!(
+        admit("teams", "quota"),
+        NoticeDecision::Duplicate,
+        "dedup window still open"
+    );
+    clock.advance(60_000);
+    assert_eq!(
+        admit("teams", "quota"),
+        NoticeDecision::Send,
+        "dedup window expired"
+    );
+    assert_eq!(s.prune_notice_dedup(clock.now_ms() + 1).unwrap(), 4);
+}

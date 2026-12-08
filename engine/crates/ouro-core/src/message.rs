@@ -1,0 +1,268 @@
+//! Provider-native message IR. Nothing here borrows an OpenAI chat-completion shape.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Anthropic-style cache breakpoint; adapters map it to each provider's native mechanism.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheControl {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+impl CacheControl {
+    pub fn ephemeral() -> Self {
+        Self {
+            kind: "ephemeral".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// `kind` of a compaction summary: written by a model, or the deterministic non-LLM fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    Llm,
+    Mechanical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// Opaque, signed provider thinking that must round-trip losslessly.
+    Thinking {
+        provider: String,
+        thinking: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    RedactedThinking {
+        provider: String,
+        data: String,
+    },
+    Media {
+        handle: String,
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt_text: Option<String>,
+    },
+    ToolReference {
+        tool_name: String,
+    },
+    CompactionSummary {
+        kind: CompactionKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        text: String,
+    },
+}
+
+impl ContentBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            cache_control: None,
+        }
+    }
+
+    pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
+        Self::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+        }
+    }
+
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
+        Self::ToolResult {
+            tool_use_id: id.into(),
+            content: content.into(),
+            is_error,
+            cache_control: None,
+        }
+    }
+
+    pub fn is_thinking(&self) -> bool {
+        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+}
+
+impl Message {
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: vec![ContentBlock::text(text)],
+        }
+    }
+
+    pub fn assistant_text(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: vec![ContentBlock::text(text)],
+        }
+    }
+
+    pub fn assistant(content: Vec<ContentBlock>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content,
+        }
+    }
+
+    pub fn user(content: Vec<ContentBlock>) -> Self {
+        Self {
+            role: Role::User,
+            content,
+        }
+    }
+
+    /// Concatenated text blocks.
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn tool_uses(&self) -> Vec<(&str, &str, &Value)> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, name, input } => {
+                    Some((id.as_str(), name.as_str(), input))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn has_tool_use(&self) -> bool {
+        !self.tool_uses().is_empty()
+    }
+}
+
+/// Removes thinking blocks (used for the one-shot stale-signature retry).
+pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|m| Message {
+            role: m.role,
+            content: m
+                .content
+                .iter()
+                .filter(|b| !b.is_thinking())
+                .cloned()
+                .collect(),
+        })
+        .filter(|m| !m.content.is_empty())
+        .collect()
+}
+
+/// Rough token estimate (4 bytes per token) used for budgeting, never for billing.
+pub fn estimate_tokens(messages: &[Message]) -> usize {
+    let bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.content
+                .iter()
+                .map(|b| match b {
+                    ContentBlock::Text { text, .. } => text.len(),
+                    ContentBlock::ToolUse { name, input, .. } => {
+                        name.len() + input.to_string().len()
+                    }
+                    ContentBlock::ToolResult { content, .. } => content.len(),
+                    ContentBlock::Thinking { thinking, .. } => thinking.len(),
+                    ContentBlock::RedactedThinking { data, .. } => data.len(),
+                    ContentBlock::Media { handle, .. } => handle.len() + 256,
+                    ContentBlock::ToolReference { tool_name } => tool_name.len(),
+                    ContentBlock::CompactionSummary { text, .. } => text.len(),
+                })
+                .sum::<usize>()
+        })
+        .sum();
+    bytes.div_ceil(4)
+}
+
+/// What a tool does to the world; drives approval and trust gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    #[default]
+    Read,
+    Write,
+    Consequential,
+}
+
+/// Ouro AX tool descriptor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default)]
+    pub effect: Effect,
+    /// Consequential calls with `confirm` suspend for a digest-bound approval.
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub defer_loading: bool,
+}
+
+impl ToolDescriptor {
+    pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema: schema,
+            effect: Effect::Read,
+            confirm: false,
+            defer_loading: false,
+        }
+    }
+
+    pub fn with_effect(mut self, effect: Effect, confirm: bool) -> Self {
+        self.effect = effect;
+        self.confirm = confirm;
+        self
+    }
+
+    pub fn deferred(mut self) -> Self {
+        self.defer_loading = true;
+        self
+    }
+}
