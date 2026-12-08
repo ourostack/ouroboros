@@ -11,6 +11,7 @@ import { startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../
 import { deliverSealedA2AChat, sendSealedA2AChat } from "../../a2a/client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { INTAKE_DEDUPE_RETENTION_MS, openIntakeDedupe } from "../../a2a/intake-dedupe"
+import * as inboundJournal from "../../senses/inbound-journal"
 import { openInboundJournal } from "../../senses/inbound-journal"
 import type { A2AIdentity } from "../../a2a/identity"
 import type { A2AJsonRpcResponse, A2AMessage, A2ATask } from "../../a2a/types"
@@ -68,6 +69,11 @@ const taskOf = (response: A2AJsonRpcResponse): A2ATask => {
   return response.result as A2ATask
 }
 const tokenOf = (task: A2ATask): string => (task.metadata?.a2a as { accessToken: string }).accessToken
+/** A sealed chat message from `client` as SendMessage params. */
+const sealedParams = (client: DidKeyIdentity, to: A2AIdentity, text: string, configuration?: Record<string, unknown>) => {
+  const sealed = sealChatMessage({ sodium, from: client, recipientDid: to.did, recipientEd25519Pub: to.ed25519Pub, text })
+  return { message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: sealed.parts }, ...(configuration ? { configuration } : {}) }
+}
 const plain = (text: string, configuration?: Record<string, unknown>) => ({ message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: [{ text }] }, ...(configuration ? { configuration } : {}) })
 
 describe("an A2A message that asks to be answered once taken", () => {
@@ -149,21 +155,37 @@ describe("intake dedupe", () => {
     expect(heard).toHaveLength(2)
   })
 
-  it("keeps senders apart and answers an unsealed repeat in plain text", async () => {
+  it("leaves unverified senders alone, since they all share one id and one could silence another", async () => {
     const heard: string[] = []
-    const { server, client, cardUrl } = await agent(async (input) => { heard.push(input.message); return { response: "ok" } })
-    await sendSealedA2AChat({ cardUrl, text: notice("check the pool"), identity: client, sodium })
+    const { server } = await agent(async (input) => { heard.push(input.message); return { response: "ok" } })
+    taskOf(await postRpc(server, "SendMessage", plain(notice("check the pool"))))
     taskOf(await postRpc(server, "SendMessage", plain(notice("check the pool"))))
     expect(heard).toHaveLength(2)
-    const repeat = taskOf(await postRpc(server, "SendMessage", plain(notice("check the pool"))))
-    expect((repeat.status.message as A2AMessage).parts[0]).toEqual({ text: expect.stringMatching(/^Already have this/) })
-    expect(heard).toHaveLength(2)
+  })
+
+  it("gives a direct message's key back when it arrives as the agent shuts down, so a resend to the next process runs", async () => {
+    let close: (() => Promise<void>) | undefined
+    const real = inboundJournal.openInboundJournal
+    const spy = vi.spyOn(inboundJournal, "openInboundJournal").mockImplementation((root, sense, options) => {
+      const journal = real(root, sense, options)
+      return { ...journal, record: (id, payload) => { journal.record(id, payload); void close?.() } } as typeof journal
+    })
+    try {
+      const started = await agent(async () => ({ response: "unused" }))
+      close = started.close
+      const rpc = await postRpc(started.server, "SendMessage", sealedParams(started.client, started.tmp.identity, notice("shut down")))
+      expect("error" in rpc && rpc.error.message).toMatch(/restarting/)
+      const file = path.join(started.tmp.agentRoot, "state", "a2a", "intake-dedupe.json")
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({})
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it("does not count a message whose turn failed or was canceled as handled", async () => {
     let fail = true
     const heard: string[] = []
-    const { server, client, cardUrl } = await agent(async (input) => {
+    const { server, client, cardUrl, tmp } = await agent(async (input) => {
       heard.push(input.message)
       if (fail) { fail = false; throw new Error("provider down") }
       if (input.message.includes("cancel me")) return await new Promise(() => undefined)
@@ -173,21 +195,18 @@ describe("intake dedupe", () => {
     await sendSealedA2AChat({ cardUrl, text: notice("retry me"), identity: client, sodium })
     expect(heard).toHaveLength(2)
 
-    const taken = taskOf(await postRpc(server, "SendMessage", plain(notice("cancel me", "k2"), { returnImmediately: true })))
+    const taken = taskOf(await postRpc(server, "SendMessage", sealedParams(client, tmp.identity, notice("cancel me", "k2"), { returnImmediately: true })))
     await vi.waitFor(() => expect(heard).toHaveLength(3))
     taskOf(await postRpc(server, "CancelTask", { id: taken.id, accessToken: tokenOf(taken) }))
     await vi.waitFor(async () => {
-      taskOf(await postRpc(server, "SendMessage", plain(notice("cancel me", "k2"), { returnImmediately: true })))
+      taskOf(await postRpc(server, "SendMessage", sealedParams(client, tmp.identity, notice("cancel me", "k2"), { returnImmediately: true })))
       expect(heard.length).toBeGreaterThanOrEqual(4)
     })
   })
 
   it("reads the sealed repeat answer as the peer's own", async () => {
     const { server, client, tmp } = await agent(async () => ({ response: "ok" }))
-    const send = async () => {
-      const sealed = sealChatMessage({ sodium, from: client, recipientDid: tmp.identity.did, recipientEd25519Pub: tmp.identity.ed25519Pub, text: notice("seal it") })
-      return taskOf(await postRpc(server, "SendMessage", { message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: sealed.parts } }))
-    }
+    const send = async () => taskOf(await postRpc(server, "SendMessage", sealedParams(client, tmp.identity, notice("seal it"))))
     await send()
     const repeat = await send()
     const opened = await openChatMessage({ sodium, self: client, message: repeat.status.message as A2AMessage, senderDid: tmp.identity.did, senderEd25519Pub: tmp.identity.ed25519Pub })

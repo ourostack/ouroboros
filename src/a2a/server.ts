@@ -588,21 +588,19 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     return answerAtIntake(rpcId, inbound, reply, responseStyle, { did: senderDid, ed25519Pub: pinned.ed25519Pub, conversationId })
   }
 
-  /** Answer a message without a turn: a completed task, its reply sealed to a verified sender. */
+  /** Answer a verified sender's message without a turn: a completed task with the reply sealed to the sender. */
   const answerAtIntake = (
     rpcId: A2AJsonRpcRequest["id"],
     inbound: A2AMessage,
     reply: string,
     responseStyle: A2AResponseStyle,
-    sealTo?: { did: string; ed25519Pub: Uint8Array; conversationId?: string },
+    sealTo: { did: string; ed25519Pub: Uint8Array; conversationId?: string },
   ): A2AJsonRpcResponse => {
     // The signed conversation id, never the outer contextId: friends has already held it to its length limit.
-    const responseParts = sealTo
-      ? sealChatMessage({
-        sodium: inboundShareDeps!.sodium, from: options.identity!, recipientDid: sealTo.did, recipientEd25519Pub: sealTo.ed25519Pub,
-        text: reply, ...(sealTo.conversationId ? { conversationId: sealTo.conversationId } : {}),
-      }).parts
-      : undefined
+    const responseParts = sealChatMessage({
+      sodium: inboundShareDeps!.sodium, from: options.identity!, recipientDid: sealTo.did, recipientEd25519Pub: sealTo.ed25519Pub,
+      text: reply, ...(sealTo.conversationId ? { conversationId: sealTo.conversationId } : {}),
+    }).parts
     const accessToken = randomUUID()
     const task = taskFor({ taskId: randomUUID(), accessTokenHash: accessTokenHash(accessToken), contextId: inbound.contextId ?? "default", inbound, state: "TASK_STATE_COMPLETED", response: reply, responseParts })
     taskStore.put(task, accessTokenScope(accessToken))
@@ -695,13 +693,14 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     // unauthenticated sentinel (text path, behavior-preserved).
     const peerAgentId = verifiedPeerAgentId ?? untrustedTurnPeerExternalId()
     const peerName = verifiedPeerName ?? senderHint.name
-    // A delegated command is checked and run on its own terms; anything else naming a dedupe key it already took with the same ask is answered here.
-    const dedupeId = verifiedChat?.onBehalfOf === "principal" ? null : dedupe.identify(peerAgentId, text)
+    // A verified sender's message naming a dedupe key it already sent with the same ask is answered here. Unverified
+    // senders share one id, so one could silence another; a delegated command is checked and run on its own terms.
+    const dedupeId = verifiedChat && verifiedChat.onBehalfOf !== "principal" ? dedupe.identify(peerAgentId, text) : null
     if (dedupeId && dedupe.taken(dedupeId)) {
       emitNervesEvent({ component: "channels", event: "channel.a2a_intake_duplicate", message: "answered a repeat of an A2A message already taken under its dedupe key, without a turn", meta: { agentName: options.agentName, peerAgentId, dedupeKey: dedupeId.key } })
       const reply = `Already have this: a message with dedupe key "${dedupeId.key}" and the same ask arrived before, so no new turn ran. Change the ask to send it as new.`
-      const pinned = verifiedChat ? inboundShareDeps!.pinStore.get(verifiedChat.did)! : undefined
-      return answerAtIntake(rpc.id, inbound, reply, responseStyle, pinned ? { did: verifiedChat!.did, ed25519Pub: pinned.ed25519Pub, conversationId: verifiedChat!.conversationId } : undefined)
+      const pinned = inboundShareDeps!.pinStore.get(verifiedChat!.did)!
+      return answerAtIntake(rpc.id, inbound, reply, responseStyle, { did: verifiedChat!.did, ed25519Pub: pinned.ed25519Pub, conversationId: verifiedChat!.conversationId })
     }
     const continuationToken = accessTokenFromParams(rpc.params)
     const continuationTask = inbound.taskId && continuationToken
@@ -788,7 +787,9 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     context: { accessToken?: string; friend?: FriendRecord },
   ): Promise<A2AJsonRpcResponse> => {
     if (closing) {
-      // Recorded but not started, with no attempt spent: the next process replays it or records why not.
+      // Recorded but not started, with no attempt spent: the next process replays it or records why not. A direct one
+      // is not replayed, so its dedupe key goes back now, before a resend could meet it.
+      if (record.origin === "direct" && record.dedupe) dedupe.forget(record.dedupe)
       return errorResponse(rpcId, -32000, AGENT_RESTARTING)
     }
     try {
@@ -886,7 +887,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       const spokeEntry = journal.get(inboundId)
       const spoke = spokeEntry?.spoke === true
       if (stop === "shutdown" && record.origin !== "direct" && !spoke) {
-        // Nobody waits on a relayed message's reply: it stays pending, and the next process runs it again. A clean
+        // Nobody waits on a relayed or taken message's reply: it stays pending, and the next process runs it again. A clean
         // shutdown is not the turn failing, so it gives its attempt back; only crashes use attempts up.
         journal.refundAttempt(inboundId)
         return errorResponse(rpcId, -32000, AGENT_RESTARTING)
