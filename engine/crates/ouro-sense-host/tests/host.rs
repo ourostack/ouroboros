@@ -623,7 +623,7 @@ fn a_sense_is_addressable_before_it_sees_its_handshake_answer_and_the_answer_com
     ));
     assert!(matches!(
         frames.next_frame().unwrap(),
-        Some(Frame::Request { .. })
+        Some(Frame::Notification { method: m, .. }) if m == method::ACTION_REQUEST
     ));
     drop(action);
 }
