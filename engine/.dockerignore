@@ -1,0 +1,5 @@
+target/
+apps/
+actions/
+.git/
+**/.DS_Store

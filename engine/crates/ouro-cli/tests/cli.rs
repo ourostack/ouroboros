@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_cli::{EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, run};
+use ouro_cli::{
+    AgentResolveError, EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, cli_version,
+    resolve_agent_bundle, run,
+};
 use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -434,6 +437,19 @@ fn serve_commands_are_listed_and_need_the_process_stdio() {
         .map(|c| c["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"mcp-serve") && names.contains(&"acp-serve"));
+    let mcp = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mcp-serve")
+        .unwrap();
+    assert!(
+        mcp["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "--agent")
+    );
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");
     let refused = call(&[
@@ -444,4 +460,252 @@ fn serve_commands_are_listed_and_need_the_process_stdio() {
         "--json",
     ]);
     assert_eq!(refused.exit, EXIT_REFUSED);
+}
+
+fn named_bundle(dir: &Path, name: &str, provider: &str) -> PathBuf {
+    let root = dir.join(format!("{name}.ouro"));
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": name,
+            "outward": {"provider": provider, "model": "m1"},
+            "inner": {"provider": provider, "model": "m1"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    root
+}
+
+#[test]
+fn resolve_agent_bundle_supports_agent_home_standard_bundles_and_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("agent-home");
+    let user_home = tmp.path().join("user-home");
+
+    let alpha = named_bundle(&agent_home, "alpha", "synthetic");
+    let lib = tmp.path().join("agent-home/SerpentGuide.ouro");
+    write(
+        &lib,
+        "agent.json",
+        &json!({"name": "SerpentGuide", "kind": "library"}).to_string(),
+    );
+    let beta = named_bundle(&user_home.join("AgentBundles"), "beta", "synthetic");
+
+    // OURO_AGENT_HOME finds named bundle directly
+    assert_eq!(
+        resolve_agent_bundle("alpha", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // Trailing .ouro suffix is accepted
+    assert_eq!(
+        resolve_agent_bundle("alpha.ouro", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // "default" resolves to the single non-library bundle (ignoring library bundles)
+    assert_eq!(
+        resolve_agent_bundle("default", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // OURO_AGENT_HOME pointing directly at a bundle directory works
+    assert_eq!(
+        resolve_agent_bundle("alpha", Some(&alpha), None).unwrap(),
+        alpha
+    );
+    assert_eq!(
+        resolve_agent_bundle("default", Some(&alpha), None).unwrap(),
+        alpha
+    );
+    // Without OURO_AGENT_HOME, resolves against <home>/AgentBundles/<name>.ouro
+    assert_eq!(
+        resolve_agent_bundle("beta", None, Some(&user_home)).unwrap(),
+        beta
+    );
+    assert_eq!(
+        resolve_agent_bundle("default", None, Some(&user_home)).unwrap(),
+        beta
+    );
+
+    // Multiple non-library bundles without default.ouro refuses ambiguously and lists them
+    let _gamma = named_bundle(&agent_home, "gamma", "synthetic");
+    match resolve_agent_bundle("default", Some(&agent_home), None) {
+        Err(AgentResolveError::NotFound {
+            name, available, ..
+        }) => {
+            assert_eq!(name, "default");
+            assert_eq!(available, vec!["alpha", "gamma"]);
+        }
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // Rejects path traversal and empty names
+    for bad in ["", "   ", "../escape", "a/b", "a\\b", "C:foo"] {
+        assert!(
+            matches!(
+                resolve_agent_bundle(bad, Some(&agent_home), None),
+                Err(AgentResolveError::InvalidName { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+fn serve_with_env(args: &[&str], envs: &[(&str, &str)], requests: &[Value]) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.args(args)
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    let mut pending = requests.iter().filter(|r| r.get("id").is_some()).count();
+    let mut replies = Vec::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while pending > 0 {
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("mcp-serve closed stdout early"))
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v.get("id").is_some() && v.get("method").is_none() {
+            pending -= 1;
+        }
+        replies.push(v);
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp-serve exited with {status}");
+    replies
+}
+
+#[test]
+fn mcp_serve_resolves_agent_flag_respects_bundle_precedence_and_errors_with_ax() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("ouro-home");
+    let user_home = tmp.path().join("fake-home");
+
+    let named = named_bundle(&agent_home, "aria", "synthetic");
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", named.to_str().unwrap(), "--json"]).exit,
+        EXIT_DONE
+    );
+    let default_home = named_bundle(&user_home.join("AgentBundles"), "default", "synthetic");
+    assert_eq!(
+        call(&[
+            "migrate-arc",
+            "--bundle",
+            default_home.to_str().unwrap(),
+            "--json"
+        ])
+        .exit,
+        EXIT_DONE
+    );
+
+    let init_reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ];
+
+    // 1. --agent resolves via OURO_AGENT_HOME
+    let replies = serve_with_env(
+        &["mcp-serve", "--agent", "aria", "--synthetic"],
+        &[("OURO_AGENT_HOME", agent_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 2. --agent default resolves via ~/AgentBundles/default.ouro (matching plugins/ouroboros-agent/mcp.json)
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let replies = serve_with_env(
+        &["mcp-serve", "--agent", "default", "--synthetic"],
+        &[(home_key, user_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 3. Explicit --bundle takes precedence over --agent (even if --agent does not exist)
+    let replies = serve_with_env(
+        &[
+            "mcp-serve",
+            "--bundle",
+            named.to_str().unwrap(),
+            "--agent",
+            "does-not-exist",
+            "--synthetic",
+        ],
+        &[("OURO_AGENT_HOME", agent_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 4. Missing agent returns Ouro AX error (both JSON outcome/1 and single-line text Fix:)
+    let missing_json = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["mcp-serve", "--agent", "ghost", "--synthetic", "--json"])
+        .env("OURO_AGENT_HOME", &agent_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing_json.status.code(), Some(EXIT_REFUSED));
+    assert!(missing_json.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&missing_json.stdout).unwrap();
+    assert_eq!(v["ax"], "outcome/1");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "agent_not_found");
+    assert_eq!(v["error"]["repair"]["actor"], "agent-runnable");
+    assert_eq!(v["error"]["detail"]["available"], json!(["aria"]));
+    assert!(v["error"]["fix"].as_str().unwrap().contains("--agent aria"));
+
+    let missing_text = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["mcp-serve", "--agent", "ghost", "--synthetic"])
+        .env("OURO_AGENT_HOME", &agent_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing_text.status.code(), Some(EXIT_REFUSED));
+    assert!(missing_text.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&missing_text.stderr);
+    let trimmed = stderr.trim_end_matches('\n');
+    assert!(
+        !trimmed.contains('\n'),
+        "expected one-line error: {trimmed}"
+    );
+    assert!(trimmed.starts_with("ouro-v2: --agent ghost:"), "{trimmed}");
+    assert!(trimmed.contains("Fix:"), "{trimmed}");
+
+    // 5. Traversal in --agent exits with usage error (exit 2)
+    let bad = call(&["mcp-serve", "--agent", "../escape", "--json"]);
+    assert_eq!(bad.exit, EXIT_USAGE);
+    assert_eq!(json_of(&bad)["error"]["code"], "usage");
+}
+
+#[test]
+fn version_flag_reports_version_in_text_and_json_without_bundle() {
+    let text = call(&["--version"]);
+    assert_eq!(text.exit, EXIT_DONE);
+    assert_eq!(text.stdout.trim(), format!("ouro-v2 {}", cli_version()));
+    assert!(text.stderr.is_empty());
+
+    let short = call(&["-V"]);
+    assert_eq!(short.exit, EXIT_DONE);
+    assert_eq!(short.stdout, text.stdout);
+
+    let js = call(&["--version", "--json"]);
+    assert_eq!(js.exit, EXIT_DONE);
+    let v = json_of(&js);
+    assert_eq!(v["ax"], "outcome/1");
+    assert_eq!(v["action"], "version");
+    assert_eq!(v["data"]["tool"], "ouro-v2");
+    assert_eq!(v["data"]["version"], cli_version());
 }

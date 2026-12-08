@@ -3,8 +3,9 @@
 //! Hackamore is an *optional* Agent Plugin; nothing here is compiled against
 //! hackamore code. A plugin qualifies when it is already loaded and verified
 //! (see [`crate::plugins::load_pinned`]), is named [`HACKAMORE_PLUGIN_NAME`],
-//! declares `"ouro": {"contract": "computer-use/1"}` and declares exactly one
-//! MCP server. Absence is a normal state, never an error for core.
+//! declares `"contract": "computer-use/1"` (under `extensions["bot.ouro.plugin"]`
+//! or legacy top-level `ouro`) and declares exactly one MCP server. Absence is
+//! a normal state, never an error for core.
 //!
 //! Every tool exposed by that server is **Consequential**: it drives the
 //! user's real desktop, so hosts must ask for confirmation before each call
