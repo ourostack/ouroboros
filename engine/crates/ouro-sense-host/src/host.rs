@@ -282,6 +282,7 @@ impl Host {
             paused,
         };
         let _ = out.send(&Frame::ok(id, &result));
+        std::thread::sleep(std::time::Duration::from_millis(300)); // DEMO ONLY
         let link = Arc::new(SenseLink::new(
             &hello.sense_id,
             hello.capabilities,
