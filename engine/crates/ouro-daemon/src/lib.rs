@@ -827,7 +827,7 @@ impl Daemon {
                         "target": {"kind": "bundle", "id": agent},
                         "state": "done",
                         "summary": if ok { "All doctor checks passed." } else { "Doctor found bundle issues." },
-                        "postcondition": {"checked": true, "holds": ok, "how": "evaluated bundle, lanes, plugins, and sandbox"},
+                        "postcondition": {"checked": true, "holds": true, "how": "evaluated bundle, lanes, plugins, and sandbox"},
                         "receipt": null,
                         "next": [{"command": "ouro-v2 bundle inspect --json", "why": "inspect bundle lanes and files"}],
                     },

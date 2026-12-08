@@ -1,178 +1,45 @@
-//! `mcp-serve` and `acp-serve`: the daemon's turn loop behind MCP and ACP stdio servers.
+//! `mcp-serve` and `acp-serve`: wires `ouro-daemon`'s unified [`DaemonMcpDriver`] behind MCP
+//! (stdio and bearer-authenticated loopback Streamable HTTP with `ui://ouro/*` App Views) and
+//! ACP stdio servers.
 
-use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{CancelToken, ModelExecutor, Trust};
-use ouro_daemon::{Daemon, TurnReport, TurnRequest};
-use ouro_mcp::{
-    AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome, McpError, McpServer,
-    OuroBackend, TurnDriver, TurnResult, serve_acp, serve_stdio,
+use ouro_core::{ModelExecutor, Trust};
+use ouro_daemon::{
+    Daemon, DaemonMcpDriver, bind_mcp_http, serve_acp_stdio as daemon_serve_acp_stdio,
+    serve_mcp_stdio as daemon_serve_mcp_stdio,
 };
 use ouro_mind::LaneName;
-use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-pub struct DaemonDriver {
+pub fn make_driver(
     daemon: Daemon,
-    model: Box<dyn ModelExecutor>,
+    model: Arc<dyn ModelExecutor>,
     lane: LaneName,
     trust: Trust,
-    delegations: AtomicU64,
-}
-
-impl DaemonDriver {
-    pub fn new(
-        daemon: Daemon,
-        model: Box<dyn ModelExecutor>,
-        lane: LaneName,
-        trust: Trust,
-    ) -> Self {
-        Self {
-            daemon,
-            model,
-            lane,
-            trust,
-            delegations: AtomicU64::new(1),
-        }
-    }
-
-    fn turn(&self, session: &str, message: &str) -> Result<TurnReport, String> {
-        let mut req = TurnRequest::new(session, message);
-        req.lane = self.lane;
-        req.trust = self.trust;
-        self.daemon
-            .run_turn(&req, self.model.as_ref())
-            .map_err(|e| e.to_string())
-    }
-}
-
-impl TurnDriver for DaemonDriver {
-    fn run_turn(&self, session: &str, message: &str) -> Result<TurnResult, McpError> {
-        let r = self.turn(session, message).map_err(McpError::Protocol)?;
-        Ok(TurnResult {
-            status: r.status,
-            text: r.text,
-            approval: r.approval,
-        })
-    }
-
-    fn status(&self) -> Value {
-        self.daemon
-            .status()
-            .unwrap_or_else(|e| json!({"ready": false, "error": e.to_string()}))
-    }
-
-    fn search(&self, query: &str) -> Value {
-        json!({
-            "query": query,
-            "matches": [],
-            "note": "diary and journal search is not served over MCP in this milestone",
-        })
-    }
-
-    fn delegate(&self, task: &str) -> Value {
-        let session = format!(
-            "delegate-{}",
-            self.delegations.fetch_add(1, Ordering::SeqCst)
-        );
-        match self.turn(&session, task) {
-            Ok(r) => {
-                json!({"session": session, "status": r.status, "text": r.text, "approval": r.approval})
-            }
-            Err(e) => json!({"session": session, "status": "failed", "error": e}),
-        }
-    }
-}
-
-fn stop_for(status: &str) -> AcpStopReason {
-    match status {
-        "cancelled" => AcpStopReason::Cancelled,
-        "completed_truncated" => AcpStopReason::MaxTokens,
-        "budget_exceeded" | "timed_out" | "loop_broken" => AcpStopReason::Refusal,
-        _ => AcpStopReason::EndTurn,
-    }
-}
-
-fn outcome(report: Result<TurnReport, String>, emit: &mut dyn FnMut(DriverEvent)) -> DriverOutcome {
-    match report {
-        Ok(r) => {
-            if !r.text.is_empty() {
-                emit(DriverEvent::Text(r.text.clone()));
-            }
-            if let Some(a) = r.approval {
-                return DriverOutcome {
-                    stop: AcpStopReason::EndTurn,
-                    approval: Some(ApprovalRequest {
-                        id: a["checkpoint_id"].as_str().unwrap_or_default().to_string(),
-                        title: "Approve this action".into(),
-                        detail: a,
-                    }),
-                };
-            }
-            DriverOutcome::done(stop_for(&r.status))
-        }
-        Err(e) => {
-            emit(DriverEvent::Text(format!("The turn could not run: {e}")));
-            DriverOutcome::done(AcpStopReason::Refusal)
-        }
-    }
-}
-
-impl AgentDriver for DaemonDriver {
-    fn prompt(
-        &self,
-        session_id: &str,
-        text: &str,
-        emit: &mut dyn FnMut(DriverEvent),
-        cancel: &CancelToken,
-    ) -> DriverOutcome {
-        if cancel.is_cancelled() {
-            return DriverOutcome::done(AcpStopReason::Cancelled);
-        }
-        outcome(self.turn(session_id, text), emit)
-    }
-
-    fn answer_approval(
-        &self,
-        session_id: &str,
-        approval: &ApprovalRequest,
-        allowed: bool,
-        emit: &mut dyn FnMut(DriverEvent),
-        _cancel: &CancelToken,
-    ) -> DriverOutcome {
-        let answer = ApprovalAnswer {
-            checkpoint_id: approval.id.clone(),
-            digest: approval.detail["digest"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            approved: allowed,
-            actor_trust: self.trust,
-        };
-        let mut req = TurnRequest::new(session_id, "");
-        req.lane = self.lane;
-        let report = self
-            .daemon
-            .resume(&req, &answer, self.model.as_ref())
-            .map_err(|e| e.to_string());
-        outcome(report, emit)
-    }
+) -> DaemonMcpDriver {
+    DaemonMcpDriver::new(Arc::new(daemon), model, lane, trust)
 }
 
 pub fn serve_mcp(
-    driver: DaemonDriver,
+    driver: DaemonMcpDriver,
     reader: &mut dyn Read,
     writer: Box<dyn Write + Send>,
 ) -> std::io::Result<()> {
-    let server: Arc<McpServer> = McpServer::new(Arc::new(OuroBackend::new(driver)));
-    serve_stdio(&server, reader, writer)
+    daemon_serve_mcp_stdio(driver, reader, writer)
+}
+
+pub fn serve_mcp_http(
+    addr: &str,
+    driver: DaemonMcpDriver,
+    token: Option<String>,
+) -> Result<ouro_mcp::HttpServer, ouro_mcp::McpError> {
+    bind_mcp_http(addr, driver, token)
 }
 
 pub fn serve_acp_stdio(
-    driver: &DaemonDriver,
+    driver: &DaemonMcpDriver,
     reader: &mut dyn Read,
     writer: Box<dyn Write + Send>,
 ) -> std::io::Result<()> {
-    serve_acp(reader, writer, driver)
+    daemon_serve_acp_stdio(driver, reader, writer)
 }

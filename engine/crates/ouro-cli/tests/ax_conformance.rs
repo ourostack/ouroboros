@@ -1,0 +1,414 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Automated Ouro AX conformance suite for `ouro-v2` matching `ourostack/ouro-ui-core`
+//! (`rust/ouro-ax`) standards:
+//! - `help --json` machine-readable catalog schema,
+//! - single-line `--json` stdout output with zero ANSI escape sequences,
+//! - valid `ax: "outcome/1"` envelopes across every command and failure path,
+//! - deterministic exit codes (`0` ok, `1` error, `2` usage, `3` findings),
+//! - one-line human error messages naming the concrete fix (`ouro-v2: <thing>: <problem>. Fix: <fix>.`),
+//! - real end-to-end daemon lifecycle (`up` -> `status` -> `senses` -> `run-turn` -> `approvals` -> `down`).
+
+use ouro_cli::ax::{OUTCOME_VERSION, validate_outcome};
+use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_USAGE, Output, run};
+use serde_json::{Value, json};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn synthetic_bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("ax-agent.ouro");
+    write(&root, ".gitignore", "state/\n");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "ax-agent",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {"cli": {"enabled": true}, "teams": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "Keep promises and obey Ouro AX.");
+    write(
+        &root,
+        "arc/obligations/obl-1.json",
+        &json!({"id": "obl-1", "status": "open", "title": "Verify AX"}).to_string(),
+    );
+    root
+}
+
+fn call(args: &[&str]) -> Output {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    run(&owned, &mut Cursor::new(Vec::new()))
+}
+
+fn assert_single_line_json(out: &Output) -> Value {
+    assert!(
+        out.stderr.is_empty(),
+        "--json output must write to stdout only, got stderr: {:?}",
+        out.stderr
+    );
+    assert!(
+        !out.stdout.contains('\u{1b}'),
+        "output must contain zero ANSI escape codes"
+    );
+    let trimmed = out.stdout.trim_end_matches('\n');
+    assert!(
+        !trimmed.contains('\n'),
+        "--json must be a single line, got:\n{trimmed}"
+    );
+    serde_json::from_str(trimmed).unwrap_or_else(|e| panic!("invalid JSON ({e}): {trimmed}"))
+}
+
+fn assert_valid_ax_outcome(out: &Output) -> Value {
+    let v = assert_single_line_json(out);
+    assert_eq!(v["ax"], OUTCOME_VERSION, "missing ax: outcome/1 in {v}");
+    let errs = validate_outcome(&v);
+    assert!(errs.is_empty(), "outcome/1 invalid: {errs:?}\nvalue={v}");
+    v
+}
+
+fn assert_one_line_error_with_fix(out: &Output) {
+    assert!(
+        out.stdout.is_empty(),
+        "text error must not pollute stdout: {:?}",
+        out.stdout
+    );
+    assert!(
+        !out.stderr.contains('\u{1b}'),
+        "error must contain zero ANSI escape codes"
+    );
+    let trimmed = out.stderr.trim_end_matches('\n');
+    assert!(
+        !trimmed.contains('\n'),
+        "error text must be exactly one line, got:\n{trimmed}"
+    );
+    assert!(
+        trimmed.starts_with("ouro-v2: "),
+        "error line must start with tool name `ouro-v2: `, got: {trimmed}"
+    );
+    assert!(
+        trimmed.contains("Fix:"),
+        "error line must name the concrete fix (`Fix:`), got: {trimmed}"
+    );
+}
+
+#[test]
+fn help_json_conforms_to_ouro_ax_catalog_schema() {
+    let out = call(&["help", "--json"]);
+    assert_eq!(out.exit, EXIT_DONE);
+    let v = assert_single_line_json(&out);
+
+    assert_eq!(v["tool"], "ouro-v2");
+    assert!(v["about"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(v["effects"]["private"].is_string());
+    assert!(v["effects"]["others"].is_string());
+    assert!(v["switches"].is_array());
+    assert!(v["agents"].is_array());
+    assert!(v["personOnly"].is_array());
+    assert!(v["voice"].is_array());
+    assert!(v["errorShape"]["error"]["message"].is_string());
+
+    // Base exit codes 0 ok, 1 error, 2 usage, 3 findings must be numbered without gaps.
+    let exits = v["exitCodes"].as_array().unwrap();
+    assert_eq!(exits.len(), 4);
+    for (idx, expected_name) in ["ok", "error", "usage", "findings"].iter().enumerate() {
+        assert_eq!(exits[idx]["code"], json!(idx));
+        assert_eq!(exits[idx]["name"], json!(expected_name));
+    }
+
+    let commands = v["commands"].as_array().unwrap();
+    let required_commands = [
+        "status",
+        "up",
+        "down",
+        "doctor",
+        "auth",
+        "bundle inspect",
+        "migrate-arc",
+        "senses",
+        "approvals",
+        "mcp-serve",
+        "acp-serve",
+        "run-turn",
+        "help",
+    ];
+    for name in required_commands {
+        let cmd = commands
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("missing required command `{name}` in help --json"));
+        assert!(
+            matches!(cmd["effect"].as_str(), Some("private" | "others")),
+            "command `{name}` effect must be private|others"
+        );
+        assert!(cmd["whoSees"].is_string(), "{name}");
+        assert!(
+            cmd["summary"].as_str().is_some_and(|s| !s.is_empty()),
+            "{name}"
+        );
+        assert!(
+            cmd["usage"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("ouro-v2")),
+            "{name}"
+        );
+        assert_eq!(cmd["inputSchema"]["type"], "object", "{name}");
+        assert_eq!(cmd["inputSchema"]["additionalProperties"], false, "{name}");
+        assert!(
+            cmd["examples"].as_array().is_some_and(|e| !e.is_empty()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_standard_command_emits_valid_single_line_ax_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let b = root.to_str().unwrap();
+
+    // 1. status
+    let st = call(&["status", "--bundle", b, "--json"]);
+    assert_eq!(st.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&st);
+    assert_eq!(v["action"], "status");
+    assert_eq!(v["state"], "done");
+
+    // 2. doctor (healthy -> exit 0)
+    let doc = call(&["doctor", "--bundle", b, "--json"]);
+    assert_eq!(doc.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&doc);
+    assert_eq!(v["action"], "doctor");
+    assert_eq!(v["data"]["ok"], true);
+
+    // 3. bundle inspect
+    let insp = call(&["bundle", "inspect", "--bundle", b, "--json"]);
+    assert_eq!(insp.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&insp);
+    assert_eq!(v["action"], "bundle inspect");
+    assert!(
+        v["data"]["skills"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("skill-management"))
+    );
+
+    // 4. migrate-arc (--export --prune-stale)
+    let mig = call(&[
+        "migrate-arc",
+        "--bundle",
+        b,
+        "--export",
+        "--prune-stale",
+        "--json",
+    ]);
+    assert_eq!(mig.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&mig);
+    assert_eq!(v["action"], "migrate-arc");
+    assert!(v["data"]["export"].is_object());
+
+    // 5. senses (read, --pause, --resume)
+    let sen = call(&["senses", "--bundle", b, "--json"]);
+    assert_eq!(sen.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&sen);
+    assert_eq!(v["data"]["paused"], false);
+
+    let paused = call(&["senses", "--bundle", b, "--pause", "--json"]);
+    assert_eq!(paused.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&paused);
+    assert_eq!(v["data"]["paused"], true);
+
+    let resumed = call(&["senses", "--bundle", b, "--resume", "--json"]);
+    assert_eq!(resumed.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&resumed);
+    assert_eq!(v["data"]["paused"], false);
+
+    // 6. approvals (empty list)
+    let appr = call(&["approvals", "--bundle", b, "--json"]);
+    assert_eq!(appr.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&appr);
+    assert_eq!(v["data"]["approvals"], json!([]));
+
+    // 7. auth (--check)
+    let auth = call(&[
+        "auth",
+        "--bundle",
+        b,
+        "--provider",
+        "anthropic",
+        "--check",
+        "--json",
+    ]);
+    assert_eq!(auth.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&auth);
+    assert_eq!(v["action"], "auth");
+    assert_eq!(v["data"]["provider"], "anthropic");
+
+    // 8. run-turn
+    let turn = call(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--synthetic",
+        "--message",
+        "hello ax",
+        "--json",
+    ]);
+    assert_eq!(turn.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&turn);
+    assert_eq!(v["action"], "run-turn");
+    assert_eq!(v["data"]["text"], "synthetic reply: hello ax");
+
+    // 9. down (when not running -> clean idempotent outcome)
+    let down = call(&["down", "--bundle", b, "--json"]);
+    assert_eq!(down.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&down);
+    assert_eq!(v["data"]["was_running"], false);
+}
+
+#[test]
+fn errors_follow_deterministic_exit_codes_and_one_line_fix_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let b = root.to_str().unwrap();
+
+    // Unknown command with typo -> exit 2, did_you_mean suggestion, one-line Fix text & valid JSON outcome.
+    let typo_text = call(&["statuz"]);
+    assert_eq!(typo_text.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&typo_text);
+    assert!(typo_text.stderr.contains("status"), "{}", typo_text.stderr);
+
+    let typo_json = call(&["statuz", "--json"]);
+    assert_eq!(typo_json.exit, EXIT_USAGE);
+    let v = assert_valid_ax_outcome(&typo_json);
+    assert_eq!(v["state"], "refused");
+    assert_eq!(v["error"]["code"], "usage");
+    assert_eq!(v["error"]["exit"], EXIT_USAGE);
+
+    // Unknown flag -> exit 2, suggests closest flag.
+    let bad_flag = call(&["status", "--bundel", b]);
+    assert_eq!(bad_flag.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&bad_flag);
+    assert!(bad_flag.stderr.contains("--bundle"), "{}", bad_flag.stderr);
+
+    // Invalid enum value -> exit 2.
+    let bad_lane = call(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--message",
+        "x",
+        "--lane",
+        "nope",
+    ]);
+    assert_eq!(bad_lane.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&bad_lane);
+
+    // Conflicting flags (--pause --resume) -> exit 2.
+    let conflict = call(&["senses", "--bundle", b, "--pause", "--resume"]);
+    assert_eq!(conflict.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&conflict);
+
+    // Missing bundle -> exit 1, one-line Fix text and valid outcome/1 in JSON.
+    let missing = dir.path().join("nope.ouro");
+    let miss_text = call(&["status", "--bundle", missing.to_str().unwrap()]);
+    assert_eq!(miss_text.exit, EXIT_ERROR);
+    assert_one_line_error_with_fix(&miss_text);
+
+    let miss_json = call(&["status", "--bundle", missing.to_str().unwrap(), "--json"]);
+    assert_eq!(miss_json.exit, EXIT_ERROR);
+    let v = assert_valid_ax_outcome(&miss_json);
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["error"]["code"], "bundle_unreadable");
+
+    // Broken bundle -> doctor exits 3 (findings).
+    let broken = dir.path().join("broken.ouro");
+    write(
+        &broken,
+        "agent.json",
+        &json!({"name": "broken"}).to_string(),
+    );
+    let doc = call(&["doctor", "--bundle", broken.to_str().unwrap(), "--json"]);
+    assert_eq!(doc.exit, EXIT_FINDINGS);
+    let v = assert_valid_ax_outcome(&doc);
+    assert_eq!(v["findings"], true);
+}
+
+#[test]
+fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    let run_bin = |args: &[&str]| {
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    // Start daemon with `ouro-v2 up --synthetic --json`
+    let up = run_bin(&["up", "--bundle", b, "--synthetic", "--json"]);
+    assert!(
+        up.status.success(),
+        "up failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_json: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["ax"], OUTCOME_VERSION);
+    assert!(validate_outcome(&up_json).is_empty());
+    assert_eq!(up_json["data"]["already_running"], false);
+
+    // Calling `up` again is idempotent (singleton daemon).
+    let up2 = run_bin(&["up", "--bundle", b, "--synthetic", "--json"]);
+    assert!(up2.status.success());
+    let up2_json: Value = serde_json::from_slice(&up2.stdout).unwrap();
+    assert_eq!(up2_json["data"]["already_running"], true);
+
+    // `status` talks to the live daemon!
+    let status = run_bin(&["status", "--bundle", b, "--json"]);
+    assert!(status.status.success());
+    let st_json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st_json["data"]["daemon_running"], true);
+
+    // `run-turn` routes through the live daemon Control API!
+    let turn = run_bin(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--session",
+        "live-cli",
+        "--message",
+        "via live daemon",
+        "--json",
+    ]);
+    assert!(turn.status.success());
+    let turn_json: Value = serde_json::from_slice(&turn.stdout).unwrap();
+    assert_eq!(
+        turn_json["data"]["text"],
+        "synthetic reply: via live daemon"
+    );
+
+    // `senses --pause` toggles live daemon pause!
+    let paused = run_bin(&["senses", "--bundle", b, "--pause", "--json"]);
+    assert!(paused.status.success());
+    let p_json: Value = serde_json::from_slice(&paused.stdout).unwrap();
+    assert_eq!(p_json["data"]["paused"], true);
+
+    // `down` cleanly shuts down daemon and flushes snapshots!
+    let down = run_bin(&["down", "--bundle", b, "--json"]);
+    assert!(down.status.success());
+    let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(down_json["data"]["was_running"], true);
+    assert!(!root.join("state/daemon.json").exists());
+}
