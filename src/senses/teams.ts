@@ -2051,6 +2051,20 @@ interface ProactiveTeamsSessionSendDeps {
   botApi: TeamsBotApi
   store?: FriendStore
   createFriendStore?: () => FriendStore
+  agentRoot?: string
+}
+
+function resolveProactiveAgentRoot(deps: ProactiveTeamsSessionSendDeps): string | null {
+  if (deps.agentRoot) return deps.agentRoot
+  try {
+    return getAgentRoot()
+  } catch {
+    return null
+  }
+}
+
+function resolveProactiveAgentName(deps: ProactiveTeamsSessionSendDeps): string {
+  return deps.agentRoot ? path.basename(deps.agentRoot, ".ouro") : getAgentName()
 }
 
 function findAadObjectId(friend: FriendRecord): { aadObjectId: string; tenantId?: string } | undefined {
@@ -2065,7 +2079,7 @@ function findAadObjectId(friend: FriendRecord): { aadObjectId: string; tenantId?
 function resolveTeamsFriendStore(deps: ProactiveTeamsSessionSendDeps): FriendStore {
   return deps.store
     ?? deps.createFriendStore?.()
-    ?? new FileFriendStore(path.join(getAgentRoot(), "friends"))
+    ?? new FileFriendStore(path.join(deps.agentRoot ?? getAgentRoot(), "friends"))
 }
 
 function getTeamsConversations(botApi: TeamsBotApi): {
@@ -2170,7 +2184,7 @@ export async function sendProactiveTeamsMessageToSession(
     })
         if (isHeldForReturnReason(internalContentBlockReason)) {
       try {
-        holdNoticeForReturn(getAgentName(), params.friendId, params.text)
+        holdNoticeForReturn(resolveProactiveAgentName(deps), params.friendId, params.text)
       } catch {
         return { delivered: false, reason: "send_error" }
       }
@@ -2178,14 +2192,17 @@ export async function sendProactiveTeamsMessageToSession(
     return { delivered: false, reason: "internal_content_blocked" }
   }
 
-  const notice = evaluateOutboundNotice({ agentRoot: getAgentRoot(), channel: `teams:${params.friendId}`, text: params.text })
-  if (notice.action !== "send") {
-    if (notice.action === "hold") {
-      try { holdNoticeForReturn(getAgentName(), params.friendId, params.text) } catch { return { delivered: false, reason: "send_error" } }
+  const guardRoot = resolveProactiveAgentRoot(deps)
+  if (guardRoot) {
+    const notice = evaluateOutboundNotice({ agentRoot: guardRoot, channel: `teams:${params.friendId}`, text: params.text })
+    if (notice.action !== "send") {
+      if (notice.action === "hold") {
+        try { holdNoticeForReturn(resolveProactiveAgentName(deps), params.friendId, params.text) } catch { return { delivered: false, reason: "send_error" } }
+      }
+      return { delivered: true, suppressed: notice.action === "hold" ? "paused" : notice.reason }
     }
-    return { delivered: true, suppressed: notice.action === "hold" ? "paused" : notice.reason }
+    params = { ...params, text: notice.text }
   }
-  params = { ...params, text: notice.text }
 
   let conversationId: string | undefined
   let activityAttempted = false
@@ -2219,7 +2236,7 @@ export async function sendProactiveTeamsMessageToSession(
     // Recording never changes the result of a send that already went out.
     try {
       recordOutboundInSession({
-        agentRoot: getAgentRoot(), friendId: friend.id, channel: "teams", key: conversation.id, content: params.text, origin,
+        agentRoot: deps.agentRoot ?? getAgentRoot(), friendId: friend.id, channel: "teams", key: conversation.id, content: params.text, origin,
         deliveryId: params.deliveryId ?? `proactive:${randomUUID()}`, originLabel: OUTBOUND_ORIGIN_LABELS[origin],
       })
     } catch (error) {

@@ -393,7 +393,7 @@ describe("owner notice over Teams", () => {
     expect(botApi).toHaveBeenCalledTimes(1)
     expect(mockSend).toHaveBeenCalledWith(
       { friendId: "f1", sessionKey: "conv-1", text: "hello", textFormat: "plain", intent: "generic_outreach", captureReceipt: true, deliveryId: noticeDeliveryId("f1", ["n1"]), origin: "shepherd" },
-      expect.objectContaining({ botApi: { id: "p", conversations: {} } }),
+      expect.objectContaining({ botApi: { id: "p", conversations: {} }, agentRoot: root }),
     )
   })
 

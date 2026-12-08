@@ -329,7 +329,7 @@ export function createNoticeSender(agentRoot: string, deps: {
     const { sendProactiveTeamsMessageToSession } = await import("../teams")
     return sendProactiveTeamsMessageToSession(
       { friendId: target.friendId, sessionKey: target.key, text, textFormat: "plain", intent: "generic_outreach", captureReceipt: true, deliveryId, origin: deps.origin ?? "shepherd" },
-      { botApi: await bot, store: new FileFriendStore(path.join(agentRoot, "friends")) },
+      { botApi: await bot, store: new FileFriendStore(path.join(agentRoot, "friends")), agentRoot },
     )
   }
 }

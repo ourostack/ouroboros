@@ -204,7 +204,7 @@ describe("sendTeamsOffTurn", () => {
     expect(result).toEqual({ delivered: true })
     expect(mocks.teamsSend).toHaveBeenCalledWith(
       expect.objectContaining({ friendId: "ari", sessionKey: "chat-1", text: request.text, intent: "generic_outreach", origin: "send_message", deliveryId: expect.stringMatching(/^off-turn:[0-9a-f]{32}$/) }),
-      { botApi: bot },
+      { botApi: bot, agentRoot },
     )
     const ledger = JSON.parse(fs.readFileSync(path.join(agentRoot, "state", "teams", "off-turn-sent.json"), "utf-8"))
     expect(Object.values(ledger)).toEqual([1_000])
@@ -214,13 +214,13 @@ describe("sendTeamsOffTurn", () => {
     const authorizingSession = { friendId: "ari", channel: "cli", key: "session", trustLevel: "family" }
     const send = vi.fn().mockResolvedValue({ delivered: true })
     await sendTeamsOffTurn({ ...request, intent: "explicit_cross_chat", authorizingSession }, { agentRoot, send })
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ intent: "explicit_cross_chat", authorizingSession }), { botApi: bot })
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ intent: "explicit_cross_chat", authorizingSession }), { botApi: bot, agentRoot })
   })
 
   it("asks Teams for a delivery receipt only when the caller wants one", async () => {
     const send = vi.fn().mockResolvedValue({ delivered: false, reason: "send_error", delivery: { state: "not_sent" } })
     expect(await sendTeamsOffTurn({ ...request, captureReceipt: true }, { agentRoot, send })).toEqual({ delivered: false, reason: "send_error", delivery: { state: "not_sent" } })
-    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ captureReceipt: true }), { botApi: bot })
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ captureReceipt: true }), { botApi: bot, agentRoot })
     await sendTeamsOffTurn({ ...request, text: "no receipt" }, { agentRoot, send })
     expect(send.mock.calls.at(-1)![0]).not.toHaveProperty("captureReceipt")
   })
