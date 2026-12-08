@@ -7,9 +7,9 @@
 //! cancellation cleanly.
 
 use crate::{Daemon, TurnRequest};
-use ouro_core::{CancelToken, ModelExecutor, Trust};
+use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
-use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
@@ -17,7 +17,13 @@ use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::thread::JoinHandle;
 
 /// Implements `ouro_sense_host::runner::TurnRunner` directly against `Daemon`'s unified turn
 /// loop without double-journaling inbound or turn-attempt records.
@@ -147,7 +153,87 @@ fn parse_trust(s: &str) -> Option<Trust> {
     }
 }
 
+/// Default Unix domain socket path for out-of-process sense plugins (`<bundle>/state/sense.sock`).
+pub fn default_sense_socket_path(bundle_root: &Path) -> PathBuf {
+    bundle_root.join("state").join("sense.sock")
+}
+
+/// Validates a sense identifier and returns its auto-minted token path under
+/// `<bundle>/state/sense-tokens/<sense>.token`.
+pub fn sense_token_path(bundle_root: &Path, sense_id: &str) -> std::io::Result<PathBuf> {
+    let valid = !sense_id.is_empty()
+        && sense_id != "."
+        && sense_id != ".."
+        && !sense_id.contains('/')
+        && !sense_id.contains('\\')
+        && !sense_id.contains('\0')
+        && !sense_id.contains("..");
+    if !valid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid sense id `{sense_id}`"),
+        ));
+    }
+    Ok(bundle_root
+        .join("state")
+        .join("sense-tokens")
+        .join(format!("{sense_id}.token")))
+}
+
+/// Loads an existing non-empty token file at `<bundle>/state/sense-tokens/<sense>.token` or
+/// atomically mints a new 32-byte random hex token (directory `0700`, file `0600` on Unix).
+pub fn ensure_sense_token(
+    bundle_root: &Path,
+    sense_id: &str,
+) -> std::io::Result<(PathBuf, String)> {
+    let path = sense_token_path(bundle_root, sense_id)?;
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "token path has no parent")
+    })?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            return Ok((path, trimmed.to_string()));
+        }
+    }
+    let token = random_hex(&OsRng, 32);
+    let tmp = path.with_extension(format!("token.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(format!("{token}\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)?;
+    Ok((path, token))
+}
+
 /// Derives `HostConfig` from `agent.json`'s `senses` section plus any extra runtime bindings.
+///
+/// If an enabled sense has no explicit `token_sha256` in `agent.json`, automatically mints (or
+/// reuses) a 32-byte random hex token file at `<bundle>/state/sense-tokens/<sense>.token`
+/// (`0600` in a `0700` directory on Unix) and computes its SHA-256 for the `SenseBinding`.
 pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding>) -> HostConfig {
     let media_dir = daemon.bundle().root().join("state").join("media");
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, MediaPolicy::new(&media_dir));
@@ -162,7 +248,24 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
         if extra_bindings.iter().any(|b| b.sense_id == *name) {
             continue;
         }
-        if let Some(sha) = sc.settings.get("token_sha256").and_then(Value::as_str) {
+        let explicit_sha = sc
+            .settings
+            .get("token_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let token_sha256 = match explicit_sha {
+            Some(sha) => Some(sha),
+            None => match ensure_sense_token(daemon.bundle().root(), name) {
+                Ok((_, token)) => {
+                    daemon.redactor().add_vault_value(&token);
+                    Some(token_digest(&token))
+                }
+                Err(_) => None,
+            },
+        };
+        if let Some(sha) = token_sha256 {
             let ceiling = sc
                 .settings
                 .get("trust_ceiling")
@@ -181,7 +284,7 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
                 .unwrap_or(true);
             cfg.senses.push(SenseBinding {
                 sense_id: name.clone(),
-                token_sha256: sha.to_string(),
+                token_sha256: sha,
                 transports: vec![TransportBinding {
                     transport: transport.to_string(),
                     trust_ceiling: ceiling,
@@ -192,6 +295,140 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     }
     cfg.senses.extend(extra_bindings);
     cfg
+}
+
+/// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`.
+pub struct SenseSocketServer {
+    path: PathBuf,
+    host: Arc<Host>,
+    #[cfg(unix)]
+    stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SenseSocketServer {
+    /// Binds a Unix domain socket at `path` (`0600` on Unix), safely removing any stale socket
+    /// file left by a crashed process, and spawns a background accept thread that hands each
+    /// connection to `host.serve_connection`.
+    pub fn bind(path: impl AsRef<Path>, host: Arc<Host>) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use ouro_sense_sdk::transport::Connection;
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            use std::os::unix::net::{UnixListener, UnixStream};
+
+            let path = path.as_ref().to_path_buf();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_socket() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("refusing to replace non-socket path `{}`", path.display()),
+                    ));
+                }
+                match UnixStream::connect(&path) {
+                    Ok(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            format!("sense socket `{}` is already in use", path.display()),
+                        ));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let listener = UnixListener::bind(&path)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let accept_host = Arc::clone(&host);
+            let thread = std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(stream) = incoming else {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        continue;
+                    };
+                    let Ok(reader) = stream.try_clone() else {
+                        continue;
+                    };
+                    let Ok(closer) = stream.try_clone() else {
+                        continue;
+                    };
+                    let conn = Connection {
+                        reader: Box::new(reader),
+                        writer: Box::new(stream),
+                        closer: Arc::new(move || {
+                            let _ = closer.shutdown(std::net::Shutdown::Both);
+                        }),
+                    };
+                    let h = Arc::clone(&accept_host);
+                    std::thread::spawn(move || h.serve_connection(conn));
+                }
+            });
+
+            Ok(Self {
+                path,
+                host,
+                stop,
+                thread: Some(thread),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path.as_ref(), host);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unix domain sense sockets are only supported on Unix platforms",
+            ))
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn host(&self) -> &Arc<Host> {
+        &self.host
+    }
+
+    pub fn stop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            if !self.stop.swap(true, Ordering::SeqCst) {
+                let _ = UnixStream::connect(&self.path);
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            self.host.shutdown();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Drop for SenseSocketServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Constructs a live `ouro_sense_host::host::Host` wired into `daemon`.

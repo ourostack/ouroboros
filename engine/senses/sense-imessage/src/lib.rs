@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use api::{BlueBubblesApi, BlueBubblesConfig};
+pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
 pub use outbound::{IMessageHandler, OutboundConfig, ShutdownSignal};
 pub use server::WebhookServer;
 pub use webhook::{InboundSink, Webhook, WebhookConfig};
@@ -70,7 +70,7 @@ impl IMessageConfig {
             password: password.into(),
             webhook_secret: webhook_secret.into(),
             staging_dir,
-            allow_loopback_http: false,
+            allow_loopback_http: is_loopback_http_url(server_url),
             max_attachment_bytes: 10 * 1024 * 1024,
             outbound: OutboundConfig::default(),
         }

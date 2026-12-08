@@ -37,6 +37,8 @@ pub struct DaemonDescriptor {
     pub token: String,
     pub agent: String,
     pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sense_socket: Option<String>,
 }
 
 impl DaemonDescriptor {
@@ -154,6 +156,8 @@ pub struct ControlConfig {
     /// When true, writes `<bundle>/state/daemon.json` on bind and removes it on shutdown.
     pub write_descriptor: bool,
     pub default_lane: LaneName,
+    /// Optional Unix domain socket path served by `SenseSocketServer` for out-of-process senses.
+    pub sense_socket: Option<String>,
 }
 
 impl Default for ControlConfig {
@@ -163,6 +167,7 @@ impl Default for ControlConfig {
             bearer_token: None,
             write_descriptor: true,
             default_lane: LaneName::Outward,
+            sense_socket: None,
         }
     }
 }
@@ -171,6 +176,7 @@ struct ServerState {
     daemon: Arc<Daemon>,
     model: Arc<dyn ModelExecutor>,
     sense_host: Option<Host>,
+    sense_socket: Option<String>,
     token: String,
     default_lane: LaneName,
     started_at_ms: u64,
@@ -185,6 +191,7 @@ impl ServerState {
     fn request_shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.daemon.flush_snapshots_now();
+        self.daemon.detach_sense_host();
         self.events.publish(
             "shutdown",
             json!({"ok": true}),
@@ -240,13 +247,18 @@ impl ControlServer {
             .unwrap_or_else(|| random_hex(&OsRng, 32));
         daemon.redactor().add_vault_value(&token);
 
+        if let Some(ref host) = sense_host {
+            daemon.attach_sense_host(host.clone());
+        }
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
+        let sense_socket = config.sense_socket.clone();
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
             model,
             sense_host,
+            sense_socket: sense_socket.clone(),
             token: token.clone(),
             default_lane: config.default_lane,
             started_at_ms,
@@ -264,6 +276,7 @@ impl ControlServer {
                 token: token.clone(),
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
+                sense_socket,
             };
             write_descriptor(daemon.bundle().root(), &desc).map_err(|e| {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
@@ -744,7 +757,12 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
         }
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
-            Ok(data) => HttpResp::json(200, "OK", &data),
+            Ok(mut data) => {
+                if let (Some(sock), Some(obj)) = (&state.sense_socket, data.as_object_mut()) {
+                    obj.insert("sense_socket".into(), json!(sock));
+                }
+                HttpResp::json(200, "OK", &data)
+            }
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("GET", ["v1", "conversations"]) => match state.daemon.list_conversations() {
@@ -847,6 +865,90 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             "OK",
             &state.daemon.senses_snapshot(state.sense_host.as_ref()),
         ),
+        ("POST", ["v1", "senses", id, "send"]) => {
+            let sense_id = percent_decode(id);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Some(conversation_id) = body
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_conversation_id",
+                    "`conversation_id` (non-empty string) is required",
+                );
+            };
+            let Some(text) = body
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_text",
+                    "`text` (non-empty string) is required",
+                );
+            };
+            let idempotency_key = body
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "api:{sense_id}:{}-{}",
+                        state.daemon.clock().now_ms(),
+                        random_hex(&OsRng, 8)
+                    )
+                });
+            let Some(host) = state
+                .sense_host
+                .clone()
+                .or_else(|| state.daemon.sense_host())
+            else {
+                return HttpResp::err(
+                    503,
+                    "Service Unavailable",
+                    "sense_host_unavailable",
+                    "no sense host is active on this daemon",
+                );
+            };
+            match host.send_proactive(&sense_id, conversation_id, text, &idempotency_key) {
+                Ok(message_id) => {
+                    let payload = json!({
+                        "ok": true,
+                        "delivered": true,
+                        "sense": sense_id,
+                        "conversation_id": conversation_id,
+                        "message_id": message_id,
+                        "idempotency_key": idempotency_key,
+                    });
+                    state.events.publish(
+                        "sense_outbound",
+                        payload.clone(),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(200, "OK", &payload)
+                }
+                Err(msg) => {
+                    if msg.contains("paused") {
+                        HttpResp::err(409, "Conflict", "sense_paused", &msg)
+                    } else if msg.contains("not connected") {
+                        HttpResp::err(503, "Service Unavailable", "sense_disconnected", &msg)
+                    } else {
+                        HttpResp::err(502, "Bad Gateway", "outbound_failed", &msg)
+                    }
+                }
+            }
+        }
         ("GET", ["v1", "approvals"]) => match state.daemon.approvals_snapshot() {
             Ok(data) => HttpResp::json(200, "OK", &data),
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
@@ -1297,6 +1399,17 @@ impl ControlClient {
 
     pub fn senses(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/senses"))
+    }
+
+    pub fn send_sense_message(
+        &self,
+        sense_id: &str,
+        body: &Value,
+    ) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            &format!("/v1/senses/{}/send", percent_encode_segment(sense_id)),
+            body,
+        ))
     }
 
     pub fn approvals(&self) -> std::result::Result<Value, String> {

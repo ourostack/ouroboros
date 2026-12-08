@@ -6,14 +6,18 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{OsKeychainKeyStore, load_or_mint_seed, reject_plaintext_key_path};
 use sense_a2a::seen::FileSeenLedger;
-use sense_a2a::{A2AConfig, A2ASense};
+use sense_a2a::{A2AConfig, A2ASense, DirectSendOptions, send_direct};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const USAGE: &str = "usage: sense-a2a (--sense-socket <path> | --stdio) --token-file <path> \\
---agent-name <name> --listen <addr:port> --public-url <url> --seen-dir <path> \\
-[--keychain-service <svc>] [--identity-id <id>]";
+const USAGE: &str = "usage:
+  sense-a2a (--sense-socket <path> | --stdio) --token-file <path> \\
+    --agent-name <name> --listen <addr:port> --public-url <url> --seen-dir <path> \\
+    [--keychain-service <svc>] [--identity-id <id>]
+  sense-a2a send --to <url> --text <msg> [--agent-name <name>] \\
+    [--keychain-service <svc>] [--identity-id <id>] [--to-did <did>] \\
+    [--conversation-id <id>] [--ephemeral]";
 
 struct StderrSink;
 
@@ -88,8 +92,75 @@ fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
     }
 }
 
+#[derive(Default)]
+struct SendArgs {
+    to: Option<String>,
+    text: Option<String>,
+    agent_name: Option<String>,
+    keychain_service: Option<String>,
+    identity_id: Option<String>,
+    to_did: Option<String>,
+    conversation_id: Option<String>,
+    ephemeral: bool,
+    plaintext_key_file: Option<PathBuf>,
+}
+
+fn parse_send(mut it: impl Iterator<Item = String>) -> Result<SendArgs, String> {
+    let mut a = SendArgs::default();
+    while let Some(flag) = it.next() {
+        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match flag.as_str() {
+            "--to" => a.to = Some(val("--to")?),
+            "--text" => a.text = Some(val("--text")?),
+            "--agent-name" => a.agent_name = Some(val("--agent-name")?),
+            "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
+            "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--to-did" => a.to_did = Some(val("--to-did")?),
+            "--conversation-id" => a.conversation_id = Some(val("--conversation-id")?),
+            "--ephemeral" => a.ephemeral = true,
+            "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
+                a.plaintext_key_file = Some(val(&flag)?.into());
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn run_send(args: Vec<String>) -> Result<(), String> {
+    let a = parse_send(args.into_iter())?;
+    if let Some(p) = &a.plaintext_key_file {
+        reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
+    }
+    let to_url = a.to.ok_or("--to is required")?;
+    let text = a.text.ok_or("--text is required")?;
+    let identity = if a.ephemeral {
+        A2AIdentity::generate()?
+    } else {
+        let svc = a.keychain_service.unwrap_or_else(|| "bot.ouro.a2a".into());
+        let id_key = a
+            .identity_id
+            .or_else(|| a.agent_name.clone())
+            .unwrap_or_else(|| "default".into());
+        let store = OsKeychainKeyStore::new(&svc);
+        let seed = load_or_mint_seed(&store, &id_key).map_err(|e| e.to_string())?;
+        A2AIdentity::from_seed(seed)
+    };
+    let mut opts = DirectSendOptions::new(to_url, text);
+    opts.agent_name = a.agent_name;
+    opts.peer_did = a.to_did;
+    opts.conversation_id = a.conversation_id;
+    let reply = send_direct(&opts, &identity)?;
+    println!("{reply}");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
-    let a = parse(std::env::args().skip(1))?;
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("send") {
+        return run_send(raw.into_iter().skip(1).collect());
+    }
+    let a = parse(raw.into_iter())?;
     if let Some(p) = &a.plaintext_key_file {
         reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
     }

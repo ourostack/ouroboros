@@ -22,10 +22,11 @@
 //!
 //! # Limitations
 //!
-//! * A conversation's `serviceUrl` is learned from the first verified inbound activity and
-//!   kept in memory, so the agent can reply only after the user (or a conversation update)
-//!   reached the bot since the sense started. Proactive messaging into unseen conversations
-//!   is not supported.
+//! * Without `--conversations-file`, a conversation's `serviceUrl` is learned from the first
+//!   verified inbound activity and kept in memory. Passing `--conversations-file <path>` loads
+//!   pre-seeded conversation references on startup so proactive outbound Teams messages work
+//!   immediately on boot, and atomically persists newly verified inbound `serviceUrl`s back to
+//!   that file.
 //! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
 //!   Teams); both capabilities are declared `false`, and outbound attachments are noted in
 //!   the text instead of silently dropped.
@@ -60,7 +61,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use connector::BotApi;
-pub use hub::Hub;
+pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
 pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
 pub use outbound::{OutboundConfig, ShutdownSignal, TeamsHandler};
@@ -90,6 +91,9 @@ pub struct TeamsConfig {
     pub listen: String,
     pub allowed_tenants: Vec<String>,
     pub staging_dir: PathBuf,
+    /// Optional JSON map file of known conversations loaded on startup and updated atomically
+    /// when verified inbound activities arrive.
+    pub conversations_file: Option<PathBuf>,
     /// Lets tests (and local emulators) use `http://127.0.0.1` service and file URLs.
     pub allow_loopback_http: bool,
     pub outbound: OutboundConfig,
@@ -103,6 +107,7 @@ impl TeamsConfig {
             listen: listen.into(),
             allowed_tenants: vec![],
             staging_dir,
+            conversations_file: None,
             allow_loopback_http: false,
             outbound: OutboundConfig::default(),
             max_attachment_bytes: 10 * 1024 * 1024,
@@ -129,7 +134,12 @@ impl TeamsSense {
         tokens: Arc<dyn TokenProvider>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<TeamsSense> {
-        let hub = Arc::new(Hub::new());
+        let hub = Arc::new(match cfg.conversations_file.clone() {
+            Some(path) => {
+                Hub::with_conversations_file(path, cfg.allow_loopback_http, Some(&cfg.app_id))?
+            }
+            None => Hub::new(),
+        });
         let api = Arc::new(BotApi::new(Arc::clone(&tokens), cfg.allow_loopback_http));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(TeamsHandler::new(

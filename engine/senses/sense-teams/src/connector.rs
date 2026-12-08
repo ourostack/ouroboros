@@ -35,12 +35,15 @@ impl BotApi {
     }
 
     fn base_activity(kind: &str, conv_id: &str, r: &ConversationRef) -> Value {
-        json!({
+        let mut activity = json!({
             "type": kind,
             "from": {"id": r.bot.id, "name": r.bot.name},
-            "recipient": {"id": r.user.id, "name": r.user.name},
             "conversation": {"id": conv_id},
-        })
+        });
+        if !r.user.id.is_empty() || r.user.name.is_some() {
+            activity["recipient"] = json!({"id": r.user.id, "name": r.user.name});
+        }
+        activity
     }
 
     /// A markdown message activity, optionally carrying card attachments.

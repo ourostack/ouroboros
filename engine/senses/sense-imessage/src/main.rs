@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-imessage (--sense-socket <path> | --stdio) --token-file <path> \\
 --listen <addr:port> --server-url <url> --password-file <path> --webhook-secret-file <path> \\
---staging-dir <path>";
+--staging-dir <path> [--allow-loopback-http]";
 
 struct StderrSink;
 
@@ -31,6 +31,7 @@ struct Args {
     password_file: Option<PathBuf>,
     webhook_secret_file: Option<PathBuf>,
     staging_dir: Option<PathBuf>,
+    allow_loopback_http: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -48,6 +49,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.webhook_secret_file = Some(val("--webhook-secret-file")?.into())
             }
             "--staging-dir" => a.staging_dir = Some(val("--staging-dir")?.into()),
+            "--allow-loopback-http" => a.allow_loopback_http = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -96,7 +98,9 @@ fn run() -> Result<(), String> {
         "webhook secret",
     )?;
     let staging = a.staging_dir.ok_or("--staging-dir is required")?;
-    let cfg = IMessageConfig::new(&listen, &server_url, &password, &webhook_secret, staging);
+    let mut cfg = IMessageConfig::new(&listen, &server_url, &password, &webhook_secret, staging);
+    cfg.allow_loopback_http =
+        a.allow_loopback_http || sense_imessage::is_loopback_http_url(&server_url);
     let sense = IMessageSense::start(cfg, &token, connector, Arc::new(StderrSink))
         .map_err(|e| format!("cannot start: {e}"))?;
     sense.wait_for_shutdown();

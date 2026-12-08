@@ -8,8 +8,9 @@
 //!   durable `SeenLedger` replay check BEFORE forwarding `sense.inbound` to host!
 
 use crate::crypto::{
-    A2AIdentity, BindingOptions, BindingOutcome, SealedEnvelope, check_envelope_binding,
-    decode_did_key, open_sealed_envelope, verify_envelope_signature,
+    A2AIdentity, BindingOptions, BindingOutcome, FriendsKind, SealedEnvelope,
+    check_envelope_binding, decode_did_key, open_sealed_envelope, seal_envelope,
+    verify_envelope_signature, x25519_public_from_ed25519,
 };
 use crate::seen::SeenLedger;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT};
@@ -429,4 +430,204 @@ fn respond_json(req: tiny_http::Request, status: u16, body: &Value) {
         resp = resp.with_header(h);
     }
     let _ = req.respond(resp);
+}
+
+/// Parameters for sending a direct signed+sealed Ed25519/X25519 A2A message to a peer endpoint.
+#[derive(Debug, Clone)]
+pub struct DirectSendOptions {
+    pub to_url: String,
+    pub text: String,
+    pub agent_name: Option<String>,
+    pub conversation_id: Option<String>,
+    pub peer_did: Option<String>,
+    pub allow_loopback_http: bool,
+    pub timeout: Duration,
+}
+
+impl DirectSendOptions {
+    pub fn new(to_url: impl Into<String>, text: impl Into<String>) -> Self {
+        let to_url = to_url.into();
+        let allow_loopback_http = is_loopback_http(&to_url);
+        Self {
+            to_url,
+            text: text.into(),
+            agent_name: None,
+            conversation_id: None,
+            peer_did: None,
+            allow_loopback_http,
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+fn is_loopback_http(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn validate_peer_url(raw: &str, allow_loopback_http: bool) -> Result<url::Url, String> {
+    let u = url::Url::parse(raw.trim()).map_err(|e| format!("invalid peer URL `{raw}`: {e}"))?;
+    match u.scheme() {
+        "https" => Ok(u),
+        "http" if allow_loopback_http => {
+            if matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+                Ok(u)
+            } else {
+                Err("plain http is allowed only on loopback peers".into())
+            }
+        }
+        other => Err(format!("unsupported peer URL scheme `{other}`")),
+    }
+}
+
+fn discover_peer_card(
+    agent: &ureq::Agent,
+    target: &url::Url,
+) -> Result<(String, Option<String>), String> {
+    let mut candidates = Vec::new();
+    if target.path().ends_with("agent-card.json") {
+        candidates.push(target.to_string());
+    } else {
+        let base = target.to_string();
+        let trimmed = base.trim_end_matches('/');
+        if target.path() != "/" && !target.path().is_empty() {
+            candidates.push(format!("{trimmed}/.well-known/agent-card.json"));
+        }
+        let origin = target.origin().ascii_serialization();
+        candidates.push(format!("{origin}/.well-known/agent-card.json"));
+        candidates.push(format!("{origin}/agent-card.json"));
+    }
+    let mut last_err = String::from("agent card not found");
+    for card_url in candidates {
+        match agent.get(&card_url).call() {
+            Ok(resp) => {
+                let text = resp.into_string().unwrap_or_default();
+                let card: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("invalid agent card JSON from `{card_url}`: {e}"))?;
+                let did = card
+                    .get("did")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        card.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| s.starts_with("did:key:"))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(did) = did {
+                    let post_url = card
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    return Ok((did, post_url));
+                }
+                last_err = format!("agent card at `{card_url}` did not advertise a `did`");
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                last_err = format!("GET `{card_url}` returned HTTP {code}");
+            }
+            Err(ureq::Error::Transport(t)) => {
+                last_err = format!("GET `{card_url}` failed: {t}");
+            }
+        }
+    }
+    Err(format!(
+        "failed to resolve peer DID from agent card ({last_err}); pass `--to-did <did:key:...>` explicitly"
+    ))
+}
+
+/// Sends a verified Ed25519-signed and X25519-sealed A2A `message/send` JSON-RPC request directly
+/// to a peer URL (auto-discovering the peer's `did:key` via `/.well-known/agent-card.json` when
+/// `peer_did` is omitted) and returns the peer's JSON reply.
+pub fn send_direct(opts: &DirectSendOptions, identity: &A2AIdentity) -> Result<Value, String> {
+    if opts.text.trim().is_empty() {
+        return Err("message text must not be empty".into());
+    }
+    let parsed_url = validate_peer_url(&opts.to_url, opts.allow_loopback_http)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(opts.timeout)
+        .timeout_read(opts.timeout)
+        .timeout(opts.timeout)
+        .redirects(0)
+        .build();
+
+    let (peer_did, post_url) = match &opts.peer_did {
+        Some(did) if !did.trim().is_empty() => (did.trim().to_string(), parsed_url.to_string()),
+        _ => {
+            let (did, card_url) = discover_peer_card(&agent, &parsed_url)?;
+            let target = if parsed_url.path().ends_with("agent-card.json") {
+                if let Some(u) = card_url
+                    && validate_peer_url(&u, opts.allow_loopback_http).is_ok()
+                {
+                    u
+                } else {
+                    format!("{}/", parsed_url.origin().ascii_serialization())
+                }
+            } else {
+                parsed_url.to_string()
+            };
+            (did, target)
+        }
+    };
+
+    let ed_pub = decode_did_key(&peer_did)
+        .ok_or_else(|| format!("peer DID `{peer_did}` is not a valid Ed25519 did:key"))?;
+    let x_pub = x25519_public_from_ed25519(&ed_pub)
+        .ok_or_else(|| format!("cannot derive X25519 public key for peer DID `{peer_did}`"))?;
+
+    let now = now_ms();
+    let mut plain = json!({
+        "fromAgentId": identity.did,
+        "text": opts.text,
+        "conversationId": opts.conversation_id.as_deref().unwrap_or(&identity.did),
+        "issuedAtMs": now,
+    });
+    if let (Some(name), Some(obj)) = (
+        opts.agent_name.as_deref().filter(|s| !s.trim().is_empty()),
+        plain.as_object_mut(),
+    ) {
+        obj.insert("fromAgentName".into(), json!(name));
+    }
+
+    let sealed = seal_envelope(&plain, FriendsKind::Message, identity, &peer_did, &x_pub)?;
+    let req_id = format!("a2a-send-{now}");
+    let rpc_body = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "message/send",
+        "params": {
+            "message": {
+                "kind": "message",
+                "role": "ROLE_AGENT",
+                "parts": [{
+                    "kind": "data",
+                    "data": sealed,
+                }]
+            }
+        }
+    });
+
+    let resp = agent
+        .post(&post_url)
+        .set("Content-Type", "application/json")
+        .send_string(&rpc_body.to_string());
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            let body = r.into_string().unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&body)
+                .unwrap_or_else(|_| json!({"status": status, "raw": body}));
+            Ok(parsed)
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            Err(format!("peer `{post_url}` answered HTTP {code}: {body}"))
+        }
+        Err(ureq::Error::Transport(t)) => Err(format!("failed contacting `{post_url}`: {t}")),
+    }
 }

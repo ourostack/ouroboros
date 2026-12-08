@@ -711,6 +711,95 @@ fn version_flag_reports_version_in_text_and_json_without_bundle() {
 }
 
 #[test]
+fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use a real provider in agent.json so standalone mcp-serve without --synthetic would fail
+    // for missing credentials; succeeding proves mcp-serve proxied to the live daemon!
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
+
+    let up_out = Command::new(exe)
+        .args(["up", "--bundle", b, "--synthetic", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        up_out.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let up_v: Value = serde_json::from_slice(&up_out.stdout).unwrap();
+    assert_eq!(up_v["data"]["already_running"], false);
+    #[cfg(unix)]
+    {
+        let sock = up_v["data"]["sense_socket"]
+            .as_str()
+            .expect("sense_socket reported on Unix");
+        assert!(Path::new(sock).exists(), "sense socket exists at {sock}");
+    }
+
+    let st_out = Command::new(exe)
+        .args(["status", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["data"]["daemon_running"], true);
+    #[cfg(unix)]
+    assert!(st_v["data"]["sense_socket"].is_string());
+
+    // Launch mcp-serve WITHOUT --synthetic against the live daemon.
+    let replies = serve_with_env(
+        &["mcp-serve", "--bundle", b],
+        &[],
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "ouro_status", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "ouro_obligations", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "ouro_send_message", "arguments": {"session": "live-mcp", "message": "hello live daemon"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "ouro_delegate", "arguments": {"task": "live subtask"}}}),
+        ],
+    );
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(by_id(2)["result"]["structuredContent"]["ready"], true);
+    #[cfg(unix)]
+    assert!(by_id(2)["result"]["structuredContent"]["sense_socket"].is_string());
+    assert_eq!(by_id(3)["result"]["structuredContent"]["total"], 1);
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["text"],
+        "synthetic reply: hello live daemon"
+    );
+    assert_eq!(
+        by_id(5)["result"]["structuredContent"]["result"]["status"],
+        "completed"
+    );
+
+    let down_out = Command::new(exe)
+        .args(["down", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(down_out.status.success());
+}
+
+#[test]
 fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
