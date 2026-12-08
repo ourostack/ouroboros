@@ -220,13 +220,17 @@ impl ToolExecutor for DaemonTools {
 pub struct BundleExtensions {
     pub plugins: Vec<Plugin>,
     pub skills: SkillRegistry,
+    /// Blocking lockfile or pinned-plugin integrity errors (never set for legacy v1 markdown skills).
     pub plugin_diagnostics: Vec<String>,
+    /// Non-blocking informational notes for legacy v1 bundle skills lacking frontmatter.
+    pub skill_notes: Vec<String>,
 }
 
 impl BundleExtensions {
     pub fn load(bundle_root: &Path) -> Self {
         let mut plugins = Vec::new();
         let mut plugin_diagnostics = Vec::new();
+        let mut skill_notes = Vec::new();
         let lockfile = bundle_root.join("plugins.lock.json");
         let plugins_dir = bundle_root.join("plugins");
         if lockfile.is_file() {
@@ -243,26 +247,35 @@ impl BundleExtensions {
                 Err(e) => plugin_diagnostics.push(format!("plugins.lock.json: {e}")),
             }
         }
-        let mut builder = SkillRegistry::builder()
-            .with_builtin()
-            .with_bundle_dir(bundle_root.join("skills"));
+        let mut builder = SkillRegistry::builder().with_builtin();
         for p in &plugins {
             builder = builder.with_plugin(p);
         }
-        let skills = match builder.build() {
-            Ok(reg) => reg,
-            Err(e) => {
-                plugin_diagnostics.push(format!("skills registry: {e}"));
-                SkillRegistry::builder()
-                    .with_builtin()
-                    .build()
-                    .unwrap_or_default()
+        // Try merging bundle-local Agent Plugins 1.0 skills; legacy v1 plain-markdown skills
+        // without YAML frontmatter are already loaded by `ouro_mind::Bundle` and never block boot.
+        let bundle_skills_dir = bundle_root.join("skills");
+        let skills = if bundle_skills_dir.is_dir() {
+            let mut with_bundle = SkillRegistry::builder()
+                .with_builtin()
+                .with_bundle_dir(&bundle_skills_dir);
+            for p in &plugins {
+                with_bundle = with_bundle.with_plugin(p);
             }
+            match with_bundle.build() {
+                Ok(reg) => reg,
+                Err(e) => {
+                    skill_notes.push(format!("legacy bundle skills: {e}"));
+                    builder.build().unwrap_or_default()
+                }
+            }
+        } else {
+            builder.build().unwrap_or_default()
         };
         Self {
             plugins,
             skills,
             plugin_diagnostics,
+            skill_notes,
         }
     }
 

@@ -656,3 +656,27 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
         "1"
     );
 }
+
+#[test]
+fn v1_bundle_with_legacy_plain_markdown_skills_boots_cleanly_and_passes_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    write_file(
+        &root,
+        "skills/research-notes/SKILL.md",
+        "# Research Notes\nPlain v1 markdown skill without YAML frontmatter.\n",
+    );
+    write_file(
+        &root,
+        "skills/release-checklist.md",
+        "# Release Checklist\nFlat v1 skill.\n",
+    );
+    let daemon = Daemon::open(&root).unwrap();
+    assert_eq!(daemon.status().unwrap()["ready"], true);
+    let doctor = daemon.doctor();
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    let inspect = daemon.inspect();
+    let skills = inspect["skills"].as_array().unwrap();
+    assert!(skills.iter().any(|s| s == "skill-management"));
+    assert!(skills.iter().any(|s| s == "research-notes"));
+}
