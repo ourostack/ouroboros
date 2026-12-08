@@ -48,7 +48,11 @@ impl ReplyMap {
     pub fn target(&self, key: &ThreadKey, threading: bool) -> ReplyTarget {
         ReplyTarget {
             conversation_id: key.conversation_id.clone(),
-            thread_id: if threading { key.thread_id.clone() } else { None },
+            thread_id: if threading {
+                key.thread_id.clone()
+            } else {
+                None
+            },
             reply_to: if threading {
                 self.latest.get(key).cloned()
             } else {

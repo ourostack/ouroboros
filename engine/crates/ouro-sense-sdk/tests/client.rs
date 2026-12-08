@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_sdk::gate::{ActionGate, Admission, ReplayGuard};
 use ouro_sense_sdk::testing::{MockConnector, MockHost, frame_method};
@@ -43,7 +45,13 @@ fn start(
     token: &str,
     limits: Limits,
     auto_ack: bool,
-) -> (MockHost, MockConnector, Arc<Recorder>, SenseClient, Arc<MemorySink>) {
+) -> (
+    MockHost,
+    MockConnector,
+    Arc<Recorder>,
+    SenseClient,
+    Arc<MemorySink>,
+) {
     let (host, connector) = MockHost::new("secret", limits, auto_ack);
     let handler = Arc::new(Recorder::default());
     let sink = Arc::new(MemorySink::default());
@@ -54,7 +62,12 @@ fn start(
     };
     cfg.heartbeat_override = Some(Duration::from_millis(20));
     cfg.request_timeout = Duration::from_millis(300);
-    let client = SenseClient::start(cfg, Arc::new(connector_clone(&connector)), handler.clone(), sink.clone());
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector_clone(&connector)),
+        handler.clone(),
+        sink.clone(),
+    );
     (host, connector, handler, client, sink)
 }
 
@@ -123,7 +136,10 @@ fn backpressure_fails_fast_when_credit_is_exhausted() {
         std::thread::spawn(move || client.send_inbound(&inbound("k1")))
     };
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(client.send_inbound(&inbound("k2")), Err(ClientError::Backpressure));
+    assert_eq!(
+        client.send_inbound(&inbound("k2")),
+        Err(ClientError::Backpressure)
+    );
     assert_eq!(first.join().unwrap(), Err(ClientError::Timeout));
     assert!(sink.events().iter().any(|e| e.name == "backpressure"));
     assert_eq!(client.counters().get("backpressure"), Some(&1));
@@ -224,7 +240,8 @@ fn undeclared_action_is_refused_without_reaching_the_handler() {
         deadline: now_ms() + 60_000,
     };
     assert!(host.push(method::ACTION_REQUEST, &req, None));
-    let Frame::Notification { params, .. } = host.recv_method(method::ACTION_RESULT, T).unwrap() else {
+    let Frame::Notification { params, .. } = host.recv_method(method::ACTION_RESULT, T).unwrap()
+    else {
         panic!()
     };
     let r: ActionResult = serde_json::from_value(params).unwrap();
@@ -256,18 +273,35 @@ fn gate_refuses_wrong_digest_denied_expired_and_unknown() {
         approval_digest: digest,
         expires_at: exp,
     };
-    assert_eq!(gate.admit(mk("x"), &caps(), 10), Admission::AwaitAuthorization);
-    let e = gate.authorize(&auth("x", Decision::Granted, Some("bad".into()), 900), 10).unwrap_err();
+    assert_eq!(
+        gate.admit(mk("x"), &caps(), 10),
+        Admission::AwaitAuthorization
+    );
+    let e = gate
+        .authorize(&auth("x", Decision::Granted, Some("bad".into()), 900), 10)
+        .unwrap_err();
     assert_eq!(e.code, code::FORBIDDEN);
     assert_eq!(gate.pending_len(), 0);
 
     gate.admit(mk("y"), &caps(), 10);
-    assert!(gate.authorize(&auth("y", Decision::Denied, None, 900), 10).is_err());
+    assert!(
+        gate.authorize(&auth("y", Decision::Denied, None, 900), 10)
+            .is_err()
+    );
     gate.admit(mk("z"), &caps(), 10);
     let d = mk("z").digest();
-    assert!(gate.authorize(&auth("z", Decision::Granted, Some(d), 5), 10).is_err());
-    assert!(gate.authorize(&auth("q", Decision::Granted, None, 900), 10).is_err());
-    assert!(matches!(gate.admit(mk("late"), &caps(), 2_000), Admission::Refuse(_)));
+    assert!(
+        gate.authorize(&auth("z", Decision::Granted, Some(d), 5), 10)
+            .is_err()
+    );
+    assert!(
+        gate.authorize(&auth("q", Decision::Granted, None, 900), 10)
+            .is_err()
+    );
+    assert!(matches!(
+        gate.admit(mk("late"), &caps(), 2_000),
+        Admission::Refuse(_)
+    ));
     gate.admit(mk("c"), &caps(), 10);
     assert!(gate.cancel("c"));
     assert!(!gate.cancel("c"));
