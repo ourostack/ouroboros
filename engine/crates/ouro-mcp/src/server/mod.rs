@@ -191,7 +191,17 @@ impl McpServer {
         cancel: &CancelToken,
     ) -> Result<Value, RpcError> {
         if method == "initialize" {
+            // DEMO ONLY (never merge): hold initialize until another request has been dispatched.
+            let start = std::time::Instant::now();
+            while DEMO_OTHER.load(Ordering::SeqCst) == 0
+                && start.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             return Ok(self.initialize(conn, params));
+        }
+        if method != "ping" {
+            DEMO_OTHER.fetch_add(1, Ordering::SeqCst);
         }
         if method == "ping" {
             return Ok(json!({}));
@@ -321,3 +331,5 @@ impl McpServer {
         Ok(v)
     }
 }
+
+static DEMO_OTHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

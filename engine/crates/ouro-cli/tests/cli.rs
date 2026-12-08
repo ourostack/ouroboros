@@ -312,25 +312,19 @@ fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let mut replies = Vec::new();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    // Requests run on worker threads, so `tools/list` sent beside `initialize` can be answered
-    // "server not initialized". Lock-step like a real client: wait for each request's own reply
-    // (matched by id) before sending the next message.
     for r in requests {
         writeln!(stdin, "{r}").unwrap();
-        let Some(id) = r.get("id") else { continue };
-        loop {
-            let line = lines.next().unwrap_or_else(|| {
-                panic!("stdout closed before a reply to {r}; replies so far: {replies:?}")
-            });
-            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            let answered = v.get("method").is_none() && v.get("id") == Some(id);
-            replies.push(v);
-            if answered {
-                break;
-            }
+    }
+    // Tool calls may complete on worker threads: wait for every answer before closing stdin.
+    let mut pending = requests.iter().filter(|r| r.get("id").is_some()).count();
+    let mut replies = Vec::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while pending > 0 {
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        if v.get("id").is_some() && v.get("method").is_none() {
+            pending -= 1;
         }
+        replies.push(v);
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
@@ -358,13 +352,9 @@ fn mcp_serve_speaks_mcp_over_stdio_and_drives_a_turn() {
                 "name": "ouro_send_message", "arguments": {"message": "hello over mcp"}}}),
         ],
     );
-    let by_id = |id: u64| {
-        replies
-            .iter()
-            .find(|r| r["id"] == json!(id))
-            .unwrap_or_else(|| panic!("no reply with id {id}: {replies:?}"))
-    };
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
+    eprintln!("DEMO replies: {replies:?}");
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|t| t["name"] == "ouro_send_message"));
     assert_ne!(by_id(3)["result"]["isError"], json!(true), "{}", by_id(3));
