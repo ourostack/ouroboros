@@ -90,11 +90,18 @@ impl ContainerProbe for MockContainer {
 }
 
 fn docker() -> ContainerConfig {
-    ContainerConfig { runtime: ContainerRuntime::Docker, image: "alpine:3".into() }
+    ContainerConfig {
+        runtime: ContainerRuntime::Docker,
+        image: "alpine:3".into(),
+    }
 }
 
 fn caps(os: HostOs, native: Option<BackendReport>) -> Capabilities {
-    Capabilities { os, native, containers: Vec::new() }
+    Capabilities {
+        os,
+        native,
+        containers: Vec::new(),
+    }
 }
 
 fn net_deny() -> SandboxSpec {
@@ -110,7 +117,10 @@ fn seatbelt_without_sandbox_exec_claims_nothing() {
 
 #[test]
 fn seatbelt_with_passing_canary_grants_fs_and_network() {
-    let r = seatbelt_report(&MockSeatbelt { present: true, canary: good_canary() });
+    let r = seatbelt_report(&MockSeatbelt {
+        present: true,
+        canary: good_canary(),
+    });
     assert!(r.guarantees.contains(&Guarantee::FilesystemScope));
     assert!(r.guarantees.contains(&Guarantee::NetworkScope));
     assert!(r.guarantees.contains(&Guarantee::LoopbackNetwork));
@@ -121,13 +131,20 @@ fn seatbelt_with_passing_canary_grants_fs_and_network() {
 fn seatbelt_with_failing_canary_is_not_trusted() {
     let mut c = good_canary();
     c.read_denied = false;
-    let r = seatbelt_report(&MockSeatbelt { present: true, canary: c });
+    let r = seatbelt_report(&MockSeatbelt {
+        present: true,
+        canary: c,
+    });
     assert!(!r.guarantees.contains(&Guarantee::FilesystemScope));
 }
 
 #[test]
 fn landlock_old_kernel_fails_closed() {
-    let probe = MockLandlock { abi: Err("ENOSYS".into()), seccomp: true, canary: good_canary() };
+    let probe = MockLandlock {
+        abi: Err("ENOSYS".into()),
+        seccomp: true,
+        canary: good_canary(),
+    };
     let r = landlock_report(&probe);
     assert!(!r.guarantees.contains(&Guarantee::FilesystemScope));
     let sb = Sandbox::with_capabilities(caps(HostOs::Linux, Some(r)));
@@ -138,15 +155,26 @@ fn landlock_old_kernel_fails_closed() {
 #[test]
 fn landlock_abi_range_is_probed_not_assumed() {
     for abi in 1..=5 {
-        let probe = MockLandlock { abi: Ok(abi), seccomp: true, canary: good_canary() };
+        let probe = MockLandlock {
+            abi: Ok(abi),
+            seccomp: true,
+            canary: good_canary(),
+        };
         let r = landlock_report(&probe);
-        assert!(r.guarantees.contains(&Guarantee::FilesystemScope), "abi {abi}");
+        assert!(
+            r.guarantees.contains(&Guarantee::FilesystemScope),
+            "abi {abi}"
+        );
     }
 }
 
 #[test]
 fn landlock_without_seccomp_cannot_deny_network() {
-    let probe = MockLandlock { abi: Ok(4), seccomp: false, canary: good_canary() };
+    let probe = MockLandlock {
+        abi: Ok(4),
+        seccomp: false,
+        canary: good_canary(),
+    };
     let r = landlock_report(&probe);
     assert!(r.missing.contains_key(&Guarantee::NetworkScope));
     let sb = Sandbox::with_capabilities(caps(HostOs::Linux, Some(r)));
@@ -155,7 +183,10 @@ fn landlock_without_seccomp_cannot_deny_network() {
 
 #[test]
 fn windows_job_object_alone_never_claims_network_isolation() {
-    let r = windows_report(&MockWindows { app_container: false, firewall: false });
+    let r = windows_report(&MockWindows {
+        app_container: false,
+        firewall: false,
+    });
     assert!(!r.guarantees.contains(&Guarantee::NetworkScope));
     assert!(!r.guarantees.contains(&Guarantee::FilesystemScope));
     assert!(r.guarantees.contains(&Guarantee::ProcessTreeKill));
@@ -165,36 +196,80 @@ fn windows_job_object_alone_never_claims_network_isolation() {
 
 #[test]
 fn windows_with_app_container_and_firewall_can_deny_network() {
-    let r = windows_report(&MockWindows { app_container: true, firewall: true });
+    let r = windows_report(&MockWindows {
+        app_container: true,
+        firewall: true,
+    });
     assert!(r.guarantees.contains(&Guarantee::NetworkScope));
 }
 
 #[test]
 fn container_report_requires_all_three_canaries() {
-    let ok = container_report(&docker(), &MockContainer { ready: true, ro: true, net: true });
+    let ok = container_report(
+        &docker(),
+        &MockContainer {
+            ready: true,
+            ro: true,
+            net: true,
+        },
+    );
     assert!(ok.guarantees.contains(&Guarantee::FilesystemScope));
     assert!(ok.guarantees.contains(&Guarantee::NetworkScope));
-    let leaky = container_report(&docker(), &MockContainer { ready: true, ro: true, net: false });
+    let leaky = container_report(
+        &docker(),
+        &MockContainer {
+            ready: true,
+            ro: true,
+            net: false,
+        },
+    );
     assert!(!leaky.guarantees.contains(&Guarantee::NetworkScope));
-    let none = container_report(&docker(), &MockContainer { ready: false, ro: false, net: false });
+    let none = container_report(
+        &docker(),
+        &MockContainer {
+            ready: false,
+            ro: false,
+            net: false,
+        },
+    );
     assert!(none.guarantees.is_empty());
 }
 
 #[test]
 fn container_fallback_is_used_only_when_policy_allows_and_verified() {
-    let native = windows_report(&MockWindows { app_container: false, firewall: false });
+    let native = windows_report(&MockWindows {
+        app_container: false,
+        firewall: false,
+    });
     let mut sb = Sandbox::with_capabilities(caps(HostOs::Windows, Some(native)));
     let spec = net_deny().container(ContainerPolicy::Fallback(docker()));
     // Not probed yet: fail closed.
     assert!(sb.select(&spec).is_err());
-    sb.probe_container_with(&docker(), &MockContainer { ready: true, ro: true, net: false });
+    sb.probe_container_with(
+        &docker(),
+        &MockContainer {
+            ready: true,
+            ro: true,
+            net: false,
+        },
+    );
     assert!(sb.select(&spec).is_err());
-    sb.probe_container_with(&docker(), &MockContainer { ready: true, ro: true, net: true });
+    sb.probe_container_with(
+        &docker(),
+        &MockContainer {
+            ready: true,
+            ro: true,
+            net: true,
+        },
+    );
     let sel = sb.select(&spec).unwrap();
     assert!(sel.fell_back);
     assert!(matches!(sel.backend, BackendKind::Container { .. }));
     // A policy of Never never reaches the verified container.
-    assert!(sb.select(&net_deny().container(ContainerPolicy::Never)).is_err());
+    assert!(
+        sb.select(&net_deny().container(ContainerPolicy::Never))
+            .is_err()
+    );
 }
 
 #[test]
@@ -209,7 +284,9 @@ fn guarantees_follow_the_spec() {
     let need: BTreeSet<_> = net_deny().required_guarantees();
     assert!(need.contains(&Guarantee::NetworkScope));
     assert!(need.contains(&Guarantee::FilesystemScope));
-    let lo = SandboxSpec::locked_down("t").network(NetworkScope::Loopback).required_guarantees();
+    let lo = SandboxSpec::locked_down("t")
+        .network(NetworkScope::Loopback)
+        .required_guarantees();
     assert!(lo.contains(&Guarantee::LoopbackNetwork));
 }
 
@@ -219,7 +296,14 @@ fn container_args_are_locked_down() {
     let spec = net_deny().writes(dir.path());
     let cmd = CommandSpec::new("echo", &["hi"], dir.path());
     let args = container_args(&docker(), &spec, &cmd, "ouro-x", None).unwrap();
-    for want in ["--read-only", "--network", "none", "--cap-drop", "ALL", "--rm"] {
+    for want in [
+        "--read-only",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--rm",
+    ] {
         assert!(args.iter().any(|a| a == want), "missing {want}: {args:?}");
     }
     assert!(!args.iter().any(|a| a == "--privileged"));
@@ -227,7 +311,10 @@ fn container_args_are_locked_down() {
 
 #[test]
 fn capabilities_json_lists_native_backend() {
-    let r = seatbelt_report(&MockSeatbelt { present: true, canary: good_canary() });
+    let r = seatbelt_report(&MockSeatbelt {
+        present: true,
+        canary: good_canary(),
+    });
     let j = caps(HostOs::Macos, Some(r)).to_json();
     assert!(j.to_string().contains("seatbelt"));
 }
@@ -244,30 +331,51 @@ fn real_host_confines_reads_and_writes() {
     let work = tempfile::tempdir().unwrap();
     let secret = tempfile::tempdir().unwrap();
     std::fs::write(secret.path().join("s.txt"), "secret").unwrap();
-    let spec = SandboxSpec::locked_down("real").writes(work.path()).network(NetworkScope::Deny);
+    let spec = SandboxSpec::locked_down("real")
+        .writes(work.path())
+        .network(NetworkScope::Deny);
     let Some(sb) = real(&spec) else {
         // Host cannot enforce: the contract is a typed refusal, never an unconfined run.
         let err = Sandbox::detect()
-            .run(&spec, &CommandSpec::new("true", &[], work.path()), &CancelToken::default(), None)
+            .run(
+                &spec,
+                &CommandSpec::new("true", &[], work.path()),
+                &CancelToken::default(),
+                None,
+            )
             .unwrap_err();
         assert_eq!(err.code(), "sandbox_unavailable");
         return;
     };
     let cancel = CancelToken::default();
     let ok = sb
-        .run(&spec, &CommandSpec::new("sh", &["-c", "echo hi > ok.txt && cat ok.txt"], work.path()), &cancel, None)
+        .run(
+            &spec,
+            &CommandSpec::new("sh", &["-c", "echo hi > ok.txt && cat ok.txt"], work.path()),
+            &cancel,
+            None,
+        )
         .unwrap();
     assert_eq!(ok.exit_code, Some(0), "{ok:?}");
     assert!(ok.stdout.contains("hi"));
     let path = secret.path().join("s.txt");
     let read = sb
-        .run(&spec, &CommandSpec::new("cat", &[path.to_str().unwrap()], work.path()), &cancel, None)
+        .run(
+            &spec,
+            &CommandSpec::new("cat", &[path.to_str().unwrap()], work.path()),
+            &cancel,
+            None,
+        )
         .unwrap();
     assert_ne!(read.exit_code, Some(0), "outside read must fail: {read:?}");
     let write = sb
         .run(
             &spec,
-            &CommandSpec::new("sh", &["-c", &format!("echo x > {}/leak", secret.path().display())], work.path()),
+            &CommandSpec::new(
+                "sh",
+                &["-c", &format!("echo x > {}/leak", secret.path().display())],
+                work.path(),
+            ),
             &cancel,
             None,
         )
@@ -279,10 +387,17 @@ fn real_host_confines_reads_and_writes() {
 #[test]
 fn real_host_timeout_kills_the_process_tree() {
     let work = tempfile::tempdir().unwrap();
-    let spec = SandboxSpec::locked_down("real").writes(work.path()).timeout_ms(500);
+    let spec = SandboxSpec::locked_down("real")
+        .writes(work.path())
+        .timeout_ms(500);
     let Some(sb) = real(&spec) else { return };
     let out = sb
-        .run(&spec, &CommandSpec::new("sh", &["-c", "sleep 30 & sleep 30"], work.path()), &CancelToken::default(), None)
+        .run(
+            &spec,
+            &CommandSpec::new("sh", &["-c", "sleep 30 & sleep 30"], work.path()),
+            &CancelToken::default(),
+            None,
+        )
         .unwrap();
     assert!(out.timed_out);
 }
@@ -294,7 +409,11 @@ fn real_host_spawn_detached_reports_a_live_group() {
     let Some(sb) = real(&spec) else { return };
     let log = work.path().join("job.log");
     let mut d = sb
-        .spawn_detached(&spec, &CommandSpec::new("sh", &["-c", "echo started; sleep 30"], work.path()), &log)
+        .spawn_detached(
+            &spec,
+            &CommandSpec::new("sh", &["-c", "echo started; sleep 30"], work.path()),
+            &log,
+        )
         .unwrap();
     assert!(is_alive(d.pid));
     kill_tree(d.pid, d.container.as_ref());
@@ -307,7 +426,16 @@ fn real_host_spawn_detached_reports_a_live_group() {
 fn macos_seatbelt_enforces_filesystem_and_network() {
     let caps = Sandbox::detect().capabilities().clone();
     let native = caps.native.expect("macOS has a native backend");
-    assert!(native.guarantees.contains(&Guarantee::FilesystemScope), "{native:?}");
-    assert!(native.guarantees.contains(&Guarantee::NetworkScope), "{native:?}");
-    assert!(native.guarantees.contains(&Guarantee::LoopbackNetwork), "{native:?}");
+    assert!(
+        native.guarantees.contains(&Guarantee::FilesystemScope),
+        "{native:?}"
+    );
+    assert!(
+        native.guarantees.contains(&Guarantee::NetworkScope),
+        "{native:?}"
+    );
+    assert!(
+        native.guarantees.contains(&Guarantee::LoopbackNetwork),
+        "{native:?}"
+    );
 }

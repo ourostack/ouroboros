@@ -321,7 +321,11 @@ fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout)
         .unwrap()
         .lines()
@@ -334,7 +338,10 @@ fn mcp_serve_speaks_mcp_over_stdio_and_drives_a_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");
     let b = root.to_str().unwrap();
-    assert_eq!(call(&["migrate-arc", "--bundle", b, "--json"]).exit, EXIT_DONE);
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
     let replies = serve(
         "mcp-serve",
         b,
@@ -361,7 +368,10 @@ fn acp_serve_runs_a_prompt_and_streams_the_reply() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");
     let b = root.to_str().unwrap();
-    assert_eq!(call(&["migrate-arc", "--bundle", b, "--json"]).exit, EXIT_DONE);
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(["acp-serve", "--bundle", b, "--synthetic"])
         .stdin(Stdio::piped())
@@ -380,13 +390,23 @@ fn acp_serve_runs_a_prompt_and_streams_the_reply() {
         }
     };
     let mut seen = Vec::new();
-    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}));
-    assert_eq!(until(1, &mut seen)["result"]["agentInfo"]["name"], "ouroboros");
+    send(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    );
+    assert_eq!(
+        until(1, &mut seen)["result"]["agentInfo"]["name"],
+        "ouroboros"
+    );
     send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
         "params": {"cwd": dir.path().to_str().unwrap(), "mcpServers": []}}));
-    let session = until(2, &mut seen)["result"]["sessionId"].as_str().unwrap().to_string();
-    send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
-        "sessionId": session, "prompt": [{"type": "text", "text": "hello over acp"}]}}));
+    let session = until(2, &mut seen)["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+        "sessionId": session, "prompt": [{"type": "text", "text": "hello over acp"}]}}),
+    );
     let done = until(3, &mut seen);
     assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
     assert!(
@@ -410,6 +430,12 @@ fn serve_commands_are_listed_and_need_the_process_stdio() {
     assert!(names.contains(&"mcp-serve") && names.contains(&"acp-serve"));
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");
-    let refused = call(&["mcp-serve", "--bundle", root.to_str().unwrap(), "--synthetic", "--json"]);
+    let refused = call(&[
+        "mcp-serve",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--synthetic",
+        "--json",
+    ]);
     assert_eq!(refused.exit, EXIT_REFUSED);
 }

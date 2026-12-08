@@ -6,7 +6,9 @@
 use crate::fs::FsTools;
 use crate::shell::ShellTools;
 use ouro_core::subagent::SubagentTools;
-use ouro_core::{SubagentSpawner, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    SubagentSpawner, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+};
 use std::sync::Arc;
 
 /// Routes each call to the first member that declares the tool.

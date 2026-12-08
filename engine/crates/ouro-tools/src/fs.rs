@@ -89,7 +89,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             if entry.file_name() != ".git" {
                 walk(&path, out);
@@ -113,7 +115,10 @@ fn rel(root: &Path, p: &Path) -> String {
 fn text_of(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_READ_BYTES {
-        return Err(format!("file is {} bytes; the limit is {MAX_READ_BYTES}", meta.len()));
+        return Err(format!(
+            "file is {} bytes; the limit is {MAX_READ_BYTES}",
+            meta.len()
+        ));
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
@@ -165,14 +170,21 @@ impl FsTools {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&path, content).map_err(|e| e.to_string())?;
-        Ok(format!("wrote {} bytes to {}", content.len(), rel(&self.root()?, &path)))
+        Ok(format!(
+            "wrote {} bytes to {}",
+            content.len(),
+            rel(&self.root()?, &path)
+        ))
     }
 
     fn edit_file(&self, a: &Value) -> Result<String, String> {
         let path = contain(&self.root, str_arg(a, "path")?)?;
         let old = str_arg(a, "old")?;
         let new = str_arg(a, "new")?;
-        let all = a.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+        let all = a
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
@@ -184,9 +196,16 @@ impl FsTools {
                 "`old` matches {n} places; add context to make it unique or set replace_all"
             )),
             _ => {
-                let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+                let updated = if all {
+                    text.replace(old, new)
+                } else {
+                    text.replacen(old, new, 1)
+                };
                 std::fs::write(&path, updated).map_err(|e| e.to_string())?;
-                Ok(format!("replaced {count} occurrence(s) in {}", rel(&self.root()?, &path)))
+                Ok(format!(
+                    "replaced {count} occurrence(s) in {}",
+                    rel(&self.root()?, &path)
+                ))
             }
         }
     }
@@ -221,7 +240,11 @@ impl FsTools {
             Some(g) => Some(glob_regex(g)?),
             None => None,
         };
-        let candidates = if base.is_file() { vec![base] } else { self.files_under(&base) };
+        let candidates = if base.is_file() {
+            vec![base]
+        } else {
+            self.files_under(&base)
+        };
         let mut hits = Vec::new();
         'files: for file in candidates {
             let name = rel(&root, &file);
@@ -250,7 +273,9 @@ fn render_list(mut items: Vec<String>) -> String {
     }
     let mut out = items.join("\n");
     if truncated {
-        out.push_str(&format!("\n[truncated at {MAX_RESULTS} results; narrow the search]"));
+        out.push_str(&format!(
+            "\n[truncated at {MAX_RESULTS} results; narrow the search]"
+        ));
     }
     out
 }

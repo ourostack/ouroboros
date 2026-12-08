@@ -36,13 +36,17 @@ pub use landlock::{
 };
 pub use paths::{ResolvedPaths, canonical, resolve as resolve_paths, system_read_paths};
 pub use probe::{
-    Capabilities, CanaryResult, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
-    Selection, SeatbeltProbe, WindowsProbe, container_report, landlock_report, seatbelt_report,
+    CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
+    SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
     windows_report,
 };
-pub use procinfo::{ProcInfo, inspect as inspect_process, is_alive, kill_group, parse_linux_stat, parse_ps};
+pub use procinfo::{
+    ProcInfo, inspect as inspect_process, is_alive, kill_group, parse_linux_stat, parse_ps,
+};
 pub use seatbelt::profile as seatbelt_profile;
-pub use seccomp::{FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter};
+pub use seccomp::{
+    FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
+};
 pub use spec::*;
 
 #[cfg(target_os = "linux")]
@@ -113,7 +117,11 @@ impl Sandbox {
         self.caps.select(spec)
     }
 
-    fn launch(&self, spec: &SandboxSpec, cmd: &CommandSpec) -> Result<(Launch, bool), SandboxError> {
+    fn launch(
+        &self,
+        spec: &SandboxSpec,
+        cmd: &CommandSpec,
+    ) -> Result<(Launch, bool), SandboxError> {
         let selection = self.select(spec)?;
         let container_config = match &spec.container {
             ContainerPolicy::Fallback(c) | ContainerPolicy::Only(c) => Some(c),

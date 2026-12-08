@@ -52,14 +52,22 @@ const BUNDLE: Flag = Flag {
     description: "Path to the .ouro bundle (default: the current directory)",
 };
 
-
-const fn serve_command(name: &'static str, summary: &'static str, example: &'static str) -> Command {
+const fn serve_command(
+    name: &'static str,
+    summary: &'static str,
+    example: &'static str,
+) -> Command {
     Command {
         name,
         summary,
         effect: "write",
         flags: SERVE_FLAGS,
-        refusals: &["bundle_not_ready", "credential_required", "provider_unsupported", "serve_failed"],
+        refusals: &[
+            "bundle_not_ready",
+            "credential_required",
+            "provider_unsupported",
+            "serve_failed",
+        ],
         example,
     }
 }
@@ -499,11 +507,7 @@ fn turn_done(r: ouro_daemon::TurnReport) -> Done {
 
 pub type Stdout = Option<Box<dyn Write + Send>>;
 
-fn execute(
-    p: &Parsed,
-    stdin: &mut dyn Read,
-    stdout: Stdout,
-) -> std::result::Result<Done, Usage> {
+fn execute(p: &Parsed, stdin: &mut dyn Read, stdout: Stdout) -> std::result::Result<Done, Usage> {
     if p.command == "help" {
         return Ok(Done::Ok {
             data: help_json(),
@@ -727,7 +731,8 @@ fn execute(
                     code: "serve_failed".into(),
                     message: e.to_string(),
                     actor: "agent-runnable",
-                    repair: "Check that the client speaks newline-delimited JSON-RPC on stdio.".into(),
+                    repair: "Check that the client speaks newline-delimited JSON-RPC on stdio."
+                        .into(),
                     detail: json!({}),
                 },
             }

@@ -6,8 +6,8 @@
 use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, inspect_process,
-    kill_tree,
+    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec,
+    inspect_process, kill_tree,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,11 @@ fn exit_file(dir: &Path, id: &str) -> PathBuf {
 }
 
 fn read_exit(dir: &Path, id: &str) -> Option<i32> {
-    std::fs::read_to_string(exit_file(dir, id)).ok()?.trim().parse().ok()
+    std::fs::read_to_string(exit_file(dir, id))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
@@ -76,7 +80,10 @@ impl JobManager {
 
     fn alive(&self, job: &JobRecord) -> bool {
         match inspect_process(job.pid) {
-            Some(info) => !info.zombie && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns),
+            Some(info) => {
+                !info.zombie
+                    && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
+            }
             None => false,
         }
     }
@@ -94,9 +101,12 @@ impl JobManager {
 
     fn finalize(&self, job: &JobRecord) {
         if let Some(code) = read_exit(&self.dir, &job.job_id) {
-            let _ = self
-                .store
-                .set_job_status(&job.job_id, job.generation, JobStatus::Exited, Some(code));
+            let _ = self.store.set_job_status(
+                &job.job_id,
+                job.generation,
+                JobStatus::Exited,
+                Some(code),
+            );
         }
     }
 
@@ -165,7 +175,8 @@ impl JobManager {
             .ok_or_else(|| JobError::Unknown(id.into()))?;
         if job.status == JobStatus::Running && !self.alive(&job) {
             self.finalize(&job);
-            self.store.mark_orphans_dead(&|j| j.job_id != id || self.alive(j))?;
+            self.store
+                .mark_orphans_dead(&|j| j.job_id != id || self.alive(j))?;
             job = self
                 .store
                 .get_job(id)?

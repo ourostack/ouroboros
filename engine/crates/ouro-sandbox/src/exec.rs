@@ -85,7 +85,9 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     }
 }
 
-pub(crate) fn start(mut launch: Launch) -> Result<(Child, Option<ContainerHandle>, BackendKind), SandboxError> {
+pub(crate) fn start(
+    mut launch: Launch,
+) -> Result<(Child, Option<ContainerHandle>, BackendKind), SandboxError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -113,8 +115,14 @@ pub fn run(
         .stderr(Stdio::piped());
     let (mut child, container, backend) = start(launch)?;
     let pid = child.id();
-    let out = child.stdout.take().map(|s| capture(s, limits.max_capture_bytes));
-    let err = child.stderr.take().map(|s| capture(s, limits.max_capture_bytes));
+    let out = child
+        .stdout
+        .take()
+        .map(|s| capture(s, limits.max_capture_bytes));
+    let err = child
+        .stderr
+        .take()
+        .map(|s| capture(s, limits.max_capture_bytes));
     let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
     let (mut timed_out, mut cancelled) = (false, false);
     let status = loop {
@@ -136,9 +144,7 @@ pub fn run(
     };
     // The tool call is over: nothing it started may keep running.
     kill_tree(pid, container.as_ref());
-    let join = |h: Option<JoinHandle<Vec<u8>>>| {
-        h.and_then(|h| h.join().ok()).unwrap_or_default()
-    };
+    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
     let err_full = String::from_utf8_lossy(&err_bytes).into_owned();

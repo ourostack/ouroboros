@@ -4,8 +4,8 @@ use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
 use ouro_daemon::{Daemon, TurnReport, TurnRequest};
 use ouro_mcp::{
-    AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome, McpError, OuroBackend,
-    McpServer, TurnDriver, TurnResult, serve_acp, serve_stdio,
+    AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome, McpError, McpServer,
+    OuroBackend, TurnDriver, TurnResult, serve_acp, serve_stdio,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -22,7 +22,12 @@ pub struct DaemonDriver {
 }
 
 impl DaemonDriver {
-    pub fn new(daemon: Daemon, model: Box<dyn ModelExecutor>, lane: LaneName, trust: Trust) -> Self {
+    pub fn new(
+        daemon: Daemon,
+        model: Box<dyn ModelExecutor>,
+        lane: LaneName,
+        trust: Trust,
+    ) -> Self {
         Self {
             daemon,
             model,
@@ -67,9 +72,14 @@ impl TurnDriver for DaemonDriver {
     }
 
     fn delegate(&self, task: &str) -> Value {
-        let session = format!("delegate-{}", self.delegations.fetch_add(1, Ordering::SeqCst));
+        let session = format!(
+            "delegate-{}",
+            self.delegations.fetch_add(1, Ordering::SeqCst)
+        );
         match self.turn(&session, task) {
-            Ok(r) => json!({"session": session, "status": r.status, "text": r.text, "approval": r.approval}),
+            Ok(r) => {
+                json!({"session": session, "status": r.status, "text": r.text, "approval": r.approval})
+            }
             Err(e) => json!({"session": session, "status": "failed", "error": e}),
         }
     }
@@ -133,7 +143,10 @@ impl AgentDriver for DaemonDriver {
     ) -> DriverOutcome {
         let answer = ApprovalAnswer {
             checkpoint_id: approval.id.clone(),
-            digest: approval.detail["digest"].as_str().unwrap_or_default().to_string(),
+            digest: approval.detail["digest"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             approved: allowed,
             actor_trust: self.trust,
         };
@@ -147,11 +160,19 @@ impl AgentDriver for DaemonDriver {
     }
 }
 
-pub fn serve_mcp(driver: DaemonDriver, reader: &mut dyn Read, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
+pub fn serve_mcp(
+    driver: DaemonDriver,
+    reader: &mut dyn Read,
+    writer: Box<dyn Write + Send>,
+) -> std::io::Result<()> {
     let server: Arc<McpServer> = McpServer::new(Arc::new(OuroBackend::new(driver)));
     serve_stdio(&server, reader, writer)
 }
 
-pub fn serve_acp_stdio(driver: &DaemonDriver, reader: &mut dyn Read, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
+pub fn serve_acp_stdio(
+    driver: &DaemonDriver,
+    reader: &mut dyn Read,
+    writer: Box<dyn Write + Send>,
+) -> std::io::Result<()> {
     serve_acp(reader, writer, driver)
 }
