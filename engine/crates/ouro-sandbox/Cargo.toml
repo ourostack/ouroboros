@@ -1,0 +1,29 @@
+[package]
+name = "ouro-sandbox"
+description = "Ouroboros v2 native OS sandbox (Seatbelt, Landlock + seccomp, Windows) with probing and an OCI container backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ouro-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Only this crate may use `unsafe` (RFC 0001 section 1): syscall FFI for Landlock, seccomp and
+# process groups. Every block carries a safety comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

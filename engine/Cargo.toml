@@ -5,6 +5,9 @@ members = [
     "crates/ouro-arc",
     "crates/ouro-mind",
     "crates/ouro-providers",
+    "crates/ouro-sandbox",
+    "crates/ouro-mcp",
+    "crates/ouro-tools",
     "crates/ouro-daemon",
     "crates/ouro-cli",
 ]
@@ -25,11 +28,14 @@ getrandom = "0.3"
 rusqlite = { version = "0.37", features = ["bundled"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tempfile = "3"
+libc = "0.2"
 
 ouro-core = { path = "crates/ouro-core" }
 ouro-arc = { path = "crates/ouro-arc" }
 ouro-mind = { path = "crates/ouro-mind" }
 ouro-providers = { path = "crates/ouro-providers" }
+ouro-sandbox = { path = "crates/ouro-sandbox" }
+ouro-mcp = { path = "crates/ouro-mcp" }
 ouro-daemon = { path = "crates/ouro-daemon" }
 
 [workspace.lints.rust]

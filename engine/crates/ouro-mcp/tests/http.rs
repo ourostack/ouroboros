@@ -1,0 +1,446 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{Response, Script, TestBackend, init_result, server};
+use ouro_mcp::{
+    BearerSource, Client, ClientEvent, ClientOptions, DefaultHandler, HttpServer, HttpTransport,
+    HttpTransportOptions, McpError,
+};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn connect(url: &str, options: HttpTransportOptions) -> Result<Client, McpError> {
+    let transport = HttpTransport::new(url, options);
+    Client::connect(
+        Box::new(transport),
+        Arc::new(DefaultHandler),
+        ClientOptions::default(),
+    )
+}
+
+fn quiet() -> HttpTransportOptions {
+    HttpTransportOptions {
+        listen: false,
+        ..HttpTransportOptions::default()
+    }
+}
+
+#[test]
+fn headers_session_sse_and_delete() {
+    let script = Script::start(|req| {
+        if req.method == "DELETE" {
+            return Response::empty(200);
+        }
+        let body = req.json();
+        let id = &body["id"];
+        match body["method"].as_str() {
+            Some("initialize") => {
+                Response::json(200, &init_result(id)).header("Mcp-Session-Id", "sess1")
+            }
+            Some("notifications/initialized") => Response::empty(202),
+            Some("tools/list") => {
+                // Multi-line data, an interleaved notification, and a response split mid-event.
+                let note = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}"#;
+                let result = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"t1","inputSchema":{}}]}});
+                let text = result.to_string();
+                let (a, b) = text.split_at(text.find(',').unwrap() + 1);
+                let first = format!("id: 7\nretry: 50\ndata: {note}\n\n");
+                let second = format!(": comment\ndata: {a}\n");
+                let third = format!("data: {b}\n\n");
+                Response::sse(&[&first, &second, &third])
+            }
+            _ => Response::empty(400),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let tools = client.list_tools().unwrap();
+    assert_eq!(tools[0].name, "t1");
+    client.close();
+
+    script.with_requests(|reqs| {
+        let init = &reqs[0];
+        let accept = init.header("accept").unwrap();
+        assert!(accept.contains("application/json") && accept.contains("text/event-stream"));
+        assert!(init.header("mcp-session-id").is_none());
+        let list = reqs.iter().find(|r| r.body.contains("tools/list")).unwrap();
+        assert_eq!(list.header("mcp-session-id"), Some("sess1"));
+        assert_eq!(list.header("mcp-protocol-version"), Some("2025-11-25"));
+        let initialized = reqs
+            .iter()
+            .find(|r| r.body.contains("notifications/initialized"))
+            .unwrap();
+        assert_eq!(initialized.header("mcp-session-id"), Some("sess1"));
+    });
+    assert_eq!(script.count("DELETE"), 1);
+}
+
+#[test]
+fn expired_session_reinitializes_once_and_retries() {
+    let inits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&inits);
+    let script = Script::start(move |req| {
+        let body = req.json();
+        let id = &body["id"];
+        match body["method"].as_str() {
+            Some("initialize") => {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Response::json(200, &init_result(id)).header("Mcp-Session-Id", &format!("sess{n}"))
+            }
+            Some("tools/list") if req.header("mcp-session-id") == Some("sess1") => {
+                Response::empty(404)
+            }
+            Some("tools/list") => Response::json(
+                200,
+                &json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"fresh","inputSchema":{}}]}}),
+            ),
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let tools = client.list_tools().unwrap();
+    assert_eq!(tools[0].name, "fresh");
+    assert_eq!(inits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn pagination_follows_next_cursor() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        let id = &body["id"];
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(id)),
+            Some("tools/list") => {
+                let page = if body["params"]["cursor"] == "c2" {
+                    json!({"tools":[{"name":"b","inputSchema":{}}]})
+                } else {
+                    json!({"tools":[{"name":"a","inputSchema":{}}],"nextCursor":"c2"})
+                };
+                Response::json(200, &json!({"jsonrpc":"2.0","id":id,"result":page}))
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    let names: Vec<_> = client
+        .list_tools()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+}
+
+#[test]
+fn listener_resumes_with_last_event_id() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&gets);
+    let script = Script::start(move |req| {
+        if req.method == "GET" {
+            return match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => Response::sse(&[
+                    "id: 1\nretry: 10\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+                ]),
+                1 => Response::sse(&[
+                    "id: 2\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}\n\n",
+                ]),
+                _ => Response::empty(405),
+            };
+        }
+        let body = req.json();
+        let id = &body["id"];
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(id)),
+            Some(m) if body.get("id").is_some() && m.ends_with("/list") => Response::json(
+                200,
+                &json!({"jsonrpc":"2.0","id":id,"result":{"resources":[],"prompts":[]}}),
+            ),
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
+    let events = client.events();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        got.push(events.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    assert_eq!(
+        got,
+        [ClientEvent::ResourcesChanged, ClientEvent::PromptsChanged]
+    );
+    script.with_requests(|reqs| {
+        let get_reqs: Vec<_> = reqs.iter().filter(|r| r.method == "GET").collect();
+        assert_eq!(get_reqs[0].header("last-event-id"), None);
+        assert_eq!(get_reqs[1].header("last-event-id"), Some("1"));
+    });
+}
+
+struct Rotating {
+    refreshes: AtomicUsize,
+    can_refresh: bool,
+}
+
+impl BearerSource for Rotating {
+    fn token(&self) -> ouro_mcp::Result<Option<String>> {
+        let refreshed = self.refreshes.load(Ordering::SeqCst) > 0 && self.can_refresh;
+        Ok(Some(if refreshed { "new" } else { "old" }.into()))
+    }
+
+    fn refresh(&self) -> ouro_mcp::Result<Option<String>> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Ok(self.can_refresh.then(|| "new".to_string()))
+    }
+}
+
+fn protected_script() -> Script {
+    Script::start(|req| {
+        if req.header("authorization") != Some("Bearer new") {
+            return Response::empty(401).header(
+                "WWW-Authenticate",
+                "Bearer resource_metadata=\"http://127.0.0.1/.well-known/oauth-protected-resource\"",
+            );
+        }
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            _ => Response::empty(202),
+        }
+    })
+}
+
+#[test]
+fn unauthorized_refreshes_once_then_retries() {
+    let script = protected_script();
+    let auth = Arc::new(Rotating {
+        refreshes: AtomicUsize::new(0),
+        can_refresh: true,
+    });
+    let options = HttpTransportOptions {
+        auth: Some(Arc::clone(&auth) as Arc<dyn BearerSource>),
+        ..quiet()
+    };
+    connect(&script.url("/mcp"), options).unwrap();
+    assert_eq!(auth.refreshes.load(Ordering::SeqCst), 1);
+    script.with_requests(|reqs| {
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer old"));
+        assert_eq!(reqs[1].header("authorization"), Some("Bearer new"));
+    });
+}
+
+#[test]
+fn unauthorized_without_refresh_surfaces_challenge() {
+    let script = protected_script();
+    let auth = Arc::new(Rotating {
+        refreshes: AtomicUsize::new(0),
+        can_refresh: false,
+    });
+    let options = HttpTransportOptions {
+        auth: Some(auth as Arc<dyn BearerSource>),
+        ..quiet()
+    };
+    let err = connect(&script.url("/mcp"), options).err().unwrap();
+    let McpError::Unauthorized { www_authenticate } = err else {
+        panic!("expected Unauthorized, got {err:?}");
+    };
+    assert!(www_authenticate.unwrap().contains("resource_metadata"));
+}
+
+struct Raw {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Raw {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn raw(addr: &str, request: &str) -> Raw {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Raw {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+fn post(addr: &str, extra: &str, body: &str) -> Raw {
+    raw(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+
+fn bind() -> (HttpServer, String) {
+    let srv = HttpServer::bind("127.0.0.1:0", server(TestBackend::new())).unwrap();
+    let addr = srv.local_addr().to_string();
+    (srv, addr)
+}
+
+#[test]
+fn http_server_rejects_non_loopback_bind_and_bad_origin() {
+    assert!(HttpServer::bind("0.0.0.0:0", server(TestBackend::new())).is_err());
+    let (_srv, addr) = bind();
+    let evil = post(
+        &addr,
+        "Origin: http://evil.example\r\nAccept: application/json\r\n",
+        INIT,
+    );
+    assert_eq!(evil.status, 403);
+    let local = post(
+        &addr,
+        "Origin: http://localhost:3000\r\nAccept: application/json\r\n",
+        INIT,
+    );
+    assert_eq!(local.status, 200);
+    let rebind = raw(
+        &addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{INIT}",
+            INIT.len()
+        ),
+    );
+    assert_eq!(rebind.status, 403);
+}
+
+#[test]
+fn http_server_session_lifecycle_and_method_rules() {
+    let (_srv, addr) = bind();
+    let init = post(
+        &addr,
+        "Accept: application/json, text/event-stream\r\n",
+        INIT,
+    );
+    assert_eq!(init.status, 200);
+    assert!(
+        init.header("content-type")
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let sid = init.header("mcp-session-id").unwrap().to_string();
+    let v: Value = serde_json::from_str(&init.body).unwrap();
+    assert_eq!(v["result"]["serverInfo"]["name"], "test-server");
+
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let hdr = format!("Mcp-Session-Id: {sid}\r\nMCP-Protocol-Version: 2025-11-25\r\n");
+    assert_eq!(post(&addr, "", list).status, 400);
+    assert_eq!(post(&addr, "Mcp-Session-Id: nope\r\n", list).status, 404);
+    let ok = post(&addr, &hdr, list);
+    assert_eq!(ok.status, 200);
+    assert!(ok.body.contains("echo"));
+    let note = post(
+        &addr,
+        &hdr,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    assert_eq!(note.status, 202);
+
+    let sse = post(&addr, &format!("{hdr}Accept: text/event-stream\r\n"), list);
+    assert!(
+        sse.header("content-type")
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert!(sse.body.contains("data: {"));
+
+    let get = raw(
+        &addr,
+        &format!("GET /mcp HTTP/1.1\r\nHost: {addr}\r\n{hdr}\r\n"),
+    );
+    assert_eq!(get.status, 405);
+    let other = raw(
+        &addr,
+        &format!("GET /elsewhere HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    );
+    assert_eq!(other.status, 404);
+    let bad_json = post(&addr, &hdr, "{not json");
+    assert!(bad_json.body.contains("-32700"));
+    let batch = post(&addr, &hdr, "[]");
+    assert_eq!(batch.status, 400);
+
+    let del = raw(
+        &addr,
+        &format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\n{hdr}\r\n"),
+    );
+    assert_eq!(del.status, 204);
+    assert_eq!(post(&addr, &hdr, list).status, 404);
+}
+
+#[test]
+fn http_server_enforces_body_cap_and_reads_chunked_bodies() {
+    let srv = HttpServer::bind_with_limit("127.0.0.1:0", server(TestBackend::new()), 1024).unwrap();
+    let addr = srv.local_addr().to_string();
+    let huge = format!("{{\"pad\":\"{}\"}}", "x".repeat(5000));
+    assert_eq!(post(&addr, "", &huge).status, 413);
+
+    let (a, b) = INIT.split_at(40);
+    let chunked = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+        a.len(),
+        b.len()
+    );
+    let r = raw(&addr, &chunked);
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("2025-11-25"));
+
+    let wrong_type = raw(
+        &addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    assert_eq!(wrong_type.status, 415);
+}
+
+#[test]
+fn client_talks_to_http_server_end_to_end() {
+    let backend = TestBackend::new();
+    let srv = HttpServer::bind("127.0.0.1:0", server(Arc::clone(&backend))).unwrap();
+    let client = connect(&srv.url(), HttpTransportOptions::default()).unwrap();
+    assert_eq!(
+        client
+            .call_tool("echo", json!({"text": "over http"}))
+            .unwrap()
+            .text(),
+        "over http"
+    );
+    let events = client.events();
+    backend.change_tx.send(ouro_mcp::ChangeKind::Tools).unwrap();
+    // The server cannot push without a GET stream (405), so no event is expected; the client must stay healthy.
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    client.ping().unwrap();
+    client.close();
+}

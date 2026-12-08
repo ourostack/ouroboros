@@ -1,0 +1,210 @@
+//! Running a prepared launch: output capture with caps, timeout, cancellation, and complete
+//! process-tree termination.
+
+use crate::procinfo;
+use crate::spec::{BackendKind, ContainerRuntime, Limits, SandboxError};
+use ouro_core::CancelToken;
+use serde::Serialize;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHandle {
+    pub runtime: ContainerRuntime,
+    pub name: String,
+}
+
+/// A command a backend has wrapped; nothing has run yet.
+pub struct Launch {
+    pub command: Command,
+    pub backend: BackendKind,
+    pub container: Option<ContainerHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub backend: String,
+    pub fell_back: bool,
+    /// Full captured output when it exceeded the inline cap.
+    pub overflow_artifact: Option<PathBuf>,
+}
+
+pub struct Detached {
+    pub pid: u32,
+    pub pgid: u32,
+    pub backend: BackendKind,
+    pub fell_back: bool,
+    pub child: Child,
+    pub container: Option<ContainerHandle>,
+}
+
+fn capture(mut stream: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // Keep draining past the cap so the child never blocks on a full pipe.
+                    let room = cap.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+        kept
+    })
+}
+
+fn clip(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((i, _)) => (text[..i].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// Terminates the whole process tree (and the named container, when there is one).
+pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
+    procinfo::kill_group(pid);
+    if let Some(c) = container {
+        let _ = Command::new(c.runtime.binary())
+            .args(["rm", "-f", &c.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub(crate) fn start(mut launch: Launch) -> Result<(Child, Option<ContainerHandle>, BackendKind), SandboxError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        launch.command.process_group(0);
+    }
+    let child = launch
+        .command
+        .spawn()
+        .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+    Ok((child, launch.container, launch.backend))
+}
+
+pub fn run(
+    launch: Launch,
+    fell_back: bool,
+    limits: &Limits,
+    cancel: &CancelToken,
+    overflow_dir: Option<&Path>,
+) -> Result<RunOutput, SandboxError> {
+    let mut launch = launch;
+    launch
+        .command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, container, backend) = start(launch)?;
+    let pid = child.id();
+    let out = child.stdout.take().map(|s| capture(s, limits.max_capture_bytes));
+    let err = child.stderr.take().map(|s| capture(s, limits.max_capture_bytes));
+    let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
+    let (mut timed_out, mut cancelled) = (false, false);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if cancel.is_cancelled() {
+            cancelled = true;
+        } else if Instant::now() >= deadline {
+            timed_out = true;
+        }
+        if cancelled || timed_out {
+            kill_tree(pid, container.as_ref());
+            break child.wait().ok();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // The tool call is over: nothing it started may keep running.
+    kill_tree(pid, container.as_ref());
+    let join = |h: Option<JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let (out_bytes, err_bytes) = (join(out), join(err));
+    let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
+    let err_full = String::from_utf8_lossy(&err_bytes).into_owned();
+    let (stdout, stdout_truncated) = clip(&out_full, limits.max_output_chars);
+    let (stderr, stderr_truncated) = clip(&err_full, limits.max_output_chars);
+    let overflow_artifact = match overflow_dir {
+        Some(dir) if stdout_truncated || stderr_truncated => {
+            write_overflow(dir, &out_full, &err_full)
+        }
+        _ => None,
+    };
+    Ok(RunOutput {
+        exit_code: status.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        timed_out,
+        cancelled,
+        backend: backend.name(),
+        fell_back,
+        overflow_artifact,
+    })
+}
+
+fn write_overflow(dir: &Path, out: &str, err: &str) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("run-{stamp}-{}.log", std::process::id()));
+    let body = format!("--- stdout ---\n{out}\n--- stderr ---\n{err}\n");
+    std::fs::write(&path, body).ok()?;
+    Some(path)
+}
+
+/// Starts the command with output going to `log` and returns without waiting. The process
+/// is its own group leader so it survives the caller and can be killed as a tree.
+pub fn spawn_detached(
+    launch: Launch,
+    fell_back: bool,
+    log: &Path,
+) -> Result<Detached, SandboxError> {
+    let mut launch = launch;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| SandboxError::Spawn(format!("cannot open log {}: {e}", log.display())))?;
+    let again = file
+        .try_clone()
+        .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+    launch
+        .command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(again));
+    let (child, container, backend) = start(launch)?;
+    let pid = child.id();
+    Ok(Detached {
+        pid,
+        pgid: pid,
+        backend,
+        fell_back,
+        child,
+        container,
+    })
+}

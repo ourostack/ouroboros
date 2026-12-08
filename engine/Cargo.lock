@@ -375,6 +375,7 @@ version = "0.1.0"
 dependencies = [
  "ouro-core",
  "ouro-daemon",
+ "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
  "serde_json",
@@ -408,6 +409,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ouro-mcp"
+version = "0.1.0"
+dependencies = [
+ "ouro-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "ouro-mind"
 version = "0.1.0"
 dependencies = [
@@ -430,6 +444,33 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ureq",
+]
+
+[[package]]
+name = "ouro-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ouro-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "ouro-tools"
+version = "0.1.0"
+dependencies = [
+ "ouro-arc",
+ "ouro-core",
+ "ouro-sandbox",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

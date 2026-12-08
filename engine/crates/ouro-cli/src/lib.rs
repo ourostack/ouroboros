@@ -13,8 +13,10 @@ use ouro_mind::LaneName;
 use ouro_providers::{BuildContext, HttpTransport, TransportConfig, UreqTransport, build_executor};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::Arc;
+
+mod serve;
 
 pub const EXIT_DONE: i32 = 0;
 pub const EXIT_REFUSED: i32 = 1;
@@ -49,6 +51,42 @@ const BUNDLE: Flag = Flag {
     takes_value: true,
     description: "Path to the .ouro bundle (default: the current directory)",
 };
+
+
+const fn serve_command(name: &'static str, summary: &'static str, example: &'static str) -> Command {
+    Command {
+        name,
+        summary,
+        effect: "write",
+        flags: SERVE_FLAGS,
+        refusals: &["bundle_not_ready", "credential_required", "provider_unsupported", "serve_failed"],
+        example,
+    }
+}
+
+const SERVE_FLAGS: &[Flag] = &[
+    BUNDLE,
+    Flag {
+        name: "lane",
+        takes_value: true,
+        description: "outward or inner (default: outward)",
+    },
+    Flag {
+        name: "trust",
+        takes_value: true,
+        description: "Trust granted to the connected client: stranger, acquaintance, friend or family (default: friend)",
+    },
+    Flag {
+        name: "synthetic",
+        takes_value: false,
+        description: "Use the offline synthetic model instead of the lane's provider",
+    },
+    Flag {
+        name: "credential-file",
+        takes_value: true,
+        description: "File holding the provider credential (stdin carries the protocol)",
+    },
+];
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -178,6 +216,16 @@ const COMMANDS: &[Command] = &[
         refusals: &["turn_failed", "approval_not_found", "credential_required"],
         example: "ouro-v2 approve --session s --checkpoint <id> --digest <digest> --json",
     },
+    serve_command(
+        "mcp-serve",
+        "Serve this agent as an MCP 2025-11-25 server over stdio (tools, resources, prompts, app views)",
+        "ouro-v2 mcp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
+    ),
+    serve_command(
+        "acp-serve",
+        "Serve this agent over the Agent Client Protocol on stdio, so IDEs and agent panes can drive it",
+        "ouro-v2 acp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
+    ),
     Command {
         name: "help",
         summary: "Describe every command, flag and refusal",
@@ -389,7 +437,9 @@ fn model_for(
         return Ok(Box::new(SyntheticModel));
     }
     let mut credential = String::new();
-    if has(p, "credential-stdin") {
+    if let Some(path) = flag(p, "credential-file") {
+        credential = std::fs::read_to_string(path).unwrap_or_default();
+    } else if has(p, "credential-stdin") {
         let _ = stdin.read_to_string(&mut credential);
     }
     let credential = credential.trim();
@@ -447,7 +497,13 @@ fn turn_done(r: ouro_daemon::TurnReport) -> Done {
     }
 }
 
-fn execute(p: &Parsed, stdin: &mut dyn Read) -> std::result::Result<Done, Usage> {
+pub type Stdout = Option<Box<dyn Write + Send>>;
+
+fn execute(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+) -> std::result::Result<Done, Usage> {
     if p.command == "help" {
         return Ok(Done::Ok {
             data: help_json(),
@@ -640,6 +696,42 @@ fn execute(p: &Parsed, stdin: &mut dyn Read) -> std::result::Result<Done, Usage>
                 ),
             }
         }
+        "mcp-serve" | "acp-serve" => {
+            let Some(writer) = stdout else {
+                return Ok(Done::Refused {
+                    code: "serve_failed".into(),
+                    message: format!("{} needs the process's stdin and stdout", p.command),
+                    actor: "agent-runnable",
+                    repair: "Run it as the `ouro-v2` binary from an MCP or ACP client.".into(),
+                    detail: json!({}),
+                });
+            };
+            // The credential file keeps stdin free for the protocol.
+            let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                Ok(m) => m,
+                Err(done) => return Ok(done),
+            };
+            let driver = serve::DaemonDriver::new(daemon, model, lane, parse_trust(p)?);
+            let ended = if p.command == "mcp-serve" {
+                serve::serve_mcp(driver, stdin, writer)
+            } else {
+                serve::serve_acp_stdio(&driver, stdin, writer)
+            };
+            match ended {
+                Ok(()) => Done::Ok {
+                    data: json!({"served": p.command, "ended": "client closed the stream"}),
+                    next: Vec::new(),
+                    text: String::new(),
+                },
+                Err(e) => Done::Refused {
+                    code: "serve_failed".into(),
+                    message: e.to_string(),
+                    actor: "agent-runnable",
+                    repair: "Check that the client speaks newline-delimited JSON-RPC on stdio.".into(),
+                    detail: json!({}),
+                },
+            }
+        }
         _ => unreachable_command(&p.command),
     })
 }
@@ -704,12 +796,23 @@ fn render(value: Value, exit: i32, text: String, json_mode: bool) -> Output {
 /// Runs the CLI over `args` (without the program name); `stdin` is read only for
 /// `--credential-stdin`.
 pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
+    run_with(args, stdin, None)
+}
+
+/// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
+/// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
+pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
     let json_mode = args.iter().any(|a| a == "--json");
     let parsed = match parse(args) {
         Ok(p) => p,
         Err(u) => return usage_output(u, json_mode),
     };
-    match execute(&parsed, stdin) {
+    match execute(&parsed, stdin, stdout) {
+        Ok(Done::Ok { text, next, .. }) if text.is_empty() && next.is_empty() => Output {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit: EXIT_DONE,
+        },
         Ok(done) => envelope(&parsed.command, done, parsed.json),
         Err(u) => usage_output(u, parsed.json),
     }

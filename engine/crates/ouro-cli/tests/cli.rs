@@ -302,3 +302,114 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
         serde_json::from_slice(&run_bin(&["status", "--bundle", b, "--json"]).stdout).unwrap();
     assert_eq!(s["data"]["state"]["records"]["cares"], 1);
 }
+
+fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args([command, "--bundle", bundle, "--synthetic"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for r in requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+        // ACP prompts run on worker threads; give them time before EOF closes the session.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_serve_speaks_mcp_over_stdio_and_drives_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(call(&["migrate-arc", "--bundle", b, "--json"]).exit, EXIT_DONE);
+    let replies = serve(
+        "mcp-serve",
+        b,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "ouro_send_message", "arguments": {"message": "hello over mcp"}}}),
+        ],
+    );
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
+    let tools = by_id(2)["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "ouro_send_message"));
+    assert_ne!(by_id(3)["result"]["isError"], json!(true), "{}", by_id(3));
+    assert!(by_id(3)["result"].to_string().contains("completed"));
+}
+
+#[test]
+fn acp_serve_runs_a_prompt_and_streams_the_reply() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(call(&["migrate-arc", "--bundle", b, "--json"]).exit, EXIT_DONE);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["acp-serve", "--bundle", b, "--synthetic"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    let mut until = |id: u64, seen: &mut Vec<Value>| loop {
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let done = v["id"] == json!(id);
+        seen.push(v.clone());
+        if done {
+            return v;
+        }
+    };
+    let mut seen = Vec::new();
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}));
+    assert_eq!(until(1, &mut seen)["result"]["agentInfo"]["name"], "ouroboros");
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": {"cwd": dir.path().to_str().unwrap(), "mcpServers": []}}));
+    let session = until(2, &mut seen)["result"]["sessionId"].as_str().unwrap().to_string();
+    send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+        "sessionId": session, "prompt": [{"type": "text", "text": "hello over acp"}]}}));
+    let done = until(3, &mut seen);
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert!(
+        seen.iter().any(|v| v["method"] == "session/update"),
+        "the reply streams as session/update: {seen:?}"
+    );
+    drop(send);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn serve_commands_are_listed_and_need_the_process_stdio() {
+    let help = json_of(&call(&["help", "--json"]));
+    let names: Vec<&str> = help["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"mcp-serve") && names.contains(&"acp-serve"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let refused = call(&["mcp-serve", "--bundle", root.to_str().unwrap(), "--synthetic", "--json"]);
+    assert_eq!(refused.exit, EXIT_REFUSED);
+}
