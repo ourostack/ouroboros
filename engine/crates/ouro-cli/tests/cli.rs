@@ -304,33 +304,31 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
 }
 
 fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args([command, "--bundle", bundle, "--synthetic"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for r in requests {
-            writeln!(stdin, "{r}").unwrap();
-        }
-        // ACP prompts run on worker threads; give them time before EOF closes the session.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
     }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    // Tool calls may complete on worker threads: wait for every answer before closing stdin.
+    let mut pending = requests.iter().filter(|r| r.get("id").is_some()).count();
+    let mut replies = Vec::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while pending > 0 {
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        if v.get("id").is_some() && v.get("method").is_none() {
+            pending -= 1;
+        }
+        replies.push(v);
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    replies
 }
 
 #[test]
