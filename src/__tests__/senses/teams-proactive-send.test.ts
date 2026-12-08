@@ -1402,4 +1402,53 @@ describe("proactive Teams send behind the notice guard", () => {
     expect(result.delivered).toBe(true)
     expect(botApi._mocks.activityCreate).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("2 similar notices") }))
   })
+
+  it("scopes the notice guard, friend store fallback, and outbound recording to deps.agentRoot", async () => {
+    outbound.record.mockClear()
+    const friend = makeFriend()
+    vi.mocked(FileFriendStore).mockImplementationOnce(function (this: any) {
+      this.get = vi.fn().mockResolvedValue(friend)
+      this.put = vi.fn()
+      this.delete = vi.fn()
+      this.findByExternalId = vi.fn()
+    } as any)
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession(
+      { friendId: "friend-uuid-1", sessionKey: "session", text },
+      { botApi, agentRoot: "/bundles/custom-agent.ouro" },
+    )
+    expect(result).toEqual({ delivered: true })
+    expect(FileFriendStore).toHaveBeenCalledWith("/bundles/custom-agent.ouro/friends")
+    expect(noticeGuard.evaluate).toHaveBeenLastCalledWith(expect.objectContaining({ agentRoot: "/bundles/custom-agent.ouro", channel: "teams:friend-uuid-1", text }))
+    expect(outbound.record).toHaveBeenCalledWith(expect.objectContaining({ agentRoot: "/bundles/custom-agent.ouro" }))
+  })
+
+  it("derives the agent name from deps.agentRoot when holding a paused notice", async () => {
+    heldReturns.hold.mockReset()
+    noticeGuard.evaluate.mockReturnValueOnce({ action: "hold", reason: "paused" })
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession(
+      { friendId: "friend-uuid-1", sessionKey: "session", text },
+      { botApi, createFriendStore: () => friendStore() as any, agentRoot: "/bundles/custom-agent.ouro" },
+    )
+    expect(result).toEqual({ delivered: true, suppressed: "paused" })
+    expect(heldReturns.hold).toHaveBeenCalledWith("custom-agent", "friend-uuid-1", text)
+  })
+
+  it("sends without the notice guard when deps.agentRoot is omitted and getAgentRoot throws", async () => {
+    const identity = await import("../../heart/identity")
+    vi.mocked(identity.getAgentRoot).mockImplementationOnce(() => { throw new Error("Missing required --agent") })
+    noticeGuard.evaluate.mockClear()
+    const botApi = makeBotApi()
+    const teams = await loadTeams() as any
+    const result = await teams.sendProactiveTeamsMessageToSession(
+      { friendId: "friend-uuid-1", sessionKey: "session", text },
+      { botApi, createFriendStore: () => friendStore() as any },
+    )
+    expect(result).toEqual({ delivered: true })
+    expect(noticeGuard.evaluate).not.toHaveBeenCalled()
+    expect(botApi._mocks.activityCreate).toHaveBeenCalledOnce()
+  })
 })

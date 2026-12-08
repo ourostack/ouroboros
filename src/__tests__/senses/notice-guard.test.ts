@@ -138,6 +138,8 @@ describe("outbound notice guard", () => {
     fs.mkdirSync(path.join(root, "state", "notices"), { recursive: true })
     fs.writeFileSync(path.join(root, "state", "notices", "guard.json"), JSON.stringify({ entries: 5, pause: "x" }))
     expect(decide("hello", 0).action).toBe("send")
+    fs.writeFileSync(path.join(root, "state", "notices", "guard.json"), JSON.stringify({}))
+    expect(decide("hello again", 1).action).toBe("send")
   })
 
   it("forgets entries older than a day", () => {

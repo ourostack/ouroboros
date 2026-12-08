@@ -111,7 +111,7 @@ export interface OffTurnTeamsSendDeps extends Omit<OffTurnTeamsDeps, "friendId">
   now?: () => number
   /** False where the send is itself a forwarded one, so a machine without Teams never forwards it again. */
   forward?: boolean
-  send?: (params: ProactiveTeamsSessionSendParams, deps: { botApi: TeamsBotApi }) => Promise<ProactiveTeamsSessionSendResult>
+  send?: (params: ProactiveTeamsSessionSendParams, deps: { botApi: TeamsBotApi; agentRoot?: string }) => Promise<ProactiveTeamsSessionSendResult>
 }
 
 function ledgerPath(agentRoot: string): string {
@@ -199,7 +199,7 @@ export async function sendTeamsOffTurn(request: OffTurnTeamsSend, deps: OffTurnT
     ...(request.captureReceipt ? { captureReceipt: true } : {}),
     deliveryId: `off-turn:${repeatKey}`,
     origin: request.origin,
-  }, { botApi })
+  }, { botApi, agentRoot: deps.agentRoot })
   if (result.delivered) {
     ledger[repeatKey] = now
     writeLedger(deps.agentRoot, ledger)
