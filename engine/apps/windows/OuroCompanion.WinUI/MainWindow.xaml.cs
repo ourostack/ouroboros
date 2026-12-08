@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window
             BundleSection.StartBringIntoView();
             MigrationDestination.Focus(Microsoft.UI.Xaml.FocusState.Programmatic);
         };
-        ConversationTabs.Items = [new OuroTabItem("All", "all"), new OuroTabItem("Unread", "unread")];
+        ConversationTabs.Items = [new OuroTabItem("all", "All"), new OuroTabItem("unread", "Unread")];
         ConversationTabs.Value = "all";
         ConversationTabs.Changed += (_, _) => ApplyConversationFilter();
         try
@@ -87,12 +87,12 @@ public sealed partial class MainWindow : Window
         [
             new OuroSidebarSection("Your work",
             [
-                new OuroSidebarItem("Conversations", "Comment"),
-                new OuroSidebarItem("Obligations", "List"),
-                new OuroSidebarItem("Senses", "Network"),
-                new OuroSidebarItem("Approvals", "Permissions"),
-                new OuroSidebarItem("Bundle migration", "Move"),
-                new OuroSidebarItem("Composed view", "View"),
+                new OuroSidebarItem("Conversations", "\uE8BD"),
+                new OuroSidebarItem("Obligations", "\uE762"),
+                new OuroSidebarItem("Senses", "\uE701"),
+                new OuroSidebarItem("Approvals", "\uEA18"),
+                new OuroSidebarItem("Bundle migration", "\uE8DE"),
+                new OuroSidebarItem("Composed view", "\uE8A9"),
             ]),
         ];
         Navigation.Pressed += (_, label) =>
