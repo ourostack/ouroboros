@@ -1,0 +1,18 @@
+//! Layer-0 contracts for Ouroboros v2. Zero workspace dependencies.
+//!
+//! `Fs` and `Net` abstraction traits arrive with the crates that need them
+//! (sense host, sandbox); `Clock` and `Rng` are here because the turn loop, approvals and
+//! sub-agent deadlines already depend on deterministic time and entropy.
+
+pub mod breaker;
+pub mod exec;
+pub mod hooks;
+pub mod message;
+pub mod policy;
+pub mod redact;
+pub mod subagent;
+pub mod telemetry;
+pub mod turn;
+
+pub use exec::*;
+pub use message::*;

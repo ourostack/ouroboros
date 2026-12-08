@@ -1,0 +1,27 @@
+[package]
+name = "ouro-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ouro_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ouro-v2"
+path = "src/main.rs"
+
+[dependencies]
+ouro-core.workspace = true
+ouro-mind.workspace = true
+ouro-providers.workspace = true
+ouro-daemon.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

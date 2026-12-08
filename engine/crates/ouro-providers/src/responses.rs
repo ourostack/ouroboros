@@ -1,0 +1,340 @@
+//! OpenAI / Codex Responses API (`/v1/responses`) adapter with SSE streaming. GitHub Copilot's
+//! `responses` route reuses it.
+
+use crate::media::{self, MediaRef};
+use crate::sse::SseEvent;
+use crate::transport::{HttpRequest, HttpTransport};
+use crate::wire::{
+    DecodedStream, Decoder, effort_for, join_url, map_stream_error, parse_json, send_checked,
+    usage_with_cache,
+};
+use ouro_core::exec::{
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StopReason,
+};
+use ouro_core::message::{ContentBlock, Role};
+use serde_json::{Value, json};
+use std::fmt;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ResponsesConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl ResponsesConfig {
+    pub fn openai(api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: api_key.into(),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+}
+
+impl fmt::Debug for ResponsesConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[redacted]")
+            .finish()
+    }
+}
+
+pub struct OpenAiResponsesProvider {
+    config: ResponsesConfig,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl OpenAiResponsesProvider {
+    pub fn new(config: ResponsesConfig, transport: Arc<dyn HttpTransport>) -> Self {
+        Self { config, transport }
+    }
+
+    fn headers(&self) -> Vec<(String, String)> {
+        let mut h = vec![(
+            "authorization".into(),
+            format!("Bearer {}", self.config.api_key),
+        )];
+        h.extend(self.config.extra_headers.iter().cloned());
+        h
+    }
+
+    pub fn model_catalog(&self, clock: Arc<dyn Clock>) -> crate::catalog::ModelCatalog {
+        crate::catalog::ModelCatalog::new(
+            "openai-responses",
+            Some(crate::catalog::DiscoveryConfig {
+                url: join_url(&self.config.base_url, "/models", &[]),
+                headers: self.headers(),
+            }),
+            crate::catalog::EndpointFamily::Responses,
+            self.transport.clone(),
+            clock,
+        )
+    }
+}
+
+impl ModelExecutor for OpenAiResponsesProvider {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        run(
+            self.transport.as_ref(),
+            &join_url(&self.config.base_url, "/responses", &[]),
+            &self.headers(),
+            request,
+            request.thinking.as_ref().map(effort_for),
+            cancel,
+        )
+    }
+}
+
+pub(crate) fn run(
+    transport: &dyn HttpTransport,
+    url: &str,
+    headers: &[(String, String)],
+    request: &ModelRequest,
+    effort: Option<&'static str>,
+    cancel: &CancelToken,
+) -> Result<ModelStream, ModelError> {
+    if cancel.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+    let body = build_body(request, effort)?;
+    let mut h = headers.to_vec();
+    h.push(("accept".into(), "text/event-stream".into()));
+    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
+    Ok(DecodedStream::boxed(
+        resp.body,
+        ResponsesDecoder::default(),
+        cancel.clone(),
+    ))
+}
+
+pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, ModelError> {
+    let mut input = Vec::new();
+    for m in &req.messages {
+        match m.role {
+            Role::User => {
+                let mut parts = Vec::new();
+                for b in &m.content {
+                    match b {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => input.push(json!({
+                            "type": "function_call_output",
+                            "call_id": tool_use_id,
+                            "output": content,
+                        })),
+                        ContentBlock::Text { text, .. } if !text.is_empty() => {
+                            parts.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        ContentBlock::Media {
+                            handle, mime_type, ..
+                        } => {
+                            let url = match media::resolve(handle, mime_type)? {
+                                MediaRef::Base64 { mime, data } => media::data_url(mime, data),
+                                MediaRef::Url(u) => u.to_string(),
+                            };
+                            parts.push(json!({ "type": "input_image", "image_url": url }));
+                        }
+                        ContentBlock::ToolReference { tool_name } => parts.push(
+                            json!({ "type": "input_text", "text": format!("[tool available: {tool_name}]") }),
+                        ),
+                        ContentBlock::CompactionSummary { text, .. } => parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("Summary of earlier conversation:\n{text}"),
+                        })),
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    input.push(json!({ "type": "message", "role": "user", "content": parts }));
+                }
+            }
+            Role::Assistant => {
+                let text = m.text();
+                if !text.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    }));
+                }
+                for (id, name, args) in m.tool_uses() {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": id,
+                        "name": name,
+                        "arguments": args.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+    let mut body = json!({
+        "model": req.model,
+        "input": input,
+        "stream": true,
+        "store": false,
+        "max_output_tokens": req.max_tokens,
+    });
+    let instructions: Vec<&str> = req
+        .system
+        .iter()
+        .map(|s| s.text.as_str())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !instructions.is_empty() {
+        body["instructions"] = json!(instructions.join("\n\n"));
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(
+            req.tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if let Some(e) = effort {
+        body["reasoning"] = json!({ "effort": e });
+    }
+    Ok(body)
+}
+
+#[derive(Default)]
+pub struct ResponsesDecoder {
+    saw_call: bool,
+    done: bool,
+}
+
+impl ResponsesDecoder {
+    fn terminal(&mut self, response: &Value, stop: StopReason) -> Vec<ModelEvent> {
+        self.done = true;
+        let u = &response["usage"];
+        let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+        let mut out = Vec::new();
+        if u.is_object() {
+            out.push(ModelEvent::Usage(usage_with_cache(
+                get("/input_tokens"),
+                get("/output_tokens"),
+                get("/input_tokens_details/cached_tokens"),
+            )));
+        }
+        out.push(ModelEvent::Stop(stop));
+        out
+    }
+}
+
+impl Decoder for ResponsesDecoder {
+    fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
+        if ev.is_done() {
+            return Ok(Vec::new());
+        }
+        let v = parse_json(&ev.data)?;
+        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
+        let mut out = Vec::new();
+        match kind {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    out.push(ModelEvent::TextDelta(d.to_string()));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    out.push(ModelEvent::ThinkingDelta(d.to_string()));
+                }
+            }
+            "response.output_item.done" => {
+                let item = &v["item"];
+                if item["type"] == "function_call" {
+                    let name = item["name"].as_str().unwrap_or_default();
+                    let args = item["arguments"].as_str().unwrap_or_default();
+                    let input = if args.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(args).map_err(|e| {
+                            ModelError::Invalid(format!(
+                                "tool `{name}` arguments are not JSON: {e}"
+                            ))
+                        })?
+                    };
+                    let id = item["call_id"]
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .unwrap_or_default();
+                    self.saw_call = true;
+                    out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                    }));
+                }
+            }
+            "response.completed" => {
+                let stop = if self.saw_call {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                out.extend(self.terminal(&v["response"], stop));
+            }
+            "response.incomplete" => {
+                let stop = match v["response"]["incomplete_details"]["reason"].as_str() {
+                    Some("max_output_tokens") | None => StopReason::MaxTokens,
+                    Some(other) => StopReason::Other(other.to_string()),
+                };
+                out.extend(self.terminal(&v["response"], stop));
+            }
+            "response.failed" => {
+                let e = &v["response"]["error"];
+                return Err(map_stream_error(
+                    e["code"].as_str().unwrap_or("response_failed"),
+                    e["message"].as_str().unwrap_or_default(),
+                ));
+            }
+            "error" => {
+                return Err(map_stream_error(
+                    v["code"]
+                        .as_str()
+                        .or(v["error"]["code"].as_str())
+                        .unwrap_or("error"),
+                    v["message"]
+                        .as_str()
+                        .or(v["error"]["message"].as_str())
+                        .unwrap_or_default(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
+        Err(ModelError::Unavailable(
+            "stream ended before response.completed".into(),
+        ))
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+}

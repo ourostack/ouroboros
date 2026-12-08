@@ -1,0 +1,287 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use ouro_core::exec::{ManualClock, ModelError, ModelEvent, StopReason, ThinkingConfig};
+use ouro_core::message::{ContentBlock, Message};
+use ouro_providers::{
+    CopilotConfig, CopilotProvider, EndpointFamily, FakeResponse, FakeTransport, FieldSource,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+const MODELS: &str = include_str!("fixtures/copilot_models.json");
+const CHAT_SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"via chat\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+const RESP_SSE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"via responses\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+const MSG_SSE: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"via messages\"}}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+fn setup() -> (Arc<FakeTransport>, Arc<ManualClock>, CopilotProvider) {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.route("/responses", FakeResponse::sse(RESP_SSE));
+    t.route("/v1/messages", FakeResponse::sse(MSG_SSE));
+    let clock = Arc::new(ManualClock::new(1_000));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock.clone());
+    (t, clock, p)
+}
+
+fn last_path(t: &FakeTransport) -> String {
+    let url = t.last_request().unwrap().url;
+    url.strip_prefix("https://api.githubcopilot.com")
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn routes_every_family_from_discovered_metadata() {
+    let (t, _, p) = setup();
+    let cases = [
+        ("gpt-4.1", "/chat/completions", "via chat"),
+        ("gpt-5", "/responses", "via responses"),
+        ("gpt-5-codex", "/responses", "via responses"),
+        ("claude-sonnet-4.5", "/v1/messages", "via messages"),
+        ("gemini-2.5-pro", "/chat/completions", "via chat"),
+        ("grok-code-fast-1", "/chat/completions", "via chat"),
+        ("mai-code-2", "/chat/completions", "via chat"),
+        ("auto", "/chat/completions", "via chat"),
+    ];
+    for (model, path, text) in cases {
+        let ev = events(&p, &req(model));
+        assert_eq!(last_path(&t), path, "{model}");
+        assert_eq!(text_of(&ev), text, "{model}");
+        assert!(
+            matches!(ev.last(), Some(ModelEvent::Stop(StopReason::EndTurn))),
+            "{model}"
+        );
+    }
+    // Discovery ran once for all eight completions.
+    let models_calls = t
+        .requests()
+        .iter()
+        .filter(|r| r.url.ends_with("/models"))
+        .count();
+    assert_eq!(models_calls, 1);
+}
+
+#[test]
+fn routing_does_not_depend_on_model_name() {
+    // A model named like a Claude model but advertising only chat completions routes to chat.
+    let t = Arc::new(FakeTransport::new());
+    t.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data":[
+                {"id":"claude-weird","supported_endpoints":["/chat/completions"]},
+                {"id":"gpt-weird","supported_endpoints":["/v1/messages"]}
+            ]}),
+        ),
+    );
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.route("/v1/messages", FakeResponse::sse(MSG_SSE));
+    let p = CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    events(&p, &req("claude-weird"));
+    assert!(last_path(&t).ends_with("/chat/completions"));
+    events(&p, &req("gpt-weird"));
+    assert!(last_path(&t).ends_with("/v1/messages"));
+}
+
+#[test]
+fn unlisted_model_and_dead_models_endpoint_fall_back_to_static_routing() {
+    let (_, _, p) = setup();
+    let info = p.route("gpt-5-codex-preview");
+    assert_eq!(info.endpoint.value, EndpointFamily::Responses);
+    assert_eq!(info.endpoint.source, FieldSource::StaticFallback);
+
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(503, "down"));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let p = CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    let ev = events(&p, &req("claude-sonnet-4.5"));
+    assert_eq!(text_of(&ev), "via chat");
+    assert!(p.catalog().status().last_error.is_some());
+}
+
+#[test]
+fn vision_header_only_with_media_and_supported_model() {
+    let (t, _, p) = setup();
+    let media = |m: &str| {
+        let mut r = req(m);
+        r.messages = vec![Message::user(vec![
+            ContentBlock::text("look"),
+            ContentBlock::Media {
+                handle: "data:image/png;base64,AAAA".into(),
+                mime_type: "image/png".into(),
+                alt_text: None,
+            },
+        ])];
+        r
+    };
+    events(&p, &req("gpt-4.1"));
+    assert!(
+        t.last_request()
+            .unwrap()
+            .header("copilot-vision-request")
+            .is_none()
+    );
+
+    events(&p, &media("gpt-4.1"));
+    let r = t.last_request().unwrap();
+    assert_eq!(r.header("copilot-vision-request"), Some("true"));
+    assert_eq!(
+        r.body_json().unwrap()["messages"][0]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,AAAA"
+    );
+
+    events(&p, &media("claude-sonnet-4.5"));
+    assert_eq!(
+        t.last_request().unwrap().header("copilot-vision-request"),
+        Some("true")
+    );
+    assert!(last_path(&t).ends_with("/v1/messages"));
+
+    // grok is discovered as vision:false -> explicit error, nothing sent.
+    let before = t.request_count();
+    assert!(matches!(
+        fail(&p, &media("grok-code-fast-1")),
+        ModelError::Invalid(_)
+    ));
+    assert_eq!(t.request_count(), before);
+
+    // mai does not report vision at all: the static guess does not block the request.
+    events(&p, &media("mai-code-2"));
+    assert_eq!(
+        t.last_request().unwrap().header("copilot-vision-request"),
+        Some("true")
+    );
+}
+
+#[test]
+fn reasoning_effort_sent_when_model_supports_it() {
+    let t = Arc::new(FakeTransport::new());
+    t.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data":[
+                {"id":"thinker","supported_endpoints":["/chat/completions"],
+                 "capabilities":{"supports":{"reasoning_effort":["low","high"]}}},
+                {"id":"plain","supported_endpoints":["/chat/completions"],
+                 "capabilities":{"supports":{"reasoning_effort":[]}}}
+            ]}),
+        ),
+    );
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let p = CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    let think = |m: &str| {
+        let mut r = req(m);
+        r.thinking = Some(ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        });
+        r
+    };
+    events(&p, &think("thinker"));
+    assert_eq!(
+        t.last_request().unwrap().body_json().unwrap()["reasoning_effort"],
+        "medium"
+    );
+    events(&p, &think("plain"));
+    assert!(
+        t.last_request()
+            .unwrap()
+            .body_json()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
+    events(&p, &req("thinker"));
+    assert!(
+        t.last_request()
+            .unwrap()
+            .body_json()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
+}
+
+#[test]
+fn responses_route_sends_effort_and_auth_headers() {
+    let (t, _, p) = setup();
+    let mut r = req("gpt-5");
+    r.thinking = Some(ThinkingConfig {
+        adaptive: false,
+        budget_tokens: Some(1024),
+    });
+    events(&p, &r);
+    let sent = t.last_request().unwrap();
+    assert_eq!(
+        sent.body_json().unwrap()["reasoning"],
+        json!({"effort":"low"})
+    );
+    assert_eq!(sent.header("authorization"), Some("Bearer test-key"));
+    assert_eq!(sent.header("copilot-integration-id"), Some("vscode-chat"));
+    assert!(!format!("{sent:?}").contains("test-key"));
+}
+
+#[test]
+fn messages_route_replays_thinking_and_adds_version_header() {
+    let (t, _, p) = setup();
+    let mut r = req("claude-sonnet-4.5");
+    r.messages = vec![
+        Message::user_text("a"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "t".into(),
+                signature: Some("SIG".into()),
+            },
+            ContentBlock::text("x"),
+        ]),
+        Message::user_text("b"),
+    ];
+    events(&p, &r);
+    let sent = t.last_request().unwrap();
+    assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(
+        sent.body_json().unwrap()["messages"][1]["content"][0]["signature"],
+        "SIG"
+    );
+}
+
+#[test]
+fn custom_base_url_is_honoured() {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let p = CopilotProvider::new(
+        CopilotConfig::new("test-key").with_base_url("https://ghe.copilot.test"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    events(&p, &req("gpt-4.1"));
+    assert_eq!(t.requests()[0].url, "https://ghe.copilot.test/models");
+    assert_eq!(
+        t.last_request().unwrap().url,
+        "https://ghe.copilot.test/chat/completions"
+    );
+}

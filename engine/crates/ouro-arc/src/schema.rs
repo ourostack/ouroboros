@@ -1,0 +1,169 @@
+//! Versioned schema. `PRAGMA user_version` records the last applied migration; every
+//! migration is idempotent (`IF NOT EXISTS`) and runs in one transaction.
+
+use crate::error::{ArcError, Result};
+use rusqlite::Connection;
+
+/// Tables sharing the `(id, body, generation, source_path, source_sha256)` shape.
+pub(crate) const UNIFORM_TABLES: &[&str] = &[
+    "cares",
+    "intentions",
+    "commitments",
+    "episodes",
+    "packets",
+    "habits",
+    "scheduled_tasks",
+    "presence",
+    "evolution_cases",
+    "habit_receipts",
+    "context_loss_sentinel",
+];
+
+fn migration_1() -> String {
+    let mut sql = String::new();
+    for t in UNIFORM_TABLES {
+        sql.push_str(&format!(
+            "CREATE TABLE IF NOT EXISTS {t} (
+                id TEXT PRIMARY KEY,
+                body TEXT NOT NULL CHECK (json_valid(body)),
+                generation INTEGER NOT NULL CHECK (generation >= 1),
+                source_path TEXT,
+                source_sha256 TEXT
+            );\n"
+        ));
+    }
+    sql.push_str(
+        "CREATE TABLE IF NOT EXISTS obligations (
+            id TEXT NOT NULL,
+            lane TEXT NOT NULL CHECK (lane IN ('outward','inner')),
+            body TEXT NOT NULL CHECK (json_valid(body)),
+            generation INTEGER NOT NULL CHECK (generation >= 1),
+            source_path TEXT,
+            source_sha256 TEXT,
+            PRIMARY KEY (lane, id)
+        );
+        CREATE TABLE IF NOT EXISTS evolution_trace_lines (
+            case_id TEXT NOT NULL,
+            seq INTEGER NOT NULL CHECK (seq >= 1),
+            body TEXT NOT NULL CHECK (json_valid(body)),
+            source_path TEXT,
+            source_sha256 TEXT,
+            PRIMARY KEY (case_id, seq)
+        );
+        CREATE TABLE IF NOT EXISTS flight_events (
+            day TEXT NOT NULL,
+            seq INTEGER NOT NULL CHECK (seq >= 1),
+            body TEXT NOT NULL CHECK (json_valid(body)),
+            source_path TEXT,
+            source_sha256 TEXT,
+            PRIMARY KEY (day, seq)
+        );
+        CREATE TABLE IF NOT EXISTS arc_records (
+            kind TEXT NOT NULL,
+            path TEXT NOT NULL PRIMARY KEY,
+            id TEXT NOT NULL,
+            body TEXT NOT NULL CHECK (json_valid(body)),
+            generation INTEGER NOT NULL CHECK (generation >= 1),
+            source_sha256 TEXT,
+            UNIQUE (kind, id)
+        );
+        CREATE TABLE IF NOT EXISTS jobs (
+            job_id TEXT PRIMARY KEY,
+            pid INTEGER NOT NULL,
+            pgid INTEGER,
+            start_time_ns INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            sandbox_profile TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('running','exited','dead','killed')),
+            exit_code INTEGER,
+            log_path TEXT NOT NULL,
+            generation INTEGER NOT NULL CHECK (generation >= 1)
+        );
+        CREATE TABLE IF NOT EXISTS inbound_journal (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            transport TEXT NOT NULL,
+            payload TEXT NOT NULL CHECK (json_valid(payload)),
+            received_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS turn_attempts (
+            inbound_key TEXT PRIMARY KEY REFERENCES inbound_journal(idempotency_key),
+            attempts INTEGER NOT NULL CHECK (attempts >= 0),
+            status TEXT NOT NULL CHECK (status IN ('pending','running','completed','abandoned')),
+            last_started_ms INTEGER,
+            last_error TEXT,
+            generation INTEGER NOT NULL CHECK (generation >= 1)
+        );
+        CREATE TABLE IF NOT EXISTS side_effect_journal (
+            idempotency_key TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            supports_idempotency INTEGER NOT NULL CHECK (supports_idempotency IN (0,1)),
+            can_reconcile INTEGER NOT NULL CHECK (can_reconcile IN (0,1)),
+            status TEXT NOT NULL CHECK (status IN ('attempted','receipt','unknown','cleared')),
+            attempts INTEGER NOT NULL CHECK (attempts >= 1),
+            receipt TEXT CHECK (receipt IS NULL OR json_valid(receipt)),
+            attempted_at_ms INTEGER NOT NULL,
+            resolved_at_ms INTEGER,
+            generation INTEGER NOT NULL CHECK (generation >= 1)
+        );
+        CREATE TABLE IF NOT EXISTS approvals (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            body TEXT NOT NULL CHECK (json_valid(body)),
+            generation INTEGER NOT NULL CHECK (generation >= 1)
+        );
+        CREATE TABLE IF NOT EXISTS notice_dedup (
+            channel TEXT NOT NULL,
+            content_key TEXT NOT NULL,
+            last_sent_ms INTEGER NOT NULL,
+            suppressed_count INTEGER NOT NULL,
+            PRIMARY KEY (channel, content_key)
+        );
+        CREATE TABLE IF NOT EXISTS notice_rate (
+            channel TEXT PRIMARY KEY,
+            window_start_ms INTEGER NOT NULL,
+            sent_count INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS counters (
+            name TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS migration_receipts (
+            name TEXT PRIMARY KEY,
+            body TEXT NOT NULL CHECK (json_valid(body))
+        );\n",
+    );
+    sql
+}
+
+/// Highest schema version this build understands.
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub(crate) fn migrations() -> Vec<String> {
+    vec![migration_1()]
+}
+
+pub(crate) fn read_version(conn: &Connection) -> Result<u32> {
+    let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok(u32::try_from(v).unwrap_or(0))
+}
+
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let found = read_version(conn)?;
+    if found > SCHEMA_VERSION {
+        return Err(ArcError::SchemaTooNew {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let all = migrations();
+    for (idx, sql) in all.iter().enumerate().skip(found as usize) {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(sql)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", idx + 1))?;
+        tx.commit()?;
+    }
+    Ok(())
+}

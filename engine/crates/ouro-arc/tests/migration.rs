@@ -1,0 +1,558 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{bundle, store_in, synthetic_v1, tree, write, write_json};
+use ouro_arc::*;
+use serde_json::{Value, json};
+
+fn read_json(path: std::path::PathBuf) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn imports_the_nested_v1_layout_losslessly() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    let s = store_in(b.path());
+    let r = import_v1_arc(b.path(), &s).unwrap();
+
+    assert!(r.quarantined.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(r.unknown_kinds, vec!["mystery".to_string()]);
+    let c = &r.counts;
+    assert_eq!(c["obligations"], 2);
+    assert_eq!(c["obligations/inner"], 1);
+    assert_eq!(c["cares"], 1);
+    assert_eq!(c["evolution_trace_lines"], 3);
+    assert_eq!(c["flight_events"], 2);
+    assert_eq!(c["arc_records/claims"], 1);
+    assert_eq!(c["arc_records/awaiting/habits"], 1);
+    assert_eq!(c["arc_records/friends/state"], 1);
+    assert_eq!(c["arc_records/mystery"], 1);
+    assert_eq!(c["presence"], 1);
+    assert!(!c.keys().any(|k| k.contains("latest")));
+
+    // Lane separation keeps the same id apart and bodies intact.
+    let outward = s.obligations(Lane::Outward).list::<Value>().unwrap();
+    assert_eq!(
+        outward.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["obl-1", "obl-2"]
+    );
+    let inner = s
+        .obligations(Lane::Inner)
+        .get::<Value>("obl-i1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (inner.generation, inner.body["title"].as_str()),
+        (1, Some("Inner return"))
+    );
+    assert_eq!(
+        s.get_record("evolution_cases", "case-1")
+            .unwrap()
+            .unwrap()
+            .body["goal"],
+        "improve"
+    );
+    assert_eq!(
+        s.trace_lines("case-1").unwrap(),
+        vec![json!({"step": 1}), json!({"step": 2}), json!({"step": 3})]
+    );
+    assert_eq!(
+        s.flight_events("2026-01-02").unwrap(),
+        vec![json!({"e": "a"}), json!({"e": "b"})]
+    );
+    assert_eq!(
+        s.get_record("habit_receipts", "run-1")
+            .unwrap()
+            .unwrap()
+            .body["ok"],
+        true
+    );
+    assert!(
+        s.get_record("context_loss_sentinel", "s-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(s.get_record("claims", "c-1").unwrap().is_some());
+    assert!(s.get_record("friends/state", "f-1").unwrap().is_some());
+    assert_eq!(
+        s.presence().get::<Value>("self").unwrap().unwrap().body["status"],
+        "here"
+    );
+    assert_eq!(
+        s.migration_receipt(RECEIPT_NAME).unwrap().unwrap()["importer_version"],
+        IMPORTER_VERSION
+    );
+
+    let meta = read_json(b.path().join("bundle-meta.json"));
+    assert_eq!(meta["engine"], ENGINE_V2);
+    assert_eq!(meta["previousEngine"], "ts-v1");
+    assert_eq!(meta["custom"], json!({"keep": true}));
+    assert_eq!(
+        meta["migrations"]["arcV1Import"]["counts"]["obligations"],
+        2
+    );
+}
+
+#[test]
+fn unparseable_and_invalid_files_are_quarantined_never_dropped() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    write(b.path(), "arc/cares/bad.json", "{not json");
+    write(
+        b.path(),
+        "arc/obligations/inner/mismatch.json",
+        "{\"id\": \"someone-else\"}",
+    );
+    write(b.path(), "arc/intentions/array.json", "[1,2]");
+    write(b.path(), "arc/episodes/notes.txt", "free text");
+    write(
+        b.path(),
+        "arc/flight-recorder/events/not-a-day.jsonl",
+        "{}\n",
+    );
+    write(b.path(), "arc/evolution/traces/case-1.jsonl.bak", "x");
+    write(
+        b.path(),
+        "arc/evolution/traces/case-2.jsonl",
+        "{\"ok\":1}\n{broken\n{\"ok\":3}\n",
+    );
+    let before = tree(&b.path().join("arc"));
+    let s = store_in(b.path());
+    let r = import_v1_arc(b.path(), &s).unwrap();
+
+    let expected = [
+        "arc/cares/bad.json",
+        "arc/episodes/notes.txt",
+        "arc/evolution/traces/case-1.jsonl.bak",
+        "arc/evolution/traces/case-2.jsonl",
+        "arc/flight-recorder/events/not-a-day.jsonl",
+        "arc/intentions/array.json",
+        "arc/obligations/inner/mismatch.json",
+    ];
+    assert_eq!(r.quarantined, expected);
+    assert!(
+        r.diagnostics
+            .iter()
+            .all(|d| d.code == "quarantined" && !d.detail.is_empty())
+    );
+    for rel in expected {
+        let copy = b
+            .path()
+            .join("state")
+            .join("quarantine")
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            std::fs::read(copy).unwrap(),
+            std::fs::read(
+                b.path()
+                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            )
+            .unwrap(),
+            "{rel}"
+        );
+    }
+    assert!(s.get_record("cares", "bad").unwrap().is_none());
+    // Good lines of a partly broken trace are kept at their original line numbers.
+    assert_eq!(
+        s.trace_lines("case-2").unwrap(),
+        vec![json!({"ok": 1}), json!({"ok": 3})]
+    );
+    assert_eq!(s.cares().list::<Value>().unwrap().len(), 1);
+    assert_eq!(
+        tree(&b.path().join("arc")),
+        before,
+        "v1 originals untouched"
+    );
+}
+
+#[test]
+fn rerunning_the_importer_changes_nothing() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    write(b.path(), "arc/cares/bad.json", "{oops");
+    let s = store_in(b.path());
+    let first = import_v1_arc(b.path(), &s).unwrap();
+    assert!(!first.inserted.is_empty());
+    let meta = std::fs::read(b.path().join("bundle-meta.json")).unwrap();
+    let snapshot = |s: &ArcStore| -> Vec<(String, Vec<Record>)> {
+        TYPED_KINDS
+            .iter()
+            .map(|k| (k.to_string(), s.list(k).unwrap()))
+            .collect()
+    };
+    let state = snapshot(&s);
+    let lines = (
+        s.trace_lines("case-1").unwrap(),
+        s.flight_events("2026-01-02").unwrap(),
+    );
+
+    let second = import_v1_arc(b.path(), &s).unwrap();
+    assert!(second.inserted.is_empty(), "{:?}", second.inserted);
+    assert_eq!(second.counts, first.counts);
+    assert_eq!(second.quarantined, first.quarantined);
+    assert_eq!(snapshot(&s), state);
+    assert!(
+        snapshot(&s)
+            .iter()
+            .flat_map(|(_, v)| v)
+            .all(|r| r.generation == 1)
+    );
+    assert_eq!(
+        (
+            s.trace_lines("case-1").unwrap(),
+            s.flight_events("2026-01-02").unwrap()
+        ),
+        lines
+    );
+    assert_eq!(
+        std::fs::read(b.path().join("bundle-meta.json")).unwrap(),
+        meta
+    );
+    // A third run after reopening the store is still a no-op.
+    drop(s);
+    let s = store_in(b.path());
+    assert!(import_v1_arc(b.path(), &s).unwrap().inserted.is_empty());
+}
+
+#[test]
+fn append_only_growth_and_changed_records_are_handled_without_overwrite() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    let s = store_in(b.path());
+    import_v1_arc(b.path(), &s).unwrap();
+    write(
+        b.path(),
+        "arc/evolution/traces/case-1.jsonl",
+        "{\"step\":1}\n{\"step\":2}\n{\"step\":3}\n{\"step\":4}\n",
+    );
+    write_json(
+        b.path(),
+        "arc/cares/care-1.json",
+        &json!({"id": "care-1", "title": "edited elsewhere"}),
+    );
+    let r = import_v1_arc(b.path(), &s).unwrap();
+    assert_eq!(r.inserted["evolution_trace_lines"], 1);
+    assert_eq!(s.trace_lines("case-1").unwrap().len(), 4);
+    assert_eq!(
+        s.cares().get::<Value>("care-1").unwrap().unwrap().body["title"],
+        "Synthetic care"
+    );
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "conflict" && d.path == "arc/cares/care-1.json")
+    );
+}
+
+#[test]
+fn refuses_while_a_v1_mutation_lock_exists() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    std::fs::create_dir_all(b.path().join("arc/obligations/inner/.mutation")).unwrap();
+    let s = store_in(b.path());
+    match import_v1_arc(b.path(), &s).unwrap_err() {
+        ArcError::V1LockHeld { locks } => assert_eq!(locks.len(), 1),
+        other => panic!("{other}"),
+    }
+    assert!(s.list("obligations").unwrap().is_empty());
+    assert!(!b.path().join("state/quarantine").exists());
+    assert_eq!(
+        read_json(b.path().join("bundle-meta.json"))["engine"],
+        "ts-v1"
+    );
+    assert_eq!(find_v1_locks(b.path()).unwrap().len(), 1);
+    std::fs::remove_dir(b.path().join("arc/obligations/inner/.mutation")).unwrap();
+    assert!(find_v1_locks(b.path()).unwrap().is_empty());
+    assert!(import_v1_arc(b.path(), &s).is_ok());
+}
+
+#[test]
+fn empty_bundle_imports_to_an_empty_receipt() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let r = import_v1_arc(b.path(), &s).unwrap();
+    assert!(r.counts.is_empty() && r.quarantined.is_empty());
+    assert_eq!(
+        read_json(b.path().join("bundle-meta.json"))["previousEngine"],
+        Value::Null
+    );
+}
+
+#[test]
+fn unusable_bundle_meta_is_not_clobbered() {
+    let b = bundle();
+    write(b.path(), "bundle-meta.json", "{broken");
+    let s = store_in(b.path());
+    assert!(matches!(
+        import_v1_arc(b.path(), &s).unwrap_err(),
+        ArcError::BundleMeta { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(b.path().join("bundle-meta.json")).unwrap(),
+        "{broken"
+    );
+}
+
+#[test]
+fn rollback_restores_v1_and_leaves_originals_byte_identical() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    write(b.path(), "arc/cares/bad.json", "{oops");
+    let arc_before = tree(&b.path().join("arc"));
+    let presence_before = std::fs::read(b.path().join("state/presence/self.json")).unwrap();
+    let meta_before = read_json(b.path().join("bundle-meta.json"));
+
+    let s = store_in(b.path());
+    import_v1_arc(b.path(), &s).unwrap();
+    s.cares()
+        .put("v2-only", &json!({"title": "made in v2"}))
+        .unwrap();
+    export_snapshots(&s, b.path()).unwrap();
+    drop(s);
+    assert!(bundle_db_path(b.path()).exists());
+
+    let receipt = rollback_to_v1(b.path()).unwrap();
+    assert_eq!(receipt.restored_engine, Some(json!("ts-v1")));
+    assert!(receipt.removed.contains(&"state/ouro.db".to_string()));
+    assert!(!bundle_db_path(b.path()).exists());
+    assert!(!b.path().join("state/ouro.db-wal").exists());
+    assert!(!b.path().join("state/ouro.db-shm").exists());
+    assert_eq!(read_json(b.path().join("bundle-meta.json")), meta_before);
+    assert_eq!(
+        std::fs::read(b.path().join("state/presence/self.json")).unwrap(),
+        presence_before
+    );
+
+    // Every v1 original is byte-identical; the only additions are v2 snapshot files.
+    let arc_after = tree(&b.path().join("arc"));
+    for (path, bytes) in &arc_before {
+        assert_eq!(arc_after.get(path), Some(bytes), "{path} changed");
+    }
+    assert!(
+        arc_after.contains_key("cares/v2-only.json"),
+        "v2-only records stay reviewable"
+    );
+    // Rolling back twice is harmless.
+    assert_eq!(
+        rollback_to_v1(b.path()).unwrap().removed,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn rollback_without_a_v1_engine_value_removes_the_marker() {
+    let b = bundle();
+    write_json(b.path(), "bundle-meta.json", &json!({"schema": 3}));
+    let s = store_in(b.path());
+    import_v1_arc(b.path(), &s).unwrap();
+    drop(s);
+    rollback_to_v1(b.path()).unwrap();
+    assert_eq!(
+        read_json(b.path().join("bundle-meta.json")),
+        json!({"schema": 3})
+    );
+}
+
+type Op = Box<dyn Fn(&ArcStore)>;
+
+fn populate(s: &ArcStore, reverse: bool) {
+    let mut ops: Vec<Op> = vec![
+        Box::new(|s| {
+            s.obligations(Lane::Outward)
+                .put(
+                    "obl-b",
+                    &json!({"title": "B", "status": "pending", "z": 1, "a": 2}),
+                )
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.obligations(Lane::Outward)
+                .put("obl-a", &json!({"title": "A", "status": "fulfilled"}))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.obligations(Lane::Inner)
+                .put("obl-i", &json!({"title": "I\nmultiline"}))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.cares().put("care-9", &json!({"title": "C"})).unwrap();
+        }),
+        Box::new(|s| {
+            s.intentions()
+                .put("int-9", &json!({"title": "N", "status": "open"}))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.commitments()
+                .put("com-1", &json!({"title": "M"}))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.habits().put("hab-1", &json!({"cron": "daily"})).unwrap();
+        }),
+        Box::new(|s| {
+            s.scheduled_tasks()
+                .put("task-1", &json!({"at": 5}))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.put_record("claims", "c-9", &json!({"v": 1})).unwrap();
+        }),
+        Box::new(|s| {
+            s.put_record("history", "2026/x", &json!(["nested", "id"]))
+                .unwrap();
+        }),
+        Box::new(|s| {
+            s.put_record("habit_receipts", "run-9", &json!({"ok": true}))
+                .unwrap();
+        }),
+    ];
+    if reverse {
+        ops.reverse();
+    }
+    for op in &ops {
+        op(s);
+    }
+    // Order-dependent logs are appended identically on both sides.
+    s.append_trace_line("case-9", &json!({"s": 1})).unwrap();
+    s.append_trace_line("case-9", &json!({"s": 2})).unwrap();
+    s.append_flight_event("2026-03-04", &json!({"e": 1}))
+        .unwrap();
+}
+
+#[test]
+fn export_is_byte_identical_for_identical_state() {
+    let (b1, b2) = (bundle(), bundle());
+    let (s1, s2) = (store_in(b1.path()), store_in(b2.path()));
+    populate(&s1, false);
+    populate(&s2, true);
+    let first = export_snapshots(&s1, b1.path()).unwrap();
+    export_snapshots(&s2, b2.path()).unwrap();
+    let t1 = tree(&b1.path().join("arc"));
+    assert_eq!(t1, tree(&b2.path().join("arc")));
+    assert!(t1.contains_key("obligations/obl-a.json"));
+    assert!(t1.contains_key("obligations/inner/obl-i.json"));
+    assert!(t1.contains_key("scheduled-tasks/task-1.json"));
+    assert!(t1.contains_key("history/2026/x.json"));
+    assert!(t1.contains_key("evolution/traces/case-9.jsonl"));
+    assert!(t1.contains_key("flight-recorder/events/2026-03-04.jsonl"));
+    assert!(first.unchanged.is_empty() && first.written.len() == t1.len());
+
+    // Stable key order, pretty printing, trailing newline.
+    assert_eq!(
+        String::from_utf8(t1["obligations/obl-b.json"].clone()).unwrap(),
+        "{\n  \"a\": 2,\n  \"status\": \"pending\",\n  \"title\": \"B\",\n  \"z\": 1\n}\n"
+    );
+    let summary = String::from_utf8(t1["SUMMARY.md"].clone()).unwrap();
+    assert!(summary.contains("- `obl-b` [pending] B\n"));
+    assert!(
+        !summary.contains("obl-a"),
+        "fulfilled obligations are not open"
+    );
+    assert!(summary.contains("- `obl-i` [open] I multiline\n"));
+    assert!(summary.contains("- `int-9` [open] N\n"));
+
+    // A second export writes nothing.
+    let again = export_snapshots(&s1, b1.path()).unwrap();
+    assert!(again.written.is_empty());
+    assert_eq!(tree(&b1.path().join("arc")), t1);
+}
+
+#[test]
+fn export_rebuild_export_round_trips_byte_identically() {
+    let (b1, b2, b3) = (bundle(), bundle(), bundle());
+    let s1 = store_in(b1.path());
+    synthetic_v1(b1.path());
+    import_v1_arc(b1.path(), &s1).unwrap();
+    populate(&s1, false);
+    export_snapshots(&s1, b2.path()).unwrap();
+
+    let s2 = ArcStore::open_bundle(b2.path()).unwrap_or_else(|e| panic!("{e}"));
+    let r = rebuild_from_snapshots(b2.path(), &s2).unwrap();
+    assert!(r.quarantined.is_empty(), "{:?}", r.diagnostics);
+    export_snapshots(&s2, b3.path()).unwrap();
+    assert_eq!(tree(&b2.path().join("arc")), tree(&b3.path().join("arc")));
+    // Rebuilding changes nothing on the machine that already has the data.
+    assert!(
+        rebuild_from_snapshots(b2.path(), &s2)
+            .unwrap()
+            .inserted
+            .is_empty()
+    );
+}
+
+#[test]
+fn exporting_in_place_over_v1_files_keeps_them_and_stays_reimportable() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    let before = tree(&b.path().join("arc"));
+    let s = store_in(b.path());
+    import_v1_arc(b.path(), &s).unwrap();
+    let r = export_snapshots(&s, b.path()).unwrap();
+    assert!(r.unchanged.contains(&"obligations/obl-1.json".to_string()));
+    let after = tree(&b.path().join("arc"));
+    for (p, bytes) in &before {
+        if p != "flight-recorder/latest.json" || after.contains_key(p) {
+            assert_eq!(after.get(p), Some(bytes), "{p}");
+        }
+    }
+    // Re-import sees the exported files (and SUMMARY.md) without quarantine or conflict.
+    let again = import_v1_arc(b.path(), &s).unwrap();
+    assert!(again.inserted.is_empty());
+    assert!(again.quarantined.is_empty(), "{:?}", again.diagnostics);
+
+    // A v2 change rewrites just that record and re-imports cleanly.
+    s.obligations(Lane::Outward)
+        .update("obl-1", 1, &json!({"id": "obl-1", "status": "fulfilled"}))
+        .unwrap();
+    let r = export_snapshots(&s, b.path()).unwrap();
+    assert!(r.written.contains(&"obligations/obl-1.json".to_string()));
+    assert!(r.written.contains(&"SUMMARY.md".to_string()));
+    let again = import_v1_arc(b.path(), &s).unwrap();
+    assert!(again.diagnostics.is_empty(), "{:?}", again.diagnostics);
+}
+
+#[test]
+fn live_database_is_never_exported() {
+    let b = bundle();
+    let s = store_in(b.path());
+    populate(&s, false);
+    let state_before: Vec<_> = tree(&b.path().join("state")).into_keys().collect();
+    export_snapshots(&s, b.path()).unwrap();
+    assert!(
+        tree(&b.path().join("arc"))
+            .keys()
+            .all(|k| !k.contains("ouro.db"))
+    );
+    let state_after: Vec<_> = tree(&b.path().join("state")).into_keys().collect();
+    assert_eq!(state_before, state_after);
+    assert!(!b.path().join("arc/presence").exists());
+}
+
+#[test]
+fn state_must_be_git_ignored() {
+    let b = tempfile::tempdir().unwrap();
+    let err = assert_state_ignored(b.path()).unwrap_err();
+    assert!(matches!(err, ArcError::StateNotIgnored { .. }), "{err}");
+
+    let cases: &[(&str, bool)] = &[
+        ("state/\n", true),
+        ("/state/\n", true),
+        ("# c\nstate\n", true),
+        ("arc/\nstate/*\n", true),
+        ("state/**\r\n", true),
+        ("state/\n!state/\n", false),
+        ("state/\n!state/ouro.db\n", false),
+        ("states/\n", false),
+        ("# state/\n", false),
+        ("", false),
+        ("!state/\nstate/\n", true),
+    ];
+    for (text, ok) in cases {
+        std::fs::write(b.path().join(".gitignore"), text).unwrap();
+        assert_eq!(assert_state_ignored(b.path()).is_ok(), *ok, "{text:?}");
+    }
+}

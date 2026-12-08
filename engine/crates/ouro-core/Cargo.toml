@@ -1,0 +1,18 @@
+[package]
+name = "ouro-core"
+description = "Ouroboros v2 layer-0 contracts: provider-native IR, executor traits, turn loop, policy gates, hooks, redactor, telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true

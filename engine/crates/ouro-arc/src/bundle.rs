@@ -1,0 +1,148 @@
+//! `bundle-meta.json` engine marker, rollback to v1, and the `state/` git-ignore guard.
+
+use crate::error::{ArcError, Result, io_err};
+use crate::store::bundle_db_path;
+use crate::util::{pretty_json, write_atomic};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+pub const ENGINE_V2: &str = "rust-v2";
+pub(crate) const META_FILE: &str = "bundle-meta.json";
+pub(crate) const MIGRATIONS_KEY: &str = "migrations";
+pub(crate) const ARC_IMPORT_KEY: &str = "arcV1Import";
+
+pub(crate) fn meta_path(bundle_dir: &Path) -> PathBuf {
+    bundle_dir.join(META_FILE)
+}
+
+pub(crate) fn read_meta(path: &Path) -> Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(io_err(path, e)),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(ArcError::BundleMeta {
+            path: path.to_path_buf(),
+            detail: "top level is not a JSON object".into(),
+        }),
+        Err(e) => Err(ArcError::BundleMeta {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        }),
+    }
+}
+
+/// Writes only when the bytes would change, so an idempotent re-run touches nothing.
+pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
+    let text = pretty_json(&Value::Object(meta))?;
+    if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
+    write_atomic(path, text.as_bytes())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollbackReceipt {
+    /// The engine marker restored into `bundle-meta.json` (`None`: the key was absent in v1).
+    pub restored_engine: Option<Value>,
+    /// Bundle-relative names of the database files removed.
+    pub removed: Vec<String>,
+}
+
+/// RFC rollback contract: switch the `bundle-meta.json` engine marker back to the v1 value and
+/// delete `state/ouro.db` with its `-wal`/`-shm`. Original v1 files are never touched; export
+/// snapshots first if v2-only records should stay reviewable. Close every [`crate::ArcStore`]
+/// on the bundle before calling (Windows cannot delete an open database).
+pub fn rollback_to_v1(bundle_dir: &Path) -> Result<RollbackReceipt> {
+    let path = meta_path(bundle_dir);
+    let mut meta = read_meta(&path)?;
+    let mut restored = None;
+    if meta.get("engine").and_then(Value::as_str) == Some(ENGINE_V2) {
+        match meta.remove("previousEngine") {
+            Some(prev) if !prev.is_null() => {
+                meta.insert("engine".into(), prev.clone());
+                restored = Some(prev);
+            }
+            _ => {
+                meta.remove("engine");
+            }
+        }
+        if let Some(Value::Object(m)) = meta.get_mut(MIGRATIONS_KEY) {
+            m.remove(ARC_IMPORT_KEY);
+            if m.is_empty() {
+                meta.remove(MIGRATIONS_KEY);
+            }
+        }
+        write_meta(&path, meta)?;
+    }
+    let db = bundle_db_path(bundle_dir);
+    let mut removed = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(name);
+        match std::fs::remove_file(&file) {
+            Ok(()) => removed.push(format!(
+                "state/{}",
+                file.file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&file, e)),
+        }
+    }
+    Ok(RollbackReceipt {
+        restored_engine: restored,
+        removed,
+    })
+}
+
+/// Verifies `<bundle>/.gitignore` ignores `state/` (and so `state/ouro.db*`). Bundle sync must
+/// not be enabled unless this passes. Understands `state`, `state/`, `/state/`, `state/*`,
+/// `state/**` and `**/state`, later rules overriding earlier ones; a rule that re-includes a
+/// path under `state/` is refused because it could expose the live WAL database.
+pub fn assert_state_ignored(bundle_dir: &Path) -> Result<()> {
+    let path = bundle_dir.join(".gitignore");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ArcError::StateNotIgnored {
+                detail: "no .gitignore in the bundle".into(),
+            });
+        }
+        Err(e) => return Err(io_err(&path, e)),
+    };
+    let mut ignored = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+        let covers_state = matches!(
+            pattern,
+            "state" | "state/*" | "state/**" | "**/state" | "**/state/**"
+        );
+        if covers_state {
+            ignored = !negated;
+        } else if negated && pattern.starts_with("state/") {
+            return Err(ArcError::StateNotIgnored {
+                detail: format!("`{line}` re-includes a path under state/"),
+            });
+        }
+    }
+    if ignored {
+        Ok(())
+    } else {
+        Err(ArcError::StateNotIgnored {
+            detail: ".gitignore has no rule ignoring `state/`".into(),
+        })
+    }
+}

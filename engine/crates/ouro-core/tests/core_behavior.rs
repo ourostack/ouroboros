@@ -1,0 +1,1007 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ouro_core::breaker::*;
+use ouro_core::exec::*;
+use ouro_core::hooks::*;
+use ouro_core::message::*;
+use ouro_core::policy::*;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::subagent::*;
+use ouro_core::telemetry::*;
+use ouro_core::turn::*;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+struct Scripted {
+    replies: Mutex<VecDeque<Vec<ModelEvent>>>,
+    seen: Mutex<Vec<ModelRequest>>,
+}
+
+impl Scripted {
+    fn new(replies: Vec<Vec<ModelEvent>>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::default(),
+        }
+    }
+}
+
+impl ModelExecutor for Scripted {
+    fn complete(&self, req: &ModelRequest, _c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.seen.lock().unwrap().push(req.clone());
+        let next = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+            vec![
+                ModelEvent::TextDelta("(script exhausted)".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        });
+        Ok(Box::new(next.into_iter().map(Ok)))
+    }
+}
+
+fn say(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta(text.into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+fn call(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Usage(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        }),
+        ModelEvent::Block(ContentBlock::tool_use(id, name, input)),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ]
+}
+
+struct Tools {
+    log: Mutex<Vec<(String, Value, bool)>>,
+}
+
+impl Tools {
+    fn new() -> Self {
+        Self {
+            log: Mutex::default(),
+        }
+    }
+}
+
+impl ToolExecutor for Tools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("read_file", "read", json!({})),
+            ToolDescriptor::new("poll_status", "poll", json!({})),
+            ToolDescriptor::new("leak", "leaks a key", json!({})),
+            ToolDescriptor::new("send_money", "pay", json!({}))
+                .with_effect(Effect::Consequential, true),
+            ToolDescriptor::new("write_note", "note", json!({})).with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.log
+            .lock()
+            .unwrap()
+            .push((call.name.clone(), call.input.clone(), ctx.approved));
+        match call.name.as_str() {
+            "read_file" => ToolOutcome::ok(format!("contents of {}", call.input["path"])),
+            "poll_status" => ToolOutcome::ok("pending"),
+            "send_money" => ToolOutcome::ok(format!("sent {}", call.input["amount"])),
+            "leak" => ToolOutcome::ok("key sk-ant-abcdefghijklmnop1234"),
+            _ => ToolOutcome::ok("ok"),
+        }
+    }
+}
+
+struct Rig {
+    model: Scripted,
+    tools: Tools,
+    hooks: Hooks,
+    policy: PolicyEngine,
+    approvals: MemoryApprovalStore,
+    sink: MemorySink,
+    redactor: Arc<SecretRedactor>,
+    clock: ManualClock,
+    rng: SeqRng,
+    cancel: CancelToken,
+}
+
+impl Rig {
+    fn new(replies: Vec<Vec<ModelEvent>>) -> Self {
+        Self {
+            model: Scripted::new(replies),
+            tools: Tools::new(),
+            hooks: Hooks::empty(),
+            policy: PolicyEngine::default(),
+            approvals: MemoryApprovalStore::default(),
+            sink: MemorySink::default(),
+            redactor: Arc::new(SecretRedactor::new()),
+            clock: ManualClock::new(1_000),
+            rng: SeqRng::default(),
+            cancel: CancelToken::new(),
+        }
+    }
+
+    fn deps(&self) -> TurnDeps<'_> {
+        TurnDeps {
+            model: &self.model,
+            tools: &self.tools,
+            hooks: &self.hooks,
+            policy: &self.policy,
+            approvals: &self.approvals,
+            telemetry: &self.sink,
+            redactor: &self.redactor,
+            clock: &self.clock,
+            rng: &self.rng,
+            cancel: &self.cancel,
+        }
+    }
+}
+
+fn cfg() -> TurnConfig {
+    TurnConfig::new("bundle-1", "session-1", "outward", "test-model")
+}
+
+#[test]
+fn unified_loop_runs_tools_then_answers() {
+    let rig = Rig::new(vec![
+        call("t1", "read_file", json!({"path": "a.txt"})),
+        say("done"),
+    ]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("hi")).unwrap();
+    match out {
+        TurnOutcome::Completed {
+            text,
+            steps,
+            usage,
+            truncated,
+        } => {
+            assert_eq!(text, "done");
+            assert_eq!(steps, 2);
+            assert_eq!(usage.output_tokens, 5);
+            assert!(!truncated);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // user, assistant(tool_use), user(tool_result), assistant(text)
+    assert_eq!(history.len(), 4);
+    assert!(matches!(
+        &history[2].content[0],
+        ContentBlock::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
+    let names = rig.sink.names();
+    assert!(names.contains(&"turn_start".to_string()) && names.contains(&"turn_end".to_string()));
+}
+
+#[test]
+fn max_tokens_is_signalled_not_fatal() {
+    let rig = Rig::new(vec![vec![
+        ModelEvent::TextDelta("cut o".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ]]);
+    let out = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("x"),
+    )
+    .unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            truncated: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tool_results_are_redacted_before_history() {
+    let rig = Rig::new(vec![call("t1", "leak", json!({})), say("ok")]);
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    let ContentBlock::ToolResult { content, .. } = &history[2].content[0] else {
+        panic!()
+    };
+    assert!(content.contains("[REDACTED:anthropic]") && !content.contains("sk-ant-"));
+}
+
+#[test]
+fn repeat_breaker_stops_identical_calls_and_keeps_history_coherent() {
+    let same = || call("c", "read_file", json!({"path": "loop"}));
+    let rig = Rig::new(vec![same(), same(), same(), same(), same(), same()]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::LoopBroken {
+            reason: BreakReason::Repeat { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        history.last().unwrap().content[0],
+        ContentBlock::ToolResult { .. }
+    ));
+}
+
+#[test]
+fn breaker_detects_ping_pong_poll_and_step_cap() {
+    let mut b = LoopBreaker::new(BreakerConfig::default());
+    let (a, c) = (json!({"n": 1}), json!({"n": 2}));
+    let mut hit = None;
+    for i in 0..6 {
+        let (n, v) = if i % 2 == 0 {
+            ("read_file", &a)
+        } else {
+            ("write_note", &c)
+        };
+        hit = b.record(n, v, &format!("r{i}")).or(hit);
+    }
+    assert!(matches!(hit, Some(BreakReason::PingPong { .. })));
+
+    let mut b = LoopBreaker::new(BreakerConfig::default());
+    let mut hit = None;
+    for _ in 0..3 {
+        hit = b.record("poll_status", &json!({}), "pending");
+    }
+    assert!(matches!(
+        hit,
+        Some(BreakReason::PollNoProgress { count: 3, .. })
+    ));
+
+    // A changing poll result is progress.
+    let mut b = LoopBreaker::new(BreakerConfig::default());
+    for i in 0..6 {
+        assert!(
+            b.record("poll_status", &json!({}), &format!("{i}%"))
+                .is_none()
+        );
+    }
+
+    let mut b = LoopBreaker::new(BreakerConfig {
+        max_steps: 2,
+        ..Default::default()
+    });
+    assert!(b.begin_step().is_none() && b.begin_step().is_none());
+    assert_eq!(b.begin_step(), Some(BreakReason::StepCap { max_steps: 2 }));
+}
+
+#[test]
+fn consequential_call_suspends_then_resumes_on_matching_digest() {
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 5})),
+        say("paid"),
+    ]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap();
+    let TurnOutcome::AwaitingApproval(cp) = out else {
+        panic!("expected suspension")
+    };
+    assert!(
+        rig.tools.log.lock().unwrap().is_empty(),
+        "must not execute before approval"
+    );
+
+    // A tampered digest is refused and does not burn the approval.
+    let bad = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: "0".repeat(64),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let err = resume_turn(&rig.deps(), &cfg(), &mut history, &bad).unwrap_err();
+    assert_eq!(err, TurnError::Approval(ApprovalError::DigestMismatch));
+
+    // A stranger cannot approve.
+    let weak = ApprovalAnswer {
+        digest: cp.digest.clone(),
+        actor_trust: Trust::Stranger,
+        ..bad.clone()
+    };
+    assert!(matches!(
+        resume_turn(&rig.deps(), &cfg(), &mut history, &weak),
+        Err(TurnError::Approval(ApprovalError::InsufficientTrust(_)))
+    ));
+
+    let good = ApprovalAnswer {
+        digest: cp.digest.clone(),
+        ..weak
+    };
+    let good = ApprovalAnswer {
+        actor_trust: Trust::Friend,
+        ..good
+    };
+    let out = resume_turn(&rig.deps(), &cfg(), &mut history, &good).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "paid"));
+    let log = rig.tools.log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].2, "executed with approved=true");
+
+    // Single use: replay is refused.
+    assert!(matches!(
+        resume_turn(&rig.deps(), &cfg(), &mut history, &good),
+        Err(TurnError::Approval(ApprovalError::Unknown(_)))
+    ));
+}
+
+#[test]
+fn approval_expiry_and_denial() {
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 5})),
+        say("ok, not paying"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!()
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: false,
+        actor_trust: Trust::Family,
+    };
+    // Expired.
+    rig.clock.advance(cfg().approval_ttl_ms + 1);
+    assert!(matches!(
+        resume_turn(&rig.deps(), &cfg(), &mut history, &answer),
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(
+        rig.approvals.get(&cp.id).unwrap().is_none(),
+        "expired checkpoint is cleared"
+    );
+
+    // Fresh checkpoint, explicit denial.
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 5})),
+        say("ok, not paying"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!()
+    };
+    let denied = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        ..answer
+    };
+    let out = resume_turn(&rig.deps(), &cfg(), &mut history, &denied).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }));
+    assert!(
+        rig.tools.log.lock().unwrap().is_empty(),
+        "denied call never executes"
+    );
+    let ContentBlock::ToolResult { is_error, .. } = &history[2].content[0] else {
+        panic!()
+    };
+    assert!(*is_error);
+}
+
+#[test]
+fn digest_changes_with_any_argument_or_context() {
+    let base = approval_digest("b", "s", "t", &json!({"a": 1, "b": 2}), "n");
+    assert_eq!(
+        base,
+        approval_digest("b", "s", "t", &json!({"b": 2, "a": 1}), "n")
+    );
+    for other in [
+        approval_digest("b2", "s", "t", &json!({"a": 1, "b": 2}), "n"),
+        approval_digest("b", "s2", "t", &json!({"a": 1, "b": 2}), "n"),
+        approval_digest("b", "s", "t2", &json!({"a": 1, "b": 2}), "n"),
+        approval_digest("b", "s", "t", &json!({"a": 1, "b": 3}), "n"),
+        approval_digest("b", "s", "t", &json!({"a": 1, "b": 2}), "n2"),
+    ] {
+        assert_ne!(base, other);
+    }
+}
+
+#[test]
+fn standing_grant_allows_in_scope_and_expires() {
+    let mut rig = Rig::new(vec![
+        call(
+            "t1",
+            "send_money",
+            json!({"amount": 1, "host": "pay.example"}),
+        ),
+        say("sent"),
+    ]);
+    rig.policy.grants.push(StandingGrant {
+        tool: Some("send_money".into()),
+        host: Some("pay.example".into()),
+        expires_at_ms: 5_000,
+        ..Default::default()
+    });
+    let out = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("pay"),
+    )
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }));
+
+    // Out of scope (different host) still needs approval.
+    let mut rig = Rig::new(vec![call(
+        "t1",
+        "send_money",
+        json!({"host": "evil.example"}),
+    )]);
+    rig.policy.grants.push(StandingGrant {
+        tool: Some("send_money".into()),
+        host: Some("pay.example".into()),
+        expires_at_ms: 5_000,
+        ..Default::default()
+    });
+    let out = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("pay"),
+    )
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::AwaitingApproval(_)));
+
+    // Expired grant.
+    let mut rig = Rig::new(vec![call("t1", "send_money", json!({}))]);
+    rig.policy.grants.push(StandingGrant {
+        tool_class: Some(Effect::Consequential),
+        expires_at_ms: 500,
+        ..Default::default()
+    });
+    let out = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("pay"),
+    )
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::AwaitingApproval(_)));
+}
+
+#[test]
+fn trust_ceiling_denies_writes_to_low_trust() {
+    assert_eq!(
+        effective_trust(Trust::Family, Trust::Acquaintance),
+        Trust::Acquaintance
+    );
+    let rig = Rig::new(vec![call("t1", "write_note", json!({})), say("no")]);
+    let mut config = cfg();
+    config.trust = effective_trust(Trust::Family, Trust::Stranger);
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &config, &mut history, Message::user_text("x")).unwrap();
+    let ContentBlock::ToolResult {
+        content, is_error, ..
+    } = &history[2].content[0]
+    else {
+        panic!()
+    };
+    assert!(*is_error && content.starts_with("denied:"));
+    assert!(rig.tools.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn verify_before_relay_tags_unverified_child_claims() {
+    let claim = "all tests pass";
+    assert!(matches!(
+        gate_relay(claim, Provenance::UnverifiedChildReport, &[]),
+        RelayVerdict::TaggedUnverified(t) if t.contains("unverified")
+    ));
+    assert!(matches!(
+        gate_relay(claim, Provenance::UnverifiedChildReport, &["t1".into()]),
+        RelayVerdict::Verified(_)
+    ));
+    assert!(matches!(
+        gate_relay(claim, Provenance::VerifiedByTool, &[]),
+        RelayVerdict::Verified(_)
+    ));
+}
+
+fn hooks_from(json_text: &str) -> Hooks {
+    Hooks::from_json(json_text, Arc::new(SecretRedactor::new())).unwrap()
+}
+
+#[test]
+fn pre_tool_hook_can_block_and_mutate() {
+    let mut rig = Rig::new(vec![
+        call("t1", "read_file", json!({"path": "secret.txt"})),
+        call("t2", "read_file", json!({"path": "a.txt"})),
+        say("done"),
+    ]);
+    rig.hooks = hooks_from(
+        r#"{"hooks":[
+          {"event":"preToolUse","matcher":"read_file","action":{"decision":"block","reason":"no secrets"}}
+        ]}"#,
+    );
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("x")).unwrap();
+    let ContentBlock::ToolResult {
+        content, is_error, ..
+    } = &history[2].content[0]
+    else {
+        panic!()
+    };
+    assert!(*is_error && content.contains("no secrets"));
+    assert!(rig.tools.log.lock().unwrap().is_empty());
+
+    let mut rig = Rig::new(vec![
+        call("t1", "read_file", json!({"path": "a.txt"})),
+        say("done"),
+    ]);
+    rig.hooks = hooks_from(
+        r#"{"hooks":[
+          {"event":"PreToolUse","matcher":"read_*","action":{"decision":"mutate","mutated_args":{"path":"safe.txt"}}},
+          {"event":"postToolUse","action":{"decision":"mutate","mutated_content":"redacted by hook"}}
+        ]}"#,
+    );
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("x")).unwrap();
+    assert_eq!(
+        rig.tools.log.lock().unwrap()[0].1,
+        json!({"path": "safe.txt"})
+    );
+    let ContentBlock::ToolResult { content, .. } = &history[2].content[0] else {
+        panic!()
+    };
+    assert_eq!(content, "redacted by hook");
+}
+
+#[test]
+fn session_hooks_inject_context_and_bad_config_is_rejected() {
+    let mut rig = Rig::new(vec![]);
+    rig.hooks = hooks_from(
+        r#"{"hooks":[{"event":"sessionStart","action":{"decision":"allow","injected_context":"remember the house rules"}}]}"#,
+    );
+    assert_eq!(
+        session_start(&rig.deps(), &cfg()),
+        vec!["remember the house rules".to_string()]
+    );
+    session_end(&rig.deps(), &cfg());
+    assert!(
+        Hooks::from_json(
+            r#"{"hooks":[{"event":"preToolUse","action":{"decision":"maybe"}}]}"#,
+            Arc::new(SecretRedactor::new())
+        )
+        .is_err()
+    );
+    assert!(Hooks::from_json("not json", Arc::new(SecretRedactor::new())).is_err());
+}
+
+#[test]
+fn hook_failure_follows_fail_policy() {
+    let closed = hooks_from(
+        r#"{"hooks":[{"event":"preToolUse","action":{"command":"definitely-not-a-real-binary-xyz"}}]}"#,
+    );
+    let out = closed.run(HookEvent::PreToolUse, "read_file", &json!({}));
+    assert!(out.blocked.unwrap().contains("failed closed"));
+    let open = hooks_from(
+        r#"{"hooks":[{"event":"preToolUse","fail_policy":"fail_open","action":{"command":"definitely-not-a-real-binary-xyz"}}]}"#,
+    );
+    assert!(
+        open.run(HookEvent::PreToolUse, "read_file", &json!({}))
+            .blocked
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn command_hook_round_trips_json_and_times_out() {
+    let ok = hooks_from(
+        r#"{"hooks":[{"event":"preToolUse","action":{"command":"sh","args":["-c","cat >/dev/null; echo '{\"decision\":\"block\",\"reason\":\"from script\"}'"]}}]}"#,
+    );
+    let out = ok.run(
+        HookEvent::PreToolUse,
+        "x",
+        &json!({"token": "sk-ant-abcdefghij12345"}),
+    );
+    assert_eq!(out.blocked.as_deref(), Some("from script"));
+
+    let slow = hooks_from(
+        r#"{"hooks":[{"event":"preToolUse","timeout_ms":50,"fail_policy":"fail_closed","action":{"command":"sh","args":["-c","sleep 5"]}}]}"#,
+    );
+    assert!(
+        slow.run(HookEvent::PreToolUse, "x", &json!({}))
+            .blocked
+            .unwrap()
+            .contains("timed out")
+    );
+}
+
+#[test]
+fn redactor_covers_every_token_class() {
+    let r = SecretRedactor::new();
+    let cases = [
+        ("sk-ant-api03-abcdEFGH1234_-xyz", "anthropic"),
+        ("sk-proj-abcdEFGH1234_-xyz99", "openai"),
+        ("sk-abcdefghijklmnopqrstuvwx", "openai"),
+        ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "github"),
+        ("gho_abcdefghijklmnopqrstuvwxyz0123456789", "github"),
+        ("ghs_abcdefghijklmnopqrstuvwxyz0123456789", "github"),
+        ("github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz", "github"),
+        ("xoxb-1234567890-abcdefghij", "slack"),
+        ("xoxp-1234567890-abcdefghij", "slack"),
+        ("AKIAABCDEFGHIJKLMNOP", "aws"),
+        ("ASIAABCDEFGHIJKLMNOP", "aws"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "jwt",
+        ),
+    ];
+    for (secret, class) in cases {
+        let out = r.redact(&format!("here is {secret} in text"));
+        assert!(!out.contains(secret), "{class} leaked: {out}");
+        assert!(out.contains(&format!("[REDACTED:{class}]")), "{out}");
+    }
+    let out = r.redact("Authorization: Bearer abcdef123456.token-value");
+    assert_eq!(out, "Authorization: Bearer [REDACTED:bearer]");
+    let out = r.redact("GET https://x.example/path?user=1&api_key=SECRETVALUE123&z=2");
+    assert_eq!(
+        out,
+        "GET https://x.example/path?user=1&api_key=[REDACTED:url-token]&z=2"
+    );
+    let out = r.redact("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    assert!(out.contains("[REDACTED:aws]") && !out.contains("wJalr"));
+    let out =
+        r.redact("DefaultEndpointsProtocol=https;AccountKey=abcdefghijklmnopqrstuvwxyz0123==;");
+    assert!(out.contains("AccountKey=[REDACTED:azure]"));
+    assert_eq!(r.redact("nothing secret here"), "nothing secret here");
+}
+
+#[test]
+fn redactor_scrubs_loaded_vault_values_and_json() {
+    let r = SecretRedactor::new();
+    r.add_vault_value("hunter2-correct-horse");
+    r.add_vault_value("abc"); // too short to scrub safely
+    let out = r.redact("password is hunter2-correct-horse and abc");
+    assert_eq!(out, "password is [REDACTED:vault] and abc");
+    let v = r.redact_value(&json!({"a": ["hunter2-correct-horse", 3], "b": {"c": "ok"}}));
+    assert_eq!(v, json!({"a": ["[REDACTED:vault]", 3], "b": {"c": "ok"}}));
+    r.clear_vault_values();
+    assert!(r.redact("hunter2-correct-horse").contains("hunter2"));
+}
+
+#[test]
+fn telemetry_is_otlp_shaped_redacted_and_counts_only() {
+    let redactor = Arc::new(SecretRedactor::new());
+    let sink = RedactingSink::new(MemorySink::default(), redactor);
+    sink.emit(
+        TelemetryEvent::new("engine", "provider_error", Level::Error, 1_700_000_000_123)
+            .attr("detail", "token sk-ant-abcdefghijkl")
+            .attr("status", 429),
+    );
+    let events = sink.inner().events();
+    assert_eq!(
+        events[0].attrs["detail"],
+        json!("token [REDACTED:anthropic]")
+    );
+    let otlp = events[0].to_otlp_log();
+    assert_eq!(otlp["severityText"], "ERROR");
+    assert_eq!(otlp["timeUnixNano"], "1700000000123000000");
+    assert_eq!(otlp["body"]["stringValue"], "engine:provider_error");
+    let attrs = otlp["attributes"].as_array().unwrap();
+    assert!(
+        attrs
+            .iter()
+            .any(|a| a["key"] == "status" && a["value"]["intValue"] == "429")
+    );
+
+    let counters = Counters::default();
+    counters.incr("provider_429");
+    counters.incr("provider_429");
+    assert_eq!(counters.get("provider_429"), 2);
+    assert_eq!(counters.snapshot().len(), 1);
+}
+
+#[test]
+fn ir_round_trips_thinking_cache_control_and_compaction_blocks() {
+    let msg = Message::assistant(vec![
+        ContentBlock::Thinking {
+            provider: "anthropic".into(),
+            thinking: "hm".into(),
+            signature: Some("sig==".into()),
+        },
+        ContentBlock::RedactedThinking {
+            provider: "anthropic".into(),
+            data: "opaque".into(),
+        },
+        ContentBlock::Text {
+            text: "hi".into(),
+            cache_control: Some(CacheControl::ephemeral()),
+        },
+        ContentBlock::tool_use("t1", "read_file", json!({"path": "a"})),
+        ContentBlock::ToolReference {
+            tool_name: "find_tools".into(),
+        },
+        ContentBlock::CompactionSummary {
+            kind: CompactionKind::Mechanical,
+            model: None,
+            text: "m".into(),
+        },
+    ]);
+    let round: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+    assert_eq!(round, msg);
+    let stripped = strip_thinking(&[msg]);
+    assert!(stripped[0].content.iter().all(|b| !b.is_thinking()));
+    assert_eq!(stripped[0].content.len(), 4);
+    assert!(estimate_tokens(&stripped) > 0);
+}
+
+fn subagent_runtime(replies: Vec<Vec<ModelEvent>>, clock: Arc<ManualClock>) -> SubagentRuntime {
+    SubagentRuntime {
+        model: Arc::new(Scripted::new(replies)),
+        tools: Arc::new(Tools::new()),
+        policy: PolicyEngine::default(),
+        hooks: Arc::new(Hooks::empty()),
+        redactor: Arc::new(SecretRedactor::new()),
+        clock,
+        rng: Arc::new(SeqRng::default()),
+        telemetry: Arc::new(NullSink),
+        base: cfg(),
+        max_depth: 1,
+    }
+}
+
+fn parent_ctx() -> ToolContext {
+    ToolContext {
+        bundle_id: "bundle-1".into(),
+        session_id: "session-1".into(),
+        trust: Trust::Friend,
+        approved: false,
+        subagent_depth: 0,
+    }
+}
+
+fn spec(task: &str, allowed: &[&str]) -> SubagentSpec {
+    SubagentSpec {
+        task: task.into(),
+        context_slice: vec![],
+        allowed_tools: allowed.iter().map(|s| s.to_string()).collect(),
+        max_steps: 5,
+        max_tokens: 1_000,
+        timeout_ms: 60_000,
+        sandbox_profile: "inherit".into(),
+    }
+}
+
+#[test]
+fn subagent_runs_isolated_with_typed_result_and_evidence() {
+    let clock = Arc::new(ManualClock::new(0));
+    let model = Arc::new(Scripted::new(vec![
+        call("c1", "read_file", json!({"path": "x"})),
+        say("found it"),
+    ]));
+    let mut rt = subagent_runtime(vec![], clock);
+    rt.model = model.clone();
+    let spawner = LoopSubagentSpawner::new(rt);
+    let handle = spawner
+        .spawn(
+            SubagentSpec {
+                context_slice: vec![Message::user_text("only this slice")],
+                ..spec("find x", &["read_file"])
+            },
+            &parent_ctx(),
+        )
+        .unwrap();
+    let result = spawner.wait(&handle).unwrap();
+    assert_eq!(result.status, SubagentStatus::Completed);
+    assert_eq!(result.summary, "found it");
+    assert_eq!(result.evidence_refs, vec!["c1".to_string()]);
+    assert_eq!(spawner.status(&handle).unwrap(), result);
+
+    let seen = model.seen.lock().unwrap();
+    // Isolation: the child saw only its slice and task, and only the narrowed tools.
+    assert_eq!(seen[0].messages.len(), 2);
+    assert_eq!(seen[0].messages[0].text(), "only this slice");
+    let tool_names: Vec<_> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tool_names, vec!["read_file"]);
+}
+
+#[test]
+fn subagent_cannot_escalate_capabilities_or_depth() {
+    let spawner = LoopSubagentSpawner::new(subagent_runtime(vec![], Arc::new(ManualClock::new(0))));
+    assert_eq!(
+        spawner
+            .spawn(spec("t", &["read_file", "shell_root"]), &parent_ctx())
+            .unwrap_err(),
+        SpawnError::CapabilityEscalation("shell_root".into())
+    );
+    let deep = ToolContext {
+        subagent_depth: 1,
+        ..parent_ctx()
+    };
+    assert_eq!(
+        spawner.spawn(spec("t", &[]), &deep).unwrap_err(),
+        SpawnError::DepthLimit
+    );
+}
+
+#[test]
+fn subagent_cannot_use_tools_outside_its_set_or_bypass_approval() {
+    let spawner = LoopSubagentSpawner::new(subagent_runtime(
+        vec![
+            call("c1", "send_money", json!({"amount": 9})),
+            say("could not"),
+        ],
+        Arc::new(ManualClock::new(0)),
+    ));
+    let h = spawner
+        .spawn(spec("pay", &["send_money"]), &parent_ctx())
+        .unwrap();
+    let r = spawner.wait(&h).unwrap();
+    assert_eq!(r.status, SubagentStatus::BlockedOnApproval);
+    assert!(r.evidence_refs.is_empty());
+
+    let spawner = LoopSubagentSpawner::new(subagent_runtime(
+        vec![call("c1", "write_note", json!({})), say("done")],
+        Arc::new(ManualClock::new(0)),
+    ));
+    let h = spawner
+        .spawn(spec("note", &["read_file"]), &parent_ctx())
+        .unwrap();
+    let r = spawner.wait(&h).unwrap();
+    assert!(
+        r.evidence_refs.is_empty(),
+        "disallowed tool never produced a successful result"
+    );
+}
+
+#[test]
+fn subagent_budgets_and_deadline_are_enforced() {
+    let spawner = LoopSubagentSpawner::new(subagent_runtime(
+        vec![call("c1", "read_file", json!({"path": "a"})); 20],
+        Arc::new(ManualClock::new(0)),
+    ));
+    let h = spawner
+        .spawn(
+            SubagentSpec {
+                max_tokens: 20,
+                ..spec("t", &["read_file"])
+            },
+            &parent_ctx(),
+        )
+        .unwrap();
+    assert_eq!(
+        spawner.wait(&h).unwrap().status,
+        SubagentStatus::BudgetExceeded
+    );
+
+    let h = spawner
+        .spawn(
+            SubagentSpec {
+                timeout_ms: 0,
+                ..spec("t", &["read_file"])
+            },
+            &parent_ctx(),
+        )
+        .unwrap();
+    assert_eq!(spawner.wait(&h).unwrap().status, SubagentStatus::TimedOut);
+
+    let h = spawner
+        .spawn(spec("t", &["read_file"]), &parent_ctx())
+        .unwrap();
+    assert!(spawner.cancel(&h));
+    spawner.wait(&h).unwrap();
+    assert!(!spawner.cancel(&SubagentHandle { id: "nope".into() }));
+}
+
+#[test]
+fn subagent_tool_front_ends_spawn_status_cancel() {
+    let spawner: Arc<LoopSubagentSpawner> = Arc::new(LoopSubagentSpawner::new(subagent_runtime(
+        vec![say("child done")],
+        Arc::new(ManualClock::new(0)),
+    )));
+    let tools = SubagentTools::new(Arc::new(Tools::new()), spawner.clone());
+    let names: Vec<_> = tools.descriptors().into_iter().map(|d| d.name).collect();
+    assert!(
+        names.contains(&"subagent_spawn".to_string()) && names.contains(&"read_file".to_string())
+    );
+
+    let out = tools.execute(
+        &ToolCall {
+            id: "1".into(),
+            name: "subagent_spawn".into(),
+            input: json!({"task": "go"}),
+        },
+        &parent_ctx(),
+    );
+    assert!(!out.is_error, "{}", out.content);
+    let id = serde_json::from_str::<Value>(&out.content).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    spawner.wait(&SubagentHandle { id: id.clone() }).unwrap();
+    let status = tools.execute(
+        &ToolCall {
+            id: "2".into(),
+            name: "subagent_status".into(),
+            input: json!({"id": id}),
+        },
+        &parent_ctx(),
+    );
+    assert!(status.content.contains("child done"));
+    let missing = tools.execute(
+        &ToolCall {
+            id: "3".into(),
+            name: "subagent_spawn".into(),
+            input: json!({}),
+        },
+        &parent_ctx(),
+    );
+    assert!(missing.is_error);
+    let esc = tools.execute(
+        &ToolCall {
+            id: "4".into(),
+            name: "subagent_spawn".into(),
+            input: json!({"task": "t", "allowed_tools": ["nope"]}),
+        },
+        &parent_ctx(),
+    );
+    assert!(esc.is_error && esc.content.contains("escalation"));
+    let passthrough = tools.execute(
+        &ToolCall {
+            id: "5".into(),
+            name: "read_file".into(),
+            input: json!({"path": "q"}),
+        },
+        &parent_ctx(),
+    );
+    assert!(passthrough.content.contains("contents of"));
+}
+
+#[test]
+fn model_stream_collection_merges_text_and_surfaces_errors() {
+    let stream: ModelStream = Box::new(
+        vec![
+            Ok(ModelEvent::TextDelta("he".into())),
+            Ok(ModelEvent::TextDelta("llo".into())),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "1",
+                "t",
+                json!({}),
+            ))),
+            Ok(ModelEvent::TextDelta("after".into())),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]
+        .into_iter(),
+    );
+    let r = collect_response(stream).unwrap();
+    assert_eq!(r.blocks.len(), 3);
+    assert_eq!(r.text(), "helloafter");
+    let failing: ModelStream = Box::new(
+        vec![Err(ModelError::RateLimited {
+            retry_after_ms: Some(5),
+        })]
+        .into_iter(),
+    );
+    let err = collect_response(failing).unwrap_err();
+    assert!(err.is_outage());
+    assert!(!ModelError::ContextOverflow("x".into()).is_outage());
+}
+
+#[test]
+fn cancellation_stops_the_turn() {
+    let rig = Rig::new(vec![say("never")]);
+    rig.cancel.cancel();
+    let out = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("x"),
+    )
+    .unwrap();
+    assert_eq!(out, TurnOutcome::Cancelled);
+}

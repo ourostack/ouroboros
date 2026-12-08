@@ -1,0 +1,446 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use ouro_core::exec::{
+    CancelToken, ManualClock, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig,
+    Usage,
+};
+use ouro_core::message::{CacheControl, ContentBlock, Message, ToolDescriptor};
+use ouro_core::telemetry::MemorySink;
+use ouro_providers::{AnthropicConfig, AnthropicProvider, FakeResponse, FakeTransport, RetryTrace};
+use serde_json::json;
+use std::sync::Arc;
+
+const STREAM: &str = include_str!("fixtures/anthropic_thinking_tool.sse");
+
+fn provider(t: &Arc<FakeTransport>) -> AnthropicProvider {
+    AnthropicProvider::new(AnthropicConfig::new("test-key"), t.clone())
+}
+
+#[test]
+fn streams_thinking_text_and_tool_use() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM).chunked(37));
+    let ev = events(&provider(&t), &req("claude-test"));
+    assert_eq!(
+        ev,
+        vec![
+            ModelEvent::ThinkingDelta("Let me ".into()),
+            ModelEvent::ThinkingDelta("check.".into()),
+            ModelEvent::Block(ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "Let me check.".into(),
+                signature: Some("sig-part-1-part-2".into()),
+            }),
+            ModelEvent::Block(ContentBlock::RedactedThinking {
+                provider: "anthropic".into(),
+                data: "opaque-redacted".into(),
+            }),
+            ModelEvent::TextDelta("Looking ".into()),
+            ModelEvent::TextDelta("it up.".into()),
+            ModelEvent::Block(ContentBlock::tool_use(
+                "toolu_1",
+                "search",
+                json!({"q":"rust"})
+            )),
+            ModelEvent::Usage(Usage {
+                input_tokens: 25,
+                output_tokens: 42,
+                cache_read_tokens: 100,
+                cache_write_tokens: 7,
+            }),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    );
+}
+
+#[test]
+fn request_is_streaming_with_auth_headers() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut cfg = AnthropicConfig::new("test-key").with_base_url("https://proxy.test/");
+    cfg.betas = vec!["beta-a".into(), "beta-b".into()];
+    let p = AnthropicProvider::new(cfg, t.clone());
+    events(&p, &req("claude-test"));
+    let r = t.last_request().unwrap();
+    assert_eq!(r.url, "https://proxy.test/v1/messages");
+    assert_eq!(r.header("x-api-key"), Some("test-key"));
+    assert_eq!(r.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(r.header("anthropic-beta"), Some("beta-a,beta-b"));
+    assert_eq!(body(&t, 0)["stream"], json!(true));
+    assert!(!format!("{r:?}").contains("test-key"));
+}
+
+#[test]
+fn max_tokens_stop_reason_is_a_signal_not_an_error() {
+    let sse = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":9}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    let ev = events(&provider(&t), &req("claude-test"));
+    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+    assert_eq!(text_of(&ev), "cut");
+}
+
+#[test]
+fn in_stream_overload_is_outage_error() {
+    let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    assert!(fail(&provider(&t), &req("claude-test")).is_outage());
+}
+
+#[test]
+fn truncated_stream_is_unavailable() {
+    let sse = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n";
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(sse));
+    assert!(matches!(
+        fail(&provider(&t), &req("claude-test")),
+        ModelError::Unavailable(m) if m.contains("message_stop")
+    ));
+}
+
+#[test]
+fn http_errors_are_mapped() {
+    for (status, check) in [
+        (401u16, "invalid"),
+        (402, "quota"),
+        (429, "rate"),
+        (529, "outage"),
+        (400, "overflow"),
+    ] {
+        let t = Arc::new(FakeTransport::new());
+        let body = if status == 400 {
+            json!({"error":{"message":"prompt is too long: 300000 tokens > 200000 maximum"}})
+        } else {
+            json!({"error":{"message":"x"}})
+        };
+        t.push(FakeResponse::json(status, &body));
+        let e = fail(&provider(&t), &req("claude-test"));
+        let ok = match check {
+            "invalid" => matches!(e, ModelError::Invalid(_)),
+            "quota" => matches!(e, ModelError::QuotaExhausted(_)),
+            "rate" => matches!(e, ModelError::RateLimited { .. }),
+            "outage" => matches!(e, ModelError::Unavailable(_)),
+            _ => matches!(e, ModelError::ContextOverflow(_)),
+        };
+        assert!(ok, "{status}: {e:?}");
+    }
+}
+
+#[test]
+fn network_failure_is_unavailable() {
+    let t = Arc::new(FakeTransport::new());
+    assert!(fail(&provider(&t), &req("claude-test")).is_outage());
+}
+
+fn replay_history() -> Vec<Message> {
+    vec![
+        Message::user_text("first"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "hmm".into(),
+                signature: Some("SIG==".into()),
+            },
+            ContentBlock::RedactedThinking {
+                provider: "anthropic".into(),
+                data: "REDACTED==".into(),
+            },
+            ContentBlock::tool_use("t1", "search", json!({"q":"x"})),
+        ]),
+        Message::user(vec![ContentBlock::tool_result("t1", "found", false)]),
+    ]
+}
+
+#[test]
+fn thinking_blocks_replay_losslessly_in_order() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.messages = replay_history();
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(
+        b["messages"][1]["content"],
+        json!([
+            {"type":"thinking","thinking":"hmm","signature":"SIG=="},
+            {"type":"redacted_thinking","data":"REDACTED=="},
+            {"type":"tool_use","id":"t1","name":"search","input":{"q":"x"}},
+        ])
+    );
+    assert_eq!(
+        b["messages"][2]["content"],
+        json!([{"type":"tool_result","tool_use_id":"t1","content":"found"}])
+    );
+}
+
+#[test]
+fn foreign_or_unsigned_thinking_is_not_replayed() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.messages = vec![
+        Message::user_text("q"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "openai".into(),
+                thinking: "x".into(),
+                signature: Some("S".into()),
+            },
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "unsigned".into(),
+                signature: None,
+            },
+            ContentBlock::text("answer"),
+        ]),
+        Message::user_text("next"),
+    ];
+    events(&provider(&t), &r);
+    assert_eq!(
+        body(&t, 0)["messages"][1]["content"],
+        json!([{"type":"text","text":"answer"}])
+    );
+}
+
+#[test]
+fn thinking_config_adaptive_and_enabled() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    events(&provider(&t), &r);
+    r.thinking = Some(ThinkingConfig {
+        adaptive: false,
+        budget_tokens: Some(2048),
+    });
+    events(&provider(&t), &r);
+    assert_eq!(body(&t, 0)["thinking"], json!({"type":"adaptive"}));
+    assert_eq!(
+        body(&t, 1)["thinking"],
+        json!({"type":"enabled","budget_tokens":2048})
+    );
+}
+
+#[test]
+fn cache_control_placement() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.system = vec![
+        SystemBlock::cached("stable"),
+        SystemBlock::plain("volatile"),
+    ];
+    r.tools = vec![
+        ToolDescriptor::new("a", "A", json!({"type":"object"})),
+        ToolDescriptor::new("b", "B", json!({"type":"object"})),
+    ];
+    r.messages = vec![
+        Message::user(vec![ContentBlock::Text {
+            text: "checkpoint".into(),
+            cache_control: Some(CacheControl::ephemeral()),
+        }]),
+        Message::assistant(vec![ContentBlock::tool_use("t", "a", json!({}))]),
+        Message::user(vec![ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            content: "ok".into(),
+            is_error: true,
+            cache_control: Some(CacheControl::ephemeral()),
+        }]),
+    ];
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(b["system"][0]["cache_control"], json!({"type":"ephemeral"}));
+    assert!(b["system"][1].get("cache_control").is_none());
+    assert!(b["tools"][0].get("cache_control").is_none());
+    assert_eq!(b["tools"][1]["cache_control"], json!({"type":"ephemeral"}));
+    assert_eq!(
+        b["messages"][0]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert_eq!(b["messages"][2]["content"][0]["is_error"], json!(true));
+    assert_eq!(
+        b["messages"][2]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+}
+
+#[test]
+fn breakpoints_are_capped_at_four_oldest_dropped_first() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.system = vec![SystemBlock::cached("s")];
+    r.tools = vec![ToolDescriptor::new("a", "A", json!({}))];
+    r.messages = (0..4)
+        .map(|i| {
+            Message::user(vec![ContentBlock::Text {
+                text: format!("m{i}"),
+                cache_control: Some(CacheControl::ephemeral()),
+            }])
+        })
+        .collect();
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    let msg_bps: Vec<bool> = (0..4)
+        .map(|i| {
+            b["messages"][i]["content"][0]
+                .get("cache_control")
+                .is_some()
+        })
+        .collect();
+    assert_eq!(msg_bps, [false, false, true, true]);
+}
+
+#[test]
+fn defer_loading_and_tool_reference_and_more_than_eight_tools() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.tools = (0..12)
+        .map(|i| {
+            let d = ToolDescriptor::new(format!("tool_{i}"), "d", json!({"type":"object"}));
+            if i >= 3 { d.deferred() } else { d }
+        })
+        .collect();
+    r.messages = vec![
+        Message::user_text("find"),
+        Message::assistant(vec![ContentBlock::tool_use("f1", "find_tools", json!({}))]),
+        Message::user(vec![
+            ContentBlock::tool_result("f1", "found 1", false),
+            ContentBlock::ToolReference {
+                tool_name: "tool_7".into(),
+            },
+        ]),
+    ];
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    let tools = b["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    assert!(tools[2].get("defer_loading").is_none());
+    assert_eq!(tools[3]["defer_loading"], json!(true));
+    assert_eq!(
+        b["messages"][2]["content"][0]["content"],
+        json!([
+            {"type":"text","text":"found 1"},
+            {"type":"tool_reference","tool_name":"tool_7"}
+        ])
+    );
+}
+
+#[test]
+fn media_becomes_image_block_and_unresolved_handle_errors() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.messages = vec![Message::user(vec![ContentBlock::Media {
+        handle: "data:image/png;base64,AAAA".into(),
+        mime_type: "image/png".into(),
+        alt_text: None,
+    }])];
+    events(&provider(&t), &r);
+    assert_eq!(
+        body(&t, 0)["messages"][0]["content"][0],
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}})
+    );
+    r.messages = vec![Message::user(vec![ContentBlock::Media {
+        handle: "opaque-handle".into(),
+        mime_type: "image/png".into(),
+        alt_text: None,
+    }])];
+    assert!(matches!(fail(&provider(&t), &r), ModelError::Invalid(_)));
+}
+
+fn stale_400() -> FakeResponse {
+    FakeResponse::json(
+        400,
+        &json!({"type":"error","error":{"type":"invalid_request_error",
+            "message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}),
+    )
+}
+
+#[test]
+fn stale_signature_retries_once_with_thinking_stripped_and_traces() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(stale_400());
+    t.push(FakeResponse::sse(STREAM));
+    let sink = Arc::new(MemorySink::default());
+    let trace = Arc::new(RetryTrace::new(sink.clone(), Arc::new(ManualClock::new(5))));
+    let p = provider(&t).with_trace(trace);
+    let mut r = req("claude-test");
+    r.messages = replay_history();
+    let ev = events(&p, &r);
+    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::ToolUse)));
+    assert_eq!(t.request_count(), 2);
+    let first = body(&t, 0);
+    let second = body(&t, 1);
+    assert!(first.to_string().contains("SIG=="));
+    assert!(!second.to_string().contains("SIG=="));
+    assert!(!second.to_string().contains("REDACTED=="));
+    assert_eq!(
+        second["messages"][1]["content"],
+        json!([{"type":"tool_use","id":"t1","name":"search","input":{"q":"x"}}])
+    );
+    assert_eq!(p.stale_thinking_retries(), 1);
+    assert_eq!(sink.names(), ["thinking_stripped_retry"]);
+    assert_eq!(sink.events()[0].ts_ms, 5);
+}
+
+#[test]
+fn stale_signature_retry_happens_only_once() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(stale_400());
+    t.push(stale_400());
+    t.push(FakeResponse::sse(STREAM));
+    let p = provider(&t);
+    let mut r = req("claude-test");
+    r.messages = replay_history();
+    assert_eq!(fail(&p, &r), ModelError::StaleThinkingSignature);
+    assert_eq!(t.request_count(), 2);
+    assert_eq!(p.stale_thinking_retries(), 1);
+}
+
+#[test]
+fn stale_error_without_thinking_history_is_not_retried() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(stale_400());
+    let p = provider(&t);
+    assert_eq!(
+        fail(&p, &req("claude-test")),
+        ModelError::StaleThinkingSignature
+    );
+    assert_eq!(t.request_count(), 1);
+    assert_eq!(p.stale_thinking_retries(), 0);
+}
+
+#[test]
+fn cancelled_before_and_during_stream() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM).chunked(64));
+    let p = provider(&t);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        p.complete(&req("m"), &cancel),
+        Err(ModelError::Cancelled)
+    ));
+
+    let cancel = CancelToken::new();
+    let mut s = p.complete(&req("m"), &cancel).unwrap();
+    cancel.cancel();
+    assert_eq!(s.next(), Some(Err(ModelError::Cancelled)));
+    assert_eq!(s.next(), None);
+}
+
+use ouro_core::exec::ModelExecutor;

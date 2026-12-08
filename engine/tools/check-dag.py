@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Rejects cycles and forbidden workspace edges (RFC 0001 section 2).
+
+Usage: check-dag.py <cargo-metadata-no-deps.json>
+"""
+import json
+import sys
+
+# Allowed direct workspace dependencies per crate.
+ALLOWED = {
+    "ouro-core": set(),
+    "ouro-arc": {"ouro-core"},
+    "ouro-mind": {"ouro-core", "ouro-arc"},
+    "ouro-providers": {"ouro-core"},
+    "ouro-daemon": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers"},
+    "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon"},
+}
+
+
+def main(path):
+    with open(path) as handle:
+        meta = json.load(handle)
+    members = {p["name"]: p for p in meta["packages"]}
+    graph = {}
+    errors = []
+    for name, pkg in members.items():
+        deps = {
+            d["name"]
+            for d in pkg["dependencies"]
+            if d["name"] in members and d["kind"] != "dev"
+        }
+        graph[name] = deps
+        if name not in ALLOWED:
+            errors.append(f"{name}: not in the layer inventory; add it to tools/check-dag.py")
+            continue
+        for extra in sorted(deps - ALLOWED[name]):
+            errors.append(f"{name} must not depend on {extra}")
+
+    state = {}
+
+    def visit(node, stack):
+        if state.get(node) == 2:
+            return
+        if state.get(node) == 1:
+            errors.append("cycle: " + " -> ".join(stack + [node]))
+            return
+        state[node] = 1
+        for dep in sorted(graph.get(node, ())):
+            visit(dep, stack + [node])
+        state[node] = 2
+
+    for node in sorted(graph):
+        visit(node, [])
+
+    if errors:
+        print("\n".join(errors))
+        sys.exit(1)
+    print(f"dependency graph ok: {len(graph)} crates, acyclic, no forbidden edges")
+
+
+main(sys.argv[1])

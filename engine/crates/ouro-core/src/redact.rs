@@ -1,0 +1,132 @@
+//! Secret redaction applied to logs, telemetry, hook input, errors, and outbound notices.
+
+use regex::Regex;
+use serde_json::Value;
+use std::sync::RwLock;
+
+struct Pattern {
+    class: &'static str,
+    re: Regex,
+    /// Keep capture group 1 (a key prefix such as `?token=`) and redact the rest.
+    keep_prefix: bool,
+}
+
+pub struct SecretRedactor {
+    patterns: Vec<Pattern>,
+    vault_values: RwLock<Vec<String>>,
+}
+
+const SHORTEST_VAULT_SECRET: usize = 6;
+
+impl Default for SecretRedactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecretRedactor {
+    pub fn new() -> Self {
+        let specs: &[(&str, &str, bool)] = &[
+            ("anthropic", r"sk-ant-[A-Za-z0-9_\-]{8,}", false),
+            ("openai", r"sk-proj-[A-Za-z0-9_\-]{8,}", false),
+            ("openai", r"sk-[A-Za-z0-9]{20,}", false),
+            ("github", r"github_pat_[A-Za-z0-9_]{20,}", false),
+            ("github", r"gh[pousr]_[A-Za-z0-9]{20,}", false),
+            ("slack", r"xox[baprs]-[A-Za-z0-9\-]{10,}", false),
+            ("aws", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", false),
+            (
+                "aws",
+                r#"(?i)(aws_secret_access_key["'\s:=]+)[A-Za-z0-9/+=]{40}"#,
+                true,
+            ),
+            ("azure", r"(?i)(AccountKey=)[A-Za-z0-9+/=]{20,}", true),
+            (
+                "azure",
+                r"(?i)(SharedAccessSignature\s+sig=)[A-Za-z0-9%+/=]{10,}",
+                true,
+            ),
+            (
+                "jwt",
+                r"eyJ[A-Za-z0-9_\-]{5,}\.eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}",
+                false,
+            ),
+            ("bearer", r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}", true),
+            (
+                "url-token",
+                r#"(?i)([?&](?:api[_\-]?key|access[_\-]?token|token|secret|sig|key)=)[^&\s"']+"#,
+                true,
+            ),
+        ];
+        let patterns = specs
+            .iter()
+            .filter_map(|(class, re, keep_prefix)| {
+                Regex::new(re).ok().map(|re| Pattern {
+                    class,
+                    re,
+                    keep_prefix: *keep_prefix,
+                })
+            })
+            .collect();
+        Self {
+            patterns,
+            vault_values: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Registers a secret currently held in the in-memory vault cache for exact-match scrubbing.
+    pub fn add_vault_value(&self, value: &str) {
+        if value.len() < SHORTEST_VAULT_SECRET {
+            return;
+        }
+        if let Ok(mut values) = self.vault_values.write()
+            && !values.iter().any(|v| v == value)
+        {
+            values.push(value.to_string());
+            values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        }
+    }
+
+    pub fn clear_vault_values(&self) {
+        if let Ok(mut values) = self.vault_values.write() {
+            values.clear();
+        }
+    }
+
+    pub fn redact(&self, input: &str) -> String {
+        let mut out = input.to_string();
+        if let Ok(values) = self.vault_values.read() {
+            for v in values.iter() {
+                if out.contains(v.as_str()) {
+                    out = out.replace(v.as_str(), "[REDACTED:vault]");
+                }
+            }
+        }
+        for p in &self.patterns {
+            let class = p.class;
+            out = if p.keep_prefix {
+                p.re.replace_all(&out, format!("${{1}}[REDACTED:{class}]"))
+                    .into_owned()
+            } else {
+                p.re.replace_all(&out, format!("[REDACTED:{class}]"))
+                    .into_owned()
+            };
+        }
+        out
+    }
+
+    /// Redacts every string, including object keys' values, inside a JSON value.
+    pub fn redact_value(&self, value: &Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.redact(s)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.redact_value(v)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.redact_value(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+}

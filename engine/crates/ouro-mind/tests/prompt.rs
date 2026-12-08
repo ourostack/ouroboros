@@ -1,0 +1,202 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use ouro_core::{CacheControl, ContentBlock, Message, ToolDescriptor};
+use ouro_mind::{BudgetState, Bundle, ContextBudget, PromptInput, assemble};
+use serde_json::json;
+use tempfile::tempdir;
+
+fn load() -> (tempfile::TempDir, Bundle) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    v1_bundle(&root, &agent_json());
+    let b = Bundle::load(&root).unwrap();
+    (dir, b)
+}
+
+fn tool(name: &str) -> ToolDescriptor {
+    ToolDescriptor::new(name, "d", json!({"type": "object"}))
+}
+
+fn marked(messages: &[Message]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (mi, m) in messages.iter().enumerate() {
+        for (bi, b) in m.content.iter().enumerate() {
+            let has = matches!(
+                b,
+                ContentBlock::Text {
+                    cache_control: Some(_),
+                    ..
+                } | ContentBlock::ToolResult {
+                    cache_control: Some(_),
+                    ..
+                }
+            );
+            if has {
+                out.push((mi, bi));
+            }
+        }
+    }
+    out
+}
+
+fn budget() -> ContextBudget {
+    ContextBudget::new(10_000, 0.72, 0.92, 1_000)
+}
+
+#[test]
+fn stable_system_block_is_cached_psyche_in_order_then_instructions() {
+    let (_d, b) = load();
+    let msgs = vec![Message::user_text("hi")];
+    let mut input = PromptInput::new(&b, "STATIC RULES", vec![], &msgs, budget());
+    input.volatile_context = Some("now: noon");
+    let p = assemble(&input);
+    assert_eq!(p.system.len(), 2);
+    assert_eq!(p.system[0].cache_control, Some(CacheControl::ephemeral()));
+    assert_eq!(p.system[1].cache_control, None);
+    assert_eq!(p.system[1].text, "now: noon");
+    let t = &p.system[0].text;
+    let at = |s: &str| t.find(s).unwrap();
+    assert!(at("soul text\nline two\n") < at("identity text"));
+    assert!(at("identity text") < at("lore text"));
+    assert!(at("lore text") < at("aspirations text"));
+    assert!(at("aspirations text") < at("STATIC RULES"));
+    assert_eq!(p.breakpoints.system_block, 0);
+}
+
+#[test]
+fn tool_catalog_breakpoint_orders_core_before_deferred_and_digests_the_prefix() {
+    let (_d, b) = load();
+    let msgs = vec![Message::user_text("hi")];
+    let tools = vec![tool("zeta").deferred(), tool("beta"), tool("alpha")];
+    let p = assemble(&PromptInput::new(&b, "", tools.clone(), &msgs, budget()));
+    let names: Vec<_> = p.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta", "zeta"]);
+    let bp = &p.breakpoints.tools;
+    assert_eq!((bp.tool_count, bp.last_tool.as_deref()), (3, Some("zeta")));
+    assert_eq!(bp.cache_control, Some(CacheControl::ephemeral()));
+
+    let same = assemble(&PromptInput::new(
+        &b,
+        "",
+        tools.into_iter().rev().collect(),
+        &msgs,
+        budget(),
+    ));
+    assert_eq!(same.breakpoints.tools.digest, bp.digest);
+    let more = assemble(&PromptInput::new(
+        &b,
+        "",
+        vec![tool("new")],
+        &msgs,
+        budget(),
+    ));
+    assert_ne!(more.breakpoints.tools.digest, bp.digest);
+    let none = assemble(&PromptInput::new(&b, "", vec![], &msgs, budget()));
+    assert_eq!(none.breakpoints.tools.cache_control, None);
+}
+
+#[test]
+fn conversation_checkpoint_marks_the_last_stable_block_before_the_volatile_suffix() {
+    let (_d, b) = load();
+    let msgs = vec![
+        Message::user_text("q1"),
+        Message::assistant(vec![ContentBlock::tool_use("t1", "read", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result("t1", "out", false)]),
+        Message::assistant_text("a1"),
+        Message::user_text("current"),
+    ];
+    let p = assemble(&PromptInput::new(&b, "", vec![], &msgs, budget()));
+    assert_eq!(p.breakpoints.conversation, Some((3, 0)));
+    assert_eq!(marked(&p.messages), vec![(3, 0)]);
+    assert_eq!(
+        msgs[3].content[0],
+        ContentBlock::text("a1"),
+        "input is not mutated"
+    );
+}
+
+#[test]
+fn checkpoint_skips_blocks_that_cannot_carry_a_breakpoint_and_clears_stale_marks() {
+    let (_d, b) = load();
+    let mut stale = Message::user_text("old");
+    if let ContentBlock::Text { cache_control, .. } = &mut stale.content[0] {
+        *cache_control = Some(CacheControl::ephemeral());
+    }
+    let msgs = vec![
+        stale,
+        Message::assistant(vec![
+            ContentBlock::text("thinking out loud"),
+            ContentBlock::tool_use("t", "x", json!({})),
+        ]),
+        Message::user_text("current"),
+    ];
+    let p = assemble(&PromptInput::new(&b, "", vec![], &msgs, budget()));
+    assert_eq!(marked(&p.messages), vec![(1, 0)]);
+
+    let only_current = vec![Message::user_text("current")];
+    let p = assemble(&PromptInput::new(&b, "", vec![], &only_current, budget()));
+    assert_eq!(p.breakpoints.conversation, None);
+    assert!(marked(&p.messages).is_empty());
+}
+
+#[test]
+fn budget_reports_deterministic_ratio_and_state() {
+    let (_d, b) = load();
+    let big = "x".repeat(4 * 8_000);
+    let msgs = vec![Message::user_text(big), Message::user_text("now")];
+    let input = PromptInput::new(&b, "RULES", vec![tool("a")], &msgs, budget());
+    let (p1, p2) = (assemble(&input), assemble(&input));
+    assert_eq!(p1.budget, p2.budget);
+    assert!(
+        p1.budget.ratio > 0.8 && p1.budget.ratio < 0.9,
+        "{}",
+        p1.budget.ratio
+    );
+    assert_eq!(p1.budget.state, BudgetState::Soft);
+    assert_eq!(p1.budget.context_window, 10_000);
+
+    let small = vec![Message::user_text("hi")];
+    assert_eq!(
+        assemble(&PromptInput::new(&b, "", vec![], &small, budget()))
+            .budget
+            .state,
+        BudgetState::Ok
+    );
+    let huge = vec![
+        Message::user_text("x".repeat(4 * 9_500)),
+        Message::user_text("now"),
+    ];
+    assert_eq!(
+        assemble(&PromptInput::new(&b, "", vec![], &huge, budget()))
+            .budget
+            .state,
+        BudgetState::Hard
+    );
+}
+
+#[test]
+fn reserve_headroom_lowers_the_soft_threshold_and_defaults_follow_the_rfc() {
+    assert_eq!(ContextBudget::default_reserve(1_000), 8_000);
+    assert_eq!(ContextBudget::default_reserve(10_000), 20_000);
+    let b = ContextBudget::new(100_000, 0.72, 0.92, 40_000);
+    assert_eq!(b.soft_threshold(), 60_000);
+    assert_eq!(b.hard_threshold(), 92_000);
+    let tiny = ContextBudget::new(1_000, 0.72, 0.92, 8_000);
+    assert_eq!(tiny.soft_threshold(), 500);
+}
+
+#[test]
+fn assembled_prompt_converts_into_a_model_request() {
+    let (_d, b) = load();
+    let msgs = vec![Message::user_text("hi")];
+    let req = assemble(&PromptInput::new(&b, "", vec![tool("a")], &msgs, budget()))
+        .into_request("outward", "model-a", 512);
+    assert_eq!(
+        (req.lane.as_str(), req.model.as_str(), req.max_tokens),
+        ("outward", "model-a", 512)
+    );
+    assert_eq!((req.tools.len(), req.messages.len()), (1, 1));
+}

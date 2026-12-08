@@ -1,0 +1,69 @@
+name: rust-v2
+
+# Ouroboros v2 engine (engine/): format, lint and test on every OS from day one.
+# Path-filtered so v1 TypeScript pull requests never wait on it.
+
+on:
+  pull_request:
+    paths:
+      - "engine/**"
+      - ".github/workflows/rust-v2.yml"
+  merge_group:
+  push:
+    branches:
+      - main
+    paths:
+      - "engine/**"
+      - ".github/workflows/rust-v2.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  rust:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # engine/rust-toolchain.toml pins the exact toolchain and its components.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-${{ matrix.os }}-
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Acyclic layer check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" && python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
