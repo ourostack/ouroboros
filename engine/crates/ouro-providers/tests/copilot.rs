@@ -240,8 +240,32 @@ fn responses_route_sends_effort_and_auth_headers() {
         json!({"effort":"low"})
     );
     assert_eq!(sent.header("authorization"), Some("Bearer test-key"));
-    assert_eq!(sent.header("copilot-integration-id"), Some("vscode-chat"));
+    assert_eq!(
+        sent.header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
     assert!(!format!("{sent:?}").contains("test-key"));
+}
+
+#[test]
+fn integration_id_override_is_preserved() {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let p = CopilotProvider::new(
+        CopilotConfig::new("test-key").with_integration_id("vscode-chat"),
+        t.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    events(&p, &req("gpt-4.1"));
+    assert_eq!(
+        t.requests()[0].header("copilot-integration-id"),
+        Some("vscode-chat")
+    );
+    assert_eq!(
+        t.last_request().unwrap().header("copilot-integration-id"),
+        Some("vscode-chat")
+    );
 }
 
 #[test]
@@ -458,5 +482,218 @@ fn gemini_4_neon_routes_to_chat_completions_with_reasoning_and_static_fallback()
     assert_eq!(
         t_down.last_request().unwrap().body_json().unwrap()["reasoning_effort"],
         "medium"
+    );
+}
+
+#[test]
+fn json_credential_direct_ghe_uses_bearer_without_token_exchange_for_gemini_4_neon() {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+
+    let raw = json!({
+        "token": "gho_ghe_direct_oauth_token_12345",
+        "base_url": "https://copilot-api.example.ghe.com/"
+    })
+    .to_string();
+    let cfg = CopilotConfig::from_credential_str(&raw).unwrap();
+    assert_eq!(cfg.base_url, "https://copilot-api.example.ghe.com");
+    assert_eq!(cfg.integration_id, "copilot-developer-cli");
+    assert!(!format!("{cfg:?}").contains("gho_ghe_direct_oauth_token_12345"));
+
+    let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(0)));
+    let ev = events(&p, &req("gemini-4-neon"));
+    assert_eq!(text_of(&ev), "via chat");
+
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 2, "only /models and /chat/completions");
+    assert!(
+        reqs.iter()
+            .all(|r| !r.url.contains("copilot_internal/v2/token")),
+        "direct GHE auth must never call api.github.com token exchange: {reqs:?}"
+    );
+    assert_eq!(reqs[0].url, "https://copilot-api.example.ghe.com/models");
+    assert_eq!(
+        reqs[0].header("authorization"),
+        Some("Bearer gho_ghe_direct_oauth_token_12345")
+    );
+    assert_eq!(
+        reqs[0].header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
+    assert_eq!(
+        reqs[1].url,
+        "https://copilot-api.example.ghe.com/chat/completions"
+    );
+    assert_eq!(
+        reqs[1].header("authorization"),
+        Some("Bearer gho_ghe_direct_oauth_token_12345")
+    );
+    assert_eq!(
+        reqs[1].header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
+    assert_eq!(reqs[1].body_json().unwrap()["model"], "gemini-4-neon");
+
+    // Also verify camelCase keys (`githubToken`, `baseUrl`, `integration_id`) and CopilotConfig::direct.
+    let camel = json!({
+        "githubToken": "ghu_enterprise_token_98765",
+        "baseUrl": "https://api.enterprise.githubcopilot.com",
+        "integration_id": "custom-cli"
+    })
+    .to_string();
+    let camel_cfg = CopilotConfig::from_credential_str(&camel).unwrap();
+    assert_eq!(
+        camel_cfg.base_url,
+        "https://api.enterprise.githubcopilot.com"
+    );
+    assert_eq!(camel_cfg.integration_id, "custom-cli");
+    assert_eq!(camel_cfg.credential_token(), "ghu_enterprise_token_98765");
+
+    let direct_cfg =
+        CopilotConfig::direct("gho_direct_helper", "https://copilot-api.example.ghe.com");
+    assert_eq!(direct_cfg.integration_id, "copilot-developer-cli");
+    assert_eq!(direct_cfg.base_url, "https://copilot-api.example.ghe.com");
+}
+
+#[test]
+fn from_credential_str_rejects_non_https_non_loopback_base_urls_fail_closed() {
+    let secret = "gho_must_not_leak_in_errors_999";
+    let bad_urls = [
+        "http://copilot-api.example.ghe.com",
+        "http://api.enterprise.githubcopilot.com",
+        "http://10.0.0.5:8080",
+        "http://169.254.169.254",
+        "http://127.0.0.1@evil.example",
+        "http://localhost@evil.example",
+        "http://[::1]@evil.example",
+        "http://[::1]evil.example",
+        "http://localhost.evil.example",
+        "https://user:pass@copilot-api.example.ghe.com",
+        "https://copilot-api.example.ghe.com?foo=bar",
+        "https://copilot-api.example.ghe.com#frag",
+        "ftp://copilot-api.example.ghe.com",
+        "copilot-api.example.ghe.com",
+        "https://",
+        "https:///chat",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:notaport",
+        "https://copilot-api.example.ghe.com\r\nX-Injected: 1",
+    ];
+    for url in bad_urls {
+        let raw = json!({"token": secret, "base_url": url}).to_string();
+        let err = CopilotConfig::from_credential_str(&raw)
+            .expect_err(&format!("expected rejection for base_url `{url}`"));
+        assert!(matches!(err, ModelError::Invalid(_)), "{url}: {err:?}");
+        assert!(
+            !err.to_string().contains(secret),
+            "error must not leak token for `{url}`: {err}"
+        );
+    }
+
+    // Missing token / empty / malformed JSON also fail closed.
+    for bad_raw in [
+        "",
+        "   ",
+        "{not-json",
+        r#"{"base_url":"https://copilot-api.example.ghe.com"}"#,
+        r#"{"token":"","base_url":"https://copilot-api.example.ghe.com"}"#,
+        r#"{"token":"gho_ok","base_url":""}"#,
+        r#"{"token":"gho_ok","integration_id":""}"#,
+    ] {
+        assert!(
+            CopilotConfig::from_credential_str(bad_raw).is_err(),
+            "expected error for `{bad_raw}`"
+        );
+    }
+
+    // Loopback HTTP and remote HTTPS are allowed.
+    for ok_url in [
+        "https://copilot-api.example.ghe.com",
+        "https://api.individual.githubcopilot.com:443",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ] {
+        let raw = json!({"token": secret, "base_url": ok_url}).to_string();
+        assert!(
+            CopilotConfig::from_credential_str(&raw).is_ok(),
+            "expected `{ok_url}` to be accepted"
+        );
+    }
+}
+
+#[test]
+fn plain_github_token_falls_back_to_direct_bearer_when_exchange_returns_401_or_403() {
+    // 1. Exchange returns 401 -> falls back to direct Bearer, succeeds, and caches direct mode.
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.push(FakeResponse::json(
+        401,
+        &json!({"message": "Bad credentials"}),
+    ));
+
+    let cfg = CopilotConfig::from_credential_str("gho_cli_direct_token").unwrap();
+    let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+
+    let ev = events(&p, &req("gemini-4-neon"));
+    assert_eq!(text_of(&ev), "via chat");
+
+    let reqs = t.requests();
+    assert_eq!(
+        reqs[0].url,
+        "https://api.github.com/copilot_internal/v2/token"
+    );
+    assert_eq!(reqs[1].url, "https://api.githubcopilot.com/models");
+    assert_eq!(
+        reqs[1].header("authorization"),
+        Some("Bearer gho_cli_direct_token")
+    );
+    assert_eq!(
+        reqs[1].header("copilot-integration-id"),
+        Some("copilot-developer-cli")
+    );
+    assert_eq!(
+        reqs[2].url,
+        "https://api.githubcopilot.com/chat/completions"
+    );
+    assert_eq!(
+        reqs[2].header("authorization"),
+        Some("Bearer gho_cli_direct_token")
+    );
+
+    // Subsequent call uses cached direct mode without re-hitting /copilot_internal/v2/token.
+    events(&p, &req("gemini-4-neon"));
+    let exchanges = t
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("copilot_internal/v2/token"))
+        .count();
+    assert_eq!(exchanges, 1);
+
+    // 2. Exchange returns 403 AND direct Bearer also returns 401 -> clean error, no retry loop.
+    let t2 = Arc::new(FakeTransport::new());
+    t2.route("/models", FakeResponse::new(401, "unauthorized"));
+    t2.push(FakeResponse::json(403, &json!({"message": "Forbidden"})));
+    t2.push(FakeResponse::json(
+        401,
+        &json!({"message": "Invalid token"}),
+    ));
+    let p2 = CopilotProvider::new(
+        CopilotConfig::auto("gho_bad_token"),
+        t2.clone(),
+        Arc::new(ManualClock::new(1_000)),
+    );
+    let err = fail(&p2, &req("gemini-4-neon"));
+    assert!(matches!(err, ModelError::Invalid(ref m) if m.contains("HTTP 401")));
+    let exchanges2 = t2
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("copilot_internal/v2/token"))
+        .count();
+    assert_eq!(
+        exchanges2, 1,
+        "must not retry exchange after direct fallback fails"
     );
 }

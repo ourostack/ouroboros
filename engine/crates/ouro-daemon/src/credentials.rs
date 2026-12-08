@@ -429,9 +429,39 @@ impl CredentialManager {
         format!("providers/{provider}")
     }
 
+    /// Registers an additional secret value (such as an inner token extracted from a structured
+    /// JSON credential payload) with the daemon's [`SecretRedactor`].
+    pub fn register_redaction(&self, secret: &str) {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            self.redactor.add_vault_value(trimmed);
+        }
+    }
+
     fn cache_secret(&self, provider: &str, secret: &str) -> Zeroizing<String> {
         let trimmed = secret.trim();
         self.redactor.add_vault_value(trimmed);
+        if trimmed.starts_with('{')
+            && let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for key in [
+                "token",
+                "githubToken",
+                "apiKey",
+                "api_key",
+                "secret",
+                "access_token",
+                "accessToken",
+            ] {
+                if let Some(inner) = map.get(key).and_then(serde_json::Value::as_str) {
+                    let inner = inner.trim();
+                    if !inner.is_empty() {
+                        self.redactor.add_vault_value(inner);
+                    }
+                }
+            }
+        }
         let z = Zeroizing::new(trimmed.to_string());
         if let Ok(mut guard) = self.memory.write() {
             guard.insert(provider.to_string(), z.clone());
@@ -526,6 +556,14 @@ impl CredentialManager {
                 provider: provider.into(),
                 detail: "credential must not be empty".into(),
             });
+        }
+        if matches!(provider, "github-copilot" | "copilot") {
+            ouro_providers::CopilotConfig::from_credential_str(trimmed).map_err(|e| {
+                CredentialError::Invalid {
+                    provider: provider.into(),
+                    detail: e.to_string(),
+                }
+            })?;
         }
         let item = Self::item_path(provider);
         let source = if let Some(vault) = &self.vault {

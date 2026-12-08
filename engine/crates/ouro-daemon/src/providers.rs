@@ -22,8 +22,9 @@ pub struct FallbackTarget {
 }
 
 /// Maps a lane's provider name and a credential to adapter settings.
-/// GitHub Copilot automatically uses token exchange when given a GitHub OAuth/PAT token
-/// (`gho_`/`ghu_`/`ghp_`/`github_pat_`), or direct bearer auth otherwise.
+/// GitHub Copilot accepts either a plain token string (auto token exchange with direct bearer
+/// fallback on 401/403) or a JSON credential payload `{"token"|"githubToken", "base_url"|"baseUrl",
+/// "integration_id"?}` for direct GHE/enterprise/CLI bearer auth.
 pub fn provider_settings(provider: &str, credential: &str) -> Result<ProviderSettings> {
     match provider {
         "anthropic" => Ok(ProviderSettings::Anthropic(AnthropicConfig::new(
@@ -39,7 +40,13 @@ pub fn provider_settings(provider: &str, credential: &str) -> Result<ProviderSet
             OpenAiCompatConfig::minimax(credential, None),
         )),
         "github-copilot" | "copilot" => {
-            Ok(ProviderSettings::Copilot(CopilotConfig::auto(credential)))
+            let cfg = CopilotConfig::from_credential_str(credential).map_err(|e| {
+                DaemonError::InvalidCredential {
+                    provider: provider.into(),
+                    detail: e.to_string(),
+                }
+            })?;
+            Ok(ProviderSettings::Copilot(cfg))
         }
         other => Err(DaemonError::UnsupportedProvider(other.into())),
     }
@@ -137,6 +144,9 @@ fn build_one(
                 provider: provider.into(),
             })?;
     let settings = provider_settings(provider, resolved.secret.as_str())?;
+    if let ProviderSettings::Copilot(ref cfg) = settings {
+        creds.register_redaction(cfg.credential_token());
+    }
     Ok(Arc::from(build_executor(settings, ctx)))
 }
 

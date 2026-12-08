@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_COPILOT_BASE_URL: &str = "https://api.githubcopilot.com";
 pub const DEFAULT_COPILOT_TOKEN_EXCHANGE_URL: &str =
     "https://api.github.com/copilot_internal/v2/token";
+pub const DEFAULT_COPILOT_INTEGRATION_ID: &str = "copilot-developer-cli";
 const DEFAULT_REFRESH_MARGIN_MS: u64 = 60_000;
 const EXCHANGE_BODY_LIMIT: u64 = 64 * 1024;
 
@@ -76,11 +77,17 @@ impl CopilotConfig {
             custom_base_url: false,
             auth: CopilotAuth::Static(token.clone()),
             token,
-            integration_id: "vscode-chat".into(),
+            integration_id: DEFAULT_COPILOT_INTEGRATION_ID.into(),
             editor_version: "ouroboros/2".into(),
             user_agent: "ouroboros-v2".into(),
             extra_headers: Vec::new(),
         }
+    }
+
+    /// Direct Copilot API bearer token against an explicit base URL (e.g. GHE or Copilot CLI
+    /// API host). Never calls `api.github.com/copilot_internal/v2/token`.
+    pub fn direct(token: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self::new(token).with_base_url(base_url)
     }
 
     pub fn from_github_token(github_token: impl Into<String>) -> Self {
@@ -94,7 +101,7 @@ impl CopilotConfig {
                 exchange_url: DEFAULT_COPILOT_TOKEN_EXCHANGE_URL.into(),
                 refresh_margin_ms: DEFAULT_REFRESH_MARGIN_MS,
             },
-            integration_id: "vscode-chat".into(),
+            integration_id: DEFAULT_COPILOT_INTEGRATION_ID.into(),
             editor_version: "ouroboros/2".into(),
             user_agent: "ouroboros-v2".into(),
             extra_headers: Vec::new(),
@@ -114,16 +121,68 @@ impl CopilotConfig {
             custom_base_url: false,
             token,
             auth,
-            integration_id: "vscode-chat".into(),
+            integration_id: DEFAULT_COPILOT_INTEGRATION_ID.into(),
             editor_version: "ouroboros/2".into(),
             user_agent: "ouroboros-v2".into(),
             extra_headers: Vec::new(),
         }
     }
 
+    /// Parses either a plain token string (identical to [`Self::auto`]) or a JSON credential
+    /// object `{ "token" | "githubToken": "...", "base_url" | "baseUrl"?: "https://...", "integration_id"?: "..." }`.
+    /// When `base_url` is provided, uses direct bearer auth and rejects non-HTTPS non-loopback
+    /// URLs fail-closed.
+    pub fn from_credential_str(raw: &str) -> Result<Self, ModelError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ModelError::Invalid(
+                "copilot credential must not be empty".into(),
+            ));
+        }
+        if !trimmed.starts_with('{') {
+            return Ok(Self::auto(trimmed));
+        }
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|e| ModelError::Invalid(format!("invalid copilot JSON credential: {e}")))?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            ModelError::Invalid("copilot JSON credential must be a JSON object".into())
+        })?;
+        let token = json_opt_str(obj, &["token", "githubToken"], "token")?.ok_or_else(|| {
+            ModelError::Invalid("copilot JSON credential requires `token` or `githubToken`".into())
+        })?;
+        let base_url = json_opt_str(obj, &["base_url", "baseUrl"], "base_url")?;
+        let integration_id =
+            json_opt_str(obj, &["integration_id", "integrationId"], "integration_id")?;
+
+        let mut cfg = match base_url {
+            Some(url) => {
+                let validated = validate_copilot_base_url(url)?;
+                Self::direct(token, validated)
+            }
+            None => Self::auto(token),
+        };
+        if let Some(id) = integration_id {
+            cfg = cfg.with_integration_id(id);
+        }
+        Ok(cfg)
+    }
+
+    /// Returns the underlying secret token (static bearer or GitHub OAuth token).
+    pub fn credential_token(&self) -> &str {
+        match &self.auth {
+            CopilotAuth::Static(t) => t.as_str(),
+            CopilotAuth::GitHubToken { github_token, .. } => github_token.as_str(),
+        }
+    }
+
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self.custom_base_url = true;
+        self
+    }
+
+    pub fn with_integration_id(mut self, integration_id: impl Into<String>) -> Self {
+        self.integration_id = integration_id.into();
         self
     }
 
@@ -159,9 +218,126 @@ impl fmt::Debug for CopilotConfig {
         f.debug_struct("CopilotConfig")
             .field("base_url", &self.base_url)
             .field("auth_mode", &mode)
+            .field("integration_id", &self.integration_id)
             .field("token", &"[redacted]")
             .finish()
     }
+}
+
+fn json_opt_str<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<&'a str>, ModelError> {
+    for key in keys {
+        if let Some(val) = map.get(*key) {
+            if val.is_null() {
+                continue;
+            }
+            let s = val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "copilot JSON credential `{field_name}` must be a non-empty string"
+                    ))
+                })?;
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_authority_host(authority: &str) -> Option<String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ip_str, after) = rest.split_once(']')?;
+        ip_str.parse::<std::net::Ipv6Addr>().ok()?;
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            port.parse::<u16>().ok().filter(|p| *p > 0)?;
+        }
+        return Some(ip_str.to_string());
+    }
+    let host = match authority.split_once(':') {
+        Some((h, p)) => {
+            p.parse::<u16>().ok().filter(|n| *n > 0)?;
+            h
+        }
+        None => authority,
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    false
+}
+
+fn validate_copilot_base_url(raw: &str) -> Result<String, ModelError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return Err(ModelError::Invalid(
+            "copilot base_url must be a valid HTTPS (or loopback HTTP) URL".into(),
+        ));
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err(ModelError::Invalid(
+            "copilot base_url must include scheme (`https://` or loopback `http://`)".into(),
+        ));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(ModelError::Invalid(format!(
+            "copilot base_url scheme `{scheme}` is not allowed; use https (or loopback http)"
+        )));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ModelError::Invalid(
+            "copilot base_url must not contain query parameters or fragments".into(),
+        ));
+    }
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ModelError::Invalid(
+            "copilot base_url must have a valid host and no userinfo".into(),
+        ));
+    }
+    let host = parse_authority_host(authority).ok_or_else(|| {
+        ModelError::Invalid("copilot base_url has an invalid host or port".into())
+    })?;
+    if scheme == "http" && !is_loopback_host(&host) {
+        return Err(ModelError::Invalid(
+            "copilot base_url must use https:// for non-loopback hosts".into(),
+        ));
+    }
+    let clean_path = path.trim_end_matches('/');
+    Ok(format!("{scheme}://{authority}{clean_path}"))
 }
 
 #[derive(Clone)]
@@ -171,13 +347,25 @@ struct ExchangedToken {
     api_base_url: Option<String>,
 }
 
+#[derive(Clone)]
+enum CachedSession {
+    Exchanged(ExchangedToken),
+    Direct { bearer: String, base_url: String },
+}
+
+enum ResolvedSession {
+    Direct { bearer: String, base_url: String },
+    Exchanged { bearer: String, base_url: String },
+    DirectFallback { bearer: String, base_url: String },
+}
+
 pub struct CopilotProvider {
     config: CopilotConfig,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     catalog: ModelCatalog,
     trace: Arc<RetryTrace>,
-    exchanged: Mutex<Option<ExchangedToken>>,
+    session: Mutex<Option<CachedSession>>,
 }
 
 impl CopilotProvider {
@@ -206,7 +394,7 @@ impl CopilotProvider {
             clock,
             catalog,
             trace: Arc::new(RetryTrace::default()),
-            exchanged: Mutex::new(None),
+            session: Mutex::new(None),
         }
     }
 
@@ -225,10 +413,29 @@ impl CopilotProvider {
     }
 
     /// Resolves `(bearer_token, api_base_url)`, exchanging and caching the short-lived Copilot
-    /// API token in memory when configured with a GitHub OAuth/PAT token.
+    /// API token in memory when configured with a GitHub OAuth/PAT token. Falls back to direct
+    /// bearer auth against `base_url` if `/copilot_internal/v2/token` rejects the token (401/403).
     pub fn resolve_session(&self, force_refresh: bool) -> Result<(String, String), ModelError> {
+        match self.resolve_session_internal(force_refresh)? {
+            ResolvedSession::Direct { bearer, base_url }
+            | ResolvedSession::Exchanged { bearer, base_url }
+            | ResolvedSession::DirectFallback { bearer, base_url } => Ok((bearer, base_url)),
+        }
+    }
+
+    fn cache_direct(&self, bearer: &str, base_url: &str) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedSession::Direct {
+            bearer: bearer.to_string(),
+            base_url: base_url.to_string(),
+        });
+    }
+
+    fn resolve_session_internal(&self, force_refresh: bool) -> Result<ResolvedSession, ModelError> {
         match &self.config.auth {
-            CopilotAuth::Static(token) => Ok((token.clone(), self.config.base_url.clone())),
+            CopilotAuth::Static(token) => Ok(ResolvedSession::Direct {
+                bearer: token.clone(),
+                base_url: self.config.base_url.clone(),
+            }),
             CopilotAuth::GitHubToken {
                 github_token,
                 exchange_url,
@@ -236,37 +443,68 @@ impl CopilotProvider {
             } => {
                 let now = self.clock.now_ms();
                 if !force_refresh {
-                    let guard = self.exchanged.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cached) = guard.as_ref()
-                        && now.saturating_add(*refresh_margin_ms) < cached.expires_at_ms
-                    {
+                    let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_ref() {
+                        Some(CachedSession::Direct { bearer, base_url }) => {
+                            return Ok(ResolvedSession::Direct {
+                                bearer: bearer.clone(),
+                                base_url: base_url.clone(),
+                            });
+                        }
+                        Some(CachedSession::Exchanged(cached))
+                            if now.saturating_add(*refresh_margin_ms) < cached.expires_at_ms =>
+                        {
+                            let base = if self.config.custom_base_url {
+                                self.config.base_url.clone()
+                            } else {
+                                cached
+                                    .api_base_url
+                                    .clone()
+                                    .unwrap_or_else(|| self.config.base_url.clone())
+                            };
+                            return Ok(ResolvedSession::Exchanged {
+                                bearer: cached.bearer.clone(),
+                                base_url: base,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                match self.exchange_github_token(github_token, exchange_url, now) {
+                    Ok(exchanged) => {
                         let base = if self.config.custom_base_url {
                             self.config.base_url.clone()
                         } else {
-                            cached
+                            exchanged
                                 .api_base_url
                                 .clone()
                                 .unwrap_or_else(|| self.config.base_url.clone())
                         };
-                        return Ok((cached.bearer.clone(), base));
+                        let bearer = exchanged.bearer.clone();
+                        *self.session.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(CachedSession::Exchanged(exchanged));
+                        self.catalog.update_discovery(DiscoveryConfig {
+                            url: join_url(&base, "/models", &[]),
+                            headers: base_headers(&self.config, &bearer),
+                        });
+                        Ok(ResolvedSession::Exchanged {
+                            bearer,
+                            base_url: base,
+                        })
                     }
+                    Err(err) if is_exchange_auth_rejected(&err) => {
+                        let base = self.config.base_url.clone();
+                        self.catalog.update_discovery(DiscoveryConfig {
+                            url: join_url(&base, "/models", &[]),
+                            headers: base_headers(&self.config, github_token),
+                        });
+                        Ok(ResolvedSession::DirectFallback {
+                            bearer: github_token.clone(),
+                            base_url: base,
+                        })
+                    }
+                    Err(err) => Err(err),
                 }
-                let exchanged = self.exchange_github_token(github_token, exchange_url, now)?;
-                let base = if self.config.custom_base_url {
-                    self.config.base_url.clone()
-                } else {
-                    exchanged
-                        .api_base_url
-                        .clone()
-                        .unwrap_or_else(|| self.config.base_url.clone())
-                };
-                let bearer = exchanged.bearer.clone();
-                *self.exchanged.lock().unwrap_or_else(|e| e.into_inner()) = Some(exchanged);
-                self.catalog.update_discovery(DiscoveryConfig {
-                    url: join_url(&base, "/models", &[]),
-                    headers: base_headers(&self.config, &bearer),
-                });
-                Ok((bearer, base))
             }
         }
     }
@@ -317,8 +555,7 @@ impl CopilotProvider {
         let api_base_url = parsed
             .pointer("/endpoints/api")
             .and_then(Value::as_str)
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            .map(str::to_string);
+            .and_then(|s| validate_copilot_base_url(s).ok());
         Ok(ExchangedToken {
             bearer,
             expires_at_ms,
@@ -409,6 +646,10 @@ fn is_auth_rejected(err: &ModelError) -> bool {
     matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 401"))
 }
 
+fn is_exchange_auth_rejected(err: &ModelError) -> bool {
+    matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 401") || msg.contains("HTTP 403"))
+}
+
 impl ModelExecutor for CopilotProvider {
     fn complete(
         &self,
@@ -418,17 +659,41 @@ impl ModelExecutor for CopilotProvider {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        let (bearer, base) = self.resolve_session(false)?;
-        match self.dispatch(request, cancel, &bearer, &base) {
-            Ok(stream) => Ok(stream),
-            Err(err)
-                if matches!(self.config.auth, CopilotAuth::GitHubToken { .. })
-                    && is_auth_rejected(&err) =>
-            {
-                let (fresh_bearer, fresh_base) = self.resolve_session(true)?;
-                self.dispatch(request, cancel, &fresh_bearer, &fresh_base)
+        match self.resolve_session_internal(false)? {
+            ResolvedSession::Direct { bearer, base_url } => {
+                self.dispatch(request, cancel, &bearer, &base_url)
             }
-            Err(err) => Err(err),
+            ResolvedSession::Exchanged { bearer, base_url } => {
+                match self.dispatch(request, cancel, &bearer, &base_url) {
+                    Ok(stream) => Ok(stream),
+                    Err(err) if is_auth_rejected(&err) => {
+                        match self.resolve_session_internal(true)? {
+                            ResolvedSession::Direct {
+                                bearer: fb,
+                                base_url: fu,
+                            }
+                            | ResolvedSession::Exchanged {
+                                bearer: fb,
+                                base_url: fu,
+                            } => self.dispatch(request, cancel, &fb, &fu),
+                            ResolvedSession::DirectFallback {
+                                bearer: fb,
+                                base_url: fu,
+                            } => {
+                                let stream = self.dispatch(request, cancel, &fb, &fu)?;
+                                self.cache_direct(&fb, &fu);
+                                Ok(stream)
+                            }
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            ResolvedSession::DirectFallback { bearer, base_url } => {
+                let stream = self.dispatch(request, cancel, &bearer, &base_url)?;
+                self.cache_direct(&bearer, &base_url);
+                Ok(stream)
+            }
         }
     }
 }
