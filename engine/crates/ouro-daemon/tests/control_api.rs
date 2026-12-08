@@ -1148,6 +1148,14 @@ fn spawn_delayed_http_server(
     (format!("http://{addr}"), handle)
 }
 
+fn is_timeout_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("os error 10060")
+        || lower.contains("did not properly respond after a period of time")
+}
+
 #[test]
 fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     use ouro_daemon::ControlClient;
@@ -1172,12 +1180,12 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     // Snappy control/read endpoints respect the short read timeout.
     let health_err = client.health().unwrap_err();
     assert!(
-        health_err.to_lowercase().contains("timed out"),
+        is_timeout_error(&health_err),
         "expected read timeout for health(), got: {health_err}"
     );
     let status_err = client.status().unwrap_err();
     assert!(
-        status_err.to_lowercase().contains("timed out"),
+        is_timeout_error(&status_err),
         "expected read timeout for status(), got: {status_err}"
     );
 
@@ -1206,7 +1214,7 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
         .post_message("s1", &json!({"message": "exceeds turn timeout"}))
         .unwrap_err();
     assert!(
-        turn_err.to_lowercase().contains("timed out"),
+        is_timeout_error(&turn_err),
         "expected turn timeout for post_message(), got: {turn_err}"
     );
 
