@@ -1,0 +1,176 @@
+//! BlueBubbles iMessage sense (`sense-imessage`): thin REST + webhook transport adapter built
+//! strictly on `ouro-sense-sdk` and `ouro-chat-sense` with zero internal core imports.
+//!
+//! - Inbound webhooks verify a shared secret in constant time, ignore `isFromMe` echoes, map
+//!   tapbacks through `ouro-chat-sense::reaction`, preserve `threadOriginatorGuid` / `replyToGuid`
+//!   threading, stage attachments under a bounded directory, and report `(transport = "imessage",
+//!   sender_external_id)` as evidence only (never claiming trust or friend identity).
+//! - Outbound messages use `ouro-chat-sense` Markdown chunking, mobile formatting, throttled
+//!   streaming edits via BlueBubbles private-API edit, typing keepalives, tapback reactions, and
+//!   idempotency-key deduplication.
+
+pub mod api;
+pub mod event;
+pub mod outbound;
+pub mod server;
+pub mod webhook;
+
+use ouro_sense_sdk::telemetry::TelemetrySink;
+use ouro_sense_sdk::transport::Connector;
+use ouro_sense_sdk::{Capabilities, ClientConfig, SenseClient};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use api::{BlueBubblesApi, BlueBubblesConfig};
+pub use outbound::{IMessageHandler, OutboundConfig, ShutdownSignal};
+pub use server::WebhookServer;
+pub use webhook::{InboundSink, Webhook, WebhookConfig};
+
+pub const SENSE_ID: &str = "imessage";
+pub const TRANSPORT: &str = "imessage";
+
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        threading: true,
+        typing: true,
+        reactions: true,
+        streaming_edits: true,
+        media_upload: false,
+        voice_realtime: false,
+        composed_ui: false,
+        actions: vec!["channel.react".into(), "channel.edit".into()],
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IMessageConfig {
+    pub listen: String,
+    pub server_url: String,
+    pub password: String,
+    pub webhook_secret: String,
+    pub staging_dir: PathBuf,
+    pub allow_loopback_http: bool,
+    pub max_attachment_bytes: u64,
+    pub outbound: OutboundConfig,
+}
+
+impl IMessageConfig {
+    pub fn new(
+        listen: &str,
+        server_url: &str,
+        password: &str,
+        webhook_secret: &str,
+        staging_dir: PathBuf,
+    ) -> Self {
+        Self {
+            listen: listen.into(),
+            server_url: server_url.into(),
+            password: password.into(),
+            webhook_secret: webhook_secret.into(),
+            staging_dir,
+            allow_loopback_http: false,
+            max_attachment_bytes: 10 * 1024 * 1024,
+            outbound: OutboundConfig::default(),
+        }
+    }
+}
+
+pub struct IMessageSense {
+    client: Arc<SenseClient>,
+    server: Option<WebhookServer>,
+    handler: Arc<IMessageHandler>,
+    shutdown: Arc<ShutdownSignal>,
+    upkeep: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IMessageSense {
+    pub fn start(
+        cfg: IMessageConfig,
+        sense_token: &str,
+        host: Arc<dyn Connector>,
+        telemetry: Arc<dyn TelemetrySink>,
+    ) -> std::io::Result<IMessageSense> {
+        let api = Arc::new(
+            BlueBubblesApi::new(BlueBubblesConfig {
+                base_url: cfg.server_url.clone(),
+                password: cfg.password.clone(),
+                allow_loopback_http: cfg.allow_loopback_http,
+                timeout: Duration::from_secs(15),
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        );
+        let shutdown = Arc::new(ShutdownSignal::default());
+        let handler = Arc::new(IMessageHandler::new(
+            Arc::clone(&api),
+            cfg.outbound.clone(),
+            Arc::clone(&telemetry),
+            Arc::clone(&shutdown),
+        ));
+        let client = Arc::new(SenseClient::start(
+            ClientConfig::new(SENSE_ID, sense_token, capabilities()),
+            host,
+            Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
+            Arc::clone(&telemetry),
+        ));
+        let webhook = Arc::new(Webhook::new(
+            WebhookConfig {
+                secret: cfg.webhook_secret.clone(),
+                staging_dir: cfg.staging_dir.clone(),
+                max_attachment_bytes: cfg.max_attachment_bytes,
+            },
+            api,
+            Arc::clone(&handler),
+            Arc::clone(&client) as Arc<dyn InboundSink>,
+            telemetry,
+        ));
+        let server = WebhookServer::start(&cfg.listen, webhook)?;
+        let upkeep = {
+            let handler = Arc::clone(&handler);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.wait(Duration::from_millis(500)) {
+                    handler.tick(ouro_sense_sdk::now_ms());
+                }
+            })
+        };
+        Ok(IMessageSense {
+            client,
+            server: Some(server),
+            handler,
+            shutdown,
+            upkeep: Some(upkeep),
+        })
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().map(WebhookServer::local_addr)
+    }
+
+    pub fn client(&self) -> &SenseClient {
+        &self.client
+    }
+
+    pub fn handler(&self) -> &IMessageHandler {
+        &self.handler
+    }
+
+    pub fn wait_for_shutdown(&self) {
+        while !self.shutdown.wait(Duration::from_secs(1)) {}
+    }
+
+    pub fn stop(mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+        self.handler.flush_all();
+        self.shutdown.trigger();
+        if let Some(t) = self.upkeep.take() {
+            let _ = t.join();
+        }
+        if let Ok(client) = Arc::try_unwrap(self.client) {
+            client.shutdown();
+        }
+    }
+}

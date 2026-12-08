@@ -1,0 +1,503 @@
+//! Outbound handler: maps Sense Protocol frames onto BlueBubbles REST calls using
+//! `ouro-chat-sense` chunking, mobile formatting, reply targeting, throttled streaming edits,
+//! typing keepalives, and tapback reactions.
+
+use crate::api::{BlueBubblesApi, canonical_to_tapback};
+use ouro_chat_sense::chunk::chunk_markdown;
+use ouro_chat_sense::format::mobile_format;
+use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
+use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
+use ouro_chat_sense::typing::TypingKeepalive;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::{
+    ActionName, ActionRequest, ActionResult, DeliveryReceipt, OutboundKind, OutboundParams,
+    ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, code, now_ms,
+};
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundConfig {
+    pub max_chars: usize,
+    pub throttle: StreamThrottle,
+    pub typing_refresh_ms: u64,
+    pub typing_max_ms: u64,
+}
+
+impl Default for OutboundConfig {
+    fn default() -> Self {
+        Self {
+            max_chars: 2_000,
+            throttle: StreamThrottle::default(),
+            typing_refresh_ms: 4_000,
+            typing_max_ms: 120_000,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ShutdownSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ShutdownSignal {
+    pub fn trigger(&self) {
+        *lock(&self.done) = true;
+        self.cv.notify_all();
+    }
+
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let guard = lock(&self.done);
+        match self.cv.wait_timeout_while(guard, timeout, |d| !*d) {
+            Ok((g, _)) => *g,
+            Err(e) => *e.into_inner().0,
+        }
+    }
+}
+
+struct BoundedMap<T> {
+    cap: usize,
+    order: VecDeque<String>,
+    items: HashMap<String, T>,
+}
+
+impl<T> BoundedMap<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            items: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, k: &str, v: T) {
+        if self.items.insert(k.to_string(), v).is_none() {
+            self.order.push_back(k.to_string());
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.items.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<&T> {
+        self.items.get(k)
+    }
+}
+
+struct Stream {
+    chat_guid: String,
+    reply_to: Option<String>,
+    message_guid: String,
+    session: StreamSession,
+    on_screen: String,
+    latest: String,
+    extra_sent: usize,
+    settled: bool,
+    touched_ms: u64,
+}
+
+struct Typing {
+    keep: TypingKeepalive,
+    started_ms: u64,
+}
+
+pub struct IMessageHandler {
+    api: Arc<BlueBubblesApi>,
+    cfg: OutboundConfig,
+    telemetry: Arc<dyn TelemetrySink>,
+    shutdown: Arc<ShutdownSignal>,
+    paused: AtomicBool,
+    replies: Mutex<ReplyMap>,
+    receipts: Mutex<BoundedMap<DeliveryReceipt>>,
+    streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
+    typing: Mutex<HashMap<String, Typing>>,
+}
+
+impl IMessageHandler {
+    pub fn new(
+        api: Arc<BlueBubblesApi>,
+        cfg: OutboundConfig,
+        telemetry: Arc<dyn TelemetrySink>,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Self {
+        Self {
+            api,
+            cfg,
+            telemetry,
+            shutdown,
+            paused: AtomicBool::new(false),
+            replies: Mutex::new(ReplyMap::new(4096)),
+            receipts: Mutex::new(BoundedMap::new(4096)),
+            streams: Mutex::new(HashMap::new()),
+            typing: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn observe_inbound(&self, chat_guid: &str, thread_id: Option<&str>, message_guid: &str) {
+        lock(&self.replies).observe(
+            ThreadKey {
+                conversation_id: chat_guid.into(),
+                thread_id: thread_id.map(str::to_string),
+            },
+            message_guid,
+        );
+    }
+
+    fn reply_to(&self, chat_guid: &str, thread_id: Option<&str>) -> Option<String> {
+        lock(&self.replies)
+            .target(
+                &ThreadKey {
+                    conversation_id: chat_guid.into(),
+                    thread_id: thread_id.map(str::to_string),
+                },
+                true,
+            )
+            .reply_to
+            .or_else(|| thread_id.map(str::to_string))
+    }
+
+    fn render(&self, text: &str) -> Vec<String> {
+        chunk_markdown(&mobile_format(text), self.cfg.max_chars)
+    }
+
+    fn emit(&self, name: &str, level: Level, detail: &str) {
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_imessage", name, level, now_ms()).attr("detail", detail),
+        );
+    }
+
+    fn record_receipt(&self, key: &str, guid: &str) -> DeliveryReceipt {
+        let r = DeliveryReceipt {
+            external_message_id: guid.into(),
+            delivered_at: now_ms(),
+        };
+        lock(&self.receipts).insert(key, r.clone());
+        r
+    }
+
+    fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut text = p.text.clone();
+        if let Some(ui) = &p.composed_ui {
+            text = format_composed_ui(ui);
+        }
+        let parts = self.render(&text);
+        if parts.iter().all(|s| s.trim().is_empty()) {
+            return Err(RpcError::new(code::TERMINAL, "message has no text"));
+        }
+        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let mut first_guid = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
+            let guid = self.api.send_text(
+                &p.conversation_id,
+                part,
+                if idx == 0 { reply_to.as_deref() } else { None },
+                &temp_guid,
+            )?;
+            if idx == 0 {
+                first_guid = guid;
+            }
+        }
+        Ok(self.record_receipt(&p.idempotency_key, &first_guid))
+    }
+
+    fn stream_start(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let sid = p
+            .stream_id
+            .clone()
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_start needs stream_id"))?;
+        if let Some(existing) = lock(&self.streams).get(&sid).cloned() {
+            let guid = lock(&existing).message_guid.clone();
+            return Ok(self.record_receipt(&p.idempotency_key, &guid));
+        }
+        let now = now_ms();
+        let mut session = StreamSession::new(self.cfg.throttle.clone(), now);
+        let shown = session.update(&p.text, now);
+        let first = shown
+            .as_deref()
+            .map(|t| self.render(t).swap_remove(0))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "\u{2026}".into());
+        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let temp_guid = format!("ouro:stream:{sid}");
+        let guid =
+            self.api
+                .send_text(&p.conversation_id, &first, reply_to.as_deref(), &temp_guid)?;
+        let stream = Stream {
+            chat_guid: p.conversation_id.clone(),
+            reply_to,
+            message_guid: guid.clone(),
+            session,
+            on_screen: first,
+            latest: p.text.clone(),
+            extra_sent: 0,
+            settled: false,
+            touched_ms: now,
+        };
+        lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
+        Ok(self.record_receipt(&p.idempotency_key, &guid))
+    }
+
+    fn stream_update(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let sid = p
+            .stream_id
+            .as_deref()
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_update needs stream_id"))?;
+        let stream = lock(&self.streams)
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "unknown stream"))?;
+        let mut s = lock(&stream);
+        let now = now_ms();
+        s.touched_ms = now;
+        s.latest = p.text.clone();
+        if let Some(text) = s.session.update(&p.text, now) {
+            let first = self.render(&text).swap_remove(0);
+            if !first.trim().is_empty() && first != s.on_screen {
+                self.api.edit_message(&s.message_guid, &first)?;
+                s.on_screen = first;
+            }
+        }
+        let guid = s.message_guid.clone();
+        drop(s);
+        Ok(self.record_receipt(&p.idempotency_key, &guid))
+    }
+
+    fn stream_final(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let Some(sid) = p.stream_id.as_deref() else {
+            return self.send_message(p);
+        };
+        let Some(stream) = lock(&self.streams).get(sid).cloned() else {
+            return self.send_message(p);
+        };
+        let mut s = lock(&stream);
+        s.touched_ms = now_ms();
+        s.latest = p.text.clone();
+        let _ = s.session.finalize(&p.text);
+        self.reconcile(&mut s)?;
+        s.settled = true;
+        let guid = s.message_guid.clone();
+        drop(s);
+        lock(&self.streams).remove(sid);
+        Ok(self.record_receipt(&p.idempotency_key, &guid))
+    }
+
+    fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let parts = self.render(&s.latest);
+        let Some(first) = parts.first() else {
+            return Ok(());
+        };
+        if !first.trim().is_empty() && *first != s.on_screen {
+            self.api.edit_message(&s.message_guid, first)?;
+            s.on_screen = first.clone();
+        }
+        while s.extra_sent + 1 < parts.len() {
+            let idx = s.extra_sent + 1;
+            let temp = format!("ouro:overflow:{}:{idx}", s.message_guid);
+            let _ = self
+                .api
+                .send_text(&s.chat_guid, &parts[idx], s.reply_to.as_deref(), &temp)?;
+            s.extra_sent += 1;
+        }
+        Ok(())
+    }
+
+    pub fn tick(&self, now: u64) {
+        let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (sid, stream) in streams {
+            let mut s = lock(&stream);
+            if !s.session.is_finalized() {
+                let _ = s.session.flush_stalled(now);
+            }
+            if s.session.is_finalized() && !s.settled {
+                match self.reconcile(&mut s) {
+                    Ok(()) => s.settled = true,
+                    Err(e) => self.emit("stream_flush_failed", Level::Warn, &e.message),
+                }
+            }
+            if s.settled && now.saturating_sub(s.touched_ms) > 600_000 {
+                lock(&self.streams).remove(&sid);
+            }
+        }
+        let mut typing = lock(&self.typing);
+        typing.retain(|_, t| now.saturating_sub(t.started_ms) <= self.cfg.typing_max_ms);
+        let due: Vec<String> = typing
+            .iter_mut()
+            .filter_map(|(chat, t)| t.keep.tick(now).then(|| chat.clone()))
+            .collect();
+        drop(typing);
+        for chat in due {
+            let _ = self.api.set_typing(&chat, true);
+        }
+    }
+
+    pub fn flush_all(&self) {
+        let streams: Vec<Arc<Mutex<Stream>>> = lock(&self.streams).values().cloned().collect();
+        for stream in streams {
+            let mut s = lock(&stream);
+            let latest = s.latest.clone();
+            let _ = s.session.finalize(&latest);
+            if !s.settled && self.reconcile(&mut s).is_ok() {
+                s.settled = true;
+            }
+        }
+    }
+}
+
+impl SenseHandler for IMessageHandler {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
+            return Ok(r);
+        }
+        let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
+        if opens_new && self.paused.load(Ordering::SeqCst) {
+            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+        }
+        match p.kind {
+            OutboundKind::Message => self.send_message(&p),
+            OutboundKind::StreamStart => self.stream_start(&p),
+            OutboundKind::StreamUpdate => self.stream_update(&p),
+            OutboundKind::StreamFinal => self.stream_final(&p),
+        }
+    }
+
+    fn typing(&self, p: TypingParams) {
+        match p.state {
+            TypingState::Start => {
+                if self.paused.load(Ordering::SeqCst) {
+                    return;
+                }
+                let now = now_ms();
+                let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
+                keep.tick(now);
+                lock(&self.typing).insert(
+                    p.conversation_id.clone(),
+                    Typing {
+                        keep,
+                        started_ms: now,
+                    },
+                );
+                let _ = self.api.set_typing(&p.conversation_id, true);
+            }
+            TypingState::Stop => {
+                if let Some(mut t) = lock(&self.typing).remove(&p.conversation_id) {
+                    t.keep.stop();
+                }
+                let _ = self.api.set_typing(&p.conversation_id, false);
+            }
+        }
+    }
+
+    fn reaction(&self, p: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
+            return Ok(r);
+        }
+        let tapback = canonical_to_tapback(&p.name).ok_or_else(|| {
+            RpcError::new(
+                code::UNSUPPORTED,
+                format!("unsupported iMessage tapback `{}`", p.name),
+            )
+        })?;
+        let guid = self
+            .api
+            .react(&p.conversation_id, &p.target_external_id, tapback)?;
+        Ok(self.record_receipt(&p.idempotency_key, &guid))
+    }
+
+    fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+        match req.action {
+            ActionName::ChannelReact => {
+                let Some(chat) = req.args.get("conversation_id").and_then(|v| v.as_str()) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing conversation_id"),
+                    );
+                };
+                let Some(target) = req.args.get("target_external_id").and_then(|v| v.as_str())
+                else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing target_external_id"),
+                    );
+                };
+                let Some(name) = req.args.get("name").and_then(|v| v.as_str()) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing name"),
+                    );
+                };
+                let Some(tapback) = canonical_to_tapback(name) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::UNSUPPORTED, "unsupported tapback"),
+                    );
+                };
+                match self.api.react(chat, target, tapback) {
+                    Ok(guid) => ActionResult::ok(&req.request_id, json!({"message_guid": guid})),
+                    Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
+            ActionName::ChannelEdit => {
+                let Some(guid) = req.args.get("message_id").and_then(|v| v.as_str()) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing message_id"),
+                    );
+                };
+                let Some(text) = req.args.get("text").and_then(|v| v.as_str()) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing text"),
+                    );
+                };
+                match self.api.edit_message(guid, text) {
+                    Ok(()) => ActionResult::ok(&req.request_id, json!({"edited": true})),
+                    Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
+            _ => ActionResult::error(
+                &req.request_id,
+                RpcError::new(code::UNSUPPORTED, "action not supported by sense-imessage"),
+            ),
+        }
+    }
+
+    fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            lock(&self.typing).clear();
+        }
+    }
+
+    fn shutdown(&self, _reason: &str) {
+        self.flush_all();
+        self.shutdown.trigger();
+    }
+}
+
+fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
+    let mut lines = vec![format!("**{}**", ui.title)];
+    if !ui.body.trim().is_empty() {
+        lines.push(ui.body.clone());
+    }
+    for f in &ui.facts {
+        lines.push(format!("- {}: {}", f.label, f.value));
+    }
+    for (i, a) in ui.actions.iter().enumerate() {
+        lines.push(format!("{}. {}", i + 1, a.label));
+    }
+    lines.join("\n")
+}

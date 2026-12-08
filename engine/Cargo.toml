@@ -12,9 +12,15 @@ members = [
     "crates/ouro-cli",
     "crates/ouro-sense-sdk",
     "crates/ouro-chat-sense",
+    "crates/ouro-voice-sense",
     "crates/ouro-sense-host",
     "senses/sense-ahp",
     "senses/sense-teams",
+    "senses/sense-imessage",
+    "senses/sense-telegram",
+    "senses/sense-mail",
+    "senses/sense-voice",
+    "senses/sense-a2a",
 ]
 
 [workspace.package]
@@ -44,6 +50,7 @@ ouro-mcp = { path = "crates/ouro-mcp" }
 ouro-daemon = { path = "crates/ouro-daemon" }
 ouro-sense-sdk = { path = "crates/ouro-sense-sdk" }
 ouro-chat-sense = { path = "crates/ouro-chat-sense" }
+ouro-voice-sense = { path = "crates/ouro-voice-sense" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
