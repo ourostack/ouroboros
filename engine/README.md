@@ -1,0 +1,128 @@
+# Ouroboros v2 Rust Engine (`engine/`)
+
+`engine/` is the clean-sheet, 22-crate Rust Cargo workspace implementing the Ouroboros v2 personal and coding agent harness (`ouro-v2`). It coexists on `main` alongside the shipping TypeScript v1 runtime (`src/`) while maintaining 100% `.ouro` bundle compatibility and an idempotent, reversible cutover path.
+
+- **Architecture RFC:** [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../docs/rfc/0001-ouroboros-v2-rust-engine.md)
+- **v1 → v2 Cutover Runbook:** [`docs/migrations/v1-to-v2-cutover.md`](../docs/migrations/v1-to-v2-cutover.md)
+- **Native Ouro HX Companions:** [macOS SwiftUI](apps/apple/README.md) · [Windows WinUI 3](apps/windows/README.md)
+- **Pinned Agent Plugins 1.0:** [`plugins/`](../plugins/README.md) · [`plugins/marketplace.json`](../plugins/marketplace.json)
+
+> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub prereleases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
+
+## Verified Resource Budgets & Engineering Bar
+
+Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, `panic = "abort"`, Rust `1.100.1`, edition `2024`) and enforced continuously in CI:
+
+| Metric | Measured on `main` | RFC 0001 Target / Gate | How it is verified |
+|---|---|---|---|
+| **Wired idle daemon RSS** (`ouro-daemon` + `ArcStore` + `ouro-sense-host` + 3 connected senses + 1 bundle) | **9.9 MB** | `<= 35 MB` | `cargo run --release --locked -p ouro-eval -- bench` |
+| **Cold startup latency (p95)** | **15.5 ms** | `<= 150 ms` daemon / `<= 25 ms` CLI | `ouro-eval bench --iterations 7 --settle-ms 500` |
+| **Stripped `ouro-v2` release binary** | **8.9 MB** | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
+| **Distroless OCI container** (`Dockerfile.v2`, `nonroot`, zero exposed ports) | **13.4 MB** | Minimal non-root image | `docker build -f engine/Dockerfile.v2 engine` |
+| **Deterministic fault injection (`ouro-sim`)** | **400 seeds × 6 scenarios = 2,400 runs** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
+| **Workspace safety & DAG** | **22 acyclic crates** | `unsafe_code = "forbid"`, 0 production `unwrap`/`expect`/`panic`, `crates.io` lockfile only | `python3 engine/tools/check-dag.py` + `cargo clippy -- -D warnings` |
+
+## Workspace Layout (22 Crates, Layers 0–5)
+
+Dependencies flow strictly downward and are enforced on every pull request by [`tools/check-dag.py`](tools/check-dag.py). Sense plugins speak **Sense Protocol v1** only and can never import `ouro-core`, `ouro-arc`, `ouro-mind`, `ouro-providers`, or `ouro-daemon`.
+
+### Core, Runtime & Verification Crates (`crates/`, 15 crates)
+
+| Layer | Crate | Responsibility |
+|---|---|---|
+| 0 | `ouro-core` | Canonical message IR (`CanonicalMessage`, typed `ContentBlock`, `Thinking`, `ToolReference`), Ouro AX descriptors, digest-bound approvals, secret redactor (17 token classes + live vault values), declarative turn hooks, deterministic `Clock`/`Rng` traits, `ModelExecutor`/`ToolExecutor`/`SubagentSpawner` traits |
+| 0 | `ouro-sandbox` | Fail-closed native OS process confinement (macOS Seatbelt, Linux Landlock + seccomp-bpf, Windows Restricted Token/Job Object/AppContainer + Firewall), optional verified OCI container fallback, live host capability probes |
+| 1 | `ouro-arc` | Bundled SQLite WAL store (`state/ouro.db`), generation-checked CAS continuity records, inbound/turn/side-effect journals, approval ledger, notice dedup/rate limits, persistent background jobs, idempotent v1 `arc/` importer + rollback, deterministic git-synced `arc/` snapshots |
+| 1 | `ouro-mind` | `.ouro` bundle manifest validation, `psyche/` prompt assembly with explicit cache breakpoints, `desk/_record/` diary & notes, mandatory `beforeTrim` memory flush + LLM summarizing compaction with mechanical non-LLM outage fallback |
+| 1 | `ouro-providers` | Provider-native streaming adapters (Anthropic, GitHub Copilot, OpenAI/Codex, Azure, MiniMax, generic OpenAI-compatible), dynamic `/models` discovery, adaptive thinking replay, `defer_loading`, `AccountPool`, opt-in `providerFallback` |
+| 2 | `ouro-mcp` | MCP `2025-11-25` client & server (`stdio`, Streamable HTTP + SSE, `ui://` MCP App Views, OAuth 2.1 PKCE, vault secret injection), ACP server (`acp-serve`), Desk MCP lifecycle |
+| 2 | `ouro-tools` | Sandboxed shell & restart-surviving background jobs, path-contained filesystem tools, sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
+| 3 | `ouro-sense-sdk` | Sense Protocol v1 client transport (Unix socket, Windows named pipe, stdio), authenticated handshake, replay protection, heartbeats, backpressure, authorize-before-execute gate |
+| 3 | `ouro-chat-sense` | Shared DRY chat adapter primitives (threading, typing keepalives, Markdown-safe chunking, reactions, throttled streaming edits with guaranteed finalization) |
+| 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (calibrated `response.cancel` barge-in, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, SSRF-safe audio fetch, path-confined authenticated media serving, post-call summaries) |
+| 3 | `ouro-sense-host` | Universal turn invariants across all senses: single unified turn pipeline, per-conversation locks, durable inbound/turn/side-effect journals, deterministic outbound notice router + non-LLM `/pause`, host-owned trust ceilings (`min(friend_trust, transport_ceiling)`), mobile-safe media pipeline, Composed UI fallback |
+| 4 | `ouro-daemon` | Single long-lived daemon wiring bundle, mind, arc, sandboxed tools, sub-agents, senses, MCP/ACP, OS keychain/vault credentials, debounced git-sync snapshots, and the bearer-authenticated loopback HTTP + `WS /v1/events` Control API (`127.0.0.1`) |
+| 4 | `ouro-cli` | Thin Ouro AX-conformant `ouro-v2` CLI (`ax: "outcome/1"` `--json` envelopes, concrete error cards, deterministic exit codes `0`/`1`/`2`/`3`) |
+| 5 | `ouro-sim` | Seeded deterministic fault-injection simulator (6 real-crate scenarios: SQLite WAL/snapshot crash recovery, side-effect `attempted`/reconcile crash, 100% provider 429 outage + `/pause` + mechanical compaction, 1,000-notice storm, adversarial plugin spoofing, concurrent turn locks & sub-agent budgets) |
+| 5 | `ouro-eval` | Clean synthetic `.ouro` bundle fixtures, 5 behavioral cutover evals, counts-only telemetry healing, and controlled-runner resource budget benchmarks (`ouro-eval bench`) |
+
+### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
+
+| Plugin | Transport | Highlights |
+|---|---|---|
+| `sense-ahp` | Agent Host Protocol `1.0.0` (loopback `ws://`) | Persistent `"Ouroboros"` peer session + task sessions, `dispatchAction` turns, `_meta["copilot.modelText"]` peer envelopes, `activeClient.tools` outbound calls, streaming replies, digest-bound `chat/inputRequested` |
+| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
+| `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
+| `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits |
+| `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
+| `sense-voice` | Twilio Media Streams & OpenAI Realtime SIP | Typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
+| `sense-a2a` | Signed Ed25519 / X25519 A2A + `friends-relay` | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, OS keychain/vault key custody |
+
+## Quickstart (`ouro-v2`)
+
+### Build from source
+
+Requires the repo-pinned Rust toolchain (`1.100.1`, auto-selected by [`rust-toolchain.toml`](rust-toolchain.toml)):
+
+```bash
+cd engine
+cargo build --release --locked --bin ouro-v2
+./target/release/ouro-v2 --version
+./target/release/ouro-v2 help --json
+```
+
+### Everyday `ouro-v2` commands
+
+```bash
+ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --export --json
+ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check --json
+ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
+ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
+ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 mcp-serve --agent <agent> --synthetic
+ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro --synthetic
+ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
+```
+
+### Run via distroless container
+
+```bash
+docker build -f engine/Dockerfile.v2 -t ouro-v2:local engine
+docker run --rm ouro-v2:local --version
+docker run --rm ouro-v2:local help --json
+```
+
+## Native Ouro HX Companion Apps
+
+Both native desktop companions share one action declaration ([`actions/ouro-v2.actions.mts`](actions/ouro-v2.actions.mts)) and connect exclusively to `ouro-daemon`'s bearer-authenticated loopback Control API (`127.0.0.1`, `/v1/*` + `WS /v1/events`, Composed UI catalog `ouroboros.companion/1`):
+
+- **Apple (macOS 15+, SwiftUI, Keychain bearer storage):** [`apps/apple/README.md`](apps/apple/README.md)
+- **Windows (Windows 11, WinUI 3 + portable .NET 8 Core, Credential Locker bearer storage):** [`apps/windows/README.md`](apps/windows/README.md)
+
+## Verification & Release Packaging
+
+```bash
+# Acyclic layer & public crates.io lockfile checks
+python3 engine/tools/check-dag.py
+
+# Format, lint (zero warnings, zero production unwrap/expect/panic), and full workspace tests
+cd engine
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# Deterministic fault-injection simulator (16 seeds default; 400 seeds / 2,400 runs full matrix)
+OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked
+# Replay any single seed deterministically:
+OURO_SIM_SEED=42 cargo test -p ouro-sim --locked -- --nocapture
+
+# Behavioral cutover evals and resource budget report
+cargo run --release --locked -p ouro-eval -- run --json
+cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 500
+```
+
+Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published on `v2-*` tags with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
