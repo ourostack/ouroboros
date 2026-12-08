@@ -1,3 +1,4 @@
+import Foundation
 import Observation
 
 public enum OuroConsent: Equatable, Sendable {
@@ -117,7 +118,7 @@ public final class OuroCompanionState {
     }
 
     public func setSensePaused(_ sense: OuroSense, paused: Bool) async throws {
-        try await client.invokeAction(name: OuroActionCatalog.setSensePaused.id, input: SensePauseInput(senseId: sense.id, paused: paused))
+        _ = try await client.invokeAction(name: OuroActionCatalog.setSensePaused.id, input: SensePauseInput(senseId: sense.id, paused: paused))
         guard let index = senses.firstIndex(where: { $0.id == sense.id }) else { return }
         senses[index].paused = paused
         errorMessage = nil

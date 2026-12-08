@@ -13,6 +13,7 @@ public sealed class OuroCompanionViewModel(OuroDaemonClient client) : INotifyPro
     private IReadOnlyList<OuroObligation> obligations = [];
     private IReadOnlyList<OuroSense> senses = [];
     private IReadOnlyList<OuroApproval> approvals = [];
+    private string? selectedConversationId;
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public string? Error { get => error; private set => Set(ref error, value); }
@@ -23,6 +24,15 @@ public sealed class OuroCompanionViewModel(OuroDaemonClient client) : INotifyPro
     public IReadOnlyList<OuroObligation> Obligations { get => obligations; private set => Set(ref obligations, value); }
     public IReadOnlyList<OuroSense> Senses { get => senses; private set => Set(ref senses, value); }
     public IReadOnlyList<OuroApproval> Approvals { get => approvals; private set => Set(ref approvals, value); }
+    public string? SelectedConversationId
+    {
+        get => selectedConversationId;
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value) || Conversations.Any(item => item.Id == value))
+                Set(ref selectedConversationId, value);
+        }
+    }
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
@@ -43,6 +53,8 @@ public sealed class OuroCompanionViewModel(OuroDaemonClient client) : INotifyPro
             Obligations = await obligationsTask.ConfigureAwait(false);
             Senses = await sensesTask.ConfigureAwait(false);
             Approvals = await approvalsTask.ConfigureAwait(false);
+            if (SelectedConversationId is null || !Conversations.Any(item => item.Id == SelectedConversationId))
+                SelectedConversationId = Conversations.FirstOrDefault()?.Id;
         }
         catch (Exception exception) when (exception is HttpRequestException or InvalidDataException or OperationCanceledException)
         {
