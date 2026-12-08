@@ -16,8 +16,7 @@ use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::providers::LaneExecutor;
 use crate::tools::{
-    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, DaemonTools,
-    build_base_tools,
+    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, build_base_tools,
 };
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, ImportReceipt,
@@ -64,6 +63,7 @@ pub use sense_bridge::{
     DaemonTurnRunner, build_sense_host, host_config_from_daemon, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
+pub use tools::DaemonTools;
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
