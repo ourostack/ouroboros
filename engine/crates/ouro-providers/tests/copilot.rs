@@ -47,6 +47,7 @@ fn routes_every_family_from_discovered_metadata() {
         ("gpt-5-codex", "/responses", "via responses"),
         ("claude-sonnet-4.5", "/v1/messages", "via messages"),
         ("gemini-2.5-pro", "/chat/completions", "via chat"),
+        ("gemini-4-neon", "/chat/completions", "via chat"),
         ("grok-code-fast-1", "/chat/completions", "via chat"),
         ("mai-code-2", "/chat/completions", "via chat"),
         ("auto", "/chat/completions", "via chat"),
@@ -390,5 +391,72 @@ fn github_token_exchange_retries_once_on_401() {
     assert_eq!(
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=fresh")
+    );
+}
+
+#[test]
+fn gemini_4_neon_routes_to_chat_completions_with_reasoning_and_static_fallback() {
+    // 1. Live /models discovery path: routes to /chat/completions and forwards reasoning_effort + vision.
+    let (t, _, p) = setup();
+    let info = p.route("gemini-4-neon");
+    assert_eq!(info.endpoint.value, EndpointFamily::ChatCompletions);
+    assert_eq!(info.endpoint.source, FieldSource::Discovered);
+    assert_eq!(info.context_window.value, 1_048_576);
+    assert_eq!(info.max_output_tokens.value, 65_536);
+    assert!(info.vision.value);
+    assert!(info.reasoning_effort.value);
+
+    let mut r = req("gemini-4-neon");
+    r.thinking = Some(ThinkingConfig {
+        adaptive: false,
+        budget_tokens: Some(32_768),
+    });
+    r.messages = vec![Message::user(vec![
+        ContentBlock::text("inspect"),
+        ContentBlock::Media {
+            handle: "data:image/png;base64,AAAA".into(),
+            mime_type: "image/png".into(),
+            alt_text: None,
+        },
+    ])];
+    let ev = events(&p, &r);
+    assert_eq!(text_of(&ev), "via chat");
+    let sent = t.last_request().unwrap();
+    assert!(sent.url.ends_with("/chat/completions"));
+    assert_eq!(sent.header("copilot-vision-request"), Some("true"));
+    assert_eq!(sent.body_json().unwrap()["model"], "gemini-4-neon");
+    assert_eq!(sent.body_json().unwrap()["reasoning_effort"], "high");
+
+    // 2. Static fallback path (e.g., /models unavailable): still resolves 1M context, 65536 max_output,
+    //    vision, reasoning_effort, and /chat/completions routing cleanly.
+    let t_down = Arc::new(FakeTransport::new());
+    t_down.route("/models", FakeResponse::new(503, "down"));
+    t_down.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let p_down = CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t_down.clone(),
+        Arc::new(ManualClock::new(0)),
+    );
+    let fallback_info = p_down.route("gemini-4-neon");
+    assert_eq!(
+        fallback_info.endpoint.value,
+        EndpointFamily::ChatCompletions
+    );
+    assert_eq!(fallback_info.endpoint.source, FieldSource::StaticFallback);
+    assert_eq!(fallback_info.context_window.value, 1_048_576);
+    assert_eq!(fallback_info.max_output_tokens.value, 65_536);
+    assert!(fallback_info.vision.value);
+    assert!(fallback_info.reasoning_effort.value);
+
+    let mut r2 = req("gemini-4-neon");
+    r2.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    let ev2 = events(&p_down, &r2);
+    assert_eq!(text_of(&ev2), "via chat");
+    assert_eq!(
+        t_down.last_request().unwrap().body_json().unwrap()["reasoning_effort"],
+        "medium"
     );
 }
