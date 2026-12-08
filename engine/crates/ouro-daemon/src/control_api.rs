@@ -1325,29 +1325,68 @@ fn handle_websocket(
 
 // ---- Loopback ControlClient (used by ouro-cli & tests) --------------------------------------
 
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn build_control_agent(read_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONTROL_CONNECT_TIMEOUT)
+        .timeout_read(read_timeout)
+        .timeout_write(CONTROL_WRITE_TIMEOUT)
+        .build()
+}
+
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     base_url: String,
     token: String,
+    read_timeout: Duration,
+    turn_timeout: Duration,
     agent: ureq::Agent,
+    turn_agent: ureq::Agent,
 }
 
 impl ControlClient {
+    /// Default read timeout for snappy control/read requests (health, status, listings).
+    pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Default read timeout for long-running turn, message, approval, and action requests.
+    pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(10))
-            .build();
+        let read_timeout = Self::DEFAULT_READ_TIMEOUT;
+        let turn_timeout = Self::DEFAULT_TURN_TIMEOUT;
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
-            agent,
+            read_timeout,
+            turn_timeout,
+            agent: build_control_agent(read_timeout),
+            turn_agent: build_control_agent(turn_timeout),
         }
     }
 
     pub fn from_descriptor(desc: &DaemonDescriptor) -> Self {
         Self::new(desc.base_url(), desc.token.clone())
+    }
+
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self.agent = build_control_agent(timeout);
+        self
+    }
+
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
+        self.turn_agent = build_control_agent(timeout);
+        self
+    }
+
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    pub fn turn_timeout(&self) -> Duration {
+        self.turn_timeout
     }
 
     pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
@@ -1360,15 +1399,27 @@ impl ControlClient {
         parse_client_resp(resp)
     }
 
-    pub fn post(&self, path: &str, body: &Value) -> std::result::Result<(u16, Value), String> {
+    fn post_with_agent(
+        &self,
+        agent: &ureq::Agent,
+        path: &str,
+        body: &Value,
+    ) -> std::result::Result<(u16, Value), String> {
         let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .agent
+        let resp = agent
             .post(&url)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
         parse_client_resp(resp)
+    }
+
+    pub fn post(&self, path: &str, body: &Value) -> std::result::Result<(u16, Value), String> {
+        self.post_with_agent(&self.agent, path, body)
+    }
+
+    pub fn post_turn(&self, path: &str, body: &Value) -> std::result::Result<(u16, Value), String> {
+        self.post_with_agent(&self.turn_agent, path, body)
     }
 
     pub fn health(&self) -> std::result::Result<Value, String> {
@@ -1388,7 +1439,7 @@ impl ControlClient {
     }
 
     pub fn post_message(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(
+        expect_200(self.post_turn(
             &format!("/v1/conversations/{}/messages", percent_encode_segment(id)),
             body,
         ))
@@ -1418,14 +1469,14 @@ impl ControlClient {
     }
 
     pub fn decide_approval(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(
+        expect_200(self.post_turn(
             &format!("/v1/approvals/{}/decide", percent_encode_segment(id)),
             body,
         ))
     }
 
     pub fn action(&self, name: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(
+        expect_200(self.post_turn(
             &format!("/v1/actions/{}", percent_encode_segment(name)),
             body,
         ))
@@ -1436,7 +1487,7 @@ impl ControlClient {
     }
 
     pub fn shutdown(&self) -> std::result::Result<Value, String> {
-        self.action("shutdown", &json!({}))
+        expect_200(self.post("/v1/actions/shutdown", &json!({})))
     }
 }
 
