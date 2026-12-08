@@ -281,7 +281,6 @@ impl Host {
             limits: limits.clone(),
             paused,
         };
-        let _ = out.send(&Frame::ok(id, &result));
         let link = Arc::new(SenseLink::new(
             &hello.sense_id,
             hello.capabilities,
@@ -290,9 +289,24 @@ impl Host {
             out,
             closer,
         ));
-        if let Some(old) = lock(&self.inner.links).insert(hello.sense_id.clone(), Arc::clone(&link))
-        {
+        // Registered before the plugin can see the answer: a sense that has seen its handshake
+        // succeed is already addressable by `request_action`.
+        let mut replaced = None;
+        let answered = link.accept(&Frame::ok(id, &result), || {
+            replaced = lock(&self.inner.links).insert(hello.sense_id.clone(), Arc::clone(&link));
+        });
+        if let Some(old) = replaced {
             old.close();
+        }
+        if !answered {
+            let mut links = lock(&self.inner.links);
+            if links
+                .get(&hello.sense_id)
+                .is_some_and(|l| Arc::ptr_eq(l, &link))
+            {
+                links.remove(&hello.sense_id);
+            }
+            return;
         }
         self.emit(
             "connected",

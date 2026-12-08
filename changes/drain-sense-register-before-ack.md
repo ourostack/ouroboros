@@ -1,0 +1,1 @@
+- The v2 sense host now registers a plugin's connection before it answers the handshake, so a sense that has seen its handshake succeed can always be sent call-control actions. Before, a request sent right after a connect could be refused as "not connected". The handshake answer is still the first frame the plugin receives.
