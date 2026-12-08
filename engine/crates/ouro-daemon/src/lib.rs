@@ -195,7 +195,8 @@ pub struct Daemon {
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<MemorySink>,
-    sandbox: Arc<Sandbox>,
+    /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
+    sandbox: OnceLock<Arc<Sandbox>>,
     extensions: BundleExtensions,
     credentials: Arc<CredentialManager>,
     /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
@@ -267,14 +268,13 @@ impl Daemon {
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
         ));
-        let sandbox = Arc::new(Sandbox::detect());
         Ok(Self {
             bundle,
             workspace_root,
             clock,
             redactor,
             sink: Arc::new(MemorySink::default()),
-            sandbox,
+            sandbox: OnceLock::new(),
             extensions,
             credentials,
             custom_tools: None,
@@ -295,8 +295,8 @@ impl Daemon {
         self
     }
 
-    pub fn with_sandbox(mut self, sandbox: Arc<Sandbox>) -> Self {
-        self.sandbox = sandbox;
+    pub fn with_sandbox(self, sandbox: Arc<Sandbox>) -> Self {
+        let _ = self.sandbox.set(sandbox);
         self
     }
 
@@ -336,7 +336,7 @@ impl Daemon {
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
-        &self.sandbox
+        self.sandbox.get_or_init(|| Arc::new(Sandbox::detect()))
     }
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
@@ -370,7 +370,7 @@ impl Daemon {
             bundle_root: self.bundle.root(),
             workspace_root: &self.workspace_root,
             store: Arc::clone(&arc),
-            sandbox: Arc::clone(&self.sandbox),
+            sandbox: Arc::clone(self.sandbox()),
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
             on_arc_write: Some(on_write),
@@ -561,7 +561,8 @@ impl Daemon {
             "checks": checks,
             "diagnostics": diagnostics,
             "plugin_diagnostics": self.extensions.plugin_diagnostics,
-            "sandbox": self.sandbox.capabilities().to_json(),
+            "skill_notes": self.extensions.skill_notes,
+            "sandbox": self.sandbox().capabilities().to_json(),
             "summary": counts(diagnostics),
         })
     }
