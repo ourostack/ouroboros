@@ -1,0 +1,352 @@
+{
+  "schemaVersion": 1,
+  "plugin": "rsvp",
+  "contract": "rsvp/1",
+  "protocolVersion": "2025-11-25",
+  "deliveryState": "contract-and-migration-package",
+  "enforcement": {
+    "trustedAuthorityChannel": "Family-trusted session or scheduled RSVP habit running against verified `rsvp/config.json` (`rsvp-config/v1`) and vault item `runtime/config` (`rsvp.aisleplanner`).",
+    "noSendRefreshInvariant": "`rsvp_refresh` is strictly no-send in both shadow and live configurations; outbound delivery happens exclusively through `rsvp_send_update` after cutover checks prove no legacy sender remains active.",
+    "redactionInvariant": "Incident bundles and diagnostics never emit raw chat GUIDs, BlueBubbles server URLs, session cookies, or AislePlanner credentials."
+  },
+  "v1ToolMapping": {
+    "rsvp_summary": "rsvp_snapshot_read(mode='summary')",
+    "rsvp_query": "rsvp_snapshot_read(mode='query')",
+    "ouro rsvp doctor": "rsvp_doctor",
+    "ouro rsvp refresh --mode shadow --no-send": "rsvp_refresh",
+    "ouro rsvp incident": "rsvp_incident_bundle",
+    "ouro rsvp refresh --mode live": "rsvp_refresh + rsvp_send_update"
+  },
+  "tools": [
+    {
+      "id": "rsvp_snapshot_read",
+      "name": "rsvp_snapshot_read",
+      "label": "Read RSVP snapshot counts or guests",
+      "description": "Answer deterministic headcount summaries or guest-list queries from a verified native RSVP snapshot JSON file.",
+      "agent": "Read deterministic totals (`summary`) or list matching guests by status or name (`query`) from a native RSVP snapshot file. Read-only.",
+      "consent": "read",
+      "when": "Pick this to answer who is pending, attending, declined, or unknown, or to report headcounts and fetch provenance from a saved RSVP snapshot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "query"
+            ],
+            "description": "Use `summary` for headcounts and fetch provenance, or `query` to list matching guests."
+          },
+          "snapshot_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path to a native RSVP snapshot JSON file under `state/rsvp/`."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional guest-name or natural-language filter when `mode` is `query`."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "attending",
+              "declined",
+              "pending",
+              "unknown",
+              "all"
+            ],
+            "description": "Optional explicit RSVP status filter when `mode` is `query`."
+          }
+        },
+        "required": [
+          "mode",
+          "snapshot_path"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshotId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "snapshot-not-found",
+          "means": "The provided `snapshot_path` is empty or does not exist on disk.",
+          "fix": "Run `rsvp_doctor` to locate the latest valid snapshot path under `state/rsvp/` and retry."
+        },
+        {
+          "code": "snapshot-invalid",
+          "means": "The snapshot file is unreadable, invalid JSON, or failed integrity validation.",
+          "fix": "Do not report counts from this file; tell the person and run `rsvp_doctor`."
+        }
+      ]
+    },
+    {
+      "id": "rsvp_doctor",
+      "name": "rsvp_doctor",
+      "label": "Check RSVP readiness and cutover safety",
+      "description": "Validate `rsvp/config.json`, AislePlanner source and vault credentials, BlueBubbles route and attachment readiness, snapshot integrity, and legacy-sender cutover safety without sending any message.",
+      "agent": "Inspect all RSVP readiness checks and cutover safety invariants with zero outbound sends. Read-only.",
+      "consent": "read",
+      "when": "Pick this first whenever RSVP triage, snapshots, or scheduled habits look unhealthy or before attempting any live send.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "strict": {
+            "type": "boolean",
+            "description": "When true, fail on any warning or incomplete cutover proof."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "blocked"
+            ]
+          },
+          "checks": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "checks"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "config-missing",
+          "means": "No `rsvp/config.json` (`rsvp-config/v1`) exists in the bundle.",
+          "fix": "Create or import `rsvp/config.json` per `MIGRATION.md`, then run `rsvp_doctor` again."
+        }
+      ]
+    },
+    {
+      "id": "rsvp_refresh",
+      "name": "rsvp_refresh",
+      "label": "Refresh RSVP snapshot (no-send)",
+      "description": "Fetch the latest guest list from the configured AislePlanner source using vault credentials, persist a verified snapshot, and compute the diff against the previous baseline without sending any message.",
+      "agent": "Fetch a fresh RSVP snapshot and diff against the prior baseline; never sends outbound chat messages.",
+      "consent": "write",
+      "when": "Pick this on the scheduled RSVP habit or on demand to update local snapshot state and preview changes before any outbound update.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "baseline_snapshot_path": {
+            "type": "string",
+            "description": "Optional baseline snapshot path to diff against; defaults to the latest saved baseline."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshotPath": {
+            "type": "string"
+          },
+          "diffId": {
+            "type": "string"
+          },
+          "changedCount": {
+            "type": "integer"
+          },
+          "renderedDiff": {
+            "type": "string"
+          },
+          "sent": {
+            "const": false
+          }
+        },
+        "required": [
+          "snapshotPath",
+          "diffId",
+          "changedCount",
+          "sent"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "credentials-missing",
+          "means": "AislePlanner credentials at `runtime/config` (`rsvp.aisleplanner`) are absent or the vault is locked.",
+          "fix": "Ask the operator to unlock the agent vault or populate `rsvp.aisleplanner` credentials."
+        },
+        {
+          "code": "source-fetch-failed",
+          "means": "The upstream AislePlanner fetch failed; no partial snapshot replaced the previous baseline.",
+          "fix": "Run `rsvp_doctor` and retry once after upstream connectivity recovers."
+        }
+      ]
+    },
+    {
+      "id": "rsvp_incident_bundle",
+      "name": "rsvp_incident_bundle",
+      "label": "Create redacted RSVP incident bundle",
+      "description": "Write a redacted local diagnostic JSON artifact summarizing failing checks, latest snapshot metadata, and sanitized cutover status without sending messages.",
+      "agent": "Export a redacted local incident bundle for RSVP troubleshooting; strips raw chat GUIDs, server URLs, cookies, and secrets.",
+      "consent": "write",
+      "when": "Pick this when `rsvp_doctor` finds failures or a scheduled RSVP run behaved unexpectedly and you need a safe diagnostic artifact.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "output_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Destination file path for the redacted incident JSON artifact."
+          }
+        },
+        "required": [
+          "output_path"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "outputPath": {
+            "type": "string"
+          },
+          "redacted": {
+            "const": true
+          }
+        },
+        "required": [
+          "outputPath",
+          "redacted"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "write-failed",
+          "means": "The incident bundle could not be written to `output_path`.",
+          "fix": "Verify parent directory permissions and retry with a writable path inside `${PLUGIN_DATA}` or temp space."
+        }
+      ]
+    },
+    {
+      "id": "rsvp_send_update",
+      "name": "rsvp_send_update",
+      "label": "Send RSVP diff update to chat",
+      "description": "Deliver one rendered RSVP diff from `rsvp_refresh` to the configured chat route after verifying `mode: \"live\"`, idempotency key, and legacy-sender shutdown.",
+      "agent": "Send one verified RSVP update over the configured chat route; requires `mode: \"live\"`, clean cutover proof, and human confirmation unless covered by an approved live habit.",
+      "consent": "consequential",
+      "confirm": "Send RSVP update (<diff_id>) to the configured event chat? This delivers a live message to attendees or planners.",
+      "when": "Pick this after `rsvp_refresh` only when `mode` is `live`, cutover checks pass, and a human-visible update should be sent.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "diff_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact `diffId` returned by `rsvp_refresh`."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable idempotency key preventing duplicate delivery across retries."
+          }
+        },
+        "required": [
+          "diff_id",
+          "idempotency_key"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          },
+          "receiptId": {
+            "type": "string"
+          },
+          "deduplicated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "delivered"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "shadow-mode-active",
+          "means": "`rsvp/config.json` is in `shadow` mode, so outbound sends are blocked.",
+          "fix": "Keep running in shadow mode until the human completes live cutover review."
+        },
+        {
+          "code": "legacy-sender-active",
+          "means": "Cutover safety detected an active legacy RSVP sender or LaunchAgent, so sending was refused to avoid duplicates.",
+          "fix": "Shut down and disable the legacy sender, confirm with `rsvp_doctor(strict=true)`, then retry."
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "id": "rsvp_enable_live_cutover",
+      "label": "Switch RSVP config from shadow to live sending",
+      "description": "Flip `rsvp/config.json` from `shadow` to `live` outbound delivery mode.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't enable live RSVP chat sending on your own; only the event owner may promote shadow mode to live delivery after verifying the shadow diff and legacy-sender shutdown.",
+        "how": "The event owner reviews the shadow diff from `rsvp_refresh`, confirms `rsvp_doctor(strict=true)` reports the legacy sender inactive, and updates `rsvp/config.json` (`mode: \"live\"`) explicitly."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "rsvp_enable_live_cutover",
+          "problem": "You can't enable live RSVP chat sending on your own; only the event owner may promote shadow mode to live delivery after verifying the shadow diff and legacy-sender shutdown.",
+          "fix": null,
+          "message": "Refused (person-only): the event owner must promote RSVP from shadow to live mode explicitly."
+        }
+      }
+    }
+  ]
+}

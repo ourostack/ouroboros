@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ouroboros-agent",
+  "version": "2.0.0-alpha.1",
+  "description": "Consult or delegate work to an Ouroboros v2 agent persona from Copilot CLI, Claude Code, Codex, or ACP clients over MCP 2025-11-25.",
+  "author": {
+    "name": "ourostack",
+    "url": "https://github.com/ourostack/ouroboros"
+  },
+  "homepage": "https://ouroboros.bot/",
+  "repository": "https://github.com/ourostack/ouroboros",
+  "license": "MIT",
+  "keywords": [
+    "ouroboros",
+    "agent",
+    "mcp",
+    "acp",
+    "durable-memory",
+    "delegation"
+  ],
+  "extensions": {
+    "bot.ouro.plugin": {
+      "schemaVersion": 1,
+      "kind": "agent-persona-bridge",
+      "contract": "ouroboros-agent/1",
+      "toolContract": "./contracts/mcp-tools.json",
+      "readme": "./README.md",
+      "clients": [
+        "copilot-cli",
+        "claude-code",
+        "codex",
+        "acp"
+      ],
+      "protocols": [
+        "mcp-2025-11-25",
+        "acp"
+      ]
+    }
+  }
+}

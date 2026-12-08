@@ -1,0 +1,401 @@
+{
+  "schemaVersion": 1,
+  "plugin": "hackamore",
+  "contract": "computer-use/1",
+  "protocolVersion": "2025-11-25",
+  "deliveryState": "contract-and-migration-package",
+  "enforcement": {
+    "optionalPlugin": "Absence is a normal state on headless, Linux, Windows, or macOS hosts without computer use enabled.",
+    "idleGate": "Every interactive GUI action passes hackamore's idle gate (Mac unlocked, no human input for 90s by default); touching the Mac aborts with `person-active`.",
+    "protectedApps": "Password prompts, Keychain Access, Passwords, System Settings security panes, and owner-configured protected apps are refused before any input moves (`app-protected`).",
+    "secretCustody": "Passwords are never passed on the command line; `type_secret` reads Keychain items scoped by `secret_rules` over the accessibility layer only (never over KVM pixels).",
+    "hostConfirmation": "In Ouroboros v2 (`engine/crates/ouro-tools/src/hackamore.rs`), every tool served by the `hackamore` bridge is treated as consequential by default when active; see `MIGRATION.md` for the `extensions[\"bot.ouro.plugin\"].contract` vs legacy `ouro.contract` alignment note."
+  },
+  "upstreamActionMapping": {
+    "ls": "hackamore_screen_read",
+    "gate_check": "hackamore_gate_check",
+    "doctor": "hackamore_doctor",
+    "do": "hackamore_run(steps=[single])",
+    "batch": "hackamore_run(steps=[...])",
+    "journey": "hackamore_run(journey_file='...')",
+    "agent": "hackamore_agent",
+    "wire": "transport option (`via`) on read/run calls, not a standalone agent job"
+  },
+  "tools": [
+    {
+      "id": "hackamore_screen_read",
+      "name": "hackamore_screen_read",
+      "label": "Read macOS screen as state and actions",
+      "description": "Read the front macOS app (or a named app) through its accessibility tree or pixel layer as structured elements plus the narrowed actions valid on that screen right now.",
+      "agent": "Inspect the current macOS window state and the exact actions it accepts before touching any control. Read-only.",
+      "consent": "read",
+      "when": "Pick this first before interacting with any macOS app so you act on real element paths rather than guessing coordinates.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target macOS application name; defaults to the front app."
+          },
+          "layer": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "ax",
+              "pixels"
+            ],
+            "description": "Inspection layer: `auto` (default), `ax` (accessibility tree), or `pixels`."
+          },
+          "noMenus": {
+            "type": "boolean",
+            "description": "Omit menu-bar elements to keep the snapshot compact."
+          },
+          "diff": {
+            "type": "boolean",
+            "description": "Return only changes since the previous screen read."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "layer": {
+            "type": "string"
+          },
+          "app": {
+            "type": "string"
+          },
+          "elements": {
+            "type": "array"
+          },
+          "actions": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "layer",
+          "elements"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "permission-missing",
+          "means": "The Mac has not granted Accessibility permission to the Ouro Reins Agent.",
+          "fix": "Run `hackamore_doctor` to see the exact grant instruction for the person at the Mac."
+        },
+        {
+          "code": "app-protected",
+          "means": "The target app or frontmost dialog is protected (password prompt, Keychain Access, Passwords, or security pane).",
+          "fix": "Stop immediately; protected apps cannot be automated."
+        }
+      ]
+    },
+    {
+      "id": "hackamore_gate_check",
+      "name": "hackamore_gate_check",
+      "label": "Check macOS idle gate",
+      "description": "Check whether the Mac is unlocked and idle long enough for an agent to drive a foreground app safely.",
+      "agent": "Verify whether the screen gate is open (`open: true`) and why if shut (`person-active`, `screen-locked`). Read-only.",
+      "consent": "read",
+      "when": "Pick this before driving foreground macOS windows so you never interrupt an active human.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idle": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Required idle seconds with no human input (default: 90)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "open": {
+            "type": "boolean"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "open",
+          "why"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "screen-locked",
+          "means": "The Mac screen is currently locked.",
+          "fix": "Wait until the screen is unlocked or hand off to an owner-approved workflow."
+        }
+      ]
+    },
+    {
+      "id": "hackamore_doctor",
+      "name": "hackamore_doctor",
+      "label": "Check macOS hackamore readiness",
+      "description": "Report macOS host readiness: resident Ouro Reins Agent status, Accessibility grant, idle gate, config validity, and the single next step if something is missing.",
+      "agent": "Verify whether this Mac is ready for hackamore computer use and report any missing prerequisite. Read-only.",
+      "consent": "read",
+      "when": "Pick this when setting up hackamore on a Mac or diagnosing why `hackamore_screen_read` returned `permission-missing`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "nextStep": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "platform-unsupported",
+          "means": "This host is not macOS 14+.",
+          "fix": "Disable the optional `hackamore` plugin on non-macOS hosts."
+        }
+      ]
+    },
+    {
+      "id": "hackamore_run",
+      "name": "hackamore_run",
+      "label": "Run macOS GUI step(s) or recorded journey",
+      "description": "Execute one action, an ordered step sequence, or a recorded journey file on a macOS app under the idle gate and protected-app guard. Stops on the first refusal or unmet `until` condition (NOT atomic: reports completed steps and resulting screen state).",
+      "agent": "Drive a macOS app with one step, a multi-step list, or a recorded journey file after reading the screen with `hackamore_screen_read`. Non-atomic: stops at the first refusal or failure and reports completed steps plus the post-stop screen.",
+      "consent": "consequential",
+      "confirm": "Run macOS UI action(s) on `<app>`? This drives the desktop visibly and stops non-atomically if any step is refused or fails.",
+      "when": "Pick this after `hackamore_screen_read` when you need to click, set values, type text, press keys, invoke menus, or replay a recorded journey on macOS.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Default target macOS application name; defaults to the front app."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "input": {
+                  "type": "object"
+                },
+                "until": {
+                  "type": "object"
+                },
+                "app": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "additionalProperties": false
+            },
+            "description": "One or more ordered `{action, input?, until?, app?}` steps; mutually exclusive with `journey_file`."
+          },
+          "journey_file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path to a recorded journey JSON file to replay; mutually exclusive with `steps`."
+          },
+          "idle": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Required human idle seconds (default: 90)."
+          },
+          "record": {
+            "type": "string",
+            "description": "Optional path to record executed steps as a replayable journey."
+          },
+          "diff": {
+            "type": "boolean",
+            "description": "Return only screen changes after the last executed step."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "failed",
+              "refused"
+            ]
+          },
+          "completedSteps": {
+            "type": "integer"
+          },
+          "screen": {
+            "type": "object"
+          },
+          "refusalCode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "completedSteps"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "person-active",
+          "means": "A person used the Mac within the idle window or touched input during execution; execution stopped immediately.",
+          "fix": "Do not retry while the person is active; inspect `completedSteps` and wait until `hackamore_gate_check` reports `open: true`."
+        },
+        {
+          "code": "app-protected",
+          "means": "The target app or an alert on top is protected and refused automation.",
+          "fix": "Stop and ask the person to handle the protected dialog directly."
+        },
+        {
+          "code": "action-unavailable",
+          "means": "The requested element or action is no longer present on the current screen.",
+          "fix": "Inspect `completedSteps` and re-read the screen with `hackamore_screen_read` before deciding the next step."
+        }
+      ]
+    },
+    {
+      "id": "hackamore_agent",
+      "name": "hackamore_agent",
+      "label": "Manage resident Ouro Reins Agent",
+      "description": "Check status of, install, or build the signed resident Ouro Reins Agent LaunchAgent that holds macOS Accessibility permission across updates.",
+      "agent": "Inspect, install, or rebuild the resident Ouro Reins Agent on this Mac (without bypassing human Accessibility grant approval).",
+      "consent": "write",
+      "when": "Pick this when `hackamore_doctor` reports the resident Ouro Reins Agent is missing or stopped.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "install",
+              "build"
+            ],
+            "description": "Lifecycle operation on the resident agent."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Replace an existing resident installation when `action` is `install`."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "running": {
+            "type": "boolean"
+          },
+          "signed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "signature-invalid",
+          "means": "The release archive failed team signature or SHA-256 manifest verification.",
+          "fix": "Do not install unverified binaries; verify the pinned release tag and checksum first."
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "id": "hackamore_grant_accessibility",
+      "label": "Grant macOS Accessibility permission",
+      "description": "Approve macOS Accessibility TCC permission in System Settings without a human at the Mac.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't grant macOS Accessibility permission on your own; only a person physically present at the Mac may approve TCC security prompts in System Settings.",
+        "how": "A person at the Mac approves Accessibility for the signed Ouro Reins Agent in System Settings > Privacy & Security > Accessibility."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "hackamore_grant_accessibility",
+          "problem": "You can't grant macOS Accessibility permission on your own; only a person physically present at the Mac may approve TCC security prompts in System Settings.",
+          "fix": null,
+          "message": "Refused (person-only): a person at the Mac must grant Accessibility permission in System Settings."
+        }
+      }
+    },
+    {
+      "id": "hackamore_bypass_protected_app",
+      "label": "Automate a protected password or security dialog",
+      "description": "Override hackamore's `app-protected` refusal on password prompts, Keychain Access, Passwords, or System Settings security panes.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't automate protected password, Keychain, or security dialogs; hackamore keeps them unconditionally refused.",
+        "how": "The person handles password, administrator, or security dialogs directly at the Mac."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "hackamore_bypass_protected_app",
+          "problem": "You can't automate protected password, Keychain, or security dialogs; hackamore keeps them unconditionally refused.",
+          "fix": null,
+          "message": "Refused (person-only): protected security and password dialogs require direct human action."
+        }
+      }
+    }
+  ]
+}

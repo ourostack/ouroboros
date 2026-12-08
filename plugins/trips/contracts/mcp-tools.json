@@ -1,0 +1,451 @@
+{
+  "schemaVersion": 1,
+  "plugin": "trips",
+  "contract": "trips/1",
+  "protocolVersion": "2025-11-25",
+  "deliveryState": "contract-and-migration-package",
+  "workProtocolAlignment": {
+    "repository": "ourostack/ouro-work-substrate",
+    "service": "apps/trip-control",
+    "protocolModule": "packages/work-protocol/src/trip.ts",
+    "encryption": {
+      "algorithm": "RSA-OAEP-SHA256+A256GCM",
+      "requiredRsaPadding": "RSA_PKCS1_OAEP_PADDING",
+      "oaepHash": "sha256",
+      "interopNote": "Both wrapping and unwrapping MUST set explicit RSA_PKCS1_OAEP_PADDING with SHA-256 so Cloudflare workerd and native/Node runtimes interoperate and reject PKCS1 v1.5 ciphertexts."
+    },
+    "canonicalTripIdPattern": "^trip_[a-zA-Z0-9._-]{1,128}$",
+    "tripStatuses": [
+      "planned",
+      "confirmed",
+      "in-progress",
+      "completed",
+      "cancelled"
+    ],
+    "legKinds": [
+      "lodging",
+      "flight",
+      "train",
+      "ground-transport",
+      "rental-car",
+      "ferry",
+      "event"
+    ],
+    "legStatuses": [
+      "tentative",
+      "confirmed",
+      "changed",
+      "cancelled",
+      "refunded"
+    ],
+    "evidenceDiscoveryMethods": [
+      "extracted",
+      "inferred",
+      "operator_supplied"
+    ]
+  },
+  "enforcement": {
+    "trustedAuthorityChannel": "Trusted private contexts only (operator loopback or family friend trust); strangers and acquaintances are refused.",
+    "previewThenApply": "Replacing an existing TripRecord, updating a leg, or removing a leg requires a short-lived single-use `preview_token` returned by `mode: \"preview\"` matching the current record state.",
+    "keyCustody": "An existing local v1 `trips/ledger.json` keypair is never silently overwritten when connecting to hosted `trip-control`; vault custody keeps the private key out of unencrypted chat/tool output."
+  },
+  "v1ToolMapping": {
+    "trip_ensure_ledger": "trip_ledger_ensure",
+    "trip_status": "trip_read(view='list')",
+    "trip_get": "trip_read(view='record')",
+    "trip_calendar": "trip_read(view='calendar')",
+    "trip_new_id": "trip_save(mode='preview')",
+    "trip_replace_preview": "trip_save(mode='preview')",
+    "trip_upsert": "trip_save(mode='apply')",
+    "trip_attach_evidence": "trip_leg_mutate(operation='attach_evidence', mode='apply')",
+    "trip_update_leg_preview": "trip_leg_mutate(operation='update', mode='preview')",
+    "trip_update_leg": "trip_leg_mutate(operation='update', mode='apply')",
+    "trip_remove_leg_preview": "trip_leg_mutate(operation='remove', mode='preview')",
+    "trip_remove_leg": "trip_leg_mutate(operation='remove', mode='apply')"
+  },
+  "tools": [
+    {
+      "id": "trip_ledger_ensure",
+      "name": "trip_ledger_ensure",
+      "label": "Ensure encrypted trip ledger",
+      "description": "Idempotently verify or provision the agent's encrypted trip ledger keypair and optional hosted `trip-control` registration without overwriting an existing v1 ledger.",
+      "agent": "Verify or initialize the agent's encrypted trip ledger before saving trips; preserves existing local keypairs and never returns raw private key PEMs.",
+      "consent": "write",
+      "idempotent": true,
+      "when": "Pick this first on an agent with no trip ledger yet, or to confirm key readiness before `trip_save`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "syncHosted": {
+            "type": "boolean",
+            "description": "When true and `workSubstrate.tripControl.url` is configured in vault `runtime/config`, verify or register the public ledger key with hosted `trip-control`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ledgerId": {
+            "type": "string"
+          },
+          "keyId": {
+            "type": "string"
+          },
+          "custody": {
+            "type": "string",
+            "enum": [
+              "vault",
+              "bundle-local"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ledgerId",
+          "keyId",
+          "custody",
+          "created"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "trip-private",
+          "means": "The caller is outside a trusted private context (family or local operator).",
+          "fix": "Refuse the request; trip ledgers are private to family and the operator."
+        },
+        {
+          "code": "hosted-key-mismatch",
+          "means": "Hosted `trip-control` lists a public `keyId` whose matching private key is absent from local custody/vault.",
+          "fix": "Do not overwrite existing encrypted trip records; follow key-recovery steps in `MIGRATION.md`."
+        }
+      ]
+    },
+    {
+      "id": "trip_read",
+      "name": "trip_read",
+      "label": "Read trip ledger or calendar",
+      "description": "List known trip IDs, decrypt and read one full `TripRecord` with leg provenance, or render a chronological calendar projection.",
+      "agent": "Read trip summaries (`list`), one full decrypted trip with legs and evidence (`record`), or a chronological agenda across legs (`calendar`). Read-only.",
+      "consent": "read",
+      "when": "Pick this to list trips, inspect a trip's legs and evidence before editing, or answer itinerary/calendar questions from the ledger rather than freeform notes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "enum": [
+              "list",
+              "record",
+              "calendar"
+            ],
+            "description": "Which projection to read."
+          },
+          "trip_id": {
+            "type": "string",
+            "pattern": "^trip_[a-zA-Z0-9._-]{1,128}$",
+            "description": "Required when `view` is `record`; optional filter when `view` is `calendar`."
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string"
+          },
+          "tripIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "trip": {
+            "type": "object"
+          },
+          "calendar": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "view"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "trip-private",
+          "means": "The caller does not have private trip-ledger trust.",
+          "fix": "Tell the caller trip records are restricted to family and the operator."
+        },
+        {
+          "code": "trip-not-found",
+          "means": "No encrypted trip record exists for `trip_id`.",
+          "fix": "Call `trip_read(view='list')` to inspect valid trip IDs."
+        },
+        {
+          "code": "decrypt-failed",
+          "means": "The ciphertext could not be decrypted with the current ledger key (missing key or wrong RSA padding).",
+          "fix": "Verify `RSA_PKCS1_OAEP_PADDING` and check key custody in `MIGRATION.md` before modifying any record."
+        }
+      ]
+    },
+    {
+      "id": "trip_save",
+      "name": "trip_save",
+      "label": "Preview or save a full trip record",
+      "description": "Derive a deterministic `trip_<id>` and diff for a full `TripRecord` (`mode: \"preview\"`), or encrypt and write the record (`mode: \"apply\"`, requiring `preview_token` and `write_reason` when replacing an existing trip).",
+      "agent": "Create a new encrypted `TripRecord` or preview-then-replace an existing trip while requiring provenance (`TripEvidence`) on every leg.",
+      "consent": "write",
+      "when": "Pick this to create a brand-new trip or to replace an entire existing trip after inspecting the diff from `mode: \"preview\"`; for editing a single leg, use `trip_leg_mutate`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "apply"
+            ],
+            "description": "Use `preview` first to derive a deterministic `tripId` and get a single-use `preview_token` when replacing an existing trip."
+          },
+          "trip": {
+            "type": "object",
+            "description": "Full `TripRecord` payload conforming to `work-protocol/src/trip.ts` (`schemaVersion: 1`, `name`, `status`, `travellers`, `legs` with non-empty `evidence`)."
+          },
+          "preview_token": {
+            "type": "string",
+            "description": "Short-lived single-use token from `mode: \"preview\"`; required when `mode: \"apply\"` replaces an existing trip."
+          },
+          "write_reason": {
+            "type": "string",
+            "description": "Human-readable audit reason required when replacing an existing trip."
+          }
+        },
+        "required": [
+          "mode",
+          "trip"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "diff": {
+            "type": "string"
+          },
+          "previewToken": {
+            "type": "string"
+          },
+          "saved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tripId",
+          "mode"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "preview-token-required",
+          "means": "Replacing an existing trip requires a fresh `preview_token` from `trip_save(mode='preview')` plus `write_reason`.",
+          "fix": "Run `trip_save(mode='preview')`, inspect the diff, then call `trip_save(mode='apply')` with the returned token."
+        },
+        {
+          "code": "etag-conflict",
+          "means": "The encrypted trip changed concurrently since the preview was computed.",
+          "fix": "Re-read with `trip_read(view='record')` and re-run `trip_save(mode='preview')`."
+        }
+      ]
+    },
+    {
+      "id": "trip_leg_mutate",
+      "name": "trip_leg_mutate",
+      "label": "Attach evidence, update, or remove a trip leg",
+      "description": "Append `TripEvidence` to a leg (`attach_evidence`), or preview-then-apply targeted field updates (`update`) or deletion (`remove`) of one leg without rewriting the whole trip.",
+      "agent": "Attach mail/operator provenance directly, or preview-then-apply targeted updates or removal on one leg using a short-lived `preview_token`.",
+      "consent": "write",
+      "destructive": true,
+      "when": "Pick this to attach email confirmation proof to an existing leg, update changed flight/hotel details, or remove a cancelled/mistaken leg.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "attach_evidence",
+              "update",
+              "remove"
+            ],
+            "description": "Leg mutation to perform."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "apply"
+            ],
+            "description": "`preview` is required before `apply` for `update` and `remove`; `attach_evidence` applies directly."
+          },
+          "trip_id": {
+            "type": "string",
+            "pattern": "^trip_[a-zA-Z0-9._-]{1,128}$"
+          },
+          "leg_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "messageId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              },
+              "recordedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "discoveryMethod": {
+                "type": "string",
+                "enum": [
+                  "extracted",
+                  "inferred",
+                  "operator_supplied"
+                ]
+              },
+              "excerpt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "messageId",
+              "reason",
+              "recordedAt",
+              "discoveryMethod"
+            ],
+            "additionalProperties": false
+          },
+          "patch": {
+            "type": "object",
+            "description": "Field updates for `operation: \"update\"` (cannot change `legId` or `kind`)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Human-readable reason required when applying `update` or `remove`."
+          },
+          "preview_token": {
+            "type": "string",
+            "description": "Single-use preview token from `mode: \"preview\"` required when applying `update` or `remove`."
+          }
+        },
+        "required": [
+          "operation",
+          "mode",
+          "trip_id",
+          "leg_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": {
+            "type": "string"
+          },
+          "legId": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "diff": {
+            "type": "string"
+          },
+          "previewToken": {
+            "type": "string"
+          },
+          "applied": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tripId",
+          "legId",
+          "operation"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "preview-token-required",
+          "means": "`update` and `remove` require a fresh `preview_token` from `mode: \"preview\"` plus `reason`.",
+          "fix": "Call `trip_leg_mutate` with `mode: \"preview\"` first, inspect the diff, then call `mode: \"apply\"`."
+        },
+        {
+          "code": "leg-not-found",
+          "means": "No leg with `leg_id` exists on `trip_id`.",
+          "fix": "Read the trip with `trip_read(view='record')` to confirm the exact `legId`."
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "id": "trip_export_private_key",
+      "label": "Export or print raw trip-ledger private key",
+      "description": "Return the raw RSA private key PEM from the trip ledger or agent vault into tool output.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't export or print a raw trip-ledger private key PEM into agent conversation context; private key custody stays inside the agent vault or encrypted backup workflow.",
+        "how": "The operator backs up or rotates the trip-ledger key directly through their Bitwarden/Vaultwarden vault or offline backup tooling."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "trip_export_private_key",
+          "problem": "You can't export or print a raw trip-ledger private key PEM into agent conversation context; private key custody stays inside the agent vault or encrypted backup workflow.",
+          "fix": null,
+          "message": "Refused (person-only): manage trip-ledger private keys directly in the agent vault."
+        }
+      }
+    }
+  ]
+}

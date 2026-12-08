@@ -1,0 +1,37 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "commerce",
+  "version": "1.0.0-alpha.1",
+  "description": "Standalone Agent Plugins 1.0 contract, mandate skill, and migration guide for digest-bound purchase mandates, Stripe Issuing virtual cards, and travel bookings with Ouro Actions consequential and person-only consent classes.",
+  "author": {
+    "name": "ourostack",
+    "url": "https://github.com/ourostack/ouroboros"
+  },
+  "homepage": "https://ouroboros.bot/",
+  "repository": "https://github.com/ourostack/ouroboros",
+  "license": "MIT",
+  "keywords": [
+    "ouroboros",
+    "commerce",
+    "payments",
+    "mandates",
+    "stripe",
+    "mcp"
+  ],
+  "extensions": {
+    "bot.ouro.plugin": {
+      "schemaVersion": 1,
+      "kind": "extracted-vertical",
+      "contract": "commerce/1",
+      "toolContract": "./contracts/mcp-tools.json",
+      "migrationGuide": "./MIGRATION.md",
+      "extractedFromV1": [
+        "src/commerce/",
+        "src/repertoire/tools-commerce.ts",
+        "src/repertoire/tools-stripe.ts",
+        "src/repertoire/stripe-client.ts",
+        "src/repertoire/tools-flight.ts"
+      ]
+    }
+  }
+}

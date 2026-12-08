@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "hackamore",
+  "version": "1.0.0-alpha.1",
+  "description": "Optional Agent Plugins 1.0 manifest, tool contract, and skill wrapping ourostack/hackamore macOS accessibility-tree computer use with idle gates, protected-app refusals, and consequential confirmation.",
+  "author": {
+    "name": "ourostack",
+    "url": "https://github.com/ourostack/hackamore"
+  },
+  "homepage": "https://github.com/ourostack/hackamore",
+  "repository": "https://github.com/ourostack/hackamore",
+  "license": "MIT",
+  "keywords": [
+    "ouroboros",
+    "hackamore",
+    "macos",
+    "accessibility",
+    "computer-use",
+    "reins",
+    "mcp"
+  ],
+  "extensions": {
+    "bot.ouro.plugin": {
+      "schemaVersion": 1,
+      "kind": "optional-bridge",
+      "optional": true,
+      "platforms": [
+        "darwin"
+      ],
+      "contract": "computer-use/1",
+      "toolContract": "./contracts/mcp-tools.json",
+      "migrationGuide": "./MIGRATION.md",
+      "upstream": {
+        "repository": "https://github.com/ourostack/hackamore",
+        "tag": "v0.1.435",
+        "commit": "0913335df87920bf8a6e1945135a81a97398c42a"
+      }
+    }
+  }
+}

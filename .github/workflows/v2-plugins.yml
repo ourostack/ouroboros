@@ -1,0 +1,53 @@
+name: v2-plugins
+
+# Validates Ouroboros v2 Agent Plugins 1.0 manifests, MCP schemas, SKILL.md frontmatter,
+# §4.1 path containment, Ouro Actions consent classes, marketplace SHA-256 tree digests,
+# and public-repo privacy hygiene. Path-filtered so unrelated PRs never wait on it.
+
+on:
+  pull_request:
+    paths:
+      - "plugins/**"
+      - "docs/migrations/**"
+      - "scripts/validate-v2-plugins.mjs"
+      - ".github/workflows/v2-plugins.yml"
+  merge_group:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "docs/migrations/**"
+      - "scripts/validate-v2-plugins.mjs"
+      - ".github/workflows/v2-plugins.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: validate v2 plugins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Syntax check validator
+        run: node --check scripts/validate-v2-plugins.mjs
+
+      - name: Validate plugins, marketplace, contracts, and privacy hygiene
+        run: node scripts/validate-v2-plugins.mjs
+
+      - name: Run validator negative self-tests
+        run: node scripts/validate-v2-plugins.mjs --self-test
