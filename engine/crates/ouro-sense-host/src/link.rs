@@ -172,6 +172,8 @@ impl SenseLink {
             self.close();
             return false;
         }
+        drop(w);
+        std::thread::sleep(std::time::Duration::from_millis(300)); // DEMO ONLY
         true
     }
 
