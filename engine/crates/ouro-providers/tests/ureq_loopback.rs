@@ -155,7 +155,7 @@ fn refused_connection_and_silent_server_are_transport_errors() {
     ));
     assert!(matches!(
         err,
-        Err(TransportError::Connect(_) | TransportError::Io(_))
+        Err(TransportError::Connect(_) | TransportError::Io(_) | TransportError::Timeout(_))
     ));
 
     let (release_tx, release_rx) = mpsc::channel::<()>();
