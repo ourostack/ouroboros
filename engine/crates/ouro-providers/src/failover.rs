@@ -2,7 +2,10 @@
 //! across providers. Neither ever runs unless explicitly constructed from configuration.
 
 use crate::wire::{prime_stream, quota_retry_after_ms};
-use ouro_core::exec::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+use ouro_core::exec::{
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+};
+use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
 
@@ -194,31 +197,75 @@ pub struct FailoverTransition {
     pub to_model: Option<String>,
     pub reason: String,
     pub at_ms: u64,
+    /// True when the switch happened after streaming had already begun.
+    pub mid_stream: bool,
 }
 
 impl FailoverTransition {
     pub fn describe(&self) -> String {
+        let phase = if self.mid_stream { " (mid-stream)" } else { "" };
         match (&self.to_provider, &self.to_model) {
             (Some(p), Some(m)) => format!(
-                "{} lane: {}/{} failed ({}); switched to {p}/{m}",
+                "{} lane: {}/{} failed{phase} ({}); switched to {p}/{m}",
                 self.lane, self.from_provider, self.from_model, self.reason
             ),
             _ => format!(
-                "{} lane: {}/{} failed ({}); no fallback left",
+                "{} lane: {}/{} failed{phase} ({}); no fallback left",
                 self.lane, self.from_provider, self.from_model, self.reason
             ),
         }
     }
 }
 
-/// Ordered providers for ONE lane. Built only from explicit `providerFallback` configuration;
-/// it fails over on outage-class errors only and never crosses lanes.
-pub struct FailoverChain {
+struct FailoverState {
     lane: String,
     entries: Vec<FailoverEntry>,
     sink: Arc<dyn TelemetrySink>,
     clock: Arc<dyn Clock>,
     log: Mutex<Vec<FailoverTransition>>,
+}
+
+impl FailoverState {
+    fn record(
+        &self,
+        from: &FailoverEntry,
+        to: Option<&FailoverEntry>,
+        error: &ModelError,
+        mid_stream: bool,
+    ) {
+        let t = FailoverTransition {
+            lane: self.lane.clone(),
+            from_provider: from.provider.clone(),
+            from_model: from.model.clone(),
+            to_provider: to.map(|e| e.provider.clone()),
+            to_model: to.map(|e| e.model.clone()),
+            reason: error.to_string(),
+            at_ms: self.clock.now_ms(),
+            mid_stream,
+        };
+        let (name, level) = if to.is_some() {
+            ("provider_failover", Level::Warn)
+        } else {
+            ("provider_failover_exhausted", Level::Error)
+        };
+        self.sink.emit(
+            TelemetryEvent::new("providers", name, level, t.at_ms)
+                .attr("lane", t.lane.as_str())
+                .attr("from_provider", t.from_provider.as_str())
+                .attr("from_model", t.from_model.as_str())
+                .attr("to_provider", t.to_provider.clone().unwrap_or_default())
+                .attr("to_model", t.to_model.clone().unwrap_or_default())
+                .attr("mid_stream", t.mid_stream)
+                .attr("reason", t.reason.as_str()),
+        );
+        lock(&self.log).push(t);
+    }
+}
+
+/// Ordered providers for ONE lane. Built only from explicit `providerFallback` configuration;
+/// it fails over on outage-class errors (both before and during streaming) and never crosses lanes.
+pub struct FailoverChain {
+    state: Arc<FailoverState>,
 }
 
 impl FailoverChain {
@@ -238,52 +285,132 @@ impl FailoverChain {
             )));
         }
         Ok(Self {
-            lane: lane.into(),
-            entries,
-            sink,
-            clock,
-            log: Mutex::new(Vec::new()),
+            state: Arc::new(FailoverState {
+                lane: lane.into(),
+                entries,
+                sink,
+                clock,
+                log: Mutex::new(Vec::new()),
+            }),
         })
     }
 
     pub fn lane(&self) -> &str {
-        &self.lane
+        &self.state.lane
     }
 
     pub fn transitions(&self) -> Vec<FailoverTransition> {
-        lock(&self.log).clone()
+        lock(&self.state.log).clone()
     }
 
     /// Returns and clears the log (for reporting to the owner exactly once).
     pub fn take_transitions(&self) -> Vec<FailoverTransition> {
-        std::mem::take(&mut *lock(&self.log))
+        std::mem::take(&mut *lock(&self.state.log))
+    }
+}
+
+struct FailoverStream {
+    state: Arc<FailoverState>,
+    index: usize,
+    current: ModelStream,
+    original_request: ModelRequest,
+    cancel: CancelToken,
+    emitted_text: String,
+    emitted_tool_use: bool,
+    done: bool,
+}
+
+impl FailoverStream {
+    fn continuation_request(&self, model: &str) -> ModelRequest {
+        let mut req = self.original_request.clone();
+        req.model = model.to_string();
+        if !self.emitted_text.is_empty() {
+            req.messages
+                .push(Message::assistant(vec![ContentBlock::text(
+                    self.emitted_text.clone(),
+                )]));
+            req.messages.push(Message::user_text(
+                "Continue seamlessly from where the previous response was interrupted without repeating any text already emitted.",
+            ));
+        }
+        req
     }
 
-    fn record(&self, from: &FailoverEntry, to: Option<&FailoverEntry>, error: &ModelError) {
-        let t = FailoverTransition {
-            lane: self.lane.clone(),
-            from_provider: from.provider.clone(),
-            from_model: from.model.clone(),
-            to_provider: to.map(|e| e.provider.clone()),
-            to_model: to.map(|e| e.model.clone()),
-            reason: error.to_string(),
-            at_ms: self.clock.now_ms(),
-        };
-        let (name, level) = if to.is_some() {
-            ("provider_failover", Level::Warn)
-        } else {
-            ("provider_failover_exhausted", Level::Error)
-        };
-        self.sink.emit(
-            TelemetryEvent::new("providers", name, level, t.at_ms)
-                .attr("lane", t.lane.as_str())
-                .attr("from_provider", t.from_provider.as_str())
-                .attr("from_model", t.from_model.as_str())
-                .attr("to_provider", t.to_provider.clone().unwrap_or_default())
-                .attr("to_model", t.to_model.clone().unwrap_or_default())
-                .attr("reason", t.reason.as_str()),
+    fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
+        let failed_entry = &self.state.entries[self.index];
+        self.state.record(
+            failed_entry,
+            self.state.entries.get(self.index + 1),
+            &initial_err,
+            true,
         );
-        lock(&self.log).push(t);
+        let mut last = initial_err;
+        for next_idx in (self.index + 1)..self.state.entries.len() {
+            let entry = &self.state.entries[next_idx];
+            let req = self.continuation_request(&entry.model);
+            match entry
+                .executor
+                .complete(&req, &self.cancel)
+                .and_then(prime_stream)
+            {
+                Ok(stream) => {
+                    self.index = next_idx;
+                    self.current = stream;
+                    return Ok(());
+                }
+                Err(e) if e.is_outage() => {
+                    self.state
+                        .record(entry, self.state.entries.get(next_idx + 1), &e, true);
+                    last = e;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(last)
+    }
+}
+
+impl Iterator for FailoverStream {
+    type Item = Result<ModelEvent, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done {
+                return None;
+            }
+            match self.current.next() {
+                None => {
+                    self.done = true;
+                    return None;
+                }
+                Some(Ok(event)) => {
+                    match &event {
+                        ModelEvent::TextDelta(t) => self.emitted_text.push_str(t),
+                        ModelEvent::Block(ContentBlock::ToolUse { .. }) => {
+                            self.emitted_tool_use = true;
+                        }
+                        ModelEvent::Stop(_) => self.done = true,
+                        _ => {}
+                    }
+                    return Some(Ok(event));
+                }
+                Some(Err(e))
+                    if e.is_outage()
+                        && !self.cancel.is_cancelled()
+                        && !self.emitted_tool_use
+                        && self.index + 1 < self.state.entries.len() =>
+                {
+                    if let Err(final_err) = self.switch_after_outage(e) {
+                        self.done = true;
+                        return Some(Err(final_err));
+                    }
+                }
+                Some(Err(e)) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
     }
 }
 
@@ -293,20 +420,32 @@ impl ModelExecutor for FailoverChain {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        if request.lane != self.lane {
+        if request.lane != self.state.lane {
             return Err(ModelError::Invalid(format!(
                 "request lane `{}` does not match failover chain lane `{}`",
-                request.lane, self.lane
+                request.lane, self.state.lane
             )));
         }
         let mut last = ModelError::Invalid("failover chain has no entries".into());
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
             match entry.executor.complete(&req, cancel).and_then(prime_stream) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    return Ok(Box::new(FailoverStream {
+                        state: Arc::clone(&self.state),
+                        index: i,
+                        current: stream,
+                        original_request: request.clone(),
+                        cancel: cancel.clone(),
+                        emitted_text: String::new(),
+                        emitted_tool_use: false,
+                        done: false,
+                    }));
+                }
                 Err(e) if e.is_outage() => {
-                    self.record(entry, self.entries.get(i + 1), &e);
+                    self.state
+                        .record(entry, self.state.entries.get(i + 1), &e, false);
                     last = e;
                 }
                 Err(other) => return Err(other),

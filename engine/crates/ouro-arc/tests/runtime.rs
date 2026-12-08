@@ -312,6 +312,9 @@ fn approval_store_round_trip_and_single_use_via_core_trait() {
     store.put(&cp).unwrap();
     assert_eq!(store.get(&cp.id).unwrap().unwrap(), cp);
     assert_eq!(store.get("missing").unwrap(), None);
+    assert_eq!(s.list_approvals(None).unwrap().len(), 1);
+    assert_eq!(s.list_approvals(Some(500)).unwrap().len(), 1);
+    assert_eq!(s.list_approvals(Some(1_000)).unwrap().len(), 0);
 
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),

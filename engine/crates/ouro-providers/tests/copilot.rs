@@ -285,3 +285,110 @@ fn custom_base_url_is_honoured() {
         "https://ghe.copilot.test/chat/completions"
     );
 }
+
+#[test]
+fn github_token_exchange_caches_uses_discovered_endpoint_and_refreshes_on_expiry() {
+    let t = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    t.push(FakeResponse::json(
+        200,
+        &json!({
+            "token": "tid=short-lived-1",
+            "expires_at": 1300,
+            "endpoints": { "api": "https://api.individual.githubcopilot.com" }
+        }),
+    ));
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+
+    let cfg = CopilotConfig::auto("gho_fake_oauth_token");
+    assert!(!format!("{cfg:?}").contains("gho_fake_oauth_token"));
+    let p = CopilotProvider::new(cfg, t.clone(), clock.clone());
+
+    let ev = events(&p, &req("gpt-4.1"));
+    assert_eq!(text_of(&ev), "via chat");
+    let reqs = t.requests();
+    assert_eq!(
+        reqs[0].url,
+        "https://api.github.com/copilot_internal/v2/token"
+    );
+    assert_eq!(
+        reqs[0].header("authorization"),
+        Some("token gho_fake_oauth_token")
+    );
+    assert_eq!(
+        reqs.last().unwrap().url,
+        "https://api.individual.githubcopilot.com/chat/completions"
+    );
+    assert_eq!(
+        reqs.last().unwrap().header("authorization"),
+        Some("Bearer tid=short-lived-1")
+    );
+
+    // Second call within TTL reuses cached bearer token (no extra exchange).
+    events(&p, &req("gpt-4.1"));
+    let exchanges = t
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("copilot_internal/v2/token"))
+        .count();
+    assert_eq!(exchanges, 1);
+
+    // Advance clock into refresh margin -> triggers a fresh exchange.
+    clock.advance(250_000);
+    t.push(FakeResponse::json(
+        200,
+        &json!({
+            "token": "tid=short-lived-2",
+            "expires_at": 2000,
+            "endpoints": { "api": "https://api.individual.githubcopilot.com" }
+        }),
+    ));
+    events(&p, &req("gpt-4.1"));
+    let exchanges = t
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("copilot_internal/v2/token"))
+        .count();
+    assert_eq!(exchanges, 2);
+    assert_eq!(
+        t.last_request().unwrap().header("authorization"),
+        Some("Bearer tid=short-lived-2")
+    );
+}
+
+#[test]
+fn github_token_exchange_retries_once_on_401() {
+    let t = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    t.route("/models", FakeResponse::new(200, MODELS));
+    // 1) Initial token exchange
+    t.push(FakeResponse::json(
+        200,
+        &json!({ "token": "tid=stale", "expires_at": 5000 }),
+    ));
+    // 2) First completion rejected with 401
+    t.push(FakeResponse::json(
+        401,
+        &json!({"message": "token expired"}),
+    ));
+    // 3) Re-exchange
+    t.push(FakeResponse::json(
+        200,
+        &json!({ "token": "tid=fresh", "expires_at": 9000 }),
+    ));
+    // 4) Retry succeeds
+    t.push(FakeResponse::sse(CHAT_SSE));
+
+    let p = CopilotProvider::new(
+        CopilotConfig::from_github_token("ghu_test_user"),
+        t.clone(),
+        clock,
+    );
+    let ev = events(&p, &req("gpt-4.1"));
+    assert_eq!(text_of(&ev), "via chat");
+    assert_eq!(
+        t.last_request().unwrap().header("authorization"),
+        Some("Bearer tid=fresh")
+    );
+}

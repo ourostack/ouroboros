@@ -21,7 +21,10 @@ pub use catalog::{
 pub use chat::{
     AuthScheme, AzureConfig, MaxTokensField, OpenAiCompatConfig, OpenAiCompatibleProvider,
 };
-pub use copilot::{CopilotConfig, CopilotProvider};
+pub use copilot::{
+    CopilotAuth, CopilotConfig, CopilotProvider, DEFAULT_COPILOT_BASE_URL,
+    DEFAULT_COPILOT_TOKEN_EXCHANGE_URL,
+};
 pub use factory::{BuildContext, ProviderSettings, build_executor};
 pub use failover::{AccountPool, FailoverChain, FailoverEntry, FailoverTransition, PooledExecutor};
 pub use responses::{OpenAiResponsesProvider, ResponsesConfig};

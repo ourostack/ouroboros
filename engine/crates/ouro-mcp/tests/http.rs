@@ -249,6 +249,91 @@ fn unauthorized_without_refresh_surfaces_challenge() {
     assert!(www_authenticate.unwrap().contains("resource_metadata"));
 }
 
+#[test]
+fn loopback_http_server_enforces_bearer_token_and_serves_composed_views() {
+    use ouro_mcp::{
+        APPROVALS_VIEW_URI, DEFAULT_MAX_BODY, McpServer, OBLIGATIONS_VIEW_URI, OuroBackend,
+        SENSES_VIEW_URI, STATUS_VIEW_URI, TurnDriver, TurnResult,
+    };
+
+    struct StaticDriver;
+    impl TurnDriver for StaticDriver {
+        fn run_turn(&self, _session: &str, msg: &str) -> ouro_mcp::Result<TurnResult> {
+            Ok(TurnResult {
+                status: "completed".into(),
+                text: format!("echo:{msg}"),
+                approval: None,
+            })
+        }
+        fn status(&self) -> Value {
+            json!({"ready": true, "agent": "test"})
+        }
+        fn search(&self, q: &str) -> Value {
+            json!({"query": q, "matches": []})
+        }
+        fn delegate(&self, t: &str) -> Value {
+            json!({"task": t, "status": "completed"})
+        }
+    }
+
+    struct FixedBearer(String);
+    impl BearerSource for FixedBearer {
+        fn token(&self) -> ouro_mcp::Result<Option<String>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn refresh(&self) -> ouro_mcp::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    let server = McpServer::new(Arc::new(OuroBackend::new(StaticDriver)));
+    let http = HttpServer::bind_with_auth(
+        "127.0.0.1:0",
+        server,
+        Some("secret-loopback-token".into()),
+        DEFAULT_MAX_BODY,
+    )
+    .unwrap();
+
+    // Unauthenticated connect fails with Unauthorized.
+    let unauth = connect(&http.url(), quiet());
+    assert!(matches!(unauth.err(), Some(McpError::Unauthorized { .. })));
+
+    // Wrong token fails with Unauthorized.
+    let bad = connect(
+        &http.url(),
+        HttpTransportOptions {
+            auth: Some(Arc::new(FixedBearer("wrong".into()))),
+            ..quiet()
+        },
+    );
+    assert!(matches!(bad.err(), Some(McpError::Unauthorized { .. })));
+
+    // Right token succeeds, lists all 4 ui:// views, and returns structuredContent.ouro!
+    let client = connect(
+        &http.url(),
+        HttpTransportOptions {
+            auth: Some(Arc::new(FixedBearer("secret-loopback-token".into()))),
+            ..quiet()
+        },
+    )
+    .unwrap();
+    let resources = client.list_resources().unwrap();
+    let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    for expected in [
+        STATUS_VIEW_URI,
+        APPROVALS_VIEW_URI,
+        OBLIGATIONS_VIEW_URI,
+        SENSES_VIEW_URI,
+    ] {
+        assert!(uris.contains(&expected), "missing {expected} in {uris:?}");
+    }
+    let res = client.call_tool("ouro_status", json!({})).unwrap();
+    let sc = res.structured_content.unwrap();
+    assert_eq!(sc["ouro"]["version"], "1");
+    assert_eq!(sc["ouro"]["tree"]["component"], "Card");
+}
+
 struct Raw {
     status: u16,
     headers: Vec<(String, String)>,
