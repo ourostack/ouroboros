@@ -138,7 +138,7 @@ public struct OuroCompanionView: View {
                 conversationFilter.isEmpty || $0.title.localizedCaseInsensitiveContains(conversationFilter)
             }
             OuroConversationList("Conversations", items: filtered.map {
-                OuroConversation(id: $0.id, title: $0.title, preview: $0.preview, unread: $0.unread)
+                OuroHX.OuroConversation<String>($0.title, id: $0.id, preview: $0.preview, unread: $0.unread)
             }, selection: Binding(
                 get: { state.selectedConversationID },
                 set: { state.selectedConversationID = $0 }
