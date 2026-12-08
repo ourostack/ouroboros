@@ -69,12 +69,22 @@ npm run worktree:bootstrap
 
 When another checkout of this repo (the main checkout first) already has a `node_modules` whose installed versions match this `package-lock.json`, it clones that tree (copy-on-write on macOS) with no network. Otherwise it runs `npm install --ignore-scripts` against the repo lockfile, and if npm fails it names the package the registry lacked and the next command to run. Do not run direct `npx vitest` or `npx tsc` commands before this bootstrap; the repo `.npmrc` rejects new transient `npx` downloads, and Vitest config prints bootstrap guidance if an existing npm exec cache is reused without `node_modules`.
 
-For runtime code changes, keep these green:
+For v1 TypeScript runtime changes (`src/`), keep these green:
 
 ```bash
 npm test
 npx tsc --noEmit
 npm run test:coverage
+npm run release:preflight
+```
+
+For v2 Rust engine changes (`engine/`), see [`engine/README.md`](engine/README.md) and keep these green:
+
+```bash
+python3 engine/tools/check-dag.py
+(cd engine && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked)
+(cd engine && cargo test -p ouro-sim --locked)
+node scripts/validate-v2-plugins.mjs && node scripts/validate-v2-plugins.mjs --self-test
 ```
 
 Detailed policy lives in:
@@ -91,7 +101,7 @@ PR-based merge policy, conflict resolution, and retry rules live in:
 
 - `docs/sync-and-merge-conventions.md`
 
-The implemented workflow helpers have moved to [ouroboros-skills](https://github.com/ourostack/ouroboros-skills). Install via the skill-management skill.
+Every pull request that changes something a person would notice adds a new change note under `changes/<branch-name>.md` instead of bumping `package.json` or editing `changelog.json` directly (see [`changes/README.md`](changes/README.md)). The built-in `skill-management` skill ships directly inside this repo (`engine/crates/ouro-tools/skills/skill-management/SKILL.md` and `assets/skill-management/SKILL.md`).
 
 ## Dev Mode
 
@@ -124,15 +134,15 @@ This points the MCP server at your local build so your agent uses your dev code,
 
 ## Config Expectations
 
-- `agent.json` is the agent-facing source of truth, with `humanFacing: { provider, model }` and `agentFacing: { provider, model }` for provider+model selection per facing.
-- Each agent has one credential vault. Provider credentials live in `providers/<provider>` vault items, runtime/sense/integration credentials live in the `runtime/config` vault item, and travel/tool credentials live as ordinary vault credential items.
+- `agent.json` is the agent-facing source of truth, with `outward: { provider, model }` and `inner: { provider, model }` for provider+model selection per lane (legacy `humanFacing`/`agentFacing` keys remain read-only compatibility aliases).
+- Each agent has one credential vault. Provider credentials live in `providers/<provider>` vault items, portable runtime/sense/integration credentials live in `runtime/config`, machine-local attachments live in `runtime/machines/<machine-id>/config`, and travel/tool credentials live as ordinary vault credential items.
 - Secrets do not belong in the repo, bundle files, app settings, or local JSON credential stores.
-- Agent durable continuity state (episodes, obligations, cares, intentions) lives under `~/AgentBundles/<agent>.ouro/arc/`.
+- Agent durable continuity state (episodes, obligations, cares, intentions) lives under `~/AgentBundles/<agent>.ouro/arc/` (in Rust v2, live state runs in git-ignored SQLite WAL `state/ouro.db` with deterministic git-synced snapshots exported to `arc/`).
 - Agent record diary and notes live under `~/AgentBundles/<agent>.ouro/desk/_record/`; old top-level diary, notes, and journal roots are migrated or quarantined there.
 - Agent habits (rhythms) live at `~/AgentBundles/<agent>.ouro/habits/`.
-- Machine-scoped temporary/test artifacts belong under `~/.agentstate/...`.
+- Machine-scoped harness artifacts belong under `~/.ouro-cli/...`.
 
-If either facing config is incomplete, fail fast with explicit guidance. Do not silently fall back to another provider or between facings.
+If either lane config is incomplete, fail fast with explicit guidance. Do not silently fall back to another provider or between lanes.
 
 ## Docs Expectations
 

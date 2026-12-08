@@ -13,4 +13,4 @@ dotnet build .\OuroCompanion.WinUI\OuroCompanion.WinUI.csproj
 
 Install the .NET 8 SDK to run the portable tests. Building the app requires Windows 11 or a Windows Dev Box with the Windows 10.0.26100 SDK, .NET 10 SDK, and the Microsoft Windows App SDK restore available. The project enables MSIX tooling so the packaged resources for Ouro controls are included; the CI build checks the unpackaged output on `windows-latest`.
 
-The .NET tests exercise an injected synthetic HTTP handler on Ubuntu and Windows. This checkout does not contain the daemon's Control API route handlers, so the supplied route and payload shapes are a wire contract, not a verified live-daemon integration.
+The matching loopback Control API route handlers and `WS /v1/events` stream live in [`engine/crates/ouro-daemon/src/control_api.rs`](../../crates/ouro-daemon/src/control_api.rs) (started with `ouro-v2 up`). The portable .NET tests exercise an injected synthetic HTTP handler on Ubuntu and Windows for deterministic CI execution.

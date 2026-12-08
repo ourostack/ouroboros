@@ -13,4 +13,4 @@ swift run OuroCompanionApp
 
 On first launch, paste the bearer token provided by the local daemon setup; Connect verifies `/v1/health` before storing it in Keychain. The app reads `/v1/health`, `/v1/status`, `/v1/conversations`, `/v1/obligations`, `/v1/senses`, `/v1/approvals`, and `/v1/composed-ui/:view`, listens on `/v1/events`, and writes through the documented message, decision, and named-action routes. Checkpoint decisions are rejected locally if the digest changed since review. Bundle migration is offered only as a person-started, confirmed action.
 
-The tests use a synthetic transport. This checkout does not contain the daemon's Control API route handlers, so the supplied route and payload shapes are a wire contract, not a verified live-daemon integration.
+The matching loopback Control API route handlers and `WS /v1/events` stream live in [`engine/crates/ouro-daemon/src/control_api.rs`](../../crates/ouro-daemon/src/control_api.rs) (started with `ouro-v2 up`). The Swift package tests run offline against a synthetic HTTP transport for deterministic CI execution.

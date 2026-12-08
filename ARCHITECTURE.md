@@ -1,6 +1,21 @@
 # Architecture
 
-This document describes the current runtime shape of the Ouroboros harness.
+This document describes the runtime architecture of Ouroboros across the **shipping TypeScript v1 runtime (`src/`)** and the **clean-sheet Rust v2 engine (`engine/`)** currently coexisting on `main`.
+
+## Two-Engine Transition (v1 TypeScript → v2 Rust)
+
+| Aspect | v1 TypeScript (`src/`, `@ouro.bot/cli`) | v2 Rust (`engine/`, `ouro-v2`) |
+|---|---|---|
+| **Distribution** | Shipping alpha on npm (`npx ouro.bot@latest`, Node >= 22) | Preview on `main` (`v2-*` cross-platform binaries, distroless container, `SHA256SUMS.txt`, SLSA provenance) |
+| **Continuity store** | File-backed JSON under `arc/` | Bundled SQLite WAL (`state/ouro.db`) with CAS generations + deterministic git-synced `arc/` snapshots + reversible v1 import |
+| **Senses** | In-repo adapters under `src/senses/` | Isolated out-of-process plugins (`engine/senses/*`) speaking **Sense Protocol v1** (`sense-ahp`, `sense-teams`, `sense-imessage`, `sense-telegram`, `sense-mail`, `sense-voice`, `sense-a2a`) |
+| **Protocols & extensions** | Stdio MCP bridge + bundled skills | MCP `2025-11-25` (stdio + Streamable HTTP + App Views + OAuth 2.1), ACP (`acp-serve`), pinned Agent Plugins 1.0 (`plugins/`), native OS sandboxing (`ouro-sandbox`), in-process sub-agents |
+| **Human surfaces** | Terminal CLI | Thin Ouro AX CLI (`ouro-v2`) + native Ouro HX companions ([macOS SwiftUI](engine/apps/apple/README.md) & [Windows WinUI 3](engine/apps/windows/README.md)) over loopback Control API |
+| **v2 Simplifications** | — | Single-source Ouro AX CLI + native Ouro HX apps, native AHP `1.0.0` (`sense-ahp`), hosted encrypted mail (`sense-mail`, no local cleartext listener), and extracted product verticals (`plugins/`) |
+
+For the full Rust v2 design and crate dependency graph, see [`engine/README.md`](engine/README.md) and [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md). For step-by-step migration with lossless rollback, see [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
+
+The sections below document the v1 runtime currently shipped via `@ouro.bot/cli` and the bundle/policy contracts preserved across both engines.
 
 ## Core Runtime Model
 
@@ -108,14 +123,15 @@ Human-facing CLI commands share one terminal surface family instead of each comm
 
 ## Senses
 
-Current senses (`SenseName` in `src/heart/identity.ts`):
+Current v1 senses (`SenseName` in `src/heart/identity.ts`):
 
 - `cli`
 - `teams`
 - `bluebubbles`
 - `mail`
 - `voice`
-- `shepherd` (keeps the coding agents in this Mac's terminals working: judges each return of control and answers premature ones visibly; see [docs/shepherd-sense.md](docs/shepherd-sense.md))
+
+(In Rust v2, all seven first-party senses run as isolated Sense Protocol v1 plugins under `engine/senses/`: `sense-ahp` for native AHP `1.0.0`, `sense-teams`, `sense-imessage`, `sense-telegram`, `sense-mail`, `sense-voice`, and `sense-a2a`.)
 
 Sense status model:
 
@@ -173,7 +189,7 @@ Threads are treated as routing/context metadata, not as separate long-lived worl
 - `src/repertoire/`
   Tool registry (split into category modules: tools-files, tools-shell, tools-notes, tools-bridge, tools-session, tools-continuity, tools-flow, tools-surface, tools-config, tools-bluebubbles, tools-teams, tools-github), coding orchestration, task tooling, skills, shared API client, and integration clients (Graph, ADO, GitHub).
 - `src/senses/`
-  CLI (with TUI in senses/cli/), Teams, BlueBubbles (in senses/bluebubbles/), Voice (in senses/voice/), MCP bridge, activity transport, trust gating, private-runtime worker logic, and contextual heartbeat.
+  v1 sense adapters: CLI (`senses/cli/`), Teams, BlueBubbles (`senses/bluebubbles/`), Mail (`senses/mail.ts`), Voice (`senses/voice/`), activity transport, trust gating, private-runtime worker logic, and contextual heartbeat.
 - `src/nerves/`
   Structured runtime events, log rotation, and deterministic audit coverage.
 
@@ -378,19 +394,21 @@ The serpent guide:
 
 Top-level repo layout:
 
-- `src/` — the shared harness code (arc, heart, mind, repertoire, senses, nerves)
-- `SerpentGuide.ouro/` — packaged specialist bundle used by `ouro hatch`
+- `engine/` — the Rust v2 multi-crate workspace (22 crates: 15 core/SDK/CLI/verification crates + 7 isolated senses, plus native Apple/Windows Ouro HX companions in `engine/apps/` and `Dockerfile.v2`)
+- `plugins/` — pinned Agent Plugins 1.0 catalog (`marketplace.json`, `ouroboros-agent`, and extracted vertical packages)
+- `src/` — the shipping v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`)
+- `actions/` — Ouro Actions single-source door declarations and generated manifests
+- `SerpentGuide.ouro/` & `RepairGuide.ouro/` — packaged specialist bundles for `ouro hatch` and repair flows
 - `skills/` — harness-level skills shipped with the repo
-- `docs/` — shared repo documentation
+- `docs/` — shared repo documentation (start at [`docs/README.md`](docs/README.md))
 - `scripts/teams-sense/` — operator scripts for the Teams deployment path
-- `packages/ouro.bot/` — bootstrap wrapper package
+- `packages/ouro.bot/` — `npx` bootstrap wrapper package for v1
 
 Task docs are intentionally not part of this repo’s long-lived architecture. They live with the owning agent bundle.
 
 ## Quality Gates
 
-- `npm test`
-- `npx tsc --noEmit`
-- `npm run test:coverage`
+- v1 TypeScript: `npm test`, `npx tsc --noEmit`, `npm run test:coverage`, `npm run release:preflight`
+- v2 Rust: `python3 engine/tools/check-dag.py`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo test -p ouro-sim --locked`, `node scripts/validate-v2-plugins.mjs`
 
-Production runtime logging must go through `emitNervesEvent()`, and nerves audit rules enforce structural coverage over those events.
+Production v1 TypeScript runtime logging must go through `emitNervesEvent()`, and nerves audit rules enforce structural coverage over those events.
