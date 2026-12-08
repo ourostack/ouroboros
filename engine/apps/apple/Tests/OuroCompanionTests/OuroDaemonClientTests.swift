@@ -48,7 +48,8 @@ final class OuroDaemonClientTests: XCTestCase {
         let request = try XCTUnwrap(requests.first)
 
         XCTAssertEqual(message.id, "m-1")
-        XCTAssertEqual(request.url?.percentEncodedPath, "/v1/conversations/chat%2Fone/messages")
+        let url = try XCTUnwrap(request.url)
+        XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath, "/v1/conversations/chat%2Fone/messages")
         XCTAssertEqual(try jsonBody(request)["text"] as? String, "Hello")
     }
 
