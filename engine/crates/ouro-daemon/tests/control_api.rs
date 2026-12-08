@@ -1088,3 +1088,127 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     sock_server.stop();
     assert!(!sock_path.exists());
 }
+
+fn spawn_delayed_http_server(
+    delay: Duration,
+    expected_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::with_capacity(expected_requests);
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            workers.push(std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                std::thread::sleep(delay);
+                let body = json!({"ok": true, "path": path}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
+    use ouro_daemon::ControlClient;
+
+    let defaults = ControlClient::new("http://127.0.0.1:1", "tok");
+    assert_eq!(defaults.read_timeout(), ControlClient::DEFAULT_READ_TIMEOUT);
+    assert_eq!(defaults.turn_timeout(), ControlClient::DEFAULT_TURN_TIMEOUT);
+    assert_eq!(ControlClient::DEFAULT_READ_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(
+        ControlClient::DEFAULT_TURN_TIMEOUT,
+        Duration::from_secs(300)
+    );
+    assert!(defaults.turn_timeout() > defaults.read_timeout());
+
+    let (base_url, server_handle) = spawn_delayed_http_server(Duration::from_millis(350), 6);
+    let client = ControlClient::new(&base_url, "tok")
+        .with_read_timeout(Duration::from_millis(120))
+        .with_turn_timeout(Duration::from_millis(2_000));
+    assert_eq!(client.read_timeout(), Duration::from_millis(120));
+    assert_eq!(client.turn_timeout(), Duration::from_millis(2_000));
+
+    // Snappy control/read endpoints respect the short read timeout.
+    let health_err = client.health().unwrap_err();
+    assert!(
+        health_err.to_lowercase().contains("timed out"),
+        "expected read timeout for health(), got: {health_err}"
+    );
+    let status_err = client.status().unwrap_err();
+    assert!(
+        status_err.to_lowercase().contains("timed out"),
+        "expected read timeout for status(), got: {status_err}"
+    );
+
+    // Long-running turn/action/approval endpoints use the generous turn timeout.
+    let msg = client
+        .post_message("s1", &json!({"message": "multi-tool turn"}))
+        .unwrap();
+    assert_eq!(msg["ok"], true);
+    assert_eq!(msg["path"], "/v1/conversations/s1/messages");
+
+    let del = client
+        .action("delegate", &json!({"task": "delegated turn"}))
+        .unwrap();
+    assert_eq!(del["ok"], true);
+    assert_eq!(del["path"], "/v1/actions/delegate");
+
+    let dec = client
+        .decide_approval("cp-1", &json!({"decision": "approve", "digest": "abc"}))
+        .unwrap();
+    assert_eq!(dec["ok"], true);
+    assert_eq!(dec["path"], "/v1/approvals/cp-1/decide");
+
+    // Turn timeout is enforced (not infinite) when exceeded.
+    let tight_turn = client.with_turn_timeout(Duration::from_millis(120));
+    let turn_err = tight_turn
+        .post_message("s1", &json!({"message": "exceeds turn timeout"}))
+        .unwrap_err();
+    assert!(
+        turn_err.to_lowercase().contains("timed out"),
+        "expected turn timeout for post_message(), got: {turn_err}"
+    );
+
+    server_handle.join().unwrap();
+}
