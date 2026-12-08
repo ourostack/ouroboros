@@ -860,6 +860,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
             "protocol.ext.allow=never",
             "-c",
             "submodule.recurse=false",
+            "-c",
+            "core.autocrlf=false",
         ])
         .args(args)
         .current_dir(dir)
