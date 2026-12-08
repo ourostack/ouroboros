@@ -64,6 +64,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: AX conformance
+        run: cargo test -p ouro-cli --test ax_conformance --locked
+
       - name: Acyclic layer check
         if: matrix.os == 'ubuntu-latest'
         run: cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" && python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"

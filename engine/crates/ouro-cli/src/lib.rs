@@ -1,27 +1,39 @@
-//! `ouro-v2`: a thin, agent-first CLI over the daemon core.
+//! `ouro-v2`: Ouro AX-conformant CLI for the Ouroboros v2 engine.
 //!
-//! Every command speaks one envelope. `--json` prints it; without it a short human rendering
-//! of the same result is printed. Exit codes: 0 done, 1 refused or failed, 2 usage,
-//! 3 findings (the command ran and found problems). Nothing is read from environment variables.
+//! Matches `ourostack/ouro-ui-core/rust/ouro-ax` conventions:
+//! - `--json` prints one single-line JSON document on stdout (`ax: "outcome/1"` for commands,
+//!   Ouro AX catalog manifest for `help --json`), with zero ANSI escape sequences.
+//! - Text errors print one single line on stderr naming the concrete fix:
+//!   `ouro-v2: <thing>: <problem>. Fix: <fix>.`
+//! - Deterministic exit codes: `0` ok, `1` error, `2` usage, `3` findings.
+//! - Talks to a live `ouro-daemon` over its bearer-authenticated loopback Control API when
+//!   running, or operates directly on the local `.ouro` bundle otherwise.
 
-use ouro_core::Trust;
+pub mod ax;
+mod serve;
+
+use ax::{
+    Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
+    Postcondition, Receipt, TOOL_NAME, did_you_mean, error_line, exit_codes_manifest, next_step,
+};
+use ouro_arc::ExportOptions;
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::telemetry::NullSink;
-use ouro_core::{Clock, ModelExecutor, SystemClock};
-use ouro_daemon::{Daemon, DaemonError, SYNTHETIC_PROVIDER, SyntheticModel, TurnRequest};
+use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
+use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
+use ouro_daemon::{
+    ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
+    SyntheticModel, TurnRequest, build_sense_host, read_descriptor, remove_descriptor,
+};
 use ouro_mind::LaneName;
-use ouro_providers::{BuildContext, HttpTransport, TransportConfig, UreqTransport, build_executor};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-mod serve;
-
-pub const EXIT_DONE: i32 = 0;
-pub const EXIT_REFUSED: i32 = 1;
-pub const EXIT_USAGE: i32 = 2;
-pub const EXIT_FINDINGS: i32 = 3;
+pub use ax::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -30,146 +42,352 @@ pub struct Output {
     pub exit: i32,
 }
 
+#[derive(Clone, Copy)]
 struct Flag {
     name: &'static str,
+    kind: &'static str,
     takes_value: bool,
+    required: bool,
     description: &'static str,
+    values: &'static [&'static str],
+}
+
+impl Flag {
+    const fn str_opt(name: &'static str, description: &'static str) -> Self {
+        Self {
+            name,
+            kind: "string",
+            takes_value: true,
+            required: false,
+            description,
+            values: &[],
+        }
+    }
+
+    const fn str_req(name: &'static str, description: &'static str) -> Self {
+        Self {
+            name,
+            kind: "string",
+            takes_value: true,
+            required: true,
+            description,
+            values: &[],
+        }
+    }
+
+    const fn enum_opt(
+        name: &'static str,
+        values: &'static [&'static str],
+        description: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            kind: "enum",
+            takes_value: true,
+            required: false,
+            description,
+            values,
+        }
+    }
+
+    const fn bool_opt(name: &'static str, description: &'static str) -> Self {
+        Self {
+            name,
+            kind: "boolean",
+            takes_value: false,
+            required: false,
+            description,
+            values: &[],
+        }
+    }
 }
 
 struct Command {
     name: &'static str,
+    aliases: &'static [&'static str],
     summary: &'static str,
-    /// `read`, `write` or `consequential`.
-    effect: &'static str,
+    effect: AxEffect,
+    read_only: bool,
+    protocol: bool,
     flags: &'static [Flag],
     refusals: &'static [&'static str],
     example: &'static str,
 }
 
-const BUNDLE: Flag = Flag {
-    name: "bundle",
-    takes_value: true,
-    description: "Path to the .ouro bundle (default: the current directory)",
-};
+const BUNDLE: Flag = Flag::str_opt(
+    "bundle",
+    "Path to the .ouro bundle (default: the current directory)",
+);
+const LANE: Flag = Flag::enum_opt(
+    "lane",
+    &["outward", "inner"],
+    "Provider lane: outward or inner (default: outward)",
+);
+const TRUST: Flag = Flag::enum_opt(
+    "trust",
+    &["stranger", "acquaintance", "friend", "family"],
+    "Trust level: stranger, acquaintance, friend or family (default: friend)",
+);
+const SYNTHETIC: Flag = Flag::bool_opt(
+    "synthetic",
+    "Use the offline synthetic model instead of the lane's provider",
+);
+const CRED_STDIN: Flag = Flag::bool_opt(
+    "credential-stdin",
+    "Read the provider credential from stdin",
+);
+const CRED_FILE: Flag = Flag::str_opt("credential-file", "File holding the provider credential");
+const ALLOW_ENV: Flag = Flag::bool_opt(
+    "allow-env",
+    "Allow standard provider env var fallback (for headless CI/tests)",
+);
 
-const fn serve_command(
-    name: &'static str,
-    summary: &'static str,
-    example: &'static str,
-) -> Command {
-    Command {
-        name,
-        summary,
-        effect: "write",
-        flags: SERVE_FLAGS,
-        refusals: &[
-            "bundle_not_ready",
-            "credential_required",
-            "provider_unsupported",
-            "serve_failed",
-        ],
-        example,
-    }
-}
-
-const SERVE_FLAGS: &[Flag] = &[
+const SERVE_MCP_FLAGS: &[Flag] = &[
     BUNDLE,
-    Flag {
-        name: "lane",
-        takes_value: true,
-        description: "outward or inner (default: outward)",
-    },
-    Flag {
-        name: "trust",
-        takes_value: true,
-        description: "Trust granted to the connected client: stranger, acquaintance, friend or family (default: friend)",
-    },
-    Flag {
-        name: "synthetic",
-        takes_value: false,
-        description: "Use the offline synthetic model instead of the lane's provider",
-    },
-    Flag {
-        name: "credential-file",
-        takes_value: true,
-        description: "File holding the provider credential (stdin carries the protocol)",
-    },
+    LANE,
+    TRUST,
+    SYNTHETIC,
+    CRED_FILE,
+    ALLOW_ENV,
+    Flag::str_opt(
+        "http",
+        "Serve bearer-authenticated Streamable HTTP on a loopback address (e.g. 127.0.0.1:0)",
+    ),
+    Flag::str_opt(
+        "token",
+        "Bearer token for --http mode (mints random if omitted)",
+    ),
 ];
+
+const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
 
 const COMMANDS: &[Command] = &[
     Command {
         name: "status",
-        summary: "Show whether the bundle is ready and what its arc store holds",
-        effect: "read",
+        aliases: &[],
+        summary: "Show whether the daemon and bundle are ready and what the arc store holds",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
         flags: &[BUNDLE],
-        refusals: &["bundle_unreadable"],
+        refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
+        name: "up",
+        aliases: &[],
+        summary: "Start ouro-daemon on loopback with bearer auth and verify /v1/health",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            Flag::str_opt("addr", "Loopback bind address (default: 127.0.0.1:0)"),
+            Flag::bool_opt(
+                "foreground",
+                "Run the daemon in the foreground until shutdown instead of detaching",
+            ),
+            LANE,
+            SYNTHETIC,
+            CRED_FILE,
+            CRED_STDIN,
+            ALLOW_ENV,
+        ],
+        refusals: &[
+            "bundle_unreadable",
+            "bundle_not_ready",
+            "credential_required",
+            "provider_unsupported",
+            "control_api_error",
+        ],
+        example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
+    },
+    Command {
+        name: "down",
+        aliases: &[],
+        summary: "Stop a running ouro-daemon cleanly and flush its continuity snapshots",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[BUNDLE],
+        refusals: &["bundle_unreadable", "control_api_error"],
+        example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
+    },
+    Command {
         name: "doctor",
-        summary: "Check the bundle and name who repairs each problem",
-        effect: "read",
+        aliases: &[],
+        summary: "Check the bundle, lanes, plugins, and sandbox and name who repairs each finding",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable"],
         example: "ouro-v2 doctor --json",
     },
     Command {
+        name: "auth",
+        aliases: &[],
+        summary: "Store, check, or delete a provider credential in OS keychain or agent vault",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            Flag::str_req(
+                "provider",
+                "Provider name (e.g. anthropic, openai, github-copilot)",
+            ),
+            Flag::bool_opt(
+                "check",
+                "Check whether a credential is configured without exposing it",
+            ),
+            Flag::bool_opt("delete", "Remove the stored credential for this provider"),
+            CRED_STDIN,
+            CRED_FILE,
+            ALLOW_ENV,
+        ],
+        refusals: &["bundle_unreadable", "credential_error"],
+        example: "ouro-v2 auth --provider anthropic --check --json",
+    },
+    Command {
         name: "bundle inspect",
-        summary: "List the lanes, senses, psyche files, habits and skills of a bundle",
-        effect: "read",
+        aliases: &[],
+        summary: "List the lanes, senses, psyche files, habits, skills, and plugins of a bundle",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable"],
         example: "ouro-v2 bundle inspect --json",
     },
     Command {
         name: "migrate-arc",
-        summary: "Import a v1 arc/ directory into the v2 SQLite store (idempotent)",
-        effect: "write",
-        flags: &[BUNDLE],
+        aliases: &[],
+        summary: "Import v1 arc/ into the v2 SQLite store and optionally export git-sync snapshots",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            Flag::bool_opt(
+                "export",
+                "Export deterministic arc/ git-sync snapshots after import",
+            ),
+            Flag::bool_opt(
+                "prune-stale",
+                "Remove stale v2-exported snapshot files whose records were deleted",
+            ),
+        ],
         refusals: &["bundle_unreadable", "arc_store_error"],
-        example: "ouro-v2 migrate-arc --json",
+        example: "ouro-v2 migrate-arc --export --prune-stale --json",
+    },
+    Command {
+        name: "senses",
+        aliases: &[],
+        summary: "Inspect configured senses and toggle the non-LLM outbound pause switch",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            Flag::bool_opt(
+                "pause",
+                "Pause outbound notices immediately without calling a model",
+            ),
+            Flag::bool_opt("resume", "Resume outbound notices across senses"),
+        ],
+        refusals: &["bundle_unreadable", "arc_store_error"],
+        example: "ouro-v2 senses --json",
+    },
+    Command {
+        name: "approvals",
+        aliases: &["approve"],
+        summary: "List pending digest-bound approvals or decide one with its exact digest",
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            Flag::str_opt(
+                "session",
+                "Session id of the waiting turn (resolved from checkpoint if omitted)",
+            ),
+            Flag::str_opt("checkpoint", "checkpoint_id to approve or deny"),
+            Flag::str_opt(
+                "digest",
+                "Exact SHA-256 digest bound to the pending tool call",
+            ),
+            Flag::bool_opt("deny", "Deny instead of approve"),
+            LANE,
+            TRUST,
+            SYNTHETIC,
+            CRED_STDIN,
+            CRED_FILE,
+            ALLOW_ENV,
+        ],
+        refusals: &["turn_failed", "approval_not_found", "credential_required"],
+        example: "ouro-v2 approvals --json",
+    },
+    Command {
+        name: "mcp-serve",
+        aliases: &[],
+        summary: "Serve MCP 2025-11-25 (tools, resources, prompts, Composed UI App Views) on stdio or loopback HTTP",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: true,
+        flags: SERVE_MCP_FLAGS,
+        refusals: &[
+            "bundle_not_ready",
+            "credential_required",
+            "provider_unsupported",
+            "serve_failed",
+        ],
+        example: "ouro-v2 mcp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
+    },
+    Command {
+        name: "acp-serve",
+        aliases: &[],
+        summary: "Serve the Agent Client Protocol on stdio so IDEs and agent panes can drive this agent",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: true,
+        flags: SERVE_ACP_FLAGS,
+        refusals: &[
+            "bundle_not_ready",
+            "credential_required",
+            "provider_unsupported",
+            "serve_failed",
+        ],
+        example: "ouro-v2 acp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
     },
     Command {
         name: "run-turn",
-        summary: "Run one turn for a session and keep its history",
-        effect: "write",
+        aliases: &[],
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and compaction",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
         flags: &[
             BUNDLE,
-            Flag {
-                name: "message",
-                takes_value: true,
-                description: "The user message for this turn (required)",
-            },
-            Flag {
-                name: "session",
-                takes_value: true,
-                description: "Session id; the same id continues the same conversation (default: cli)",
-            },
-            Flag {
-                name: "lane",
-                takes_value: true,
-                description: "outward or inner (default: outward)",
-            },
-            Flag {
-                name: "trust",
-                takes_value: true,
-                description: "stranger, acquaintance, friend or family (default: friend)",
-            },
-            Flag {
-                name: "inbound-key",
-                takes_value: true,
-                description: "Idempotency key; replaying a key never runs the model twice",
-            },
-            Flag {
-                name: "synthetic",
-                takes_value: false,
-                description: "Use the offline synthetic model instead of the lane's provider",
-            },
-            Flag {
-                name: "credential-stdin",
-                takes_value: false,
-                description: "Read the provider credential from stdin",
-            },
+            Flag::str_req("message", "The user message for this turn"),
+            Flag::str_opt(
+                "session",
+                "Session id; the same id continues the same conversation (default: cli)",
+            ),
+            LANE,
+            TRUST,
+            Flag::str_opt(
+                "inbound-key",
+                "Idempotency key; replaying a key never runs the model twice",
+            ),
+            Flag::bool_opt(
+                "local",
+                "Run locally even if ouro-daemon is running for this bundle",
+            ),
+            SYNTHETIC,
+            CRED_STDIN,
+            CRED_FILE,
+            ALLOW_ENV,
         ],
         refusals: &[
             "bundle_not_ready",
@@ -180,229 +398,321 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 run-turn --synthetic --message 'hello' --json",
     },
     Command {
-        name: "approve",
-        summary: "Answer a pending approval from run-turn, bound to its digest",
-        effect: "consequential",
-        flags: &[
-            BUNDLE,
-            Flag {
-                name: "session",
-                takes_value: true,
-                description: "Session id of the waiting turn (required)",
-            },
-            Flag {
-                name: "checkpoint",
-                takes_value: true,
-                description: "checkpoint_id from the run-turn result (required)",
-            },
-            Flag {
-                name: "digest",
-                takes_value: true,
-                description: "digest from the run-turn result (required)",
-            },
-            Flag {
-                name: "deny",
-                takes_value: false,
-                description: "Deny instead of approve",
-            },
-            Flag {
-                name: "trust",
-                takes_value: true,
-                description: "Your trust level: friend or family (default: friend)",
-            },
-            Flag {
-                name: "synthetic",
-                takes_value: false,
-                description: "Use the offline synthetic model",
-            },
-            Flag {
-                name: "credential-stdin",
-                takes_value: false,
-                description: "Read the provider credential from stdin",
-            },
-        ],
-        refusals: &["turn_failed", "approval_not_found", "credential_required"],
-        example: "ouro-v2 approve --session s --checkpoint <id> --digest <digest> --json",
-    },
-    serve_command(
-        "mcp-serve",
-        "Serve this agent as an MCP 2025-11-25 server over stdio (tools, resources, prompts, app views)",
-        "ouro-v2 mcp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
-    ),
-    serve_command(
-        "acp-serve",
-        "Serve this agent over the Agent Client Protocol on stdio, so IDEs and agent panes can drive it",
-        "ouro-v2 acp-serve --bundle ~/AgentBundles/me.ouro --synthetic",
-    ),
-    Command {
         name: "help",
-        summary: "Describe every command, flag and refusal",
-        effect: "read",
+        aliases: &[],
+        summary: "Print machine-readable command catalog (--json) or human help",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
         flags: &[],
         refusals: &[],
         example: "ouro-v2 help --json",
     },
 ];
 
-fn command_json(c: &Command) -> Value {
-    json!({
-        "name": c.name,
-        "summary": c.summary,
-        "effect": c.effect,
-        "flags": c.flags.iter().map(|f| json!({
-            "name": format!("--{}", f.name),
-            "takes_value": f.takes_value,
+fn command_input_schema(c: &Command) -> Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for f in c.flags {
+        let schema_type = match f.kind {
+            "boolean" => "boolean",
+            "number" => "number",
+            _ => "string",
+        };
+        let mut field = json!({
+            "type": schema_type,
             "description": f.description,
-        })).collect::<Vec<_>>(),
-        "refusals": c.refusals,
-        "example": c.example,
+        });
+        if !f.values.is_empty() {
+            field["enum"] = json!(f.values);
+        }
+        if f.required {
+            required.push(json!(f.name));
+        }
+        properties.insert(f.name.to_string(), field);
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
     })
 }
 
+fn command_usage(c: &Command) -> String {
+    let mut parts = vec![TOOL_NAME.to_string()];
+    parts.extend(c.name.split_whitespace().map(str::to_string));
+    for f in c.flags {
+        let token = if !f.takes_value {
+            format!("--{}", f.name)
+        } else if !f.values.is_empty() {
+            format!("--{} {}", f.name, f.values.join("|"))
+        } else {
+            format!("--{} <{}>", f.name, f.name)
+        };
+        if f.required {
+            parts.push(token);
+        } else {
+            parts.push(format!("[{token}]"));
+        }
+    }
+    parts.join(" ")
+}
+
+fn command_manifest(c: &Command) -> Value {
+    let mut m = json!({
+        "name": c.name,
+        "aliases": c.aliases,
+        "effect": c.effect.as_str(),
+        "whoSees": c.effect.who_sees(),
+        "readOnly": c.read_only,
+        "needsWhy": false,
+        "dryRun": false,
+        "runs": true,
+        "summary": c.summary,
+        "usage": command_usage(c),
+        "inputSchema": command_input_schema(c),
+        "flags": c.flags.iter().map(|f| json!({
+            "name": format!("--{}", f.name),
+            "type": f.kind,
+            "takes_value": f.takes_value,
+            "required": f.required,
+            "values": f.values,
+            "description": f.description,
+        })).collect::<Vec<_>>(),
+        "refusals": c.refusals,
+        "examples": [c.example],
+        "example": c.example,
+        "hidden": false,
+    });
+    if c.protocol {
+        m["protocol"] = json!(true);
+    }
+    m
+}
+
+/// Machine-readable Ouro AX catalog matching `ourostack/ouro-ui-core/rust/ouro-ax::CliCatalog::help_json`.
 pub fn help_json() -> Value {
     json!({
-        "name": "ouro-v2",
-        "about": "The Ouroboros v2 engine: inspect a bundle, import its arc, run turns.",
-        "global_flags": [{"name": "--json", "description": "Print the result as one JSON envelope"}],
-        "exit_codes": {
-            "0": "done", "1": "refused or failed", "2": "usage error", "3": "findings: it ran and found problems"
+        "tool": TOOL_NAME,
+        "name": TOOL_NAME,
+        "about": [
+            "Ouroboros v2 engine CLI: run the daemon, inspect bundles, manage auth/senses/approvals, and run turns."
+        ],
+        "effects": {
+            "private": "Only you see these",
+            "others": "Other people see these",
         },
-        "commands": COMMANDS.iter().map(command_json).collect::<Vec<_>>(),
+        "global_flags": [
+            {"name": "--json", "description": "Print one single-line JSON document on stdout instead of text."},
+            {"name": "--help", "description": "Show command help."}
+        ],
+        "commands": COMMANDS.iter().map(command_manifest).collect::<Vec<_>>(),
+        "switches": [],
+        "agents": [],
+        "personOnly": [],
+        "exitCodes": exit_codes_manifest(),
+        "voice": [],
+        "errorShape": {
+            "error": {
+                "code": "<slug>",
+                "exit": "<exit code>",
+                "thing": "<command or flag>",
+                "problem": "<what's wrong>",
+                "fix": "<exact command or action to run instead, or null>",
+                "message": "<thing>: <problem>. Fix: <fix>."
+            }
+        }
     })
 }
 
 struct Parsed {
     json: bool,
     command: String,
+    invoked_as: String,
     flags: BTreeMap<String, Option<String>>,
 }
 
 struct Usage {
-    message: String,
+    thing: String,
+    problem: String,
+    fix: String,
     valid: Vec<String>,
 }
 
-fn lookup(words: &[&str]) -> Option<&'static Command> {
-    let two = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+fn all_command_names() -> Vec<&'static str> {
     COMMANDS
         .iter()
-        .find(|c| c.name == two)
-        .or_else(|| COMMANDS.iter().find(|c| Some(&c.name) == words.first()))
+        .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
+        .collect()
+}
+
+fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
+    if words.len() >= 2 {
+        let two = format!("{} {}", words[0], words[1]);
+        if let Some(c) = COMMANDS
+            .iter()
+            .find(|c| c.name == two || c.aliases.contains(&two.as_str()))
+        {
+            return Some((c, 2));
+        }
+    }
+    let first = *words.first()?;
+    COMMANDS
+        .iter()
+        .find(|c| c.name == first || c.aliases.contains(&first))
+        .map(|c| (c, 1))
+}
+
+fn any_flag_takes_value(name: &str) -> bool {
+    COMMANDS
+        .iter()
+        .flat_map(|c| c.flags.iter())
+        .any(|f| f.name == name && f.takes_value)
 }
 
 fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     let mut json = false;
+    let mut help_flag = false;
     let mut words: Vec<&str> = Vec::new();
-    let mut raw_flags: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut raw_flags: Vec<(String, Option<String>)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--json" {
+        if a == "--json" || a == "--json=true" {
             json = true;
         } else if a == "--help" || a == "-h" {
-            words = vec!["help"];
-        } else if let Some(name) = a.strip_prefix("--") {
-            let next = args.get(i + 1).map(String::as_str);
-            let takes = COMMANDS
-                .iter()
-                .flat_map(|c| c.flags.iter())
-                .any(|f| f.name == name && f.takes_value);
-            if takes && next.is_some_and(|n| !n.starts_with("--")) {
-                raw_flags.push((name, next));
-                i += 1;
+            help_flag = true;
+        } else if let Some(rest) = a.strip_prefix("--") {
+            if let Some((name, val)) = rest.split_once('=') {
+                raw_flags.push((name.to_string(), Some(val.to_string())));
             } else {
-                raw_flags.push((name, None));
+                let next = args.get(i + 1).map(String::as_str);
+                if any_flag_takes_value(rest) && next.is_some_and(|n| !n.starts_with("--")) {
+                    raw_flags.push((rest.to_string(), next.map(str::to_string)));
+                    i += 1;
+                } else {
+                    raw_flags.push((rest.to_string(), None));
+                }
             }
         } else {
             words.push(a);
         }
         i += 1;
     }
-    let all_commands = || {
-        COMMANDS
-            .iter()
-            .map(|c| c.name.to_string())
-            .collect::<Vec<_>>()
-    };
-    if words.is_empty() {
-        words = vec!["help"];
+
+    if help_flag || words.is_empty() {
+        return Ok(Parsed {
+            json,
+            command: "help".into(),
+            invoked_as: "help".into(),
+            flags: BTreeMap::new(),
+        });
     }
-    let Some(command) = lookup(&words) else {
+
+    let valid_cmds: Vec<String> = COMMANDS.iter().map(|c| c.name.to_string()).collect();
+    let Some((command, consumed)) = lookup(&words) else {
+        let bad = words.join(" ");
+        let fix = match did_you_mean(&bad, &all_command_names()) {
+            Some(s) => {
+                format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
+            }
+            None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
+        };
         return Err(Usage {
-            message: format!("unknown command `{}`", words.join(" ")),
-            valid: all_commands(),
+            thing: bad.clone(),
+            problem: format!("unknown command `{bad}`"),
+            fix,
+            valid: valid_cmds,
         });
     };
-    let consumed = command.name.split(' ').count();
+
+    let invoked_as = words[..consumed].join(" ");
     if words.len() > consumed {
+        let extra = words[consumed];
         return Err(Usage {
-            message: format!("unexpected argument `{}`", words[consumed]),
+            thing: command.name.into(),
+            problem: format!("unexpected argument `{extra}`"),
+            fix: format!("use `{}`", command.example),
             valid: vec![command.example.to_string()],
         });
     }
+
     let mut flags = BTreeMap::new();
+    let flag_names: Vec<&str> = command.flags.iter().map(|f| f.name).collect();
     for (name, value) in raw_flags {
         let Some(spec) = command.flags.iter().find(|f| f.name == name) else {
+            let valid: Vec<String> = command
+                .flags
+                .iter()
+                .map(|f| format!("--{}", f.name))
+                .collect();
+            let fix = match did_you_mean(&name, &flag_names) {
+                Some(s) => format!("use `--{s}` instead of `--{name}`"),
+                None if !valid.is_empty() => {
+                    format!(
+                        "use one of {} (see `{TOOL_NAME} help --json`)",
+                        valid.join(", ")
+                    )
+                }
+                None => format!("remove `--{name}`; `{}` takes no flags", command.name),
+            };
             return Err(Usage {
-                message: format!("`{}` does not take --{name}", command.name),
-                valid: command
-                    .flags
-                    .iter()
-                    .map(|f| format!("--{}", f.name))
-                    .collect(),
+                thing: format!("--{name}"),
+                problem: format!("`{}` does not accept --{name}", command.name),
+                fix,
+                valid,
             });
         };
-        if spec.takes_value && value.is_none() {
+        if spec.takes_value && value.as_deref().is_none_or(|v| v.is_empty()) {
             return Err(Usage {
-                message: format!("--{name} needs a value"),
+                thing: format!("--{name}"),
+                problem: format!("--{name} requires a value"),
+                fix: format!("pass `--{name} <value>`, e.g. `{}`", command.example),
                 valid: vec![command.example.to_string()],
             });
         }
-        flags.insert(name.to_string(), value.map(str::to_string));
+        if !spec.values.is_empty()
+            && let Some(val) = value.as_deref()
+            && !spec.values.contains(&val)
+        {
+            return Err(Usage {
+                thing: format!("--{name}"),
+                problem: format!("unknown value `{val}` for --{name}"),
+                fix: format!("choose one of: {}", spec.values.join(", ")),
+                valid: spec.values.iter().map(|s| (*s).to_string()).collect(),
+            });
+        }
+        flags.insert(name, value);
     }
+
+    // Check required flags declared in the catalog.
+    let missing: Vec<&str> = command
+        .flags
+        .iter()
+        .filter(|f| f.required && !flags.contains_key(f.name))
+        .map(|f| f.name)
+        .collect();
+    if !missing.is_empty() {
+        let list = missing
+            .iter()
+            .map(|m| format!("--{m}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Usage {
+            thing: command.name.into(),
+            problem: format!("{} requires {list}", command.name),
+            fix: format!("run `{}`", command.example),
+            valid: vec![command.example.to_string()],
+        });
+    }
+
     Ok(Parsed {
         json,
         command: command.name.to_string(),
+        invoked_as,
         flags,
     })
-}
-
-fn next_step(command: &str, why: &str) -> Value {
-    json!({"command": command, "why": why})
-}
-
-enum Done {
-    Ok {
-        data: Value,
-        next: Vec<Value>,
-        text: String,
-    },
-    Findings {
-        data: Value,
-        next: Vec<Value>,
-        text: String,
-    },
-    Refused {
-        code: String,
-        message: String,
-        actor: &'static str,
-        repair: String,
-        detail: Value,
-    },
-}
-
-fn refuse(e: &DaemonError, next_actor: &'static str, repair: &str) -> Done {
-    let detail = match e {
-        DaemonError::BundleNotReady(d) => json!({"diagnostics": d}),
-        _ => json!({}),
-    };
-    Done::Refused {
-        code: e.code().into(),
-        message: e.to_string(),
-        actor: next_actor,
-        repair: repair.into(),
-        detail,
-    }
 }
 
 fn flag<'a>(p: &'a Parsed, name: &str) -> Option<&'a str> {
@@ -413,19 +723,64 @@ fn has(p: &Parsed, name: &str) -> bool {
     p.flags.contains_key(name)
 }
 
-fn parse_trust(p: &Parsed) -> std::result::Result<Trust, Usage> {
+fn parse_trust(p: &Parsed) -> Trust {
     match flag(p, "trust").unwrap_or("friend") {
-        "stranger" => Ok(Trust::Stranger),
-        "acquaintance" => Ok(Trust::Acquaintance),
-        "friend" => Ok(Trust::Friend),
-        "family" => Ok(Trust::Family),
-        other => Err(Usage {
-            message: format!("unknown trust `{other}`"),
-            valid: ["stranger", "acquaintance", "friend", "family"]
-                .map(String::from)
-                .to_vec(),
-        }),
+        "stranger" => Trust::Stranger,
+        "acquaintance" => Trust::Acquaintance,
+        "family" => Trust::Family,
+        _ => Trust::Friend,
     }
+}
+
+fn parse_lane(p: &Parsed) -> LaneName {
+    match flag(p, "lane").unwrap_or("outward") {
+        "inner" => LaneName::Inner,
+        _ => LaneName::Outward,
+    }
+}
+
+fn read_credential_lookup(p: &Parsed, stdin: &mut dyn Read) -> CredentialLookup {
+    let inline = if let Some(path) = flag(p, "credential-file") {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| (s, CredentialSource::File))
+    } else if has(p, "credential-stdin") {
+        let mut buf = String::new();
+        let _ = stdin.read_to_string(&mut buf);
+        Some((buf, CredentialSource::Stdin))
+    } else {
+        None
+    };
+    CredentialLookup {
+        inline,
+        allow_env_fallback: has(p, "allow-env"),
+        env_override: None,
+    }
+}
+
+fn daemon_error_outcome(
+    action: &str,
+    e: &DaemonError,
+    actor: &'static str,
+    fix: &str,
+) -> OutcomeBuilder {
+    let detail = match e {
+        DaemonError::BundleNotReady(d) => Some(json!({"diagnostics": d})),
+        _ => Some(json!({})),
+    };
+    OutcomeBuilder::failed(
+        action,
+        AxErrorShape {
+            code: e.code().into(),
+            exit: EXIT_ERROR,
+            thing: action.into(),
+            problem: e.to_string(),
+            fix: Some(fix.into()),
+            actor: Some(actor.into()),
+            valid: None,
+            detail,
+        },
+    )
 }
 
 fn model_for(
@@ -433,7 +788,7 @@ fn model_for(
     daemon: &Daemon,
     lane: LaneName,
     stdin: &mut dyn Read,
-) -> std::result::Result<Box<dyn ModelExecutor>, Done> {
+) -> std::result::Result<Arc<dyn ModelExecutor>, Box<OutcomeBuilder>> {
     let provider = daemon
         .bundle()
         .agent
@@ -442,156 +797,712 @@ fn model_for(
         .clone()
         .unwrap_or_default();
     if has(p, "synthetic") || provider == SYNTHETIC_PROVIDER {
-        return Ok(Box::new(SyntheticModel));
+        return Ok(Arc::new(SyntheticModel));
     }
-    let mut credential = String::new();
-    if let Some(path) = flag(p, "credential-file") {
-        credential = std::fs::read_to_string(path).unwrap_or_default();
-    } else if has(p, "credential-stdin") {
-        let _ = stdin.read_to_string(&mut credential);
-    }
-    let credential = credential.trim();
-    if credential.is_empty() {
-        return Err(Done::Refused {
-            code: "credential_required".into(),
-            message: format!("lane `{}` uses provider `{provider}`, which needs a credential", lane.as_str()),
-            actor: "agent-runnable",
-            repair: "Pipe the credential on stdin and add --credential-stdin, or use --synthetic for an offline check. This milestone does not read the vault.".into(),
-            detail: json!({"provider": provider}),
-        });
-    }
-    let settings = ouro_daemon::provider_settings(&provider, credential).map_err(|e| {
-        refuse(
+    let lookup = read_credential_lookup(p, stdin);
+    match daemon.build_lane_executor(lane, &lookup) {
+        Ok(exec) => Ok(exec.as_arc()),
+        Err(DaemonError::CredentialRequired { provider }) => Err(Box::new(OutcomeBuilder::failed(
+            &p.command,
+            AxErrorShape {
+                code: "credential_required".into(),
+                exit: EXIT_ERROR,
+                thing: format!("lane `{}`", lane.as_str()),
+                problem: format!("provider `{provider}` needs a credential"),
+                fix: Some(format!(
+                    "run `{TOOL_NAME} auth --provider {provider} --credential-stdin`, pass `--credential-stdin`, or use `--synthetic`"
+                )),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: Some(json!({"provider": provider})),
+            },
+        ))),
+        Err(e @ DaemonError::UnsupportedProvider(_)) => Err(Box::new(daemon_error_outcome(
+            &p.command,
             &e,
             "human-choice",
-            "Pick a supported provider with `ouro use`.",
-        )
-    })?;
-    let transport: Arc<dyn HttpTransport> =
-        Arc::new(UreqTransport::new(&TransportConfig::default()));
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    Ok(build_executor(
-        settings,
-        &BuildContext {
-            transport,
-            clock,
-            sink: Arc::new(NullSink),
-        },
-    ))
+            "choose a supported provider with `ouro use`",
+        ))),
+        Err(e) => Err(Box::new(daemon_error_outcome(
+            &p.command,
+            &e,
+            "agent-runnable",
+            &format!("run `{TOOL_NAME} doctor --json` and fix the reported lane problem"),
+        ))),
+    }
 }
 
-fn turn_done(r: ouro_daemon::TurnReport) -> Done {
-    let mut next = Vec::new();
-    let text = format!("{}: {}", r.status, r.text);
-    if let Some(a) = &r.approval {
-        next.push(next_step(
-            &format!(
-                "ouro-v2 approve --session <session> --checkpoint {} --digest {}",
-                a["checkpoint_id"].as_str().unwrap_or(""),
-                a["digest"].as_str().unwrap_or("")
+fn live_client_for(bundle_root: &Path) -> Option<(ouro_daemon::DaemonDescriptor, ControlClient)> {
+    let desc = read_descriptor(bundle_root)?;
+    let client = ControlClient::from_descriptor(&desc);
+    client.health().ok().map(|_| (desc, client))
+}
+
+fn turn_outcome(action: &str, session: &str, r: &Value) -> OutcomeBuilder {
+    let status = r["status"].as_str().unwrap_or("completed");
+    let text = r["text"].as_str().unwrap_or("");
+    let mut out = OutcomeBuilder::done(action, format!("{status}: {text}"));
+    out.target = Some(AxRef {
+        kind: "conversation".into(),
+        id: session.into(),
+        name: None,
+    });
+    out.data = Some(r.clone());
+    if let Some(a) = r.get("approval").filter(|v| !v.is_null()) {
+        let cp = a["checkpoint_id"].as_str().unwrap_or("");
+        let digest = a["digest"].as_str().unwrap_or("");
+        let tool = a["tool"].as_str().unwrap_or("tool");
+        let resume_cmd = format!(
+            "{TOOL_NAME} approvals --session {session} --checkpoint {cp} --digest {digest} --json"
+        );
+        out.state = OutcomeState::NeedsHuman;
+        out.summary = format!("Turn paused awaiting digest-bound approval for `{tool}`.");
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(false),
+            how: "consequential tool suspended in SQLite approval checkpoint".into(),
+        };
+        out.human = Some(OutcomeHuman {
+            reason: format!("A person must approve `{tool}` with its exact digest."),
+            resume: next_step(
+                resume_cmd.clone(),
+                "approve this exact call (add --deny to refuse)",
             ),
-            "the turn is waiting for a person to approve exactly this call",
-        ));
+        });
+        out.next = vec![next_step(
+            resume_cmd,
+            "approve or deny the pending consequential tool call",
+        )];
     } else {
-        next.push(next_step(
-            "ouro-v2 run-turn --message <next message> --session <same session>",
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(true),
+            how: "persisted turn history and journaled completion".into(),
+        };
+        out.next = vec![next_step(
+            format!("{TOOL_NAME} run-turn --session {session} --message <next> --json"),
             "continue the same conversation",
-        ));
+        )];
     }
-    Done::Ok {
-        data: r.to_json(),
-        next,
-        text,
-    }
+    out
 }
 
 pub type Stdout = Option<Box<dyn Write + Send>>;
 
-fn execute(p: &Parsed, stdin: &mut dyn Read, stdout: Stdout) -> std::result::Result<Done, Usage> {
-    if p.command == "help" {
-        return Ok(Done::Ok {
-            data: help_json(),
-            next: vec![next_step("ouro-v2 status --json", "check a bundle")],
-            text: COMMANDS
-                .iter()
-                .map(|c| format!("{:<16}{}", c.name, c.summary))
-                .collect::<Vec<_>>()
-                .join("\n"),
+enum ExecResult {
+    Help {
+        text: String,
+        json: Value,
+    },
+    Outcome {
+        outcome: Box<OutcomeBuilder>,
+        text: String,
+    },
+    ProtocolDone,
+}
+
+fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
+    let root = daemon.bundle().root().to_path_buf();
+    let agent = daemon.bundle().agent.name.clone();
+    if let Some((desc, _)) = live_client_for(&root) {
+        let mut out = OutcomeBuilder::done(
+            "up",
+            format!(
+                "Daemon for `{agent}` is already running at http://{}.",
+                desc.addr
+            ),
+        );
+        out.target = Some(AxRef {
+            kind: "daemon".into(),
+            id: agent.clone(),
+            name: None,
         });
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(true),
+            how: "verified live GET /v1/health on existing loopback control API".into(),
+        };
+        out.data = Some(json!({
+            "agent": agent,
+            "pid": desc.pid,
+            "addr": desc.addr,
+            "url": desc.base_url(),
+            "already_running": true,
+        }));
+        out.next = vec![
+            next_step(
+                format!("{TOOL_NAME} status --bundle {} --json", root.display()),
+                "check daemon status",
+            ),
+            next_step(
+                format!("{TOOL_NAME} down --bundle {} --json", root.display()),
+                "stop the daemon",
+            ),
+        ];
+        return ExecResult::Outcome {
+            text: format!("daemon {agent} already running at http://{}", desc.addr),
+            outcome: Box::new(out),
+        };
     }
-    for (command, needed) in [
-        ("run-turn", &["message"][..]),
-        ("approve", &["session", "checkpoint", "digest"][..]),
-    ] {
-        let missing: Vec<String> = needed
-            .iter()
-            .filter(|n| p.command == command && flag(p, n).is_none())
-            .map(|n| format!("--{n}"))
-            .collect();
-        if !missing.is_empty() {
-            return Err(Usage {
-                message: format!("{command} needs {}", missing.join(", ")),
-                valid: COMMANDS
-                    .iter()
-                    .filter(|c| c.name == command)
-                    .map(|c| c.example.to_string())
-                    .collect(),
-            });
+    // Recover stale descriptor if a previous daemon exited ungracefully.
+    if read_descriptor(&root).is_some() {
+        remove_descriptor(&root);
+    }
+
+    if has(p, "foreground") {
+        let model = match model_for(p, &daemon, lane, stdin) {
+            Ok(m) => m,
+            Err(o) => {
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|e| error_line(TOOL_NAME, e))
+                    .unwrap_or_default();
+                return ExecResult::Outcome { outcome: o, text };
+            }
+        };
+        let daemon = Arc::new(daemon);
+        let sense_host =
+            build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![]).ok();
+        let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
+        let server = match ControlServer::start(
+            Arc::clone(&daemon),
+            model,
+            sense_host,
+            ControlConfig {
+                bind_addr,
+                bearer_token: None,
+                write_descriptor: true,
+                default_lane: lane,
+            },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let o = daemon_error_outcome(
+                    "up",
+                    &e,
+                    "agent-runnable",
+                    "pass a valid loopback `--addr 127.0.0.1:<port>`",
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                return ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                };
+            }
+        };
+        while !server.is_stopped() {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = daemon.flush_snapshots_if_due();
         }
+        let _ = daemon.flush_snapshots_now();
+        let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
+        out.data = Some(json!({"agent": agent, "stopped": true}));
+        return ExecResult::Outcome {
+            text: format!("daemon {agent} stopped"),
+            outcome: Box::new(out),
+        };
     }
-    parse_trust(p)?;
-    let lane = match flag(p, "lane").unwrap_or("outward") {
-        "outward" => LaneName::Outward,
-        "inner" => LaneName::Inner,
-        other => {
-            return Err(Usage {
-                message: format!("unknown lane `{other}`"),
-                valid: vec!["outward".into(), "inner".into()],
-            });
+
+    // Background mode: validate model/bundle up front, spawn detached `ouro-v2 up --foreground`,
+    // and verify `/v1/health` before returning.
+    if let Err(o) = model_for(p, &daemon, lane, stdin) {
+        let text = o
+            .error
+            .as_ref()
+            .map(|e| error_line(TOOL_NAME, e))
+            .unwrap_or_default();
+        return ExecResult::Outcome { outcome: o, text };
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            let o = OutcomeBuilder::failed(
+                "up",
+                AxErrorShape {
+                    code: "spawn_failed".into(),
+                    exit: EXIT_ERROR,
+                    thing: "up".into(),
+                    problem: format!("cannot locate ouro-v2 executable: {e}"),
+                    fix: Some(format!("run `{TOOL_NAME} up --foreground` directly")),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            };
         }
     };
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args(["up", "--foreground", "--bundle"])
+        .arg(&root)
+        .args(["--lane", lane.as_str()]);
+    if let Some(addr) = flag(p, "addr") {
+        cmd.args(["--addr", addr]);
+    }
+    if has(p, "synthetic") {
+        cmd.arg("--synthetic");
+    }
+    if has(p, "allow-env") {
+        cmd.arg("--allow-env");
+    }
+    if let Some(cf) = flag(p, "credential-file") {
+        cmd.args(["--credential-file", cf]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let o = OutcomeBuilder::failed(
+                "up",
+                AxErrorShape {
+                    code: "spawn_failed".into(),
+                    exit: EXIT_ERROR,
+                    thing: "up".into(),
+                    problem: format!("failed to launch background daemon: {e}"),
+                    fix: Some(format!(
+                        "run `{TOOL_NAME} up --foreground --bundle {}`",
+                        root.display()
+                    )),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            };
+        }
+    };
+    let child_pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some((desc, _)) = live_client_for(&root)
+            && desc.pid == child_pid
+        {
+            let mut out = OutcomeBuilder::done(
+                "up",
+                format!("Started daemon for `{agent}` at http://{}.", desc.addr),
+            );
+            out.target = Some(AxRef {
+                kind: "daemon".into(),
+                id: agent.clone(),
+                name: None,
+            });
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "verified GET /v1/health on loopback control API".into(),
+            };
+            out.data = Some(json!({
+                "agent": agent,
+                "pid": desc.pid,
+                "addr": desc.addr,
+                "url": desc.base_url(),
+                "already_running": false,
+            }));
+            out.next = vec![
+                next_step(
+                    format!("{TOOL_NAME} status --bundle {} --json", root.display()),
+                    "check daemon status",
+                ),
+                next_step(
+                    format!("{TOOL_NAME} down --bundle {} --json", root.display()),
+                    "stop the daemon",
+                ),
+            ];
+            return ExecResult::Outcome {
+                text: format!(
+                    "daemon {agent} up at http://{} (pid {})",
+                    desc.addr, desc.pid
+                ),
+                outcome: Box::new(out),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let o = OutcomeBuilder::failed(
+        "up",
+        AxErrorShape {
+            code: "control_api_error".into(),
+            exit: EXIT_ERROR,
+            thing: "up".into(),
+            problem: "daemon did not report healthy on loopback within 5s".into(),
+            fix: Some(format!(
+                "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
+                root.display()
+            )),
+            actor: Some("agent-runnable".into()),
+            valid: None,
+            detail: None,
+        },
+    );
+    let text = o
+        .error
+        .as_ref()
+        .map(|s| error_line(TOOL_NAME, s))
+        .unwrap_or_default();
+    ExecResult::Outcome {
+        outcome: Box::new(o),
+        text,
+    }
+}
+
+fn run_down(daemon: &Daemon) -> ExecResult {
+    let root = daemon.bundle().root();
+    let agent = &daemon.bundle().agent.name;
+    let Some(desc) = read_descriptor(root) else {
+        let mut out = OutcomeBuilder::done("down", format!("Daemon for `{agent}` is not running."));
+        out.data = Some(json!({"agent": agent, "was_running": false}));
+        out.next = vec![next_step(
+            format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+            "start the daemon",
+        )];
+        return ExecResult::Outcome {
+            text: format!("daemon {agent}: not running"),
+            outcome: Box::new(out),
+        };
+    };
+    let client = ControlClient::from_descriptor(&desc);
+    let shut_ok = client.shutdown().is_ok();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && read_descriptor(root).is_some() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    remove_descriptor(root);
+    let mut out = OutcomeBuilder::done(
+        "down",
+        if shut_ok {
+            format!(
+                "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.",
+                desc.pid
+            )
+        } else {
+            format!(
+                "Cleaned up stale daemon descriptor for `{agent}` (pid {}).",
+                desc.pid
+            )
+        },
+    );
+    out.target = Some(AxRef {
+        kind: "daemon".into(),
+        id: agent.clone(),
+        name: None,
+    });
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(read_descriptor(root).is_none()),
+        how: "verified control API shutdown and removed state/daemon.json".into(),
+    };
+    out.data = Some(json!({
+        "agent": agent,
+        "pid": desc.pid,
+        "was_running": shut_ok,
+    }));
+    out.next = vec![next_step(
+        format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+        "start the daemon again",
+    )];
+    ExecResult::Outcome {
+        text: format!("daemon {agent}: stopped"),
+        outcome: Box::new(out),
+    }
+}
+
+fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
+    let provider = flag(p, "provider").unwrap_or_default();
+    let creds = daemon.credentials();
+    let allow_env = has(p, "allow-env");
+
+    if has(p, "delete") {
+        let _ = creds.delete(provider);
+        let mut out = OutcomeBuilder::done(
+            "auth",
+            format!("Removed stored credential for `{provider}`."),
+        );
+        out.target = Some(AxRef {
+            kind: "provider".into(),
+            id: provider.into(),
+            name: None,
+        });
+        out.data = Some(json!({"provider": provider, "deleted": true}));
+        out.next = vec![next_step(
+            format!("{TOOL_NAME} auth --provider {provider} --check --json"),
+            "confirm credential status",
+        )];
+        return ExecResult::Outcome {
+            text: format!("auth {provider}: deleted"),
+            outcome: Box::new(out),
+        };
+    }
+
+    if has(p, "credential-stdin") || flag(p, "credential-file").is_some() {
+        let secret = if let Some(path) = flag(p, "credential-file") {
+            std::fs::read_to_string(path).unwrap_or_default()
+        } else {
+            let mut buf = String::new();
+            let _ = stdin.read_to_string(&mut buf);
+            buf
+        };
+        let secret = secret.trim();
+        if secret.is_empty() {
+            let o = OutcomeBuilder::failed(
+                "auth",
+                AxErrorShape {
+                    code: "credential_error".into(),
+                    exit: EXIT_ERROR,
+                    thing: "auth".into(),
+                    problem: format!("empty credential supplied for `{provider}`"),
+                    fix: Some(format!(
+                        "pipe a non-empty secret into `{TOOL_NAME} auth --provider {provider} --credential-stdin`"
+                    )),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            };
+        }
+        return match creds.store(provider, secret) {
+            Ok(source) => {
+                let mut out = OutcomeBuilder::done(
+                    "auth",
+                    format!("Stored credential for `{provider}` in {}.", source.as_str()),
+                );
+                out.target = Some(AxRef {
+                    kind: "provider".into(),
+                    id: provider.into(),
+                    name: None,
+                });
+                out.data = Some(json!({
+                    "provider": provider,
+                    "stored": true,
+                    "source": source.as_str(),
+                }));
+                out.next = vec![next_step(
+                    format!("{TOOL_NAME} auth --provider {provider} --check --json"),
+                    "verify credential lookup",
+                )];
+                ExecResult::Outcome {
+                    text: format!("auth {provider}: stored in {}", source.as_str()),
+                    outcome: Box::new(out),
+                }
+            }
+            Err(e) => {
+                let o = OutcomeBuilder::failed(
+                    "auth",
+                    AxErrorShape {
+                        code: "credential_error".into(),
+                        exit: EXIT_ERROR,
+                        thing: "auth".into(),
+                        problem: e.to_string(),
+                        fix: Some(format!(
+                            "configure an agent vault or unlock the OS keychain, or pass `--credential-stdin` to `{TOOL_NAME} run-turn`"
+                        )),
+                        actor: Some("human-required".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                }
+            }
+        };
+    }
+
+    // Default or --check: inspect status without revealing any secret value.
+    let status = creds.status(provider, allow_env);
+    let mut out = OutcomeBuilder::done(
+        "auth",
+        if status.configured {
+            format!(
+                "Credential for `{provider}` is configured (source: {}).",
+                status.source.map_or("unknown", CredentialSource::as_str)
+            )
+        } else {
+            format!("No credential configured for `{provider}`.")
+        },
+    );
+    out.target = Some(AxRef {
+        kind: "provider".into(),
+        id: provider.into(),
+        name: None,
+    });
+    out.data = Some(serde_json::to_value(&status).unwrap_or_else(|_| json!({})));
+    out.next = vec![next_step(
+        format!("{TOOL_NAME} auth --provider {provider} --credential-stdin --json"),
+        "store a credential for this provider",
+    )];
+    ExecResult::Outcome {
+        text: format!(
+            "auth {provider}: {}",
+            if status.configured {
+                "configured"
+            } else {
+                "missing"
+            }
+        ),
+        outcome: Box::new(out),
+    }
+}
+
+fn execute(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+) -> std::result::Result<ExecResult, Usage> {
+    if p.command == "help" {
+        let text = COMMANDS
+            .iter()
+            .map(|c| format!("{:<16}{}", c.name, c.summary))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(ExecResult::Help {
+            text,
+            json: help_json(),
+        });
+    }
+
+    let lane = parse_lane(p);
+    let trust = parse_trust(p);
     let bundle_dir = flag(p, "bundle").unwrap_or(".");
     let daemon = match Daemon::open(bundle_dir) {
         Ok(d) => d,
         Err(e) => {
-            return Ok(refuse(
+            let o = daemon_error_outcome(
+                &p.command,
                 &e,
                 "agent-runnable",
-                "Point --bundle at a .ouro directory that contains agent.json.",
-            ));
+                &format!(
+                    "point --bundle at a .ouro directory containing agent.json, e.g. `{TOOL_NAME} status --bundle ~/AgentBundles/me.ouro`"
+                ),
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return Ok(ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            });
         }
     };
+    let agent = daemon.bundle().agent.name.clone();
+
     Ok(match p.command.as_str() {
-        "status" => match daemon.status() {
-            Ok(data) => {
-                let text = format!(
-                    "agent {}: {}",
-                    data["agent"].as_str().unwrap_or("?"),
-                    if data["ready"] == json!(true) {
-                        "ready"
-                    } else {
-                        "not ready"
+        "status" => {
+            let live = live_client_for(daemon.bundle().root());
+            let fetched = match &live {
+                Some((_, client)) => client.status().map(|v| (v, true)),
+                None => daemon
+                    .status()
+                    .map(|v| (v, false))
+                    .map_err(|e| e.to_string()),
+            };
+            match fetched {
+                Ok((mut data, daemon_running)) => {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("daemon_running".into(), json!(daemon_running));
+                        if let Some((desc, _)) = &live {
+                            obj.insert("daemon_addr".into(), json!(desc.addr));
+                        }
                     }
-                );
-                let next = if data["ready"] == json!(true) {
-                    vec![next_step(
-                        "ouro-v2 run-turn --message <text> --json",
-                        "run a turn",
-                    )]
-                } else {
-                    vec![next_step(
-                        "ouro-v2 doctor --json",
-                        "see what blocks the bundle",
-                    )]
-                };
-                Done::Ok { data, next, text }
+                    let ready = data["ready"] == json!(true);
+                    let text = format!(
+                        "agent {}: {}{}",
+                        data["agent"].as_str().unwrap_or(&agent),
+                        if ready { "ready" } else { "not ready" },
+                        if daemon_running { " (daemon up)" } else { "" }
+                    );
+                    let mut out = OutcomeBuilder::done("status", &text);
+                    out.target = Some(AxRef {
+                        kind: "agent".into(),
+                        id: agent,
+                        name: None,
+                    });
+                    out.data = Some(data);
+                    out.next = if ready {
+                        vec![next_step(
+                            format!("{TOOL_NAME} run-turn --message <text> --json"),
+                            "run a turn",
+                        )]
+                    } else {
+                        vec![next_step(
+                            format!("{TOOL_NAME} doctor --json"),
+                            "see what blocks the bundle",
+                        )]
+                    };
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(msg) => {
+                    let o = OutcomeBuilder::failed(
+                        "status",
+                        AxErrorShape {
+                            code: "arc_store_error".into(),
+                            exit: EXIT_ERROR,
+                            thing: "status".into(),
+                            problem: msg,
+                            fix: Some(format!(
+                                "run `{TOOL_NAME} migrate-arc` or inspect state/ouro.db"
+                            )),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    }
+                }
             }
-            Err(e) => refuse(
-                &e,
-                "agent-runnable",
-                "Run `ouro-v2 migrate-arc` or repair state/ouro.db.",
-            ),
-        },
+        }
+        "up" => run_up(p, daemon, lane, stdin),
+        "down" => run_down(&daemon),
         "doctor" => {
             let data = daemon.doctor();
             let ok = data["ok"] == json!(true);
@@ -600,202 +1511,766 @@ fn execute(p: &Parsed, stdin: &mut dyn Read, stdout: Stdout) -> std::result::Res
             } else {
                 "problems found".to_string()
             };
-            let next = vec![next_step(
-                "ouro-v2 bundle inspect --json",
-                "see the bundle's lanes and files",
+            let mut out = OutcomeBuilder::done("doctor", &text);
+            out.target = Some(AxRef {
+                kind: "bundle".into(),
+                id: agent,
+                name: None,
+            });
+            out.findings = !ok;
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "completed bundle manifest, provider lane, plugin, and sandbox checks".into(),
+            };
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!("{TOOL_NAME} bundle inspect --json"),
+                "inspect the bundle's lanes and files",
             )];
-            if ok {
-                Done::Ok { data, next, text }
-            } else {
-                Done::Findings { data, next, text }
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
             }
         }
-        "bundle inspect" => Done::Ok {
-            data: daemon.inspect(),
-            next: vec![next_step(
-                "ouro-v2 doctor --json",
+        "auth" => run_auth(p, &daemon, stdin),
+        "bundle inspect" => {
+            let data = daemon.inspect();
+            let text = format!("bundle {agent}");
+            let mut out = OutcomeBuilder::done("bundle inspect", &text);
+            out.target = Some(AxRef {
+                kind: "bundle".into(),
+                id: agent,
+                name: None,
+            });
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!("{TOOL_NAME} doctor --json"),
                 "check the bundle for problems",
-            )],
-            text: format!("bundle {}", daemon.bundle().agent.name),
-        },
+            )];
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
+            }
+        }
         "migrate-arc" => match daemon.migrate_arc() {
             Ok(receipt) => {
                 let inserted: u64 = receipt.inserted.values().sum();
-                Done::Ok {
-                    text: format!(
-                        "imported {inserted} new record(s); {} quarantined",
-                        receipt.quarantined.len()
-                    ),
-                    data: json!({
-                        "importer_version": receipt.importer_version,
-                        "counts": receipt.counts,
-                        "inserted": receipt.inserted,
-                        "quarantined": receipt.quarantined,
-                        "unknown_kinds": receipt.unknown_kinds,
-                        "diagnostics": receipt.diagnostics,
-                    }),
-                    next: vec![next_step(
-                        "ouro-v2 status --json",
-                        "see the imported record counts",
-                    )],
+                let export_receipt = if has(p, "export") || has(p, "prune-stale") {
+                    match daemon.export_snapshots(ExportOptions {
+                        prune_stale: has(p, "prune-stale"),
+                        require_state_ignored: false,
+                    }) {
+                        Ok(er) => Some(json!({
+                            "written": er.written,
+                            "unchanged": er.unchanged,
+                            "removed": er.removed,
+                            "skipped_modified": er.skipped_modified,
+                        })),
+                        Err(e) => {
+                            let o = daemon_error_outcome(
+                                "migrate-arc",
+                                &e,
+                                "agent-runnable",
+                                "check bundle permissions and arc/ directory",
+                            );
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            return Ok(ExecResult::Outcome {
+                                outcome: Box::new(o),
+                                text,
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+                let text = format!(
+                    "imported {inserted} new record(s); {} quarantined",
+                    receipt.quarantined.len()
+                );
+                let mut out = OutcomeBuilder::done("migrate-arc", &text);
+                out.target = Some(AxRef {
+                    kind: "bundle".into(),
+                    id: agent,
+                    name: None,
+                });
+                out.data = Some(json!({
+                    "importer_version": receipt.importer_version,
+                    "counts": receipt.counts,
+                    "inserted": receipt.inserted,
+                    "quarantined": receipt.quarantined,
+                    "unknown_kinds": receipt.unknown_kinds,
+                    "diagnostics": receipt.diagnostics,
+                    "export": export_receipt,
+                }));
+                out.next = vec![next_step(
+                    format!("{TOOL_NAME} status --json"),
+                    "see the imported record counts",
+                )];
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
                 }
             }
-            Err(e) => refuse(
-                &e,
-                "agent-runnable",
-                "Check the arc/ directory and that no v1 daemon holds its lock.",
-            ),
-        },
-        "run-turn" => {
-            let Some(message) = flag(p, "message") else {
-                return Err(Usage {
-                    message: "run-turn needs --message".into(),
-                    valid: vec![COMMANDS[4].example.to_string()],
-                });
-            };
-            let mut req = TurnRequest::new(flag(p, "session").unwrap_or("cli"), message);
-            req.lane = lane;
-            req.trust = parse_trust(p)?;
-            req.inbound_key = flag(p, "inbound-key").map(str::to_string);
-            let model = match model_for(p, &daemon, lane, stdin) {
-                Ok(m) => m,
-                Err(done) => return Ok(done),
-            };
-            match daemon.run_turn(&req, model.as_ref()) {
-                Ok(r) => turn_done(r),
-                Err(e) => refuse(
+            Err(e) => {
+                let o = daemon_error_outcome(
+                    "migrate-arc",
                     &e,
                     "agent-runnable",
-                    "Run `ouro-v2 doctor` and fix what it names, then retry.",
-                ),
+                    "check the arc/ directory and confirm no v1 daemon holds its lock",
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                }
             }
-        }
-        "approve" => {
-            let (Some(session), Some(checkpoint), Some(digest)) =
-                (flag(p, "session"), flag(p, "checkpoint"), flag(p, "digest"))
-            else {
+        },
+        "senses" => {
+            if has(p, "pause") && has(p, "resume") {
                 return Err(Usage {
-                    message: "approve needs --session, --checkpoint and --digest".into(),
-                    valid: vec![COMMANDS[5].example.to_string()],
+                    thing: "senses".into(),
+                    problem: "cannot pass both --pause and --resume".into(),
+                    fix: format!(
+                        "choose either `{TOOL_NAME} senses --pause` or `{TOOL_NAME} senses --resume`"
+                    ),
+                    valid: vec!["--pause".into(), "--resume".into()],
                 });
+            }
+            let live = live_client_for(daemon.bundle().root());
+            if has(p, "pause") || has(p, "resume") {
+                let want_pause = has(p, "pause");
+                let op_res = match &live {
+                    Some((_, client)) => client
+                        .action(if want_pause { "pause" } else { "resume" }, &json!({}))
+                        .map(|_| ()),
+                    None => daemon
+                        .set_paused(want_pause)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                };
+                if let Err(msg) = op_res {
+                    let o = OutcomeBuilder::failed(
+                        "senses",
+                        AxErrorShape {
+                            code: "arc_store_error".into(),
+                            exit: EXIT_ERROR,
+                            thing: "senses".into(),
+                            problem: msg,
+                            fix: Some(format!("run `{TOOL_NAME} doctor --json`")),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    return Ok(ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    });
+                }
+            }
+            let data = match &live {
+                Some((_, client)) => client
+                    .senses()
+                    .unwrap_or_else(|_| daemon.senses_snapshot(None)),
+                None => daemon.senses_snapshot(None),
             };
-            let answer = ApprovalAnswer {
-                checkpoint_id: checkpoint.into(),
-                digest: digest.into(),
-                approved: !has(p, "deny"),
-                actor_trust: parse_trust(p)?,
-            };
-            let mut req = TurnRequest::new(session, "");
-            req.lane = lane;
-            let model = match model_for(p, &daemon, lane, stdin) {
-                Ok(m) => m,
-                Err(done) => return Ok(done),
-            };
-            match daemon.resume(&req, &answer, model.as_ref()) {
-                Ok(r) => turn_done(r),
-                Err(e) => refuse(
-                    &e,
-                    "human-required",
-                    "Only a person can approve; re-run the turn to get a fresh approval.",
+            let paused = data["paused"] == json!(true);
+            let n = data["senses"].as_array().map_or(0, Vec::len);
+            let text = format!("{n} sense(s); paused={paused}");
+            let mut out = OutcomeBuilder::done("senses", &text);
+            out.target = Some(AxRef {
+                kind: "agent".into(),
+                id: agent,
+                name: None,
+            });
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!(
+                    "{TOOL_NAME} senses {} --json",
+                    if paused { "--resume" } else { "--pause" }
                 ),
+                if paused {
+                    "resume outbound notices"
+                } else {
+                    "pause outbound notices without calling a model"
+                },
+            )];
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
             }
         }
-        "mcp-serve" | "acp-serve" => {
+        "approvals" => {
+            let checkpoint = flag(p, "checkpoint");
+            let digest = flag(p, "digest");
+            if p.invoked_as == "approve" && (checkpoint.is_none() || digest.is_none()) {
+                return Err(Usage {
+                    thing: "approve".into(),
+                    problem: "approve requires --checkpoint and --digest".into(),
+                    fix: format!(
+                        "run `{TOOL_NAME} approvals --json` to list pending checkpoints, then pass `--checkpoint <id> --digest <digest>`"
+                    ),
+                    valid: vec!["--checkpoint".into(), "--digest".into()],
+                });
+            }
+            if checkpoint.is_some() != digest.is_some() {
+                return Err(Usage {
+                    thing: "approvals".into(),
+                    problem: "deciding an approval requires both --checkpoint and --digest".into(),
+                    fix: format!(
+                        "run `{TOOL_NAME} approvals --json` to inspect checkpoint_id and digest"
+                    ),
+                    valid: vec!["--checkpoint".into(), "--digest".into()],
+                });
+            }
+            if let (Some(cp), Some(dg)) = (checkpoint, digest) {
+                let approved = !has(p, "deny");
+                let session_opt = flag(p, "session");
+                let live = live_client_for(daemon.bundle().root());
+                let decided = if let Some((_, client)) = &live
+                    && !has(p, "synthetic")
+                {
+                    let mut body = json!({
+                        "digest": dg,
+                        "approved": approved,
+                        "lane": lane.as_str(),
+                        "trust": match trust {
+                            Trust::Stranger => "stranger",
+                            Trust::Acquaintance => "acquaintance",
+                            Trust::Friend => "friend",
+                            Trust::Family => "family",
+                        }
+                    });
+                    if let Some(s) = session_opt {
+                        body["session"] = json!(s);
+                    }
+                    client.decide_approval(cp, &body).map_err(|msg| {
+                        OutcomeBuilder::failed(
+                            "approvals",
+                            AxErrorShape {
+                                code: "turn_failed".into(),
+                                exit: EXIT_ERROR,
+                                thing: "approvals".into(),
+                                problem: msg,
+                                fix: Some(format!(
+                                    "run `{TOOL_NAME} approvals --json` for a fresh digest"
+                                )),
+                                actor: Some("human-required".into()),
+                                valid: None,
+                                detail: None,
+                            },
+                        )
+                    })
+                } else {
+                    let model = match model_for(p, &daemon, lane, stdin) {
+                        Ok(m) => m,
+                        Err(o) => {
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            return Ok(ExecResult::Outcome { outcome: o, text });
+                        }
+                    };
+                    let answer = ApprovalAnswer {
+                        checkpoint_id: cp.into(),
+                        digest: dg.into(),
+                        approved,
+                        actor_trust: trust,
+                    };
+                    daemon
+                        .decide_approval(&answer, session_opt, lane, model.as_ref())
+                        .map(|r| r.to_json())
+                        .map_err(|e| {
+                            daemon_error_outcome(
+                                "approvals",
+                                &e,
+                                "human-required",
+                                "verify the exact checkpoint_id and digest, or re-run the turn for a fresh approval",
+                            )
+                        })
+                };
+                match decided {
+                    Ok(v) => {
+                        let mut out = turn_outcome("approvals", session_opt.unwrap_or(cp), &v);
+                        out.effect = AxEffect::Others;
+                        out.audience = Audience::others("the agent and the approved tool's target");
+                        out.receipt = Some(Receipt {
+                            id: cp.into(),
+                            at: daemon.clock().now_ms().to_string(),
+                            by: "operator".into(),
+                            why: Some(if approved {
+                                "approved via ouro-v2 approvals".into()
+                            } else {
+                                "denied via ouro-v2 approvals".into()
+                            }),
+                        });
+                        let text = format!(
+                            "{}: {}",
+                            v["status"].as_str().unwrap_or("completed"),
+                            v["text"].as_str().unwrap_or("")
+                        );
+                        ExecResult::Outcome {
+                            outcome: Box::new(out),
+                            text,
+                        }
+                    }
+                    Err(o) => {
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        ExecResult::Outcome {
+                            outcome: Box::new(o),
+                            text,
+                        }
+                    }
+                }
+            } else {
+                let live = live_client_for(daemon.bundle().root());
+                let res = match &live {
+                    Some((_, client)) => client.approvals(),
+                    None => daemon.approvals_snapshot().map_err(|e| e.to_string()),
+                };
+                match res {
+                    Ok(data) => {
+                        let n = data["approvals"].as_array().map_or(0, Vec::len);
+                        let text = format!("{n} pending approval(s)");
+                        let mut out = OutcomeBuilder::done("approvals", &text);
+                        out.target = Some(AxRef {
+                            kind: "agent".into(),
+                            id: agent,
+                            name: None,
+                        });
+                        out.data = Some(data);
+                        out.next = vec![next_step(
+                            format!(
+                                "{TOOL_NAME} approvals --checkpoint <id> --digest <digest> --json"
+                            ),
+                            "approve a pending call (add --deny to refuse)",
+                        )];
+                        ExecResult::Outcome {
+                            outcome: Box::new(out),
+                            text,
+                        }
+                    }
+                    Err(msg) => {
+                        let o = OutcomeBuilder::failed(
+                            "approvals",
+                            AxErrorShape {
+                                code: "arc_store_error".into(),
+                                exit: EXIT_ERROR,
+                                thing: "approvals".into(),
+                                problem: msg,
+                                fix: Some(format!("run `{TOOL_NAME} doctor --json`")),
+                                actor: Some("agent-runnable".into()),
+                                valid: None,
+                                detail: None,
+                            },
+                        );
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        ExecResult::Outcome {
+                            outcome: Box::new(o),
+                            text,
+                        }
+                    }
+                }
+            }
+        }
+        "run-turn" => {
+            let message = flag(p, "message").unwrap_or_default();
+            let session = flag(p, "session").unwrap_or("cli");
+            let live = if has(p, "local") || has(p, "synthetic") {
+                None
+            } else {
+                live_client_for(daemon.bundle().root())
+            };
+            if let Some((_, client)) = live {
+                let mut body = json!({
+                    "message": message,
+                    "lane": lane.as_str(),
+                    "trust": match trust {
+                        Trust::Stranger => "stranger",
+                        Trust::Acquaintance => "acquaintance",
+                        Trust::Friend => "friend",
+                        Trust::Family => "family",
+                    }
+                });
+                if let Some(k) = flag(p, "inbound-key") {
+                    body["inbound_key"] = json!(k);
+                }
+                match client.post_message(session, &body) {
+                    Ok(v) => {
+                        let text = format!(
+                            "{}: {}",
+                            v["status"].as_str().unwrap_or("completed"),
+                            v["text"].as_str().unwrap_or("")
+                        );
+                        ExecResult::Outcome {
+                            outcome: Box::new(turn_outcome("run-turn", session, &v)),
+                            text,
+                        }
+                    }
+                    Err(msg) => {
+                        let o = OutcomeBuilder::failed(
+                            "run-turn",
+                            AxErrorShape {
+                                code: "turn_failed".into(),
+                                exit: EXIT_ERROR,
+                                thing: "run-turn".into(),
+                                problem: msg,
+                                fix: Some(format!("run `{TOOL_NAME} doctor --json` and retry")),
+                                actor: Some("agent-runnable".into()),
+                                valid: None,
+                                detail: None,
+                            },
+                        );
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        ExecResult::Outcome {
+                            outcome: Box::new(o),
+                            text,
+                        }
+                    }
+                }
+            } else {
+                let mut req = TurnRequest::new(session, message);
+                req.lane = lane;
+                req.trust = trust;
+                req.inbound_key = flag(p, "inbound-key").map(str::to_string);
+                let model = match model_for(p, &daemon, lane, stdin) {
+                    Ok(m) => m,
+                    Err(o) => {
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        return Ok(ExecResult::Outcome { outcome: o, text });
+                    }
+                };
+                match daemon.run_turn_arc(&req, model) {
+                    Ok(r) => {
+                        let v = r.to_json();
+                        let text = format!("{}: {}", r.status, r.text);
+                        ExecResult::Outcome {
+                            outcome: Box::new(turn_outcome("run-turn", session, &v)),
+                            text,
+                        }
+                    }
+                    Err(e) => {
+                        let o = daemon_error_outcome(
+                            "run-turn",
+                            &e,
+                            "agent-runnable",
+                            &format!(
+                                "run `{TOOL_NAME} doctor --json` and fix what it names, then retry"
+                            ),
+                        );
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        ExecResult::Outcome {
+                            outcome: Box::new(o),
+                            text,
+                        }
+                    }
+                }
+            }
+        }
+        "mcp-serve" => {
+            if let Some(addr) = flag(p, "http") {
+                let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                    Ok(m) => m,
+                    Err(o) => {
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        return Ok(ExecResult::Outcome { outcome: o, text });
+                    }
+                };
+                let token = flag(p, "token")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| random_hex(&OsRng, 24));
+                let driver = serve::make_driver(daemon, model, lane, trust);
+                return Ok(match serve::serve_mcp_http(addr, driver, Some(token)) {
+                    Ok(server) => {
+                        let url = server.url();
+                        let mut out = OutcomeBuilder::done(
+                            "mcp-serve",
+                            format!("MCP Streamable HTTP server bound at {url}."),
+                        );
+                        out.data = Some(json!({"url": url, "auth": "bearer"}));
+                        ExecResult::Outcome {
+                            text: format!("mcp-serve http listening on {url}"),
+                            outcome: Box::new(out),
+                        }
+                    }
+                    Err(e) => {
+                        let o = OutcomeBuilder::failed(
+                            "mcp-serve",
+                            AxErrorShape {
+                                code: "serve_failed".into(),
+                                exit: EXIT_ERROR,
+                                thing: "mcp-serve".into(),
+                                problem: e.to_string(),
+                                fix: Some(
+                                    "pass a loopback address like `--http 127.0.0.1:0`".into(),
+                                ),
+                                actor: Some("agent-runnable".into()),
+                                valid: None,
+                                detail: None,
+                            },
+                        );
+                        let text = o
+                            .error
+                            .as_ref()
+                            .map(|s| error_line(TOOL_NAME, s))
+                            .unwrap_or_default();
+                        ExecResult::Outcome {
+                            outcome: Box::new(o),
+                            text,
+                        }
+                    }
+                });
+            }
             let Some(writer) = stdout else {
-                return Ok(Done::Refused {
-                    code: "serve_failed".into(),
-                    message: format!("{} needs the process's stdin and stdout", p.command),
-                    actor: "agent-runnable",
-                    repair: "Run it as the `ouro-v2` binary from an MCP or ACP client.".into(),
-                    detail: json!({}),
+                let o = OutcomeBuilder::failed(
+                    "mcp-serve",
+                    AxErrorShape {
+                        code: "serve_failed".into(),
+                        exit: EXIT_ERROR,
+                        thing: "mcp-serve".into(),
+                        problem: "mcp-serve needs the process's stdin and stdout".into(),
+                        fix: Some(format!(
+                            "run `{TOOL_NAME} mcp-serve` from an MCP client or pass `--http 127.0.0.1:0`"
+                        )),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
                 });
             };
-            // The credential file keeps stdin free for the protocol.
             let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
                 Ok(m) => m,
-                Err(done) => return Ok(done),
+                Err(o) => {
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    return Ok(ExecResult::Outcome { outcome: o, text });
+                }
             };
-            let driver = serve::DaemonDriver::new(daemon, model, lane, parse_trust(p)?);
-            let ended = if p.command == "mcp-serve" {
-                serve::serve_mcp(driver, stdin, writer)
-            } else {
-                serve::serve_acp_stdio(&driver, stdin, writer)
-            };
-            match ended {
-                Ok(()) => Done::Ok {
-                    data: json!({"served": p.command, "ended": "client closed the stream"}),
-                    next: Vec::new(),
-                    text: String::new(),
-                },
-                Err(e) => Done::Refused {
-                    code: "serve_failed".into(),
-                    message: e.to_string(),
-                    actor: "agent-runnable",
-                    repair: "Check that the client speaks newline-delimited JSON-RPC on stdio."
-                        .into(),
-                    detail: json!({}),
-                },
+            let driver = serve::make_driver(daemon, model, lane, trust);
+            match serve::serve_mcp(driver, stdin, writer) {
+                Ok(()) => ExecResult::ProtocolDone,
+                Err(e) => {
+                    let o = OutcomeBuilder::failed(
+                        "mcp-serve",
+                        AxErrorShape {
+                            code: "serve_failed".into(),
+                            exit: EXIT_ERROR,
+                            thing: "mcp-serve".into(),
+                            problem: e.to_string(),
+                            fix: Some(
+                                "check that the MCP client speaks newline-delimited JSON-RPC on stdio".into(),
+                            ),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    }
+                }
             }
         }
-        _ => unreachable_command(&p.command),
+        "acp-serve" => {
+            let Some(writer) = stdout else {
+                let o = OutcomeBuilder::failed(
+                    "acp-serve",
+                    AxErrorShape {
+                        code: "serve_failed".into(),
+                        exit: EXIT_ERROR,
+                        thing: "acp-serve".into(),
+                        problem: "acp-serve needs the process's stdin and stdout".into(),
+                        fix: Some(format!("run `{TOOL_NAME} acp-serve` from an ACP client")),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                });
+            };
+            let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                Ok(m) => m,
+                Err(o) => {
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    return Ok(ExecResult::Outcome { outcome: o, text });
+                }
+            };
+            let driver = serve::make_driver(daemon, model, lane, trust);
+            match serve::serve_acp_stdio(&driver, stdin, writer) {
+                Ok(()) => ExecResult::ProtocolDone,
+                Err(e) => {
+                    let o = OutcomeBuilder::failed(
+                        "acp-serve",
+                        AxErrorShape {
+                            code: "serve_failed".into(),
+                            exit: EXIT_ERROR,
+                            thing: "acp-serve".into(),
+                            problem: e.to_string(),
+                            fix: Some(
+                                "check that the ACP client speaks newline-delimited JSON-RPC on stdio".into(),
+                            ),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    }
+                }
+            }
+        }
+        other => {
+            let o = OutcomeBuilder::failed(
+                other,
+                AxErrorShape {
+                    code: "unknown_command".into(),
+                    exit: EXIT_USAGE,
+                    thing: other.into(),
+                    problem: format!("`{other}` has no handler"),
+                    fix: Some(format!("run `{TOOL_NAME} help --json`")),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            }
+        }
     })
 }
 
-fn unreachable_command(name: &str) -> Done {
-    Done::Refused {
-        code: "unknown_command".into(),
-        message: format!("`{name}` has no handler"),
-        actor: "agent-runnable",
-        repair: "Run `ouro-v2 help --json`.".into(),
-        detail: json!({}),
+fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Output {
+    let exit = outcome.exit_code();
+    if json_mode {
+        let line = outcome.to_json().to_string();
+        return Output {
+            stdout: format!("{line}\n"),
+            stderr: String::new(),
+            exit,
+        };
     }
-}
-
-fn envelope(command: &str, done: Done, json_mode: bool) -> Output {
-    let (value, exit, text) = match done {
-        Done::Ok { data, next, text } => (
-            json!({"ok": true, "command": command, "data": data, "next": next}),
-            EXIT_DONE,
-            text,
-        ),
-        Done::Findings { data, next, text } => (
-            json!({"ok": true, "command": command, "data": data, "next": next, "findings": true}),
-            EXIT_FINDINGS,
-            text,
-        ),
-        Done::Refused {
-            code,
-            message,
-            actor,
-            repair,
-            detail,
-        } => (
-            json!({"ok": false, "command": command, "error": {
-                "code": code, "message": message, "detail": detail,
-                "repair": {"actor": actor, "action": repair},
-            }}),
-            EXIT_REFUSED,
-            format!("refused ({code}): {message}\nrepair [{actor}]: {repair}"),
-        ),
-    };
-    render(value, exit, text, json_mode)
-}
-
-fn render(value: Value, exit: i32, text: String, json_mode: bool) -> Output {
-    let body = if json_mode { value.to_string() } else { text };
-    if exit == EXIT_REFUSED || exit == EXIT_USAGE {
+    if exit == EXIT_ERROR || exit == EXIT_USAGE {
+        let err_text = outcome
+            .error
+            .as_ref()
+            .map(|e| error_line(TOOL_NAME, e))
+            .unwrap_or(text);
         Output {
             stdout: String::new(),
-            stderr: format!("{body}\n"),
+            stderr: format!("{err_text}\n"),
             exit,
         }
     } else {
         Output {
-            stdout: format!("{body}\n"),
+            stdout: format!("{text}\n"),
             stderr: String::new(),
             exit,
         }
     }
+}
+
+fn usage_output(u: Usage, json_mode: bool) -> Output {
+    let shape = AxErrorShape {
+        code: "usage".into(),
+        exit: EXIT_USAGE,
+        thing: u.thing,
+        problem: u.problem,
+        fix: Some(u.fix),
+        actor: Some("agent-runnable".into()),
+        valid: Some(u.valid),
+        detail: None,
+    };
+    let text = error_line(TOOL_NAME, &shape);
+    let mut outcome = OutcomeBuilder::failed("usage", shape);
+    outcome.next = vec![NextStep {
+        command: format!("{TOOL_NAME} help --json"),
+        why: "inspect valid commands and flags".into(),
+    }];
+    render_outcome(&outcome, text, json_mode)
 }
 
 /// Runs the CLI over `args` (without the program name); `stdin` is read only for
@@ -807,27 +2282,23 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
-    let json_mode = args.iter().any(|a| a == "--json");
+    let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
         Err(u) => return usage_output(u, json_mode),
     };
     match execute(&parsed, stdin, stdout) {
-        Ok(Done::Ok { text, next, .. }) if text.is_empty() && next.is_empty() => Output {
+        Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
             stderr: String::new(),
             exit: EXIT_DONE,
         },
-        Ok(done) => envelope(&parsed.command, done, parsed.json),
+        Ok(ExecResult::Help { text, json }) => Output {
+            stdout: format!("{}\n", if parsed.json { json.to_string() } else { text }),
+            stderr: String::new(),
+            exit: EXIT_DONE,
+        },
+        Ok(ExecResult::Outcome { outcome, text }) => render_outcome(&outcome, text, parsed.json),
         Err(u) => usage_output(u, parsed.json),
     }
-}
-
-fn usage_output(u: Usage, json_mode: bool) -> Output {
-    let value = json!({"ok": false, "error": {
-        "code": "usage", "message": u.message, "valid": u.valid,
-        "repair": {"actor": "agent-runnable", "action": "Use one of the valid values; `ouro-v2 help --json` lists them."},
-    }});
-    let text = format!("usage: {}\nvalid: {}", u.message, u.valid.join(", "));
-    render(value, EXIT_USAGE, text, json_mode)
 }

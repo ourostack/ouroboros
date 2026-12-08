@@ -15,10 +15,12 @@ path = "src/main.rs"
 
 [dependencies]
 ouro-core.workspace = true
+ouro-arc.workspace = true
 ouro-mind.workspace = true
 ouro-providers.workspace = true
 ouro-daemon.workspace = true
 ouro-mcp.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

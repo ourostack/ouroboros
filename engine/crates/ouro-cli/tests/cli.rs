@@ -57,23 +57,31 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     let out = call(&["help", "--json"]);
     assert_eq!(out.exit, EXIT_DONE);
     let v = json_of(&out);
-    let commands = v["data"]["commands"].as_array().unwrap();
+    assert_eq!(v["tool"], "ouro-v2");
+    let commands = v["commands"].as_array().unwrap();
     let names: Vec<&str> = commands
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
     for expected in [
         "status",
+        "up",
+        "down",
         "doctor",
+        "auth",
         "bundle inspect",
         "migrate-arc",
+        "senses",
+        "approvals",
+        "mcp-serve",
+        "acp-serve",
         "run-turn",
-        "approve",
+        "help",
     ] {
         assert!(names.contains(&expected), "{expected}");
     }
     let run_turn = commands.iter().find(|c| c["name"] == "run-turn").unwrap();
-    assert_eq!(run_turn["effect"], "write");
+    assert_eq!(run_turn["effect"], "private");
     assert!(
         run_turn["refusals"]
             .as_array()
@@ -81,7 +89,7 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
             .contains(&json!("bundle_not_ready"))
     );
     assert_eq!(call(&[]).exit, EXIT_DONE, "no arguments shows help");
-    assert_eq!(json_of(&call(&["--help", "--json"]))["command"], "help");
+    assert_eq!(json_of(&call(&["--help", "--json"]))["tool"], "ouro-v2");
 }
 
 #[test]
@@ -419,7 +427,7 @@ fn acp_serve_runs_a_prompt_and_streams_the_reply() {
 #[test]
 fn serve_commands_are_listed_and_need_the_process_stdio() {
     let help = json_of(&call(&["help", "--json"]));
-    let names: Vec<&str> = help["data"]["commands"]
+    let names: Vec<&str> = help["commands"]
         .as_array()
         .unwrap()
         .iter()
