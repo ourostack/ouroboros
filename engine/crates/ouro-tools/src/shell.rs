@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
+
 pub struct ShellTools {
     workspace: PathBuf,
     spec: SandboxSpec,
@@ -63,7 +65,8 @@ impl ShellTools {
         };
         let mut spec = self.spec.clone();
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
-            spec = spec.timeout_ms(ms);
+            let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
+            spec = spec.timeout_ms(ms.clamp(1, cap));
         }
         if a.get("background")
             .and_then(Value::as_bool)

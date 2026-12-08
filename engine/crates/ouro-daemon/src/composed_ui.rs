@@ -58,54 +58,68 @@ pub fn companion_catalog() -> Value {
             "ActionButton": { "description": "A button for one of the declared companion actions." }
         },
         "actions": {
-            "pause": {
-                "consent": "write",
-                "press": "run",
-                "label": "Pause senses",
-                "description": "Pause outbound notices immediately without calling a model.",
-                "input": {}
-            },
-            "resume": {
-                "consent": "write",
-                "press": "run",
-                "label": "Resume senses",
-                "description": "Resume outbound notices across connected senses.",
-                "input": {}
-            },
-            "doctor": {
+            "get_status": {
                 "consent": "read",
                 "press": "run",
-                "label": "Run doctor",
-                "description": "Check bundle health, lanes, sandbox capabilities, and diagnostics.",
+                "label": "Check Ouro status",
+                "description": "See whether Ouro is running and what needs attention.",
                 "input": {}
             },
-            "migrate-arc": {
-                "consent": "write",
+            "inspect_obligations": {
+                "consent": "read",
                 "press": "run",
-                "label": "Sync arc",
-                "description": "Import v1 arc records into SQLite WAL and export git-sync snapshots.",
+                "label": "View obligations",
+                "description": "See the obligations Ouro is tracking.",
                 "input": {}
             },
-            "send-message": {
+            "set_sense_paused": {
                 "consent": "write",
                 "press": "run",
-                "label": "Send message",
-                "description": "Send a message to the agent in a conversation.",
+                "label": "Change sense activity",
+                "description": "Pause or resume the selected sense without calling a model.",
                 "input": {
-                    "session": { "label": "Conversation", "kind": "string", "optional": true },
-                    "message": { "label": "Message", "kind": "string", "optional": false }
+                    "senseId": { "label": "Sense", "kind": "string", "optional": false },
+                    "paused": { "label": "Paused", "kind": "boolean", "optional": false }
                 }
             },
-            "decide-approval": {
+            "send_message": {
                 "consent": "consequential",
                 "press": "confirm",
-                "label": "Decide approval",
-                "description": "Approve or deny a pending consequential tool call bound to its digest.",
-                "confirm": "Approve or deny this exact digest-bound tool call?",
+                "label": "Send message",
+                "description": "Send this message to the selected conversation.",
+                "confirm": "Send this message to the conversation?",
                 "input": {
-                    "checkpoint_id": { "label": "Checkpoint", "kind": "string", "optional": false },
-                    "digest": { "label": "Digest", "kind": "string", "optional": false },
-                    "approved": { "label": "Approve", "kind": "boolean", "optional": false }
+                    "conversationId": { "label": "Conversation", "kind": "string", "optional": false },
+                    "text": { "label": "Message", "kind": "string", "optional": false }
+                }
+            },
+            "decide_checkpoint": {
+                "consent": "consequential",
+                "press": "confirm",
+                "label": "Decide checkpoint",
+                "description": "Approve or deny a checkpoint after checking its digest.",
+                "confirm": "Apply this decision to the checkpoint with the reviewed digest?",
+                "input": {
+                    "approvalId": { "label": "Checkpoint", "kind": "string", "optional": false },
+                    "decision": { "label": "Decision", "kind": "enum", "values": ["approve", "deny"], "optional": false },
+                    "digest": { "label": "Reviewed digest", "kind": "string", "optional": false }
+                }
+            },
+            "migrate_bundle": {
+                "consent": "person-only",
+                "press": "handoff",
+                "label": "Migrate bundle",
+                "description": "Move this agent bundle to the selected destination.",
+                "personOnly": {
+                    "how": "Open the Ouro companion and choose Migrate bundle.",
+                    "refusal": {
+                        "code": "person-only",
+                        "means": "Only the person can start this action.",
+                        "fix": "Open the Ouro companion and choose Migrate bundle."
+                    }
+                },
+                "input": {
+                    "destination": { "label": "Destination", "kind": "string", "optional": false }
                 }
             }
         }
@@ -218,7 +232,6 @@ fn build_status_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, Str
     let conv_count = snap.conversations["conversations"]
         .as_array()
         .map_or(0, Vec::len);
-    let toggle_action = if paused { "resume" } else { "pause" };
     let facts = vec![
         json!({"term": "Agent", "detail": snap.agent}),
         json!({"term": "Engine", "detail": snap.status["engine"]["name"].as_str().unwrap_or("ouroboros-v2")}),
@@ -277,8 +290,20 @@ fn build_status_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, Str
                 "Stack",
                 json!({"direction": "horizontal", "gap": "small"}),
                 vec![
-                    action_button("toggle-pause", toggle_action, json!({}), "primary", catalog),
-                    action_button("run-doctor", "doctor", json!({}), "secondary", catalog),
+                    action_button(
+                        "toggle-pause",
+                        "set_sense_paused",
+                        json!({"senseId": "*", "paused": !paused}),
+                        "primary",
+                        catalog,
+                    ),
+                    action_button(
+                        "refresh-status",
+                        "get_status",
+                        json!({}),
+                        "secondary",
+                        catalog,
+                    ),
                 ],
             ),
         ],
@@ -352,8 +377,8 @@ fn build_conversations_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Val
             ),
             action_button(
                 "send-btn",
-                "send-message",
-                json!({"session": "companion", "message": {"@path": "/message"}}),
+                "send_message",
+                json!({"conversationId": "companion", "text": {"@path": "/message"}}),
                 "primary",
                 catalog,
             ),
@@ -463,7 +488,6 @@ fn build_senses_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, Str
             json!({"term": id, "detail": state})
         })
         .collect();
-    let toggle = if paused { "resume" } else { "pause" };
     let body = if rows.is_empty() {
         node(
             "none",
@@ -500,7 +524,13 @@ fn build_senses_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, Str
                 vec![],
             ),
             body,
-            action_button("toggle", toggle, json!({}), "primary", catalog),
+            action_button(
+                "toggle",
+                "set_sense_paused",
+                json!({"senseId": "*", "paused": !paused}),
+                "primary",
+                catalog,
+            ),
         ],
     );
     let text = format!("{} sense(s); paused={paused}", senses.len());
@@ -555,15 +585,15 @@ fn build_approvals_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, 
                         vec![
                             action_button(
                                 &format!("approve-{idx}"),
-                                "decide-approval",
-                                json!({"checkpoint_id": cp, "digest": digest, "approved": true}),
+                                "decide_checkpoint",
+                                json!({"approvalId": cp, "decision": "approve", "digest": digest}),
                                 "primary",
                                 catalog,
                             ),
                             action_button(
                                 &format!("deny-{idx}"),
-                                "decide-approval",
-                                json!({"checkpoint_id": cp, "digest": digest, "approved": false}),
+                                "decide_checkpoint",
+                                json!({"approvalId": cp, "decision": "deny", "digest": digest}),
                                 "secondary",
                                 catalog,
                             ),
@@ -625,7 +655,7 @@ fn build_doctor_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, Str
     }
     children.push(action_button(
         "refresh-doctor",
-        "doctor",
+        "get_status",
         json!({}),
         "secondary",
         catalog,

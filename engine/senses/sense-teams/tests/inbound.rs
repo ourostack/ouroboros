@@ -303,6 +303,25 @@ fn unauthenticated_and_forbidden_requests_are_rejected() {
     let http = message("http://127.0.0.1:9", "x3", "hi");
     assert_eq!(post(&r, &http).status, 403);
     assert_eq!(r.sink.events.lock().unwrap().len(), 1);
+
+    // SSRF guard rejects private, loopback, and cloud-metadata HTTPS URLs when loopback is off.
+    for bad in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/secret",
+        "https://10.0.0.1/internal",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        assert!(
+            !sense_teams::activity::url_allowed(bad, false),
+            "must block {bad}"
+        );
+    }
+
+    // Extreme RFC 3339 timestamps return None without arithmetic overflow panics.
+    assert_eq!(
+        sense_teams::activity::parse_rfc3339_ms("999999999999-01-01T00:00:00Z"),
+        None
+    );
 }
 
 #[test]

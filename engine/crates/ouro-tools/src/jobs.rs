@@ -203,11 +203,23 @@ impl JobManager {
         self.status(id)
     }
 
-    /// The last `max_bytes` of the job's log.
+    /// The last `max_bytes` of the job's log without loading the full file into memory.
     pub fn log_tail(&self, job: &JobRecord, max_bytes: usize) -> String {
-        let bytes = std::fs::read(&job.log_path).unwrap_or_default();
-        let start = bytes.len().saturating_sub(max_bytes);
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
+        use std::io::{Read, Seek, SeekFrom};
+        if max_bytes == 0 {
+            return String::new();
+        }
+        let Ok(mut file) = std::fs::File::open(&job.log_path) else {
+            return String::new();
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(max_bytes as u64);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     pub fn describe(&self, job: &JobRecord, tail_bytes: usize) -> Value {

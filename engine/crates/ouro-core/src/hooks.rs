@@ -204,6 +204,8 @@ fn merge(base: &Value, patch: &Value) -> Value {
     }
 }
 
+const MAX_HOOK_OUTPUT_BYTES: u64 = 256 * 1024;
+
 fn run_command(
     command: &str,
     args: &[String],
@@ -218,19 +220,41 @@ fn run_command(
         .spawn()
         .map_err(|e| format!("cannot start `{command}`: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(envelope.to_string().as_bytes());
+        let payload = envelope.to_string().into_bytes();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
     }
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        let _ = tx.send(buf);
+        let mut buf = Vec::new();
+        let read_res = stdout
+            .take(MAX_HOOK_OUTPUT_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        let outcome = match read_res {
+            Ok(_) if (buf.len() as u64) > MAX_HOOK_OUTPUT_BYTES => Err(format!(
+                "hook output exceeded {MAX_HOOK_OUTPUT_BYTES} bytes"
+            )),
+            Ok(_) => String::from_utf8(buf).map_err(|_| "hook output is not UTF-8".to_string()),
+            Err(e) => Err(format!("failed reading hook output: {e}")),
+        };
+        let _ = tx.send(outcome);
     });
     match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-        Ok(text) => {
-            let _ = child.wait();
+        Ok(Ok(text)) => {
+            let status = child
+                .wait()
+                .map_err(|e| format!("failed waiting for hook `{command}`: {e}"))?;
+            if !status.success() {
+                return Err(format!("hook exited with status {status}"));
+            }
             serde_json::from_str(text.trim()).map_err(|e| format!("bad hook output: {e}"))
+        }
+        Ok(Err(why)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(why)
         }
         Err(_) => {
             let _ = child.kill();

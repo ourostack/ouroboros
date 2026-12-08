@@ -57,12 +57,22 @@ pub fn write_descriptor(bundle_root: &Path, desc: &DaemonDescriptor) -> std::io:
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(desc)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, body)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(&body)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
@@ -282,8 +292,14 @@ impl ControlServer {
                 }
                 let conn_state = Arc::clone(&accept_state);
                 std::thread::spawn(move || {
+                    struct ActiveGuard(Arc<ServerState>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ActiveGuard(Arc::clone(&conn_state));
                     handle_connection(&conn_state, stream);
-                    conn_state.active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -341,7 +357,6 @@ impl Drop for ControlServer {
 struct HttpReq {
     method: String,
     path: String,
-    query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -352,17 +367,6 @@ impl HttpReq {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
-    }
-
-    fn query_param(&self, key: &str) -> Option<String> {
-        for pair in self.query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == key
-            {
-                return Some(percent_decode(v));
-            }
-        }
-        None
     }
 }
 
@@ -471,14 +475,13 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> std::result::Result<H
         })?;
         headers.push((k.trim().to_string(), v.trim().to_string()));
     }
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.to_string(), String::new()),
-    };
+    let path = target
+        .split_once('?')
+        .map_or(target, |(p, _)| p)
+        .to_string();
     let mut req = HttpReq {
         method: method.to_string(),
         path,
-        query,
         headers,
         body: Vec::new(),
     };
@@ -510,25 +513,57 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> std::result::Result<H
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim();
-    if bare.is_empty() {
+    if bare.is_empty()
+        || bare.contains('@')
+        || bare.contains('/')
+        || bare.contains('\\')
+        || bare.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return false;
     }
     if let Some(rest) = bare.strip_prefix('[') {
-        return rest.starts_with("::1]");
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
     }
-    let name = bare.split(':').next().unwrap_or("");
-    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+    let (name, port_ok) = match bare.split_once(':') {
+        Some((h, port)) => (h, port.parse::<u16>().is_ok()),
+        None => (bare, true),
+    };
+    if !port_ok {
+        return false;
+    }
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn origin_is_loopback(origin: &str) -> bool {
-    let stripped = origin
+    let origin = origin.trim();
+    if origin.contains('@') || origin.contains('?') || origin.contains('#') {
+        return false;
+    }
+    let Some(stripped) = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
         .or_else(|| origin.strip_prefix("ws://"))
         .or_else(|| origin.strip_prefix("wss://"))
-        .unwrap_or("");
-    let authority = stripped.split('/').next().unwrap_or("");
-    is_loopback_host(authority)
+    else {
+        return false;
+    };
+    let (authority, rest) = match stripped.split_once('/') {
+        Some((a, r)) => (a, r),
+        None => (stripped, ""),
+    };
+    rest.is_empty() && is_loopback_host(authority)
 }
 
 fn loopback_headers_ok(req: &HttpReq) -> bool {
@@ -545,15 +580,9 @@ fn loopback_headers_ok(req: &HttpReq) -> bool {
     true
 }
 
-fn check_bearer(state: &ServerState, req: &HttpReq, allow_query: bool) -> bool {
+fn check_bearer(state: &ServerState, req: &HttpReq) -> bool {
     if let Some(auth) = req.header("authorization")
         && let Some(tok) = auth.strip_prefix("Bearer ")
-        && ct_eq(tok.trim().as_bytes(), state.token.as_bytes())
-    {
-        return true;
-    }
-    if allow_query
-        && let Some(tok) = req.query_param("token")
         && ct_eq(tok.trim().as_bytes(), state.token.as_bytes())
     {
         return true;
@@ -617,12 +646,12 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
             .header("upgrade")
             .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
     {
-        if !check_bearer(state, &req, true) {
+        if !check_bearer(state, &req) {
             let mut r = HttpResp::err(
                 401,
                 "Unauthorized",
                 "unauthorized",
-                "valid bearer token required for WS /v1/events",
+                "Authorization: Bearer <token> header is required for WS /v1/events",
             );
             r.headers.push(("WWW-Authenticate", "Bearer".into()));
             let _ = write_http(&mut stream, &r);
@@ -631,7 +660,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
         handle_websocket(state, &req, reader, stream);
         return;
     }
-    if !check_bearer(state, &req, false) {
+    if !check_bearer(state, &req) {
         let mut r = HttpResp::err(
             401,
             "Unauthorized",
@@ -704,6 +733,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 "OK",
                 &json!({
                     "ok": true,
+                    "status": "ok",
                     "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
                     "agent": state.daemon.bundle().agent.name,
                     "pid": std::process::id(),
@@ -736,6 +766,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             };
             let Some(message) = body
                 .get("message")
+                .or_else(|| body.get("text"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
@@ -743,7 +774,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     400,
                     "Bad Request",
                     "missing_message",
-                    "`message` (non-empty string) is required",
+                    "`message` or `text` (non-empty string) is required",
                 );
             };
             let lane = match parse_lane_opt(
@@ -782,6 +813,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     };
                     let mut payload = report.to_json();
                     if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("id".into(), json!(report.inbound_key));
+                        obj.insert("role".into(), json!("assistant"));
                         obj.insert("session".into(), json!(session));
                     }
                     state.events.publish(
@@ -836,17 +869,27 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     "`digest` is required to decide a digest-bound approval",
                 );
             };
-            let Some(approved) = body.get("approved").and_then(Value::as_bool) else {
-                return HttpResp::err(
-                    400,
-                    "Bad Request",
-                    "missing_approved",
-                    "`approved` (boolean) is required",
-                );
+            let approved = match body.get("approved").and_then(Value::as_bool) {
+                Some(b) => b,
+                None => match body.get("decision").and_then(Value::as_str) {
+                    Some("approve") => true,
+                    Some("deny") => false,
+                    _ => {
+                        return HttpResp::err(
+                            400,
+                            "Bad Request",
+                            "missing_approved",
+                            "`approved` (boolean) or `decision` (`approve`|`deny`) is required",
+                        );
+                    }
+                },
             };
-            let trust = match parse_trust_opt(body.get("trust").and_then(Value::as_str)) {
-                Ok(t) => t,
-                Err(r) => return r,
+            let trust = match body.get("trust").and_then(Value::as_str) {
+                None | Some("") => Trust::Family,
+                other => match parse_trust_opt(other) {
+                    Ok(t) => t,
+                    Err(r) => return r,
+                },
             };
             let lane = match parse_lane_opt(
                 body.get("lane").and_then(Value::as_str),
@@ -865,11 +908,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 approved,
                 actor_trust: trust,
             };
-            match state.daemon.decide_approval(
+            match state.daemon.decide_approval_arc(
                 &answer,
                 session_override.as_deref(),
                 lane,
-                state.model.as_ref(),
+                Arc::clone(&state.model),
             ) {
                 Ok(report) => {
                     let payload = report.to_json();
@@ -916,11 +959,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     }),
                 );
             }
-            match state.daemon.execute_action(
+            match state.daemon.execute_action_arc(
                 &action,
                 &body,
                 state.sense_host.as_ref(),
-                state.model.as_ref(),
+                Arc::clone(&state.model),
                 state.default_lane,
             ) {
                 Ok(res) => {
@@ -933,6 +976,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                         state.events.publish(
                             "pause_changed",
                             json!({"paused": action == "pause"}),
+                            state.daemon.clock().now_ms(),
+                        );
+                    } else if action == "set_sense_paused" {
+                        state.events.publish(
+                            "pause_changed",
+                            json!({
+                                "senseId": body.get("senseId"),
+                                "paused": res.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                            }),
                             state.daemon.clock().now_ms(),
                         );
                     }
@@ -998,42 +1050,70 @@ fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut header = [0u8; 2];
-    reader.read_exact(&mut header)?;
-    let opcode = header[0] & 0x0f;
-    let masked = (header[1] & 0x80) != 0;
-    let mut len = u64::from(header[1] & 0x7f);
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        reader.read_exact(&mut ext)?;
-        len = u64::from(u16::from_be_bytes(ext));
-    } else if len == 127 {
-        let mut ext = [0u8; 8];
-        reader.read_exact(&mut ext)?;
-        len = u64::from_be_bytes(ext);
-    }
-    if len > MAX_BODY_BYTES as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "websocket frame too large",
-        ));
-    }
-    let mask = if masked {
-        let mut m = [0u8; 4];
-        reader.read_exact(&mut m)?;
-        Some(m)
-    } else {
-        None
-    };
-    let mut payload = vec![0u8; len as usize];
-    reader.read_exact(&mut payload)?;
-    if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i % 4];
+fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut first = [0u8; 1];
+    match reader.read(&mut first) {
+        Ok(0) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            ));
         }
+        Ok(_) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     }
-    Ok((opcode, payload))
+    // Once a frame has started, give the rest of the frame a real deadline so a timeout
+    // mid-frame closes the connection instead of desyncing the stream.
+    let _ = reader
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)));
+    let res = (|| -> std::io::Result<(u8, Vec<u8>)> {
+        let mut second = [0u8; 1];
+        reader.read_exact(&mut second)?;
+        let opcode = first[0] & 0x0f;
+        let masked = (second[0] & 0x80) != 0;
+        let mut len = u64::from(second[0] & 0x7f);
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext)?;
+            len = u64::from(u16::from_be_bytes(ext));
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext)?;
+            len = u64::from_be_bytes(ext);
+        }
+        if len > MAX_BODY_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "websocket frame too large",
+            ));
+        }
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            reader.read_exact(&mut m)?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len as usize];
+        reader.read_exact(&mut payload)?;
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Ok((opcode, payload))
+    })();
+    let _ = reader
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(500)));
+    res.map(Some)
 }
 
 fn handle_websocket(
@@ -1116,24 +1196,21 @@ fn handle_websocket(
 
     while !closed.load(Ordering::SeqCst) && !state.stop.load(Ordering::SeqCst) {
         match read_ws_frame(&mut reader) {
-            Ok((0x8, _)) => {
+            Ok(Some((0x8, _))) => {
                 // Close frame
                 let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = w.write_all(&encode_ws_frame(0x8, &[]));
                 let _ = w.flush();
                 break;
             }
-            Ok((0x9, payload)) => {
+            Ok(Some((0x9, payload))) => {
                 // Ping -> Pong
                 let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
                 if w.write_all(&encode_ws_frame(0xA, &payload)).is_err() || w.flush().is_err() {
                     break;
                 }
             }
-            Ok(_) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Ok(Some(_)) | Ok(None) => {}
             Err(_) => break,
         }
     }
@@ -1204,11 +1281,14 @@ impl ControlClient {
     }
 
     pub fn conversation(&self, id: &str) -> std::result::Result<Value, String> {
-        expect_200(self.get(&format!("/v1/conversations/{id}")))
+        expect_200(self.get(&format!("/v1/conversations/{}", percent_encode_segment(id))))
     }
 
     pub fn post_message(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(&format!("/v1/conversations/{id}/messages"), body))
+        expect_200(self.post(
+            &format!("/v1/conversations/{}/messages", percent_encode_segment(id)),
+            body,
+        ))
     }
 
     pub fn obligations(&self) -> std::result::Result<Value, String> {
@@ -1224,20 +1304,38 @@ impl ControlClient {
     }
 
     pub fn decide_approval(&self, id: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(&format!("/v1/approvals/{id}/decide"), body))
+        expect_200(self.post(
+            &format!("/v1/approvals/{}/decide", percent_encode_segment(id)),
+            body,
+        ))
     }
 
     pub fn action(&self, name: &str, body: &Value) -> std::result::Result<Value, String> {
-        expect_200(self.post(&format!("/v1/actions/{name}"), body))
+        expect_200(self.post(
+            &format!("/v1/actions/{}", percent_encode_segment(name)),
+            body,
+        ))
     }
 
     pub fn composed_ui(&self, view: &str) -> std::result::Result<Value, String> {
-        expect_200(self.get(&format!("/v1/composed-ui/{view}")))
+        expect_200(self.get(&format!("/v1/composed-ui/{}", percent_encode_segment(view))))
     }
 
     pub fn shutdown(&self) -> std::result::Result<Value, String> {
         self.action("shutdown", &json!({}))
     }
+}
+
+fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn parse_client_resp(

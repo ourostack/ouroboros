@@ -117,14 +117,74 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
-/// Endpoints must be HTTPS; plain HTTP is accepted only for loopback (development, tests).
-fn ensure_secure(url: &str) -> Result<Url> {
-    match Url::parse(url) {
-        Some(u) if u.scheme == "https" || u.is_loopback() => Ok(u),
-        _ => Err(McpError::Oauth(format!(
-            "refusing insecure endpoint `{url}`"
-        ))),
+fn is_private_or_metadata_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 0
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_metadata_ip(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+        }
     }
+}
+
+/// Endpoints must be HTTPS; plain HTTP loopback is accepted ONLY when `allow_loopback` is true
+/// (when the MCP resource / issuer itself is on loopback). Remote HTTPS flows reject loopback,
+/// internal hostnames, and private/link-local/metadata IP literals to prevent OAuth SSRF.
+fn ensure_secure_for(url: &str, allow_loopback: bool) -> Result<Url> {
+    let Some(u) = Url::parse(url) else {
+        return Err(McpError::Oauth(format!(
+            "refusing invalid endpoint `{url}`"
+        )));
+    };
+    if allow_loopback && u.is_loopback() {
+        return Ok(u);
+    }
+    if u.scheme != "https" {
+        return Err(McpError::Oauth(format!(
+            "refusing insecure endpoint `{url}`"
+        )));
+    }
+    let lowered = u.host.to_ascii_lowercase();
+    if u.is_loopback()
+        || lowered.ends_with(".localhost")
+        || lowered == "metadata.google.internal"
+        || lowered.ends_with(".internal")
+    {
+        return Err(McpError::Oauth(format!(
+            "refusing loopback or internal OAuth endpoint `{url}`"
+        )));
+    }
+    if let Ok(ip) = u.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+        && is_private_or_metadata_ip(ip)
+    {
+        return Err(McpError::Oauth(format!(
+            "refusing private or metadata OAuth endpoint `{url}`"
+        )));
+    }
+    Ok(u)
+}
+
+fn ensure_secure(url: &str) -> Result<Url> {
+    let is_loopback = Url::parse(url).is_some_and(|u| u.is_loopback());
+    ensure_secure_for(url, is_loopback)
 }
 
 fn read_json(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
@@ -164,8 +224,8 @@ fn read_json(result: std::result::Result<ureq::Response, ureq::Error>) -> Result
     }
 }
 
-fn get_json(url: &str) -> Result<Value> {
-    ensure_secure(url)?;
+fn get_json(url: &str, allow_loopback: bool) -> Result<Value> {
+    ensure_secure_for(url, allow_loopback)?;
     read_json(agent().get(url).set("Accept", "application/json").call())
 }
 
@@ -234,6 +294,7 @@ pub fn discover_protected_resource(
     resource_url: &str,
     www_authenticate: Option<&str>,
 ) -> Result<ProtectedResourceMetadata> {
+    let allow_loopback = Url::parse(resource_url).is_some_and(|u| u.is_loopback());
     let mut candidates: Vec<String> = www_authenticate
         .and_then(parse_resource_metadata_url)
         .into_iter()
@@ -241,7 +302,7 @@ pub fn discover_protected_resource(
     candidates.extend(protected_resource_metadata_urls(resource_url));
     let mut last = McpError::Oauth("no protected resource metadata location".into());
     for url in candidates {
-        match get_json(&url).and_then(|v| {
+        match get_json(&url, allow_loopback).and_then(|v| {
             serde_json::from_value::<ProtectedResourceMetadata>(v)
                 .map_err(|e| McpError::Oauth(format!("bad protected resource metadata: {e}")))
         }) {
@@ -270,9 +331,10 @@ pub fn authorization_server_metadata_urls(issuer: &str) -> Vec<String> {
 }
 
 pub fn discover_authorization_server(issuer: &str) -> Result<AuthorizationServerMetadata> {
+    let allow_loopback = Url::parse(issuer).is_some_and(|u| u.is_loopback());
     let mut last = McpError::Oauth(format!("cannot discover authorization server `{issuer}`"));
     for url in authorization_server_metadata_urls(issuer) {
-        let meta = match get_json(&url).and_then(|v| {
+        let meta = match get_json(&url, allow_loopback).and_then(|v| {
             serde_json::from_value::<AuthorizationServerMetadata>(v)
                 .map_err(|e| McpError::Oauth(format!("bad authorization server metadata: {e}")))
         }) {
@@ -287,7 +349,10 @@ pub fn discover_authorization_server(issuer: &str) -> Result<AuthorizationServer
             continue;
         }
         for endpoint in [&meta.authorization_endpoint, &meta.token_endpoint] {
-            ensure_secure(endpoint)?;
+            ensure_secure_for(endpoint, allow_loopback)?;
+        }
+        if let Some(reg) = &meta.registration_endpoint {
+            ensure_secure_for(reg, allow_loopback)?;
         }
         return Ok(meta);
     }
@@ -299,11 +364,12 @@ pub fn register_client(
     meta: &AuthorizationServerMetadata,
     registration: &ClientRegistration,
 ) -> Result<RegisteredClient> {
+    let allow_loopback = Url::parse(&meta.issuer).is_some_and(|u| u.is_loopback());
     let endpoint = meta
         .registration_endpoint
         .as_deref()
         .ok_or_else(|| McpError::Oauth("server offers no registration endpoint".into()))?;
-    ensure_secure(endpoint)?;
+    ensure_secure_for(endpoint, allow_loopback)?;
     let body = serde_json::to_string(registration)
         .map_err(|e| McpError::Oauth(format!("cannot encode registration: {e}")))?;
     let value = read_json(

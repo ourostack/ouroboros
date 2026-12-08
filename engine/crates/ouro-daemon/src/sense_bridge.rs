@@ -92,10 +92,11 @@ impl TurnRunner for DaemonTurnRunner {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
-        match self
-            .daemon
-            .run_turn_unjournaled(&turn, self.model.as_ref(), req.cancel.clone())
-        {
+        match self.daemon.run_turn_unjournaled_arc(
+            &turn,
+            Arc::clone(&self.model),
+            req.cancel.clone(),
+        ) {
             Ok(report) => reply_from_report(report),
             Err(err) => reply_from_error(err),
         }
@@ -116,10 +117,12 @@ impl TurnRunner for DaemonTurnRunner {
         let mut req = TurnRequest::new(session_id, "");
         req.lane = self.lane;
         req.trust = decision.actor_trust;
-        match self
-            .daemon
-            .resume_with_cancel(&req, &answer, self.model.as_ref(), cancel.clone())
-        {
+        match self.daemon.resume_with_cancel_arc(
+            &req,
+            &answer,
+            Arc::clone(&self.model),
+            cancel.clone(),
+        ) {
             Ok(report) => reply_from_report(report),
             Err(err) => reply_from_error(err),
         }
@@ -221,14 +224,31 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
     let mut entries = Vec::new();
     for (name, sc) in &daemon.bundle().agent.senses {
         let connected = host.is_some_and(|h| h.is_connected(name));
-        let health = host.and_then(|h| h.health(name)).map(|h| {
+        let health_report = host.and_then(|h| h.health(name));
+        let health = health_report.as_ref().map(|h| {
             json!({
                 "status": h.status,
                 "detail": h.detail,
             })
         });
+        let status = if let Some(h) = &health_report {
+            serde_json::to_value(h.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "running".into())
+        } else if connected {
+            "connected".into()
+        } else if sc.enabled {
+            "configured".into()
+        } else {
+            "disabled".into()
+        };
+        let sense_paused = paused || daemon.is_sense_paused(name);
         entries.push(json!({
             "id": name,
+            "name": name,
+            "status": status,
+            "paused": sense_paused,
             "enabled": sc.enabled,
             "connected": connected,
             "health": health,

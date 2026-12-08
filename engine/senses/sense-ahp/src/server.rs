@@ -6,8 +6,10 @@ use crate::hub::Hub;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+
+const MAX_CONNECTIONS: usize = 64;
 
 /// PEM paths for `wss://`. Accepted so callers can express intent; not yet implemented.
 #[derive(Debug, Clone)]
@@ -46,14 +48,30 @@ impl Server {
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
                 let hub = Arc::clone(&hub);
-                std::thread::spawn(move || conn::serve(stream, &hub));
+                let active = Arc::clone(&active);
+                std::thread::spawn(move || {
+                    struct ActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ActiveGuard(active);
+                    conn::serve(stream, &hub);
+                });
             }
         });
         Ok(Server {

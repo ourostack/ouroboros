@@ -20,6 +20,7 @@ pub const DEFAULT_MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADERS: usize = 100;
 const MAX_CONNECTIONS: usize = 64;
+const MAX_SESSIONS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct State {
@@ -98,8 +99,14 @@ impl HttpServer {
                 }
                 let state = Arc::clone(&state);
                 std::thread::spawn(move || {
+                    struct ActiveGuard(Arc<State>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ActiveGuard(Arc::clone(&state));
                     serve_connection(&state, stream);
-                    state.active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -425,6 +432,9 @@ fn post(state: &State, req: &Req) -> Resp {
     }
     let is_initialize = message.get("method").and_then(Value::as_str) == Some("initialize");
     let (conn, new_session) = if is_initialize {
+        if lock(&state.sessions).len() >= MAX_SESSIONS {
+            return Resp::status(503, "Service Unavailable");
+        }
         (Arc::new(Connection::new()), true)
     } else {
         let Some(id) = session_header(req) else {

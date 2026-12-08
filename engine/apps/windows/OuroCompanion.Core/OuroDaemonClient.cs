@@ -33,8 +33,11 @@ public sealed class OuroDaemonClient
     public Task<OuroStatus> GetStatusAsync(CancellationToken cancellationToken = default) =>
         GetAsync<OuroStatus>("v1/status", cancellationToken);
 
-    public Task<IReadOnlyList<OuroConversation>> GetConversationsAsync(CancellationToken cancellationToken = default) =>
-        GetAsync<IReadOnlyList<OuroConversation>>("v1/conversations", cancellationToken);
+    public async Task<IReadOnlyList<OuroConversation>> GetConversationsAsync(CancellationToken cancellationToken = default)
+    {
+        var raw = await GetAsync<JsonElement>("v1/conversations", cancellationToken).ConfigureAwait(false);
+        return UnwrapList<OuroConversation>(raw, "conversations", "v1/conversations");
+    }
 
     public Task<OuroMessage> SendMessageAsync(string conversationId, string text, CancellationToken cancellationToken = default)
     {
@@ -43,14 +46,49 @@ public sealed class OuroDaemonClient
         return SendAsync<OuroMessage>(HttpMethod.Post, $"v1/conversations/{Segment(conversationId)}/messages", body, cancellationToken);
     }
 
-    public Task<IReadOnlyList<OuroObligation>> GetObligationsAsync(CancellationToken cancellationToken = default) =>
-        GetAsync<IReadOnlyList<OuroObligation>>("v1/obligations", cancellationToken);
+    public async Task<IReadOnlyList<OuroObligation>> GetObligationsAsync(CancellationToken cancellationToken = default)
+    {
+        var raw = await GetAsync<JsonElement>("v1/obligations", cancellationToken).ConfigureAwait(false);
+        if (raw.ValueKind == JsonValueKind.Object)
+        {
+            var items = new List<OuroObligation>();
+            if (raw.TryGetProperty("outward", out var outward) && outward.ValueKind == JsonValueKind.Array)
+                items.AddRange(outward.Deserialize<List<OuroObligation>>(JsonOptions) ?? []);
+            if (raw.TryGetProperty("inner", out var inner) && inner.ValueKind == JsonValueKind.Array)
+                items.AddRange(inner.Deserialize<List<OuroObligation>>(JsonOptions) ?? []);
+            return items;
+        }
+        return raw.Deserialize<IReadOnlyList<OuroObligation>>(JsonOptions)
+            ?? throw new InvalidDataException("The daemon returned an empty response for v1/obligations. Check the daemon version and retry.");
+    }
 
-    public Task<IReadOnlyList<OuroSense>> GetSensesAsync(CancellationToken cancellationToken = default) =>
-        GetAsync<IReadOnlyList<OuroSense>>("v1/senses", cancellationToken);
+    public async Task<IReadOnlyList<OuroSense>> GetSensesAsync(CancellationToken cancellationToken = default)
+    {
+        var raw = await GetAsync<JsonElement>("v1/senses", cancellationToken).ConfigureAwait(false);
+        return UnwrapList<OuroSense>(raw, "senses", "v1/senses");
+    }
 
-    public Task<IReadOnlyList<OuroApproval>> GetApprovalsAsync(CancellationToken cancellationToken = default) =>
-        GetAsync<IReadOnlyList<OuroApproval>>("v1/approvals", cancellationToken);
+    public async Task<IReadOnlyList<OuroApproval>> GetApprovalsAsync(CancellationToken cancellationToken = default)
+    {
+        var raw = await GetAsync<JsonElement>("v1/approvals", cancellationToken).ConfigureAwait(false);
+        return UnwrapList<OuroApproval>(raw, "approvals", "v1/approvals");
+    }
+
+    private static IReadOnlyList<T> UnwrapList<T>(JsonElement raw, string propertyName, string path)
+    {
+        var target = raw.ValueKind == JsonValueKind.Object && raw.TryGetProperty(propertyName, out var inner)
+            ? inner
+            : raw;
+        try
+        {
+            return target.Deserialize<IReadOnlyList<T>>(JsonOptions)
+                ?? throw new InvalidDataException($"The daemon returned an empty response for {path}. Check the daemon version and retry.");
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException($"The daemon response for {path} did not match the companion API contract. Check the daemon version and retry.", error);
+        }
+    }
 
     public Task<JsonElement> DecideApprovalAsync(string approvalId, OuroApprovalDecision decision, CancellationToken cancellationToken = default) =>
         SendAsync<JsonElement>(HttpMethod.Post, $"v1/approvals/{Segment(approvalId)}/decide", decision, cancellationToken);

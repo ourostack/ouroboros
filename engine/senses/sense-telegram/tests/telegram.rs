@@ -247,5 +247,87 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
             .any(|(u, b)| u.ends_with("/editMessageText") && b["text"] == "Final Telegram reply.")
     );
 
+    // 64-char SHA-256 digest approval card round-trips WITHOUT truncation and Deny stays Denied.
+    let full_sha = "a".repeat(64);
+    let big_ui = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "tg-sha-1".into(),
+        transport: "telegram".into(),
+        conversation_id: "8888".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: String::new(),
+        composed_ui: Some(ComposedUi {
+            title: "Approve?".into(),
+            body: "Full SHA256 test".into(),
+            facts: vec![],
+            actions: vec![
+                UiAction {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                    style: UiStyle::Primary,
+                    approval_digest: Some(full_sha.clone()),
+                },
+                UiAction {
+                    id: "deny".into(),
+                    label: "Deny".into(),
+                    style: UiStyle::Secondary,
+                    approval_digest: Some(full_sha.clone()),
+                },
+            ],
+        }),
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &big_ui, Some(63)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 63,
+            outcome: Ok(_)
+        })
+    ));
+    let deny_cb_data = {
+        let calls = tg_calls.lock().unwrap();
+        let (_, body) = calls
+            .iter()
+            .rev()
+            .find(|(u, b)| {
+                u.ends_with("/sendMessage") && b["reply_markup"]["inline_keyboard"].is_array()
+            })
+            .expect("sendMessage with inline_keyboard");
+        body["reply_markup"]["inline_keyboard"][0][1]["callback_data"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        deny_cb_data.len() <= 64 && deny_cb_data.starts_with("ouro:tok:"),
+        "expected tokenized callback_data <= 64 bytes, got `{deny_cb_data}`"
+    );
+    let cb_upd = json!({
+        "update_id": 1002,
+        "callback_query": {
+            "id": "cq-sha",
+            "from": {"id": 4242},
+            "data": deny_cb_data,
+            "message": {"message_id": 777, "chat": {"id": 8888}}
+        }
+    });
+    let cb_resp = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-Telegram-Bot-Api-Secret-Token", "tg-hook-secret")
+        .send_string(&cb_upd.to_string())
+        .unwrap();
+    assert_eq!(cb_resp.status(), 200);
+    let cb_frame = host
+        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .expect("resolved approval callback should reach host");
+    let Frame::Request { params: cbp, .. } = cb_frame else {
+        panic!("expected request");
+    };
+    assert_eq!(cbp["content_blocks"][0]["kind"], "approval_answer");
+    assert_eq!(cbp["content_blocks"][0]["decision"], "denied");
+    assert_eq!(cbp["content_blocks"][0]["digest"], full_sha);
+
     sense.stop();
 }

@@ -122,6 +122,7 @@ impl HttpKeySource {
             metadata_url: metadata_url.into(),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(10))
+                .redirects(0)
                 .build(),
             ttl: Duration::from_secs(24 * 3600),
             min_refetch: Duration::from_secs(60),

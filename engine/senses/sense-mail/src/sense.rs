@@ -180,13 +180,44 @@ impl SenseHandler for MailHandler {
     }
 }
 
+struct SeenRing {
+    cap: usize,
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: String) {
+        if self.set.insert(key.clone()) {
+            self.order.push_back(key);
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+}
+
 pub struct MailSense {
     client: Arc<SenseClient>,
     adapter: Arc<dyn MailAdapter>,
     cfg: MailSenseConfig,
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
-    seen: Arc<Mutex<HashSet<String>>>,
+    seen: Arc<Mutex<SeenRing>>,
     poller: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -213,7 +244,7 @@ impl MailSense {
             handler,
             Arc::clone(&telemetry),
         ));
-        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let seen = Arc::new(Mutex::new(SeenRing::new(8192)));
         let poller = if !cfg.poll_interval.is_zero() {
             let client_p = Arc::clone(&client);
             let adapter_p = Arc::clone(&adapter);
@@ -276,21 +307,34 @@ impl MailSense {
     }
 }
 
+enum ItemDisposition {
+    Delivered,
+    SettledWithoutDelivery,
+    RetryLater,
+}
+
 fn poll_once(
     client: &SenseClient,
     adapter: &dyn MailAdapter,
     cfg: &MailSenseConfig,
     telemetry: &dyn TelemetrySink,
-    seen: &Mutex<HashSet<String>>,
+    seen: &Mutex<SeenRing>,
 ) -> Result<usize, RpcError> {
     let items = adapter.poll_inbound()?;
     let mut delivered = 0usize;
     for item in items {
-        if !lock(seen).insert(item.message_id.clone()) {
+        if lock(seen).contains(&item.message_id) {
             continue;
         }
-        if process_item(client, &item, cfg, adapter.name(), telemetry) {
-            delivered += 1;
+        match process_item(client, &item, cfg, adapter.name(), telemetry) {
+            ItemDisposition::Delivered => {
+                lock(seen).insert(item.message_id);
+                delivered += 1;
+            }
+            ItemDisposition::SettledWithoutDelivery => {
+                lock(seen).insert(item.message_id);
+            }
+            ItemDisposition::RetryLater => {}
         }
     }
     Ok(delivered)
@@ -302,7 +346,7 @@ fn process_item(
     cfg: &MailSenseConfig,
     adapter_name: &str,
     telemetry: &dyn TelemetrySink,
-) -> bool {
+) -> ItemDisposition {
     let outcome = match evaluate_inbound_mail(&InboundMailInput {
         sender_policies: &cfg.sender_policies,
         resolved: &cfg.resolved_mailbox,
@@ -320,7 +364,7 @@ fn process_item(
                     .attr("message_id", item.message_id.as_str())
                     .attr("error", e.to_string()),
             );
-            return false;
+            return ItemDisposition::SettledWithoutDelivery;
         }
     };
 
@@ -331,7 +375,7 @@ fn process_item(
                     .attr("message_id", item.message_id.as_str())
                     .attr("reason", reason),
             );
-            false
+            ItemDisposition::SettledWithoutDelivery
         }
         InboundMailOutcome::RetainedWithoutDelivery { classification } => {
             telemetry.emit(
@@ -339,7 +383,7 @@ fn process_item(
                     .attr("message_id", item.message_id.as_str())
                     .attr("placement", format!("{:?}", classification.placement)),
             );
-            false
+            ItemDisposition::SettledWithoutDelivery
         }
         InboundMailOutcome::ScreenerCandidate { sender, .. } => {
             // Strictly body-safe notice: NEVER includes subject/body text of unscreened mail.
@@ -364,7 +408,11 @@ fn process_item(
                     "untrusted_external_evidence": true,
                 }),
             };
-            client.send_inbound(&params).is_ok()
+            if client.send_inbound(&params).is_ok() {
+                ItemDisposition::Delivered
+            } else {
+                ItemDisposition::RetryLater
+            }
         }
         InboundMailOutcome::DeliveredToImbox { envelope, .. } => {
             let text = format!("Subject: {}\n\n{}", envelope.subject, envelope.text);
@@ -385,7 +433,11 @@ fn process_item(
                     "untrusted_external_evidence": true,
                 }),
             };
-            client.send_inbound(&params).is_ok()
+            if client.send_inbound(&params).is_ok() {
+                ItemDisposition::Delivered
+            } else {
+                ItemDisposition::RetryLater
+            }
         }
     }
 }

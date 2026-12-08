@@ -123,6 +123,13 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
 
 /// Validates URL scheme, host, and resolved IP addresses against SSRF policy.
 pub fn validate_audio_url(raw_url: &str, policy: &UrlAudioPolicy) -> Result<Url, MediaError> {
+    validate_audio_url_with_addrs(raw_url, policy).map(|(url, _)| url)
+}
+
+fn validate_audio_url_with_addrs(
+    raw_url: &str,
+    policy: &UrlAudioPolicy,
+) -> Result<(Url, Vec<std::net::SocketAddr>), MediaError> {
     let parsed = Url::parse(raw_url.trim()).map_err(|e| MediaError::InvalidUrl(e.to_string()))?;
     match parsed.scheme() {
         "https" => {}
@@ -155,22 +162,32 @@ pub fn validate_audio_url(raw_url: &str, policy: &UrlAudioPolicy) -> Result<Url,
         if !allowed_ip(ip, policy) {
             return Err(MediaError::ForbiddenIp(ip.to_string()));
         }
-        return Ok(parsed);
+        return Ok((parsed, vec![std::net::SocketAddr::new(ip, port)]));
     }
 
-    let addrs: Vec<_> = (host, port)
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| MediaError::ResolutionFailed(e.to_string()))?
         .collect();
     if addrs.is_empty() {
         return Err(MediaError::ResolutionFailed("no addresses returned".into()));
     }
-    for addr in addrs {
+    for addr in &addrs {
         if !allowed_ip(addr.ip(), policy) {
             return Err(MediaError::ForbiddenIp(addr.ip().to_string()));
         }
     }
-    Ok(parsed)
+    Ok((parsed, addrs))
+}
+
+struct PinnedResolver {
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl ureq::Resolver for PinnedResolver {
+    fn resolve(&self, _netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        Ok(self.addrs.clone())
+    }
 }
 
 fn allowed_ip(ip: IpAddr, policy: &UrlAudioPolicy) -> bool {
@@ -186,11 +203,14 @@ pub struct FetchedAudio {
     pub content_type: String,
 }
 
-/// Fetches remote audio bytes with SSRF IP blocking, strict connect/read timeouts, zero
-/// redirects, and hard response size limits (`readUrlAudio` hardened replacement).
+/// Fetches remote audio bytes with SSRF IP blocking, pinned DNS resolution (preventing
+/// DNS rebinding TOCTOU), strict connect/read timeouts, zero redirects, and hard size limits.
 pub fn read_url_audio(raw_url: &str, policy: &UrlAudioPolicy) -> Result<FetchedAudio, MediaError> {
-    let url = validate_audio_url(raw_url, policy)?;
+    let (url, pinned_addrs) = validate_audio_url_with_addrs(raw_url, policy)?;
     let agent = ureq::AgentBuilder::new()
+        .resolver(PinnedResolver {
+            addrs: pinned_addrs,
+        })
         .timeout_connect(policy.timeout)
         .timeout_read(policy.timeout)
         .timeout(policy.timeout)

@@ -131,6 +131,20 @@ fn fs_tools_refuse_paths_outside_the_workspace() {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         let r = run(&fs, "read_file", json!({"path": "link/s.txt"}));
         assert!(r.is_error && r.content.contains("outside"), "{}", r.content);
+
+        // Dangling symlink pointing outside the workspace must NOT allow writing outside!
+        let outside_new = outside.path().join("escaped.txt");
+        std::os::unix::fs::symlink(&outside_new, dir.path().join("dangling.txt")).unwrap();
+        let w = run(
+            &fs,
+            "write_file",
+            json!({"path": "dangling.txt", "content": "pwned"}),
+        );
+        assert!(w.is_error, "dangling symlink write must be rejected: {w:?}");
+        assert!(
+            !outside_new.exists(),
+            "dangling symlink must never create file outside workspace"
+        );
     }
 }
 

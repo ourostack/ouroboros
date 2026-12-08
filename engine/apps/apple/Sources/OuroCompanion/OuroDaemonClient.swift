@@ -211,6 +211,23 @@ public struct OuroComposedResult: Codable, Sendable {
     }
 }
 
+private struct ConversationsEnvelope: Decodable {
+    let conversations: [OuroConversation]
+}
+
+private struct ObligationsEnvelope: Decodable {
+    let outward: [OuroObligation]?
+    let inner: [OuroObligation]?
+}
+
+private struct SensesEnvelope: Decodable {
+    let senses: [OuroSense]
+}
+
+private struct ApprovalsEnvelope: Decodable {
+    let approvals: [OuroApproval]
+}
+
 public struct OuroDaemonClient: Sendable {
     private let baseURL: URL
     private let bearerToken: String
@@ -231,10 +248,39 @@ public struct OuroDaemonClient: Sendable {
 
     public func health() async throws -> OuroHealth { try await get("v1/health") }
     public func status() async throws -> OuroStatus { try await get("v1/status") }
-    public func conversations() async throws -> [OuroConversation] { try await get("v1/conversations") }
-    public func obligations() async throws -> [OuroObligation] { try await get("v1/obligations") }
-    public func senses() async throws -> [OuroSense] { try await get("v1/senses") }
-    public func approvals() async throws -> [OuroApproval] { try await get("v1/approvals") }
+
+    public func conversations() async throws -> [OuroConversation] {
+        let data = try await sendRaw("v1/conversations", method: "GET", body: Optional<String>.none)
+        if let wrapped = try? JSONDecoder.ouro.decode(ConversationsEnvelope.self, from: data) {
+            return wrapped.conversations
+        }
+        return try decode(data, path: "v1/conversations")
+    }
+
+    public func obligations() async throws -> [OuroObligation] {
+        let data = try await sendRaw("v1/obligations", method: "GET", body: Optional<String>.none)
+        if let wrapped = try? JSONDecoder.ouro.decode(ObligationsEnvelope.self, from: data),
+           wrapped.outward != nil || wrapped.inner != nil {
+            return (wrapped.outward ?? []) + (wrapped.inner ?? [])
+        }
+        return try decode(data, path: "v1/obligations")
+    }
+
+    public func senses() async throws -> [OuroSense] {
+        let data = try await sendRaw("v1/senses", method: "GET", body: Optional<String>.none)
+        if let wrapped = try? JSONDecoder.ouro.decode(SensesEnvelope.self, from: data) {
+            return wrapped.senses
+        }
+        return try decode(data, path: "v1/senses")
+    }
+
+    public func approvals() async throws -> [OuroApproval] {
+        let data = try await sendRaw("v1/approvals", method: "GET", body: Optional<String>.none)
+        if let wrapped = try? JSONDecoder.ouro.decode(ApprovalsEnvelope.self, from: data) {
+            return wrapped.approvals
+        }
+        return try decode(data, path: "v1/approvals")
+    }
     public func composedView(_ view: String) async throws -> JSONValue {
         try await get("v1/composed-ui/\(try Self.segment(view))")
     }
@@ -300,6 +346,11 @@ public struct OuroDaemonClient: Sendable {
     }
 
     private func request<T: Decodable, Body: Encodable>(_ path: String, method: String, body: Body?) async throws -> T {
+        let data = try await sendRaw(path, method: method, body: body)
+        return try decode(data, path: path)
+    }
+
+    private func sendRaw<Body: Encodable>(_ path: String, method: String, body: Body?) async throws -> Data {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
             throw OuroDaemonError.invalidConfiguration("Could not build the daemon API URL.")
         }
@@ -315,8 +366,12 @@ public struct OuroDaemonClient: Sendable {
             let body = String(decoding: response.data, as: UTF8.self)
             throw OuroDaemonError.http(status: response.statusCode, body: body)
         }
+        return response.data
+    }
+
+    private func decode<T: Decodable>(_ data: Data, path: String) throws -> T {
         do {
-            return try JSONDecoder.ouro.decode(T.self, from: response.data)
+            return try JSONDecoder.ouro.decode(T.self, from: data)
         } catch {
             throw OuroDaemonError.invalidResponse("The response for \(path) did not match the companion API contract. Check the daemon version and retry.")
         }

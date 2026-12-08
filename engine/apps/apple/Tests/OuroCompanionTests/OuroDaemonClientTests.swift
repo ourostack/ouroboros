@@ -176,6 +176,31 @@ final class OuroDaemonClientTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testDecodesLiveDaemonEnvelopeShapes() async throws {
+        let transport = MockTransport(responses: [
+            "/v1/health": #"{"ok":true,"status":"ok","agent":"companion","paused":false}"#,
+            "/v1/status": #"{"status":"ready","message":"Agent companion is ready","ready":true}"#,
+            "/v1/conversations": #"{"conversations":[{"id":"c1","title":"c1","preview":"hi","unread":false,"messages":[]}]}"#,
+            "/v1/obligations": #"{"outward":[{"id":"o1","title":"Follow up","status":"pending"}],"inner":[{"id":"o2","title":"Consolidate","status":"open"}],"total":2}"#,
+            "/v1/senses": #"{"paused":false,"senses":[{"id":"teams","name":"teams","status":"configured","paused":false}]}"#,
+            "/v1/approvals": #"{"approvals":[{"id":"cp-1","checkpoint_id":"cp-1","title":"Approve send","digest":"abc","summary":"Run send"}]}"#,
+        ])
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+        let state = await MainActor.run { OuroCompanionState(client: client) }
+
+        await state.refresh()
+
+        let (healthStatus, statusText, convCount, oblCount, senseCount, apprCount) = await MainActor.run {
+            (state.health?.status, state.status?.status, state.conversations.count, state.obligations.count, state.senses.count, state.approvals.count)
+        }
+        XCTAssertEqual(healthStatus, "ok")
+        XCTAssertEqual(statusText, "ready")
+        XCTAssertEqual(convCount, 1)
+        XCTAssertEqual(oblCount, 2)
+        XCTAssertEqual(senseCount, 1)
+        XCTAssertEqual(apprCount, 1)
+    }
+
     private func jsonBody(_ request: URLRequest) throws -> [String: Any] {
         let data = try XCTUnwrap(request.httpBody)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])

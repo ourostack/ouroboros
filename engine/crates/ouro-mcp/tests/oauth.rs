@@ -373,3 +373,18 @@ fn http_transport_uses_provider_and_refreshes_on_401() {
         assert_eq!(r[1].header("authorization"), Some("Bearer at-refreshed-1"));
     });
 }
+
+#[test]
+fn remote_resource_cannot_redirect_oauth_discovery_to_loopback() {
+    let local_trap = auth_server();
+    let trap_url = local_trap.url("/.well-known/oauth-protected-resource");
+    let challenge = format!("Bearer resource_metadata=\"{trap_url}\"");
+    let err =
+        discover_protected_resource("https://remote.example/mcp", Some(&challenge)).unwrap_err();
+    assert!(matches!(err, McpError::Oauth(_)));
+    assert_eq!(
+        local_trap.count("GET"),
+        0,
+        "remote resource must never SSRF loopback metadata server"
+    );
+}

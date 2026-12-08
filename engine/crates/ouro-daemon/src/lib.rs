@@ -450,20 +450,47 @@ impl Daemon {
         )
     }
 
-    pub fn is_paused(&self) -> bool {
+    fn open_arc_readonly(&self) -> Result<Option<ArcStore>> {
+        if let Some(s) = self.state.get() {
+            return Ok(Some((*s.arc).clone()));
+        }
         let db = bundle_db_path(self.bundle.root());
         if !db.exists() {
-            return false;
+            return Ok(None);
         }
-        ArcStore::open_bundle(self.bundle.root())
+        Ok(Some(ArcStore::open_bundle(self.bundle.root())?))
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.open_arc_readonly()
             .ok()
+            .flatten()
             .and_then(|arc| arc.flag(PAUSE_CONTROL_FLAG).ok())
+            .unwrap_or(false)
+    }
+
+    pub fn is_sense_paused(&self, sense_id: &str) -> bool {
+        let key = format!("{PAUSE_CONTROL_FLAG}:{sense_id}");
+        self.open_arc_readonly()
+            .ok()
+            .flatten()
+            .and_then(|arc| arc.flag(&key).ok())
             .unwrap_or(false)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<bool> {
         let arc = self.arc_store()?;
         arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
+        Ok(paused)
+    }
+
+    pub fn set_sense_paused(&self, sense_id: &str, paused: bool) -> Result<bool> {
+        if sense_id.trim().is_empty() || sense_id == "*" {
+            return self.set_paused(paused);
+        }
+        let arc = self.arc_store()?;
+        let key = format!("{PAUSE_CONTROL_FLAG}:{sense_id}");
+        arc.set_flag(&key, paused, self.clock.now_ms())?;
         Ok(paused)
     }
 
@@ -516,8 +543,7 @@ impl Daemon {
         let mut records = serde_json::Map::new();
         let mut pending_approvals = 0usize;
         let mut running_jobs = 0usize;
-        if db.exists() {
-            let arc = ArcStore::open_bundle(self.bundle.root())?;
+        if let Some(arc) = self.open_arc_readonly()? {
             for kind in TYPED_KINDS {
                 records.insert((*kind).into(), json!(arc.list(kind)?.len()));
             }
@@ -525,11 +551,33 @@ impl Daemon {
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
         }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
+        let ready = !self.bundle.has_errors();
+        let paused = self.is_paused();
+        let status_label = if !ready {
+            "needs_attention"
+        } else if paused {
+            "paused"
+        } else {
+            "ready"
+        };
+        let message = if ready {
+            format!(
+                "Agent `{}` is {status_label} ({pending_approvals} pending approval(s), {running_jobs} running job(s)).",
+                self.bundle.agent.name
+            )
+        } else {
+            format!(
+                "Agent `{}` has blocking bundle diagnostics; run doctor.",
+                self.bundle.agent.name
+            )
+        };
         Ok(json!({
+            "status": status_label,
+            "message": message,
             "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
             "agent": self.bundle.agent.name,
-            "ready": !self.bundle.has_errors(),
-            "paused": self.is_paused(),
+            "ready": ready,
+            "paused": paused,
             "diagnostics": counts(self.bundle.diagnostics()),
             "state": {"db_present": db.exists(), "records": records},
             "lanes_complete": {
@@ -581,39 +629,71 @@ impl Daemon {
     }
 
     pub fn obligations_snapshot(&self) -> Result<Value> {
-        let db = bundle_db_path(self.bundle.root());
-        if !db.exists() {
+        let Some(arc) = self.open_arc_readonly()? else {
             return Ok(json!({"outward": [], "inner": [], "total": 0}));
-        }
-        let arc = ArcStore::open_bundle(self.bundle.root())?;
-        let map_rec =
-            |r: ouro_arc::Record| json!({"id": r.id, "generation": r.generation, "body": r.body});
+        };
+        let map_rec = |lane: &str, r: ouro_arc::Record| {
+            let title = r
+                .body
+                .get("title")
+                .or_else(|| r.body.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or(&r.id)
+                .to_string();
+            let status = r
+                .body
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .to_string();
+            let due_at = r
+                .body
+                .get("dueAt")
+                .or_else(|| r.body.get("due_at"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            json!({
+                "id": r.id,
+                "title": title,
+                "status": status,
+                "dueAt": due_at,
+                "lane": lane,
+                "generation": r.generation,
+                "body": r.body,
+            })
+        };
         let outward: Vec<Value> = arc
             .list(KIND_OBLIGATIONS)?
             .into_iter()
-            .map(map_rec)
+            .map(|r| map_rec("outward", r))
             .collect();
         let inner: Vec<Value> = arc
             .list(KIND_OBLIGATIONS_INNER)?
             .into_iter()
-            .map(map_rec)
+            .map(|r| map_rec("inner", r))
             .collect();
         let total = outward.len() + inner.len();
         Ok(json!({"outward": outward, "inner": inner, "total": total}))
     }
 
     pub fn approvals_snapshot(&self) -> Result<Value> {
-        let db = bundle_db_path(self.bundle.root());
-        if !db.exists() {
+        let Some(arc) = self.open_arc_readonly()? else {
             return Ok(json!({"approvals": []}));
-        }
-        let arc = ArcStore::open_bundle(self.bundle.root())?;
+        };
         let now = self.clock.now_ms();
         let items: Vec<Value> = arc
             .list_approvals(Some(now))?
             .into_iter()
             .map(|c| {
+                let title = format!("Approve `{}`", c.tool_call.name);
+                let summary = format!(
+                    "Session `{}` requested `{}` ({})",
+                    c.session_id, c.tool_call.name, c.tool_call.input
+                );
                 json!({
+                    "id": c.id,
+                    "title": title,
+                    "summary": self.redactor.redact(&summary),
                     "checkpoint_id": c.id,
                     "session_id": c.session_id,
                     "tool": c.tool_call.name,
@@ -666,8 +746,23 @@ impl Daemon {
                 let last_role = history
                     .last()
                     .map(|m| format!("{:?}", m.role).to_lowercase());
+                let messages: Vec<Value> = history
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        json!({
+                            "id": format!("{id}-m-{idx}"),
+                            "role": format!("{:?}", m.role).to_lowercase(),
+                            "text": self.redactor.redact(&m.text()),
+                        })
+                    })
+                    .collect();
                 conversations.push(json!({
                     "id": id,
+                    "title": id,
+                    "preview": last_preview,
+                    "unread": false,
+                    "messages": messages,
                     "message_count": history.len(),
                     "last_role": last_role,
                     "last_preview": last_preview,
@@ -717,13 +812,45 @@ impl Daemon {
     }
 
     /// Executes a declared Ouro Action on the daemon, returning a typed `outcome/1` +
-    /// `structuredContent.ouro` Composed UI tree.
+    /// `structuredContent.ouro` Composed UI tree. Supports both canonical `ouro-v2.actions.mts`
+    /// snake_case action IDs and CLI kebab-case aliases.
     pub fn execute_action(
         &self,
         action: &str,
         input: &Value,
         sense_host: Option<&Host>,
         model: &dyn ModelExecutor,
+        default_lane: LaneName,
+    ) -> Result<Value> {
+        self.execute_action_inner(action, input, sense_host, model, None, default_lane)
+    }
+
+    pub fn execute_action_arc(
+        &self,
+        action: &str,
+        input: &Value,
+        sense_host: Option<&Host>,
+        model: Arc<dyn ModelExecutor>,
+        default_lane: LaneName,
+    ) -> Result<Value> {
+        let m_ref = Arc::clone(&model);
+        self.execute_action_inner(
+            action,
+            input,
+            sense_host,
+            m_ref.as_ref(),
+            Some(model),
+            default_lane,
+        )
+    }
+
+    fn execute_action_inner(
+        &self,
+        action: &str,
+        input: &Value,
+        sense_host: Option<&Host>,
+        model: &dyn ModelExecutor,
+        model_arc: Option<Arc<dyn ModelExecutor>>,
         default_lane: LaneName,
     ) -> Result<Value> {
         let agent = self.bundle.agent.name.clone();
@@ -735,6 +862,7 @@ impl Daemon {
                 Ok(json!({
                     "ok": true,
                     "action": action,
+                    "paused": paused,
                     "outcome": {
                         "ax": "outcome/1",
                         "action": action,
@@ -750,26 +878,81 @@ impl Daemon {
                     "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
                 }))
             }
-            "migrate-arc" => {
-                let receipt = self.migrate_arc()?;
-                let inserted: u64 = receipt.inserted.values().sum();
+            "set_sense_paused" => {
+                let sense_id = input
+                    .get("senseId")
+                    .or_else(|| input.get("sense_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("*");
+                let Some(paused) = input.get("paused").and_then(Value::as_bool) else {
+                    return Err(DaemonError::InvalidActionInput(
+                        "`paused` (boolean) is required".into(),
+                    ));
+                };
+                self.set_sense_paused(sense_id, paused)?;
+                let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({
                     "ok": true,
-                    "action": "migrate-arc",
+                    "action": "set_sense_paused",
+                    "senseId": sense_id,
+                    "paused": paused,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "set_sense_paused",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "sense", "id": sense_id},
+                        "state": "done",
+                        "summary": if paused { format!("Paused sense `{sense_id}`.") } else { format!("Resumed sense `{sense_id}`.") },
+                        "postcondition": {"checked": true, "holds": true, "how": "updated sense pause flag in state/ouro.db"},
+                        "receipt": null,
+                        "next": [{"command": "ouro-v2 senses --json", "why": "check sense status"}],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "migrate-arc" | "migrate_bundle" => {
+                if action == "migrate_bundle"
+                    && input
+                        .get("destination")
+                        .and_then(Value::as_str)
+                        .is_none_or(|d| d.trim().is_empty())
+                {
+                    return Err(DaemonError::InvalidActionInput(
+                        "`destination` (non-empty string) is required".into(),
+                    ));
+                }
+                let receipt = self.migrate_arc()?;
+                let inserted: u64 = receipt.inserted.values().sum();
+                let export = self
+                    .export_snapshots(ExportOptions {
+                        prune_stale: false,
+                        require_state_ignored: false,
+                    })
+                    .ok();
+                let result_text = format!(
+                    "Imported {inserted} new record(s); {} quarantined.",
+                    receipt.quarantined.len()
+                );
+                Ok(json!({
+                    "ok": true,
+                    "action": action,
+                    "result": result_text,
                     "data": {
                         "importer_version": receipt.importer_version,
                         "counts": receipt.counts,
                         "inserted": receipt.inserted,
                         "quarantined": receipt.quarantined,
+                        "exported": export.map(|e| e.written.len()),
                     },
                     "outcome": {
                         "ax": "outcome/1",
-                        "action": "migrate-arc",
+                        "action": action,
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "bundle", "id": agent},
                         "state": "done",
-                        "summary": format!("Imported {inserted} new record(s); {} quarantined.", receipt.quarantined.len()),
+                        "summary": result_text,
                         "postcondition": {"checked": true, "holds": true, "how": "committed SQLite WAL transaction"},
                         "receipt": null,
                         "next": [{"command": "ouro-v2 status --json", "why": "inspect imported arc record counts"}],
@@ -835,16 +1018,17 @@ impl Daemon {
                     "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
                 }))
             }
-            "status" => {
+            "status" | "get_status" => {
                 let data = self.status_with_host(sense_host)?;
                 let view = self.composed_ui_view("status", sense_host).ok();
                 Ok(json!({
                     "ok": true,
-                    "action": "status",
+                    "action": action,
+                    "status": data["status"],
                     "data": data,
                     "outcome": {
                         "ax": "outcome/1",
-                        "action": "status",
+                        "action": action,
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "agent", "id": agent},
@@ -857,27 +1041,57 @@ impl Daemon {
                     "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
                 }))
             }
-            "send-message" | "run-turn" => {
+            "inspect_obligations" => {
+                let data = self.obligations_snapshot()?;
+                let count = data["total"].as_u64().unwrap_or(0);
+                let view = self.composed_ui_view("obligations", sense_host).ok();
+                Ok(json!({
+                    "ok": true,
+                    "action": "inspect_obligations",
+                    "count": count,
+                    "data": data,
+                    "outcome": {
+                        "ax": "outcome/1",
+                        "action": "inspect_obligations",
+                        "effect": "private",
+                        "audience": {"only": true, "who": "only you"},
+                        "target": {"kind": "agent", "id": agent},
+                        "state": "done",
+                        "summary": format!("Found {count} tracked obligation(s)."),
+                        "postcondition": {"checked": true, "holds": true, "how": "read obligations from state/ouro.db"},
+                        "receipt": null,
+                        "next": [],
+                    },
+                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                }))
+            }
+            "send-message" | "send_message" | "run-turn" => {
                 let message = input
                     .get("message")
+                    .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
                         DaemonError::InvalidActionInput(
-                            "`message` (non-empty string) is required".into(),
+                            "`message` or `text` (non-empty string) is required".into(),
                         )
                     })?;
                 let session = input
                     .get("session")
+                    .or_else(|| input.get("conversationId"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("companion");
                 let mut req = TurnRequest::new(session, message);
                 req.lane = default_lane;
-                let r = self.run_turn(&req, model)?;
+                let r = match model_arc {
+                    Some(m) => self.run_turn_arc(&req, m)?,
+                    None => self.run_turn(&req, model)?,
+                };
                 Ok(json!({
                     "ok": true,
                     "action": action,
+                    "messageId": r.inbound_key,
                     "data": r.to_json(),
                     "outcome": {
                         "ax": "outcome/1",
@@ -893,42 +1107,61 @@ impl Daemon {
                     },
                 }))
             }
-            "decide-approval" => {
+            "decide-approval" | "decide_checkpoint" => {
                 let checkpoint_id = input
                     .get("checkpoint_id")
+                    .or_else(|| input.get("approvalId"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
-                        DaemonError::InvalidActionInput("`checkpoint_id` is required".into())
+                        DaemonError::InvalidActionInput(
+                            "`checkpoint_id` or `approvalId` is required".into(),
+                        )
                     })?;
                 let digest = input.get("digest").and_then(Value::as_str).ok_or_else(|| {
                     DaemonError::InvalidActionInput("`digest` is required".into())
                 })?;
-                let approved = input
-                    .get("approved")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| {
-                        DaemonError::InvalidActionInput("`approved` (bool) is required".into())
-                    })?;
+                let approved = match input.get("approved").and_then(Value::as_bool) {
+                    Some(b) => b,
+                    None => match input.get("decision").and_then(Value::as_str) {
+                        Some("approve") => true,
+                        Some("deny") => false,
+                        _ => {
+                            return Err(DaemonError::InvalidActionInput(
+                                "`approved` (bool) or `decision` (`approve`|`deny`) is required"
+                                    .into(),
+                            ));
+                        }
+                    },
+                };
                 let answer = ApprovalAnswer {
                     checkpoint_id: checkpoint_id.into(),
                     digest: digest.into(),
                     approved,
                     actor_trust: Trust::Family,
                 };
-                let r = self.decide_approval(
-                    &answer,
-                    input.get("session").and_then(Value::as_str),
-                    default_lane,
-                    model,
-                )?;
+                let r = match model_arc {
+                    Some(m) => self.decide_approval_arc(
+                        &answer,
+                        input.get("session").and_then(Value::as_str),
+                        default_lane,
+                        m,
+                    )?,
+                    None => self.decide_approval(
+                        &answer,
+                        input.get("session").and_then(Value::as_str),
+                        default_lane,
+                        model,
+                    )?,
+                };
                 let view = self.composed_ui_view("approvals", sense_host).ok();
                 Ok(json!({
                     "ok": true,
-                    "action": "decide-approval",
+                    "action": action,
+                    "decision": if approved { "approve" } else { "deny" },
                     "data": r.to_json(),
                     "outcome": {
                         "ax": "outcome/1",
-                        "action": "decide-approval",
+                        "action": action,
                         "effect": "others",
                         "audience": {"only": false, "who": "the agent and the approved tool's target"},
                         "target": {"kind": "approval", "id": checkpoint_id},
@@ -1089,7 +1322,11 @@ impl Daemon {
         match std::fs::read_to_string(&path) {
             Ok(text) => Hooks::from_json(&text, Arc::clone(&self.redactor))
                 .map_err(|e| DaemonError::Hooks(e.to_string())),
-            Err(_) => Ok(Hooks::empty()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Hooks::empty()),
+            Err(e) => Err(DaemonError::Hooks(format!(
+                "cannot read `{}`: {e}",
+                path.display()
+            ))),
         }
     }
 
@@ -1183,7 +1420,15 @@ impl Daemon {
         }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.attempt(req, &model_name, shared, model, &key, CancelToken::new()) {
+        match self.attempt(
+            req,
+            &model_name,
+            shared,
+            model,
+            None,
+            &key,
+            CancelToken::new(),
+        ) {
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();
@@ -1213,7 +1458,38 @@ impl Daemon {
             .inbound_key
             .clone()
             .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
-        let result = self.attempt(req, &model_name, shared, model, &key, cancel)?;
+        let result = self.attempt(req, &model_name, shared, model, None, &key, cancel)?;
+        let _ = shared.exporter.flush_if_due();
+        Ok(result)
+    }
+
+    /// Runs an unjournaled turn with an `Arc<dyn ModelExecutor>` so in-process sub-agents
+    /// spawned from senses share the exact same live provider/failover model.
+    pub fn run_turn_unjournaled_arc(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        self.check_ready()?;
+        let model_name = self.lane_model(req.lane)?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = req
+            .inbound_key
+            .clone()
+            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
+        let m_ref = Arc::clone(&model);
+        let result = self.attempt(
+            req,
+            &model_name,
+            shared,
+            m_ref.as_ref(),
+            Some(model),
+            &key,
+            cancel,
+        )?;
         let _ = shared.exporter.flush_if_due();
         Ok(result)
     }
@@ -1232,12 +1508,14 @@ impl Daemon {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
         req: &TurnRequest,
         model_name: &str,
         shared: &Arc<SharedState>,
         model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
         key: &str,
         cancel: CancelToken,
     ) -> Result<TurnReport> {
@@ -1245,28 +1523,7 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let cfg_preview = self.turn_config(req, model_name, &history, shared.base_tools.as_ref());
 
-        // Wire live in-process sub-agent spawning when using the default built-in toolset.
-        // We use a synthetic child model fallback only if `model` is not `'static`; for
-        // `run_turn_with_arc` (or `SyntheticModel`) we run the real `model` in child threads!
-        let active_tools: Arc<dyn ToolExecutor> = if self.custom_tools.is_some() {
-            Arc::clone(&shared.base_tools)
-        } else {
-            let child_model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
-            let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-                model: child_model,
-                tools: Arc::clone(&shared.base_tools),
-                policy: self.policy.clone(),
-                hooks: Arc::clone(&hooks),
-                redactor: Arc::clone(&self.redactor),
-                clock: Arc::clone(&self.clock),
-                rng: Arc::new(OsRng),
-                telemetry: self.telemetry_sink(),
-                store: Arc::clone(&shared.arc),
-                base: cfg_preview.clone(),
-                max_depth: 2,
-            }));
-            with_subagents(Arc::clone(&shared.base_tools), spawner)
-        };
+        let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
 
         let cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
         let compactor = Compactor::new(
@@ -1507,11 +1764,62 @@ impl Daemon {
         self.resume_with_cancel(req, answer, model, CancelToken::new())
     }
 
+    fn tools_with_subagents(
+        &self,
+        shared: &Arc<SharedState>,
+        hooks: &Arc<Hooks>,
+        cfg_preview: TurnConfig,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+    ) -> Arc<dyn ToolExecutor> {
+        if self.custom_tools.is_some() {
+            return Arc::clone(&shared.base_tools);
+        }
+        let Some(model) = child_model else {
+            return Arc::clone(&shared.base_tools);
+        };
+        let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+            model,
+            tools: Arc::clone(&shared.base_tools),
+            policy: self.policy.clone(),
+            hooks: Arc::clone(hooks),
+            redactor: Arc::clone(&self.redactor),
+            clock: Arc::clone(&self.clock),
+            rng: Arc::new(OsRng),
+            telemetry: self.telemetry_sink(),
+            store: Arc::clone(&shared.arc),
+            base: cfg_preview,
+            max_depth: 2,
+        }));
+        with_subagents(Arc::clone(&shared.base_tools), spawner)
+    }
+
     pub fn resume_with_cancel(
         &self,
         req: &TurnRequest,
         answer: &ApprovalAnswer,
         model: &dyn ModelExecutor,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        self.resume_inner(req, answer, model, None, cancel)
+    }
+
+    pub fn resume_with_cancel_arc(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: Arc<dyn ModelExecutor>,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        let m_ref = Arc::clone(&model);
+        self.resume_inner(req, answer, m_ref.as_ref(), Some(model), cancel)
+    }
+
+    fn resume_inner(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
         cancel: CancelToken,
     ) -> Result<TurnReport> {
         let model_name = self.lane_model(req.lane)?;
@@ -1522,12 +1830,14 @@ impl Daemon {
         if history.is_empty() {
             return Err(DaemonError::NoPendingApproval(req.session.clone()));
         }
-        let cfg = self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
-        let hooks = self.hooks()?;
+        let hooks = Arc::new(self.hooks()?);
+        let cfg_preview = self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
+        let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
+        let cfg = self.turn_config(req, &model_name, &history, active_tools.as_ref());
         let rng = OsRng;
         let deps = self.deps(
             model,
-            shared.base_tools.as_ref(),
+            active_tools.as_ref(),
             &hooks,
             &shared.arc,
             &cancel,
@@ -1547,19 +1857,41 @@ impl Daemon {
         lane: LaneName,
         model: &dyn ModelExecutor,
     ) -> Result<TurnReport> {
+        let session = self.resolve_approval_session(answer, session_override)?;
+        let mut req = TurnRequest::new(&session, "");
+        req.lane = lane;
+        req.trust = answer.actor_trust;
+        self.resume(&req, answer, model)
+    }
+
+    pub fn decide_approval_arc(
+        &self,
+        answer: &ApprovalAnswer,
+        session_override: Option<&str>,
+        lane: LaneName,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Result<TurnReport> {
+        let session = self.resolve_approval_session(answer, session_override)?;
+        let mut req = TurnRequest::new(&session, "");
+        req.lane = lane;
+        req.trust = answer.actor_trust;
+        self.resume_with_cancel_arc(&req, answer, model, CancelToken::new())
+    }
+
+    fn resolve_approval_session(
+        &self,
+        answer: &ApprovalAnswer,
+        session_override: Option<&str>,
+    ) -> Result<String> {
         let shared = self.ensure_state()?;
-        let session = match session_override.filter(|s| !s.is_empty()) {
-            Some(s) => s.to_string(),
+        match session_override.filter(|s| !s.is_empty()) {
+            Some(s) => Ok(s.to_string()),
             None => shared
                 .arc
                 .get(&answer.checkpoint_id)
                 .map_err(|e| DaemonError::Turn(TurnError::Approval(e)))?
                 .map(|cp| cp.session_id)
-                .ok_or_else(|| DaemonError::NoPendingApproval(answer.checkpoint_id.clone()))?,
-        };
-        let mut req = TurnRequest::new(&session, "");
-        req.lane = lane;
-        req.trust = answer.actor_trust;
-        self.resume(&req, answer, model)
+                .ok_or_else(|| DaemonError::NoPendingApproval(answer.checkpoint_id.clone())),
+        }
     }
 }

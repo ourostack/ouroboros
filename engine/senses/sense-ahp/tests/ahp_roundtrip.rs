@@ -558,3 +558,28 @@ fn live_loopback_round_trip() {
     assert!(frames >= 40, "only {frames} frames");
     println!("round trip frames: {frames}");
 }
+
+#[test]
+fn non_loopback_origin_is_rejected_with_403() {
+    let (host, connector) = MockHost::new("tok", Limits::default(), true);
+    let cfg = AhpSenseConfig::new("tok", "127.0.0.1:0".parse().unwrap());
+    let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let addr = sense.local_addr();
+    let req = tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/"))
+        .header("Host", addr.to_string())
+        .header("Origin", "https://evil.example")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let err = tungstenite::connect(req).unwrap_err();
+    match err {
+        tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 403),
+        other => panic!("expected HTTP 403 rejection for evil Origin, got {other:?}"),
+    }
+    sense.shutdown();
+    drop(host);
+}

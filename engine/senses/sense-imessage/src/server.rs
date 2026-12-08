@@ -101,11 +101,9 @@ fn serve_one(mut req: tiny_http::Request, webhook: &Webhook) {
 
 fn query_param(url_str: &str, key: &str) -> Option<String> {
     let query = url_str.split_once('?')?.1;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(v.to_string());
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == key {
+            return Some(v.into_owned());
         }
     }
     None

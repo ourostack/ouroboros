@@ -41,7 +41,7 @@ impl DaemonMcpDriver {
         req.lane = self.lane;
         req.trust = self.trust;
         self.daemon
-            .run_turn(&req, self.model.as_ref())
+            .run_turn_arc(&req, Arc::clone(&self.model))
             .map_err(|e| e.to_string())
     }
 }
@@ -172,7 +172,7 @@ impl AgentDriver for DaemonMcpDriver {
         req.lane = self.lane;
         let report = self
             .daemon
-            .resume_with_cancel(&req, &answer, self.model.as_ref(), cancel.clone())
+            .resume_with_cancel_arc(&req, &answer, Arc::clone(&self.model), cancel.clone())
             .map_err(|e| e.to_string());
         outcome(report, emit)
     }
