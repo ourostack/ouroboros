@@ -1,4 +1,5 @@
 import Foundation
+import OuroCompanion
 import Security
 
 enum OuroCredentialStore {
