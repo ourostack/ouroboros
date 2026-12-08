@@ -656,7 +656,7 @@ fn a_failed_handshake_answer_leaves_no_link_and_says_so() {
 fn a_reconnect_replaces_the_old_link_and_the_old_disconnect_does_not_remove_it() {
     use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
     let rig = rig_with(echo_runner(), |_| {});
-    let mut raw = |rig: &Rig| {
+    let raw = |rig: &Rig| {
         let (mut plugin, host_end) = duplex();
         let h = rig.host.clone();
         let served = std::thread::spawn(move || h.serve_connection(host_end));
