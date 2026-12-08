@@ -138,7 +138,7 @@ public struct OuroCompanionView: View {
                 conversationFilter.isEmpty || $0.title.localizedCaseInsensitiveContains(conversationFilter)
             }
             OuroConversationList("Conversations", items: filtered.map {
-                OuroConversation($0.title, id: $0.id, preview: $0.preview, unread: $0.unread)
+                OuroConversation(id: $0.id, title: $0.title, preview: $0.preview, unread: $0.unread)
             }, selection: Binding(
                 get: { state.selectedConversationID },
                 set: { state.selectedConversationID = $0 }
@@ -269,39 +269,6 @@ public struct OuroCompanionView: View {
                         pendingConfirmation = nil
                     }
                 }
-
-                private struct ComposedNodeView: View {
-                    let node: OuroComposedNode
-
-                    var body: some View {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(node.component).font(.headline)
-                            if case .object(let properties) = node.props {
-                                ForEach(properties.keys.sorted(), id: \.self) { key in
-                                    if let value = properties[key] {
-                                        Text("\(key): \(display(value))")
-                                            .accessibilityLabel("\(key), \(display(value))")
-                                    }
-                                }
-                            }
-                            ForEach(node.children, id: \.id) { child in
-                                ComposedNodeView(node: child).padding(.leading, 16)
-                            }
-                        }
-                        .accessibilityElement(children: .contain)
-                    }
-
-                    private func display(_ value: JSONValue) -> String {
-                        switch value {
-                        case .object(let values): "{\(values.keys.sorted().joined(separator: ", "))}"
-                        case .array(let values): "\(values.count) items"
-                        case .string(let text): text
-                        case .number(let number): "\(number)"
-                        case .bool(let value): value ? "Yes" : "No"
-                        case .null: "Not set"
-                        }
-                    }
-                }
             }
             .padding(24)
         case .checkpoint(let approval, let decision):
@@ -340,5 +307,38 @@ public struct OuroCompanionView: View {
             Text(subtitle).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ComposedNodeView: View {
+    let node: OuroComposedNode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(node.component).font(.headline)
+            if case .object(let properties) = node.props {
+                ForEach(properties.keys.sorted(), id: \.self) { key in
+                    if let value = properties[key] {
+                        Text("\(key): \(display(value))")
+                            .accessibilityLabel("\(key), \(display(value))")
+                    }
+                }
+            }
+            ForEach(node.children, id: \.id) { child in
+                ComposedNodeView(node: child).padding(.leading, 16)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func display(_ value: JSONValue) -> String {
+        switch value {
+        case .object(let values): "{\(values.keys.sorted().joined(separator: ", "))}"
+        case .array(let values): "\(values.count) items"
+        case .string(let text): text
+        case .number(let number): "\(number)"
+        case .bool(let value): value ? "Yes" : "No"
+        case .null: "Not set"
+        }
     }
 }

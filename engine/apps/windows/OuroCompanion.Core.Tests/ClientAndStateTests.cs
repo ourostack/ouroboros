@@ -95,6 +95,31 @@ public sealed class ClientAndStateTests
     }
 
     [Fact]
+    public async Task ViewModel_selects_a_valid_conversation_and_ignores_unknown_ids()
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/health" => JsonResponse("""{"status":"ok"}"""),
+            "/v1/status" => JsonResponse("""{"status":"ready"}"""),
+            "/v1/conversations" => JsonResponse("""[{"id":"chat-1","title":"One"},{"id":"chat-2","title":"Two"}]"""),
+            "/v1/obligations" => JsonResponse("[]"),
+            "/v1/senses" => JsonResponse("[]"),
+            "/v1/approvals" => JsonResponse("[]"),
+            _ => JsonResponse("[]"),
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(handler));
+
+        await viewModel.RefreshAsync();
+        Assert.Equal("chat-1", viewModel.SelectedConversationId);
+
+        viewModel.SelectedConversationId = "chat-2";
+        Assert.Equal("chat-2", viewModel.SelectedConversationId);
+
+        viewModel.SelectedConversationId = "unknown";
+        Assert.Equal("chat-2", viewModel.SelectedConversationId);
+    }
+
+    [Fact]
     public void Composed_result_reads_ouro_tree_and_rejects_unknown_action()
     {
         var valid = JsonDocument.Parse("""{"structuredContent":{"ouro":{"version":"1.0","catalogId":"ouro-companion","tree":{"id":"root","component":"Text","props":{"text":"Hello"},"children":[{"id":"button","component":"ActionButton","props":{"action":"get_status"},"children":[]}]}}}}""").RootElement;
