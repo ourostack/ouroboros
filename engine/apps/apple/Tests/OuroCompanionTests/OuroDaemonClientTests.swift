@@ -48,8 +48,8 @@ final class OuroDaemonClientTests: XCTestCase {
         let request = try XCTUnwrap(requests.first)
 
         XCTAssertEqual(message.id, "m-1")
-        XCTAssertEqual(request.url?.path, "/v1/conversations/chat%2Fone/messages")
-        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"text":"Hello"}"#.utf8))
+        XCTAssertEqual(request.url?.percentEncodedPath, "/v1/conversations/chat%2Fone/messages")
+        XCTAssertEqual(try jsonBody(request)["text"] as? String, "Hello")
     }
 
     func testApprovalDigestRejectsStaleDecisionBeforeWireCall() async throws {
@@ -98,7 +98,9 @@ final class OuroDaemonClientTests: XCTestCase {
         let request = try XCTUnwrap(requests.last)
         XCTAssertTrue(remaining.isEmpty)
         XCTAssertEqual(request.url?.path, "/v1/approvals/approval-1/decide")
-        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"decision":"approve","digest":"d1"}"#.utf8))
+        let body = try jsonBody(request)
+        XCTAssertEqual(body["decision"] as? String, "approve")
+        XCTAssertEqual(body["digest"] as? String, "d1")
     }
 
     func testSensePauseUsesSharedActionAndUpdatesStateAfterSuccess() async throws {
@@ -123,14 +125,18 @@ final class OuroDaemonClientTests: XCTestCase {
         let request = try XCTUnwrap(requests.last)
         XCTAssertEqual(updated?.paused, true)
         XCTAssertEqual(request.url?.path, "/v1/actions/set_sense_paused")
-        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"senseId":"mail","paused":true}"#.utf8))
+        let body = try jsonBody(request)
+        XCTAssertEqual(body["senseId"] as? String, "mail")
+        XCTAssertEqual(body["paused"] as? Bool, true)
 
         try await state.setSensePaused(sense, paused: false)
         let resumed = await MainActor.run { state.senses.first }
         let resumeRequests = await transport.recordedRequests()
         let resumeRequest = try XCTUnwrap(resumeRequests.last)
         XCTAssertEqual(resumed?.paused, false)
-        XCTAssertEqual(try XCTUnwrap(resumeRequest.httpBody), Data(#"{"senseId":"mail","paused":false}"#.utf8))
+        let resumeBody = try jsonBody(resumeRequest)
+        XCTAssertEqual(resumeBody["senseId"] as? String, "mail")
+        XCTAssertEqual(resumeBody["paused"] as? Bool, false)
     }
 
     func testClientRequiresLoopbackAndBearerToken() {
@@ -167,5 +173,10 @@ final class OuroDaemonClientTests: XCTestCase {
         }
         let requests = await transport.recordedRequests()
         XCTAssertTrue(requests.isEmpty)
+    }
+
+    private func jsonBody(_ request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(request.httpBody)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }
