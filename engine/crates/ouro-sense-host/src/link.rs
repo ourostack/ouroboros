@@ -160,6 +160,21 @@ impl SenseLink {
         }
     }
 
+    /// Answers the handshake and makes the link findable as one step. `register` runs under the
+    /// writer lock before the answer is written, so a host-to-plugin frame can neither be sent on
+    /// a link a caller cannot yet find, nor overtake the handshake answer. False when the answer
+    /// could not be written (the link is then closed).
+    pub(crate) fn accept(&self, answer: &Frame, register: impl FnOnce()) -> bool {
+        let mut w = lock(&self.writer);
+        register();
+        if w.out.send(answer).is_err() {
+            drop(w);
+            self.close();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn complete(&self, id: u64, outcome: Result<Value, RpcError>) {
         if let Some(tx) = lock(&self.pending).remove(&id) {
             let _ = tx.send(outcome);
