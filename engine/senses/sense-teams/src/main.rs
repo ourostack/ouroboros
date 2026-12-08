@@ -1,0 +1,129 @@
+//! `sense-teams`: the Teams sense plugin process. Configured only by arguments and files.
+
+use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::transport::{Connector, stdio_connector};
+use sense_teams::token::{BOT_FRAMEWORK_SCOPE, BOT_FRAMEWORK_TOKEN_URL};
+use sense_teams::{ClientCredentials, HttpKeySource, TeamsConfig, TeamsSense};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const USAGE: &str = "usage: sense-teams (--sense-socket <path> | --stdio) --token-file <path> \\
+--listen <addr:port> --app-id <id> --app-secret-file <path> --staging-dir <path> \\
+[--allowed-tenant <id>]... [--token-url <url>]";
+
+/// Telemetry as JSON lines on stderr (stdout may carry protocol frames in `--stdio` mode).
+struct StderrSink;
+
+impl TelemetrySink for StderrSink {
+    fn emit(&self, event: TelemetryEvent) {
+        if let Ok(line) = serde_json::to_string(&event) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Args {
+    socket: Option<String>,
+    stdio: bool,
+    token_file: Option<PathBuf>,
+    listen: Option<String>,
+    app_id: Option<String>,
+    secret_file: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
+    tenants: Vec<String>,
+    token_url: Option<String>,
+}
+
+fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args::default();
+    while let Some(flag) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match flag.as_str() {
+            "--sense-socket" => a.socket = Some(value("--sense-socket")?),
+            "--stdio" => a.stdio = true,
+            "--token-file" => a.token_file = Some(value("--token-file")?.into()),
+            "--listen" => a.listen = Some(value("--listen")?),
+            "--app-id" => a.app_id = Some(value("--app-id")?),
+            "--app-secret-file" => a.secret_file = Some(value("--app-secret-file")?.into()),
+            "--staging-dir" => a.staging_dir = Some(value("--staging-dir")?.into()),
+            "--allowed-tenant" => a.tenants.push(value("--allowed-tenant")?),
+            "--token-url" => a.token_url = Some(value("--token-url")?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn read_secret(path: &PathBuf, what: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {what} file: {}", e.kind()))?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(format!("{what} file is empty"));
+    }
+    Ok(text)
+}
+
+fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
+    match (&a.socket, a.stdio) {
+        (Some(_), true) => Err("use either --sense-socket or --stdio, not both".into()),
+        (None, false) => Err("one of --sense-socket or --stdio is required".into()),
+        (None, true) => Ok(Arc::new(stdio_connector())),
+        #[cfg(unix)]
+        (Some(path), false) => Ok(Arc::new(ouro_sense_sdk::transport::unix_connector(
+            path.into(),
+        ))),
+        #[cfg(windows)]
+        (Some(name), false) => Ok(Arc::new(ouro_sense_sdk::transport::pipe_connector(
+            name.clone(),
+        ))),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let a = parse(std::env::args().skip(1))?;
+    let connector = host_connector(&a)?;
+    let need = |v: &Option<String>, n: &str| v.clone().ok_or_else(|| format!("{n} is required"));
+    let app_id = need(&a.app_id, "--app-id")?;
+    let listen = need(&a.listen, "--listen")?;
+    let token_file = a.token_file.clone().ok_or("--token-file is required")?;
+    let secret_file = a
+        .secret_file
+        .clone()
+        .ok_or("--app-secret-file is required")?;
+    let staging = a.staging_dir.clone().ok_or("--staging-dir is required")?;
+    let sense_token = read_secret(&token_file, "token")?;
+    let app_secret = read_secret(&secret_file, "app secret")?;
+    let token_url = a.token_url.as_deref().unwrap_or(BOT_FRAMEWORK_TOKEN_URL);
+    let mut cfg = TeamsConfig::new(&app_id, &listen, staging);
+    cfg.allowed_tenants = a.tenants.clone();
+    let sense = TeamsSense::start(
+        cfg,
+        &sense_token,
+        connector,
+        Arc::new(HttpKeySource::bot_framework()),
+        Arc::new(ClientCredentials::with_endpoint(
+            &app_id,
+            &app_secret,
+            token_url,
+            BOT_FRAMEWORK_SCOPE,
+        )),
+        Arc::new(StderrSink),
+    )
+    .map_err(|e| format!("cannot start: {e}"))?;
+    sense.wait_for_shutdown();
+    sense.stop();
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sense-teams: {e}\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

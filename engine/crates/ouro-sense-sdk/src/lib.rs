@@ -12,4 +12,5 @@ pub mod testing;
 pub mod transport;
 
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
+pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use protocol::*;

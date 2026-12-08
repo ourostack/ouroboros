@@ -99,7 +99,10 @@ fn stream_is_throttled_but_final_always_lands() {
     assert_eq!(s.update("Hel", 10).as_deref(), Some("Hel"));
     assert_eq!(s.update("Hello wor", 100), None);
     assert_eq!(s.update("Hello world, this is long enough", 500), None);
-    assert!(s.update("Hello world, this is long enough now", 1_200).is_some());
+    assert!(
+        s.update("Hello world, this is long enough now", 1_200)
+            .is_some()
+    );
     assert_eq!(
         s.finalize("Hello world, this is long enough now."),
         Some("Hello world, this is long enough now.".into())

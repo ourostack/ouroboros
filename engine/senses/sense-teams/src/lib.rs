@@ -1,1 +1,212 @@
+//! Microsoft Teams sense: a Bot Framework webhook and outbound client that speak Sense
+//! Protocol v1, so Teams reaches the agent exactly like any other sense.
+//!
+//! # Scope
+//!
+//! * **Inbound.** `POST /api/messages` verifies the Bot Framework JWT (RS256 against an
+//!   injectable [`jwt::KeySource`]; `iss`, `aud`, `exp`/`nbf` with leeway, and the `serviceurl`
+//!   claim must equal the activity's `serviceUrl`), optionally checks the tenant, then turns
+//!   the activity into an `InboundParams`: text with the bot's own mention stripped, replies as
+//!   thread ids, reactions as `Reaction` blocks, card button presses as `ApprovalAnswer`
+//!   blocks, and file/image attachments staged to disk (size cap, media-type allowlist, never a
+//!   raw URL forwarded). Identity is only `transport = "teams"` plus the sender's AAD object
+//!   id (or Teams user id); the sense never claims trust or a friend.
+//! * **Outbound.** Messages are Markdown-chunked for Teams, streamed replies are one message
+//!   edited with throttling and a guaranteed final edit, Composed UI becomes an Adaptive Card
+//!   (with numbered plain-text options for clients that cannot show it), and HTTP 429/5xx map
+//!   to retryable errors while other 4xx are terminal. Replays of an idempotency key return
+//!   the original receipt.
+//! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
+//!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
+//!   finally gives up.
+//!
+//! # Limitations
+//!
+//! * A conversation's `serviceUrl` is learned from the first verified inbound activity and
+//!   kept in memory, so the agent can reply only after the user (or a conversation update)
+//!   reached the bot since the sense started. Proactive messaging into unseen conversations
+//!   is not supported.
+//! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
+//!   Teams); both capabilities are declared `false`, and outbound attachments are noted in
+//!   the text instead of silently dropped.
+//! * Teams shows an Adaptive Card's message text next to the card, so a card message carries
+//!   the numbered fallback as visible text too.
+//! * Redirects on attachment downloads are not followed, and removed reactions are ignored.
+//! * Single process, in-memory dedupe: a restart forgets which webhook deliveries it has
+//!   seen; the host's idempotency journal still dedupes them.
+//! * Bot Framework signing keys are verified by key id; per-channel endorsements are not
+//!   checked.
+//!
+//! The plugin is configured only by arguments and files (see the `sense-teams` binary); it
+//! reads no environment variables.
 
+pub mod activity;
+pub mod card;
+pub mod connector;
+pub mod hub;
+pub mod inbound;
+pub mod jwt;
+pub mod outbound;
+pub mod server;
+pub mod token;
+pub mod webhook;
+
+use ouro_sense_sdk::telemetry::TelemetrySink;
+use ouro_sense_sdk::transport::Connector;
+use ouro_sense_sdk::{Capabilities, ClientConfig, SenseClient};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use connector::BotApi;
+pub use hub::Hub;
+pub use inbound::{Stager, StagerConfig};
+pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
+pub use outbound::{OutboundConfig, ShutdownSignal, TeamsHandler};
+pub use server::WebhookServer;
+pub use token::{ClientCredentials, StaticToken, TokenProvider};
+pub use webhook::{InboundSink, Reply, Webhook, WebhookConfig};
+
+/// The sense id the host knows this plugin by.
+pub const SENSE_ID: &str = "teams";
+
+/// What this sense can honestly do.
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        threading: true,
+        typing: true,
+        reactions: false,
+        streaming_edits: true,
+        media_upload: false,
+        voice_realtime: false,
+        composed_ui: true,
+        actions: vec![],
+    }
+}
+
+pub struct TeamsConfig {
+    pub app_id: String,
+    pub listen: String,
+    pub allowed_tenants: Vec<String>,
+    pub staging_dir: PathBuf,
+    /// Lets tests (and local emulators) use `http://127.0.0.1` service and file URLs.
+    pub allow_loopback_http: bool,
+    pub outbound: OutboundConfig,
+    pub max_attachment_bytes: u64,
+}
+
+impl TeamsConfig {
+    pub fn new(app_id: &str, listen: &str, staging_dir: PathBuf) -> Self {
+        Self {
+            app_id: app_id.into(),
+            listen: listen.into(),
+            allowed_tenants: vec![],
+            staging_dir,
+            allow_loopback_http: false,
+            outbound: OutboundConfig::default(),
+            max_attachment_bytes: 10 * 1024 * 1024,
+        }
+    }
+}
+
+/// A running Teams sense: the protocol client, the webhook listener and the upkeep thread.
+pub struct TeamsSense {
+    client: Arc<SenseClient>,
+    server: Option<WebhookServer>,
+    handler: Arc<TeamsHandler>,
+    shutdown: Arc<ShutdownSignal>,
+    upkeep: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TeamsSense {
+    /// Connects to the host, then starts listening for Teams.
+    pub fn start(
+        cfg: TeamsConfig,
+        sense_token: &str,
+        host: Arc<dyn Connector>,
+        keys: Arc<dyn KeySource>,
+        tokens: Arc<dyn TokenProvider>,
+        telemetry: Arc<dyn TelemetrySink>,
+    ) -> std::io::Result<TeamsSense> {
+        let hub = Arc::new(Hub::new());
+        let api = Arc::new(BotApi::new(Arc::clone(&tokens), cfg.allow_loopback_http));
+        let shutdown = Arc::new(ShutdownSignal::default());
+        let handler = Arc::new(TeamsHandler::new(
+            Arc::clone(&hub),
+            api,
+            cfg.outbound.clone(),
+            Arc::clone(&telemetry),
+            Arc::clone(&shutdown),
+        ));
+        let client = Arc::new(SenseClient::start(
+            ClientConfig::new(SENSE_ID, sense_token, capabilities()),
+            host,
+            Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
+            Arc::clone(&telemetry),
+        ));
+        let mut stager_cfg = StagerConfig::new(cfg.staging_dir.clone());
+        stager_cfg.max_bytes = cfg.max_attachment_bytes;
+        stager_cfg.allow_loopback_http = cfg.allow_loopback_http;
+        let webhook = Arc::new(Webhook::new(
+            JwtValidator::new(keys, &cfg.app_id),
+            WebhookConfig {
+                allowed_tenants: cfg.allowed_tenants.clone(),
+                allow_loopback_http: cfg.allow_loopback_http,
+            },
+            hub,
+            Arc::new(Stager::new(stager_cfg, tokens)),
+            Arc::clone(&client) as Arc<dyn InboundSink>,
+            telemetry,
+        ));
+        let server = WebhookServer::start(&cfg.listen, webhook)?;
+        let upkeep = {
+            let handler = Arc::clone(&handler);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.wait(Duration::from_millis(500)) {
+                    handler.tick(ouro_sense_sdk::now_ms());
+                }
+            })
+        };
+        Ok(TeamsSense {
+            client,
+            server: Some(server),
+            handler,
+            shutdown,
+            upkeep: Some(upkeep),
+        })
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().map(WebhookServer::local_addr)
+    }
+
+    pub fn client(&self) -> &SenseClient {
+        &self.client
+    }
+
+    pub fn handler(&self) -> &TeamsHandler {
+        &self.handler
+    }
+
+    /// Blocks until the host asks the plugin to shut down.
+    pub fn wait_for_shutdown(&self) {
+        while !self.shutdown.wait(Duration::from_secs(1)) {}
+    }
+
+    /// Stops listening, settles open streams and disconnects from the host.
+    pub fn stop(mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+        self.handler.flush_all();
+        self.shutdown.trigger();
+        if let Some(t) = self.upkeep.take() {
+            let _ = t.join();
+        }
+        if let Ok(client) = Arc::try_unwrap(self.client) {
+            client.shutdown();
+        }
+    }
+}

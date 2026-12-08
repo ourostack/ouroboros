@@ -51,7 +51,10 @@ impl Connector for MockConnector {
             let mut refuse = lock(&self.host.refuse);
             if *refuse > 0 {
                 *refuse -= 1;
-                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "host down"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "host down",
+                ));
             }
         }
         let (plugin_end, host_end) = duplex();
@@ -69,12 +72,18 @@ fn serve(inner: &MockHostInner, conn: Connection) {
         return;
     };
     let Ok(hello) = serde_json::from_value::<HandshakeParams>(params) else {
-        let _ = writer.send(&Frame::err(id, RpcError::new(code::INVALID_PARAMS, "bad handshake")));
+        let _ = writer.send(&Frame::err(
+            id,
+            RpcError::new(code::INVALID_PARAMS, "bad handshake"),
+        ));
         return;
     };
     let _ = inner.handshakes.send(hello.clone());
     if hello.token != inner.expected_token {
-        let _ = writer.send(&Frame::err(id, RpcError::new(code::UNAUTHENTICATED, "bad token")));
+        let _ = writer.send(&Frame::err(
+            id,
+            RpcError::new(code::UNAUTHENTICATED, "bad token"),
+        ));
         return;
     }
     let result = HandshakeResult {

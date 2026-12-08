@@ -3,10 +3,10 @@
 
 use crate::gate::{ActionGate, Admission, ReplayGuard};
 use crate::protocol::{
-    ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities, DeliveryReceipt,
-    Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta, InboundAck,
-    InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError,
-    TypingParams, code, method,
+    ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities,
+    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta,
+    InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams,
+    RpcError, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -98,7 +98,10 @@ pub trait SenseHandler: Send + Sync + 'static {
     fn typing(&self, _params: TypingParams) {}
 
     fn reaction(&self, _params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
-        Err(RpcError::new(code::UNSUPPORTED, "reactions are not supported"))
+        Err(RpcError::new(
+            code::UNSUPPORTED,
+            "reactions are not supported",
+        ))
     }
 
     fn pause(&self, _paused: bool) {}
@@ -288,7 +291,12 @@ impl SenseClient {
             st.inflight += 1;
             conn
         };
-        let outcome = request(&conn, method::INBOUND, params, self.shared.config.request_timeout);
+        let outcome = request(
+            &conn,
+            method::INBOUND,
+            params,
+            self.shared.config.request_timeout,
+        );
         {
             let mut st = lock(&self.shared.state);
             st.credits += 1;
@@ -364,14 +372,22 @@ fn request(
 fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
     let mut attempt = 0u32;
     while !shared.stop.load(Ordering::SeqCst) {
-        shared.emit("connect_attempt", Level::Debug, &[("attempt", Value::from(attempt))]);
+        shared.emit(
+            "connect_attempt",
+            Level::Debug,
+            &[("attempt", Value::from(attempt))],
+        );
         match connector.connect() {
             Ok(connection) => match run_connection(shared, connection) {
                 ConnectionEnd::Established => attempt = 0,
                 ConnectionEnd::Failed => attempt = attempt.saturating_add(1),
             },
             Err(e) => {
-                shared.emit("connect_failed", Level::Warn, &[("error", Value::from(e.to_string()))]);
+                shared.emit(
+                    "connect_failed",
+                    Level::Warn,
+                    &[("error", Value::from(e.to_string()))],
+                );
                 shared.set_health(HealthStatus::Error, Some(format!("connect failed: {e}")));
                 attempt = attempt.saturating_add(1);
             }
@@ -383,7 +399,10 @@ fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
         shared.emit(
             "reconnect_backoff",
             Level::Info,
-            &[("delay_ms", Value::from(u64::try_from(delay.as_millis()).unwrap_or(0)))],
+            &[(
+                "delay_ms",
+                Value::from(u64::try_from(delay.as_millis()).unwrap_or(0)),
+            )],
         );
         shared.bump("reconnects");
         shared.sleep_or_stop(delay);
@@ -423,23 +442,35 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         return ConnectionEnd::Failed;
     }
     let accepted = match frames.next_frame() {
-        Ok(Some(Frame::Response { id: 0, outcome: Ok(v) })) => {
-            serde_json::from_value::<HandshakeResult>(v).map_err(|e| e.to_string())
-        }
-        Ok(Some(Frame::Response { id: 0, outcome: Err(e) })) => Err(e.to_string()),
+        Ok(Some(Frame::Response {
+            id: 0,
+            outcome: Ok(v),
+        })) => serde_json::from_value::<HandshakeResult>(v).map_err(|e| e.to_string()),
+        Ok(Some(Frame::Response {
+            id: 0,
+            outcome: Err(e),
+        })) => Err(e.to_string()),
         Ok(_) => Err("host did not answer the handshake".into()),
         Err(e) => Err(e.to_string()),
     };
     let result = match accepted {
         Ok(r) => r,
         Err(reason) => {
-            shared.emit("handshake_rejected", Level::Error, &[("reason", Value::from(reason.clone()))]);
+            shared.emit(
+                "handshake_rejected",
+                Level::Error,
+                &[("reason", Value::from(reason.clone()))],
+            );
             shared.set_health(HealthStatus::Error, Some(format!("handshake: {reason}")));
             (conn.closer)();
             return ConnectionEnd::Failed;
         }
     };
-    shared.emit("handshake_ok", Level::Info, &[("agent_id", Value::from(result.agent_id.clone()))]);
+    shared.emit(
+        "handshake_ok",
+        Level::Info,
+        &[("agent_id", Value::from(result.agent_id.clone()))],
+    );
     let heartbeat = result.limits.heartbeat_interval_ms;
     let guard = Arc::new(Mutex::new(ReplayGuard::new(&result.session_nonce)));
     {
@@ -493,12 +524,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     ConnectionEnd::Established
 }
 
-fn heartbeat_loop(
-    shared: &Shared,
-    conn: &Conn,
-    stop: &(Mutex<bool>, Condvar),
-    interval: Duration,
-) {
+fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
     let (flag, cv) = stop;
     loop {
         let mut stopped = lock(flag);
@@ -546,7 +572,11 @@ fn read_loop(
             Ok(Some(f)) => f,
             Ok(None) => return,
             Err(ReadError::Frame(e)) => {
-                shared.emit("frame_rejected", Level::Warn, &[("error", Value::from(e.to_string()))]);
+                shared.emit(
+                    "frame_rejected",
+                    Level::Warn,
+                    &[("error", Value::from(e.to_string()))],
+                );
                 continue;
             }
             Err(_) => return,
@@ -558,14 +588,10 @@ fn read_loop(
                 }
             }
             Frame::Request { id, method, params } => {
-                let outcome = guarded(shared, guard, &params).and_then(|()| {
-                    handle_request(shared, &method, &params)
-                });
+                let outcome = guarded(shared, guard, &params)
+                    .and_then(|()| handle_request(shared, &method, &params));
                 let reply = match outcome {
-                    Ok(v) => Frame::Response {
-                        id,
-                        outcome: Ok(v),
-                    },
+                    Ok(v) => Frame::Response { id, outcome: Ok(v) },
                     Err(e) => Frame::err(id, e),
                 };
                 if !conn.send(&reply) {
@@ -588,7 +614,11 @@ fn guarded(shared: &Shared, guard: &Mutex<ReplayGuard>, params: &Value) -> Resul
     let verdict = lock(guard).check(&meta);
     if let Err(e) = &verdict {
         shared.bump("replay_rejected");
-        shared.emit("replay_rejected", Level::Warn, &[("reason", Value::from(e.message.clone()))]);
+        shared.emit(
+            "replay_rejected",
+            Level::Warn,
+            &[("reason", Value::from(e.message.clone()))],
+        );
     }
     verdict
 }

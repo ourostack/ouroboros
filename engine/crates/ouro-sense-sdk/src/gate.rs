@@ -23,7 +23,10 @@ impl ReplayGuard {
 
     pub fn check(&mut self, meta: &HostMeta) -> Result<(), RpcError> {
         if meta.nonce != self.nonce {
-            return Err(RpcError::new(code::REPLAY, "frame carries another session nonce"));
+            return Err(RpcError::new(
+                code::REPLAY,
+                "frame carries another session nonce",
+            ));
         }
         if meta.seq <= self.last_seq {
             return Err(RpcError::new(
@@ -51,16 +54,14 @@ pub struct ActionGate {
 }
 
 impl ActionGate {
-    pub fn admit(
-        &mut self,
-        request: ActionRequest,
-        caps: &Capabilities,
-        now_ms: u64,
-    ) -> Admission {
+    pub fn admit(&mut self, request: ActionRequest, caps: &Capabilities, now_ms: u64) -> Admission {
         if !caps.actions.iter().any(|a| a == request.action.as_str()) {
             return Admission::Refuse(RpcError::new(
                 code::UNSUPPORTED,
-                format!("action `{}` is not a declared capability", request.action.as_str()),
+                format!(
+                    "action `{}` is not a declared capability",
+                    request.action.as_str()
+                ),
             ));
         }
         if request.deadline <= now_ms {
