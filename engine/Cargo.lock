@@ -696,11 +696,13 @@ version = "0.1.0"
 name = "ouro-cli"
 version = "0.1.0"
 dependencies = [
+ "ouro-arc",
  "ouro-core",
  "ouro-daemon",
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
+ "serde",
  "serde_json",
  "tempfile",
 ]
