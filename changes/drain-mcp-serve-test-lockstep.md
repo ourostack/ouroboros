@@ -1,0 +1,1 @@
+- The v2 `mcp-serve` CLI test now talks to the server like a real MCP client: it waits for the reply to `initialize` before sending `tools/list` and `tools/call`, and matches replies by id, with the replies so far in any failure message. Test-only; no engine change.
