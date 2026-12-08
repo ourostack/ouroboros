@@ -1,0 +1,1 @@
+Adds native macOS and Windows companions for the local Ouro daemon, with shared consent-aware actions, confirmed message and checkpoint flows, sense controls, tracked obligations, and person-started bundle migration.

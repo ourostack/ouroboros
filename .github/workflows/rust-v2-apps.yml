@@ -1,0 +1,74 @@
+name: rust-v2-apps
+
+on:
+  pull_request:
+    paths:
+      - "engine/actions/**"
+      - "engine/apps/**"
+      - ".github/workflows/rust-v2-apps.yml"
+  merge_group:
+  push:
+    branches:
+      - main
+    paths:
+      - "engine/actions/**"
+      - "engine/apps/**"
+      - ".github/workflows/rust-v2-apps.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v2-apps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  action-declarations:
+    name: action declarations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18
+      - name: Install pinned Ouro Actions source
+        run: npm ci --prefix engine/actions --ignore-scripts --no-audit --no-fund
+      - name: Validate action declarations
+        working-directory: engine/actions
+        run: npx --no-install tsx --eval 'import("./ouro-v2.actions.mts")'
+
+  apple-companion:
+    name: apple companion
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run Swift companion tests
+        working-directory: engine/apps/apple
+        run: swift test
+
+  windows-companion:
+    name: windows companion core
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Run portable .NET tests
+        run: dotnet test engine/apps/windows/OuroCompanion.Core.Tests/OuroCompanion.Core.Tests.csproj --configuration Release
+
+  windows-winui:
+    name: windows WinUI build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Windows companion
+        run: dotnet build engine/apps/windows/OuroCompanion.WinUI/OuroCompanion.WinUI.csproj --configuration Release

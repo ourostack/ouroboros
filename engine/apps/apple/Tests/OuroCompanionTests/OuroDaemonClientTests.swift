@@ -1,0 +1,171 @@
+import Foundation
+import XCTest
+@testable import OuroCompanion
+
+actor MockTransport: OuroHTTPTransport {
+    private let responses: [String: OuroHTTPResponse]
+    private let fallback: OuroHTTPResponse
+    private var requests: [URLRequest] = []
+
+    init(_ body: String, statusCode: Int = 200) {
+        fallback = OuroHTTPResponse(statusCode: statusCode, data: Data(body.utf8))
+        responses = [:]
+    }
+
+    init(responses: [String: String], fallback: String = #"{"result":{}}"#) {
+        self.responses = responses.mapValues { OuroHTTPResponse(statusCode: 200, data: Data($0.utf8)) }
+        self.fallback = OuroHTTPResponse(statusCode: 200, data: Data(fallback.utf8))
+    }
+
+    func send(_ request: URLRequest) async throws -> OuroHTTPResponse {
+        requests.append(request)
+        return responses[request.url?.path ?? ""] ?? fallback
+    }
+
+    func recordedRequests() -> [URLRequest] { requests }
+}
+
+final class OuroDaemonClientTests: XCTestCase {
+    func testHealthDecodesAndUsesBearerAuth() async throws {
+        let transport = MockTransport(#"{"status":"ok"}"#)
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "test-token", transport: transport)
+
+        let health = try await client.health()
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+
+        XCTAssertEqual(health.status, "ok")
+        XCTAssertEqual(request.url?.path, "/v1/health")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
+    }
+
+    func testSendMessageEncodesWireBodyAndEscapesConversationId() async throws {
+        let transport = MockTransport(#"{"id":"m-1","role":"person","text":"Hello"}"#)
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+
+        let message = try await client.sendMessage(conversationID: "chat/one", text: "Hello")
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+
+        XCTAssertEqual(message.id, "m-1")
+        XCTAssertEqual(request.url?.path, "/v1/conversations/chat%2Fone/messages")
+        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"text":"Hello"}"#.utf8))
+    }
+
+    func testApprovalDigestRejectsStaleDecisionBeforeWireCall() async throws {
+        let transport = MockTransport(responses: [
+            "/v1/health": #"{"status":"ok"}"#,
+            "/v1/status": #"{"status":"ready"}"#,
+            "/v1/conversations": "[]",
+            "/v1/obligations": "[]",
+            "/v1/senses": "[]",
+            "/v1/approvals": #"[{"id":"approval-1","title":"Review","digest":"new"}]"#,
+        ])
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+        let state = await MainActor.run { OuroCompanionState(client: client) }
+        await state.refresh()
+        let approval = try await MainActor.run { try XCTUnwrap(state.approvals.first) }
+
+        do {
+            try await state.decideCheckpoint(approval, decision: .approve, reviewedDigest: "old", confirmed: true)
+            XCTFail("Expected stale digest rejection.")
+        } catch {
+            XCTAssertEqual(error as? OuroDaemonError, .staleDigest)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertFalse(requests.contains { $0.url?.path == "/v1/approvals/approval-1/decide" })
+    }
+
+    func testCheckpointDecisionRemovesApprovalOnlyAfterSuccessfulRequest() async throws {
+        let transport = MockTransport(responses: [
+            "/v1/health": #"{"status":"ok"}"#,
+            "/v1/status": #"{"status":"ready"}"#,
+            "/v1/conversations": "[]",
+            "/v1/obligations": "[]",
+            "/v1/senses": "[]",
+            "/v1/approvals": #"[{"id":"approval-1","title":"Review","digest":"d1"}]"#,
+            "/v1/approvals/approval-1/decide": #"{"accepted":true}"#,
+        ])
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+        let state = await MainActor.run { OuroCompanionState(client: client) }
+        await state.refresh()
+        let approval = try await MainActor.run { try XCTUnwrap(state.approvals.first) }
+
+        try await state.decideCheckpoint(approval, decision: .approve, reviewedDigest: "d1", confirmed: true)
+
+        let remaining = await MainActor.run { state.approvals }
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.last)
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(request.url?.path, "/v1/approvals/approval-1/decide")
+        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"decision":"approve","digest":"d1"}"#.utf8))
+    }
+
+    func testSensePauseUsesSharedActionAndUpdatesStateAfterSuccess() async throws {
+        let transport = MockTransport(responses: [
+            "/v1/health": #"{"status":"ok"}"#,
+            "/v1/status": #"{"status":"ready"}"#,
+            "/v1/conversations": "[]",
+            "/v1/obligations": "[]",
+            "/v1/senses": #"[{"id":"mail","name":"Mail","status":"healthy","paused":false}]"#,
+            "/v1/approvals": "[]",
+        ])
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+        let state = await MainActor.run { OuroCompanionState(client: client) }
+        await state.refresh()
+        let currentSense = await MainActor.run { state.senses.first }
+        let sense = try XCTUnwrap(currentSense)
+
+        try await state.setSensePaused(sense, paused: true)
+
+        let updated = await MainActor.run { state.senses.first }
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.last)
+        XCTAssertEqual(updated?.paused, true)
+        XCTAssertEqual(request.url?.path, "/v1/actions/set_sense_paused")
+        XCTAssertEqual(try XCTUnwrap(request.httpBody), Data(#"{"senseId":"mail","paused":true}"#.utf8))
+
+        try await state.setSensePaused(sense, paused: false)
+        let resumed = await MainActor.run { state.senses.first }
+        let resumeRequests = await transport.recordedRequests()
+        let resumeRequest = try XCTUnwrap(resumeRequests.last)
+        XCTAssertEqual(resumed?.paused, false)
+        XCTAssertEqual(try XCTUnwrap(resumeRequest.httpBody), Data(#"{"senseId":"mail","paused":false}"#.utf8))
+    }
+
+    func testClientRequiresLoopbackAndBearerToken() {
+        XCTAssertThrowsError(try OuroDaemonClient(baseURL: URL(string: "http://example.com:4318")!, bearerToken: "token"))
+        XCTAssertThrowsError(try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: " "))
+    }
+
+    func testComposedResultDecodesStructuredOuroTree() throws {
+        let data = Data(#"{"structuredContent":{"ouro":{"version":"1.0","catalogId":"companion","tree":{"id":"root","component":"Text","props":{"text":"Hello"},"children":[]}}}}"#.utf8)
+
+        let result = try JSONDecoder().decode(OuroComposedResult.self, from: data)
+        let surface = try XCTUnwrap(result.ouroSurface())
+
+        XCTAssertEqual(surface.catalogID, "companion")
+        XCTAssertEqual(surface.tree.component, "Text")
+    }
+
+    func testBundleMigrationRequiresPersonAndNonemptyDestination() async throws {
+        let transport = MockTransport(#"{"result":{}}"#)
+        let client = try OuroDaemonClient(baseURL: URL(string: "http://127.0.0.1:4318")!, bearerToken: "token", transport: transport)
+        let state = await MainActor.run { OuroCompanionState(client: client) }
+
+        do {
+            try await state.migrateBundle(destination: " ", actor: .person)
+            XCTFail("Expected empty destination rejection.")
+        } catch {
+            XCTAssertTrue((error as? OuroDaemonError)?.localizedDescription.contains("Choose a destination") == true)
+        }
+        do {
+            try await state.migrateBundle(destination: "/new/location", actor: .agent)
+            XCTFail("Expected person-only rejection.")
+        } catch {
+            XCTAssertTrue((error as? OuroDaemonError)?.localizedDescription.contains("only be started by the person") == true)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertTrue(requests.isEmpty)
+    }
+}

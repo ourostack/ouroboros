@@ -1,0 +1,65 @@
+<Window
+    x:Class="OuroCompanion.WinUI.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ouro="using:Ouro.UI.Windows">
+    <Grid x:Name="RootGrid">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="240" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <ouro:OuroSidebar x:Name="Navigation" Grid.Column="0" Label="Main navigation" />
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Padding="24" Spacing="16">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Text="Ouro companion" Style="{StaticResource TitleTextBlockStyle}" />
+                    <ouro:OuroBadge x:Name="DaemonStatus" Text="Not connected" />
+                </StackPanel>
+                <TextBlock x:Name="ErrorText" Visibility="Collapsed" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive" />
+                <StackPanel x:Name="CredentialPanel" Spacing="8">
+                    <TextBlock Text="Connect to Ouro" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="Enter the local daemon bearer token. It is stored in Windows Credential Locker." TextWrapping="Wrap" />
+                    <ouro:OuroField x:Name="TokenField" Label="Daemon bearer token" Description="The local Control API token.">
+                        <PasswordBox x:Name="TokenInput" />
+                    </ouro:OuroField>
+                    <Button x:Name="ConnectButton" Content="Connect" AutomationProperties.Name="Connect to the local Ouro daemon" />
+                </StackPanel>
+                <ouro:OuroTabs x:Name="ConversationTabs" Label="Conversation filter" />
+                <StackPanel x:Name="ConversationSection" Spacing="8">
+                    <TextBlock Text="Conversations" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <ouro:OuroField x:Name="ConversationFilterField" Label="Filter conversations" Description="Search conversation titles.">
+                        <TextBox x:Name="ConversationFilter" PlaceholderText="Filter conversations" />
+                    </ouro:OuroField>
+                    <ouro:OuroConversationList x:Name="ConversationList" Label="Conversations" Empty="No conversations yet" />
+                    <ouro:OuroMessageList x:Name="MessageList" Label="Conversation messages" />
+                    <ouro:OuroComposer x:Name="Composer" Label="Message" Placeholder="Write a message" />
+                </StackPanel>
+                <StackPanel x:Name="ObligationsSection" Spacing="8">
+                    <TextBlock Text="Obligations" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <ouro:OuroTable x:Name="ObligationsTable" Caption="Tracked obligations" Columns="Obligation, Status, Due" Rows="" />
+                </StackPanel>
+                <StackPanel x:Name="SensesSection" Spacing="8">
+                    <TextBlock Text="Senses" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <StackPanel x:Name="SenseControls" Spacing="8" />
+                </StackPanel>
+                <StackPanel x:Name="ApprovalsSection" Spacing="8">
+                    <TextBlock Text="Approvals" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="Review the digest before approving or denying a checkpoint." TextWrapping="Wrap" />
+                    <StackPanel x:Name="ApprovalControls" Spacing="12" />
+                </StackPanel>
+                <StackPanel x:Name="BundleSection" Spacing="8">
+                    <TextBlock Text="Bundle migration" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <ouro:OuroField x:Name="DestinationField" Label="Migration destination" Description="Where this agent bundle will be moved.">
+                        <TextBox x:Name="MigrationDestination" />
+                    </ouro:OuroField>
+                    <Button x:Name="MigrateButton" Content="Migrate bundle" />
+                </StackPanel>
+                <StackPanel x:Name="ComposedSection" Spacing="8">
+                    <TextBlock Text="Composed view" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <Button x:Name="LoadComposedButton" Content="Load Ouro's composed view" />
+                    <ouro:OuroComposedSurface x:Name="ComposedSurface" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Window>

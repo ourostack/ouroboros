@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OuroCompanion.Core", "OuroCompanion.Core\OuroCompanion.Core.csproj", "{49B9AC62-6F02-4EF9-AB93-DA9E9985A5E1}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OuroCompanion.Core.Tests", "OuroCompanion.Core.Tests\OuroCompanion.Core.Tests.csproj", "{65D33DBE-50F6-4D6B-898D-973F862BFBD6}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OuroCompanion.WinUI", "OuroCompanion.WinUI\OuroCompanion.WinUI.csproj", "{B4C9EE7E-77AA-4870-8A39-C0E62676C954}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{49B9AC62-6F02-4EF9-AB93-DA9E9985A5E1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{49B9AC62-6F02-4EF9-AB93-DA9E9985A5E1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{49B9AC62-6F02-4EF9-AB93-DA9E9985A5E1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{49B9AC62-6F02-4EF9-AB93-DA9E9985A5E1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{65D33DBE-50F6-4D6B-898D-973F862BFBD6}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{65D33DBE-50F6-4D6B-898D-973F862BFBD6}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{65D33DBE-50F6-4D6B-898D-973F862BFBD6}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{65D33DBE-50F6-4D6B-898D-973F862BFBD6}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4C9EE7E-77AA-4870-8A39-C0E62676C954}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C9EE7E-77AA-4870-8A39-C0E62676C954}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C9EE7E-77AA-4870-8A39-C0E62676C954}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C9EE7E-77AA-4870-8A39-C0E62676C954}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
