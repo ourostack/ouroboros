@@ -1,0 +1,20 @@
+[package]
+name = "ouro-sense-sdk"
+description = "Ouroboros v2 Sense Protocol v1: wire types, framing, authenticated client with reconnect, heartbeats, backpressure and an in-memory mock host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ouro-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

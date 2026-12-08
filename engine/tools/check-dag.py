@@ -16,6 +16,12 @@ ALLOWED = {
     "ouro-mcp": {"ouro-core"},
     "ouro-tools": {"ouro-core", "ouro-arc", "ouro-sandbox"},
     "ouro-daemon": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers"},
+    "ouro-sense-sdk": {"ouro-core"},
+    "ouro-chat-sense": {"ouro-sense-sdk"},
+    "ouro-sense-host": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-sense-sdk"},
+    # Plugins speak Sense Protocol only: never core, mind, arc, providers or daemon.
+    "sense-ahp": {"ouro-sense-sdk"},
+    "sense-teams": {"ouro-sense-sdk", "ouro-chat-sense"},
     "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp"},
 }
 

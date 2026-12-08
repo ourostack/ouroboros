@@ -1,0 +1,664 @@
+//! Sense Protocol v1 wire types (RFC 0001 section 6).
+//!
+//! JSON-RPC 2.0, one UTF-8 frame per line. Plugins never declare a trust ceiling or a friend
+//! identity: the handshake and inbound frames carry only evidence (a transport id and the
+//! sender's external id) that the host maps through its own configuration.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub const PROTOCOL_VERSION: &str = "1.0";
+
+pub mod method {
+    pub const HANDSHAKE: &str = "sense.handshake";
+    pub const HEALTH: &str = "sense.health";
+    pub const SHUTDOWN: &str = "sense.shutdown";
+    pub const INBOUND: &str = "sense.inbound";
+    pub const OUTBOUND: &str = "sense.outbound";
+    pub const TYPING: &str = "sense.typing";
+    pub const REACTION: &str = "sense.reaction";
+    pub const MEDIA_UPLOAD: &str = "sense.media.upload";
+    pub const MEDIA_DOWNLOAD: &str = "sense.media.download";
+    pub const PAUSE: &str = "sense.pause";
+    pub const ACTION_REQUEST: &str = "sense.action.request";
+    pub const ACTION_RESULT: &str = "sense.action.result";
+    pub const ACTION_CANCEL: &str = "sense.action.cancel";
+    pub const ACTION_AUTHORIZE: &str = "sense.action.authorize";
+    pub const BARGE_IN: &str = "sense.barge_in";
+}
+
+/// JSON-RPC error codes used by the protocol.
+pub mod code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    /// The plugin did not present a valid bearer token for its sense id.
+    pub const UNAUTHENTICATED: i64 = -32001;
+    /// The frame named a transport, sender scope or field the plugin may not use.
+    pub const FORBIDDEN: i64 = -32002;
+    /// Replay, wrong nonce or out-of-order sequence on a host frame.
+    pub const REPLAY: i64 = -32003;
+    /// The plugin did not declare the capability the request needs.
+    pub const UNSUPPORTED: i64 = -32004;
+    /// Delivery failed but may succeed on retry.
+    pub const RETRYABLE: i64 = -32010;
+    /// Delivery failed and a retry cannot help.
+    pub const TERMINAL: i64 = -32011;
+    /// The host has no credit left; retry after an ack frees one.
+    pub const BACKPRESSURE: i64 = -32012;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+/// One JSON-RPC frame, classified.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    Request {
+        id: u64,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: u64,
+        outcome: Result<Value, RpcError>,
+    },
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum FrameError {
+    #[error("frame is not valid JSON: {0}")]
+    Json(String),
+    #[error("frame is not a JSON-RPC 2.0 message: {0}")]
+    Shape(&'static str),
+}
+
+impl Frame {
+    pub fn request(id: u64, method: &str, params: &impl Serialize) -> Frame {
+        Frame::Request {
+            id,
+            method: method.into(),
+            params: to_value(params),
+        }
+    }
+
+    pub fn notification(method: &str, params: &impl Serialize) -> Frame {
+        Frame::Notification {
+            method: method.into(),
+            params: to_value(params),
+        }
+    }
+
+    pub fn ok(id: u64, result: &impl Serialize) -> Frame {
+        Frame::Response {
+            id,
+            outcome: Ok(to_value(result)),
+        }
+    }
+
+    pub fn err(id: u64, error: RpcError) -> Frame {
+        Frame::Response {
+            id,
+            outcome: Err(error),
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        let value = match self {
+            Frame::Request { id, method, params } => {
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            }
+            Frame::Notification { method, params } => {
+                json!({"jsonrpc": "2.0", "method": method, "params": params})
+            }
+            Frame::Response {
+                id,
+                outcome: Ok(result),
+            } => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Frame::Response {
+                id,
+                outcome: Err(error),
+            } => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        };
+        value.to_string()
+    }
+
+    pub fn parse(line: &str) -> Result<Frame, FrameError> {
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| FrameError::Json(e.to_string()))?;
+        let obj = value
+            .as_object()
+            .ok_or(FrameError::Shape("frame must be an object"))?;
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(FrameError::Shape("jsonrpc must be \"2.0\""));
+        }
+        let id = obj.get("id").and_then(Value::as_u64);
+        let method = obj.get("method").and_then(Value::as_str);
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        match (id, method) {
+            (Some(id), Some(method)) => Ok(Frame::Request {
+                id,
+                method: method.into(),
+                params,
+            }),
+            (None, Some(method)) => Ok(Frame::Notification {
+                method: method.into(),
+                params,
+            }),
+            (Some(id), None) => {
+                if let Some(error) = obj.get("error") {
+                    let error: RpcError = serde_json::from_value(error.clone())
+                        .map_err(|e| FrameError::Json(e.to_string()))?;
+                    Ok(Frame::Response {
+                        id,
+                        outcome: Err(error),
+                    })
+                } else if let Some(result) = obj.get("result") {
+                    Ok(Frame::Response {
+                        id,
+                        outcome: Ok(result.clone()),
+                    })
+                } else {
+                    Err(FrameError::Shape("response needs result or error"))
+                }
+            }
+            (None, None) => Err(FrameError::Shape("frame has neither id nor method")),
+        }
+    }
+}
+
+fn to_value(v: &impl Serialize) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+/// Capabilities a plugin declares; closed set, gates which host frames the plugin accepts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub threading: bool,
+    #[serde(default)]
+    pub typing: bool,
+    #[serde(default)]
+    pub reactions: bool,
+    #[serde(default)]
+    pub streaming_edits: bool,
+    #[serde(default)]
+    pub media_upload: bool,
+    #[serde(default)]
+    pub voice_realtime: bool,
+    #[serde(default)]
+    pub composed_ui: bool,
+    /// Closed `action` names this plugin can execute (for example `channel.edit`).
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandshakeParams {
+    pub sense_id: String,
+    pub protocol_version: String,
+    pub capabilities: Capabilities,
+    pub max_inflight: u32,
+    /// Per-plugin bearer credential issued by `ouro connect`; never a trust claim.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_inflight: u32,
+    pub max_frame_bytes: u32,
+    pub max_media_bytes: u64,
+    pub heartbeat_interval_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_inflight: 16,
+            max_frame_bytes: 1024 * 1024,
+            max_media_bytes: 25 * 1024 * 1024,
+            heartbeat_interval_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeResult {
+    pub agent_id: String,
+    pub session_nonce: String,
+    pub limits: Limits,
+    /// The non-LLM pause switch was already engaged when the plugin connected.
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    NeedsConfig,
+    Ready,
+    Running,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub status: HealthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub inflight: u32,
+    #[serde(default)]
+    pub counters: std::collections::BTreeMap<String, u64>,
+}
+
+/// Replay protection carried by every host-to-plugin frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMeta {
+    pub nonce: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    /// A reaction to an earlier message, reported as evidence.
+    Reaction {
+        target_external_id: String,
+        name: String,
+    },
+    /// An answer to a digest-bound approval prompt rendered earlier.
+    ApprovalAnswer {
+        request_id: String,
+        digest: String,
+        decision: Decision,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Granted,
+    Denied,
+}
+
+/// `attachment:<source>:<id>` handle plus metadata; bytes travel by path, never in a frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub handle: String,
+    pub mime: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Local staged path the plugin wrote the original to (under the plugin's staging root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundParams {
+    pub idempotency_key: String,
+    /// The configured transport this event arrived on (for example `teams`, `ahp`).
+    pub transport: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Evidence only; the host maps `(transport, sender_external_id)` to a friend.
+    pub sender_external_id: String,
+    pub sent_at: u64,
+    pub content_blocks: Vec<ContentBlock>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub transport_meta: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundAck {
+    pub accepted: bool,
+    pub duplicate: bool,
+    /// Journal sequence for a fresh event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// Ouro Composed UI: one declaration the host renders natively or as mobile-safe text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposedUi {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub facts: Vec<UiFact>,
+    #[serde(default)]
+    pub actions: Vec<UiAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFact {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiAction {
+    pub id: String,
+    pub label: String,
+    pub style: UiStyle,
+    /// Set on approval actions: the digest the answer must echo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiStyle {
+    Primary,
+    Secondary,
+    Destructive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundKind {
+    /// A finalized message.
+    Message,
+    /// The first chunk of a streamed reply; the plugin returns the message id to edit.
+    StreamStart,
+    /// A throttled edit of the streamed reply, carrying the full text so far.
+    StreamUpdate,
+    /// The final text of the streamed reply; always sent, so a stream never strands.
+    StreamFinal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboundParams {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub idempotency_key: String,
+    pub transport: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub kind: OutboundKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composed_ui: Option<ComposedUi>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReceipt {
+    pub external_message_id: String,
+    pub delivered_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypingState {
+    Start,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypingParams {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub transport: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub state: TypingState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactionParams {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub idempotency_key: String,
+    pub transport: String,
+    pub conversation_id: String,
+    pub target_external_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PauseParams {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShutdownParams {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub reason: String,
+    pub grace_ms: u64,
+}
+
+/// Closed set of call-control and channel actions the host may request (RFC section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionName {
+    #[serde(rename = "voice_pass")]
+    VoicePass,
+    #[serde(rename = "voice_send_dtmf")]
+    VoiceSendDtmf,
+    #[serde(rename = "voice_end_call")]
+    VoiceEndCall,
+    #[serde(rename = "response.cancel")]
+    ResponseCancel,
+    #[serde(rename = "channel.react")]
+    ChannelReact,
+    #[serde(rename = "channel.edit")]
+    ChannelEdit,
+    #[serde(rename = "channel.delete")]
+    ChannelDelete,
+    #[serde(rename = "channel.pin")]
+    ChannelPin,
+}
+
+impl ActionName {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActionName::VoicePass => "voice_pass",
+            ActionName::VoiceSendDtmf => "voice_send_dtmf",
+            ActionName::VoiceEndCall => "voice_end_call",
+            ActionName::ResponseCancel => "response.cancel",
+            ActionName::ChannelReact => "channel.react",
+            ActionName::ChannelEdit => "channel.edit",
+            ActionName::ChannelDelete => "channel.delete",
+            ActionName::ChannelPin => "channel.pin",
+        }
+    }
+
+    /// Consequential actions only run after a matching `granted` authorization frame.
+    pub fn needs_authorization(self) -> bool {
+        matches!(
+            self,
+            ActionName::VoicePass | ActionName::VoiceEndCall | ActionName::ChannelDelete
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionRequest {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub request_id: String,
+    pub action: ActionName,
+    #[serde(default)]
+    pub args: Value,
+    /// Absolute deadline in milliseconds since the Unix epoch.
+    pub deadline: u64,
+}
+
+impl ActionRequest {
+    /// Digest an approval must be bound to: action plus canonical args.
+    pub fn digest(&self) -> String {
+        action_digest(self.action, &self.args)
+    }
+}
+
+pub fn action_digest(action: ActionName, args: &Value) -> String {
+    let mut h = Sha256::new();
+    h.update(action.as_str().as_bytes());
+    h.update([0]);
+    h.update(canonical_json(args).as_bytes());
+    hex(&h.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Key-sorted JSON so a digest does not depend on field order.
+pub fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        Value::String(k.clone()),
+                        canonical_json(&m[k.as_str()])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => {
+            let parts: Vec<String> = a.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    Ok,
+    Error,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub request_id: String,
+    pub status: ActionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl ActionResult {
+    pub fn ok(request_id: &str, result: Value) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: ActionStatus::Ok,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn error(request_id: &str, error: RpcError) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: ActionStatus::Error,
+            result: None,
+            error: Some(error),
+        }
+    }
+
+    pub fn cancelled(request_id: &str) -> Self {
+        Self {
+            request_id: request_id.into(),
+            status: ActionStatus::Cancelled,
+            result: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionCancel {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionAuthorize {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub request_id: String,
+    pub decision: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_digest: Option<String>,
+    pub expires_at: u64,
+}
+
+/// Plugin-originated event the host decides on (answered with `response.cancel` or ignored).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BargeIn {
+    pub transport: String,
+    pub call_id: String,
+    pub energy: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTransfer {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    pub handle: String,
+    pub mime: String,
+    pub bytes: u64,
+    /// Local file the bytes are read from (upload) or written to (download).
+    pub path: String,
+}

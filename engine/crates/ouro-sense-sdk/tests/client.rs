@@ -1,0 +1,287 @@
+use ouro_core::telemetry::MemorySink;
+use ouro_sense_sdk::gate::{ActionGate, Admission, ReplayGuard};
+use ouro_sense_sdk::testing::{MockConnector, MockHost, frame_method};
+use ouro_sense_sdk::*;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const T: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Recorder {
+    outbound: Mutex<Vec<OutboundParams>>,
+    paused: Mutex<Vec<bool>>,
+    executed: Mutex<Vec<String>>,
+}
+
+impl SenseHandler for Recorder {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.outbound.lock().unwrap().push(p);
+        Ok(DeliveryReceipt {
+            external_message_id: "m1".into(),
+            delivered_at: 1,
+        })
+    }
+    fn pause(&self, paused: bool) {
+        self.paused.lock().unwrap().push(paused);
+    }
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        self.executed.lock().unwrap().push(r.request_id.clone());
+        ActionResult::ok(&r.request_id, json!({"done": true}))
+    }
+}
+
+fn caps() -> Capabilities {
+    Capabilities {
+        actions: vec!["voice_pass".into(), "voice_send_dtmf".into()],
+        ..Capabilities::default()
+    }
+}
+
+fn start(
+    token: &str,
+    limits: Limits,
+    auto_ack: bool,
+) -> (MockHost, MockConnector, Arc<Recorder>, SenseClient, Arc<MemorySink>) {
+    let (host, connector) = MockHost::new("secret", limits, auto_ack);
+    let handler = Arc::new(Recorder::default());
+    let sink = Arc::new(MemorySink::default());
+    let mut cfg = ClientConfig::new("voice", token, caps());
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_millis(10),
+        max: Duration::from_millis(40),
+    };
+    cfg.heartbeat_override = Some(Duration::from_millis(20));
+    cfg.request_timeout = Duration::from_millis(300);
+    let client = SenseClient::start(cfg, Arc::new(connector_clone(&connector)), handler.clone(), sink.clone());
+    (host, connector, handler, client, sink)
+}
+
+fn connector_clone(c: &MockConnector) -> impl ouro_sense_sdk::transport::Connector + use<> {
+    c.share()
+}
+
+fn inbound(key: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
+        transport: "voice".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        sender_external_id: "+15550100".into(),
+        sent_at: 1,
+        content_blocks: vec![ContentBlock::Text { text: "hi".into() }],
+        attachments: vec![],
+        transport_meta: json!({}),
+    }
+}
+
+#[test]
+fn handshake_sends_token_and_declared_capabilities_only() {
+    let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let hello = host.handshakes.lock().unwrap().recv_timeout(T).unwrap();
+    assert_eq!(hello.sense_id, "voice");
+    assert_eq!(hello.token, "secret");
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(client.handshake().unwrap().agent_id, "mock-agent");
+    assert_eq!(client.health().0, HealthStatus::Ready);
+}
+
+#[test]
+fn wrong_token_is_rejected_and_reported_as_error_health() {
+    let (_host, _c, _h, client, sink) = start("nope", Limits::default(), true);
+    assert!(!client.wait_connected(Duration::from_millis(200)));
+    std::thread::sleep(Duration::from_millis(50));
+    let (status, detail) = client.health();
+    assert_eq!(status, HealthStatus::Error);
+    assert!(detail.unwrap().contains("handshake"));
+    assert!(sink.events().iter().any(|e| e.name == "handshake_rejected"));
+}
+
+#[test]
+fn inbound_is_acked_and_heartbeats_flow() {
+    let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let ack = client.send_inbound(&inbound("k1")).unwrap();
+    assert!(ack.accepted);
+    let hb = host.recv_method(method::HEALTH, T).unwrap();
+    assert_eq!(frame_method(&hb), Some(method::HEALTH));
+}
+
+#[test]
+fn backpressure_fails_fast_when_credit_is_exhausted() {
+    let limits = Limits {
+        max_inflight: 1,
+        ..Limits::default()
+    };
+    let (_host, _c, _h, client, sink) = start("secret", limits, false);
+    assert!(client.wait_connected(T));
+    let client = Arc::new(client);
+    let first = {
+        let client = Arc::clone(&client);
+        std::thread::spawn(move || client.send_inbound(&inbound("k1")))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(client.send_inbound(&inbound("k2")), Err(ClientError::Backpressure));
+    assert_eq!(first.join().unwrap(), Err(ClientError::Timeout));
+    assert!(sink.events().iter().any(|e| e.name == "backpressure"));
+    assert_eq!(client.counters().get("backpressure"), Some(&1));
+}
+
+#[test]
+fn reconnects_after_host_drop_with_backoff() {
+    let (host, connector, _h, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    MockHost::refuse_next(&connector, 2);
+    host.drop_connection();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(client.wait_connected(T));
+    assert!(host.is_connected());
+    assert!(client.counters().get("reconnects").copied().unwrap_or(0) >= 2);
+}
+
+#[test]
+fn outbound_request_reaches_handler_and_replies_with_receipt() {
+    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let params = json!({
+        "idempotency_key": "o1", "transport": "voice", "conversation_id": "c1",
+        "kind": "message", "text": "hello"
+    });
+    let mut value = params;
+    host.stamp(&mut value, &host.meta());
+    assert!(host.push_raw(method::OUTBOUND, value, Some(77)));
+    let reply = host.recv(T).unwrap();
+    let Frame::Response { id, outcome } = reply else {
+        panic!("expected response")
+    };
+    assert_eq!(id, 77);
+    assert_eq!(outcome.unwrap()["external_message_id"], "m1");
+    assert_eq!(handler.outbound.lock().unwrap()[0].text, "hello");
+}
+
+#[test]
+fn replayed_and_foreign_nonce_frames_are_dropped() {
+    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let m = host.meta();
+    let mut v = json!({"paused": true});
+    host.stamp(&mut v, &m);
+    assert!(host.push_raw(method::PAUSE, v.clone(), None));
+    assert!(host.push_raw(method::PAUSE, v, None));
+    let foreign = json!({"paused": false, "nonce": "other", "seq": 99});
+    assert!(host.push_raw(method::PAUSE, foreign, None));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*handler.paused.lock().unwrap(), vec![true]);
+    assert!(client.is_paused());
+    assert_eq!(client.counters().get("replay_rejected"), Some(&2));
+}
+
+#[test]
+fn consequential_action_runs_only_after_matching_authorization() {
+    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let deadline = now_ms() + 60_000;
+    let req = |meta| ActionRequest {
+        meta,
+        request_id: "a1".into(),
+        action: ActionName::VoicePass,
+        args: json!({"to": "agent-b"}),
+        deadline,
+    };
+    let request = req(host.meta());
+    assert!(host.push(method::ACTION_REQUEST, &request, None));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(handler.executed.lock().unwrap().is_empty());
+
+    let auth = ActionAuthorize {
+        meta: host.meta(),
+        request_id: "a1".into(),
+        decision: Decision::Granted,
+        approval_digest: Some(request.digest()),
+        expires_at: deadline,
+    };
+    assert!(host.push(method::ACTION_AUTHORIZE, &auth, None));
+    let result = host.recv_method(method::ACTION_RESULT, T).unwrap();
+    let Frame::Notification { params, .. } = result else {
+        panic!()
+    };
+    let r: ActionResult = serde_json::from_value(params).unwrap();
+    assert_eq!(r.status, ActionStatus::Ok);
+    assert_eq!(*handler.executed.lock().unwrap(), vec!["a1".to_string()]);
+}
+
+#[test]
+fn undeclared_action_is_refused_without_reaching_the_handler() {
+    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let req = ActionRequest {
+        meta: host.meta(),
+        request_id: "a2".into(),
+        action: ActionName::ChannelDelete,
+        args: json!({}),
+        deadline: now_ms() + 60_000,
+    };
+    assert!(host.push(method::ACTION_REQUEST, &req, None));
+    let Frame::Notification { params, .. } = host.recv_method(method::ACTION_RESULT, T).unwrap() else {
+        panic!()
+    };
+    let r: ActionResult = serde_json::from_value(params).unwrap();
+    assert_eq!(r.status, ActionStatus::Error);
+    assert_eq!(r.error.unwrap().code, code::UNSUPPORTED);
+    assert!(handler.executed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn gate_refuses_wrong_digest_denied_expired_and_unknown() {
+    let mut gate = ActionGate::default();
+    let mk = |id: &str| ActionRequest {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        request_id: id.into(),
+        action: ActionName::VoicePass,
+        args: json!({"to": "b"}),
+        deadline: 1_000,
+    };
+    let auth = |id: &str, d: Decision, digest: Option<String>, exp| ActionAuthorize {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 2,
+        },
+        request_id: id.into(),
+        decision: d,
+        approval_digest: digest,
+        expires_at: exp,
+    };
+    assert_eq!(gate.admit(mk("x"), &caps(), 10), Admission::AwaitAuthorization);
+    let e = gate.authorize(&auth("x", Decision::Granted, Some("bad".into()), 900), 10).unwrap_err();
+    assert_eq!(e.code, code::FORBIDDEN);
+    assert_eq!(gate.pending_len(), 0);
+
+    gate.admit(mk("y"), &caps(), 10);
+    assert!(gate.authorize(&auth("y", Decision::Denied, None, 900), 10).is_err());
+    gate.admit(mk("z"), &caps(), 10);
+    let d = mk("z").digest();
+    assert!(gate.authorize(&auth("z", Decision::Granted, Some(d), 5), 10).is_err());
+    assert!(gate.authorize(&auth("q", Decision::Granted, None, 900), 10).is_err());
+    assert!(matches!(gate.admit(mk("late"), &caps(), 2_000), Admission::Refuse(_)));
+    gate.admit(mk("c"), &caps(), 10);
+    assert!(gate.cancel("c"));
+    assert!(!gate.cancel("c"));
+}
+
+#[test]
+fn replay_guard_requires_strictly_increasing_sequence() {
+    let mut g = ReplayGuard::new("n");
+    let m = |seq| HostMeta {
+        nonce: "n".into(),
+        seq,
+    };
+    assert!(g.check(&m(1)).is_ok());
+    assert!(g.check(&m(1)).is_err());
+    assert!(g.check(&m(3)).is_ok());
+    assert!(g.check(&m(2)).is_err());
+}
