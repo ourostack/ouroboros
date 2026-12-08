@@ -9,6 +9,7 @@
 //! * [`export_snapshots`] / [`rebuild_from_snapshots`]: the deterministic, git-synced `arc/`
 //!   snapshot and its second-machine rebuild; [`assert_state_ignored`] guards `state/`.
 
+mod backoff;
 mod bundle;
 mod error;
 mod export;
@@ -20,6 +21,7 @@ mod schema;
 mod store;
 mod util;
 
+pub use backoff::{BackoffDecision, BackoffPolicy};
 pub use bundle::{ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1};
 pub use error::{ArcError, Result};
 pub use export::{ExportReceipt, SUMMARY_FILE, export_snapshots, rebuild_from_snapshots};
