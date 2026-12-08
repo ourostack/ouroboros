@@ -302,6 +302,36 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// Compare-and-swap delete: removes the record only if its stored generation is `expected`.
+    pub fn delete_record(&self, kind: &str, id: &str, expected: u64) -> Result<()> {
+        let t = Target::resolve(kind)?;
+        let sql = format!(
+            "DELETE FROM {} WHERE id = ?1 AND generation = ?2{}",
+            t.table,
+            t.scope_clause(3)
+        );
+        let mut args = vec![
+            Sql::Text(id.to_string()),
+            Sql::Integer(to_i64(expected, "generation")?),
+        ];
+        args.extend(t.scope_param());
+        if self.conn.execute(&sql, params_from_iter(args))? == 1 {
+            return Ok(());
+        }
+        match self.get_raw(&t, id)? {
+            Some(raw) => Err(ArcError::Conflict {
+                kind: kind.into(),
+                id: id.into(),
+                expected,
+                actual: raw.generation,
+            }),
+            None => Err(ArcError::NotFound {
+                kind: kind.into(),
+                id: id.into(),
+            }),
+        }
+    }
+
     /// All records of a kind, ordered by id. A corrupt row fails the whole listing.
     pub fn list_records(&self, kind: &str) -> Result<Vec<Record>> {
         let t = Target::resolve(kind)?;
@@ -501,6 +531,10 @@ impl ArcStore {
 
     pub fn cas_update(&self, kind: &str, id: &str, expected: u64, body: &Value) -> Result<u64> {
         self.transaction(|tx| tx.cas_update(kind, id, expected, body))
+    }
+
+    pub fn delete_record(&self, kind: &str, id: &str, expected: u64) -> Result<()> {
+        self.transaction(|tx| tx.delete_record(kind, id, expected))
     }
 
     pub fn list(&self, kind: &str) -> Result<Vec<Record>> {

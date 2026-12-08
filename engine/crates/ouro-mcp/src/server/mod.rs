@@ -6,8 +6,11 @@ mod ouro;
 mod types;
 
 pub use conn::{serve_in_memory, serve_stdio};
-pub use http::HttpServer;
-pub use ouro::{OuroBackend, TurnDriver, TurnResult};
+pub use http::{DEFAULT_MAX_BODY, HttpServer};
+pub use ouro::{
+    APPROVALS_VIEW_URI, OBLIGATIONS_VIEW_URI, OuroBackend, SENSES_VIEW_URI, STATUS_VIEW_URI,
+    TurnDriver, TurnResult,
+};
 pub use types::*;
 
 use crate::jsonrpc::{

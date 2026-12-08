@@ -556,3 +556,119 @@ fn state_must_be_git_ignored() {
         assert_eq!(assert_state_ignored(b.path()).is_ok(), *ok, "{text:?}");
     }
 }
+
+#[test]
+fn stale_pruning_removes_only_deleted_owned_exports_and_protects_v1_and_edits() {
+    let b = bundle();
+    synthetic_v1(b.path());
+    let s = store_in(b.path());
+    import_v1_arc(b.path(), &s).unwrap();
+
+    // Add two v2 records and export them.
+    s.cares()
+        .put("v2-clean", &json!({"title": "clean delete"}))
+        .unwrap();
+    s.cares()
+        .put("v2-edited", &json!({"title": "will be edited on disk"}))
+        .unwrap();
+    let first = export_snapshots_with_options(
+        &s,
+        b.path(),
+        ExportOptions {
+            prune_stale: true,
+            require_state_ignored: false,
+        },
+    )
+    .unwrap();
+    assert!(first.written.contains(&"cares/v2-clean.json".to_string()));
+    assert!(first.written.contains(&"cares/v2-edited.json".to_string()));
+
+    // Delete v1-imported care-1, v2-clean, and v2-edited from the live store.
+    assert!(s.delete_record(KIND_CARES, "v2-clean", 99).is_err());
+    s.delete_record(KIND_CARES, "v2-clean", 1).unwrap();
+    s.delete_record(KIND_CARES, "v2-edited", 1).unwrap();
+    s.delete_record(KIND_CARES, "care-1", 1).unwrap();
+
+    // Externally edit v2-edited on disk so its hash no longer matches what v2 exported.
+    write_json(
+        b.path(),
+        "arc/cares/v2-edited.json",
+        &json!({"title": "hand edited by operator"}),
+    );
+
+    let pruned = export_snapshots_with_options(
+        &s,
+        b.path(),
+        ExportOptions {
+            prune_stale: true,
+            require_state_ignored: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(pruned.removed, vec!["cares/v2-clean.json".to_string()]);
+    assert_eq!(
+        pruned.skipped_modified,
+        vec!["cares/v2-edited.json".to_string()]
+    );
+    assert!(!b.path().join("arc/cares/v2-clean.json").exists());
+    assert!(
+        b.path().join("arc/cares/v2-edited.json").exists(),
+        "externally modified file must not be deleted"
+    );
+    assert!(
+        b.path().join("arc/cares/care-1.json").exists(),
+        "untouched v1 original must never be deleted by pruning"
+    );
+}
+
+#[test]
+fn debounced_exporter_waits_for_clock_and_flushes_on_shutdown() {
+    use ouro_core::ManualClock;
+    use std::sync::Arc;
+
+    let b = bundle();
+    std::fs::write(b.path().join(".gitignore"), "state/\n").unwrap();
+    let s = store_in(b.path());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let exporter = DebouncedSnapshotExporter::new(
+        s.clone(),
+        b.path(),
+        5_000,
+        ExportOptions {
+            prune_stale: true,
+            require_state_ignored: true,
+        },
+        clock.clone(),
+    );
+
+    s.obligations(Lane::Outward)
+        .put("obl-deb", &json!({"title": "debounced", "status": "open"}))
+        .unwrap();
+    exporter.mark_dirty();
+    assert!(exporter.is_dirty());
+    assert!(exporter.flush_if_due().unwrap().is_none());
+
+    // Advance partway, mark dirty again (resets debounce window).
+    clock.advance(4_000);
+    assert!(exporter.flush_if_due().unwrap().is_none());
+    exporter.mark_dirty();
+    clock.advance(4_000);
+    assert!(exporter.flush_if_due().unwrap().is_none());
+
+    // Full debounce window elapses -> export runs.
+    clock.advance(1_000);
+    let receipt = exporter.flush_if_due().unwrap().unwrap();
+    assert!(
+        receipt
+            .written
+            .contains(&"obligations/obl-deb.json".to_string())
+    );
+    assert!(!exporter.is_dirty());
+
+    // Shutdown flush runs immediately even before debounce elapses.
+    s.delete_record(KIND_OBLIGATIONS, "obl-deb", 1).unwrap();
+    exporter.mark_dirty();
+    let shutdown = exporter.flush_now().unwrap().unwrap();
+    assert_eq!(shutdown.removed, vec!["obligations/obl-deb.json"]);
+    assert!(!exporter.is_dirty());
+}

@@ -276,7 +276,7 @@ pub struct CatalogStatus {
 
 pub struct ModelCatalog {
     provider: String,
-    discovery: Option<DiscoveryConfig>,
+    discovery: Mutex<Option<DiscoveryConfig>>,
     default_endpoint: EndpointFamily,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
@@ -295,7 +295,7 @@ impl ModelCatalog {
     ) -> Self {
         Self {
             provider: provider.into(),
-            discovery,
+            discovery: Mutex::new(discovery),
             default_endpoint,
             transport,
             clock,
@@ -307,6 +307,11 @@ impl ModelCatalog {
             ],
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Updates the discovery endpoint and headers (e.g. after a Copilot token exchange).
+    pub fn update_discovery(&self, discovery: DiscoveryConfig) {
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(discovery);
     }
 
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
@@ -343,16 +348,18 @@ impl ModelCatalog {
     }
 
     fn fetch_listing(&self) -> Result<HashMap<String, Discovered>, ModelError> {
-        let Some(d) = &self.discovery else {
+        let d = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(d) = d else {
             return Err(ModelError::Invalid(format!(
                 "{} has no model discovery endpoint",
                 self.provider
             )));
         };
-        let resp = send_checked(
-            self.transport.as_ref(),
-            HttpRequest::get(&d.url, d.headers.clone()),
-        )?;
+        let resp = send_checked(self.transport.as_ref(), HttpRequest::get(&d.url, d.headers))?;
         let text = resp.read_body_capped(BODY_LIMIT);
         let body: Value = serde_json::from_str(&text)
             .map_err(|e| ModelError::Invalid(format!("/models returned invalid JSON: {e}")))?;
@@ -366,7 +373,12 @@ impl ModelCatalog {
     }
 
     fn ensure_fresh(&self, state: &mut State) {
-        if self.discovery.is_none() {
+        if self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
             return;
         }
         let now = self.clock.now_ms();
@@ -431,9 +443,14 @@ impl ModelCatalog {
     pub fn status(&self) -> CatalogStatus {
         let state = self.state();
         let now = self.clock.now_ms();
+        let has_discovery = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         CatalogStatus {
             provider: self.provider.clone(),
-            has_discovery: self.discovery.is_some(),
+            has_discovery,
             discovered_models: state.models.len(),
             fetched_at_ms: state.fetched_at,
             last_error: state.last_failure.as_ref().map(|(_, e)| e.clone()),

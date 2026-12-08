@@ -11,6 +11,7 @@
 //! A file already on disk whose parsed content equals the record is left untouched, so a v1
 //! original with the same data keeps its bytes; a changed record is rewritten atomically.
 
+use crate::bundle::assert_state_ignored;
 use crate::error::{Result, io_err};
 use crate::import::{ImportReceipt, import_v1_arc};
 use crate::store::{
@@ -18,10 +19,12 @@ use crate::store::{
     KIND_EVOLUTION_CASES, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, KIND_PACKETS, KIND_SCHEDULED_TASKS, Record,
 };
-use crate::util::{pretty_json, write_atomic};
+use crate::util::{pretty_json, sha256_hex, write_atomic};
+use ouro_core::Clock;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const EXPORTED_KINDS: &[(&str, &str)] = &[
     (KIND_OBLIGATIONS, "obligations"),
@@ -42,6 +45,16 @@ const EXPORTED_KINDS: &[(&str, &str)] = &[
 ];
 
 pub const SUMMARY_FILE: &str = "SUMMARY.md";
+const SNAPSHOT_MANIFEST_KEY: &str = "snapshot_manifest";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportOptions {
+    /// Prune stale files previously exported by `ouro-arc` whose live record was deleted.
+    /// Untouched v1 originals and externally modified files are never deleted.
+    pub prune_stale: bool,
+    /// Require `<bundle>/.gitignore` to ignore `state/` before exporting (git-sync safety).
+    pub require_state_ignored: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExportReceipt {
@@ -49,6 +62,10 @@ pub struct ExportReceipt {
     pub written: Vec<String>,
     /// Paths already holding equal content.
     pub unchanged: Vec<String>,
+    /// Stale previously exported paths removed when `prune_stale` is enabled.
+    pub removed: Vec<String>,
+    /// Stale previously exported paths left untouched because disk bytes changed externally.
+    pub skipped_modified: Vec<String>,
 }
 
 enum Content {
@@ -220,24 +237,215 @@ fn same_on_disk(path: &Path, content: &Content, rendered: &str) -> bool {
     }
 }
 
+fn load_manifest(store: &ArcStore) -> BTreeMap<String, String> {
+    store
+        .migration_receipt(SNAPSHOT_MANIFEST_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v).ok())
+        .unwrap_or_default()
+}
+
+fn save_manifest(store: &ArcStore, entries: &BTreeMap<String, String>) -> Result<()> {
+    let body = serde_json::to_string(entries)?;
+    store.transaction(|tx| {
+        tx.conn().execute(
+            "INSERT INTO migration_receipts (name, body) VALUES (?1, ?2) \
+             ON CONFLICT(name) DO UPDATE SET body = excluded.body",
+            rusqlite::params![SNAPSHOT_MANIFEST_KEY, body],
+        )?;
+        Ok(())
+    })
+}
+
+fn prune_empty_parents(arc_root: &Path, start: Option<&Path>) {
+    let mut cur = start;
+    while let Some(dir) = cur {
+        if dir == arc_root || !dir.starts_with(arc_root) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 /// Writes the deterministic snapshot of `store` into `<bundle>/arc/`.
 pub fn export_snapshots(store: &ArcStore, bundle_dir: &Path) -> Result<ExportReceipt> {
+    export_snapshots_with_options(store, bundle_dir, ExportOptions::default())
+}
+
+/// Writes the deterministic snapshot of `store` into `<bundle>/arc/` with explicit pruning and
+/// git-sync guard options.
+pub fn export_snapshots_with_options(
+    store: &ArcStore,
+    bundle_dir: &Path,
+    options: ExportOptions,
+) -> Result<ExportReceipt> {
+    if options.require_state_ignored {
+        assert_state_ignored(bundle_dir)?;
+    }
     let arc = bundle_dir.join("arc");
+    let prev_manifest = load_manifest(store);
+    let mut next_manifest = BTreeMap::new();
+    let files = collect(store)?;
     let mut receipt = ExportReceipt::default();
-    for (rel, content) in collect(store)? {
+    for (rel, content) in &files {
         let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
-        let rendered = render(&content)?;
-        if same_on_disk(&path, &content, &rendered) {
-            receipt.unchanged.push(rel);
+        let rendered = render(content)?;
+        if same_on_disk(&path, content, &rendered) {
+            receipt.unchanged.push(rel.clone());
+            // Keep ownership only if we already owned this path in a prior export; untouched
+            // v1 originals are never added to the prune manifest.
+            if let Some(prev_sha) = prev_manifest.get(rel) {
+                next_manifest.insert(rel.clone(), prev_sha.clone());
+            }
         } else {
             write_atomic(&path, rendered.as_bytes())?;
-            receipt.written.push(rel);
+            receipt.written.push(rel.clone());
+            if rel != SUMMARY_FILE {
+                next_manifest.insert(rel.clone(), sha256_hex(rendered.as_bytes()));
+            }
+        }
+    }
+    if options.prune_stale {
+        for (rel, prev_sha) in &prev_manifest {
+            if rel == SUMMARY_FILE
+                || files.contains_key(rel)
+                || rel.starts_with('.')
+                || rel.contains("/.")
+            {
+                continue;
+            }
+            let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    if sha256_hex(&bytes) == *prev_sha {
+                        std::fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
+                        prune_empty_parents(&arc, path.parent());
+                        receipt.removed.push(rel.clone());
+                    } else {
+                        receipt.skipped_modified.push(rel.clone());
+                        next_manifest.insert(rel.clone(), prev_sha.clone());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&path, e)),
+            }
+        }
+    } else {
+        // Carry forward manifest entries when not pruning so a later prune still knows ownership.
+        for (rel, sha) in prev_manifest {
+            next_manifest.entry(rel).or_insert(sha);
         }
     }
     if !arc.is_dir() {
         std::fs::create_dir_all(&arc).map_err(|e| io_err(&arc, e))?;
     }
+    if !next_manifest.is_empty() || !receipt.removed.is_empty() {
+        save_manifest(store, &next_manifest)?;
+    }
     Ok(receipt)
+}
+
+#[derive(Default)]
+struct DebounceState {
+    dirty: bool,
+    last_dirty_ms: u64,
+    dirty_gen: u64,
+    last_receipt: Option<ExportReceipt>,
+}
+
+/// Debounced git-sync snapshot exporter driven by an injected `Clock` (zero wall-clock sleeps).
+/// Call `mark_dirty()` after state mutations, `flush_if_due()` on ticks, and `flush_now()` on
+/// clean shutdown so committed state always lands in `arc/`.
+pub struct DebouncedSnapshotExporter {
+    store: ArcStore,
+    bundle_dir: PathBuf,
+    debounce_ms: u64,
+    options: ExportOptions,
+    clock: Arc<dyn Clock>,
+    state: Mutex<DebounceState>,
+}
+
+impl DebouncedSnapshotExporter {
+    pub fn new(
+        store: ArcStore,
+        bundle_dir: impl Into<PathBuf>,
+        debounce_ms: u64,
+        options: ExportOptions,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store,
+            bundle_dir: bundle_dir.into(),
+            debounce_ms,
+            options,
+            clock,
+            state: Mutex::new(DebounceState::default()),
+        }
+    }
+
+    pub fn mark_dirty(&self) {
+        let now = self.clock.now_ms();
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.dirty = true;
+        s.last_dirty_ms = now;
+        s.dirty_gen = s.dirty_gen.wrapping_add(1);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dirty
+    }
+
+    pub fn last_receipt(&self) -> Option<ExportReceipt> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_receipt
+            .clone()
+    }
+
+    /// Exports only if dirty and at least `debounce_ms` has elapsed since the latest mutation.
+    pub fn flush_if_due(&self) -> Result<Option<ExportReceipt>> {
+        let gen_before = {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !s.dirty {
+                return Ok(None);
+            }
+            if self.clock.now_ms() < s.last_dirty_ms.saturating_add(self.debounce_ms) {
+                return Ok(None);
+            }
+            s.dirty_gen
+        };
+        self.run_flush(gen_before)
+    }
+
+    /// Exports immediately if dirty (for clean shutdown or explicit operator export).
+    pub fn flush_now(&self) -> Result<Option<ExportReceipt>> {
+        let gen_before = {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !s.dirty {
+                return Ok(None);
+            }
+            s.dirty_gen
+        };
+        self.run_flush(gen_before)
+    }
+
+    fn run_flush(&self, gen_before: u64) -> Result<Option<ExportReceipt>> {
+        let receipt = export_snapshots_with_options(&self.store, &self.bundle_dir, self.options)?;
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.dirty_gen == gen_before {
+            s.dirty = false;
+        }
+        s.last_receipt = Some(receipt.clone());
+        Ok(Some(receipt))
+    }
 }
 
 /// Second-machine rebuild: imports the synced snapshots into `store` with the v1 importer.

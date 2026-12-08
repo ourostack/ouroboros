@@ -381,3 +381,58 @@ fn all_accounts_cooling_reports_quota_exhausted_with_wait() {
     fail(&p, &req("m"));
     assert_eq!((a.calls(), b.calls()), (1, 1));
 }
+
+#[test]
+fn mid_stream_outage_after_partial_text_fails_over_and_continues() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hello ".into())),
+        Err(ModelError::Unavailable(
+            "connection reset mid-stream".into(),
+        )),
+    ])]);
+    let b = Scripted::new(vec![Scripted::ok("world!")]);
+    let (c, sink) = chain(vec![entry("primary", "m1", &a), entry("backup", "m2", &b)]);
+    let ev = events(&c, &req("ignored"));
+    assert_eq!(text_of(&ev), "Hello world!");
+    let t = c.transitions();
+    assert_eq!(t.len(), 1);
+    assert!(t[0].mid_stream);
+    assert!(t[0].describe().contains("(mid-stream)"));
+    assert_eq!(sink.events()[0].attrs["mid_stream"], json!(true));
+}
+
+#[test]
+fn mid_stream_outage_after_tool_use_does_not_fail_over() {
+    use ouro_core::message::ContentBlock;
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::Block(ContentBlock::tool_use(
+            "t1",
+            "write_file",
+            json!({}),
+        ))),
+        Err(ModelError::Unavailable("drop after tool use".into())),
+    ])]);
+    let b = Scripted::new(vec![Scripted::ok("should not run")]);
+    let (c, _) = chain(vec![entry("primary", "m1", &a), entry("backup", "m2", &b)]);
+    let stream = c.complete(&req("x"), &CancelToken::new()).unwrap();
+    let collected: Vec<_> = stream.collect();
+    assert!(collected.iter().any(|r| r.is_err()));
+    assert_eq!(b.calls(), 0, "never duplicate after tool use emitted");
+}
+
+#[test]
+fn mid_stream_non_outage_error_does_not_fail_over() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("start".into())),
+        Err(ModelError::Invalid("malformed stream event".into())),
+    ])]);
+    let b = Scripted::new(vec![Scripted::ok("never")]);
+    let (c, _) = chain(vec![entry("primary", "m1", &a), entry("backup", "m2", &b)]);
+    let stream = c.complete(&req("x"), &CancelToken::new()).unwrap();
+    let collected: Vec<_> = stream.collect();
+    assert!(matches!(
+        collected.last(),
+        Some(Err(ModelError::Invalid(_)))
+    ));
+    assert_eq!(b.calls(), 0);
+}

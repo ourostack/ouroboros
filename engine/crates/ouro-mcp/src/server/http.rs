@@ -26,7 +26,19 @@ struct State {
     server: Arc<McpServer>,
     sessions: Mutex<HashMap<String, Arc<Connection>>>,
     max_body: usize,
+    bearer_token: Option<String>,
     active: AtomicUsize,
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub struct HttpServer {
@@ -38,10 +50,20 @@ pub struct HttpServer {
 impl HttpServer {
     /// Binds a loopback address (e.g. `127.0.0.1:0`); anything else is refused.
     pub fn bind(addr: &str, server: Arc<McpServer>) -> Result<Self> {
-        Self::bind_with_limit(addr, server, DEFAULT_MAX_BODY)
+        Self::bind_with_auth(addr, server, None, DEFAULT_MAX_BODY)
     }
 
     pub fn bind_with_limit(addr: &str, server: Arc<McpServer>, max_body: usize) -> Result<Self> {
+        Self::bind_with_auth(addr, server, None, max_body)
+    }
+
+    /// Binds a loopback address with optional bearer-token authentication enforced on every route.
+    pub fn bind_with_auth(
+        addr: &str,
+        server: Arc<McpServer>,
+        bearer_token: Option<String>,
+        max_body: usize,
+    ) -> Result<Self> {
         let resolved: Vec<SocketAddr> = addr
             .to_socket_addrs()
             .map_err(|e| McpError::Config(format!("cannot resolve `{addr}`: {e}")))?
@@ -58,6 +80,7 @@ impl HttpServer {
             server,
             sessions: Mutex::new(HashMap::new()),
             max_body,
+            bearer_token,
             active: AtomicUsize::new(0),
         });
         let stop_flag = Arc::clone(&stop);
@@ -327,12 +350,30 @@ fn origin_allowed(req: &Req) -> bool {
     req.header("host").is_none_or(host_is_loopback)
 }
 
+fn bearer_allowed(state: &State, req: &Req) -> bool {
+    let Some(expected) = &state.bearer_token else {
+        return true;
+    };
+    let Some(header) = req.header("authorization") else {
+        return false;
+    };
+    let Some(token) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    ct_eq(token.trim().as_bytes(), expected.as_bytes())
+}
+
 fn route(state: &State, req: &Req) -> Resp {
     if req.path != MCP_PATH {
         return Resp::status(404, "Not Found");
     }
     if !origin_allowed(req) {
         return Resp::status(403, "Forbidden");
+    }
+    if !bearer_allowed(state, req) {
+        let mut r = Resp::status(401, "Unauthorized");
+        r.headers.push(("WWW-Authenticate", "Bearer".into()));
+        return r;
     }
     match req.method.as_str() {
         "POST" => post(state, req),

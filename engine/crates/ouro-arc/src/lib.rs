@@ -24,7 +24,10 @@ mod util;
 pub use backoff::{BackoffDecision, BackoffPolicy};
 pub use bundle::{ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1};
 pub use error::{ArcError, Result};
-pub use export::{ExportReceipt, SUMMARY_FILE, export_snapshots, rebuild_from_snapshots};
+pub use export::{
+    DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
+    export_snapshots_with_options, rebuild_from_snapshots,
+};
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
 };
