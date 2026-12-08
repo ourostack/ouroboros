@@ -1,0 +1,530 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use ouro_arc::SideEffectStatus;
+use ouro_core::exec::{ModelError, Trust};
+use ouro_mind::testing::{RecordingTools, ScriptedModel};
+use ouro_sense_host::runner::{ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply};
+use ouro_sense_sdk::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn dm(key: &str, text: &str) -> InboundParams {
+    inbound("chat-dm", "c1", "alice-ext", key, text)
+}
+
+fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    (client, rec)
+}
+
+#[test]
+fn pause_works_while_the_provider_is_rate_limited() {
+    let rig_dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(rig_dir.path()).unwrap();
+    let model = Arc::new(ScriptedModel::failing(ModelError::RateLimited {
+        retry_after_ms: None,
+    }));
+    let runner = Arc::new(CoreTurnRunner::new(
+        "testagent",
+        "outward",
+        "m",
+        model.clone(),
+        Arc::new(RecordingTools::new(&[])),
+        Arc::new(store),
+        Arc::new(ouro_core::telemetry::NullSink),
+    ));
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&dm("k1", "/pause")).unwrap();
+    wait_for("pause ack", || rec.texts().len() == 1);
+    assert!(rec.texts()[0].starts_with("Paused"));
+    assert_eq!(model.call_count(), 0, "pause must never reach the model");
+    assert!(rig.host.notices().is_paused().unwrap());
+    wait_for("plugin told", || rec.paused.lock().unwrap().contains(&true));
+
+    // A real message now hits the 429; the person is told once, then deduped by the ladder.
+    client.send_inbound(&dm("k2", "hello")).unwrap();
+    wait_for("outage notice", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].contains("can't reach my model"));
+    client.send_inbound(&dm("k3", "hello again")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 2, "second outage notice is suppressed");
+
+    client.send_inbound(&dm("k4", "stop checking")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("k5", "RESUME!")).unwrap();
+    wait_for("resume ack", || {
+        rec.texts().iter().any(|t| t.starts_with("Resumed"))
+    });
+    assert!(!rig.host.notices().is_paused().unwrap());
+    client.shutdown();
+}
+
+#[test]
+fn trust_ceiling_limits_control_and_unbound_transport_is_refused() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            s.fetch_add(1, Ordering::SeqCst);
+            TurnReply::Text(format!("{:?}", req.sender.effective))
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+
+    // Alice is family, but chat-public caps everyone at acquaintance: /pause is just a message.
+    client
+        .send_inbound(&inbound("chat-public", "g1", "alice-ext", "p1", "/pause"))
+        .unwrap();
+    wait_for("reply", || rec.texts().len() == 1);
+    assert_eq!(rec.texts()[0], "Acquaintance");
+    assert!(!rig.host.notices().is_paused().unwrap());
+
+    // A stranger is a stranger even on a trusting transport.
+    client
+        .send_inbound(&inbound("chat-dm", "c9", "nobody", "p2", "hi"))
+        .unwrap();
+    wait_for("stranger reply", || rec.texts().len() == 2);
+    assert_eq!(rec.texts()[1], "Stranger");
+
+    // The voice sense's transport is not this plugin's to speak for.
+    let err = client
+        .send_inbound(&inbound("phone", "x", "+15550100", "p3", "hi"))
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Rejected(e) if e.code == code::FORBIDDEN));
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    client.shutdown();
+}
+
+#[test]
+fn wrong_token_never_connects() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let (client, _rec) = connect(&rig.host, "chat", "not-the-token", text_caps());
+    assert!(!client.wait_connected(Duration::from_millis(300)));
+    assert!(!rig.host.is_connected("chat"));
+    client.shutdown();
+}
+
+#[test]
+fn duplicate_inbound_runs_once() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = runs.clone();
+    let rig = rig_with(
+        FnRunner::new(move |_, _| {
+            r.fetch_add(1, Ordering::SeqCst);
+            TurnReply::Text("ok".into())
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    let first = client.send_inbound(&dm("same", "hi")).unwrap();
+    let second = client.send_inbound(&dm("same", "hi")).unwrap();
+    assert!(!first.duplicate && second.duplicate);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.texts().len(), 1);
+    client.shutdown();
+}
+
+#[test]
+fn one_conversation_is_served_in_order_one_turn_at_a_time() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let max = Arc::new(AtomicUsize::new(0));
+    let (a, m) = (active.clone(), max.clone());
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            let now = a.fetch_add(1, Ordering::SeqCst) + 1;
+            m.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            a.fetch_sub(1, Ordering::SeqCst);
+            TurnReply::Text(req.text.clone())
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    for i in 0..4 {
+        client
+            .send_inbound(&dm(&format!("o{i}"), &format!("m{i}")))
+            .unwrap();
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), vec!["m0", "m1", "m2", "m3"]);
+    assert_eq!(max.load(Ordering::SeqCst), 1);
+    client.shutdown();
+}
+
+#[test]
+fn bare_reactions_are_evidence_not_turns() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = runs.clone();
+    let rig = rig_with(
+        FnRunner::new(move |_, _| {
+            r.fetch_add(1, Ordering::SeqCst);
+            TurnReply::Text("x".into())
+        }),
+        |_| {},
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let mut p = dm("r1", "");
+    p.content_blocks = vec![ContentBlock::Reaction {
+        target_external_id: "m9".into(),
+        name: "thumbsup".into(),
+    }];
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    client.shutdown();
+}
+
+fn png(dir: &std::path::Path, name: &str) -> String {
+    let path = dir.join("staging").join(name);
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    bytes.extend_from_slice(&[0u8; 64]);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into()
+}
+
+#[test]
+fn media_is_validated_and_the_model_never_sees_paths() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s = seen.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            *s.lock().unwrap() = req.text.clone();
+            TurnReply::Text("got it".into())
+        }),
+        |_| {},
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let good = png(rig.dir.path(), "a.png");
+    let outside = rig.dir.path().join("secret.png");
+    std::fs::write(&outside, [0x89, b'P', b'N', b'G']).unwrap();
+    let mut p = dm("m1", "look");
+    p.attachments = vec![
+        AttachmentRef {
+            handle: "attachment:chat-dm:1".into(),
+            mime: "image/png".into(),
+            bytes: 72,
+            name: Some("a.png".into()),
+            path: Some(good.clone()),
+        },
+        AttachmentRef {
+            handle: "attachment:chat-dm:2".into(),
+            mime: "image/png".into(),
+            bytes: 4,
+            name: Some("evil.png".into()),
+            path: Some(outside.to_string_lossy().into()),
+        },
+        AttachmentRef {
+            handle: "attachment:chat-dm:3".into(),
+            mime: "application/x-msdownload".into(),
+            bytes: 4,
+            name: Some("x.exe".into()),
+            path: Some(good.clone()),
+        },
+    ];
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let text = seen.lock().unwrap().clone();
+    assert!(text.contains("attachment:chat-dm:1"), "{text}");
+    assert!(text.contains("[attachment rejected: attachment path is not under the staging root]"));
+    assert!(text.contains("mime type `application/x-msdownload` is not allowed"));
+    assert!(!text.contains(&good), "raw paths never reach the model");
+    client.shutdown();
+}
+
+fn approval_runner() -> Arc<FnRunner> {
+    let mut r = FnRunner::new(|_, _| {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Run `deploy`".into(),
+            min_trust: Trust::Friend,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    Arc::get_mut(&mut r).unwrap().resume =
+        Box::new(|d: &ApprovalDecision| TurnReply::Text(format!("approved={}", d.approved)));
+    r
+}
+
+#[test]
+fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
+    let rig = rig_with(approval_runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    wait_for("card text", || rec.texts().len() == 1);
+    let out = rec.outbound.lock().unwrap()[0].clone();
+    assert!(out.composed_ui.is_none());
+    assert!(out.text.contains("Reply 1 to Approve") && out.text.contains("Reply 2 to Deny"));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    wait_for("resumed", || rec.texts().len() == 2);
+    assert_eq!(rec.texts()[1], "approved=true");
+    client.shutdown();
+
+    let rig = rig_with(approval_runner(), |_| {});
+    let caps = Capabilities {
+        composed_ui: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("b1", "deploy it")).unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    let ui = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
+    assert_eq!(ui.actions[0].approval_digest.as_deref(), Some("dig1"));
+    // A digest-bound answer for a different digest changes nothing.
+    let mut stale = dm("b2", "");
+    stale.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: "cp1".into(),
+        digest: "other".into(),
+        decision: Decision::Granted,
+    }];
+    client.send_inbound(&stale).unwrap();
+    wait_for("refusal", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].contains("isn't current"));
+    let mut good = dm("b3", "");
+    good.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: "cp1".into(),
+        digest: "dig1".into(),
+        decision: Decision::Denied,
+    }];
+    client.send_inbound(&good).unwrap();
+    wait_for("denied", || rec.texts().len() == 3);
+    assert_eq!(rec.texts()[2], "approved=false");
+    client.shutdown();
+}
+
+#[test]
+fn low_trust_cannot_approve() {
+    let rig = rig_with(approval_runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("l1", "deploy")).unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    // Same conversation, but the answer comes through the acquaintance-capped transport id.
+    let mut p = inbound("chat-dm", "c1", "nobody", "l2", "1");
+    p.sender_external_id = "nobody".into();
+    client.send_inbound(&p).unwrap();
+    wait_for("refusal", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].contains("higher trust"));
+    client.shutdown();
+}
+
+#[test]
+fn streams_always_finish_even_when_the_turn_fails() {
+    let rig = rig_with(
+        FnRunner::new(|req, on_delta| {
+            on_delta("Hel");
+            on_delta("lo");
+            if req.text == "boom" {
+                return TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: "nope".into(),
+                };
+            }
+            TurnReply::Text("Hello".into())
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("s1", "go")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let kinds: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            OutboundKind::StreamStart,
+            OutboundKind::StreamUpdate,
+            OutboundKind::StreamFinal
+        ]
+    );
+    client.send_inbound(&dm("s2", "boom")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let outs = rec.outbound.lock().unwrap().clone();
+    let tail: Vec<_> = outs[3..].iter().map(|o| o.kind).collect();
+    assert_eq!(tail[0], OutboundKind::StreamStart);
+    assert!(tail.contains(&OutboundKind::StreamFinal), "{tail:?}");
+    client.shutdown();
+}
+
+fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
+    let params = OutboundParams {
+        meta: HostMeta {
+            nonce: String::new(),
+            seq: 0,
+        },
+        idempotency_key: key.into(),
+        transport: transport.into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "half-sent reply".into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    rig.store
+        .save_side_effect_payload(key, &serde_json::to_value(&params).unwrap())
+        .unwrap();
+    rig.store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: supports,
+                can_reconcile: false,
+            },
+            1,
+        )
+        .unwrap();
+}
+
+#[test]
+fn crash_mid_send_retries_with_the_same_key_when_the_sense_deduplicates() {
+    let rig = rig_with(echo_runner(), |_| {});
+    seed_attempted(&rig, "out:crashed:1", "chat-dm", true);
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("retry", || rec.texts().len() == 1);
+    let o = rec.outbound.lock().unwrap()[0].clone();
+    assert_eq!(o.idempotency_key, "out:crashed:1");
+    wait_for("receipt", || {
+        rig.store
+            .get_side_effect("out:crashed:1")
+            .unwrap()
+            .is_some_and(|r| r.status == SideEffectStatus::Receipt)
+    });
+    client.shutdown();
+}
+
+#[test]
+fn crash_mid_send_without_dedup_stops_and_asks() {
+    let rig = rig_with(echo_runner(), |_| {});
+    seed_attempted(&rig, "out:crashed:2", "phone", false);
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("alert", || {
+        rig.host
+            .store()
+            .get_side_effect("out:crashed:2")
+            .unwrap()
+            .is_some_and(|r| r.status == SideEffectStatus::Unknown)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        rec.texts().is_empty(),
+        "an uncertain send is never repeated"
+    );
+    let alerts = rig.host.take_alerts();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.kind == "outbound_unknown" && a.key == "out:crashed:2")
+    );
+    client.shutdown();
+}
+
+#[test]
+fn an_inbound_journaled_before_a_crash_is_replayed_for_its_sense_only() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let params = dm("pre", "left over");
+    let key = "chat:chat-dm:pre";
+    let payload = json!({"sense_id": "chat", "key": key, "params": params});
+    rig.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: key,
+                payload: &payload,
+            },
+            1,
+        )
+        .unwrap();
+    let (voice, voice_rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(voice.wait_connected(T));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(voice_rec.texts().is_empty());
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("replay", || rec.texts() == vec!["echo: left over"]);
+    client.shutdown();
+    voice.shutdown();
+}
+
+#[test]
+fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let caps = Capabilities {
+        actions: vec!["voice_pass".into(), "response.cancel".into()],
+        ..Capabilities::default()
+    };
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", caps);
+    assert!(client.wait_connected(T));
+
+    let id = rig
+        .host
+        .request_action("voice", ActionName::VoicePass, json!({"to": "+15550123"}))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        rec.executed.lock().unwrap().is_empty(),
+        "held until authorized"
+    );
+
+    let ids = ouro_sense_host::friends::StaticFriends(vec![common::friend(
+        "carol",
+        Trust::Family,
+        "phone",
+        "+15550100",
+    )]);
+    let binding = ouro_sense_host::config::SenseBinding::new(
+        "voice",
+        "tok-voice",
+        vec![ouro_sense_host::config::TransportBinding {
+            transport: "phone".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        false,
+    );
+    let stranger = ouro_sense_host::identity::bind(&binding, &ids, "phone", "+19990000").unwrap();
+    assert!(matches!(
+        rig.host.authorize_action(&id, &stranger, Decision::Granted),
+        Err(ouro_sense_host::host::ActionError::InsufficientTrust { .. })
+    ));
+    let carol = ouro_sense_host::identity::bind(&binding, &ids, "phone", "+15550100").unwrap();
+    rig.host
+        .authorize_action(&id, &carol, Decision::Granted)
+        .unwrap();
+    let result = rig.host.wait_action_result(&id, T).unwrap();
+    assert_eq!(result.status, ActionStatus::Ok);
+
+    // Talking over the agent cancels the running turn and the in-flight speech.
+    client
+        .send_barge_in(&BargeIn {
+            transport: "phone".into(),
+            call_id: "call-1".into(),
+            energy: 0.9,
+        })
+        .unwrap();
+    wait_for("response cancel executed", || {
+        rec.executed.lock().unwrap().len() == 2
+    });
+    client.shutdown();
+}
