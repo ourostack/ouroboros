@@ -291,6 +291,35 @@ fn guarantees_follow_the_spec() {
 }
 
 #[test]
+fn seatbelt_profile_denies_tty_ioctl_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = net_deny().writes(dir.path());
+    let resolved = resolve_paths(&spec).unwrap();
+    let prof = seatbelt_profile(&resolved, &system_read_paths(), spec.network);
+    assert!(prof.contains("(deny default)"), "{prof}");
+    assert!(
+        prof.contains("(deny file-ioctl (literal \"/dev/tty\"))"),
+        "expected explicit /dev/tty ioctl deny in:\n{prof}"
+    );
+    assert!(
+        !prof
+            .lines()
+            .any(|line| line.contains("allow") && line.contains("file-ioctl")),
+        "seatbelt profile must not allow file-ioctl (TIOCSTI risk):\n{prof}"
+    );
+    assert!(
+        !prof
+            .lines()
+            .any(|line| line.contains("allow") && line.contains("/dev/tty")),
+        "seatbelt profile must not allow /dev/tty access:\n{prof}"
+    );
+    assert!(
+        prof.contains("(allow file-write-data (literal \"/dev/null\")"),
+        "{prof}"
+    );
+}
+
+#[test]
 fn container_args_are_locked_down() {
     let dir = tempfile::tempdir().unwrap();
     let spec = net_deny().writes(dir.path());
@@ -302,10 +331,20 @@ fn container_args_are_locked_down() {
         "none",
         "--cap-drop",
         "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "512",
         "--rm",
     ] {
         assert!(args.iter().any(|a| a == want), "missing {want}: {args:?}");
     }
+    let tmpfs_pos = args
+        .iter()
+        .position(|a| a == "--tmpfs")
+        .expect("missing --tmpfs");
+    let tmpfs_val = &args[tmpfs_pos + 1];
+    assert_eq!(tmpfs_val, "/tmp:rw,noexec,nodev,nosuid,size=64m");
     assert!(!args.iter().any(|a| a == "--privileged"));
 }
 

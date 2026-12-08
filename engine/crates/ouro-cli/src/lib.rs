@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 pub use ax::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE};
 
@@ -768,23 +769,67 @@ fn parse_lane(p: &Parsed) -> LaneName {
     }
 }
 
-fn read_credential_lookup(p: &Parsed, stdin: &mut dyn Read) -> CredentialLookup {
+const MAX_CREDENTIAL_STDIN_BYTES: usize = 64 * 1024;
+
+fn read_bounded_stdin(stdin: &mut dyn Read) -> std::result::Result<Zeroizing<String>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    stdin
+        .take((MAX_CREDENTIAL_STDIN_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read credential from stdin: {e}"))?;
+    if buf.len() > MAX_CREDENTIAL_STDIN_BYTES {
+        return Err(format!(
+            "credential on stdin exceeds maximum size ({MAX_CREDENTIAL_STDIN_BYTES} bytes)"
+        ));
+    }
+    let raw = std::mem::take(&mut *buf);
+    match String::from_utf8(raw) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            bytes.zeroize();
+            Err("credential on stdin is not valid UTF-8".into())
+        }
+    }
+}
+
+fn credential_input_error(action: &str, problem: String) -> OutcomeBuilder {
+    OutcomeBuilder::failed(
+        action,
+        AxErrorShape {
+            code: "credential_error".into(),
+            exit: EXIT_ERROR,
+            thing: action.into(),
+            problem,
+            fix: Some(format!(
+                "pipe a valid UTF-8 credential (at most {MAX_CREDENTIAL_STDIN_BYTES} bytes) to `--credential-stdin`"
+            )),
+            actor: Some("agent-runnable".into()),
+            valid: None,
+            detail: None,
+        },
+    )
+}
+
+fn read_credential_lookup(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+) -> std::result::Result<CredentialLookup, String> {
     let inline = if let Some(path) = flag(p, "credential-file") {
         std::fs::read_to_string(path)
             .ok()
             .map(|s| (s, CredentialSource::File))
     } else if has(p, "credential-stdin") {
-        let mut buf = String::new();
-        let _ = stdin.read_to_string(&mut buf);
-        Some((buf, CredentialSource::Stdin))
+        let secret = read_bounded_stdin(stdin)?;
+        Some((secret.as_str().to_string(), CredentialSource::Stdin))
     } else {
         None
     };
-    CredentialLookup {
+    Ok(CredentialLookup {
         inline,
         allow_env_fallback: has(p, "allow-env"),
         env_override: None,
-    }
+    })
 }
 
 fn daemon_error_outcome(
@@ -828,8 +873,13 @@ fn model_for(
     if has(p, "synthetic") || provider == SYNTHETIC_PROVIDER {
         return Ok(Arc::new(SyntheticModel));
     }
-    let lookup = read_credential_lookup(p, stdin);
-    match daemon.build_lane_executor(lane, &lookup) {
+    let mut lookup = read_credential_lookup(p, stdin)
+        .map_err(|problem| Box::new(credential_input_error(&p.command, problem)))?;
+    let built = daemon.build_lane_executor(lane, &lookup);
+    if let Some((ref mut raw, _)) = lookup.inline {
+        raw.zeroize();
+    }
+    match built {
         Ok(exec) => Ok(exec.as_arc()),
         Err(DaemonError::CredentialRequired { provider }) => Err(Box::new(OutcomeBuilder::failed(
             &p.command,
@@ -1037,9 +1087,39 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         };
     }
 
-    // Background mode: validate model/bundle up front, spawn detached `ouro-v2 up --foreground`,
-    // and verify `/v1/health` before returning.
-    if let Err(o) = model_for(p, &daemon, lane, stdin) {
+    // Background mode: read optional stdin credential once (bounded + zeroized), validate
+    // model/bundle up front, spawn detached `ouro-v2 up --foreground`, and verify `/v1/health`
+    // before returning.
+    let uses_synthetic = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    let forwarded_stdin =
+        if !uses_synthetic && flag(p, "credential-file").is_none() && has(p, "credential-stdin") {
+            match read_bounded_stdin(stdin) {
+                Ok(secret) => Some(secret),
+                Err(problem) => {
+                    let o = credential_input_error("up", problem);
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|e| error_line(TOOL_NAME, e))
+                        .unwrap_or_default();
+                    return ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+    let model_check = match &forwarded_stdin {
+        Some(secret) => {
+            let mut cursor = std::io::Cursor::new(secret.as_bytes());
+            model_for(p, &daemon, lane, &mut cursor)
+        }
+        None => model_for(p, &daemon, lane, stdin),
+    };
+    if let Err(o) = model_check {
         let text = o
             .error
             .as_ref()
@@ -1074,29 +1154,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             };
         }
     };
-    let mut bg_args: Vec<String> = vec![
-        "up".into(),
-        "--foreground".into(),
-        "--bundle".into(),
-        root.to_string_lossy().into_owned(),
-        "--lane".into(),
-        lane.as_str().into(),
-    ];
-    if let Some(addr) = flag(p, "addr") {
-        bg_args.push("--addr".into());
-        bg_args.push(addr.into());
-    }
-    if has(p, "synthetic") {
-        bg_args.push("--synthetic".into());
-    }
-    if has(p, "allow-env") {
-        bg_args.push("--allow-env".into());
-    }
-    if let Some(cf) = flag(p, "credential-file") {
-        bg_args.push("--credential-file".into());
-        bg_args.push(cf.into());
-    }
-    let spawned = spawn_detached_daemon(&exe, &bg_args);
+    let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
+    let spawned = spawn_detached_daemon(&exe, &bg_args, forwarded_stdin.as_ref());
+    drop(forwarded_stdin);
     if let Err(e) = spawned {
         let o = OutcomeBuilder::failed(
             "up",
@@ -1195,19 +1255,168 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 }
 
+fn build_background_up_args(
+    p: &Parsed,
+    root: &Path,
+    lane: LaneName,
+    forward_credential_stdin: bool,
+) -> Vec<String> {
+    let mut bg_args: Vec<String> = vec![
+        "up".into(),
+        "--foreground".into(),
+        "--bundle".into(),
+        root.to_string_lossy().into_owned(),
+        "--lane".into(),
+        lane.as_str().into(),
+    ];
+    if let Some(addr) = flag(p, "addr") {
+        bg_args.push("--addr".into());
+        bg_args.push(addr.into());
+    }
+    if has(p, "synthetic") {
+        bg_args.push("--synthetic".into());
+    }
+    if has(p, "allow-env") {
+        bg_args.push("--allow-env".into());
+    }
+    if let Some(cf) = flag(p, "credential-file") {
+        bg_args.push("--credential-file".into());
+        bg_args.push(cf.into());
+    } else if forward_credential_stdin {
+        bg_args.push("--credential-stdin".into());
+    }
+    bg_args
+}
+
+#[cfg(any(windows, test))]
+fn windows_quote_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+                return arg.clone();
+            }
+            let mut out = String::from("\"");
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                if ch == '\\' {
+                    backslashes += 1;
+                } else if ch == '"' {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                } else {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Spawns the background daemon without leaking the caller's stdout/stderr pipes.
+///
+/// When `credential_stdin` is provided, the secret is piped solely over the child's stdin
+/// (never in argv, environment variables, or disk files).
 ///
 /// On Windows, `std::process::Command::spawn()` passes `bInheritHandles = TRUE` to
 /// `CreateProcessW`, which causes a long-lived child process to inherit piped stdout/stderr
 /// handles from callers like `Command::output()` and block EOF indefinitely. Launching via
 /// PowerShell `Start-Process` creates the daemon with `bInheritHandles = FALSE` and exits at once.
-fn spawn_detached_daemon(exe: &Path, args: &[String]) -> std::io::Result<()> {
+/// When a stdin credential must also be piped on Windows, a current-user-ACL-only named pipe
+/// hands the bytes across the `Start-Process` handle-isolation boundary into the child's stdin.
+fn spawn_detached_daemon(
+    exe: &Path,
+    args: &[String],
+    credential_stdin: Option<&Zeroizing<String>>,
+) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         fn ps_quote(s: &str) -> String {
             format!("'{}'", s.replace('\'', "''"))
         }
         let exe_q = ps_quote(&exe.to_string_lossy());
+        if let Some(cred) = credential_stdin {
+            let pipe_name = format!("ouro-v2-cred-{}", random_hex(&OsRng, 16));
+            let arg_str_q = ps_quote(&windows_quote_args(args));
+            let child_script = format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $c = [System.IO.Pipes.NamedPipeClientStream]::new('.', '{pipe_name}', [System.IO.Pipes.PipeDirection]::In); \
+                 $c.Connect(10000); \
+                 $m = [System.IO.MemoryStream]::new(); \
+                 $c.CopyTo($m); $c.Dispose(); \
+                 $b = $m.ToArray(); \
+                 $p = [System.Diagnostics.ProcessStartInfo]::new(); \
+                 $p.FileName = {exe_q}; \
+                 $p.Arguments = {arg_str_q}; \
+                 $p.UseShellExecute = $false; \
+                 $p.CreateNoWindow = $true; \
+                 $p.RedirectStandardInput = $true; \
+                 $proc = [System.Diagnostics.Process]::Start($p); \
+                 $proc.StandardInput.BaseStream.Write($b, 0, $b.Length); \
+                 $proc.StandardInput.BaseStream.Flush(); \
+                 $proc.StandardInput.Close(); \
+                 [Array]::Clear($b, 0, $b.Length)"
+            );
+            let child_q = ps_quote(&child_script);
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $ms = [System.IO.MemoryStream]::new(); \
+                 $in = [Console]::OpenStandardInput(); \
+                 $in.CopyTo($ms); \
+                 $bytes = $ms.ToArray(); \
+                 $ps = [System.IO.Pipes.PipeSecurity]::new(); \
+                 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; \
+                 $rule = [System.IO.Pipes.PipeAccessRule]::new($sid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow); \
+                 $ps.AddAccessRule($rule); \
+                 $server = [System.IO.Pipes.NamedPipeServerStream]::new('{pipe_name}', [System.IO.Pipes.PipeDirection]::Out, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 4096, 65536, $ps); \
+                 $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({child_q})); \
+                 Start-Process -WindowStyle Hidden -FilePath 'powershell' -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc); \
+                 $iar = $server.BeginWaitForConnection($null, $null); \
+                 if (-not $iar.AsyncWaitHandle.WaitOne(10000)) {{ $server.Dispose(); [Array]::Clear($bytes, 0, $bytes.Length); exit 1 }}; \
+                 $server.EndWaitForConnection($iar); \
+                 $server.Write($bytes, 0, $bytes.Length); \
+                 $server.Flush(); \
+                 $server.WaitForPipeDrain(); \
+                 $server.Dispose(); \
+                 [Array]::Clear($bytes, 0, $bytes.Length)"
+            );
+            let mut child = ProcessCommand::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-InputFormat",
+                    "None",
+                    "-Command",
+                    &script,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut child_stdin) = child.stdin.take() {
+                child_stdin.write_all(cred.as_bytes())?;
+                child_stdin.flush()?;
+            }
+            let status = child.wait()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "powershell credential relay exited with {status}"
+                )))
+            };
+        }
         let arg_items: Vec<String> = args
             .iter()
             .map(|a| {
@@ -1238,13 +1447,27 @@ fn spawn_detached_daemon(exe: &Path, args: &[String]) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        ProcessCommand::new(exe)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        if let Some(cred) = credential_stdin {
+            let mut child = ProcessCommand::new(exe)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut child_stdin) = child.stdin.take() {
+                child_stdin.write_all(cred.as_bytes())?;
+                child_stdin.flush()?;
+            }
+            Ok(())
+        } else {
+            ProcessCommand::new(exe)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(())
+        }
     }
 }
 
@@ -1338,11 +1561,23 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
 
     if has(p, "credential-stdin") || flag(p, "credential-file").is_some() {
         let secret = if let Some(path) = flag(p, "credential-file") {
-            std::fs::read_to_string(path).unwrap_or_default()
+            Zeroizing::new(std::fs::read_to_string(path).unwrap_or_default())
         } else {
-            let mut buf = String::new();
-            let _ = stdin.read_to_string(&mut buf);
-            buf
+            match read_bounded_stdin(stdin) {
+                Ok(s) => s,
+                Err(problem) => {
+                    let o = credential_input_error("auth", problem);
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    return ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    };
+                }
+            }
         };
         let secret = secret.trim();
         if secret.is_empty() {
@@ -2677,5 +2912,82 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
         },
         Ok(ExecResult::Outcome { outcome, text }) => render_outcome(&outcome, text, parsed.json),
         Err(u) => usage_output(u, parsed.json),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_stdin_accepts_valid_and_rejects_oversized_or_non_utf8() {
+        let mut ok = Cursor::new(b"test-token\n".to_vec());
+        assert_eq!(
+            read_bounded_stdin(&mut ok).unwrap().as_str(),
+            "test-token\n"
+        );
+
+        let exact = vec![b'a'; MAX_CREDENTIAL_STDIN_BYTES];
+        let mut at_limit = Cursor::new(exact);
+        assert_eq!(
+            read_bounded_stdin(&mut at_limit).unwrap().len(),
+            MAX_CREDENTIAL_STDIN_BYTES
+        );
+
+        let too_big = vec![b'a'; MAX_CREDENTIAL_STDIN_BYTES + 1];
+        let mut over_limit = Cursor::new(too_big);
+        let err = read_bounded_stdin(&mut over_limit).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        let mut bad_utf8 = Cursor::new(vec![0xff, 0xfe]);
+        let err = read_bounded_stdin(&mut bad_utf8).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn build_background_up_args_forwards_credential_stdin_flag_without_secret() {
+        let args: Vec<String> = [
+            "up",
+            "--bundle",
+            "/tmp/a.ouro",
+            "--lane",
+            "inner",
+            "--credential-stdin",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let Ok(parsed) = parse(&args) else {
+            panic!("expected valid up args");
+        };
+        let bg = build_background_up_args(&parsed, Path::new("/tmp/a.ouro"), LaneName::Inner, true);
+        assert!(bg.contains(&"--foreground".to_string()));
+        assert!(bg.contains(&"--credential-stdin".to_string()));
+        assert!(!bg.iter().any(|a| a.contains("secret")));
+
+        let bg_no_fwd =
+            build_background_up_args(&parsed, Path::new("/tmp/a.ouro"), LaneName::Inner, false);
+        assert!(!bg_no_fwd.contains(&"--credential-stdin".to_string()));
+    }
+
+    #[test]
+    fn windows_quote_args_handles_spaces_quotes_and_trailing_backslashes() {
+        let args: Vec<String> = [
+            "up",
+            "--bundle",
+            r"C:\Program Files\Ouro Agent\me.ouro",
+            r#"a"b"#,
+            r"trail\",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let q = windows_quote_args(&args);
+        assert_eq!(
+            q,
+            r#"up --bundle "C:\Program Files\Ouro Agent\me.ouro" "a\"b" trail\"#
+        );
     }
 }

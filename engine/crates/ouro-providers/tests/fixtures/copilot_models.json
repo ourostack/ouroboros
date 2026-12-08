@@ -4,6 +4,7 @@
  {"id":"gpt-5-codex","capabilities":{"limits":{"max_context_window_tokens":400000,"max_output_tokens":128000},"supports":{"tool_calls":true,"reasoning_effort":["low","medium","high"]}},"supported_endpoints":["/responses"]},
  {"id":"claude-sonnet-4.5","capabilities":{"limits":{"max_context_window_tokens":200000,"max_output_tokens":64000},"supports":{"tool_calls":true,"vision":true}},"supported_endpoints":["/chat/completions","/v1/messages"]},
  {"id":"gemini-2.5-pro","capabilities":{"limits":{"max_context_window_tokens":1048576,"max_output_tokens":64000},"supports":{"tool_calls":true,"vision":true}},"supported_endpoints":["/chat/completions"]},
+ {"id":"gemini-4-neon","capabilities":{"limits":{"max_context_window_tokens":1048576,"max_output_tokens":65536},"supports":{"tool_calls":true,"vision":true,"reasoning_effort":["low","medium","high","xhigh"]}},"supported_endpoints":["/chat/completions"]},
  {"id":"grok-code-fast-1","capabilities":{"limits":{"max_context_window_tokens":256000,"max_output_tokens":10000},"supports":{"tool_calls":true,"vision":false}},"supported_endpoints":["/chat/completions"]},
  {"id":"mai-code-2","capabilities":{"limits":{"max_context_window_tokens":131072},"supports":{"tool_calls":true}}},
  {"id":"auto","capabilities":{"supports":{"tool_calls":true}},"supported_endpoints":["/chat/completions"]}

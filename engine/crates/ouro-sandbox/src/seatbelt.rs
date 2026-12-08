@@ -43,7 +43,7 @@ pub fn profile(
            (global-name \"com.apple.diagnosticd\")\n\
            (global-name \"com.apple.trustd.agent\"))\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n\
-         (allow file-read* file-write-data file-ioctl (literal \"/dev/tty\"))\n",
+         (deny file-ioctl (literal \"/dev/tty\"))\n",
     );
     let mut read = system.to_vec();
     read.extend(resolved.read.iter().cloned());

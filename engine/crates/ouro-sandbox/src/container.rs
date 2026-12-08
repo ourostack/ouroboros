@@ -51,7 +51,7 @@ pub fn args(
         "--pids-limit",
         "512",
         "--tmpfs",
-        "/tmp:rw,nosuid,size=64m",
+        "/tmp:rw,noexec,nodev,nosuid,size=64m",
     ]
     .iter()
     .map(|s| s.to_string())

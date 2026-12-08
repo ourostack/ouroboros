@@ -709,3 +709,112 @@ fn version_flag_reports_version_in_text_and_json_without_bundle() {
     assert_eq!(v["data"]["tool"], "ouro-v2");
     assert_eq!(v["data"]["version"], cli_version());
 }
+
+#[test]
+fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = format!("bg-cred-{}", std::process::id());
+    let root = dir.path().join(format!("{agent}.ouro"));
+    write(&root, ".gitignore", "state/\n");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": agent,
+            "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "inner": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(
+        &root,
+        "psyche/SOUL.md",
+        "Keep credentials off argv and env.",
+    );
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+
+    struct DownGuard {
+        exe: &'static str,
+        bundle: String,
+    }
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(self.exe)
+                .args(["down", "--bundle", &self.bundle, "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _guard = DownGuard {
+        exe,
+        bundle: b.to_string(),
+    };
+
+    // 1. Without --credential-stdin (and without --allow-env), startup is refused cleanly.
+    let no_cred = Command::new(exe)
+        .args(["up", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!no_cred.status.success());
+    let no_cred_json: Value = serde_json::from_slice(&no_cred.stdout).unwrap();
+    assert_eq!(no_cred_json["error"]["code"], "credential_required");
+
+    // 2. Oversized --credential-stdin (> 64 KiB) is refused cleanly before spawning.
+    let oversized = call_with(
+        &["up", "--bundle", b, "--credential-stdin", "--json"],
+        &"x".repeat(64 * 1024 + 1),
+    );
+    assert_eq!(oversized.exit, EXIT_REFUSED);
+    assert_eq!(json_of(&oversized)["error"]["code"], "credential_error");
+
+    // 3. Background `up --credential-stdin` pipes the credential over child stdin so the detached
+    //    `--foreground` daemon boots and passes `/v1/health`.
+    let mut child = Command::new(exe)
+        .args(["up", "--bundle", b, "--credential-stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"gho_test_background_stdin_token\n")
+        .unwrap();
+    let up = child.wait_with_output().unwrap();
+    assert!(
+        up.status.success(),
+        "background up --credential-stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_json: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["data"]["already_running"], false);
+
+    // 4. Confirm the background daemon is live and responds to status, then shut it down.
+    let status = Command::new(exe)
+        .args(["status", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let st_json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st_json["data"]["daemon_running"], true);
+
+    let down = Command::new(exe)
+        .args(["down", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(down.status.success());
+    let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(down_json["data"]["was_running"], true);
+}

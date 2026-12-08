@@ -518,5 +518,14 @@ mod tests {
             static_lookup("gpt-5-codex").endpoint,
             Some(EndpointFamily::Responses)
         );
+        let neon = static_lookup("gemini-4-neon");
+        assert_eq!(neon.prefix, "gemini-4-neon");
+        assert_eq!(neon.context_window, 1_048_576);
+        assert_eq!(neon.max_output_tokens, 65_536);
+        assert!(neon.vision);
+        assert!(neon.reasoning_effort);
+        assert!(neon.tool_calling);
+        assert_eq!(neon.endpoint, Some(EndpointFamily::ChatCompletions));
+        assert_eq!(static_lookup("gemini-4-argon").prefix, "gemini-4");
     }
 }
