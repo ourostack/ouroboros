@@ -1,0 +1,189 @@
+# Ouroboros v1 to v2 Cutover Runbook
+
+This runbook covers migrating an existing Ouroboros v1 (TypeScript) `.ouro` agent bundle, senses, and product verticals onto the Ouroboros v2 Rust engine (`ouro-v2`) with zero data loss and clean rollback.
+
+Authoritative architecture reference: [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../rfc/0001-ouroboros-v2-rust-engine.md).
+
+## Actor Labels
+
+Every step below names who runs it, consistent with Ouroboros's repair-actor contract:
+
+- **`agent-runnable`**: The agent or operator script runs this step directly.
+- **`human-required`**: Only the person may perform this step (phone MFA/passkey, irreversible external cutover, DNS/MX, live-spend promotion, or macOS Accessibility TCC approval).
+
+---
+
+## Phase 1: Pre-Flight Readiness & Safety Checks
+
+Before touching `state/ouro.db` or switching daemons:
+
+1. **Stop the v1 daemon for the target bundle (`agent-runnable`).**
+   Ensure no v1 process holds any `arc/**/.mutation` lock directory. `ouro-v2 migrate-arc` refuses to import (`V1LockHeld`) while any `.mutation` lock exists, so v1 and v2 never write the same bundle concurrently.
+2. **Verify `.gitignore` excludes `state/` (`agent-runnable`).**
+   Live SQLite WAL files (`state/ouro.db`, `-wal`, `-shm`) are machine-local and MUST never be git-synced. Confirm `<bundle>/.gitignore` ignores `state/` and keeps `arc/` tracked.
+3. **Inspect the v1 bundle without mutating it (`agent-runnable`).**
+   ```bash
+   ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
+   ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+   ```
+   Review every reported finding (`exit 0` = clean, `exit 3` = findings with explicit actor and repair). Note any legacy `humanFacing` / `agentFacing` aliases (still read-only compatible in v2; canonical v2 keys are `outward` and `inner`), any embedded SMTP listener config, and any enabled product verticals (`sanctuary`, `rsvp`, `trips`, `commerce`).
+4. **Snapshot a pre-cutover bundle backup (`agent-runnable`).**
+   Commit or tag the clean bundle git tree (if `sync.enabled` is true) and verify `git status` is clean before importing.
+
+---
+
+## Phase 2: `.ouro` Bundle v1 -> v2 SQLite WAL Import (`ouro-v2 migrate-arc`)
+
+Run the idempotent v1 `arc/` importer:
+
+```bash
+ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json
+```
+
+### What `ouro-v2 migrate-arc` Does
+
+- Walks `<bundle>/arc/` recursively inside one SQLite WAL transaction per kind (`state/ouro.db`, `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`).
+- Maps every v1 nested directory into its v2 SQLite table:
+
+| v1 path under `<bundle>` | v2 destination in `state/ouro.db` |
+|---|---|
+| `arc/obligations/<id>.json` and `arc/obligations/inner/<id>.json` | `obligations` table (`lane` = `outward` or `inner`) |
+| `arc/cares/<id>.json`, `arc/intentions/<id>.json` | `cares`, `intentions` tables |
+| `arc/episodes/<id>.json` | `episodes` table |
+| `arc/packets/<id>.json` | `packets` table (`state/packets/<id>/` left untouched) |
+| `arc/evolution/cases/<id>.json`, `arc/evolution/traces/<case-id>.jsonl` | `evolution_cases`, `evolution_trace_lines` tables |
+| `arc/flight-recorder/events/*.jsonl`, `habit-receipts/*.json`, `context-loss-sentinel/` | `flight_events`, `habit_receipts`, `context_loss_sentinel` (`latest.json` regenerated) |
+| `arc/claims/`, `arc/awaiting/habits/`, `arc/history/`, `arc/friends/state/`, `arc/tasks/`, or other dirs | Generic `arc_records(kind, path, id, body, generation)` table; unknown kinds reported in receipt |
+| `state/presence/self.json` | `presence` table |
+
+- **Strict fail-loud parsing:** Any corrupt or malformed v1 file is copied to `state/quarantine/arc/<original-relative-path>` and reported in `ouro-v2 doctor` — never silently dropped.
+- **Idempotency:** Each imported row records `generation = 1`, its source path, and SHA-256. Re-running `ouro-v2 migrate-arc` inserts `0` new rows and writes an identical receipt in `bundle-meta.json` and `state/ouro.db`.
+- **Original files preserved:** v2 never deletes v1 `arc/` files automatically. They stay on disk until an operator explicitly runs cleanup after full verification.
+- **Git sync after cutover:** `ouro-arc` exports deterministic, byte-stable JSON snapshots (plus `arc/SUMMARY.md`) back into `arc/` for git sync while keeping `state/ouro.db` git-ignored.
+
+### Verification (`agent-runnable`)
+
+```bash
+ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json   # second run: inserted counts must all be 0
+ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+```
+
+Inspect `quarantined` and `unknown_kinds` in the import receipt and resolve any quarantined file before continuing.
+
+---
+
+## Phase 3: Enabling Native v2 Senses (`sense-ahp`, `sense-teams`, `sense-mail`)
+
+All v2 senses run out-of-process over Sense Protocol v1 (authenticated Unix domain socket / Windows named pipe / stdio) with host-owned trust ceilings. No sense plugin reads environment variables for configuration — every secret passes via `--token-file` or vault-backed files.
+
+### 3.1 Native AHP 1.0.0 Sense (`sense-ahp`)
+
+`sense-ahp` connects directly to AHP 1.0.0 clients (such as the GitHub Copilot desktop app) over a loopback WebSocket (`ws://127.0.0.1:<port>`):
+
+```bash
+sense-ahp \
+  --sense-socket ~/.ouro-cli/sockets/<agent>-sense.sock \
+  --token-file ~/.ouro-cli/tokens/<agent>-ahp.token \
+  --listen 127.0.0.1:<port> \
+  --working-dir ~/AgentBundles/<agent>.ouro
+```
+
+Key protocol invariants:
+- Non-loopback binds without TLS are refused (`NonLoopbackWithoutTls`).
+- Inbound prompts arrive via `dispatchAction` (`chat/turnStarted`, `chat/pendingMessageSet`) — AHP 1.0.0 has no `chat/message` method.
+- Cross-session peer envelopes in `_meta["copilot.modelText"]` are stripped to clean prompt text, validated via `ouro-friends`, and capped at the host's AHP transport ceiling.
+- Outbound peer/session actions (`create_session`, `list_sessions`, `get_sessions_status`, `send_session_message`) run through tools advertised by the connected app in `activeClient.tools`.
+- Streaming replies emit `chat/responsePart`, `chat/delta`, and `chat/turnComplete`; digest-bound approvals surface via `chat/inputRequested`.
+
+### 3.2 Thin Teams Sense (`sense-teams`)
+
+`sense-teams` runs on `ouro-chat-sense` and shares unified turn continuity with `sense-ahp` and every other sense through `ouro-sense-host`:
+
+```bash
+sense-teams \
+  --sense-socket ~/.ouro-cli/sockets/<agent>-sense.sock \
+  --token-file ~/.ouro-cli/tokens/<agent>-teams.token \
+  --listen 127.0.0.1:<port> \
+  --app-id <bot-app-id> \
+  --app-secret-file <vault-rendered-secret-file> \
+  --staging-dir ~/AgentBundles/<agent>.ouro/state/senses/teams-staging \
+  --allowed-tenant <tenant-id>
+```
+
+Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
+
+### 3.3 Hosted Mail Sense (`sense-mail`) & Retiring Embedded SMTP
+
+Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP listener (`AUTH` and `STARTTLS` disabled).
+
+1. **Check for embedded SMTP config (`agent-runnable`):** `ouro-v2 doctor` rejects any bundle still enabling the embedded SMTP listener with explicit remediation guidance.
+2. **Provision hosted mailbox (`agent-runnable`):** Ensure `workSubstrate.mode: "hosted"`, `workSubstrate.mailControl.url`, and its bearer token are present in vault `runtime/config`, then provision `<agent>@ouro.bot` via `ouro account ensure --agent <agent>` (or `ouro connect mail --agent <agent>`).
+3. **Verify `RSA_PKCS1_OAEP_PADDING` compatibility (`agent-runnable`):** Confirm hosted `ouro-work-substrate` (`apps/mail-ingress` / `mail-control`) and `sense-mail` both enforce explicit `RSA_PKCS1_OAEP_PADDING` (SHA-256) and fail-closed auth-failure quarantine ordering before any content parsing.
+4. **Human-confirmed production gates (`human-required`):** DNS/MX changes, SPF/DKIM/DMARC records, and enabling autonomous native-agent outbound sending (`mailroom.autonomousSendPolicy`) remain explicitly human-confirmed.
+
+---
+
+## Phase 4: Migrating Product Verticals to Extracted Agent Plugins 1.0
+
+Core `engine/` contains zero Sanctuary/Butler, RSVP, Trips, Commerce/Stripe, or Hackamore code. Every bundle that uses a vertical installs and pins its standalone Agent Plugins 1.0 package from [`plugins/marketplace.json`](../../plugins/marketplace.json) into `plugins.lock.json` (`commit` = 40-char lowercase hex SHA, `sha256` = 64-char `ouro-plugin-tree/1` digest). Unpinned branch refs (`main`, `master`, `HEAD`, `latest`) are rejected.
+
+| Vertical | Plugin package | Preserved bundle paths | Detailed migration guide |
+|---|---|---|---|
+| Ouroboros Agent Persona Bridge | `plugins/ouroboros-agent/` | `<bundle>/` (exposed to Copilot CLI, Claude Code, Codex, ACP via `ouro-v2 mcp-serve` / `acp-serve`) | [`plugins/ouroboros-agent/README.md`](../../plugins/ouroboros-agent/README.md) |
+| Sanctuary / Butler (Unraid/NAS) | `plugins/sanctuary-butler/` | `house/house.json`, `tool-profiles.json`, `state/policy/steward.json`, `state/house-sweep/`, `habits/sanctuary-health.md`, `awaiting/house-care-sweep.md` | [`plugins/sanctuary-butler/MIGRATION.md`](../../plugins/sanctuary-butler/MIGRATION.md) |
+| Event RSVP | `plugins/rsvp/` | `rsvp/config.json`, `state/rsvp/`, `state/senses/bluebubbles/outbound/` | [`plugins/rsvp/MIGRATION.md`](../../plugins/rsvp/MIGRATION.md) |
+| Encrypted Trip Ledger | `plugins/trips/` | `trips/ledger.json`, `trips/records/<tripId>.json` (import existing v1 private key into vault; never overwrite before verifying decryption!) | [`plugins/trips/MIGRATION.md`](../../plugins/trips/MIGRATION.md) |
+| Commerce / Stripe / Flights | `plugins/commerce/` | `state/commerce/checkouts/`, `state/commerce/access-log.jsonl` (enforces Ouro Actions `consequential` & `person-only` consent classes) | [`plugins/commerce/MIGRATION.md`](../../plugins/commerce/MIGRATION.md) |
+| Optional macOS Computer Use | `plugins/hackamore-bridge/` | Optional macOS-only (`darwin`), pinned upstream `ourostack/hackamore` `v0.1.435` (`0913335df87920bf8a6e1945135a81a97398c42a`) | [`plugins/hackamore-bridge/MIGRATION.md`](../../plugins/hackamore-bridge/MIGRATION.md) |
+
+> **Loader alignment note for `hackamore`:** `plugins/hackamore-bridge/plugin.json` conforms strictly to Agent Plugins 1.0.0 (`extensions["bot.ouro.plugin"].contract = "computer-use/1"`). Align `engine/crates/ouro-tools/src/plugins.rs` to read `extensions["bot.ouro.plugin"].contract` in addition to legacy top-level `ouro.contract` before activating `ouro_tools::hackamore::resolve()` on strict 1.0.0 manifests.
+
+---
+
+## Phase 5: Retiring Shepherd's Haiku Relay (`peer.mjs`)
+
+In v1, `ourostack/shepherd`'s `src/peer.mjs` maintained a synthetic app session named `"Ouroboros"` running `claude-haiku-4.5` purely to relay `send_session_message` tool calls into other Copilot app sessions, alongside 10-second polling (`#2100`).
+
+### Hard Gate Before Retirement
+
+**Do NOT delete `peer.mjs` bindings or disable Shepherd app-session fallback until ALL five live end-to-end `sense-ahp` checks pass against the real desktop app** (loopback/mock tests alone do not retire it):
+
+1. **Prompt in:** Real prompt enters `sense-ahp` via `dispatchAction` (`chat/turnStarted` and `chat/pendingMessageSet`) and produces one idempotent `sense.inbound` frame.
+2. **Peer envelope:** Cross-session message arrives with `_meta["copilot.modelText"]`, is stripped to clean text, validated through `ouro-friends`, and capped at the AHP transport ceiling.
+3. **Streamed reply:** Unified `ouro-sense-host` turn streams `chat/responsePart`, `chat/delta`, and `chat/turnComplete` cleanly without stranding mid-reply.
+4. **Outbound peer/session action:** `sense-ahp` invokes an advertised tool from `activeClient.tools` (`send_session_message`, `create_session`, `get_sessions_status`, or `list_sessions`) and receives a verified result (or typed `unsupported_by_peer` when absent).
+5. **Reconnect recovery:** Disconnecting and reconnecting the AHP WebSocket resumes cleanly with fresh session snapshots and zero duplicate turn execution.
+
+### Post-Gate Retirement Steps
+
+1. Disable `senses.app-sessions` and `senses.shepherd` polling/relay entries in `agent.json` (`agent-runnable`).
+2. Confirm `sense-ahp` is running and listed healthy in `ouro-v2 status --json` (`agent-runnable`).
+3. Archive the old `"Ouroboros"` Haiku relay session (`peer.mjs` `IDENTITY_NAME = 'Ouroboros'`, `IDENTITY_MODEL = 'claude-haiku-4.5'`) so no further Haiku relay turns or 10-second REST polling calls occur (`agent-runnable`).
+4. Keep `ourostack/shepherd` installed solely as an external ops helper for `ourostack/housesitter` where needed — Ouroboros no longer calls `shepherd` for peer messaging.
+
+---
+
+## Phase 6: Cutover Verification & Rollback Checklist
+
+Run every item in order and record the command output before marking a bundle cut over to v2:
+
+| # | Check | Command / Verification | Expected Signal | Actor |
+|---|---|---|---|---|
+| 1 | Plugin catalog & contracts valid | `node scripts/validate-v2-plugins.mjs && node scripts/validate-v2-plugins.mjs --self-test` | Exit `0`, all 6 plugins + SHA-256 tree digests pass | `agent-runnable` |
+| 2 | Bundle inspection & doctor clean | `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json` | Exit `0` (zero unresolved findings, zero quarantined files, `state/` git-ignored) | `agent-runnable` |
+| 3 | Idempotent SQLite WAL migration | Run `ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json` twice | Run 2 reports `0` inserted across every table; `state/ouro.db` in WAL mode | `agent-runnable` |
+| 4 | Offline deterministic turn & approval | `ouro-v2 run-turn --bundle <path> --synthetic --message "status check" --json` | Exit `0`, valid JSON envelope, zero env vars read | `agent-runnable` |
+| 5 | MCP & ACP serving smoke check | Start `ouro-v2 mcp-serve --bundle <path> --synthetic` and `ouro-v2 acp-serve --bundle <path> --synthetic` | MCP `initialize` + `tools/list` returns all 4 tools + `ui://ouro/status`; ACP handshake succeeds | `agent-runnable` |
+| 6 | Native senses healthy | Verify `sense-ahp`, `sense-teams`, and hosted `sense-mail` (`ouro-work-substrate`, zero cleartext SMTP) | All enabled senses report `running`, shared continuity verified across AHP + Teams | `agent-runnable` |
+| 7 | Extracted vertical proofs | Run each enabled plugin's migration verification (`sanctuary-butler`, `rsvp`, `trips`, `commerce`, optional `hackamore`) | Existing v1 bundle data readable; `person-only` refusals return `code: "person-only"`; `consequential` calls pause for approval | `agent-runnable` + `human-required` (for live approvals) |
+| 8 | Live AHP gate before Shepherd retirement | Confirm all 5 live AHP end-to-end checks in Phase 5 against real desktop app | All 5 pass; Haiku relay (`peer.mjs`) archived; zero polling storm | `human-required` (observe real app) + `agent-runnable` |
+| 9 | Rollback dry-run (before cleanup) | Switch `bundle-meta.json` marker back to v1 and move `state/ouro.db` aside on a staging copy | v1 reads untouched `arc/` files losslessly | `agent-runnable` |
+| 10 | Post-soak v1 cleanup (optional) | Run `ouro migrate cleanup` only after soak period completes cleanly | Old v1 `arc/` copies removed after deterministic v2 snapshots verified | `human-required` |
+
+### Fast Rollback Procedure (Anytime Before Step 10)
+
+1. Stop `ouro-v2` daemon and v2 sense processes (`agent-runnable`).
+2. Restore the `bundle-meta.json` engine marker to v1 and remove (or archive outside the bundle) `state/ouro.db`, `state/ouro.db-wal`, and `state/ouro.db-shm` (`agent-runnable`).
+3. Note any records created exclusively on v2 from the deterministic JSON snapshots under `arc/` if manual re-import is desired (`agent-runnable`).
+4. Start the v1 daemon (`ouro up`) and verify `ouro status --json` (`agent-runnable`). Because v2 never modifies or deletes original v1 `arc/`, `rsvp/`, `trips/`, `house/`, or `state/commerce/` files before cleanup, rollback is lossless.

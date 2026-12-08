@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "name": "ouroboros-v2-plugins",
+  "owner": {
+    "name": "ourostack",
+    "url": "https://github.com/ourostack/ouroboros"
+  },
+  "description": "Pinned Agent Plugins 1.0 catalog for Ouroboros v2 first-party bridges and standalone extracted product verticals. Unpinned mutable branch references are forbidden.",
+  "pinPolicy": {
+    "treeDigestFormat": "ouro-plugin-tree/1",
+    "mutableRefsForbidden": [
+      "main",
+      "master",
+      "HEAD",
+      "latest",
+      "next",
+      "canary"
+    ],
+    "lockfileFormat": {
+      "file": "plugins.lock.json",
+      "version": 1,
+      "requiredEntryFields": [
+        "source",
+        "commit",
+        "sha256"
+      ],
+      "commitPattern": "^[0-9a-f]{40}$",
+      "sha256Pattern": "^[0-9a-f]{64}$"
+    },
+    "note": "In-repo plugins are verified live by their deterministic ouro-plugin-tree/1 SHA-256 tree digest. When installing from a remote git source into an agent's plugins.lock.json, pin both the exact 40-character commit SHA of the merged commit and the matching 64-character sha256 tree digest."
+  },
+  "plugins": [
+    {
+      "name": "ouroboros-agent",
+      "version": "2.0.0-alpha.1",
+      "category": "agent-bridge",
+      "deliveryState": "executable-with-bundle-flag",
+      "source": "./ouroboros-agent",
+      "repository": "https://github.com/ourostack/ouroboros",
+      "contract": "ouroboros-agent/1",
+      "optional": false,
+      "description": "Consult or delegate work to an Ouroboros v2 agent persona from Copilot CLI, Claude Code, Codex, or ACP clients over MCP 2025-11-25.",
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "d7b8b1cf856ccfd175c42e0baba4300e5a2ec394327156518ed8df91914289f2",
+        "fileCount": 7
+      }
+    },
+    {
+      "name": "sanctuary-butler",
+      "version": "1.0.0-alpha.1",
+      "category": "extracted-vertical",
+      "deliveryState": "contract-and-migration-package",
+      "source": "./sanctuary-butler",
+      "repository": "https://github.com/ourostack/ouroboros",
+      "contract": "sanctuary-butler/1",
+      "optional": true,
+      "description": "Standalone Agent Plugins 1.0 contract, capability profiles, and migration guide for Unraid/NAS authority and Butler household deployments, extracted from Ouroboros core.",
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "9a3ffbd79e4798892018081c7b48f435d70fd429ebb201640af95e142de56747",
+        "fileCount": 7
+      }
+    },
+    {
+      "name": "rsvp",
+      "version": "1.0.0-alpha.1",
+      "category": "extracted-vertical",
+      "deliveryState": "contract-and-migration-package",
+      "source": "./rsvp",
+      "repository": "https://github.com/ourostack/ouroboros",
+      "contract": "rsvp/1",
+      "optional": true,
+      "description": "Standalone Agent Plugins 1.0 contract, triage skill, and migration guide for event RSVP snapshot querying, shadow refresh, and cutover-safe updates, extracted from Ouroboros core.",
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "cd2e6d96536c55b1337187ff6464826208a0d2f72ae62ae7cdf12eee2313f02b",
+        "fileCount": 6
+      }
+    },
+    {
+      "name": "trips",
+      "version": "1.0.0-alpha.1",
+      "category": "extracted-vertical",
+      "deliveryState": "contract-and-migration-package",
+      "source": "./trips",
+      "repository": "https://github.com/ourostack/ouroboros",
+      "contract": "trips/1",
+      "optional": true,
+      "description": "Standalone Agent Plugins 1.0 contract, travel-ledger skill, and migration guide for encrypted trip records aligned with ouro-work-substrate trip-control, extracted from Ouroboros core.",
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "872dc5ae4eed822784c6acafcf612b31c8d359023c3bec924c184a061567254b",
+        "fileCount": 6
+      }
+    },
+    {
+      "name": "commerce",
+      "version": "1.0.0-alpha.1",
+      "category": "extracted-vertical",
+      "deliveryState": "contract-and-migration-package",
+      "source": "./commerce",
+      "repository": "https://github.com/ourostack/ouroboros",
+      "contract": "commerce/1",
+      "optional": true,
+      "description": "Standalone Agent Plugins 1.0 contract, mandate skill, and migration guide for digest-bound purchase mandates, Stripe Issuing virtual cards, and travel bookings with Ouro Actions consequential and person-only consent classes.",
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "72359a906f95269924ac7abbd027b6dfe5e556ae940b6e3af5bab001c1db899c",
+        "fileCount": 6
+      }
+    },
+    {
+      "name": "hackamore",
+      "version": "1.0.0-alpha.1",
+      "category": "optional-bridge",
+      "deliveryState": "contract-and-migration-package",
+      "source": "./hackamore-bridge",
+      "repository": "https://github.com/ourostack/hackamore",
+      "contract": "computer-use/1",
+      "optional": true,
+      "platforms": [
+        "darwin"
+      ],
+      "description": "Optional Agent Plugins 1.0 manifest, tool contract, and skill wrapping ourostack/hackamore macOS accessibility-tree computer use with idle gates, protected-app refusals, and consequential confirmation.",
+      "upstreamPin": {
+        "repository": "https://github.com/ourostack/hackamore",
+        "tag": "v0.1.435",
+        "commit": "0913335df87920bf8a6e1945135a81a97398c42a"
+      },
+      "integrity": {
+        "treeDigestFormat": "ouro-plugin-tree/1",
+        "sha256": "4c322a0b6e5e852f2f596f9443c2a5cf866091c4bc58a01b5e0283dc1a4d1bcb",
+        "fileCount": 6
+      }
+    }
+  ]
+}

@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "plugin": "sanctuary-butler",
+  "contract": "sanctuary-butler/1",
+  "deploymentInvariants": {
+    "tokenlessTelegramGateway": true,
+    "rootAuthorityOutOfProcess": true,
+    "schedulerAttestation": {
+      "habit": "sanctuary-health",
+      "requiredScheduler": "supercronic",
+      "zeroPaidWorkOnSweepTrigger": true
+    },
+    "scheduledLoops": [
+      {
+        "id": "sanctuary-health",
+        "kind": "habit",
+        "description": "Attested periodic NAS health sweep that files structured sanctuary-health events without running paid model turns on trigger."
+      },
+      {
+        "id": "sanctuary-usenet",
+        "kind": "event-source",
+        "description": "Protective spend-guard event stream that pauses Usenet downloads automatically and wakes the Butler once credentials are ready."
+      },
+      {
+        "id": "house-care-sweep",
+        "kind": "daily-await",
+        "description": "Daily house-care sweep sending at most one deduplicated owner digest per UTC day with 7-day per-finding fingerprint suppression."
+      }
+    ],
+    "bundlePathsPreserved": [
+      "house/house.json",
+      "tool-profiles.json",
+      "state/policy/steward.json",
+      "state/house-sweep/",
+      "habits/sanctuary-health.md",
+      "awaiting/house-care-sweep.md"
+    ]
+  },
+  "profiles": {
+    "sanctuary-owner": {
+      "requiredTrust": "family",
+      "initiativePolicy": "proactive",
+      "contextScopes": [
+        "household.status",
+        "household.policy",
+        "household.private"
+      ],
+      "effectScopes": [
+        "telegram.proactive",
+        "telegram.request_return",
+        "telegram.owner_event"
+      ],
+      "allowedTools": [
+        "sanctuary_unraid_inspect",
+        "sanctuary_container_logs",
+        "sanctuary_media_inspect",
+        "sanctuary_download_queue_status",
+        "sanctuary_house_sweep",
+        "sanctuary_house_digest_send",
+        "sanctuary_steward_policy",
+        "sanctuary_download_queue_resume",
+        "sanctuary_restart_container",
+        "sanctuary_host_execute"
+      ],
+      "allowedUnraidScopes": [
+        "containers",
+        "storage",
+        "disks",
+        "notifications",
+        "system",
+        "services",
+        "install_state"
+      ],
+      "allowedMediaModes": [
+        "catalog_search",
+        "optimization"
+      ]
+    },
+    "sanctuary-household": {
+      "requiredTrust": "friend",
+      "initiativePolicy": "responsive",
+      "contextScopes": [
+        "household.status",
+        "own_requests"
+      ],
+      "effectScopes": [
+        "telegram.request_return"
+      ],
+      "allowedTools": [
+        "sanctuary_unraid_inspect",
+        "sanctuary_media_inspect"
+      ],
+      "allowedUnraidScopes": [
+        "containers",
+        "storage",
+        "disks",
+        "system",
+        "services"
+      ],
+      "allowedMediaModes": [
+        "catalog_search"
+      ]
+    },
+    "sanctuary-event": {
+      "requiredTrust": "system",
+      "initiativePolicy": "event-driven",
+      "contextScopes": [
+        "household.status",
+        "household.policy"
+      ],
+      "effectScopes": [
+        "telegram.owner_event"
+      ],
+      "allowedTools": [
+        "sanctuary_unraid_inspect",
+        "sanctuary_container_logs",
+        "sanctuary_media_inspect",
+        "sanctuary_download_queue_status",
+        "sanctuary_steward_policy",
+        "sanctuary_restart_container"
+      ],
+      "allowedUnraidScopes": [
+        "containers",
+        "storage",
+        "disks",
+        "notifications",
+        "system",
+        "services"
+      ],
+      "allowedMediaModes": [
+        "catalog_search",
+        "optimization"
+      ]
+    },
+    "sanctuary-agent-peer": {
+      "requiredTrust": "family",
+      "initiativePolicy": "delegated-a2a",
+      "contextScopes": [
+        "household.status",
+        "household.policy",
+        "household.private"
+      ],
+      "effectScopes": [
+        "telegram.proactive",
+        "telegram.request_return",
+        "telegram.owner_event"
+      ],
+      "allowedTools": [
+        "sanctuary_unraid_inspect",
+        "sanctuary_container_logs",
+        "sanctuary_media_inspect",
+        "sanctuary_download_queue_status",
+        "sanctuary_house_sweep",
+        "sanctuary_house_digest_send",
+        "sanctuary_steward_policy",
+        "sanctuary_download_queue_resume"
+      ],
+      "forbiddenTools": [
+        "sanctuary_host_execute",
+        "sanctuary_restart_container"
+      ],
+      "allowedUnraidScopes": [
+        "containers",
+        "storage",
+        "disks",
+        "notifications",
+        "system",
+        "services",
+        "install_state"
+      ],
+      "allowedMediaModes": [
+        "catalog_search",
+        "optimization"
+      ]
+    }
+  }
+}

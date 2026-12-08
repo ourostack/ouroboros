@@ -1,0 +1,35 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "trips",
+  "version": "1.0.0-alpha.1",
+  "description": "Standalone Agent Plugins 1.0 contract, travel-ledger skill, and migration guide for encrypted trip records aligned with ouro-work-substrate trip-control, extracted from Ouroboros core.",
+  "author": {
+    "name": "ourostack",
+    "url": "https://github.com/ourostack/ouroboros"
+  },
+  "homepage": "https://ouroboros.bot/",
+  "repository": "https://github.com/ourostack/ouroboros",
+  "license": "MIT",
+  "keywords": [
+    "ouroboros",
+    "trips",
+    "travel",
+    "ledger",
+    "trip-control",
+    "mcp"
+  ],
+  "extensions": {
+    "bot.ouro.plugin": {
+      "schemaVersion": 1,
+      "kind": "extracted-vertical",
+      "contract": "trips/1",
+      "toolContract": "./contracts/mcp-tools.json",
+      "migrationGuide": "./MIGRATION.md",
+      "upstreamContractRepo": "https://github.com/ourostack/ouro-work-substrate",
+      "extractedFromV1": [
+        "src/trips/",
+        "src/repertoire/tools-trip.ts"
+      ]
+    }
+  }
+}

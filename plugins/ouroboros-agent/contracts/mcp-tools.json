@@ -1,0 +1,299 @@
+{
+  "schemaVersion": 1,
+  "plugin": "ouroboros-agent",
+  "contract": "ouroboros-agent/1",
+  "protocolVersion": "2025-11-25",
+  "deliveryState": "executable-with-bundle-flag",
+  "runtimeNotes": {
+    "cliInvocation": "mcp.json targets the canonical `ouro-v2 mcp-serve --agent <name>` CLI shape. In current Milestone 2/3 `ouro-cli`, pass `--bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification) until named `--agent` resolution lands in `engine/crates/ouro-cli`.",
+    "acpAlternative": "ACP clients can invoke `ouro-v2 acp-serve --bundle ~/AgentBundles/<name>.ouro` for native ACP session turns and approval handling.",
+    "currentLimitations": [
+      "ouro_search currently returns an empty structured placeholder until diary/journal indexing is exposed over MCP.",
+      "ouro_delegate executes synchronously in an isolated delegate-N session until async background orchestration lands in ouro-daemon."
+    ]
+  },
+  "appViews": [
+    {
+      "uri": "ui://ouro/status",
+      "title": "Ouroboros status",
+      "tool": "ouro_status",
+      "csp": {
+        "connectDomains": [],
+        "resourceDomains": []
+      }
+    }
+  ],
+  "tools": [
+    {
+      "id": "ouro_send_message",
+      "name": "ouro_send_message",
+      "label": "Talk to the Ouroboros agent",
+      "description": "Send a message to the configured Ouroboros agent persona and receive its reply for this turn.",
+      "agent": "Consult the Ouroboros agent persona with its durable memory, psyche, and continuity state; pass a stable session id to continue the same thread.",
+      "consent": "write",
+      "when": "Pick this to ask the Ouroboros persona a question, check preferences or prior commitments, or continue an existing consultation thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The prompt or question for the Ouroboros agent."
+          },
+          "session": {
+            "type": "string",
+            "description": "Optional conversation identifier to continue; defaults to the shared MCP session."
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "approval": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "text"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "bundle-not-ready",
+          "means": "The target .ouro bundle is missing, locked, or failed readiness checks.",
+          "fix": "Run `ouro-v2 doctor --bundle <path> --json` and fix the reported findings before retrying."
+        },
+        {
+          "code": "credential-required",
+          "means": "The configured provider lane has no unlocked credential available to mcp-serve.",
+          "fix": "Supply `--credential-file <path>` (or unlock the agent vault) and reconnect the MCP server."
+        },
+        {
+          "code": "turn-failed",
+          "means": "The turn failed inside the agent runtime; the error text reports the cause.",
+          "fix": "Call `ouro_status` to check agent health before retrying once."
+        }
+      ]
+    },
+    {
+      "id": "ouro_status",
+      "name": "ouro_status",
+      "label": "Check Ouroboros agent status",
+      "description": "Return the Ouroboros agent's readiness, active continuity summary, and health metadata.",
+      "agent": "Inspect whether the Ouroboros agent is ready and what its arc store holds. Read-only.",
+      "consent": "read",
+      "when": "Pick this first before consulting or delegating, or after a turn failure, to confirm the agent bundle and store are healthy.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "engine": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "diagnostics": {
+            "type": "array"
+          },
+          "state": {
+            "type": "object",
+            "properties": {
+              "db_present": {
+                "type": "boolean"
+              },
+              "records": {
+                "type": "object"
+              }
+            }
+          },
+          "lanes_complete": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ready"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "appViewUri": "ui://ouro/status",
+      "errors": [
+        {
+          "code": "bundle-unreadable",
+          "means": "The agent bundle directory could not be read by ouro-v2.",
+          "fix": "Verify the configured bundle path and permissions, then run `ouro-v2 doctor --bundle <path> --json`."
+        }
+      ]
+    },
+    {
+      "id": "ouro_search",
+      "name": "ouro_search",
+      "label": "Search Ouroboros memory",
+      "description": "Search the Ouroboros agent's diary, notes, and durable continuity records.",
+      "agent": "Look up recorded facts, decisions, or notes in the agent's durable memory. Read-only.",
+      "consent": "read",
+      "when": "Pick this to look up a specific prior decision, preference, or note without running a full conversational turn.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Search terms or topic to look up in the agent's memory."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "array"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "matches"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "invalid-query",
+          "means": "The search query was empty or non-text.",
+          "fix": "Pass a non-empty query string and call `ouro_search` again."
+        }
+      ]
+    },
+    {
+      "id": "ouro_delegate",
+      "name": "ouro_delegate",
+      "label": "Delegate a task to the Ouroboros agent",
+      "description": "Hand a scoped task to the Ouroboros agent in a dedicated delegation session.",
+      "agent": "Hand off a bounded task with clear scope, constraints, and verification expectations to the Ouroboros agent.",
+      "consent": "write",
+      "when": "Pick this to hand the Ouroboros agent a self-contained job in its own session instead of a quick consultation in the shared thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Complete, self-contained task description including scope, constraints, and what proof to return."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "approval": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session",
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "invalid-task",
+          "means": "The task prompt was empty or non-text.",
+          "fix": "Supply a concrete, non-empty task description and call `ouro_delegate` again."
+        },
+        {
+          "code": "delegation-failed",
+          "means": "The delegated session failed to run; the error field gives the reason.",
+          "fix": "Call `ouro_status` to check bundle and provider readiness before retrying."
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "id": "ouro_approve_checkpoint",
+      "label": "Approve a pending digest-bound checkpoint",
+      "description": "Resolve a consequential action approval checkpoint on behalf of the human operator.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't approve a consequential Ouroboros checkpoint on the person's behalf; an external coding agent never self-authorizes digest-bound approvals.",
+        "how": "The authorized person reviews the checkpoint id, digest, and exact action arguments and approves or denies it on their own Ouroboros approval surface or via `ouro-v2 approve`."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "ouro_approve_checkpoint",
+          "problem": "You can't approve a consequential Ouroboros checkpoint on the person's behalf; an external coding agent never self-authorizes digest-bound approvals.",
+          "fix": null,
+          "message": "Refused (person-only): approve the checkpoint directly on the person's Ouroboros approval surface."
+        }
+      }
+    }
+  ]
+}

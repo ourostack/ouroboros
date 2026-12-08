@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "sanctuary-butler": {
+      "type": "stdio",
+      "command": "sanctuary-butler-mcp",
+      "args": [
+        "--state-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

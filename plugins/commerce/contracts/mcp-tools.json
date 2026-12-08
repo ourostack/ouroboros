@@ -1,0 +1,715 @@
+{
+  "schemaVersion": 1,
+  "plugin": "commerce",
+  "contract": "commerce/1",
+  "protocolVersion": "2025-11-25",
+  "deliveryState": "contract-and-migration-package",
+  "enforcement": {
+    "trustedAuthorityChannel": "Family trust level (`trustLevel === 'family'`) verified by the Ouroboros host; strangers, acquaintances, and friends are always refused.",
+    "currentTurnHumanConfirmation": "`commerce_checkout_commit` MUST verify that the family member's current-turn authenticated message contains the exact verbatim `CONFIRM_PURCHASE checkout <id> digest <sha256> for <summary>` string produced by `commerce_checkout_preview` in a prior turn; an agent-supplied confirmation argument alone is never purchase authority.",
+    "attemptedBeforeSideEffect": "Every payment or booking execution marks the reserved mandate `attempted` durably BEFORE calling Stripe or a booking provider, then marks it `consumed` on success so a crash never causes a blind duplicate charge.",
+    "stateTransitionOrder": [
+      "previewed",
+      "confirmed",
+      "reserved",
+      "attempted",
+      "consumed",
+      "voided"
+    ],
+    "knownV1Caveats": [
+      "v1 `flight_hold` is a mandate-gated stub rather than a live airline inventory hold; the standalone commerce server must either wire a live provider hold API or explicitly report stub/unsupported status."
+    ]
+  },
+  "v1ToolMapping": {
+    "commerce_checkout_preview": "commerce_checkout_preview",
+    "commerce_checkout_commit": "commerce_checkout_commit",
+    "commerce_receipt_get": "commerce_receipt_get",
+    "commerce_access_log": "commerce_access_log",
+    "stripe_list_cards": "commerce_card_list",
+    "stripe_create_card": "commerce_card_create",
+    "stripe_deactivate_card": "commerce_card_deactivate",
+    "flight_search": "commerce_flight_search",
+    "flight_hold": "commerce_flight_order(action='hold')",
+    "flight_book": "commerce_flight_order(action='book')",
+    "flight_cancel": "commerce_flight_order(action='cancel')"
+  },
+  "tools": [
+    {
+      "id": "commerce_checkout_preview",
+      "name": "commerce_checkout_preview",
+      "label": "Create digest-bound purchase mandate preview",
+      "description": "Create an AP2-compatible local checkout preview binding merchant, exact decimal amount, currency, allowed tool, constraints, and expiry into a SHA-256 digest. Requires family trust.",
+      "agent": "Prepare a digest-bound checkout preview before any payment or booking action and return the exact confirmation phrase for the family member to review and send in a new turn.",
+      "consent": "write",
+      "when": "Pick this first for every purchase, virtual card creation, or flight booking so the family member can review exact merchant, amount, currency, tool, and constraints.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "merchant": {
+            "type": "string",
+            "minLength": 1
+          },
+          "amount": {
+            "type": "string",
+            "pattern": "^\\d+(?:\\.\\d{1,2})?$",
+            "description": "Exact positive decimal amount with at most two decimal places."
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "description": "ISO 4217 lowercase currency code, e.g. `usd`."
+          },
+          "tool_name": {
+            "type": "string",
+            "enum": [
+              "commerce_card_create",
+              "commerce_flight_order"
+            ],
+            "description": "Exact payment or booking tool this mandate authorizes."
+          },
+          "constraints": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Exact tool-argument constraints; `type` and `merchant_categories` are required for `commerce_card_create`, and `offer_id` is recommended for `commerce_flight_order`."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "quantity": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "amount": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "expires_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 120,
+            "description": "Optional expiry window in minutes; defaults to 30."
+          }
+        },
+        "required": [
+          "merchant",
+          "amount",
+          "currency",
+          "tool_name",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "checkoutId": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "confirmationMessage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkoutId",
+          "digest",
+          "expiresAt",
+          "confirmationMessage"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "family-required",
+          "means": "The caller is not a family-trusted friend.",
+          "fix": "Do not retry; inform the caller that only family members may authorize purchases."
+        },
+        {
+          "code": "preview-failed",
+          "means": "An argument failed validation (such as non-exact decimal amount or missing required card constraints).",
+          "fix": "Fix the named field and call `commerce_checkout_preview` again."
+        }
+      ]
+    },
+    {
+      "id": "commerce_checkout_commit",
+      "name": "commerce_checkout_commit",
+      "label": "Commit verified human purchase confirmation",
+      "description": "Verify that the family member's current-turn message matches the preview's exact SHA-256 confirmation phrase and promote the mandate to single-use non-bearer authority.",
+      "agent": "Commit a purchase mandate only in the turn where the family member sent the verbatim `confirmationMessage`; verifies host-authenticated human input, digest, and expiry.",
+      "consent": "consequential",
+      "confirm": "Commit purchase mandate <checkout_id> (digest <digest>) for single-use execution of the exact previewed merchant, amount, and tool?",
+      "when": "Pick this in the turn where the family member replies with the exact `confirmationMessage` returned by `commerce_checkout_preview`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "checkout_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "confirmation": {
+            "const": "CONFIRM_PURCHASE"
+          }
+        },
+        "required": [
+          "checkout_id",
+          "digest",
+          "confirmation"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "checkoutId": {
+            "type": "string"
+          },
+          "status": {
+            "const": "confirmed"
+          },
+          "expiresAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkoutId",
+          "status",
+          "expiresAt"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "family-required",
+          "means": "The caller is not a family-trusted friend.",
+          "fix": "Refuse and wait for a family member."
+        },
+        {
+          "code": "commit-failed",
+          "means": "The checkout is missing, expired, already used, digest-mismatched, or the family member's current turn did not contain the verbatim confirmation phrase.",
+          "fix": "If expired or used, run a fresh `commerce_checkout_preview`; otherwise wait for the family member to send the exact phrase in a new turn."
+        }
+      ]
+    },
+    {
+      "id": "commerce_receipt_get",
+      "name": "commerce_receipt_get",
+      "label": "Read and audit-log one checkout mandate receipt",
+      "description": "Read one stored checkout mandate record by `checkout_id` and append a `read` audit entry to `state/commerce/access-log.jsonl`. Requires family trust.",
+      "agent": "Inspect a checkout's full mandate status, approved amount, constraints, and attempt/consume timestamps; each read appends an entry to the access log.",
+      "consent": "write",
+      "when": "Pick this to inspect the exact state of a single checkout mandate before retrying or reconciling an ambiguous payment outcome.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "checkout_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "checkout_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "merchant": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "checkout-not-found",
+          "means": "No checkout record exists with that `checkout_id`.",
+          "fix": "Check recent IDs in `commerce_access_log` or create a new `commerce_checkout_preview`."
+        }
+      ]
+    },
+    {
+      "id": "commerce_access_log",
+      "name": "commerce_access_log",
+      "label": "Read commerce mandate access log",
+      "description": "Read recent append-only audit entries (`preview`, `confirm`, `reserve`, `attempt`, `consume`, `read`, `void`) from `state/commerce/access-log.jsonl`. Requires family trust.",
+      "agent": "Audit recent checkout mandate lifecycle events without mutating state. Read-only.",
+      "consent": "read",
+      "when": "Pick this to audit purchase authority history or locate a recent checkout ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Maximum number of recent audit entries to return (defaults to 20)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "family-required",
+          "means": "Only family members may read the commerce access log.",
+          "fix": "Refuse the request."
+        }
+      ]
+    },
+    {
+      "id": "commerce_card_list",
+      "name": "commerce_card_list",
+      "label": "List active virtual payment cards",
+      "description": "List active Stripe Issuing virtual cards returning card IDs, status, spend caps, and last 4 digits only (never PAN or CVC). Requires family trust.",
+      "agent": "Inspect active virtual cards before creating a new card, reconciling an error, or deactivating an old card. Read-only.",
+      "consent": "read",
+      "when": "Pick this to see active virtual cards and verify whether a card was already created after an uncertain failure.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "cards": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "cards"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "errors": [
+        {
+          "code": "card-listing-failed",
+          "means": "Stripe Issuing could not be reached or refused the request.",
+          "fix": "Retry once; if it still fails, report that card details are temporarily unavailable."
+        }
+      ]
+    },
+    {
+      "id": "commerce_card_create",
+      "name": "commerce_card_create",
+      "label": "Create capped virtual payment card",
+      "description": "Create a single-use or persistent Stripe Issuing virtual card bound to an exact confirmed checkout mandate; returns card ID and last 4 digits only. Marks mandate `attempted` before calling Stripe and `consumed` after.",
+      "agent": "Create a capped virtual payment card only after `commerce_checkout_commit` confirmed the exact spend limit, currency, card type, and merchant categories.",
+      "consent": "consequential",
+      "confirm": "Create a <type> virtual card capped at <spend_limit> <currency> for categories <merchant_categories> using the confirmed checkout mandate?",
+      "when": "Pick this immediately after `commerce_checkout_commit` when issuing a capped virtual payment card for an approved purchase.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "single_use",
+              "persistent"
+            ]
+          },
+          "spend_limit": {
+            "type": "string",
+            "pattern": "^\\d+(?:\\.\\d{1,2})?$"
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "merchant_categories": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "type",
+          "spend_limit",
+          "currency",
+          "merchant_categories"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "last4": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "spendLimit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "last4",
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "commerce-authority-required",
+          "means": "No confirmed checkout mandate matches the exact amount, currency, card type, and merchant categories.",
+          "fix": "Run `commerce_checkout_preview`, obtain verbatim family confirmation, then run `commerce_checkout_commit`."
+        },
+        {
+          "code": "card-creation-failed",
+          "means": "Stripe refused or timed out; the mandate stays marked `attempted` so no blind duplicate card is created.",
+          "fix": "Call `commerce_card_list` and `commerce_receipt_get` to reconcile whether a card was created before starting a new preview."
+        }
+      ]
+    },
+    {
+      "id": "commerce_card_deactivate",
+      "name": "commerce_card_deactivate",
+      "label": "Deactivate virtual payment card",
+      "description": "Permanently cancel/deactivate an active Stripe Issuing virtual card so no further charges can settle on it. Requires family trust.",
+      "agent": "Cancel a spent or unwanted virtual card immediately when requested by a family member.",
+      "consent": "consequential",
+      "idempotent": true,
+      "confirm": "Deactivate virtual card <card_id>? No further charges will be authorized on this card.",
+      "when": "Pick this after a transaction finishes or when revoking a virtual card.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "card_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "last4": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "card-deactivation-failed",
+          "means": "Stripe could not deactivate `card_id`.",
+          "fix": "Verify the card ID with `commerce_card_list` and retry once."
+        }
+      ]
+    },
+    {
+      "id": "commerce_flight_search",
+      "name": "commerce_flight_search",
+      "label": "Search priced flight offers",
+      "description": "Search priced flight offers between two airport codes on a travel date without holding or purchasing anything.",
+      "agent": "Find priced flight offers before starting a checkout preview; makes no reservation and spends no money. Read-only.",
+      "consent": "read",
+      "when": "Pick this to look up priced flight options and obtain an `offer_id` prior to `commerce_checkout_preview`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "origin": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "destination": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "departure_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "return_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "cabin_class": {
+            "type": "string",
+            "enum": [
+              "economy",
+              "premium_economy",
+              "business",
+              "first"
+            ]
+          }
+        },
+        "required": [
+          "origin",
+          "destination",
+          "departure_date"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "offers": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "offers"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "flight-search-failed",
+          "means": "The flight offer provider returned an error or timed out.",
+          "fix": "Verify airport codes and dates, then retry once."
+        }
+      ]
+    },
+    {
+      "id": "commerce_flight_order",
+      "name": "commerce_flight_order",
+      "label": "Hold, book, or cancel a flight order",
+      "description": "Execute a mandate-gated flight `book` or `hold` (note: v1 `flight_hold` is a stub unless wired to a live provider), or `cancel` an existing order by `order_id`. Requires family trust.",
+      "agent": "Book an offer after `commerce_checkout_commit` confirmed the exact amount, hold where supported by the provider, or cancel an existing order when asked by family.",
+      "consent": "consequential",
+      "confirm": "Execute flight order action `<action>` (offer `<offer_id>` / order `<order_id>`)? This commits or cancels real airline funds or reservations.",
+      "when": "Pick this after `commerce_checkout_commit` to purchase a confirmed flight offer, or to cancel an existing booked flight order when a family member asks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "hold",
+              "book",
+              "cancel"
+            ]
+          },
+          "offer_id": {
+            "type": "string",
+            "description": "Required when `action` is `hold` or `book`."
+          },
+          "order_id": {
+            "type": "string",
+            "description": "Required when `action` is `cancel`."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "orderId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "totalAmount": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "errors": [
+        {
+          "code": "commerce-authority-required",
+          "means": "No confirmed checkout mandate covers this `hold` or `book` call.",
+          "fix": "Run `commerce_checkout_preview` with the exact offer price and obtain family confirmation first."
+        },
+        {
+          "code": "order-total-mismatch",
+          "means": "The airline booked the order, but its settled total differed from the approved mandate amount.",
+          "fix": "Inform the family member of the exact booked total immediately and ask whether to keep it or cancel via `commerce_flight_order(action='cancel')`."
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "id": "commerce_confirm_purchase",
+      "label": "Confirm a purchase mandate for the human",
+      "description": "Supply or forge the verbatim `CONFIRM_PURCHASE` authorization phrase on behalf of a family member.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't confirm a purchase mandate for the person; only a family member may authorize spending by sending the exact confirmation phrase in a new turn.",
+        "how": "The family member reviews merchant, exact amount, currency, tool, and constraints from `commerce_checkout_preview` and replies verbatim with the confirmation phrase."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "commerce_confirm_purchase",
+          "problem": "You can't confirm a purchase mandate for the person; only a family member may authorize spending by sending the exact confirmation phrase in a new turn.",
+          "fix": null,
+          "message": "Refused (person-only): a family member must send the verbatim confirmation phrase directly."
+        }
+      }
+    },
+    {
+      "id": "commerce_reveal_card_secret",
+      "label": "Reveal full payment card number (PAN) or CVC",
+      "description": "Retrieve or display unmasked primary account numbers (PAN) or CVC codes through agent commerce tools.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't read full card numbers (PAN) or CVC codes through agent commerce tools; only the cardholder may view raw payment card secrets.",
+        "how": "The cardholder views sensitive card credentials directly in the Stripe Issuing dashboard or wallet."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "commerce_reveal_card_secret",
+          "problem": "You can't read full card numbers (PAN) or CVC codes through agent commerce tools; only the cardholder may view raw payment card secrets.",
+          "fix": null,
+          "message": "Refused (person-only): view full card credentials directly in the payment provider dashboard."
+        }
+      }
+    },
+    {
+      "id": "commerce_raise_spend_policy",
+      "label": "Raise spending limits or widen allowed merchant categories",
+      "description": "Modify account-level spending caps, velocity rules, or allowed merchant category lists.",
+      "consent": "person-only",
+      "personOnly": {
+        "reason": "You can't raise spending limits or widen allowed merchant categories on your own; only the account owner can change payment guardrails.",
+        "how": "The account owner updates spending caps and category rules directly in the payment provider dashboard or vault policy configuration."
+      },
+      "refusal": {
+        "outcome": "refused",
+        "error": {
+          "code": "person-only",
+          "exit": 2,
+          "thing": "commerce_raise_spend_policy",
+          "problem": "You can't raise spending limits or widen allowed merchant categories on your own; only the account owner can change payment guardrails.",
+          "fix": null,
+          "message": "Refused (person-only): only the account owner may adjust payment spending guardrails."
+        }
+      }
+    }
+  ]
+}
