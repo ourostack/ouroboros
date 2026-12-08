@@ -1,0 +1,1 @@
+The v2 engine preview's MCP server now finishes `initialize` before it handles requests sent right behind it, so clients that pipeline `tools/list` after `initialize` no longer get a spurious "server not initialized" error.
