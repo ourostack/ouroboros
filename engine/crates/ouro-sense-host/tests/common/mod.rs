@@ -1,0 +1,221 @@
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ouro_arc::ArcStore;
+use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::telemetry::MemorySink;
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
+use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
+use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::*;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const T: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct Recorder {
+    pub outbound: Mutex<Vec<OutboundParams>>,
+    pub typing: Mutex<Vec<TypingState>>,
+    pub paused: Mutex<Vec<bool>>,
+    pub executed: Mutex<Vec<String>>,
+    pub cancelled: Mutex<Vec<String>>,
+}
+
+impl SenseHandler for Recorder {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.outbound.lock().unwrap().push(p);
+        Ok(DeliveryReceipt {
+            external_message_id: "ext-1".into(),
+            delivered_at: 1,
+        })
+    }
+    fn typing(&self, p: TypingParams) {
+        self.typing.lock().unwrap().push(p.state);
+    }
+    fn pause(&self, paused: bool) {
+        self.paused.lock().unwrap().push(paused);
+    }
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        self.executed.lock().unwrap().push(r.request_id.clone());
+        ActionResult::ok(&r.request_id, serde_json::json!({"done": true}))
+    }
+    fn cancel_action(&self, id: &str) {
+        self.cancelled.lock().unwrap().push(id.into());
+    }
+}
+
+impl Recorder {
+    pub fn texts(&self) -> Vec<String> {
+        self.outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.text.clone())
+            .collect()
+    }
+}
+
+pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let end = Instant::now() + T;
+    while Instant::now() < end {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
+    FriendRecord {
+        id: id.into(),
+        name: id.into(),
+        trust_level: trust,
+        external_ids: vec![ExternalId {
+            provider: transport.into(),
+            external_id: ext.into(),
+        }],
+    }
+}
+
+pub struct Rig {
+    pub dir: tempfile::TempDir,
+    pub host: Host,
+    pub store: ArcStore,
+}
+
+pub fn config(dir: &std::path::Path) -> HostConfig {
+    let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
+    c.senses = vec![
+        SenseBinding::new(
+            "chat",
+            "tok-chat",
+            vec![
+                TransportBinding {
+                    transport: "chat-dm".into(),
+                    trust_ceiling: Trust::Family,
+                },
+                TransportBinding {
+                    transport: "chat-public".into(),
+                    trust_ceiling: Trust::Acquaintance,
+                },
+            ],
+            true,
+        ),
+        SenseBinding::new(
+            "voice",
+            "tok-voice",
+            vec![TransportBinding {
+                transport: "phone".into(),
+                trust_ceiling: Trust::Friend,
+            }],
+            false,
+        ),
+    ];
+    c
+}
+
+pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let mut cfg = config(dir.path());
+    tweak(&mut cfg);
+    let friends = StaticFriends(vec![
+        friend("alice", Trust::Family, "chat-dm", "alice-ext"),
+        friend("alice", Trust::Family, "chat-public", "alice-ext"),
+        friend("bob", Trust::Friend, "chat-dm", "bob-ext"),
+        friend("carol", Trust::Family, "phone", "+15550100"),
+    ]);
+    let host = Host::new(HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(friends),
+        runner,
+        clock: Arc::new(SystemClock),
+        telemetry: Arc::new(MemorySink::default()),
+    });
+    Rig { dir, host, store }
+}
+
+pub fn connect(
+    host: &Host,
+    sense: &str,
+    token: &str,
+    caps: Capabilities,
+) -> (SenseClient, Arc<Recorder>) {
+    let handler = Arc::new(Recorder::default());
+    let h = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut cfg = ClientConfig::new(sense, token, caps);
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_millis(10),
+        max: Duration::from_millis(40),
+    };
+    cfg.request_timeout = Duration::from_secs(3);
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector),
+        handler.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    (client, handler)
+}
+
+pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
+        transport: transport.into(),
+        conversation_id: conv.into(),
+        thread_id: None,
+        sender_external_id: sender.into(),
+        sent_at: 1,
+        content_blocks: vec![ContentBlock::Text { text: text.into() }],
+        attachments: vec![],
+        transport_meta: serde_json::Value::Null,
+    }
+}
+
+type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
+type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
+
+pub struct FnRunner {
+    pub run: Box<RunFn>,
+    pub resume: Box<ResumeFn>,
+}
+
+impl FnRunner {
+    pub fn new(
+        run: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            run: Box::new(run),
+            resume: Box::new(|_| TurnReply::Silent),
+        })
+    }
+}
+
+impl TurnRunner for FnRunner {
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        (self.run)(req, on_delta)
+    }
+    fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
+        (self.resume)(d)
+    }
+}
+
+pub fn echo_runner() -> Arc<FnRunner> {
+    FnRunner::new(|req, _| TurnReply::Text(format!("echo: {}", req.text)))
+}
+
+pub fn text_caps() -> Capabilities {
+    Capabilities::default()
+}

@@ -1,0 +1,96 @@
+use crate::media::MediaPolicy;
+use ouro_arc::BackoffPolicy;
+use ouro_core::exec::Trust;
+use ouro_sense_sdk::Limits;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// A transport a plugin may speak for, with the host-set ceiling on anyone arriving through it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportBinding {
+    pub transport: String,
+    pub trust_ceiling: Trust,
+}
+
+/// One authorized plugin. Only the SHA-256 of its bearer token is held here; the token itself
+/// lives in the agent vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenseBinding {
+    pub sense_id: String,
+    pub token_sha256: String,
+    pub transports: Vec<TransportBinding>,
+    /// The host's own knowledge that this plugin deduplicates outbound frames on their
+    /// idempotency key (so a crashed send may be retried with the same key).
+    #[serde(default)]
+    pub idempotent_outbound: bool,
+}
+
+impl SenseBinding {
+    pub fn new(
+        sense_id: &str,
+        token: &str,
+        transports: Vec<TransportBinding>,
+        idempotent_outbound: bool,
+    ) -> Self {
+        Self {
+            sense_id: sense_id.into(),
+            token_sha256: token_digest(token),
+            transports,
+            idempotent_outbound,
+        }
+    }
+
+    pub fn ceiling_for(&self, transport: &str) -> Option<Trust> {
+        self.transports
+            .iter()
+            .find(|t| t.transport == transport)
+            .map(|t| t.trust_ceiling)
+    }
+}
+
+pub fn token_digest(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub agent_id: String,
+    pub lane: String,
+    pub model: String,
+    pub senses: Vec<SenseBinding>,
+    pub limits: Limits,
+    pub max_turn_attempts: u32,
+    /// Turns queued or running beyond this are refused with backpressure before journaling.
+    pub max_queued_turns: usize,
+    pub notice_backoff: BackoffPolicy,
+    pub media: MediaPolicy,
+}
+
+impl HostConfig {
+    pub fn new(agent_id: &str, media: MediaPolicy) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            lane: "outward".into(),
+            model: "default".into(),
+            senses: Vec::new(),
+            limits: Limits::default(),
+            max_turn_attempts: 3,
+            max_queued_turns: 64,
+            notice_backoff: BackoffPolicy::default(),
+            media,
+        }
+    }
+
+    pub fn binding(&self, sense_id: &str) -> Option<&SenseBinding> {
+        self.senses.iter().find(|s| s.sense_id == sense_id)
+    }
+
+    pub fn binding_for_transport(&self, transport: &str) -> Option<&SenseBinding> {
+        self.senses
+            .iter()
+            .find(|s| s.ceiling_for(transport).is_some())
+    }
+}
