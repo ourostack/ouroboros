@@ -678,8 +678,9 @@ function runReleaseVersionCli(argv = process.argv.slice(2), deps = {}) {
         }
         if (now() - started >= waitSeconds * 1000) {
           throw new Error(
-            `npm has published no version from ${commit.slice(0, 12)} after ${waitSeconds}s; coverage.yml's publish ` +
-            "job for this commit failed, was cancelled or is still queued, so this commit gets no image" +
+            `npm has published no version from ${commit.slice(0, 12)} after ${waitSeconds}s; no matching version was observed ` +
+            `via the queried npm registry within the budget. Whether coverage.yml's publish job for this commit ` +
+            "succeeded, failed, was cancelled or is still queued must be checked separately; this commit gets no image until npm shows its version" +
             (lastFailure ? `. The last read of npm failed: ${lastFailure}` : ""),
           )
         }

@@ -28,7 +28,7 @@ while :; do
     exit 0
   fi
   [ "$(date +%s)" -ge "$deadline" ] && break
-  echo "${ref} serves ${actual:-missing}, expected ${expected}${last_error:+ (${last_error})}; retrying after npm propagation delay"
+  echo "${ref} serves ${actual:-missing}, expected ${expected}${last_error:+ (${last_error})}; retrying"
   sleep "$interval"
 done
 
@@ -45,5 +45,5 @@ else
 fi
 echo "dist-tags: $(npm view "$package" dist-tags --json 2>&1 | tr -d '\n' | cut -c1-300 || true)"
 echo "::endgroup::"
-echo "::error::${ref} serves ${actual:-missing}, expected ${expected} after $(( $(date +%s) - started ))s${last_error:+ (${last_error})}"
+echo "::error::${ref} serves ${actual:-missing}, expected ${expected} after $(( $(date +%s) - started ))s${last_error:+ (${last_error})}; the queried registry did not show this version within the budget, so check separately whether the publish step succeeded (the cause of a missing version is not established here)"
 exit 1
