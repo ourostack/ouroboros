@@ -15,6 +15,7 @@ use ouro_sense_host::identity::{BindError, bind, bind_in_tenant};
 use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
 use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
 use ouro_sense_sdk::{AttachmentRef, Capabilities, ComposedUi, UiAction, UiFact, UiStyle};
+use serde_json::json;
 
 #[test]
 fn control_phrases_are_exact_not_substrings() {
@@ -267,6 +268,269 @@ fn identity_comes_from_the_directory_and_the_ceiling_from_the_host() {
         bind(&binding(), &friends, "sms", "a1"),
         Err(BindError::TransportNotBound { .. })
     ));
+}
+
+#[test]
+fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/owner.json"),
+        serde_json::to_string(&json!({
+            "id": "friend-owner",
+            "name": "Owner",
+            "trustLevel": "family",
+            "externalIds": [
+                {"provider": "aad", "externalId": "AAD-OID-OWNER-1", "tenantId": "Tenant-Alpha-1"},
+                {"provider": "imessage-handle", "externalId": "+1 (555) 010-0123"},
+                {"provider": "bluebubbles", "externalId": "owner@example.test"},
+                {"provider": "phone", "externalId": "+15550100999"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("friends/peer.json"),
+        serde_json::to_string(&json!({
+            "id": "friend-peer",
+            "name": "Peer",
+            "trustLevel": "friend",
+            "externalIds": [
+                {"provider": "aad", "externalId": "aad-oid-no-tenant"},
+                {"provider": "email-address", "externalId": "Peer@Example.Test"},
+                {"provider": "a2a-agent", "externalId": "did:web:peer.example.test"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = BundleFriends::new(dir.path());
+    let static_dir = StaticFriends(vec![
+        FriendRecord {
+            id: "friend-owner".into(),
+            name: "Owner".into(),
+            trust_level: Trust::Family,
+            external_ids: vec![
+                ExternalId {
+                    provider: "aad".into(),
+                    external_id: "AAD-OID-OWNER-1".into(),
+                    tenant_id: Some("Tenant-Alpha-1".into()),
+                },
+                ExternalId {
+                    provider: "imessage-handle".into(),
+                    external_id: "+1 (555) 010-0123".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "bluebubbles".into(),
+                    external_id: "owner@example.test".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "phone".into(),
+                    external_id: "+15550100999".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
+        FriendRecord {
+            id: "friend-peer".into(),
+            name: "Peer".into(),
+            trust_level: Trust::Friend,
+            external_ids: vec![
+                ExternalId {
+                    provider: "aad".into(),
+                    external_id: "aad-oid-no-tenant".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "email-address".into(),
+                    external_id: "Peer@Example.Test".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "a2a-agent".into(),
+                    external_id: "did:web:peer.example.test".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
+    ]);
+
+    let multi_binding = SenseBinding::new(
+        "multi",
+        "tok",
+        vec![
+            TransportBinding {
+                transport: "teams".into(),
+                trust_ceiling: Trust::Family,
+            },
+            TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            },
+            TransportBinding {
+                transport: "mail".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "voice".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "pstn".into(),
+                trust_ceiling: Trust::Acquaintance,
+            },
+        ],
+        true,
+    );
+    let capped_teams_binding = SenseBinding::new(
+        "teams-public",
+        "tok",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        true,
+    );
+
+    for dir in [&bundle as &dyn FriendDirectory, &static_dir] {
+        // Teams + aad with matching tenant_id (case-insensitive) -> Family
+        for tenant in [Some("tenant-alpha-1"), Some("TENANT-ALPHA-1")] {
+            let ok =
+                bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-owner-1", tenant).unwrap();
+            assert_eq!(
+                (ok.friend_trust, ok.effective, ok.friend_id.as_deref()),
+                (Trust::Family, Trust::Family, Some("friend-owner"))
+            );
+            // Still strictly capped by host ceiling.
+            let capped = bind_in_tenant(
+                &capped_teams_binding,
+                dir,
+                "teams",
+                "aad-oid-owner-1",
+                tenant,
+            )
+            .unwrap();
+            assert_eq!(
+                (capped.friend_trust, capped.effective),
+                (Trust::Family, Trust::Friend)
+            );
+        }
+
+        // Teams + aad with wrong or missing tenant_id -> fails closed to Stranger.
+        for bad_tenant in [Some("tenant-other"), Some(""), Some("   "), None] {
+            let denied =
+                bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-owner-1", bad_tenant)
+                    .unwrap();
+            assert_eq!(
+                (denied.friend_trust, denied.effective, denied.friend_id),
+                (Trust::Stranger, Trust::Stranger, None)
+            );
+        }
+        assert!(dir.lookup("teams", "aad-oid-owner-1").is_none());
+
+        // Teams + aad with no tenant_id on record matches even without tenant meta.
+        let no_tenant =
+            bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-no-tenant", None).unwrap();
+        assert_eq!(no_tenant.effective, Trust::Friend);
+
+        // iMessage + imessage-handle (E.164 & 10-digit US normalization) & bluebubbles email -> Family
+        for handle in [
+            "+15550100123",
+            "555-010-0123",
+            " 15550100123 ",
+            "OWNER@example.test",
+        ] {
+            let ok = bind_in_tenant(&multi_binding, dir, "imessage", handle, None).unwrap();
+            assert_eq!(
+                (ok.friend_trust, ok.effective, ok.friend_id.as_deref()),
+                (Trust::Family, Trust::Family, Some("friend-owner")),
+                "imessage handle {handle:?}"
+            );
+        }
+
+        // Mail + email-address (case-insensitive trim) -> Friend
+        let mail_ok =
+            bind_in_tenant(&multi_binding, dir, "mail", "  peer@example.test ", None).unwrap();
+        assert_eq!(
+            (mail_ok.friend_trust, mail_ok.effective),
+            (Trust::Friend, Trust::Friend)
+        );
+
+        // A2A + a2a-agent (exact DID match; wrong case fails closed) -> Friend
+        let a2a_ok = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "a2a",
+            "did:web:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(a2a_ok.effective, Trust::Friend);
+        let a2a_bad_case = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "a2a",
+            "DID:WEB:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(a2a_bad_case.effective, Trust::Stranger);
+
+        // Voice / PSTN + phone -> resolves Family, capped by host ceiling
+        let voice_ok = bind_in_tenant(&multi_binding, dir, "voice", "555-010-0999", None).unwrap();
+        assert_eq!(
+            (voice_ok.friend_trust, voice_ok.effective),
+            (Trust::Family, Trust::Friend)
+        );
+        let pstn_ok = bind_in_tenant(&multi_binding, dir, "pstn", "+15550100999", None).unwrap();
+        assert_eq!(
+            (pstn_ok.friend_trust, pstn_ok.effective),
+            (Trust::Family, Trust::Acquaintance)
+        );
+
+        // Cross-transport confusion MUST fail closed to Stranger!
+        let cross_imsg_on_teams = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "teams",
+            "+15550100123",
+            Some("tenant-alpha-1"),
+        )
+        .unwrap();
+        assert_eq!(cross_imsg_on_teams.effective, Trust::Stranger);
+
+        let cross_aad_on_imsg = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "imessage",
+            "aad-oid-owner-1",
+            Some("tenant-alpha-1"),
+        )
+        .unwrap();
+        assert_eq!(cross_aad_on_imsg.effective, Trust::Stranger);
+
+        let cross_email_on_teams =
+            bind_in_tenant(&multi_binding, dir, "teams", "peer@example.test", None).unwrap();
+        assert_eq!(cross_email_on_teams.effective, Trust::Stranger);
+
+        let cross_a2a_on_mail = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "mail",
+            "did:web:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cross_a2a_on_mail.effective, Trust::Stranger);
+    }
 }
 
 #[test]

@@ -1423,5 +1423,10 @@ fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
 
 /// The tenant a plugin reported in `transport_meta`; evidence only, used to narrow identity matches.
 fn tenant_of(p: &InboundParams) -> Option<&str> {
-    p.transport_meta.get("tenant_id").and_then(Value::as_str)
+    p.transport_meta
+        .get("tenant_id")
+        .or_else(|| p.transport_meta.get("tenantId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
