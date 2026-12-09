@@ -1,7 +1,7 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { execFileSync } from "child_process"
+import { execFileSync, spawnSync } from "child_process"
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -208,6 +208,46 @@ describe("npm publish idempotency", () => {
     expect(message).toContain("npm error code E500\nnpm error 500 registry exploded")
     expect(message).toContain("(exit none, signal SIGKILL)")
     expect(message).not.toContain("npm notice")
+  })
+
+  it("the CLI, run with a fake npm over piped stderr, ends with npm's error line and exit 1", () => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "fake-npm-bin-"))
+    try {
+      const fakeNpm = [
+        "#!/usr/bin/env node",
+        "const a = process.argv[2]",
+        "if (a === 'pack') { console.log(JSON.stringify([{ filename: 'x.tgz' }])); process.exit(0) }",
+        "if (a === 'view') { console.error('npm error code E404'); process.exit(1) }",
+        "for (let i = 0; i < 3000; i += 1) console.error('npm notice 1.0kB vendor/desk/file-' + i + '.ts')",
+        "console.error('npm error code E500'); console.error('npm error 500 registry exploded'); process.exit(1)",
+      ].join("\n")
+      fs.writeFileSync(path.join(bin, "npm"), fakeNpm, { mode: 0o755 })
+      const run = spawnSync(process.execPath, [path.resolve(__dirname, "../../../scripts/npm-publish-idempotency.cjs"), "publish", "latest"], {
+        cwd: work,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+      })
+      expect(run.status).toBe(1)
+      expect(run.stderr).toContain("npm error 500 registry exploded (exit 1)")
+      expect(run.stderr).not.toContain("npm notice")
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true })
+    }
+  })
+
+  it("the CLI names a spawn failure by its code", () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "no-npm-bin-"))
+    try {
+      const run = spawnSync(process.execPath, [path.resolve(__dirname, "../../../scripts/npm-publish-idempotency.cjs"), "publish", "latest"], {
+        cwd: work,
+        encoding: "utf8",
+        env: { ...process.env, PATH: empty },
+      })
+      expect(run.status).toBe(1)
+      expect(run.stderr).toContain("npm pack did not run to completion (ENOENT")
+    } finally {
+      fs.rmSync(empty, { recursive: true, force: true })
+    }
   })
 
   it("shows the bounded streams when npm printed no error line", () => {
