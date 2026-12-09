@@ -39,6 +39,30 @@ function respond(ws: WebSocket, behavior: ResponseBehavior, attempt: number): vo
   ws.send(JSON.stringify({ type: "response.done", response: { id, status: mode === "cancel" ? "cancelled" : "completed" } }))
 }
 
+/** Resolves when the fake Realtime server receives the session.update, not on a poll. The limit runs from arm(). */
+function sessionUpdateGate(limitMs = 1000) {
+  let settle: (error?: Error) => void = () => {}
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let done = false
+  const promise = new Promise<void>((resolve, reject) => {
+    settle = (error) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (error) reject(error)
+      else resolve()
+    }
+  })
+  promise.catch(() => {})
+  return {
+    seen: (error?: Error) => settle(error),
+    arm: () => {
+      if (!done) timer = setTimeout(() => settle(new Error(`no session.update reached the fake Realtime server within ${limitMs}ms`)), limitMs)
+      return promise
+    },
+  }
+}
+
 async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"]>> = {}, friendId?: string, trust?: string, behavior: ResponseBehavior = () => "complete", lifecycle?: ConstructorParameters<typeof TwilioOpenAIRealtimeMediaStreamSession>[3]) {
   let responseCount = 0
   const f = await fixture()
@@ -54,15 +78,15 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
   const address = server.address()
   if (!address || typeof address === "string") throw new Error("no port")
   const sockets: WebSocket[] = []
-  let sessionUpdateSeen: (error?: Error) => void = () => {}
+  const gate = sessionUpdateGate()
   server.on("connection", (ws) => {
     sockets.push(ws as WebSocket)
-    ws.on("close", () => sessionUpdateSeen(new Error("the fake Realtime socket closed before a session.update arrived")))
-    ws.on("error", (error) => sessionUpdateSeen(error))
+    ws.on("close", () => gate.seen(new Error("the fake Realtime socket closed before a session.update arrived")))
+    ws.on("error", (error) => gate.seen(error))
     ws.on("message", (raw) => {
       const event = JSON.parse(Buffer.from(raw as Buffer).toString("utf8")) as Record<string, unknown>
       fromOpenAI.push(event)
-      if (event.type === "session.update") sessionUpdateSeen()
+      if (event.type === "session.update") gate.seen()
       if (event.type === "session.update") ws.send(JSON.stringify({ type: "session.updated", session: event.session ?? {} }))
       if (event.type === "response.create") respond(ws as WebSocket, behavior, ++responseCount)
     })
@@ -77,20 +101,10 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
     local: { mode: "conversation", ownerAlone: false, disclosure: "spoken", ownerName: "Ari", participants: "Ari, Sam", occasion: "podcast prep", ...local },
   }
   const session = new TwilioOpenAIRealtimeMediaStreamSession(fake.socket, identity, f.options, lifecycle)
-  // Resolves when the server receives the session.update (not on a poll), within the same 1000ms vi.waitFor allowed.
-  const sessionUpdate = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => sessionUpdateSeen(new Error("no session.update reached the fake Realtime server within 1000ms")), 1000)
-    sessionUpdateSeen = (error) => {
-      clearTimeout(timer)
-      if (error) reject(error)
-      else resolve()
-    }
-  })
-  sessionUpdate.catch(() => {})
-  closers.push(async () => sessionUpdateSeen(new Error("cleaned up")))
+  closers.push(async () => gate.seen(new Error("cleaned up")))
   session.attach()
   fake.handlers.message!(start("local-test-1", {}) as never)
-  await sessionUpdate
+  await gate.arm()
   await settle(120)
   return { f, fake, session, fromOpenAI, sockets }
 }
@@ -300,5 +314,51 @@ describe("tonesOnly", () => {
     await expect(guarded({ source: "url", url: "http://192.168.1.1/reboot" })).rejects.toThrow(/only tones/)
     await expect(guarded({ source: "file", path: "/etc/hosts" })).rejects.toThrow(/only tones/)
     expect(play).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("session.update gate", () => {
+  it("accepts an event that lands after the last poll but before the deadline, which vi.waitFor misses", async () => {
+    // Scaled 1000ms/50ms -> 200ms/100ms on the real timers vi.waitFor itself uses: polls at 100, event at 150, deadline 200.
+    const schedule = (fire: () => void) => { setTimeout(fire, 150) }
+    let flag = false
+    schedule(() => { flag = true })
+    await expect(vi.waitFor(() => expect(flag).toBe(true), { timeout: 200, interval: 100 })).rejects.toThrow()
+    const gate = sessionUpdateGate(200)
+    const armed = gate.arm()
+    schedule(() => gate.seen())
+    await expect(armed).resolves.toBeUndefined()
+  })
+
+  it("times out with a named error when no event arrives", async () => {
+    await expect(sessionUpdateGate(30).arm()).rejects.toThrow("within 30ms")
+  })
+
+  it("rejects when the socket closes or errors before the event, without an unhandled rejection", async () => {
+    const closed = sessionUpdateGate()
+    closed.seen(new Error("closed first"))
+    await expect(closed.arm()).rejects.toThrow("closed first")
+    const unobserved = sessionUpdateGate()
+    unobserved.seen(new Error("never awaited"))
+    await settle(20)
+  })
+
+  it("removes its timer on resolve and on reject, and later signals are no-ops", () => {
+    vi.useFakeTimers()
+    try {
+      const resolved = sessionUpdateGate()
+      void resolved.arm()
+      expect(vi.getTimerCount()).toBe(1)
+      resolved.seen()
+      expect(vi.getTimerCount()).toBe(0)
+      resolved.seen(new Error("late"))
+      const rejected = sessionUpdateGate()
+      void rejected.arm().catch(() => {})
+      rejected.seen(new Error("cleaned up"))
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(5000)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
