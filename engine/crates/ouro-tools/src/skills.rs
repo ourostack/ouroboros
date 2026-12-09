@@ -343,31 +343,224 @@ pub struct LenientSkillsLoad {
     pub notes: Vec<String>,
 }
 
+const MAX_LEGACY_SUMMARY_CHARS: usize = 200;
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && chars.clone().count() >= 2 && chars.all(|c| c == first)
+}
+
+fn strip_list_or_quote_prefix(line: &str) -> (bool, &str) {
+    let mut s = line.trim_start();
+    let mut stripped = false;
+    loop {
+        if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+            stripped = true;
+            continue;
+        }
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = rest.trim_start();
+            if let Some(task_rest) = s
+                .strip_prefix("[ ] ")
+                .or_else(|| s.strip_prefix("[x] "))
+                .or_else(|| s.strip_prefix("[X] "))
+            {
+                s = task_rest.trim_start();
+            }
+            stripped = true;
+            continue;
+        }
+        let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 {
+            let after_digits = &s[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim_start();
+                stripped = true;
+                continue;
+            }
+        }
+        break;
+    }
+    (stripped, s)
+}
+
+fn strip_markdown_inline(input: &str) -> String {
+    // 1. Replace markdown links/images `[label](url)` -> `label`.
+    let mut no_links = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            i += 1; // drop leading `!` on images
+        }
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close_idx = i + 1 + close_bracket;
+            if close_idx + 1 < chars.len()
+                && chars[close_idx + 1] == '('
+                && let Some(close_paren) = chars[close_idx + 2..].iter().position(|&c| c == ')')
+            {
+                for &c in &chars[i + 1..close_idx] {
+                    no_links.push(c);
+                }
+                i = close_idx + 2 + close_paren + 1;
+                continue;
+            }
+        }
+        no_links.push(chars[i]);
+        i += 1;
+    }
+
+    // 2. Strip inline code ticks, bold/italic/strikethrough delimiters while preserving snake_case.
+    let mut out = String::with_capacity(no_links.len());
+    let c2: Vec<char> = no_links.chars().collect();
+    let mut j = 0;
+    while j < c2.len() {
+        let ch = c2[j];
+        if ch == '`' {
+            j += 1;
+            continue;
+        }
+        if ch == '~' && j + 1 < c2.len() && c2[j + 1] == '~' {
+            j += 2;
+            continue;
+        }
+        if ch == '*' {
+            j += 1;
+            continue;
+        }
+        if ch == '_' {
+            let prev_word = j > 0 && c2[j - 1].is_alphanumeric();
+            let next_word = j + 1 < c2.len() && c2[j + 1].is_alphanumeric();
+            if prev_word && next_word {
+                out.push('_');
+            }
+            j += 1;
+            continue;
+        }
+        out.push(ch);
+        j += 1;
+    }
+
+    // 3. Collapse internal whitespace.
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_cleanly(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut_byte = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let prefix = &text[..cut_byte];
+
+    // Prefer a complete sentence boundary if a substantial sentence fits in `prefix`.
+    let min_sentence_chars = (max_chars / 5).max(24);
+    let mut best_sentence_end: Option<usize> = None;
+    let mut iter = prefix.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if matches!(ch, '.' | '!' | '?') {
+            let end = idx + ch.len_utf8();
+            let boundary_ok = match iter.peek() {
+                None => true,
+                Some(&(_, next_ch)) => next_ch.is_whitespace(),
+            };
+            if boundary_ok && prefix[..end].chars().count() >= min_sentence_chars {
+                best_sentence_end = Some(end);
+            }
+        }
+    }
+    if let Some(end) = best_sentence_end {
+        return prefix[..end].trim_end().to_string();
+    }
+
+    // Otherwise truncate on a word boundary within `max_chars - 1` (reserving room for `…`).
+    let ellipsis_limit = max_chars.saturating_sub(1);
+    let word_cut_byte = text
+        .char_indices()
+        .nth(ellipsis_limit)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let word_prefix = &text[..word_cut_byte];
+    let snapped = match word_prefix.rfind(char::is_whitespace) {
+        Some(ws) if ws > 0 => &word_prefix[..ws],
+        _ => word_prefix,
+    };
+    let clean = snapped.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—' | '–' | '(')
+    });
+    if clean.is_empty() {
+        format!("{}…", word_prefix.trim_end())
+    } else {
+        format!("{clean}…")
+    }
+}
+
 fn summarize_markdown(name: &str, body: &str) -> String {
     let mut in_code_fence = false;
     let mut first_heading: Option<String> = None;
+    let mut first_list_item: Option<String> = None;
     for raw in body.lines() {
         let line = raw.trim();
         if line.starts_with("```") || line.starts_with("~~~") {
             in_code_fence = !in_code_fence;
             continue;
         }
-        if in_code_fence || line.is_empty() || line == "---" || line == "***" {
+        if in_code_fence
+            || line.is_empty()
+            || is_horizontal_rule(line)
+            || line.starts_with("<!--")
+            || line.starts_with('|')
+        {
             continue;
         }
         if let Some(rest) = line.strip_prefix('#') {
             if first_heading.is_none() {
-                let heading = rest.trim_start_matches('#').trim();
+                let heading = strip_markdown_inline(rest.trim_start_matches('#').trim());
                 if !heading.is_empty() {
-                    first_heading = Some(heading.to_string());
+                    first_heading = Some(heading);
                 }
             }
             continue;
         }
-        let clipped: String = line.chars().take(200).collect();
-        return clipped;
+        let (is_prefixed, stripped) = strip_list_or_quote_prefix(line);
+        let cleaned = strip_markdown_inline(stripped);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_prefixed {
+            if first_list_item.is_none() {
+                first_list_item = Some(cleaned);
+            }
+            continue;
+        }
+        return truncate_cleanly(&cleaned, MAX_LEGACY_SUMMARY_CHARS);
     }
-    first_heading.unwrap_or_else(|| format!("Bundle skill `{name}`."))
+    if let Some(item) = first_list_item {
+        return truncate_cleanly(&item, MAX_LEGACY_SUMMARY_CHARS);
+    }
+    first_heading
+        .map(|h| truncate_cleanly(&h, MAX_LEGACY_SUMMARY_CHARS))
+        .unwrap_or_else(|| format!("Bundle skill `{name}`."))
 }
 
 /// Parses a legacy v1 plain-markdown skill (or one with non-strict frontmatter) into a [`Skill`].

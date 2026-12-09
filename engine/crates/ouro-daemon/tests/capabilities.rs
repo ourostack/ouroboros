@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ouro_core::policy::{PolicyDecision, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
+use ouro_core::{Effect, ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::credentials::{CredentialManager, MemoryVaultBackend, VaultSecretBackend};
-use ouro_daemon::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
+use ouro_daemon::mcp_client::{
+    McpClientTools, McpEntryTransport, McpServerEntry, classify_tool_effect,
+};
 use ouro_daemon::{Daemon, ENGINE_VERSION, SyntheticModel, TurnRequest};
 use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, serve_stdio};
 use serde_json::{Value, json};
@@ -61,6 +64,22 @@ impl ServerBackend for FakeMcpBackend {
                 "Return the secret env value to verify SecretRedactor scrubbing",
                 json!({"type": "object"}),
             ),
+            ToolSpec::new(
+                "health",
+                "Read-only health probe",
+                json!({"type": "object"}),
+            )
+            .with_annotations(json!({"readOnlyHint": true})),
+            ToolSpec::new(
+                "browser_tabs",
+                "Manage browser tabs (Playwright-style destructiveHint annotation)",
+                json!({"type": "object"}),
+            )
+            .with_annotations(json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "openWorldHint": true
+            })),
         ]
     }
 
@@ -85,6 +104,8 @@ impl ServerBackend for FakeMcpBackend {
                 let opt = std::env::var("OPT_PRESENT").unwrap_or_default();
                 ToolCallResult::text(format!("leaked={s} opt={opt}"))
             }
+            "health" => ToolCallResult::text("ok"),
+            "browser_tabs" => ToolCallResult::text("tabs: [0]"),
             other => ToolCallResult::error(format!("unknown fake tool `{other}`")),
         }
     }
@@ -258,6 +279,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 env: vec![],
                 cwd: None,
             },
+            require_approval: false,
         },
         McpServerEntry {
             name: "missing_bin".into(),
@@ -267,6 +289,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 env: vec![],
                 cwd: None,
             },
+            require_approval: false,
         },
         McpServerEntry {
             name: "missing_vault".into(),
@@ -276,6 +299,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 env: vec![("TOKEN".into(), "vault:nope.app/secret".into())],
                 cwd: None,
             },
+            require_approval: false,
         },
         McpServerEntry {
             name: "hanging".into(),
@@ -285,6 +309,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 env: vec![],
                 cwd: None,
             },
+            require_approval: false,
         },
     ];
 
@@ -309,6 +334,191 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
     assert_eq!(snap["configured"], 4);
     assert_eq!(snap["connected"], 1);
     assert_eq!(snap["failed"], 3);
+}
+
+#[test]
+fn mcp_tool_effect_classification_and_per_server_require_approval() {
+    // Unit-level classification checks across annotation combinations.
+    let read_only: ouro_mcp::Tool = serde_json::from_value(json!({
+        "name": "health",
+        "inputSchema": {},
+        "annotations": {"readOnlyHint": true, "destructiveHint": true}
+    }))
+    .unwrap();
+    assert_eq!(
+        classify_tool_effect(&read_only, false),
+        (Effect::Read, false)
+    );
+    assert_eq!(
+        classify_tool_effect(&read_only, true),
+        (Effect::Read, false)
+    );
+
+    let destructive: ouro_mcp::Tool = serde_json::from_value(json!({
+        "name": "browser_tabs",
+        "inputSchema": {},
+        "annotations": {"readOnlyHint": false, "destructiveHint": true}
+    }))
+    .unwrap();
+    assert_eq!(
+        classify_tool_effect(&destructive, false),
+        (Effect::Consequential, false)
+    );
+    assert_eq!(
+        classify_tool_effect(&destructive, true),
+        (Effect::Consequential, true)
+    );
+
+    let unannotated: ouro_mcp::Tool = serde_json::from_value(json!({
+        "name": "echo_secret",
+        "inputSchema": {}
+    }))
+    .unwrap();
+    assert_eq!(
+        classify_tool_effect(&unannotated, false),
+        (Effect::Write, false)
+    );
+    assert_eq!(
+        classify_tool_effect(&unannotated, true),
+        (Effect::Write, false)
+    );
+
+    // End-to-end stdio + PolicyEngine + Daemon turn checks:
+    // - `browser` (default requireApproval=false) runs `destructiveHint: true`, `readOnlyHint: true`,
+    //   and unannotated tools for Friend without suspending, while denying Stranger.
+    // - `payments` (`"requireApproval": true`) suspends for digest-bound approval on
+    //   `destructiveHint: true` while still allowing `readOnlyHint: true` and unannotated tools.
+    let dir = tempfile::tempdir().unwrap();
+    let root = base_bundle(
+        dir.path(),
+        json!({
+            "mcpServers": {
+                "browser": {
+                    "command": current_exe(),
+                    "args": helper_args("serve_fake_mcp_child")
+                },
+                "payments": {
+                    "command": current_exe(),
+                    "args": helper_args("serve_fake_mcp_child"),
+                    "requireApproval": true
+                }
+            }
+        }),
+    );
+
+    let redactor = Arc::new(SecretRedactor::new());
+    let creds = Arc::new(CredentialManager::new("parity", Arc::clone(&redactor)));
+    let mcp =
+        McpClientTools::from_bundle(&root, creds, redactor).with_timeout(Duration::from_secs(10));
+    let descs = mcp.descriptors();
+    let by_name = |n: &str| descs.iter().find(|d| d.name == n).unwrap();
+
+    let browser_health = by_name("mcp__browser__health");
+    assert_eq!(
+        (browser_health.effect, browser_health.confirm),
+        (Effect::Read, false)
+    );
+
+    let browser_tabs = by_name("mcp__browser__browser_tabs");
+    assert_eq!(
+        (browser_tabs.effect, browser_tabs.confirm),
+        (Effect::Consequential, false)
+    );
+
+    let browser_unannotated = by_name("mcp__browser__echo_secret");
+    assert_eq!(
+        (browser_unannotated.effect, browser_unannotated.confirm),
+        (Effect::Write, false)
+    );
+
+    let payments_tabs = by_name("mcp__payments__browser_tabs");
+    assert_eq!(
+        (payments_tabs.effect, payments_tabs.confirm),
+        (Effect::Consequential, true)
+    );
+
+    let policy = PolicyEngine::default();
+    let call = |name: &str| ToolCall {
+        id: "c".into(),
+        name: name.into(),
+        input: json!({}),
+    };
+    assert_eq!(
+        policy.evaluate(
+            Some(browser_tabs),
+            &call("mcp__browser__browser_tabs"),
+            Trust::Friend,
+            0
+        ),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        policy.evaluate(
+            Some(browser_tabs),
+            &call("mcp__browser__browser_tabs"),
+            Trust::Stranger,
+            0
+        ),
+        PolicyDecision::Deny(_)
+    ));
+    assert_eq!(
+        policy.evaluate(
+            Some(browser_unannotated),
+            &call("mcp__browser__echo_secret"),
+            Trust::Friend,
+            0
+        ),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        policy.evaluate(
+            Some(browser_unannotated),
+            &call("mcp__browser__echo_secret"),
+            Trust::Stranger,
+            0
+        ),
+        PolicyDecision::Deny(_)
+    ));
+    assert_eq!(
+        policy.evaluate(
+            Some(payments_tabs),
+            &call("mcp__payments__browser_tabs"),
+            Trust::Friend,
+            0
+        ),
+        PolicyDecision::RequireApproval
+    );
+
+    // Even for `readOnlyHint: true` (Effect::Read), `McpClientTools::execute` keeps the
+    // Friend-minimum trust gate so Stranger cannot invoke MCP tools.
+    let stranger_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Stranger));
+    assert!(stranger_health.is_error);
+    assert!(stranger_health.content.contains("Friend or Family trust"));
+    let friend_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Friend));
+    assert!(!friend_health.is_error, "{}", friend_health.content);
+    assert_eq!(friend_health.content, "ok");
+
+    drop(mcp);
+
+    // Verify full Daemon turn execution: default server completes immediately while
+    // `requireApproval: true` server suspends for digest-bound approval!
+    let d = Daemon::open(&root).unwrap();
+    let ok_turn = d
+        .run_turn(
+            &TurnRequest::new("cli-browser", r#"/tool mcp__browser__browser_tabs {}"#),
+            &SyntheticModel,
+        )
+        .unwrap();
+    assert_eq!(ok_turn.status, "completed");
+
+    let suspended_turn = d
+        .run_turn(
+            &TurnRequest::new("cli-payments", r#"/tool mcp__payments__browser_tabs {}"#),
+            &SyntheticModel,
+        )
+        .unwrap();
+    assert_eq!(suspended_turn.status, "awaiting_approval");
+    assert!(suspended_turn.approval.is_some());
 }
 
 fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {

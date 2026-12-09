@@ -155,3 +155,67 @@ fn parse_legacy_skill_handles_heading_only_and_bom() {
     assert_eq!(s.name, "solo");
     assert_eq!(s.description, "Only Heading");
 }
+
+#[test]
+fn parse_legacy_skill_extracts_clean_descriptions_without_markdown_noise_or_midword_clipping() {
+    // 1. List-only skill strips numbered/bullet prefixes and inline markdown formatting.
+    let numbered = parse_legacy_skill(
+        "deploy-check",
+        "# Deploy Check\n\n## Steps\n1. **Verify `git_status`** using [deploy docs](https://example.com) before pushing.\n2. Run smoke checks.\n",
+        Source::Bundle,
+    );
+    assert_eq!(
+        numbered.description,
+        "Verify git_status using deploy docs before pushing."
+    );
+
+    let bulleted = parse_legacy_skill(
+        "triage",
+        "# Triage\n\n- **Check alerts** for _active_ incidents first.\n- Escalate if urgent.\n",
+        Source::Bundle,
+    );
+    assert_eq!(
+        bulleted.description,
+        "Check alerts for active incidents first."
+    );
+
+    // 2. Multi-sentence prose > 200 chars snaps to a complete sentence boundary cleanly.
+    let multi_sentence = parse_legacy_skill(
+        "ops-digest",
+        "# Ops Digest\n\nMonitors incoming alerts and routes urgent incidents to the on-call engineer. Also archives resolved tickets, generates weekly digests, updates escalation schedules, and synchronizes status across multiple downstream dashboards beyond what default rules handle.\n",
+        Source::Bundle,
+    );
+    assert_eq!(
+        multi_sentence.description,
+        "Monitors incoming alerts and routes urgent incidents to the on-call engineer."
+    );
+
+    // 3. Single long sentence > 200 chars truncates on a word boundary with `…` (never mid-word).
+    let long_sentence = parse_legacy_skill(
+        "deep-repair",
+        "# Deep Repair\n\nWalks through diagnosing and repairing broken git remotes, expired credentials, mismatched SSH keys, divergent upstream tracking branches, detached HEAD states, and corrupted packfiles across every worktree beyond the standard quick-fix flow.\n",
+        Source::Bundle,
+    );
+    assert!(
+        long_sentence.description.ends_with('…'),
+        "expected ellipsis: {}",
+        long_sentence.description
+    );
+    assert!(
+        long_sentence.description.chars().count() <= 200,
+        "too long: {}",
+        long_sentence.description.chars().count()
+    );
+    assert!(
+        !long_sentence.description.contains("beyond"),
+        "should not clip mid-sentence around 'beyond': {}",
+        long_sentence.description
+    );
+    // Ensure the last word before `…` was not cut mid-word.
+    let before_ellipsis = long_sentence.description.trim_end_matches('…');
+    assert!(
+        long_sentence.body.contains(&format!("{before_ellipsis} "))
+            || long_sentence.body.contains(&format!("{before_ellipsis},")),
+        "truncated mid-word: {before_ellipsis}"
+    );
+}

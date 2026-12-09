@@ -686,6 +686,42 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
 }
 
 #[test]
+fn volatile_context_normalizes_cli_and_local_transport_to_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>);
+    let model = CapturingSynthetic::new();
+
+    // Default (transport: None) CLI turn -> `sense: cli`.
+    let req_default = TurnRequest::new("cli-s1", "hello");
+    d.run_turn_arc(&req_default, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+
+    // Explicit `transport: Some("local")` -> normalized to `sense: cli`.
+    let mut req_local = TurnRequest::new("cli-s2", "hello local");
+    req_local.transport = Some("local".into());
+    d.run_turn_arc(&req_local, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for (idx, req) in seen.iter().enumerate() {
+        let volatile = &req.system[1].text;
+        assert!(
+            volatile.contains("sense: cli"),
+            "turn {idx} expected `sense: cli`, got: {volatile}"
+        );
+        assert!(
+            !volatile.contains("sense: local"),
+            "turn {idx} should not report `sense: local`: {volatile}"
+        );
+    }
+}
+
+#[test]
 fn model_aware_context_window_avoids_premature_compaction_on_1m_models() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(
