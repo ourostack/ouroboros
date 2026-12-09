@@ -1,0 +1,1 @@
+Hardening of a voice test fixture, not a product change and not a proven fix for the earlier shard failure: the local audio session test helper now waits for the fake Realtime server to receive the session.update by event instead of polling, with the same 1000 ms limit.

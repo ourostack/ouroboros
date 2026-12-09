@@ -54,11 +54,15 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
   const address = server.address()
   if (!address || typeof address === "string") throw new Error("no port")
   const sockets: WebSocket[] = []
+  let sessionUpdateSeen: (error?: Error) => void = () => {}
   server.on("connection", (ws) => {
     sockets.push(ws as WebSocket)
+    ws.on("close", () => sessionUpdateSeen(new Error("the fake Realtime socket closed before a session.update arrived")))
+    ws.on("error", (error) => sessionUpdateSeen(error))
     ws.on("message", (raw) => {
       const event = JSON.parse(Buffer.from(raw as Buffer).toString("utf8")) as Record<string, unknown>
       fromOpenAI.push(event)
+      if (event.type === "session.update") sessionUpdateSeen()
       if (event.type === "session.update") ws.send(JSON.stringify({ type: "session.updated", session: event.session ?? {} }))
       if (event.type === "response.create") respond(ws as WebSocket, behavior, ++responseCount)
     })
@@ -73,9 +77,20 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
     local: { mode: "conversation", ownerAlone: false, disclosure: "spoken", ownerName: "Ari", participants: "Ari, Sam", occasion: "podcast prep", ...local },
   }
   const session = new TwilioOpenAIRealtimeMediaStreamSession(fake.socket, identity, f.options, lifecycle)
+  // Resolves when the server receives the session.update (not on a poll), within the same 1000ms vi.waitFor allowed.
+  const sessionUpdate = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => sessionUpdateSeen(new Error("no session.update reached the fake Realtime server within 1000ms")), 1000)
+    sessionUpdateSeen = (error) => {
+      clearTimeout(timer)
+      if (error) reject(error)
+      else resolve()
+    }
+  })
+  sessionUpdate.catch(() => {})
+  closers.push(async () => sessionUpdateSeen(new Error("cleaned up")))
   session.attach()
   fake.handlers.message!(start("local-test-1", {}) as never)
-  await vi.waitFor(() => expect(fromOpenAI.some((e) => e.type === "session.update")).toBe(true))
+  await sessionUpdate
   await settle(120)
   return { f, fake, session, fromOpenAI, sockets }
 }
