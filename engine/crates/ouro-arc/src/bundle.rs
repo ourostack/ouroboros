@@ -43,6 +43,24 @@ pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
     write_atomic(path, text.as_bytes())
 }
 
+/// Updates `bundle-meta.json`'s `runtimeVersion` to `version` while preserving every existing
+/// field. Returns `Ok(true)` when the file was written and `Ok(false)` when already up to date.
+pub fn update_bundle_runtime_version(bundle_dir: &Path, version: &str) -> Result<bool> {
+    let version = version.trim();
+    if version.is_empty() {
+        return Ok(false);
+    }
+    let path = meta_path(bundle_dir);
+    let existed = path.is_file();
+    let mut meta = read_meta(&path)?;
+    if existed && meta.get("runtimeVersion").and_then(Value::as_str) == Some(version) {
+        return Ok(false);
+    }
+    meta.insert("runtimeVersion".into(), Value::String(version.to_string()));
+    write_meta(&path, meta)?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RollbackReceipt {
     /// The engine marker restored into `bundle-meta.json` (`None`: the key was absent in v1).

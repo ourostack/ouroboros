@@ -24,6 +24,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use serde_json::{Value, json};
 
 use crate::plugins::{MAX_FILE_BYTES, Plugin, PluginError, is_kebab_name, read_limited};
 
@@ -303,5 +307,407 @@ impl SkillRegistry {
     /// Names of built-in skills replaced by a bundle-local skill.
     pub fn shadowed(&self) -> &[String] {
         &self.shadowed
+    }
+
+    /// Merges bundle-local skills into an existing registry without failing the whole set on a
+    /// single conflict. Bundle skills shadow built-in skills; conflicts with plugin or earlier
+    /// bundle skills are skipped and reported as non-blocking notes.
+    pub fn merge_bundle_skills(&mut self, bundle_skills: Vec<Skill>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for skill in bundle_skills {
+            if let Some(existing) = self.skills.get(&skill.name) {
+                if existing.source == Source::Builtin {
+                    if !self.shadowed.contains(&skill.name) {
+                        self.shadowed.push(skill.name.clone());
+                    }
+                    self.skills.insert(skill.name.clone(), skill);
+                } else {
+                    notes.push(format!(
+                        "bundle skill `{}` skipped: already provided by {:?}",
+                        skill.name, existing.source
+                    ));
+                }
+            } else {
+                self.skills.insert(skill.name.clone(), skill);
+            }
+        }
+        notes
+    }
+}
+
+/// Result of leniently loading a bundle's `skills/` directory (supporting both strict Agent
+/// Plugins 1.0 `SKILL.md` skills and legacy v1 plain-markdown skills).
+#[derive(Debug, Clone, Default)]
+pub struct LenientSkillsLoad {
+    pub skills: Vec<Skill>,
+    pub notes: Vec<String>,
+}
+
+fn summarize_markdown(name: &str, body: &str) -> String {
+    let mut in_code_fence = false;
+    let mut first_heading: Option<String> = None;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || line.is_empty() || line == "---" || line == "***" {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            if first_heading.is_none() {
+                let heading = rest.trim_start_matches('#').trim();
+                if !heading.is_empty() {
+                    first_heading = Some(heading.to_string());
+                }
+            }
+            continue;
+        }
+        let clipped: String = line.chars().take(200).collect();
+        return clipped;
+    }
+    first_heading.unwrap_or_else(|| format!("Bundle skill `{name}`."))
+}
+
+/// Parses a legacy v1 plain-markdown skill (or one with non-strict frontmatter) into a [`Skill`].
+pub fn parse_legacy_skill(name: &str, text: &str, source: Source) -> Skill {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut description: Option<String> = None;
+    let mut allowed_tools: Vec<String> = Vec::new();
+    let mut body_start = 0usize;
+
+    let mut lines = text.split_inclusive('\n');
+    if let Some(first) = lines.next()
+        && first.trim_end_matches(['\r', '\n']) == "---"
+    {
+        let mut consumed = first.len();
+        let mut closed = false;
+        let mut parsed_desc: Option<String> = None;
+        let mut parsed_allowed: Vec<String> = Vec::new();
+        for line in lines {
+            consumed += line.len();
+            let content = line.trim_end_matches(['\r', '\n']);
+            if content == "---" {
+                closed = true;
+                break;
+            }
+            if let Some((k, v)) = content.split_once(':') {
+                let key = k.trim();
+                let val = unquote(v.trim()).unwrap_or_else(|_| v.trim().to_string());
+                if key == "description" && !val.trim().is_empty() {
+                    parsed_desc = Some(val);
+                } else if key == "allowed-tools" {
+                    parsed_allowed = parse_list(&val);
+                }
+            }
+        }
+        if closed {
+            body_start = consumed;
+            description = parsed_desc;
+            allowed_tools = parsed_allowed;
+        }
+    }
+
+    let body = text[body_start..].to_string();
+    let description = description.unwrap_or_else(|| summarize_markdown(name, &body));
+    Skill {
+        name: name.to_string(),
+        description,
+        body,
+        source,
+        allowed_tools,
+    }
+}
+
+/// Loads BOTH Agent Plugins 1.0 skills (`<dir>/<name>/SKILL.md` with YAML frontmatter) AND
+/// legacy v1 plain-markdown bundle skills (`<dir>/<name>.md` or `<dir>/<name>/SKILL.md` without
+/// strict frontmatter). One unreadable, symlinked, or malformed file records a note instead of
+/// dropping the rest of `<bundle>/skills/`.
+pub fn load_bundle_skills_lenient(dir: &Path) -> LenientSkillsLoad {
+    let mut out = LenientSkillsLoad::default();
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            out.notes
+                .push(format!("cannot read skills dir `{}`: {e}", dir.display()));
+            return out;
+        }
+    };
+    let mut dirs = Vec::new();
+    let mut md_files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                out.notes.push(format!("skills dir entry error: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                out.notes
+                    .push(format!("cannot stat `{}`: {e}", path.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            out.notes
+                .push(format!("skipped symlink `{}`", path.display()));
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            dirs.push(path);
+        } else if meta.is_file() && fname.ends_with(".md") {
+            md_files.push(path);
+        }
+    }
+    dirs.sort();
+    md_files.sort();
+
+    let mut seen = std::collections::BTreeSet::new();
+
+    // 1. Subdirectory skills (`<dir>/<name>/SKILL.md`) take precedence over flat `<name>.md`.
+    for subdir in dirs {
+        let Some(dir_name) = subdir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let file = subdir.join("SKILL.md");
+        let meta = match fs::symlink_metadata(&file) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.notes
+                    .push(format!("cannot stat `{}`: {e}", file.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            out.notes
+                .push(format!("skipped symlink `{}`", file.display()));
+            continue;
+        }
+        let bytes = match read_limited(&file, MAX_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                out.notes.push(format!("skipped `{}`: {e}", file.display()));
+                continue;
+            }
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            out.notes
+                .push(format!("skipped `{}`: not valid UTF-8", file.display()));
+            continue;
+        };
+        let skill = match Skill::parse(&text, Source::Bundle) {
+            Ok(s) if s.name == dir_name => s,
+            Ok(s) => {
+                out.notes.push(format!(
+                    "legacy skill `{dir_name}`: frontmatter name `{}` differed from directory; loaded as `{dir_name}`",
+                    s.name
+                ));
+                Skill {
+                    name: dir_name.to_string(),
+                    ..s
+                }
+            }
+            Err(_) => {
+                out.notes.push(format!(
+                    "loaded legacy bundle skill `{dir_name}` without strict frontmatter"
+                ));
+                parse_legacy_skill(dir_name, &text, Source::Bundle)
+            }
+        };
+        if seen.insert(skill.name.clone()) {
+            out.skills.push(skill);
+        } else {
+            out.notes
+                .push(format!("duplicate bundle skill `{}` ignored", skill.name));
+        }
+    }
+
+    // 2. Flat legacy markdown skills (`<dir>/<name>.md`).
+    for file in md_files {
+        let Some(stem) = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".md"))
+        else {
+            continue;
+        };
+        if stem.is_empty() || stem.eq_ignore_ascii_case("readme") {
+            continue;
+        }
+        let bytes = match read_limited(&file, MAX_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                out.notes.push(format!("skipped `{}`: {e}", file.display()));
+                continue;
+            }
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            out.notes
+                .push(format!("skipped `{}`: not valid UTF-8", file.display()));
+            continue;
+        };
+        let skill = match Skill::parse(&text, Source::Bundle) {
+            Ok(s) => s,
+            Err(_) => parse_legacy_skill(stem, &text, Source::Bundle),
+        };
+        if seen.insert(skill.name.clone()) {
+            out.skills.push(skill);
+        } else {
+            out.notes
+                .push(format!("duplicate bundle skill `{}` ignored", skill.name));
+        }
+    }
+
+    out
+}
+
+fn source_label(source: &Source) -> String {
+    match source {
+        Source::Builtin => "builtin".into(),
+        Source::Bundle => "bundle".into(),
+        Source::Plugin(name) => format!("plugin:{name}"),
+    }
+}
+
+/// Exposes progressive-disclosure `list_skills` and `load_skill` read-only tools over a
+/// [`SkillRegistry`].
+pub struct SkillTools {
+    registry: Arc<SkillRegistry>,
+}
+
+impl SkillTools {
+    pub fn new(registry: Arc<SkillRegistry>) -> Self {
+        Self { registry }
+    }
+
+    fn list_skills(&self, input: &Value) -> Result<String, String> {
+        let filter = input
+            .get("filter")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let skills: Vec<Value> = self
+            .registry
+            .list()
+            .filter(|s| match &filter {
+                Some(needle) => {
+                    s.name.to_ascii_lowercase().contains(needle)
+                        || s.description.to_ascii_lowercase().contains(needle)
+                }
+                None => true,
+            })
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "source": source_label(&s.source),
+                    "allowed_tools": s.allowed_tools,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "count": skills.len(),
+            "skills": skills,
+        })
+        .to_string())
+    }
+
+    fn load_skill(&self, input: &Value) -> Result<String, String> {
+        let raw_name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`name` (non-empty string) is required".to_string())?;
+        let found = self.registry.get(raw_name).or_else(|| {
+            let lower = raw_name.to_ascii_lowercase();
+            self.registry
+                .list()
+                .find(|s| s.name.to_ascii_lowercase() == lower)
+        });
+        let Some(skill) = found else {
+            let available: Vec<&str> = self.registry.list().map(|s| s.name.as_str()).collect();
+            return Err(format!(
+                "unknown skill `{raw_name}`; available skills: {}",
+                if available.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ));
+        };
+        let allowed = if skill.allowed_tools.is_empty() {
+            String::new()
+        } else {
+            format!("\nallowed_tools: {}", skill.allowed_tools.join(", "))
+        };
+        Ok(format!(
+            "# Skill: {}\nsource: {}\ndescription: {}{}\n\n{}",
+            skill.name,
+            source_label(&skill.source),
+            skill.description,
+            allowed,
+            skill.body.trim_start_matches(['\r', '\n'])
+        ))
+    }
+}
+
+impl ToolExecutor for SkillTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                "list_skills",
+                "List the names, descriptions, origins, and allowed-tool hints of skills currently available to this agent. Accepts an optional case-insensitive substring filter and returns structured JSON metadata without loading full skill bodies. Read-only and available at all trust levels with no side effects. Call this before load_skill when you need to discover available procedures; do not use glob or shell to scan the skills directory.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "filter": {
+                            "type": "string",
+                            "description": "Optional case-insensitive substring to filter skill names or descriptions."
+                        }
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "load_skill",
+                "Load the complete markdown instructions for a single named skill from the agent's skill registry (built-in, bundle, or pinned plugin). Accepts a required skill name and returns its metadata header plus full procedure body on demand for progressive disclosure. Read-only and available at all trust levels with no filesystem or network side effects. Use this instead of read_file for skills because it resolves built-in, legacy markdown, and plugin skills through one canonical catalog.",
+                json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Exact skill name from list_skills (for example `skill-management`)."
+                        }
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+        let result = match call.name.as_str() {
+            "list_skills" => self.list_skills(&call.input),
+            "load_skill" => self.load_skill(&call.input),
+            other => Err(format!("unknown tool `{other}`")),
+        };
+        match result {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(e) => ToolOutcome::error(e),
+        }
     }
 }

@@ -5,7 +5,7 @@
 use crate::fs::contain;
 use crate::jobs::JobManager;
 use ouro_core::{
-    CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
@@ -58,7 +58,8 @@ impl ShellTools {
         let command = a
             .get("command")
             .and_then(Value::as_str)
-            .ok_or("`command` (string) is required")?;
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("`command` (non-empty string) is required")?;
         let cwd = match a.get("cwd").and_then(Value::as_str) {
             Some(c) => contain(&self.workspace, c)?,
             None => self.workspace.canonicalize().map_err(|e| e.to_string())?,
@@ -112,44 +113,72 @@ impl ShellTools {
 
 impl ToolExecutor for ShellTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let id = json!({"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}});
+        let id = json!({
+            "type": "object",
+            "required": ["job_id"],
+            "properties": {
+                "job_id": {"type": "string", "description": "Job identifier returned by `shell` when started with `background: true`."}
+            }
+        });
         vec![
             ToolDescriptor::new(
                 "shell",
-                "Run a shell command in the sandboxed workspace. Set background to start a job that survives restarts.",
+                "Execute a shell command inside the sandboxed workspace (foreground with exit code, stdout, stderr, and overflow artifact path, or background with a persistent job_id that survives restarts). Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access is denied by the sandbox and writes outside the workspace are blocked. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
                 json!({
                     "type": "object",
                     "required": ["command"],
                     "properties": {
-                        "command": {"type": "string"},
-                        "cwd": {"type": "string", "description": "relative to the workspace"},
-                        "timeout_ms": {"type": "integer"},
-                        "background": {"type": "boolean"}
+                        "command": {"type": "string", "description": "Shell command line to run inside the sandboxed workspace."},
+                        "cwd": {"type": "string", "description": "Optional working directory relative to the workspace root."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
+                        "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."}
                     }
                 }),
             )
             .with_effect(Effect::Consequential, false),
             ToolDescriptor::new(
                 "job_status",
-                "Status, exit code and recent output of a background job.",
+                "Inspect a background shell job started with `shell` (`background: true`), returning its current status (`running`, `exited`, `dead`, or `killed`), exit code, PID, command, and recent log tail. Accepts a required job_id string and reads durable job state from `ouro-arc`. Read-only with no side effects. Use this to poll long-running background commands instead of running `ps` or reading raw log files through shell.",
                 id.clone(),
             ),
-            ToolDescriptor::new("job_kill", "Kill a background job and its whole process tree.", id)
-                .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "job_kill",
+                "Terminate a running background shell job and its entire process group, updating its durable status to `killed` in `ouro-arc`. Accepts a required job_id string and returns the final job descriptor and recent log tail. Terminates local processes and requires Friend or Family trust. Only call this to stop a job started by `shell` (`background: true`), not to inspect running jobs (use job_status instead).",
+                id,
+            )
+            .with_effect(Effect::Write, false),
         ]
     }
 
-    fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "shell" => self.run(&call.input),
+            "shell" => {
+                if ctx.trust < Trust::Friend {
+                    Err(format!(
+                        "`shell` requires Friend or Family trust; effective trust is {:?}",
+                        ctx.trust
+                    ))
+                } else {
+                    self.run(&call.input)
+                }
+            }
             "job_status" => Self::job_id(&call.input).and_then(|id| {
                 let job = self.jobs.status(id).map_err(|e| e.to_string())?;
                 Ok(self.jobs.describe(&job, 8000).to_string())
             }),
-            "job_kill" => Self::job_id(&call.input).and_then(|id| {
-                let job = self.jobs.kill(id).map_err(|e| e.to_string())?;
-                Ok(self.jobs.describe(&job, 2000).to_string())
-            }),
+            "job_kill" => {
+                if ctx.trust < Trust::Friend {
+                    Err(format!(
+                        "`job_kill` requires Friend or Family trust; effective trust is {:?}",
+                        ctx.trust
+                    ))
+                } else {
+                    Self::job_id(&call.input).and_then(|id| {
+                        let job = self.jobs.kill(id).map_err(|e| e.to_string())?;
+                        Ok(self.jobs.describe(&job, 2000).to_string())
+                    })
+                }
+            }
             other => Err(format!("unknown tool `{other}`")),
         };
         match result {

@@ -1,12 +1,20 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
-//! `arc_upsert`, `desk_search`), sandboxed workspace shell + persistent `ouro-arc` background
-//! jobs (`ouro_tools::ShellTools`), confined filesystem tools (`ouro_tools::FsTools`), verified
-//! Agent Plugins 1.0 + embedded `skill-management` (`ouro_tools::skills::SkillRegistry`), and
-//! real in-process sub-agent spawning (`DaemonSubagentSpawner` over `ouro_core::subagent`).
+//! `arc_upsert`, `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
+//! friction reporting (`report_friction`), proactive sense messaging (`send_message`),
+//! progressive-disclosure skills (`list_skills`, `load_skill`), sandboxed workspace shell +
+//! persistent `ouro-arc` background jobs (`ouro_tools::ShellTools`), confined filesystem tools
+//! (`ouro_tools::FsTools`), SSRF-hardened web reading (`ouro_tools::WebTools`), configured
+//! `agent.json` MCP client tools (`McpClientTools`), verified Agent Plugins 1.0 + embedded
+//! `skill-management`, and real in-process sub-agent spawning (`DaemonSubagentSpawner`).
 
+use crate::ENGINE_NAME;
+use crate::ENGINE_VERSION;
+use crate::mcp_client::McpClientTools;
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
+    KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
+    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, inspect_db_stats,
+    query_readonly_sql, query_readonly_table,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -23,25 +31,118 @@ use ouro_mind::{DeskKind, DeskRecord};
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
-use ouro_tools::skills::{Skill, SkillRegistry};
+use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{CompositeTools, FsTools, JobManager, ShellTools, WebTools};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 pub const SUBAGENT_ARC_KIND: &str = "subagents";
 const MAX_SEARCH_MATCHES: usize = 50;
+const MAX_FRICTION_EVIDENCE: usize = 20;
 const ALLOWED_SANDBOX_PROFILES: &[&str] = &["inherit", "workspace", "strict", "default"];
+
+/// Static runtime metadata surfaced safely by `sense_status`.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeIntrospection {
+    pub agent_name: String,
+    pub lanes: Value,
+    pub configured_senses: BTreeMap<String, bool>,
+    pub plugins: Vec<Value>,
+    pub plugin_diagnostics: Vec<String>,
+    pub skill_count: usize,
+    pub skill_notes: Vec<String>,
+}
 
 pub struct DaemonTools {
     desk: DeskRecord,
     bundle_root: PathBuf,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
+    store: Option<Arc<ArcStore>>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     sense_host: Arc<Mutex<Option<Host>>>,
+    mcp_tools: Option<Arc<McpClientTools>>,
+    runtime_info: RuntimeIntrospection,
+}
+
+fn trust_label(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Stranger => "stranger",
+        Trust::Acquaintance => "acquaintance",
+        Trust::Friend => "friend",
+        Trust::Family => "family",
+    }
+}
+
+fn infer_session_sense(session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return "cli".into();
+    }
+    let root = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Some((prefix, _)) = root.split_once(':')
+        && !prefix.trim().is_empty()
+    {
+        return prefix.trim().to_string();
+    }
+    if matches!(root, "cli" | "mcp" | "companion" | "acp") {
+        return root.to_string();
+    }
+    "cli".into()
+}
+
+fn severity_rank(sev: &str) -> Option<u8> {
+    match sev {
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "critical" => Some(4),
+        _ => None,
+    }
+}
+
+fn canonical_friction_fingerprint(
+    provided: Option<&str>,
+    component: &str,
+    symptom: &str,
+) -> String {
+    if let Some(raw) = provided.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean: String = raw
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(56)
+            .collect();
+        let trimmed = clean.trim_matches(['-', '_', '.']).to_string();
+        if !trimmed.is_empty() && trimmed == raw.to_ascii_lowercase() && raw.len() <= 56 {
+            return trimmed;
+        }
+        let hash = Sha256::digest(raw.as_bytes());
+        let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+        if trimmed.is_empty() {
+            return format!("fp-{suffix}");
+        }
+        return format!("{trimmed}-{suffix}");
+    }
+    let norm_component = component.trim().to_ascii_lowercase();
+    let norm_symptom: String = symptom
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let digest = Sha256::digest(format!("{norm_component}\0{norm_symptom}").as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("fp-{hex}")
 }
 
 impl DaemonTools {
@@ -51,13 +152,21 @@ impl DaemonTools {
             bundle_root,
             clock,
             redactor: Arc::new(SecretRedactor::new()),
+            store: None,
             on_arc_write: None,
             sense_host: Arc::new(Mutex::new(None)),
+            mcp_tools: None,
+            runtime_info: RuntimeIntrospection::default(),
         }
     }
 
     pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    pub fn with_store(mut self, store: Arc<ArcStore>) -> Self {
+        self.store = Some(store);
         self
     }
 
@@ -68,6 +177,16 @@ impl DaemonTools {
 
     pub fn with_sense_host(mut self, sense_host: Arc<Mutex<Option<Host>>>) -> Self {
         self.sense_host = sense_host;
+        self
+    }
+
+    pub fn with_mcp_tools(mut self, mcp_tools: Arc<McpClientTools>) -> Self {
+        self.mcp_tools = Some(mcp_tools);
+        self
+    }
+
+    pub fn with_runtime_info(mut self, info: RuntimeIntrospection) -> Self {
+        self.runtime_info = info;
         self
     }
 
@@ -123,7 +242,14 @@ impl DaemonTools {
         let kind = input["kind"].as_str().ok_or("`kind` is required")?;
         let id = input["id"].as_str().ok_or("`id` is required")?;
         let body = input.get("body").ok_or("`body` is required")?;
-        let store = ArcStore::open_bundle(&self.bundle_root).map_err(|e| e.to_string())?;
+        let opened;
+        let store: &ArcStore = match &self.store {
+            Some(s) => s.as_ref(),
+            None => {
+                opened = ArcStore::open_bundle(&self.bundle_root).map_err(|e| e.to_string())?;
+                &opened
+            }
+        };
         let generation = match store.get_record(kind, id).map_err(|e| e.to_string())? {
             Some(existing) => store
                 .cas_update(kind, id, existing.generation, body)
@@ -136,6 +262,372 @@ impl DaemonTools {
             hook();
         }
         Ok(format!("{kind}/{id} saved at generation {generation}"))
+    }
+
+    fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`arc_query` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let sql = input
+            .get("sql")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let table = input
+            .get("table")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if sql.is_some() && table.is_some() {
+            return Err("pass either `sql` or `table`, not both".into());
+        }
+        if sql.is_none() && table.is_none() {
+            return Err(format!(
+                "either `sql` (read-only SELECT/PRAGMA) or `table` is required; queryable tables: {}",
+                QUERYABLE_TABLES.join(", ")
+            ));
+        }
+
+        let max_rows = match input.get("limit") {
+            None | Some(Value::Null) => DEFAULT_QUERY_MAX_ROWS,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
+                if raw == 0 {
+                    return Err("`limit` must be at least 1".into());
+                }
+                usize::try_from(raw)
+                    .unwrap_or(MAX_QUERY_ROWS_CAP)
+                    .min(MAX_QUERY_ROWS_CAP)
+            }
+        };
+        let max_bytes = match input.get("max_bytes") {
+            None | Some(Value::Null) => DEFAULT_QUERY_MAX_BYTES,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| "`max_bytes` must be a positive integer".to_string())?;
+                if raw < 1024 {
+                    return Err("`max_bytes` must be at least 1024".into());
+                }
+                usize::try_from(raw)
+                    .unwrap_or(MAX_QUERY_BYTES_CAP)
+                    .min(MAX_QUERY_BYTES_CAP)
+            }
+        };
+        let opts = QueryOptions {
+            max_rows,
+            max_bytes,
+        };
+
+        let db_path = ouro_arc::bundle_db_path(&self.bundle_root);
+        if !db_path.is_file() {
+            return Ok(json!({
+                "exists": false,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "truncated": false,
+                "truncation_reason": null,
+            })
+            .to_string());
+        }
+
+        let result = if let Some(raw_sql) = sql {
+            query_readonly_sql(&db_path, raw_sql, opts).map_err(|e| e.to_string())?
+        } else if let Some(tbl) = table {
+            let offset = match input.get("offset") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .ok_or_else(|| "`offset` must be a non-negative integer".to_string())?;
+                    usize::try_from(raw).unwrap_or(usize::MAX)
+                }
+            };
+            let opt_str = |k: &str| {
+                input
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let filter = TableLookupFilter {
+                id: opt_str("id"),
+                lane: opt_str("lane"),
+                kind: opt_str("kind"),
+                day: opt_str("day"),
+                status: opt_str("status"),
+                offset,
+            };
+            query_readonly_table(&db_path, tbl, &filter, opts).map_err(|e| e.to_string())?
+        } else {
+            return Err("either `sql` or `table` is required".into());
+        };
+
+        let raw_json = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+        let scrubbed = self.redactor.redact_value(&raw_json);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn sense_status(&self, ctx: &ToolContext) -> Result<String, String> {
+        let host = self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let sock_path = crate::sense_bridge::default_sense_socket_path(&self.bundle_root);
+        let socket_present = sock_path.exists();
+
+        let (paused, sense_paused_map): (bool, BTreeMap<String, bool>) = match &self.store {
+            Some(store) => {
+                let p = store.flag("paused").unwrap_or(false);
+                let mut per = BTreeMap::new();
+                for name in self.runtime_info.configured_senses.keys() {
+                    let sp = p || store.flag(&format!("paused:{name}")).unwrap_or(false);
+                    per.insert(name.clone(), sp);
+                }
+                (p, per)
+            }
+            None => (false, BTreeMap::new()),
+        };
+
+        let mut sense_entries = Vec::new();
+        for (name, enabled) in &self.runtime_info.configured_senses {
+            let connected = host.as_ref().is_some_and(|h| h.is_connected(name));
+            let health_report = host.as_ref().and_then(|h| h.health(name));
+            let health = health_report.as_ref().map(|h| {
+                json!({
+                    "status": h.status,
+                    "detail": h.detail.as_deref().map(|d| self.redactor.redact(d)),
+                })
+            });
+            let status = if let Some(h) = &health_report {
+                serde_json::to_value(h.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "running".into())
+            } else if connected {
+                "connected".into()
+            } else if *enabled {
+                "configured".into()
+            } else {
+                "disabled".into()
+            };
+            sense_entries.push(json!({
+                "id": name,
+                "enabled": enabled,
+                "connected": connected,
+                "status": status,
+                "paused": sense_paused_map.get(name).copied().unwrap_or(paused),
+                "health": health,
+            }));
+        }
+
+        let mcp_snapshot = self
+            .mcp_tools
+            .as_ref()
+            .map(|m| m.status_snapshot())
+            .unwrap_or_else(|| {
+                json!({
+                    "configured": 0,
+                    "connected": 0,
+                    "failed": 0,
+                    "attempted": false,
+                    "servers": [],
+                    "diagnostics": [],
+                })
+            });
+
+        let db_path = ouro_arc::bundle_db_path(&self.bundle_root);
+        let db_stats = inspect_db_stats(&db_path)
+            .ok()
+            .and_then(|s| serde_json::to_value(s).ok())
+            .unwrap_or_else(|| {
+                json!({
+                    "path": db_path.display().to_string(),
+                    "exists": db_path.is_file(),
+                    "size_bytes": 0,
+                    "wal_bytes": 0,
+                    "tables": {},
+                })
+            });
+
+        let agent = if self.runtime_info.agent_name.is_empty() {
+            ctx.bundle_id.clone()
+        } else {
+            self.runtime_info.agent_name.clone()
+        };
+        let payload = json!({
+            "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+            "agent": agent,
+            "session": {
+                "session_id": ctx.session_id,
+                "sense": infer_session_sense(&ctx.session_id),
+                "effective_trust": trust_label(ctx.trust),
+                "subagent_depth": ctx.subagent_depth,
+            },
+            "lanes": self.runtime_info.lanes,
+            "senses": {
+                "paused": paused,
+                "socket_path": sock_path.display().to_string(),
+                "socket_present": socket_present,
+                "host_attached": host.is_some(),
+                "entries": sense_entries,
+            },
+            "mcp_servers": mcp_snapshot,
+            "extensions": {
+                "plugins_count": self.runtime_info.plugins.len(),
+                "plugins": self.runtime_info.plugins,
+                "plugin_diagnostics": self.runtime_info.plugin_diagnostics,
+                "skills_count": self.runtime_info.skill_count,
+                "skill_notes": self.runtime_info.skill_notes,
+            },
+            "database": db_stats,
+        });
+        let scrubbed = self.redactor.redact_value(&payload);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`report_friction` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let component = input
+            .get("component")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`component` (non-empty string) is required".to_string())?;
+        let severity = input
+            .get("severity")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| severity_rank(s).is_some())
+            .ok_or_else(|| {
+                "`severity` must be one of `low`, `medium`, `high`, or `critical`".to_string()
+            })?;
+        let symptom = input
+            .get("symptom")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`symptom` (non-empty string) is required".to_string())?;
+        let provided_fp = input.get("fingerprint").and_then(Value::as_str);
+        let evidence = input
+            .get("evidence")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| self.redactor.redact(s));
+        let suggested_fix = input
+            .get("suggested_fix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| self.redactor.redact(s));
+
+        let clean_component = self.redactor.redact(component);
+        let clean_symptom = self.redactor.redact(symptom);
+        let fingerprint =
+            canonical_friction_fingerprint(provided_fp, &clean_component, &clean_symptom);
+        let now = self.clock.now_ms();
+        let dir = self.bundle_root.join("desk").join("_friction");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create desk/_friction: {e}"))?;
+        let file_name = format!("{fingerprint}.json");
+        let path = dir.join(&file_name);
+
+        let (entry, deduplicated) = if path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(mut existing) = serde_json::from_str::<Value>(&text)
+            && existing.is_object()
+        {
+            let occurrences = existing["occurrences"]
+                .as_u64()
+                .unwrap_or(1)
+                .saturating_add(1);
+            let old_sev = existing["severity"].as_str().unwrap_or("low");
+            let merged_sev =
+                if severity_rank(&severity).unwrap_or(1) >= severity_rank(old_sev).unwrap_or(1) {
+                    severity.clone()
+                } else {
+                    old_sev.to_string()
+                };
+            let mut ev_list: Vec<String> = existing["evidence"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(ev) = evidence
+                && !ev_list.contains(&ev)
+            {
+                if ev_list.len() >= MAX_FRICTION_EVIDENCE {
+                    ev_list.remove(0);
+                }
+                ev_list.push(ev);
+            }
+            existing["occurrences"] = json!(occurrences);
+            existing["severity"] = json!(merged_sev);
+            existing["last_seen_ms"] = json!(now);
+            existing["last_session_id"] = json!(ctx.session_id);
+            existing["evidence"] = json!(ev_list);
+            if let Some(fix) = suggested_fix {
+                existing["suggested_fix"] = json!(fix);
+            }
+            (existing, true)
+        } else {
+            let ev_list: Vec<String> = evidence.into_iter().collect();
+            let fresh = json!({
+                "schema": "friction/1",
+                "fingerprint": fingerprint,
+                "component": clean_component,
+                "severity": severity,
+                "symptom": clean_symptom,
+                "occurrences": 1,
+                "first_seen_ms": now,
+                "last_seen_ms": now,
+                "first_session_id": ctx.session_id,
+                "last_session_id": ctx.session_id,
+                "evidence": ev_list,
+                "suggested_fix": suggested_fix,
+            });
+            (fresh, false)
+        };
+
+        let pretty = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?
+        );
+        let tmp = dir.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            random_hex(&OsRng, 4)
+        ));
+        std::fs::write(&tmp, pretty.as_bytes())
+            .map_err(|e| format!("failed writing friction entry: {e}"))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("failed committing friction entry: {e}"))?;
+
+        Ok(json!({
+            "recorded": true,
+            "deduplicated": deduplicated,
+            "fingerprint": entry["fingerprint"],
+            "occurrences": entry["occurrences"],
+            "severity": entry["severity"],
+            "path": format!("desk/_friction/{file_name}"),
+        })
+        .to_string())
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records.
@@ -205,39 +697,112 @@ impl ToolExecutor for DaemonTools {
         vec![
             ToolDescriptor::new(
                 "desk_record_write",
-                "Append a note to today's diary in desk/_record.",
-                json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+                "Append a dated entry to today's markdown diary under `desk/_record/diary/`. Accepts a non-empty text string and returns the destination file path without overwriting earlier lines. Persists local bundle state and requires Friend or Family trust. Use this for durable episodic notes and decisions; use friend_note_write for person-specific context, arc_upsert for structured continuity records, and report_friction for broken tools or environment issues.",
+                json!({
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": {"type": "string", "description": "Markdown text to append to today's diary file."}
+                    }
+                }),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "friend_note_write",
-                "Append a note about a friend to desk/_record/notes.",
-                json!({"type":"object","properties":{"friend":{"type":"string"},"text":{"type":"string"}},"required":["friend","text"]}),
+                "Append a situated note about a specific person to `desk/_record/notes/friend-<friend>.md`. Accepts a plain friend identifier (without path separators) and text, returning the updated file path while preserving prior notes. Persists local bundle state and requires Friend or Family trust. Use this for durable relationship context; use desk_record_write for general diary entries and arc_upsert for structured commitments or obligations.",
+                json!({
+                    "type": "object",
+                    "required": ["friend", "text"],
+                    "properties": {
+                        "friend": {"type": "string", "description": "Plain friend identifier or slug without path separators."},
+                        "text": {"type": "string", "description": "Markdown note to append for this friend."}
+                    }
+                }),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "arc_upsert",
-                "Create or update one arc record (obligation, care, intention, commitment...).",
-                json!({"type":"object","properties":{"kind":{"type":"string"},"id":{"type":"string"},"body":{"type":"object"}},"required":["kind","id","body"]}),
+                "Create or atomically update one structured continuity record in `state/ouro.db` (such as `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`). Accepts kind, id, and a JSON object body, returning the saved record path and monotonic generation while marking git-sync snapshots dirty. Mutates `ouro.db` and requires Friend or Family trust. Use arc_query to read existing rows before overwriting, and use desk_record_write for freeform diary prose.",
+                json!({
+                    "type": "object",
+                    "required": ["kind", "id", "body"],
+                    "properties": {
+                        "kind": {"type": "string", "description": "Record kind (for example `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`)."},
+                        "id": {"type": "string", "description": "Stable relative record identifier within the kind."},
+                        "body": {"type": "object", "description": "JSON object payload for the record."}
+                    }
+                }),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "desk_search",
-                "Search the agent's diary, notes, and arc continuity records.",
-                json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+                "Run a case-insensitive substring search across `desk/_record/diary/`, `desk/_record/notes/`, and typed continuity records in `state/ouro.db`, returning up to 50 redacted snippets with source pointers. Accepts a required query string and performs no mutations. Read-only with no side effects. Use this for quick keyword recall across prose notes and continuity records; use arc_query when you need SQL filtering, sorting, counts, or schema inspection over `ouro.db`.",
+                json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "description": "Case-insensitive keyword or phrase to search for."}
+                    }
+                }),
             )
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
-                "send_message",
-                "Send a proactive outbound message to a conversation through a connected sense (requires Friend or Family trust).",
+                "arc_query",
+                "Run a bounded, strictly read-only query over `state/ouro.db` via either a read-only SQL statement (`SELECT`, `WITH ... SELECT`, or allowlisted `PRAGMA table_info(...)`) or a structured table lookup (`obligations`, `episodes`, `intentions`, `habits`, `packets`, `cares`, `commitments`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, or `arc_records`/`records`). Enforces `SQLITE_OPEN_READ_ONLY` plus `PRAGMA query_only = ON`, row/byte limits (default 100 rows / 64 KiB, max 500 rows / 128 KiB), and SecretRedactor scrubbing, returning structured JSON columns and rows. Read-only against SQLite with no mutations; requires Friend or Family trust. Use this instead of shell `sqlite3` or reading `state/ouro.db` with read_file, and use desk_search for full-text prose searches across diary markdown files.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "sense": {"type": "string", "description": "Target sense id (e.g. teams, imessage, a2a, ahp)."},
+                        "sql": {"type": "string", "description": "Single read-only SQL statement (`SELECT`, `WITH ... SELECT`, `EXPLAIN QUERY PLAN SELECT`, or allowlisted `PRAGMA`). Mutually exclusive with `table`."},
+                        "table": {"type": "string", "description": "Structured table name (`obligations`, `episodes`, `intentions`, `habits`, `packets`, `cares`, `commitments`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, `arc_records`, or `records`). Mutually exclusive with `sql`."},
+                        "id": {"type": "string", "description": "Optional exact record id filter for structured `table` lookup."},
+                        "lane": {"type": "string", "enum": ["outward", "inner"], "description": "Optional lane filter when querying `obligations`."},
+                        "kind": {"type": "string", "description": "Optional kind filter when querying `arc_records`/`records`."},
+                        "day": {"type": "string", "description": "Optional `YYYY-MM-DD` day filter when querying `flight_events`."},
+                        "status": {"type": "string", "description": "Optional status filter for `jobs`, `turn_attempts`, or `side_effect_journal`."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Optional row offset for structured `table` lookup pagination (default 0)."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_QUERY_ROWS_CAP, "description": "Maximum rows to return (default 100, capped at 500)."},
+                        "max_bytes": {"type": "integer", "minimum": 1024, "maximum": MAX_QUERY_BYTES_CAP, "description": "Maximum serialized row payload bytes (default 65536, capped at 131072)."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "sense_status",
+                "Inspect the daemon's live runtime state in one structured JSON snapshot: connected senses on `sense.sock`, pause switches, configured and connected `mcpServers` with diagnostics, loaded plugins and skill count, current session sense and effective trust level, active outward/inner model lanes, and `state/ouro.db` size and table row counts. Takes no required arguments and redacts all outputs through SecretRedactor without exposing tokens or credentials. Read-only and available at all trust levels with no side effects. Use this for self-diagnostics instead of running `ps`, inspecting sockets, or reading redacted config files through shell.",
+                json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+            )
+            .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "report_friction",
+                "Record a structured, deduplicated friction report under `desk/_friction/` whenever a tool, sense, MCP server, skill, or sandbox environment behaves unexpectedly or blocks a task. Accepts component, severity (`low`, `medium`, `high`, or `critical`), symptom, plus optional fingerprint, evidence pointer, and suggested_fix; repeated reports with the same fingerprint increment occurrences, keep the higher severity, and merge unique evidence pointers while scrubbing secrets. Writes local bundle state under `desk/_friction/` and requires Friend or Family trust. Use this to log harness or environment defects for closed-loop improvement rather than burying bug reports in diary entries.",
+                json!({
+                    "type": "object",
+                    "required": ["component", "severity", "symptom"],
+                    "properties": {
+                        "component": {"type": "string", "description": "Affected subsystem or tool (for example `tool:shell`, `mcp:browser`, `sense:teams`, `skill:triage`, or `env:sandbox`)."},
+                        "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Operational impact level of the defect."},
+                        "symptom": {"type": "string", "description": "Concrete, observable failure or unexpected behavior."},
+                        "fingerprint": {"type": "string", "description": "Optional stable deduplication key; derived deterministically from component and symptom when omitted."},
+                        "evidence": {"type": "string", "description": "Optional non-secret pointer to evidence (tool call id, file path, exit code, or session id)."},
+                        "suggested_fix": {"type": "string", "description": "Optional concrete diagnosis or workaround hypothesis."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "send_message",
+                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense, conversation_id, and text strings, returning a delivery receipt with the assigned message_id. Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this only for cross-channel or proactive outreach to another conversation; reply directly in your normal assistant response when answering the current conversation.",
+                json!({
+                    "type": "object",
+                    "required": ["sense", "conversation_id", "text"],
+                    "properties": {
+                        "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier."},
-                        "text": {"type": "string", "description": "Message text to deliver."}
-                    },
-                    "required": ["sense", "conversation_id", "text"]
+                        "text": {"type": "string", "description": "Outbound message text to deliver."}
+                    }
                 }),
             )
             .with_effect(Effect::Write, false),
@@ -274,6 +839,9 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`query` is required".to_string())
                 .map(|q| self.search(q).to_string()),
+            "arc_query" => self.arc_query(&call.input, ctx),
+            "sense_status" => self.sense_status(ctx),
+            "report_friction" => self.report_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
@@ -287,13 +855,14 @@ impl ToolExecutor for DaemonTools {
     }
 }
 
-/// Loaded Agent Plugins 1.0 + merged SkillRegistry (including embedded `skill-management`).
+/// Loaded Agent Plugins 1.0 + merged SkillRegistry (including embedded `skill-management` and
+/// both Agent Plugins 1.0 and legacy v1 plain-markdown bundle skills).
 pub struct BundleExtensions {
     pub plugins: Vec<Plugin>,
     pub skills: SkillRegistry,
     /// Blocking lockfile or pinned-plugin integrity errors (never set for legacy v1 markdown skills).
     pub plugin_diagnostics: Vec<String>,
-    /// Non-blocking informational notes for legacy v1 bundle skills lacking frontmatter.
+    /// Non-blocking informational notes for legacy v1 bundle skills or skipped entries.
     pub skill_notes: Vec<String>,
 }
 
@@ -322,26 +891,25 @@ impl BundleExtensions {
         for p in &plugins {
             builder = builder.with_plugin(p);
         }
-        // Try merging bundle-local Agent Plugins 1.0 skills; legacy v1 plain-markdown skills
-        // without YAML frontmatter are already loaded by `ouro_mind::Bundle` and never block boot.
-        let bundle_skills_dir = bundle_root.join("skills");
-        let skills = if bundle_skills_dir.is_dir() {
-            let mut with_bundle = SkillRegistry::builder()
-                .with_builtin()
-                .with_bundle_dir(&bundle_skills_dir);
-            for p in &plugins {
-                with_bundle = with_bundle.with_plugin(p);
+        let mut skills = match builder.build() {
+            Ok(reg) => reg,
+            Err(e) => {
+                plugin_diagnostics.push(format!("plugin skills conflict: {e}"));
+                SkillRegistry::builder()
+                    .with_builtin()
+                    .build()
+                    .unwrap_or_default()
             }
-            match with_bundle.build() {
-                Ok(reg) => reg,
-                Err(e) => {
-                    skill_notes.push(format!("legacy bundle skills: {e}"));
-                    builder.build().unwrap_or_default()
-                }
-            }
-        } else {
-            builder.build().unwrap_or_default()
         };
+        // Load BOTH Agent Plugins 1.0 skills and legacy v1 plain-markdown skills from
+        // `<bundle>/skills/` gracefully so one bad or legacy file never drops the rest.
+        let bundle_skills_dir = bundle_root.join("skills");
+        if bundle_skills_dir.is_dir() {
+            let loaded = load_bundle_skills_lenient(&bundle_skills_dir);
+            skill_notes.extend(loaded.notes);
+            let merge_notes = skills.merge_bundle_skills(loaded.skills);
+            skill_notes.extend(merge_notes);
+        }
         Self {
             plugins,
             skills,
@@ -368,25 +936,34 @@ pub struct BaseToolsSpec<'a> {
     pub redactor: Arc<SecretRedactor>,
     pub on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     pub sense_host: Arc<Mutex<Option<Host>>>,
+    pub skills: Arc<SkillRegistry>,
+    pub mcp_tools: Arc<McpClientTools>,
+    pub runtime_info: RuntimeIntrospection,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
-/// Builds the full base toolset for a bundle workspace: durable memory + confined fs + sandboxed
-/// shell with persistent `ouro-arc` background jobs + any extra executors (such as MCP tools).
+/// Builds the full base toolset for a bundle workspace: durable memory + read-only SQLite
+/// introspection + runtime status + friction reporting + progressive-disclosure skills + confined
+/// fs + sandboxed shell with persistent `ouro-arc` background jobs + web reader + configured MCP
+/// client tools + any caller-supplied extra executors.
 pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
     let jobs_dir = spec.bundle_root.join("state").join("jobs");
     let overflow_dir = spec.bundle_root.join("state").join("overflow");
     let jobs = Arc::new(JobManager::new(
-        spec.store,
+        Arc::clone(&spec.store),
         Arc::clone(&spec.sandbox),
         jobs_dir,
     ));
     let mut daemon_tools = DaemonTools::new(spec.bundle_root.to_path_buf(), spec.clock)
         .with_redactor(spec.redactor)
-        .with_sense_host(spec.sense_host);
+        .with_store(spec.store)
+        .with_sense_host(spec.sense_host)
+        .with_mcp_tools(Arc::clone(&spec.mcp_tools))
+        .with_runtime_info(spec.runtime_info);
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(hook);
     }
+    let skill_tools = SkillTools::new(spec.skills);
     let fs = FsTools::new(spec.workspace_root);
     let shell = ShellTools::new(
         spec.workspace_root,
@@ -398,9 +975,11 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
     let web = WebTools::new();
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
+        Arc::new(skill_tools),
         Arc::new(fs),
         Arc::new(shell),
         Arc::new(web),
+        spec.mcp_tools,
     ];
     members.extend(spec.extra);
     (Arc::new(CompositeTools::new(members)), jobs)

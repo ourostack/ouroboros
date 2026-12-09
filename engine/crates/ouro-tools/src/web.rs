@@ -419,11 +419,7 @@ impl ToolExecutor for WebTools {
         vec![
             ToolDescriptor::new(
                 "fetch_url",
-                "Read a public web page (http/https) as clean text, or watch a YouTube video \
-                 (youtube.com/watch, youtu.be, youtube.com/shorts, youtube.com/live) to retrieve \
-                 its title, channel, duration, description, and full timestamped transcript. \
-                 Requires Friend or Family trust; private/local addresses are refused. Supports \
-                 offset and max_chars pagination.",
+                "Fetch a public HTTP or HTTPS web page as clean readable text, or retrieve a YouTube video's metadata and full timestamped transcript (`youtube.com/watch`, `youtu.be`, `youtube.com/shorts`, `youtube.com/live`). Accepts url plus optional offset and max_chars (default 24000, max 60000) for pagination, enforces a 2 MiB download cap and 20s timeout, and blocks loopback, private, link-local, and metadata addresses with DNS pinning on every redirect hop. Performs outbound network reads and requires Friend or Family trust. Use this for public articles, documentation, and YouTube videos; use `mcp__browser__*` tools instead when a site requires JavaScript rendering, authenticated sessions, or interactive clicks, and do not use shell curl because the shell sandbox denies network access.",
                 json!({
                     "type": "object",
                     "required": ["url"],

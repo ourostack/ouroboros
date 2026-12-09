@@ -1,0 +1,310 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ouro_arc::{
+    ArcStore, HabitInput, KIND_HABITS, KIND_OBLIGATIONS, QueryOptions, TableLookupFilter,
+    day_from_ms, inspect_db_stats, is_operational_habit_file, query_readonly_sql,
+    query_readonly_table, sync_bundle_habits_dir, update_bundle_runtime_version,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn habits_sync_loads_valid_markdown_skips_operational_files_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "habits/morning-check.md",
+        "---\ntitle: Morning Check\ncadence: daily\nstatus: active\nlastRun: 2026-12-01T08:00:00Z\n---\nCheck inbox and obligations.\n",
+    );
+    write(
+        root,
+        "habits/weekly-review.md",
+        "---\ntitle: Weekly Review\ncadence: weekly\nstatus: active\n---\nReview open commitments.\n",
+    );
+    // Operational artifacts that live bundles carry in habits/ must be skipped cleanly.
+    write(root, "habits/runner.log", "2026-12-01 started\n");
+    write(root, "habits/run-habit.sh", "#!/bin/sh\necho hi\n");
+    write(
+        root,
+        "habits/morning-check-ledger.md",
+        "---\ntitle: Ledger\n---\n- ran at 08:00\n",
+    );
+    write(
+        root,
+        "habits/morning-check-receipts.md",
+        "# Receipts\n- ok\n",
+    );
+    write(root, "habits/README.md", "# Habits directory\n");
+    write(
+        root,
+        "habits/plain-notes.md",
+        "# Plain note without frontmatter\nJust scratchpad notes.\n",
+    );
+
+    assert!(is_operational_habit_file("runner.log"));
+    assert!(is_operational_habit_file("run-habit.sh"));
+    assert!(is_operational_habit_file("morning-check-ledger.md"));
+    assert!(is_operational_habit_file("morning-check-receipts.md"));
+    assert!(is_operational_habit_file("README.md"));
+    assert!(!is_operational_habit_file("morning-check.md"));
+
+    let store = ArcStore::open_bundle(root).unwrap();
+    let first = sync_bundle_habits_dir(root, &store).unwrap();
+    assert_eq!(first.inserted, 2);
+    assert_eq!(first.updated, 0);
+    assert_eq!(first.unchanged, 0);
+    assert!(first.skipped.len() >= 6, "skipped: {:?}", first.skipped);
+
+    let rows = store.list(KIND_HABITS).unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["morning-check", "weekly-review"]);
+    assert_eq!(rows[0].generation, 1);
+    assert_eq!(rows[0].body["title"], "Morning Check");
+    assert_eq!(rows[0].body["cadence"], "daily");
+
+    // Re-running with identical files makes zero writes and keeps generation 1.
+    let second = sync_bundle_habits_dir(root, &store).unwrap();
+    assert_eq!(second.inserted, 0);
+    assert_eq!(second.updated, 0);
+    assert_eq!(second.unchanged, 2);
+    assert_eq!(
+        store
+            .get_record(KIND_HABITS, "morning-check")
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+
+    // Modifying one habit updates only that row and bumps its generation.
+    let mut fm = BTreeMap::new();
+    fm.insert("title".into(), "Morning Check v2".into());
+    fm.insert("cadence".into(), "daily".into());
+    let updated = store
+        .sync_habits(&[HabitInput {
+            file: "morning-check.md".into(),
+            title: "Morning Check v2".into(),
+            cadence: Some("daily".into()),
+            last_run: None,
+            status: Some("active".into()),
+            frontmatter: fm,
+            body: "Updated body".into(),
+        }])
+        .unwrap();
+    assert_eq!(updated.updated, 1);
+    let rec = store
+        .get_record(KIND_HABITS, "morning-check")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.generation, 2);
+    assert_eq!(rec.body["title"], "Morning Check v2");
+}
+
+#[test]
+fn compact_flight_events_prunes_by_age_and_max_rows_and_vacuums() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let payload = "x".repeat(4096);
+
+    // Anchor "now" at 2026-12-10T00:00:00Z (ms = 20797 days * 86_400_000).
+    let now_day_idx: u64 = 20_797;
+    let now_ms = now_day_idx * 86_400_000;
+    let old_day_1 = day_from_ms((now_day_idx - 60) * 86_400_000);
+    let old_day_2 = day_from_ms((now_day_idx - 35) * 86_400_000);
+    let recent_day_1 = day_from_ms((now_day_idx - 5) * 86_400_000);
+    let recent_day_2 = day_from_ms(now_ms);
+
+    for i in 0..40 {
+        store
+            .append_flight_event(&old_day_1, &json!({"i": i, "pad": payload}))
+            .unwrap();
+        store
+            .append_flight_event(&old_day_2, &json!({"i": i, "pad": payload}))
+            .unwrap();
+    }
+    for i in 0..6 {
+        store
+            .append_flight_event(&recent_day_1, &json!({"day": "r1", "i": i}))
+            .unwrap();
+    }
+    for i in 0..4 {
+        store
+            .append_flight_event(&recent_day_2, &json!({"day": "r2", "i": i}))
+            .unwrap();
+    }
+
+    // Retain 30 days + cap at 7 total rows -> deletes all 80 old rows by age, then 3 oldest
+    // recent rows by cap, leaving the 3 newest from recent_day_1 + all 4 from recent_day_2.
+    let receipt = store.compact_flight_events_at(now_ms, 30, Some(7)).unwrap();
+    assert_eq!(receipt.before_rows, 90);
+    assert_eq!(receipt.deleted_by_age, 80);
+    assert_eq!(receipt.deleted_by_cap, 3);
+    assert_eq!(receipt.deleted_total, 83);
+    assert_eq!(receipt.after_rows, 7);
+    assert!(receipt.vacuumed);
+    assert!(
+        receipt.after_bytes < receipt.before_bytes,
+        "expected VACUUM + WAL truncate to reclaim space: before={} after={}",
+        receipt.before_bytes,
+        receipt.after_bytes
+    );
+
+    assert!(store.flight_events(&old_day_1).unwrap().is_empty());
+    assert!(store.flight_events(&old_day_2).unwrap().is_empty());
+    let r1 = store.flight_events(&recent_day_1).unwrap();
+    assert_eq!(r1.len(), 3);
+    assert_eq!(r1[0]["i"], 3);
+    assert_eq!(store.flight_events(&recent_day_2).unwrap().len(), 4);
+}
+
+#[test]
+fn readonly_query_enforces_read_only_bounds_and_structured_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    store
+        .put_record(
+            KIND_OBLIGATIONS,
+            "obl-1",
+            &json!({"title": "Ship parity", "status": "open"}),
+        )
+        .unwrap();
+    store
+        .put_record(
+            "obligations/inner",
+            "inner-1",
+            &json!({"title": "Check logs", "status": "open"}),
+        )
+        .unwrap();
+    store
+        .put_record("claims", "claim-1", &json!({"fact": "verified"}))
+        .unwrap();
+
+    // SELECT, WITH, EXPLAIN QUERY PLAN, and allowlisted PRAGMA succeed.
+    let res = query_readonly_sql(
+        store.path(),
+        "SELECT id, lane FROM obligations ORDER BY lane, id;",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res.row_count, 2);
+    assert_eq!(res.columns, vec!["id", "lane"]);
+
+    let cte = query_readonly_sql(
+        store.path(),
+        "WITH o AS (SELECT id FROM obligations) SELECT COUNT(*) AS n FROM o",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(cte.rows[0]["n"], 2);
+
+    let pragma = query_readonly_sql(
+        store.path(),
+        "PRAGMA table_info(obligations)",
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(pragma.row_count >= 5);
+
+    // Semicolon inside a SQL string literal is valid.
+    let semi =
+        query_readonly_sql(store.path(), "SELECT ';' AS sep", QueryOptions::default()).unwrap();
+    assert_eq!(semi.rows[0]["sep"], ";");
+
+    // Every mutating, CTE-smuggled write, stacked, or unsafe PRAGMA query must be rejected fail-closed.
+    for forbidden in [
+        "DELETE FROM obligations",
+        "WITH x AS (SELECT 1) DELETE FROM obligations",
+        "UPDATE obligations SET body = '{}'",
+        "INSERT INTO habits (id, body, generation) VALUES ('x', '{}', 1)",
+        "DROP TABLE obligations",
+        "ALTER TABLE obligations ADD COLUMN x TEXT",
+        "CREATE TABLE evil (id TEXT)",
+        "VACUUM",
+        "ATTACH DATABASE ':memory:' AS m",
+        "PRAGMA query_only = OFF",
+        "PRAGMA writable_schema = ON",
+        "SELECT 1; DELETE FROM obligations",
+        "/* stealth */ DELETE FROM obligations",
+        "-- comment\nDROP TABLE obligations",
+    ] {
+        let err = query_readonly_sql(store.path(), forbidden, QueryOptions::default());
+        assert!(
+            err.is_err(),
+            "expected refusal for `{forbidden}`, got {err:?}"
+        );
+    }
+
+    // Confirm nothing was mutated.
+    assert_eq!(store.list(KIND_OBLIGATIONS).unwrap().len(), 1);
+
+    // Structured lookup supports `records` alias for `arc_records` and table-specific filters.
+    let recs = query_readonly_table(
+        store.path(),
+        "records",
+        &TableLookupFilter {
+            kind: Some("claims".into()),
+            ..TableLookupFilter::default()
+        },
+        QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(recs.row_count, 1);
+    assert_eq!(recs.rows[0]["id"], "claim-1");
+    assert_eq!(recs.rows[0]["body"]["fact"], "verified");
+
+    // Row cap truncation works cleanly.
+    let capped = query_readonly_sql(
+        store.path(),
+        "SELECT id FROM obligations ORDER BY id",
+        QueryOptions {
+            max_rows: 1,
+            max_bytes: 65_536,
+        },
+    )
+    .unwrap();
+    assert_eq!(capped.row_count, 1);
+    assert!(capped.truncated);
+    assert_eq!(capped.truncation_reason.as_deref(), Some("row_limit"));
+
+    let stats = inspect_db_stats(store.path()).unwrap();
+    assert!(stats.exists);
+    assert!(stats.size_bytes > 0);
+    assert_eq!(stats.tables.get("obligations"), Some(&2));
+    assert_eq!(stats.tables.get("arc_records"), Some(&1));
+}
+
+#[test]
+fn update_bundle_runtime_version_preserves_existing_fields_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("bundle-meta.json");
+    std::fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&json!({
+            "engine": "rust-v2",
+            "schemaRevision": 3,
+            "runtimeVersion": "0.1.0-alpha.1814",
+            "custom": {"keep": true}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(update_bundle_runtime_version(dir.path(), "2.0.0-alpha.4").unwrap());
+    let updated: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(updated["runtimeVersion"], "2.0.0-alpha.4");
+    assert_eq!(updated["engine"], "rust-v2");
+    assert_eq!(updated["schemaRevision"], 3);
+    assert_eq!(updated["custom"]["keep"], true);
+
+    // Second call with the same version is a no-op.
+    assert!(!update_bundle_runtime_version(dir.path(), "2.0.0-alpha.4").unwrap());
+}

@@ -16,7 +16,7 @@ use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
     Postcondition, Receipt, TOOL_NAME, did_you_mean, error_line, exit_codes_manifest, next_step,
 };
-use ouro_arc::ExportOptions;
+use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
@@ -291,6 +291,28 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 migrate-arc --export --prune-stale --json",
+    },
+    Command {
+        name: "db compact",
+        aliases: &[],
+        summary: "Prune old flight_events rows by retention window or row cap and VACUUM state/ouro.db",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "retain-days",
+                "Days of flight_events history to keep (default: 30)",
+            ),
+            Flag::str_opt(
+                "max-rows",
+                "Optional maximum number of flight_events rows to retain after age pruning",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "arc_store_error"],
+        example: "ouro-v2 db compact --bundle ~/AgentBundles/me.ouro --retain-days 30 --json",
     },
     Command {
         name: "senses",
@@ -2314,6 +2336,139 @@ fn execute(
                 }
             }
         },
+        "db compact" => {
+            let retain_days: u32 = match flag(p, "retain-days") {
+                None => 30,
+                Some(raw) => raw.parse::<u32>().map_err(|_| Usage {
+                    thing: "--retain-days".into(),
+                    problem: format!("`{raw}` is not a valid non-negative integer"),
+                    fix: format!(
+                        "pass a whole number of days, e.g. `{TOOL_NAME} db compact --retain-days 30 --json`"
+                    ),
+                    valid: vec!["0".into(), "7".into(), "30".into(), "90".into()],
+                })?,
+            };
+            let max_rows: Option<u64> = match flag(p, "max-rows") {
+                None => None,
+                Some(raw) => Some(raw.parse::<u64>().map_err(|_| Usage {
+                    thing: "--max-rows".into(),
+                    problem: format!("`{raw}` is not a valid non-negative integer"),
+                    fix: format!(
+                        "pass a whole number of rows, e.g. `{TOOL_NAME} db compact --retain-days 30 --max-rows 50000 --json`"
+                    ),
+                    valid: vec!["1000".into(), "10000".into(), "50000".into()],
+                })?),
+            };
+            let db_path = bundle_db_path(daemon.bundle().root());
+            if !db_path.is_file() {
+                let text = format!("db compact {agent}: no state/ouro.db present");
+                let mut out = OutcomeBuilder::done("db compact", &text);
+                out.target = Some(AxRef {
+                    kind: "bundle".into(),
+                    id: agent,
+                    name: None,
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "verified state/ouro.db does not exist yet".into(),
+                };
+                out.data = Some(json!({
+                    "db_present": false,
+                    "retain_days": retain_days,
+                    "max_rows": max_rows,
+                    "before_rows": 0,
+                    "after_rows": 0,
+                    "deleted_by_age": 0,
+                    "deleted_by_cap": 0,
+                    "deleted_total": 0,
+                    "before_bytes": 0,
+                    "after_bytes": 0,
+                    "reclaimed_bytes": 0,
+                    "vacuumed": false,
+                }));
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                });
+            }
+            match ArcStore::open(&db_path)
+                .and_then(|store| store.compact_flight_events(retain_days, max_rows))
+            {
+                Ok(receipt) => {
+                    let reclaimed = receipt.before_bytes.saturating_sub(receipt.after_bytes);
+                    let text = format!(
+                        "compacted flight_events: deleted {} row(s) ({} -> {}), size {} -> {} bytes",
+                        receipt.deleted_total,
+                        receipt.before_rows,
+                        receipt.after_rows,
+                        receipt.before_bytes,
+                        receipt.after_bytes,
+                    );
+                    let mut out = OutcomeBuilder::done("db compact", &text);
+                    out.target = Some(AxRef {
+                        kind: "bundle".into(),
+                        id: agent,
+                        name: None,
+                    });
+                    out.postcondition = Postcondition {
+                        checked: true,
+                        holds: Some(receipt.vacuumed),
+                        how: "pruned flight_events in SQLite transaction, ran VACUUM, and truncated WAL".into(),
+                    };
+                    out.data = Some(json!({
+                        "db_present": true,
+                        "retain_days": retain_days,
+                        "max_rows": max_rows,
+                        "before_rows": receipt.before_rows,
+                        "after_rows": receipt.after_rows,
+                        "deleted_by_age": receipt.deleted_by_age,
+                        "deleted_by_cap": receipt.deleted_by_cap,
+                        "deleted_total": receipt.deleted_total,
+                        "cutoff_day": receipt.cutoff_day,
+                        "before_bytes": receipt.before_bytes,
+                        "after_bytes": receipt.after_bytes,
+                        "reclaimed_bytes": reclaimed,
+                        "vacuumed": receipt.vacuumed,
+                    }));
+                    out.next = vec![next_step(
+                        format!("{TOOL_NAME} status --json"),
+                        "verify updated bundle and database status",
+                    )];
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(e) => {
+                    let o = OutcomeBuilder::failed(
+                        "db compact",
+                        AxErrorShape {
+                            code: "arc_store_error".into(),
+                            exit: EXIT_ERROR,
+                            thing: "db compact".into(),
+                            problem: e.to_string(),
+                            fix: Some(format!(
+                                "confirm no other process holds an exclusive lock on `{}` and retry",
+                                db_path.display()
+                            )),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    }
+                }
+            }
+        }
         "senses" => {
             if has(p, "pause") && has(p, "resume") {
                 return Err(Usage {

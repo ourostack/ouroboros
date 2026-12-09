@@ -13,20 +13,28 @@ mod backoff;
 mod bundle;
 mod error;
 mod export;
+mod habits;
 mod import;
 mod jobs;
 mod journals;
+mod query;
 mod runtime;
 mod schema;
 mod store;
 mod util;
 
 pub use backoff::{BackoffDecision, BackoffPolicy};
-pub use bundle::{ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1};
+pub use bundle::{
+    ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
+};
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
     export_snapshots_with_options, rebuild_from_snapshots,
+};
+pub use habits::{
+    HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,
+    sync_bundle_habits_dir,
 };
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
@@ -36,6 +44,11 @@ pub use journals::{
     AttemptOutcome, InboundEvent, InboundOutcome, OperatorResolution, ReconcileResult,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
     SideEffectStatus, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
+};
+pub use query::{
+    CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,
+    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TableLookupFilter,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
 pub use runtime::{NoticeDecision, NoticePolicy};
 pub use schema::SCHEMA_VERSION;
