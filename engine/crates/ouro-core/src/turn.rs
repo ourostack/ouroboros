@@ -3,17 +3,24 @@
 
 use crate::breaker::{BreakReason, BreakerConfig, LoopBreaker};
 use crate::exec::{
-    CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, Rng, StopReason, SystemBlock,
-    ThinkingConfig, ToolCall, ToolContext, ToolExecutor, Trust, Usage, collect_response,
+    CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
+    StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, Trust, Usage,
+    collect_response,
 };
 use crate::hooks::{HookEvent, Hooks};
-use crate::message::{ContentBlock, Message};
+use crate::message::{
+    ContentBlock, Message, apply_conversation_cache_checkpoint, sort_tool_descriptors,
+};
 use crate::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, PolicyDecision, PolicyEngine,
     peek_answer,
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
+
+/// Step cap threshold at or below which a run is treated as tightly bounded and receives
+/// explicit pacing orientation in the uncached trailing system block.
+const BOUNDED_STEP_ORIENTATION_THRESHOLD: u32 = 24;
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -24,6 +31,7 @@ pub struct TurnConfig {
     pub system: Vec<SystemBlock>,
     pub max_tokens: u32,
     pub thinking: Option<ThinkingConfig>,
+    pub effort: Option<Effort>,
     pub trust: Trust,
     pub breaker: BreakerConfig,
     pub approval_ttl_ms: u64,
@@ -42,8 +50,9 @@ impl TurnConfig {
             lane: lane.into(),
             model: model.into(),
             system: Vec::new(),
-            max_tokens: 4096,
+            max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
+            effort: None,
             trust: Trust::Friend,
             breaker: BreakerConfig::default(),
             approval_ttl_ms: 15 * 60 * 1000,
@@ -137,7 +146,7 @@ pub fn run_turn(
         .emit(event(deps, cfg, "turn_start", Level::Info));
     history.push(user);
     let mut usage = Usage::default();
-    let outcome = drive(deps, cfg, history, &mut usage)?;
+    let outcome = drive(deps, cfg, history, &mut usage, false)?;
     deps.telemetry
         .emit(event(deps, cfg, "turn_end", Level::Info));
     Ok(outcome)
@@ -195,7 +204,7 @@ pub fn resume_turn(
             return Ok(TurnOutcome::Cancelled);
         }
     }
-    drive(deps, cfg, history, &mut usage)
+    drive(deps, cfg, history, &mut usage, true)
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -218,18 +227,69 @@ fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
         .collect())
 }
 
+fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
+    if note.is_empty() {
+        return;
+    }
+    if let Some(last) = system.last_mut()
+        && last.cache_control.is_none()
+    {
+        if !last.text.is_empty() {
+            last.text.push('\n');
+        }
+        last.text.push_str(&note);
+        return;
+    }
+    system.push(SystemBlock::plain(note));
+}
+
+fn format_bound_orientation(
+    cfg: &TurnConfig,
+    step: u32,
+    usage: &Usage,
+    now_ms: u64,
+) -> Option<String> {
+    let tightly_bounded = cfg.deadline_ms.is_some()
+        || cfg.token_budget.is_some()
+        || cfg.breaker.max_steps <= BOUNDED_STEP_ORIENTATION_THRESHOLD;
+    if !tightly_bounded {
+        return None;
+    }
+    let remaining_steps = cfg.breaker.max_steps.saturating_sub(step);
+    let mut parts = vec![format!(
+        "step {step}/{} ({remaining_steps} remaining)",
+        cfg.breaker.max_steps
+    )];
+    if let Some(deadline) = cfg.deadline_ms {
+        let secs = deadline.saturating_sub(now_ms).div_ceil(1000);
+        parts.push(format!("{secs}s left"));
+    }
+    if let Some(budget) = cfg.token_budget {
+        let used = usage.input_tokens + usage.output_tokens;
+        parts.push(format!("{used}/{budget} tokens used"));
+    }
+    Some(format!(
+        "Run bounds: {}. Pace work and return a concise result before limits expire.",
+        parts.join(", ")
+    ))
+}
+
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     usage: &mut Usage,
+    prior_tool_effect: bool,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::new(cfg.breaker.clone());
+    let mut ran_tool = prior_tool_effect;
+    let mut empty_retried = false;
     loop {
         if deps.cancel.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
-        if cfg.deadline_ms.is_some_and(|d| deps.clock.now_ms() >= d) {
+        let now_ms = deps.clock.now_ms();
+        if cfg.deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
         }
         if cfg
@@ -247,11 +307,22 @@ fn drive(
                 usage: *usage,
             });
         }
-        let mut request = ModelRequest::new(&cfg.lane, &cfg.model, history.clone());
-        request.system = cfg.system.clone();
-        request.tools = deps.tools.descriptors();
+        let mut req_messages = history.clone();
+        apply_conversation_cache_checkpoint(&mut req_messages, 1);
+        let mut tools = deps.tools.descriptors();
+        sort_tool_descriptors(&mut tools);
+
+        let mut system = cfg.system.clone();
+        if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
+            append_uncached_system_note(&mut system, bounds);
+        }
+
+        let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
+        request.system = system;
+        request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
+        request.effort = cfg.effort;
 
         let response = collect_response(deps.model.complete(&request, deps.cancel)?)?;
         usage.add(&response.usage);
@@ -272,8 +343,21 @@ fn drive(
                 input: input.clone(),
             })
             .collect();
-        history.push(message);
         if calls.is_empty() {
+            if stop == StopReason::EndTurn
+                && text.trim().is_empty()
+                && !ran_tool
+                && !empty_retried
+                && breaker.steps() < cfg.breaker.max_steps
+            {
+                empty_retried = true;
+                deps.telemetry.emit(
+                    event(deps, cfg, "empty_end_turn_retry", Level::Warn)
+                        .attr("step", breaker.steps()),
+                );
+                continue;
+            }
+            history.push(message);
             return Ok(TurnOutcome::Completed {
                 text,
                 steps: breaker.steps(),
@@ -281,8 +365,12 @@ fn drive(
                 truncated: stop == StopReason::MaxTokens,
             });
         }
+        history.push(message);
         match process_calls(deps, cfg, &calls, 0, Vec::new(), None, &mut breaker) {
-            Step::Done(results) => history.push(Message::user(results)),
+            Step::Done(results) => {
+                ran_tool = true;
+                history.push(Message::user(results));
+            }
             Step::Suspended(cp) => return Ok(TurnOutcome::AwaitingApproval(cp)),
             Step::Broken(reason, results) => {
                 history.push(Message::user(results));

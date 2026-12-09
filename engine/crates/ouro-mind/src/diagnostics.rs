@@ -50,10 +50,12 @@ pub mod codes {
     pub const LANE_MISSING: &str = "lane_missing";
     pub const PROVIDER_MODEL_MISSING: &str = "provider_model_missing";
     pub const LEGACY_LANE_ALIAS: &str = "legacy_lane_alias";
+    pub const LANE_OPTION_INVALID: &str = "lane_option_invalid";
     pub const SECRET_IN_AGENT_JSON: &str = "secret_in_agent_json";
     pub const SMTP_REJECTED: &str = "smtp_rejected";
     pub const VERTICAL_PLUGIN_REQUIRED: &str = "vertical_plugin_required";
     pub const CONTEXT_SETTINGS_INVALID: &str = "context_settings_invalid";
+    pub const CONTEXT_WINDOW_SMALL: &str = "context_window_small";
     pub const BUNDLE_META_INVALID: &str = "bundle_meta_invalid";
     pub const ENGINE_MARKER_LEGACY: &str = "engine_marker_legacy";
     pub const PSYCHE_FILE_MISSING: &str = "psyche_file_missing";

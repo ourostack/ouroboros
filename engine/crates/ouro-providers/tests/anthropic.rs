@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use ouro_core::exec::{
-    CancelToken, ManualClock, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig,
-    Usage,
+    CancelToken, Effort, ManualClock, ModelError, ModelEvent, StopReason, SystemBlock,
+    ThinkingConfig, Usage,
 };
 use ouro_core::message::{CacheControl, ContentBlock, Message, ToolDescriptor};
 use ouro_core::telemetry::MemorySink;
@@ -441,6 +441,52 @@ fn cancelled_before_and_during_stream() {
     cancel.cancel();
     assert_eq!(s.next(), Some(Err(ModelError::Cancelled)));
     assert_eq!(s.next(), None);
+}
+
+#[test]
+fn max_tokens_clamps_to_catalog_limit_and_effort_serializes_when_supported() {
+    let t = Arc::new(FakeTransport::new());
+    for _ in 0..4 {
+        t.push(FakeResponse::sse(STREAM));
+    }
+    let p = provider(&t);
+
+    // 1. claude-3-5-sonnet clamps default 16384 to 8192 and ignores unsupported effort gracefully.
+    let mut r1 = req("claude-3-5-sonnet-20241022");
+    r1.effort = Some(Effort::High);
+    events(&p, &r1);
+    assert_eq!(body(&t, 0)["max_tokens"], json!(8_192));
+    assert!(body(&t, 0).get("output_config").is_none());
+
+    // 2. claude-3-haiku clamps default 16384 to 4096 (and thinking budget stays below clamped max_tokens).
+    let mut r2 = req("claude-3-haiku-20240307");
+    r2.thinking = Some(ThinkingConfig {
+        adaptive: false,
+        budget_tokens: Some(10_000),
+    });
+    events(&p, &r2);
+    assert_eq!(body(&t, 1)["max_tokens"], json!(4_096));
+    assert_eq!(body(&t, 1)["thinking"]["budget_tokens"], json!(4_095));
+
+    // 3. claude-opus-4-6 accepts adaptive thinking + output_config.effort and clamps at 128000.
+    let mut r3 = req("claude-opus-4-6");
+    r3.max_tokens = 200_000;
+    r3.effort = Some(Effort::Max);
+    r3.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    events(&p, &r3);
+    assert_eq!(body(&t, 2)["max_tokens"], json!(128_000));
+    assert_eq!(body(&t, 2)["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(body(&t, 2)["output_config"], json!({"effort": "max"}));
+
+    // 4. claude-opus-5.5 sends xhigh effort verbatim.
+    let mut r4 = req("claude-opus-5.5");
+    r4.effort = Some(Effort::Xhigh);
+    events(&p, &r4);
+    assert_eq!(body(&t, 3)["max_tokens"], json!(16_384));
+    assert_eq!(body(&t, 3)["output_config"], json!({"effort": "xhigh"}));
 }
 
 use ouro_core::exec::ModelExecutor;

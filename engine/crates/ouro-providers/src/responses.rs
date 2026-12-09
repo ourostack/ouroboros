@@ -1,12 +1,13 @@
 //! OpenAI / Codex Responses API (`/v1/responses`) adapter with SSE streaming. GitHub Copilot's
 //! `responses` route reuses it.
 
+use crate::catalog::clamp_max_tokens;
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, effort_for, join_url, map_stream_error, parse_json, send_checked,
-    usage_with_cache,
+    DecodedStream, Decoder, join_url, map_stream_error, parse_json, resolved_openai_effort,
+    send_checked, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -92,7 +93,8 @@ impl ModelExecutor for OpenAiResponsesProvider {
             &join_url(&self.config.base_url, "/responses", &[]),
             &self.headers(),
             request,
-            request.thinking.as_ref().map(effort_for),
+            resolved_openai_effort(request),
+            None,
             cancel,
         )
     }
@@ -103,13 +105,14 @@ pub(crate) fn run(
     url: &str,
     headers: &[(String, String)],
     request: &ModelRequest,
-    effort: Option<&'static str>,
+    effort: Option<&str>,
+    max_output_tokens_limit: Option<u32>,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    let body = build_body(request, effort)?;
+    let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
@@ -121,6 +124,14 @@ pub(crate) fn run(
 }
 
 pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, ModelError> {
+    build_body_with_limit(req, effort, None)
+}
+
+pub(crate) fn build_body_with_limit(
+    req: &ModelRequest,
+    effort: Option<&str>,
+    max_output_tokens_limit: Option<u32>,
+) -> Result<Value, ModelError> {
     let mut input = Vec::new();
     for m in &req.messages {
         match m.role {
@@ -183,12 +194,14 @@ pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, Mod
             }
         }
     }
+    let effective_max_tokens =
+        clamp_max_tokens(req.max_tokens, &req.model, max_output_tokens_limit);
     let mut body = json!({
         "model": req.model,
         "input": input,
         "stream": true,
         "store": false,
-        "max_output_tokens": req.max_tokens,
+        "max_output_tokens": effective_max_tokens,
     });
     let instructions: Vec<&str> = req
         .system

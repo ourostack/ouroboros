@@ -23,9 +23,9 @@ const TAIL_KEEP: usize = 2;
 /// Room for the instruction text and role labels around a rendered span.
 const REQUEST_OVERHEAD_TOKENS: usize = 512;
 
-const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize ONLY the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add anything that is not in the span. Do not call tools.";
+const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize only the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add facts outside the span or call tools.";
 
-const FLUSH_SYSTEM: &str = "beforeTrim memory flush. The messages below are about to leave your active context. Write anything not yet recorded that must survive (decisions, file paths, commitments, preferences, obligations, friend facts) using ONLY your durable memory write tools. If there is nothing new to save, reply with a short acknowledgement and call no tool. Reply silently: nothing you say is shown to anyone.";
+const FLUSH_SYSTEM: &str = "beforeTrim memory flush. The messages below are about to leave your active context. Save any unrecorded decisions, file paths, commitments, preferences, obligations, or friend facts using your durable memory write tools. If nothing new needs saving, reply briefly without calling tools. This turn is silent and not shown to anyone.";
 
 #[derive(Debug, Clone)]
 pub struct CompactionConfig {

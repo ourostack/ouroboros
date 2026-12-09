@@ -43,10 +43,10 @@ pub struct BreakerConfig {
 impl Default for BreakerConfig {
     fn default() -> Self {
         Self {
-            max_steps: 40,
-            repeat_limit: 4,
+            max_steps: 100,
+            repeat_limit: 5,
             pingpong_cycles: 3,
-            poll_limit: 3,
+            poll_limit: 8,
             poll_tools: vec![
                 "poll".into(),
                 "status".into(),

@@ -62,6 +62,12 @@ impl LaneName {
 pub struct Lane {
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Optional per-lane output token ceiling (`maxTokens` / `max_tokens` in `agent.json`).
+    pub max_tokens: Option<u32>,
+    /// Optional reasoning effort (`effort` / `reasoningEffort` / `reasoning_effort`).
+    pub effort: Option<ouro_core::Effort>,
+    /// Optional extended/adaptive thinking settings (`thinking` in `agent.json`).
+    pub thinking: Option<ouro_core::ThinkingConfig>,
     /// Read from a legacy `humanFacing`/`agentFacing` key (read-only alias).
     pub from_legacy_alias: bool,
 }
@@ -201,6 +207,132 @@ fn first_key<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value
     keys.iter().find_map(|k| obj.get(*k))
 }
 
+fn parse_lane_max_tokens(
+    obj: &Map<String, Value>,
+    lane_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<u32> {
+    let raw = first_key(obj, &["maxTokens", "max_tokens"])?;
+    if raw.is_null() {
+        return None;
+    }
+    if let Some(n) = raw
+        .as_u64()
+        .filter(|n| *n > 0)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        return Some(n);
+    }
+    diags.push(Diagnostic::new(
+        Severity::Warning,
+        codes::LANE_OPTION_INVALID,
+        format!("the `{lane_name}` lane has an invalid `maxTokens` value; using default"),
+        RepairActor::AgentRunnable,
+        format!("Set `{lane_name}.maxTokens` in agent.json to a positive integer (e.g. 16384) or remove it."),
+    ));
+    None
+}
+
+fn parse_lane_effort(
+    obj: &Map<String, Value>,
+    lane_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ouro_core::Effort> {
+    let raw = first_key(obj, &["effort", "reasoningEffort", "reasoning_effort"])?;
+    if raw.is_null() {
+        return None;
+    }
+    if let Some(parsed) = raw.as_str().and_then(ouro_core::Effort::parse) {
+        return Some(parsed);
+    }
+    diags.push(Diagnostic::new(
+        Severity::Warning,
+        codes::LANE_OPTION_INVALID,
+        format!(
+            "the `{lane_name}` lane has an unrecognized `effort` value; expected one of low, medium, high, xhigh, max"
+        ),
+        RepairActor::AgentRunnable,
+        format!("Set `{lane_name}.effort` in agent.json to one of low, medium, high, xhigh, or max."),
+    ));
+    None
+}
+
+fn parse_lane_thinking(
+    obj: &Map<String, Value>,
+    lane_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ouro_core::ThinkingConfig> {
+    let raw = obj.get("thinking")?;
+    match raw {
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) => Some(ouro_core::ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        }),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "on" | "enabled" => Some(ouro_core::ThinkingConfig {
+                adaptive: true,
+                budget_tokens: None,
+            }),
+            "disabled" | "off" | "none" | "" => None,
+            _ => {
+                diags.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::LANE_OPTION_INVALID,
+                    format!(
+                        "the `{lane_name}` lane has an unrecognized `thinking` setting `{s}`; ignoring it"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "Set `{lane_name}.thinking` in agent.json to true/false, \"adaptive\", \"disabled\", or an object with `type`/`adaptive` and optional `budgetTokens`."
+                    ),
+                ));
+                None
+            }
+        },
+        Value::Object(m) => {
+            if m.get("enabled").and_then(Value::as_bool) == Some(false)
+                || m.get("type").and_then(Value::as_str).is_some_and(|t| {
+                    matches!(
+                        t.trim().to_ascii_lowercase().as_str(),
+                        "disabled" | "off" | "none"
+                    )
+                })
+            {
+                return None;
+            }
+            let budget = first_key(m, &["budgetTokens", "budget_tokens"])
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .and_then(|n| u32::try_from(n).ok());
+            let adaptive = match m.get("type").and_then(Value::as_str) {
+                Some(t) if t.eq_ignore_ascii_case("adaptive") => true,
+                Some(t) if t.eq_ignore_ascii_case("enabled") => false,
+                _ => m
+                    .get("adaptive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(budget.is_none()),
+            };
+            Some(ouro_core::ThinkingConfig {
+                adaptive,
+                budget_tokens: budget,
+            })
+        }
+        _ => {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::LANE_OPTION_INVALID,
+                format!("the `{lane_name}` lane has an invalid `thinking` value; ignoring it"),
+                RepairActor::AgentRunnable,
+                format!(
+                    "Set `{lane_name}.thinking` in agent.json to a boolean, string, or object."
+                ),
+            ));
+            None
+        }
+    }
+}
+
 fn parse_lane(
     root: &Map<String, Value>,
     which: LaneName,
@@ -253,9 +385,15 @@ fn parse_lane(
             ));
         }
     }
+    let max_tokens = parse_lane_max_tokens(obj, lane_name, diags);
+    let effort = parse_lane_effort(obj, lane_name, diags);
+    let thinking = parse_lane_thinking(obj, lane_name, diags);
     Lane {
         provider,
         model,
+        max_tokens,
+        effort,
+        thinking,
         from_legacy_alias,
     }
 }
@@ -274,7 +412,32 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
             .map(|n| n as usize)
     };
     let reserve = uint(&["compaction_reserve_tokens", "compactionReserveTokens"]);
-    let max_tokens = uint(&["max_tokens", "maxTokens"]);
+    let raw_max_tokens = uint(&["max_tokens", "maxTokens"]);
+    let max_tokens = match raw_max_tokens {
+        Some(0) => {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::CONTEXT_SETTINGS_INVALID,
+                "context.maxTokens is 0 and was ignored; using the model's context window instead",
+                RepairActor::AgentRunnable,
+                "Remove `context.maxTokens` or set it to a positive token ceiling.",
+            ));
+            None
+        }
+        Some(n) if n < 16_000 => {
+            diags.push(Diagnostic::new(
+                Severity::Info,
+                codes::CONTEXT_WINDOW_SMALL,
+                format!(
+                    "context.maxTokens is set to {n}, which is smaller than modern model windows and will trigger compaction early"
+                ),
+                RepairActor::HumanChoice,
+                "Raise or remove `context.maxTokens` in agent.json to use the model's full context window.",
+            ));
+            Some(n)
+        }
+        other => other,
+    };
 
     let bad_type = matches!(soft, Some(None)) || matches!(hard, Some(None));
     let soft_v = soft.flatten().unwrap_or(defaults.soft_compaction_ratio);

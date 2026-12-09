@@ -2,6 +2,10 @@
 
 use crate::bundle::ContextSettings;
 
+/// Baseline context window when a model's catalog window is unknown and `agent.json`
+/// does not specify a tighter `context.maxTokens` ceiling.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
+
 /// Floor of the reserved summarization headroom (RFC 0001 §4.3).
 const MIN_RESERVE_TOKENS: usize = 8_000;
 

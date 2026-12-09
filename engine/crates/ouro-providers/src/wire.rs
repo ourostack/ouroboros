@@ -1,9 +1,12 @@
 //! Shared wire plumbing: HTTP status -> `ModelError` mapping, checked sends and the generic
 //! SSE-to-`ModelEvent` stream driver.
 
+use crate::catalog;
 use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
-use ouro_core::exec::{CancelToken, ModelError, ModelEvent, ModelStream, ThinkingConfig, Usage};
+use ouro_core::exec::{
+    CancelToken, Effort, ModelError, ModelEvent, ModelRequest, ModelStream, ThinkingConfig, Usage,
+};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -150,6 +153,53 @@ pub fn effort_for(thinking: &ThinkingConfig) -> &'static str {
         Some(b) if !thinking.adaptive && b >= 16_384 => "high",
         _ => "medium",
     }
+}
+
+/// Maps a unified [`Effort`] onto OpenAI / Responses `reasoning_effort` values.
+/// `o3`/`o4` models cap at `"high"`; GPT-5+/6+ models accept `"xhigh"` (with `Max` stepping
+/// cleanly to `"xhigh"`).
+pub fn openai_effort(effort: Effort, model: &str) -> &'static str {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let cap_high = base.starts_with("o3") || base.starts_with("o4");
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::Xhigh | Effort::Max if cap_high => "high",
+        Effort::Xhigh | Effort::Max => "xhigh",
+    }
+}
+
+/// Maps a unified [`Effort`] onto Anthropic `output_config.effort` values.
+/// Claude 4.x accepts `low | medium | high | max` (mapping `Xhigh` to `"high"`); Claude 5.x+
+/// passes all five tiers through verbatim.
+pub fn anthropic_effort(effort: Effort, model: &str) -> &'static str {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let claude_4 = base.starts_with("claude-opus-4")
+        || base.starts_with("claude-sonnet-4")
+        || base.starts_with("claude-haiku-4");
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::Xhigh if claude_4 => "high",
+        Effort::Xhigh => "xhigh",
+        Effort::Max => "max",
+    }
+}
+
+/// Resolves the OpenAI wire effort string for a request, giving explicit `req.effort`
+/// precedence over `req.thinking` and returning `None` for known non-reasoning models.
+pub fn resolved_openai_effort(req: &ModelRequest) -> Option<&'static str> {
+    if !catalog::model_supports_effort(&req.model) {
+        return None;
+    }
+    if let Some(effort) = req.effort {
+        return Some(openai_effort(effort, &req.model));
+    }
+    req.thinking.as_ref().map(effort_for)
 }
 
 /// Joins a base URL, path and query with minimal percent-encoding.

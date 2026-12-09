@@ -377,3 +377,77 @@ fn desk_record_rejects_path_traversal_and_reads_empty_when_absent() {
     }
     assert!(!dir.path().join("desk").exists());
 }
+
+#[test]
+fn lane_parses_optional_max_tokens_effort_and_thinking() {
+    let mut a = agent_json();
+    a["outward"] = json!({
+        "provider": "anthropic",
+        "model": "claude-opus-5.5",
+        "maxTokens": 32768,
+        "effort": "high",
+        "thinking": "adaptive"
+    });
+    a["inner"] = json!({
+        "provider": "openai",
+        "model": "gpt-5.6",
+        "max_tokens": 16384,
+        "reasoningEffort": "xhigh",
+        "thinking": {"type": "enabled", "budgetTokens": 8192}
+    });
+    let (_d, b) = bundle_with(a);
+    assert!(!b.has_errors(), "{:?}", b.diagnostics());
+    assert_eq!(b.agent.outward.max_tokens, Some(32_768));
+    assert_eq!(b.agent.outward.effort, Some(ouro_core::Effort::High));
+    assert_eq!(
+        b.agent.outward.thinking,
+        Some(ouro_core::ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        })
+    );
+    assert_eq!(b.agent.inner.max_tokens, Some(16_384));
+    assert_eq!(b.agent.inner.effort, Some(ouro_core::Effort::Xhigh));
+    assert_eq!(
+        b.agent.inner.thinking,
+        Some(ouro_core::ThinkingConfig {
+            adaptive: false,
+            budget_tokens: Some(8_192),
+        })
+    );
+}
+
+#[test]
+fn invalid_lane_options_and_context_window_bounds_emit_non_blocking_diagnostics() {
+    let mut a = agent_json();
+    a["outward"] = json!({
+        "provider": "anthropic",
+        "model": "claude-sonnet-5",
+        "maxTokens": 0,
+        "effort": "turbo",
+        "thinking": "unknown-mode"
+    });
+    a["inner"] = json!({
+        "provider": "openai",
+        "model": "gpt-5",
+        "thinking": false
+    });
+    a["context"] = json!({"maxTokens": 0});
+    let (_d, b) = bundle_with(a);
+    assert!(!b.has_errors(), "{:?}", b.diagnostics());
+    assert_eq!(b.agent.outward.max_tokens, None);
+    assert_eq!(b.agent.outward.effort, None);
+    assert_eq!(b.agent.outward.thinking, None);
+    assert_eq!(b.agent.context.max_tokens, None);
+    assert!(b.diagnostic(codes::LANE_OPTION_INVALID).is_some());
+
+    let mut small = agent_json();
+    small["context"] = json!({"maxTokens": 8000});
+    let (_d2, b2) = bundle_with(small);
+    assert!(!b2.has_errors());
+    assert_eq!(b2.agent.context.max_tokens, Some(8_000));
+    assert_eq!(
+        b2.diagnostic(codes::CONTEXT_WINDOW_SMALL).unwrap().severity,
+        Severity::Info
+    );
+}

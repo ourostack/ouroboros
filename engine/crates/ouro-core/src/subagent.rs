@@ -17,6 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+/// Sensible default sub-agent budgets for modern long-horizon tasks.
+pub const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 24;
+pub const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 160_000;
+pub const DEFAULT_SUBAGENT_TIMEOUT_MS: u64 = 300_000;
+
 /// Exposes only the allowed subset of a parent's tools.
 pub struct NarrowedTools {
     inner: Arc<dyn ToolExecutor>,
@@ -207,7 +212,7 @@ impl SubagentSpawner for LoopSubagentSpawner {
         cfg.subagent_depth = parent.subagent_depth + 1;
         cfg.breaker.max_steps = spec.max_steps;
         cfg.token_budget = Some(spec.max_tokens);
-        cfg.deadline_ms = Some(self.rt.clock.now_ms() + spec.timeout_ms);
+        cfg.deadline_ms = Some(self.rt.clock.now_ms().saturating_add(spec.timeout_ms));
 
         let rt = self.rt.clone();
         let join = std::thread::spawn(move || run_child(&rt, &spec, cfg, &cancel));
@@ -261,16 +266,16 @@ impl ToolExecutor for SubagentTools {
         let mut all = self.inner.descriptors();
         all.push(ToolDescriptor::new(
             "subagent_spawn",
-            "Run a child agent with its own history, a narrowed tool set and strict budgets.",
+            "Run a child agent with its own history, a narrowed subset of your tools, and bounded step/token/time budgets (defaults: 24 steps, 160000 tokens, 300000 ms).",
             json!({
                 "type": "object",
                 "required": ["task"],
                 "properties": {
-                    "task": {"type": "string"},
-                    "allowed_tools": {"type": "array", "items": {"type": "string"}},
-                    "max_steps": {"type": "integer"},
-                    "max_tokens": {"type": "integer"},
-                    "timeout_ms": {"type": "integer"},
+                    "task": {"type": "string", "description": "Self-contained objective for the sub-agent."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Subset of parent tool names granted to the child."},
+                    "max_steps": {"type": "integer", "description": "Maximum model steps (default 24)."},
+                    "max_tokens": {"type": "integer", "description": "Maximum combined input+output tokens (default 160000)."},
+                    "timeout_ms": {"type": "integer", "description": "Wall-clock timeout in milliseconds (default 300000)."},
                     "sandbox_profile": {"type": "string"}
                 }
             }),
@@ -319,15 +324,19 @@ impl ToolExecutor for SubagentTools {
                     task: task.to_string(),
                     context_slice: Vec::new(),
                     allowed_tools: allowed,
-                    max_steps: a.get("max_steps").and_then(Value::as_u64).unwrap_or(8) as u32,
+                    max_steps: a
+                        .get("max_steps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::from(DEFAULT_SUBAGENT_MAX_STEPS))
+                        as u32,
                     max_tokens: a
                         .get("max_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(20_000),
+                        .unwrap_or(DEFAULT_SUBAGENT_MAX_TOKENS),
                     timeout_ms: a
                         .get("timeout_ms")
                         .and_then(Value::as_u64)
-                        .unwrap_or(120_000),
+                        .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MS),
                     sandbox_profile: a
                         .get("sandbox_profile")
                         .and_then(Value::as_str)

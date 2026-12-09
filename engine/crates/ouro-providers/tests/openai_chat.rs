@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use ouro_core::exec::{ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage};
+use ouro_core::exec::{
+    Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
+};
 use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
 use ouro_providers::{
     AzureConfig, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
@@ -132,7 +134,7 @@ fn request_body_streams_with_more_than_eight_tools() {
         b["messages"][0],
         json!({"role":"system","content":"sys a\n\nsys b"})
     );
-    assert_eq!(b["max_tokens"], json!(4096));
+    assert_eq!(b["max_tokens"], json!(16384));
     assert!(b.get("reasoning_effort").is_none());
     let req0 = t.last_request().unwrap();
     assert_eq!(req0.url, "https://compat.test/v1/chat/completions");
@@ -192,7 +194,44 @@ fn reasoning_effort_only_when_configured() {
     let b = body(&t, 1);
     assert_eq!(b["reasoning_effort"], "high");
     assert!(b.get("max_tokens").is_none());
-    assert_eq!(b["max_completion_tokens"], json!(4096));
+    assert_eq!(b["max_completion_tokens"], json!(16384));
+}
+
+#[test]
+fn effort_and_max_tokens_clamp_for_openai_chat_and_ignore_unsupported() {
+    let t = Arc::new(FakeTransport::new());
+    for _ in 0..4 {
+        t.push(FakeResponse::sse(STREAM));
+    }
+    let openai = OpenAiCompatibleProvider::new(OpenAiCompatConfig::openai("test-key"), t.clone());
+
+    // 1. GPT-5 accepts xhigh reasoning_effort and clamps oversized max_tokens to 128000.
+    let mut r1 = req("gpt-5");
+    r1.effort = Some(Effort::Xhigh);
+    r1.max_tokens = 250_000;
+    events(&openai, &r1);
+    assert_eq!(body(&t, 0)["reasoning_effort"], "xhigh");
+    assert_eq!(body(&t, 0)["max_completion_tokens"], json!(128_000));
+
+    // 2. o3 caps Max effort cleanly at "high".
+    let mut r2 = req("o3");
+    r2.effort = Some(Effort::Max);
+    events(&openai, &r2);
+    assert_eq!(body(&t, 1)["reasoning_effort"], "high");
+
+    // 3. gpt-4o ignores effort gracefully and clamps max_tokens to 16384.
+    let mut r3 = req("gpt-4o");
+    r3.effort = Some(Effort::High);
+    r3.max_tokens = 65_536;
+    events(&openai, &r3);
+    assert!(body(&t, 2).get("reasoning_effort").is_none());
+    assert_eq!(body(&t, 2)["max_completion_tokens"], json!(16_384));
+
+    // 4. Generic OpenAI-compatible provider ignores effort gracefully.
+    let mut r4 = req("gpt-5");
+    r4.effort = Some(Effort::High);
+    events(&provider(&t), &r4);
+    assert!(body(&t, 3).get("reasoning_effort").is_none());
 }
 
 #[test]

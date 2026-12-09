@@ -3,13 +3,15 @@
 //! direct Copilot API bearer tokens and automatic GitHub OAuth -> Copilot API token exchange
 //! with an in-memory TTL cache (never written to disk).
 
-use crate::anthropic::{self, RetryTrace};
-use crate::catalog::{DiscoveryConfig, EndpointFamily, FieldSource, ModelCatalog, ModelInfo};
+use crate::anthropic::{self, AnthropicOptions, RetryTrace};
+use crate::catalog::{
+    DiscoveryConfig, EndpointFamily, FieldSource, ModelCatalog, ModelInfo, negotiate_effort,
+};
 use crate::chat::{self, ChatOptions, MaxTokensField};
 use crate::media::has_media;
 use crate::responses;
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{effort_for, join_url, send_checked};
+use crate::wire::{anthropic_effort, effort_for, join_url, openai_effort, send_checked};
 use ouro_core::exec::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use serde_json::Value;
 use std::fmt;
@@ -591,11 +593,25 @@ impl CopilotProvider {
             headers.push(("copilot-vision-request".into(), "true".into()));
         }
         let t = self.transport.as_ref();
-        let effort = request
-            .thinking
-            .as_ref()
-            .filter(|_| info.reasoning_effort.value)
-            .map(effort_for);
+        let discovered_max_output = (info.max_output_tokens.source == FieldSource::Discovered)
+            .then_some(info.max_output_tokens.value);
+        let effort: Option<String> = if !info.reasoning_effort.value {
+            None
+        } else if let Some(desired) = request.effort {
+            match info.supported_reasoning_efforts.as_deref() {
+                Some(supported) => negotiate_effort(desired, supported),
+                None => Some(match info.endpoint.value {
+                    EndpointFamily::Messages => {
+                        anthropic_effort(desired, &request.model).to_string()
+                    }
+                    EndpointFamily::ChatCompletions | EndpointFamily::Responses => {
+                        openai_effort(desired, &request.model).to_string()
+                    }
+                }),
+            }
+        } else {
+            request.thinking.as_ref().map(|t| effort_for(t).to_string())
+        };
         match info.endpoint.value {
             EndpointFamily::ChatCompletions => chat::run(
                 t,
@@ -605,6 +621,7 @@ impl CopilotProvider {
                 ChatOptions {
                     max_tokens_field: MaxTokensField::MaxTokens,
                     reasoning_effort: effort,
+                    max_output_tokens_limit: discovered_max_output,
                 },
                 cancel,
             ),
@@ -613,16 +630,22 @@ impl CopilotProvider {
                 &join_url(base, "/responses", &[]),
                 &headers,
                 request,
-                effort,
+                effort.as_deref(),
+                discovered_max_output,
                 cancel,
             ),
             EndpointFamily::Messages => {
                 headers.push(("anthropic-version".into(), "2023-06-01".into()));
-                anthropic::run(
+                anthropic::run_with_options(
                     t,
                     &join_url(base, "/v1/messages", &[]),
                     &headers,
                     request,
+                    &AnthropicOptions {
+                        max_output_tokens_limit: discovered_max_output,
+                        allow_effort: Some(info.reasoning_effort.value),
+                        supported_efforts: info.supported_reasoning_efforts.clone(),
+                    },
                     cancel,
                     &self.trace,
                 )

@@ -15,7 +15,7 @@ pub mod prompt;
 pub mod testing;
 pub mod transcript;
 
-pub use budget::{BudgetReport, BudgetState, ContextBudget};
+pub use budget::{BudgetReport, BudgetState, ContextBudget, DEFAULT_CONTEXT_WINDOW};
 pub use bundle::{
     AgentConfig, Bundle, BundleError, BundleMeta, ContextSettings, Habit, Lane, LaneName,
     PSYCHE_FILES, PsycheFile, SenseConfig, Skill, VaultCoordinates,

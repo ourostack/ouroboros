@@ -3,7 +3,8 @@
 use crate::budget::{BudgetReport, ContextBudget};
 use crate::bundle::Bundle;
 use ouro_core::{
-    CacheControl, ContentBlock, Message, ModelRequest, SystemBlock, ToolDescriptor, estimate_tokens,
+    CacheControl, Message, ModelRequest, SystemBlock, ToolDescriptor,
+    apply_conversation_cache_checkpoint, estimate_tokens, sort_tool_descriptors,
 };
 use sha2::{Digest, Sha256};
 
@@ -79,6 +80,7 @@ impl AssembledPrompt {
             tools: self.tools,
             max_tokens,
             thinking: None,
+            effort: None,
         }
     }
 }
@@ -96,38 +98,6 @@ pub fn stable_system_text(bundle: &Bundle, static_instructions: &str) -> String 
     parts.join("\n\n")
 }
 
-fn clear_cache_marks(messages: &mut [Message]) {
-    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
-        match block {
-            ContentBlock::Text { cache_control, .. }
-            | ContentBlock::ToolResult { cache_control, .. } => *cache_control = None,
-            _ => {}
-        }
-    }
-}
-
-/// Marks the last cacheable block of the last stable message, searching backwards.
-fn mark_checkpoint(messages: &mut [Message], stable_len: usize) -> Option<(usize, usize)> {
-    for mi in (0..stable_len).rev() {
-        for bi in (0..messages[mi].content.len()).rev() {
-            match &mut messages[mi].content[bi] {
-                ContentBlock::Text { cache_control, .. }
-                | ContentBlock::ToolResult { cache_control, .. } => {
-                    *cache_control = Some(CacheControl::ephemeral());
-                    return Some((mi, bi));
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn order_tools(mut tools: Vec<ToolDescriptor>) -> Vec<ToolDescriptor> {
-    tools.sort_by(|a, b| (a.defer_loading, &a.name).cmp(&(b.defer_loading, &b.name)));
-    tools
-}
-
 pub fn assemble(input: &PromptInput<'_>) -> AssembledPrompt {
     let mut system = vec![SystemBlock::cached(stable_system_text(
         input.bundle,
@@ -137,7 +107,8 @@ pub fn assemble(input: &PromptInput<'_>) -> AssembledPrompt {
         system.push(SystemBlock::plain(v));
     }
 
-    let tools = order_tools(input.tools.clone());
+    let mut tools = input.tools.clone();
+    sort_tool_descriptors(&mut tools);
     let catalog = serde_json::to_string(&tools).unwrap_or_default();
     let digest: String = Sha256::digest(catalog.as_bytes())
         .iter()
@@ -151,9 +122,7 @@ pub fn assemble(input: &PromptInput<'_>) -> AssembledPrompt {
     };
 
     let mut messages = input.messages.to_vec();
-    clear_cache_marks(&mut messages);
-    let stable_len = messages.len().saturating_sub(input.volatile_suffix);
-    let conversation = mark_checkpoint(&mut messages, stable_len);
+    let conversation = apply_conversation_cache_checkpoint(&mut messages, input.volatile_suffix);
 
     let system_tokens = estimate_tokens(&[Message::user_text(
         system
