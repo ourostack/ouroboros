@@ -1,11 +1,12 @@
 //! Anthropic Messages API (`/v1/messages`) adapter: streaming SSE, lossless thinking replay,
 //! explicit cache breakpoints and `defer_loading`. The Copilot `messages` route reuses it.
 
+use crate::catalog::{self, clamp_max_tokens, negotiate_effort};
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, join_url, json_u64, map_http_error, map_stream_error,
+    DecodedStream, Decoder, anthropic_effort, join_url, json_u64, map_http_error, map_stream_error,
     map_transport_error, parse_json,
 };
 use ouro_core::exec::{
@@ -182,14 +183,22 @@ fn thinking_rejected(status: u16, body: &str) -> bool {
             || b.contains("cannot be modified"))
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnthropicOptions {
+    pub max_output_tokens_limit: Option<u32>,
+    pub allow_effort: Option<bool>,
+    pub supported_efforts: Option<Vec<String>>,
+}
+
 fn attempt(
     transport: &dyn HttpTransport,
     url: &str,
     headers: &[(String, String)],
     request: &ModelRequest,
+    options: &AnthropicOptions,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
-    let body = build_body(request)?;
+    let body = build_body_with_options(request, options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = transport
@@ -221,10 +230,30 @@ pub(crate) fn run(
     cancel: &CancelToken,
     trace: &RetryTrace,
 ) -> Result<ModelStream, ModelError> {
+    run_with_options(
+        transport,
+        url,
+        headers,
+        request,
+        &AnthropicOptions::default(),
+        cancel,
+        trace,
+    )
+}
+
+pub(crate) fn run_with_options(
+    transport: &dyn HttpTransport,
+    url: &str,
+    headers: &[(String, String)],
+    request: &ModelRequest,
+    options: &AnthropicOptions,
+    cancel: &CancelToken,
+    trace: &RetryTrace,
+) -> Result<ModelStream, ModelError> {
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    match attempt(transport, url, headers, request, cancel) {
+    match attempt(transport, url, headers, request, options, cancel) {
         Err(ModelError::StaleThinkingSignature)
             if request
                 .messages
@@ -234,7 +263,7 @@ pub(crate) fn run(
             trace.record(THINKING_PROVIDER, &request.model);
             let mut stripped = request.clone();
             stripped.messages = strip_thinking(&request.messages);
-            attempt(transport, url, headers, &stripped, cancel)
+            attempt(transport, url, headers, &stripped, options, cancel)
         }
         other => other,
     }
@@ -351,6 +380,15 @@ fn convert_message(
 }
 
 pub fn build_body(req: &ModelRequest) -> Result<Value, ModelError> {
+    build_body_with_options(req, &AnthropicOptions::default())
+}
+
+pub(crate) fn build_body_with_options(
+    req: &ModelRequest,
+    options: &AnthropicOptions,
+) -> Result<Value, ModelError> {
+    let effective_max_tokens =
+        clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
     let system_bps = req
         .system
         .iter()
@@ -386,7 +424,7 @@ pub fn build_body(req: &ModelRequest) -> Result<Value, ModelError> {
     }
     let mut body = json!({
         "model": req.model,
-        "max_tokens": req.max_tokens,
+        "max_tokens": effective_max_tokens,
         "stream": true,
         "messages": messages,
     });
@@ -426,13 +464,27 @@ pub fn build_body(req: &ModelRequest) -> Result<Value, ModelError> {
         body["thinking"] = if t.adaptive {
             json!({ "type": "adaptive" })
         } else {
-            let ceiling = req.max_tokens.saturating_sub(1).max(1);
+            let ceiling = effective_max_tokens.saturating_sub(1).max(1);
             let budget = t
                 .budget_tokens
-                .unwrap_or(req.max_tokens / 2)
+                .unwrap_or(effective_max_tokens / 2)
                 .clamp(1, ceiling);
             json!({ "type": "enabled", "budget_tokens": budget })
         };
+    }
+    if let Some(effort) = req.effort {
+        let allowed_effort = options
+            .allow_effort
+            .unwrap_or_else(|| catalog::model_supports_effort(&req.model));
+        if allowed_effort {
+            let wire_effort = match options.supported_efforts.as_deref() {
+                Some(supported) => negotiate_effort(effort, supported),
+                None => Some(anthropic_effort(effort, &req.model).to_string()),
+            };
+            if let Some(level) = wire_effort {
+                body["output_config"] = json!({ "effort": level });
+            }
+        }
     }
     Ok(body)
 }

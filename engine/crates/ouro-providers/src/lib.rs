@@ -17,6 +17,7 @@ pub mod wire;
 pub use anthropic::{AnthropicConfig, AnthropicProvider, RetryTrace};
 pub use catalog::{
     CatalogStatus, DiscoveryConfig, EndpointFamily, Field, FieldSource, ModelCatalog, ModelInfo,
+    clamp_max_tokens, model_context_window, negotiate_effort,
 };
 pub use chat::{
     AuthScheme, AzureConfig, MaxTokensField, OpenAiCompatConfig, OpenAiCompatibleProvider,

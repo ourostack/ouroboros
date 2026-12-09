@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use ouro_core::exec::SystemBlock;
-use ouro_core::exec::{ModelError, ModelEvent, StopReason, ThinkingConfig, Usage};
+use ouro_core::exec::{Effort, ModelError, ModelEvent, StopReason, ThinkingConfig, Usage};
 use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
 use ouro_providers::{FakeResponse, FakeTransport, OpenAiResponsesProvider, ResponsesConfig};
 use serde_json::json;
@@ -109,4 +109,26 @@ fn request_body_shape() {
     );
     let url = t.last_request().unwrap().url;
     assert_eq!(url, "https://api.openai.com/v1/responses");
+}
+
+#[test]
+fn effort_and_max_output_tokens_clamp_on_responses() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    t.push(FakeResponse::sse(STREAM));
+    let p = provider(&t);
+
+    let mut r1 = req("gpt-5-codex");
+    r1.effort = Some(Effort::Xhigh);
+    r1.max_tokens = 200_000;
+    events(&p, &r1);
+    assert_eq!(body(&t, 0)["reasoning"], json!({"effort": "xhigh"}));
+    assert_eq!(body(&t, 0)["max_output_tokens"], json!(128_000));
+
+    let mut r2 = req("gpt-4.1");
+    r2.effort = Some(Effort::High);
+    r2.max_tokens = 100_000;
+    events(&p, &r2);
+    assert!(body(&t, 1).get("reasoning").is_none());
+    assert_eq!(body(&t, 1)["max_output_tokens"], json!(32_768));
 }

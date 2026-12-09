@@ -107,6 +107,10 @@ impl Usage {
     }
 }
 
+/// Default output token ceiling for modern reasoning/tool-using models.
+/// Provider adapters clamp this safely to each model's catalog `max_output_tokens`.
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -115,6 +119,40 @@ pub enum StopReason {
     /// Output hit the token limit; callers continue or surface truncation, never crash.
     MaxTokens,
     Other(String),
+}
+
+/// Reasoning effort level requested from models that support it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x-high" | "extra_high" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +193,8 @@ pub struct ModelRequest {
     pub tools: Vec<ToolDescriptor>,
     pub max_tokens: u32,
     pub thinking: Option<ThinkingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl ModelRequest {
@@ -165,8 +205,9 @@ impl ModelRequest {
             system: Vec::new(),
             messages,
             tools: Vec::new(),
-            max_tokens: 4096,
+            max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
+            effort: None,
         }
     }
 }

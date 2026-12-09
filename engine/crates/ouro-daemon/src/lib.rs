@@ -26,17 +26,20 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::subagent::{
+    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
+};
 use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn};
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolExecutor, Trust, estimate_tokens,
+    ToolContext, ToolExecutor, Trust, estimate_tokens, sort_tool_descriptors,
 };
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, Compactor,
     ContextBudget, Diagnostic, FileTranscriptSink, LaneName, Severity,
 };
-use ouro_providers::{HttpTransport, TransportConfig, UreqTransport};
+use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_tools::JobManager;
@@ -70,10 +73,9 @@ pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_TURN_ATTEMPTS: u32 = 3;
-const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Act through your tools; keep durable memory in the desk record.";
+const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -142,6 +144,12 @@ pub struct TurnRequest {
     pub trust: Trust,
     /// Transport idempotency key. A replay of the same key never runs the model twice.
     pub inbound_key: Option<String>,
+    /// Active sense / transport identifier (e.g. `teams`, `imessage`, `cli`, `mcp`).
+    pub transport: Option<String>,
+    /// Bound sender display name resolved through the friend directory.
+    pub sender_name: Option<String>,
+    /// Bound sender friend record ID resolved through the friend directory.
+    pub friend_id: Option<String>,
 }
 
 impl TurnRequest {
@@ -152,6 +160,9 @@ impl TurnRequest {
             lane: LaneName::Outward,
             trust: Trust::Friend,
             inbound_key: None,
+            transport: None,
+            sender_name: None,
+            friend_id: None,
         }
     }
 }
@@ -242,6 +253,54 @@ fn sanitize(session: &str) -> String {
     let hash = Sha256::digest(session.as_bytes());
     let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{suffix}")
+}
+
+fn format_trust(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Stranger => "Stranger",
+        Trust::Acquaintance => "Acquaintance",
+        Trust::Friend => "Friend",
+        Trust::Family => "Family",
+    }
+}
+
+/// Pure integer UTC RFC-3339 timestamp formatter (`YYYY-MM-DDTHH:MM:SSZ`) using
+/// Howard Hinnant's civil-from-days algorithm so tests using `ManualClock` stay deterministic.
+pub fn format_utc_iso8601(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = (total_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn append_volatile_block(system: &mut Vec<SystemBlock>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = system.last_mut()
+        && last.cache_control.is_none()
+    {
+        if !last.text.is_empty() {
+            last.text.push('\n');
+        }
+        last.text.push_str(text);
+        return;
+    }
+    system.push(SystemBlock::plain(text));
 }
 
 fn counts(diagnostics: &[Diagnostic]) -> Value {
@@ -527,7 +586,14 @@ impl Daemon {
         let b = &self.bundle;
         let lane = |l: LaneName| {
             let lane = b.agent.lane(l);
-            json!({"provider": lane.provider, "model": lane.model, "complete": lane.is_complete()})
+            json!({
+                "provider": lane.provider,
+                "model": lane.model,
+                "max_tokens": lane.max_tokens,
+                "effort": lane.effort,
+                "thinking": lane.thinking,
+                "complete": lane.is_complete(),
+            })
         };
         let mut all_skills: Vec<String> = self.extensions.skill_names();
         for s in &b.skills {
@@ -1351,7 +1417,10 @@ impl Daemon {
         let model_name = self.lane_model(lane)?;
         let shared = self.ensure_state()?;
         let hooks = Arc::new(self.hooks()?);
-        let req = TurnRequest::new(parent_session, task);
+        let mut req = TurnRequest::new(parent_session, task);
+        req.lane = lane;
+        req.trust = trust;
+        req.transport = Some("subagent".into());
         let cfg = self.turn_config(&req, &model_name, &[], shared.base_tools.as_ref());
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -1384,9 +1453,9 @@ impl Daemon {
             task: task.into(),
             context_slice: Vec::new(),
             allowed_tools,
-            max_steps: 8,
-            max_tokens: 20_000,
-            timeout_ms: 60_000,
+            max_steps: DEFAULT_SUBAGENT_MAX_STEPS,
+            max_tokens: DEFAULT_SUBAGENT_MAX_TOKENS,
+            timeout_ms: DEFAULT_SUBAGENT_TIMEOUT_MS,
             sandbox_profile: "inherit".into(),
         };
         let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
@@ -1468,13 +1537,45 @@ impl Daemon {
         }
     }
 
-    fn budget(&self, max_tokens: u32) -> ContextBudget {
+    fn budget(&self, model: &str, max_tokens: u32) -> ContextBudget {
         let ctx = &self.bundle.agent.context;
-        ContextBudget::from_settings(
-            ctx.max_tokens.unwrap_or(DEFAULT_CONTEXT_WINDOW),
-            max_tokens,
-            ctx,
-        )
+        let model_window = model_context_window(model);
+        let context_window = match ctx.max_tokens {
+            Some(configured) => configured.min(model_window),
+            None => model_window,
+        };
+        ContextBudget::from_settings(context_window, max_tokens, ctx)
+    }
+
+    fn volatile_context(&self, req: &TurnRequest) -> String {
+        let mut lines = vec![
+            format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
+            format!(
+                "sense: {}",
+                req.transport
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("local")
+            ),
+        ];
+        match (
+            req.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            req.friend_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(name), Some(id)) => lines.push(format!("sender: {name} (friend_id: {id})")),
+            (Some(name), None) => lines.push(format!("sender: {name}")),
+            (None, Some(id)) => lines.push(format!("sender: friend_id: {id}")),
+            (None, None) if req.transport.is_some() => lines.push("sender: unknown".into()),
+            (None, None) => {}
+        }
+        lines.push(format!("trust: {}", format_trust(req.trust)));
+        lines.join("\n")
     }
 
     fn turn_config(
@@ -1491,13 +1592,22 @@ impl Daemon {
             model,
         );
         cfg.trust = req.trust;
-        let input = ouro_mind::PromptInput::new(
+        let lane_cfg = self.bundle.agent.lane(req.lane);
+        if let Some(mt) = lane_cfg.max_tokens {
+            cfg.max_tokens = mt;
+        }
+        cfg.effort = lane_cfg.effort;
+        cfg.thinking = lane_cfg.thinking.clone();
+
+        let volatile = self.volatile_context(req);
+        let mut input = ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,
             tools.descriptors(),
             history,
-            self.budget(cfg.max_tokens),
+            self.budget(model, cfg.max_tokens),
         );
+        input.volatile_context = Some(&volatile);
         cfg.system = ouro_mind::assemble(&input).system;
         if cfg.system.is_empty() {
             cfg.system
@@ -1505,6 +1615,7 @@ impl Daemon {
                     &self.bundle,
                     STATIC_INSTRUCTIONS,
                 )));
+            cfg.system.push(SystemBlock::plain(volatile));
         }
         cfg
     }
@@ -1655,11 +1766,15 @@ impl Daemon {
 
         let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
 
-        let cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
+        let mut cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
         let compactor = Compactor::new(
             model,
             active_tools.as_ref(),
-            CompactionConfig::new(&cfg.lane, &cfg.model, self.budget(cfg.max_tokens)),
+            CompactionConfig::new(
+                &cfg.lane,
+                &cfg.model,
+                self.budget(&cfg.model, cfg.max_tokens),
+            ),
         );
         let tool_ctx = ToolContext {
             bundle_id: cfg.bundle_id.clone(),
@@ -1670,12 +1785,16 @@ impl Daemon {
         };
         let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
         let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
+        let mut descriptors = active_tools.descriptors();
+        sort_tool_descriptors(&mut descriptors);
+        let tool_tokens = serde_json::to_string(&descriptors).map_or(0, |s| s.len().div_ceil(4));
         ctx.overhead_tokens = estimate_tokens(&[Message::user_text(
             cfg.system
                 .iter()
                 .map(|s| s.text.as_str())
-                .collect::<String>(),
-        )]);
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )]) + tool_tokens;
         let compaction = compactor.compact(&mut history, &ctx)?;
         let rng = OsRng;
         let deps = self.deps(
@@ -1686,7 +1805,10 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        ouro_core::turn::session_start(&deps, &cfg);
+        let injected = ouro_core::turn::session_start(&deps, &cfg);
+        if !injected.is_empty() {
+            append_volatile_block(&mut cfg.system, &injected.join("\n"));
+        }
         let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(&req.message))?;
         self.save_history(&req.session, &history)?;
         Ok(self.render(key, outcome, compaction.triggered))
@@ -1737,67 +1859,16 @@ impl Daemon {
         }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let res = (|| -> Result<TurnReport> {
-            let mut history = self.load_history(&req.session)?;
-            let hooks = Arc::new(self.hooks()?);
-            let cfg_preview =
-                self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
-            let active_tools: Arc<dyn ToolExecutor> = if self.custom_tools.is_some() {
-                Arc::clone(&shared.base_tools)
-            } else {
-                let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-                    model: Arc::clone(&model),
-                    tools: Arc::clone(&shared.base_tools),
-                    policy: self.policy.clone(),
-                    hooks: Arc::clone(&hooks),
-                    redactor: Arc::clone(&self.redactor),
-                    clock: Arc::clone(&self.clock),
-                    rng: Arc::new(OsRng),
-                    telemetry: self.telemetry_sink(),
-                    store: Arc::clone(&shared.arc),
-                    base: cfg_preview,
-                    max_depth: 2,
-                }));
-                with_subagents(Arc::clone(&shared.base_tools), spawner)
-            };
-            let cfg = self.turn_config(req, &model_name, &history, active_tools.as_ref());
-            let cancel = CancelToken::new();
-            let compactor = Compactor::new(
-                model.as_ref(),
-                active_tools.as_ref(),
-                CompactionConfig::new(&cfg.lane, &cfg.model, self.budget(cfg.max_tokens)),
-            );
-            let tool_ctx = ToolContext {
-                bundle_id: cfg.bundle_id.clone(),
-                session_id: cfg.session_id.clone(),
-                trust: cfg.trust,
-                approved: false,
-                subagent_depth: 0,
-            };
-            let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
-            let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
-            ctx.overhead_tokens = estimate_tokens(&[Message::user_text(
-                cfg.system
-                    .iter()
-                    .map(|s| s.text.as_str())
-                    .collect::<String>(),
-            )]);
-            let compaction = compactor.compact(&mut history, &ctx)?;
-            let rng = OsRng;
-            let deps = self.deps(
-                model.as_ref(),
-                active_tools.as_ref(),
-                &hooks,
-                &shared.arc,
-                &cancel,
-                &rng,
-            );
-            ouro_core::turn::session_start(&deps, &cfg);
-            let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(&req.message))?;
-            self.save_history(&req.session, &history)?;
-            Ok(self.render(&key, outcome, compaction.triggered))
-        })();
-        match res {
+        let m_ref = Arc::clone(&model);
+        match self.attempt(
+            req,
+            &model_name,
+            shared,
+            m_ref.as_ref(),
+            Some(model),
+            &key,
+            CancelToken::new(),
+        ) {
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();

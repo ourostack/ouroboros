@@ -2,7 +2,7 @@
 
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::send_checked;
-use ouro_core::exec::{Clock, ModelError};
+use ouro_core::exec::{Clock, Effort, ModelError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,6 +42,8 @@ pub struct ModelInfo {
     pub max_output_tokens: Field<u32>,
     pub vision: Field<bool>,
     pub reasoning_effort: Field<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_reasoning_efforts: Option<Vec<String>>,
     pub tool_calling: Field<bool>,
     pub endpoint: Field<EndpointFamily>,
 }
@@ -92,8 +94,8 @@ pub fn static_table() -> &'static StaticTable {
         serde_json::from_str(STATIC_JSON).unwrap_or_else(|_| StaticTable {
             default: StaticModel {
                 prefix: String::new(),
-                context_window: 128_000,
-                max_output_tokens: 4096,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
                 vision: false,
                 reasoning_effort: false,
                 tool_calling: true,
@@ -117,6 +119,57 @@ pub fn static_lookup(model: &str) -> &'static StaticModel {
         .unwrap_or(&table.default)
 }
 
+/// Clamps a requested `max_tokens` safely to either a live discovered model limit or a
+/// matched static-catalog limit. Completely unknown models without live discovery keep
+/// their requested value so custom endpoints are not artificially truncated.
+pub fn clamp_max_tokens(requested: u32, model: &str, discovered_limit: Option<u32>) -> u32 {
+    if let Some(limit) = discovered_limit.filter(|l| *l > 0) {
+        return requested.min(limit).max(1);
+    }
+    let entry = static_lookup(model);
+    if !entry.prefix.is_empty() && entry.max_output_tokens > 0 {
+        return requested.min(entry.max_output_tokens).max(1);
+    }
+    requested.max(1)
+}
+
+/// Returns the model's baseline context window from the static catalog (200k default).
+pub fn model_context_window(model: &str) -> usize {
+    static_lookup(model).context_window as usize
+}
+
+/// Returns false when `model` matches a known static-catalog entry that does not support
+/// reasoning effort; unknown models return true so provider config decides.
+pub fn model_supports_effort(model: &str) -> bool {
+    let entry = static_lookup(model);
+    if !entry.prefix.is_empty() {
+        entry.reasoning_effort
+    } else {
+        true
+    }
+}
+
+/// Negotiates a desired [`Effort`] against a provider-advertised list of supported effort
+/// strings, stepping down to the highest supported level at or below `desired` if needed.
+pub fn negotiate_effort(desired: Effort, supported: &[String]) -> Option<String> {
+    if supported.is_empty() {
+        return None;
+    }
+    let ladder: &[&str] = match desired {
+        Effort::Max => &["max", "xhigh", "high", "medium", "low"],
+        Effort::Xhigh => &["xhigh", "high", "medium", "low"],
+        Effort::High => &["high", "medium", "low"],
+        Effort::Medium => &["medium", "low"],
+        Effort::Low => &["low"],
+    };
+    for candidate in ladder {
+        if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(candidate)) {
+            return Some(exact.clone());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
     pub url: String,
@@ -129,6 +182,7 @@ struct Discovered {
     max_output_tokens: Option<u32>,
     vision: Option<bool>,
     reasoning_effort: Option<bool>,
+    supported_reasoning_efforts: Option<Vec<String>>,
     tool_calling: Option<bool>,
     endpoint: Option<EndpointFamily>,
 }
@@ -197,6 +251,17 @@ fn parse_model(item: &Value, preference: &[EndpointFamily]) -> Discovered {
         item.pointer("/capabilities/limits/vision")
             .map(|v| v.is_object())
     });
+    let supported_reasoning_efforts = item
+        .pointer("/capabilities/supports/reasoning_effort")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
     Discovered {
         context_window: first_u32(
             item,
@@ -228,6 +293,7 @@ fn parse_model(item: &Value, preference: &[EndpointFamily]) -> Discovered {
             ],
         )
         .or_else(|| array_has(item, "/supported_parameters", "reasoning")),
+        supported_reasoning_efforts,
         tool_calling: first_flag(
             item,
             &[
@@ -421,6 +487,7 @@ impl ModelCatalog {
             max_output_tokens: pick(discovered.max_output_tokens, fallback.max_output_tokens),
             vision: pick(discovered.vision, fallback.vision),
             reasoning_effort: pick(discovered.reasoning_effort, fallback.reasoning_effort),
+            supported_reasoning_efforts: discovered.supported_reasoning_efforts,
             tool_calling: pick(discovered.tool_calling, fallback.tool_calling),
             endpoint: pick(
                 discovered.endpoint,

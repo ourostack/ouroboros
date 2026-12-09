@@ -249,14 +249,19 @@ fn breaker_detects_ping_pong_poll_and_step_cap() {
     }
     assert!(matches!(hit, Some(BreakReason::PingPong { .. })));
 
-    let mut b = LoopBreaker::new(BreakerConfig::default());
+    let default_cfg = BreakerConfig::default();
+    assert_eq!(default_cfg.max_steps, 100);
+    assert_eq!(default_cfg.repeat_limit, 5);
+    assert_eq!(default_cfg.poll_limit, 8);
+
+    let mut b = LoopBreaker::new(default_cfg.clone());
     let mut hit = None;
-    for _ in 0..3 {
+    for _ in 0..default_cfg.poll_limit {
         hit = b.record("poll_status", &json!({}), "pending");
     }
     assert!(matches!(
         hit,
-        Some(BreakReason::PollNoProgress { count: 3, .. })
+        Some(BreakReason::PollNoProgress { count, .. }) if count == default_cfg.poll_limit
     ));
 
     // A changing poll result is progress.
@@ -1052,4 +1057,219 @@ fn hook_command_nonzero_exit_fails_closed_even_after_printing_allow_json() {
             .is_some_and(|b| b.contains("hook failed closed")),
         "non-zero exit must fail closed, got {out:?}"
     );
+}
+
+#[test]
+fn default_max_tokens_is_unhobbled_and_effort_propagates() {
+    let mut config = cfg();
+    assert_eq!(config.max_tokens, 16_384);
+    assert_eq!(ModelRequest::new("outward", "m", vec![]).max_tokens, 16_384);
+    config.effort = Some(Effort::Xhigh);
+    config.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    let rig = Rig::new(vec![say("ok")]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &config, &mut history, Message::user_text("hi")).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "ok"));
+    let seen = rig.model.seen.lock().unwrap();
+    assert_eq!(seen[0].max_tokens, 16_384);
+    assert_eq!(seen[0].effort, Some(Effort::Xhigh));
+    assert_eq!(
+        seen[0].thinking,
+        Some(ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn turn_loop_sorts_tools_and_applies_rolling_cache_checkpoint_without_mutating_history() {
+    let rig = Rig::new(vec![
+        call("t1", "read_file", json!({"path": "a.txt"})),
+        say("done"),
+    ]);
+    let mut history = vec![Message::user_text("earlier"), Message::assistant_text("ok")];
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("now")).unwrap();
+
+    // Stored history must never be mutated with cache_control marks.
+    for msg in &history {
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { cache_control, .. }
+                | ContentBlock::ToolResult { cache_control, .. } => {
+                    assert!(
+                        cache_control.is_none(),
+                        "stored history was mutated: {msg:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let seen = rig.model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    // Tools must be deterministically sorted by (defer_loading, name).
+    let names: Vec<&str> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(names, expected);
+
+    // Step 1: [earlier, ok (checkpoint), now] -> index 1 carries ephemeral cache_control.
+    assert!(matches!(
+        &seen[0].messages[1].content[0],
+        ContentBlock::Text {
+            cache_control: Some(cc),
+            ..
+        } if cc.kind == "ephemeral"
+    ));
+    // Step 2: [earlier, ok, now (checkpoint), assistant(tool_use), user(tool_result)] -> index 2 marked.
+    assert!(matches!(
+        &seen[1].messages[2].content[0],
+        ContentBlock::Text {
+            cache_control: Some(cc),
+            ..
+        } if cc.kind == "ephemeral"
+    ));
+    // Stale mark on index 1 was cleared when checkpoint rolled forward.
+    assert!(matches!(
+        &seen[1].messages[1].content[0],
+        ContentBlock::Text {
+            cache_control: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn empty_end_turn_retries_once_without_polluting_history_and_skips_after_tool_effect() {
+    let empty = || {
+        vec![
+            ModelEvent::TextDelta("   \n".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ]
+    };
+    // 1. Step 1 empty end_turn retries once and succeeds cleanly with clean history.
+    let rig = Rig::new(vec![empty(), say("recovered")]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("hi")).unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 2,
+            truncated: false,
+            ..
+        } if text == "recovered"
+    ));
+    assert_eq!(history.len(), 2, "empty reply must not pollute history");
+    assert_eq!(history[1].text(), "recovered");
+    assert!(
+        rig.sink
+            .names()
+            .contains(&"empty_end_turn_retry".to_string())
+    );
+
+    // 2. Two consecutive empty replies stop after 1 retry (never infinite).
+    let rig = Rig::new(vec![empty(), empty(), say("should not reach")]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("hi")).unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 2,
+            ..
+        } if text.trim().is_empty()
+    ));
+    assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+
+    // 3. After a tool call already ran, an empty end_turn is a valid silent completion (no retry).
+    let rig = Rig::new(vec![
+        call("t1", "write_note", json!({})),
+        vec![ModelEvent::Stop(StopReason::EndTurn)],
+        say("should not retry after tool"),
+    ]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 2,
+            ..
+        } if text.is_empty()
+    ));
+    assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system_block() {
+    let rig = Rig::new(vec![say("done")]);
+    let mut config = cfg();
+    config.system = vec![
+        SystemBlock::cached("stable psyche"),
+        SystemBlock::plain("time_utc: 2026-12-09T18:00:00Z"),
+    ];
+    config.breaker.max_steps = 24;
+    config.token_budget = Some(160_000);
+    config.deadline_ms = Some(61_000);
+
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &config, &mut history, Message::user_text("hi")).unwrap();
+    let seen = rig.model.seen.lock().unwrap();
+    assert_eq!(seen[0].system.len(), 2);
+    assert_eq!(seen[0].system[0], SystemBlock::cached("stable psyche"));
+    assert!(seen[0].system[1].cache_control.is_none());
+    assert!(
+        seen[0].system[1]
+            .text
+            .contains("Run bounds: step 1/24 (23 remaining), 60s left, 0/160000 tokens used"),
+        "unexpected volatile system text: {}",
+        seen[0].system[1].text
+    );
+}
+
+#[test]
+fn subagent_tools_use_unhobbled_default_budgets() {
+    assert_eq!(DEFAULT_SUBAGENT_MAX_STEPS, 24);
+    assert_eq!(DEFAULT_SUBAGENT_MAX_TOKENS, 160_000);
+    assert_eq!(DEFAULT_SUBAGENT_TIMEOUT_MS, 300_000);
+
+    struct CaptureSpawner(Mutex<Option<SubagentSpec>>);
+    impl SubagentSpawner for CaptureSpawner {
+        fn spawn(
+            &self,
+            spec: SubagentSpec,
+            _parent: &ToolContext,
+        ) -> Result<SubagentHandle, SpawnError> {
+            *self.0.lock().unwrap() = Some(spec);
+            Ok(SubagentHandle { id: "sub-1".into() })
+        }
+        fn status(&self, _handle: &SubagentHandle) -> Option<SubagentResult> {
+            None
+        }
+        fn cancel(&self, _handle: &SubagentHandle) -> bool {
+            false
+        }
+    }
+
+    let spawner = Arc::new(CaptureSpawner(Mutex::new(None)));
+    let tools = SubagentTools::new(Arc::new(Tools::new()), spawner.clone());
+    let out = tools.execute(
+        &ToolCall {
+            id: "1".into(),
+            name: "subagent_spawn".into(),
+            input: json!({"task": "deep work"}),
+        },
+        &parent_ctx(),
+    );
+    assert!(!out.is_error, "{}", out.content);
+    let captured = spawner.0.lock().unwrap().clone().unwrap();
+    assert_eq!(captured.max_steps, 24);
+    assert_eq!(captured.max_tokens, 160_000);
+    assert_eq!(captured.timeout_ms, 300_000);
 }

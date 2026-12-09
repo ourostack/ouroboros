@@ -4,21 +4,25 @@ use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
-    CancelToken, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, StopReason, ThinkingConfig, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::credentials::{
     CredentialError, CredentialLookup, CredentialManager, CredentialSource, MemoryKeychain,
 };
 use ouro_daemon::{
-    Daemon, DaemonError, SyntheticModel, TurnRequest, build_lane_executor, provider_settings,
+    Daemon, DaemonError, DaemonTurnRunner, SyntheticModel, TurnRequest, build_lane_executor,
+    format_utc_iso8601, provider_settings,
 };
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
+use ouro_sense_host::identity::BoundSender;
+use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -487,4 +491,336 @@ fn hooks_json_in_the_bundle_blocks_a_tool_before_it_runs() {
         r.text
     );
     assert!(!root.join("desk/_record/diary").exists());
+}
+
+struct CapturingSynthetic {
+    seen: Mutex<Vec<ModelRequest>>,
+}
+
+impl CapturingSynthetic {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ModelExecutor for CapturingSynthetic {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.seen.lock().unwrap().push(r.clone());
+        SyntheticModel.complete(r, c)
+    }
+}
+
+#[test]
+fn utc_iso8601_formatter_handles_epoch_leap_day_and_modern_timestamps() {
+    assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+    assert_eq!(
+        format_utc_iso8601(1_709_210_096_000),
+        "2024-02-29T12:34:56Z"
+    );
+    assert_eq!(
+        format_utc_iso8601(1_767_225_600_000),
+        "2026-01-01T00:00:00Z"
+    );
+}
+
+#[test]
+fn turn_preserves_cache_breakpoints_populates_volatile_context_and_propagates_lane_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {
+                "provider": "synthetic",
+                "model": "gemini-4-neon",
+                "maxTokens": 32768,
+                "effort": "high",
+                "thinking": "adaptive"
+            },
+            "inner": {"provider": "synthetic", "model": "gemini-4-neon"}
+        })),
+    );
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000)); // 2026-01-01T00:00:00Z
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>);
+    let model = CapturingSynthetic::new();
+
+    let mut req1 = TurnRequest::new("cache-s1", "hello");
+    req1.inbound_key = Some("k1".into());
+    req1.trust = Trust::Family;
+    req1.transport = Some("teams".into());
+    req1.sender_name = Some("Ari".into());
+    req1.friend_id = Some("friend-ari".into());
+    d.run_turn_arc(&req1, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+
+    clock.advance(60_000); // +1 minute
+    let mut req2 = TurnRequest::new("cache-s1", "second turn");
+    req2.inbound_key = Some("k2".into());
+    req2.trust = Trust::Family;
+    req2.transport = Some("teams".into());
+    req2.sender_name = Some("Ari".into());
+    req2.friend_id = Some("friend-ari".into());
+    d.run_turn_arc(&req2, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+
+    // Per-lane maxTokens, effort, and thinking propagate cleanly.
+    assert_eq!(seen[0].max_tokens, 32_768);
+    assert_eq!(seen[0].effort, Some(Effort::High));
+    assert_eq!(
+        seen[0].thinking,
+        Some(ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        })
+    );
+
+    // Breakpoint 1 (system[0]) is cached and byte-identical even after clock advances!
+    assert_eq!(seen[0].system.len(), 2);
+    assert!(seen[0].system[0].cache_control.is_some());
+    assert_eq!(seen[0].system[0], seen[1].system[0]);
+
+    // Volatile context (system[1]) is uncached and includes UTC time, sense, sender, and trust.
+    assert!(seen[0].system[1].cache_control.is_none());
+    assert!(
+        seen[0].system[1]
+            .text
+            .contains("time_utc: 2026-01-01T00:00:00Z")
+    );
+    assert!(
+        seen[1].system[1]
+            .text
+            .contains("time_utc: 2026-01-01T00:01:00Z")
+    );
+    assert!(seen[0].system[1].text.contains("sense: teams"));
+    assert!(
+        seen[0].system[1]
+            .text
+            .contains("sender: Ari (friend_id: friend-ari)")
+    );
+    assert!(seen[0].system[1].text.contains("trust: Family"));
+
+    // Breakpoint 2: tool descriptors are deterministically sorted.
+    let tool_names: Vec<&str> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let mut sorted = tool_names.clone();
+    sorted.sort();
+    assert_eq!(tool_names, sorted);
+
+    // Breakpoint 3: turn 2 marks the last stable message (assistant reply from turn 1)
+    // without mutating persisted history.json!
+    assert!(matches!(
+        &seen[1].messages[1].content[0],
+        ContentBlock::Text {
+            cache_control: Some(cc),
+            ..
+        } if cc.kind == "ephemeral"
+    ));
+    let stored: Vec<Message> = serde_json::from_str(
+        &std::fs::read_to_string(root.join("state/sessions/cache-s1.history.json")).unwrap(),
+    )
+    .unwrap();
+    for msg in &stored {
+        for block in &msg.content {
+            if let ContentBlock::Text { cache_control, .. } = block {
+                assert!(cache_control.is_none(), "stored history must stay clean");
+            }
+        }
+    }
+}
+
+#[test]
+fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
+    );
+    let model = CapturingSynthetic::new();
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+
+    let sense_req = SenseTurnRequest {
+        session_id: "teams:conv-42".into(),
+        text: "ping from teams".into(),
+        sender: BoundSender {
+            transport: "teams".into(),
+            external_id: "aad-user-1".into(),
+            friend_id: Some("friend-alex".into()),
+            display_name: Some("Alex".into()),
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+    };
+    let reply = runner.run(&sense_req, &mut |_| {});
+    assert!(matches!(reply, TurnReply::Text(ref t) if t.contains("ping from teams")));
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].system[0].cache_control.is_some());
+    assert!(seen[0].system[1].cache_control.is_none());
+    let volatile = &seen[0].system[1].text;
+    assert!(
+        volatile.contains("time_utc: 2026-01-01T00:00:00Z"),
+        "{volatile}"
+    );
+    assert!(volatile.contains("sense: teams"), "{volatile}");
+    assert!(
+        volatile.contains("sender: Alex (friend_id: friend-alex)"),
+        "{volatile}"
+    );
+    assert!(volatile.contains("trust: Family"), "{volatile}");
+}
+
+#[test]
+fn model_aware_context_window_avoids_premature_compaction_on_1m_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "synthetic", "model": "gemini-4-neon"},
+            "inner": {"provider": "synthetic", "model": "gemini-4-neon"}
+        })),
+    );
+    let d = Daemon::open(&root).unwrap();
+    // ~150k tokens total across turns: would have triggered compaction on the old 128k default,
+    // but stays well under gemini-4-neon's 1,048,576 window (~755k soft threshold).
+    let chunk = "a".repeat(120_000); // ~30k tokens per turn
+    for i in 0..5 {
+        let mut req = TurnRequest::new("million-ctx", &format!("turn {i} {chunk}"));
+        req.inbound_key = Some(format!("million:{i}"));
+        let r = d.run_turn(&req, &SyntheticModel).unwrap();
+        assert!(!r.compacted, "1M model compacted prematurely on turn {i}");
+    }
+}
+
+#[test]
+fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
+    struct MultiStepChildModel {
+        steps: AtomicUsize,
+        seen: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelExecutor for MultiStepChildModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _c: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let step = self.steps.fetch_add(1, Ordering::SeqCst) + 1;
+            // Run 10 steps (would fail old max_steps=8) and burn 30k tokens (would fail old 20k budget).
+            let events = if step <= 10 {
+                vec![
+                    Ok(ModelEvent::Usage(Usage {
+                        input_tokens: 2_500,
+                        output_tokens: 500,
+                        ..Usage::default()
+                    })),
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        format!("c-{step}"),
+                        "desk_search",
+                        json!({"query": format!("topic-{step}")}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+            } else {
+                vec![
+                    Ok(ModelEvent::Usage(Usage {
+                        input_tokens: 2_500,
+                        output_tokens: 500,
+                        ..Usage::default()
+                    })),
+                    Ok(ModelEvent::TextDelta("subagent finished 10 steps".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "synthetic", "model": "outward-m"},
+            "inner": {"provider": "synthetic", "model": "inner-m", "effort": "medium"}
+        })),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let model = Arc::new(MultiStepChildModel {
+        steps: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let out = d
+        .delegate_subagent(
+            "parent-s",
+            "research deeply",
+            LaneName::Inner,
+            Trust::Family,
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    assert_eq!(out["result"]["status"], "completed");
+    assert_eq!(out["result"]["summary"], "subagent finished 10 steps");
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 11);
+    // Lane and trust were properly forwarded to the sub-agent!
+    assert_eq!(seen[0].lane, "inner");
+    assert_eq!(seen[0].model, "inner-m");
+    assert_eq!(seen[0].effort, Some(Effort::Medium));
+    assert!(seen[0].system[1].cache_control.is_none());
+    assert!(seen[0].system[1].text.contains("trust: Family"));
+    assert!(
+        seen[0].system[1]
+            .text
+            .contains("Run bounds: step 1/24 (23 remaining)")
+    );
+    assert!(seen[0].system[1].text.contains("0/160000 tokens used"));
+}
+
+#[test]
+fn session_start_hook_injected_context_reaches_uncached_system_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    write(
+        &root,
+        "hooks.json",
+        &json!({
+            "hooks": [{
+                "event": "sessionStart",
+                "action": {
+                    "decision": "allow",
+                    "injected_context": "session hook note: verify builds"
+                }
+            }]
+        })
+        .to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let model = CapturingSynthetic::new();
+    d.run_turn(&TurnRequest::new("hook-ctx", "hi"), model.as_ref())
+        .unwrap();
+    let seen = model.seen.lock().unwrap();
+    assert!(seen[0].system[0].cache_control.is_some());
+    assert!(!seen[0].system[0].text.contains("session hook note"));
+    assert!(seen[0].system[1].cache_control.is_none());
+    assert!(
+        seen[0].system[1]
+            .text
+            .contains("session hook note: verify builds")
+    );
 }

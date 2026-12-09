@@ -98,6 +98,9 @@ impl TurnRunner for DaemonTurnRunner {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
+        turn.transport = Some(req.sender.transport.clone());
+        turn.sender_name = req.sender.display_name.clone();
+        turn.friend_id = req.sender.friend_id.clone();
         match self.daemon.run_turn_unjournaled_arc(
             &turn,
             Arc::clone(&self.model),

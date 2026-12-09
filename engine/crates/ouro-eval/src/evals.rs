@@ -61,6 +61,7 @@ pub fn run_all_evals() -> EvalSuiteReport {
         eval_secret_redaction_all_token_classes(),
         eval_os_sandbox_enforcement(),
         eval_v1_nested_arc_migration_fidelity(),
+        eval_unhobbling_cache_and_loop_invariants(),
     ];
     let passed = cases.iter().all(|c| c.passed);
     EvalSuiteReport {
@@ -1229,5 +1230,174 @@ pub fn eval_v1_nested_arc_migration_fidelity() -> EvalCaseReport {
         id,
         assertions,
         "imported all nested v1 arc/ tables + generic stores losslessly, quarantined corrupt JSON, verified deterministic snapshot rebuild, byte-identical rollback, and SMTP + 4 vertical diagnostics",
+    )
+}
+
+// =========================================================================
+// (f) Unhobbling invariants: defaults, prompt cache stability, empty retry
+// =========================================================================
+
+pub fn eval_unhobbling_cache_and_loop_invariants() -> EvalCaseReport {
+    let id = "unhobbling_cache_and_loop_invariants";
+    let mut assertions = 0u32;
+
+    // 1. Default TurnConfig and ModelRequest max_tokens are 16384 (not 4096).
+    let cfg = TurnConfig::new("eval-bundle", "eval-unhobble", "outward", "gemini-4-neon");
+    let req = ModelRequest::new("outward", "gemini-4-neon", vec![]);
+    if cfg.max_tokens != 16_384 || req.max_tokens != 16_384 {
+        return fail(
+            id,
+            assertions,
+            format!(
+                "expected 16384 default max_tokens, got turn={} req={}",
+                cfg.max_tokens, req.max_tokens
+            ),
+        );
+    }
+    assertions += 1;
+
+    // 2. Default sub-agent budgets and LoopBreaker step cap are unhobbled.
+    if ouro_core::subagent::DEFAULT_SUBAGENT_MAX_STEPS != 24
+        || ouro_core::subagent::DEFAULT_SUBAGENT_MAX_TOKENS != 160_000
+        || ouro_core::subagent::DEFAULT_SUBAGENT_TIMEOUT_MS != 300_000
+        || cfg.breaker.max_steps < 100
+    {
+        return fail(
+            id,
+            assertions,
+            "subagent or breaker defaults are still hobbled",
+        );
+    }
+    assertions += 1;
+
+    // 3. Turn loop sorts tools deterministically, applies rolling Breakpoint-3 cache control
+    //    without mutating history, and retries an empty step-1 end_turn exactly once.
+    struct EmptyThenReplyModel {
+        calls: AtomicUsize,
+        seen: std::sync::Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelExecutor for EmptyThenReplyModel {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if let Ok(mut guard) = self.seen.lock() {
+                guard.push(request.clone());
+            }
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let events = if n == 0 {
+                vec![Ok(ModelEvent::Stop(StopReason::EndTurn))]
+            } else {
+                vec![
+                    Ok(ModelEvent::TextDelta("recovered after empty reply".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    struct UnsortedTools;
+    impl ToolExecutor for UnsortedTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("zeta", "z", json!({"type": "object"})),
+                ToolDescriptor::new("alpha", "a", json!({"type": "object"})),
+            ]
+        }
+        fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+            ToolOutcome::ok("ok")
+        }
+    }
+
+    let model = EmptyThenReplyModel {
+        calls: AtomicUsize::new(0),
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let clock = ManualClock::new(1_767_225_600_000);
+    let rng = SeqRng::default();
+    let redactor = Arc::new(SecretRedactor::new());
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let approvals = ouro_core::policy::MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let cancel = CancelToken::new();
+    let deps = TurnDeps {
+        model: &model,
+        tools: &UnsortedTools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = vec![
+        Message::user_text("prior question"),
+        Message::assistant_text("prior answer"),
+    ];
+    let out = run_turn(&deps, &cfg, &mut history, Message::user_text("next"));
+    let Ok(TurnOutcome::Completed { text, steps, .. }) = out else {
+        return fail(id, assertions, format!("unexpected turn outcome: {out:?}"));
+    };
+    if text != "recovered after empty reply" || steps != 2 || history.len() != 4 {
+        return fail(
+            id,
+            assertions,
+            format!(
+                "empty retry invariant failed: text={text:?}, steps={steps}, history_len={}",
+                history.len()
+            ),
+        );
+    }
+    assertions += 2;
+
+    let seen = model.seen.lock().map(|g| g.clone()).unwrap_or_default();
+    let tool_order: Vec<&str> = seen
+        .first()
+        .map(|r| r.tools.iter().map(|t| t.name.as_str()).collect())
+        .unwrap_or_default();
+    let has_bp3 = seen.first().is_some_and(|r| {
+        matches!(
+            r.messages.get(1).and_then(|m| m.content.first()),
+            Some(ContentBlock::Text {
+                cache_control: Some(_),
+                ..
+            })
+        )
+    });
+    let history_clean = history.iter().all(|m| {
+        m.content.iter().all(|b| {
+            !matches!(
+                b,
+                ContentBlock::Text {
+                    cache_control: Some(_),
+                    ..
+                } | ContentBlock::ToolResult {
+                    cache_control: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    if tool_order != vec!["alpha", "zeta"] || !has_bp3 || !history_clean {
+        return fail(
+            id,
+            assertions,
+            format!(
+                "cache stability invariant failed: tools={tool_order:?}, bp3={has_bp3}, clean={history_clean}"
+            ),
+        );
+    }
+    assertions += 2;
+
+    pass(
+        id,
+        assertions,
+        "verified 16384 default max_tokens, unhobbled subagent/breaker defaults, deterministic tool ordering, non-mutating Breakpoint-3 cache checkpointing, and single bounded empty end_turn retry",
     )
 }

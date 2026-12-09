@@ -1,12 +1,13 @@
 //! Generic OpenAI-style Chat Completions adapter with real SSE streaming. Serves OpenAI chat,
 //! Azure OpenAI, MiniMax, GitHub Copilot's chat route and any compatible endpoint.
 
+use crate::catalog::clamp_max_tokens;
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, effort_for, join_url, map_stream_error, parse_json, send_checked,
-    usage_with_cache,
+    DecodedStream, Decoder, join_url, map_stream_error, parse_json, resolved_openai_effort,
+    send_checked, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -187,11 +188,11 @@ impl ModelExecutor for OpenAiCompatibleProvider {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let effort = request
-            .thinking
-            .as_ref()
-            .filter(|_| self.config.send_reasoning_effort)
-            .map(effort_for);
+        let effort = if self.config.send_reasoning_effort {
+            resolved_openai_effort(request).map(str::to_string)
+        } else {
+            None
+        };
         run(
             self.transport.as_ref(),
             &join_url(&self.config.base_url, &self.config.path, &self.config.query),
@@ -200,16 +201,18 @@ impl ModelExecutor for OpenAiCompatibleProvider {
             ChatOptions {
                 max_tokens_field: self.config.max_tokens_field,
                 reasoning_effort: effort,
+                max_output_tokens_limit: None,
             },
             cancel,
         )
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ChatOptions {
     pub max_tokens_field: MaxTokensField,
-    pub reasoning_effort: Option<&'static str>,
+    pub reasoning_effort: Option<String>,
+    pub max_output_tokens_limit: Option<u32>,
 }
 
 pub(crate) fn run(
@@ -223,7 +226,7 @@ pub(crate) fn run(
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    let body = build_body(request, options)?;
+    let body = build_body(request, &options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
@@ -327,7 +330,7 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
     Ok(())
 }
 
-pub fn build_body(req: &ModelRequest, options: ChatOptions) -> Result<Value, ModelError> {
+pub fn build_body(req: &ModelRequest, options: &ChatOptions) -> Result<Value, ModelError> {
     let mut messages = Vec::new();
     let system: Vec<&str> = req
         .system
@@ -341,13 +344,15 @@ pub fn build_body(req: &ModelRequest, options: ChatOptions) -> Result<Value, Mod
     for m in &req.messages {
         convert_message(m, &mut messages)?;
     }
+    let effective_max_tokens =
+        clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
     let mut body = json!({
         "model": req.model,
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    body[options.max_tokens_field.name()] = json!(req.max_tokens);
+    body[options.max_tokens_field.name()] = json!(effective_max_tokens);
     // No tool cap and no deferral: providers without deferred resolution get every tool eagerly.
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -366,7 +371,7 @@ pub fn build_body(req: &ModelRequest, options: ChatOptions) -> Result<Value, Mod
                 .collect(),
         );
     }
-    if let Some(effort) = options.reasoning_effort {
+    if let Some(effort) = &options.reasoning_effort {
         body["reasoning_effort"] = json!(effort);
     }
     Ok(body)

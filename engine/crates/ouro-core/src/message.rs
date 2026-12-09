@@ -176,6 +176,42 @@ impl Message {
     }
 }
 
+/// Deterministic tool ordering for stable Breakpoint-2 prompt caching: eager tools first,
+/// then deferred tools, sorted alphabetically by name within each group.
+pub fn sort_tool_descriptors(tools: &mut [ToolDescriptor]) {
+    tools.sort_by(|a, b| (a.defer_loading, &a.name).cmp(&(b.defer_loading, &b.name)));
+}
+
+/// Applies a single rolling Breakpoint-3 `CacheControl::ephemeral()` checkpoint on the last
+/// cacheable block (`Text` or `ToolResult`) before the trailing `volatile_suffix` messages,
+/// clearing any stale marks. Mutates only the passed slice (callers clone stored history first).
+pub fn apply_conversation_cache_checkpoint(
+    messages: &mut [Message],
+    volatile_suffix: usize,
+) -> Option<(usize, usize)> {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        match block {
+            ContentBlock::Text { cache_control, .. }
+            | ContentBlock::ToolResult { cache_control, .. } => *cache_control = None,
+            _ => {}
+        }
+    }
+    let stable_len = messages.len().saturating_sub(volatile_suffix);
+    for mi in (0..stable_len).rev() {
+        for bi in (0..messages[mi].content.len()).rev() {
+            match &mut messages[mi].content[bi] {
+                ContentBlock::Text { cache_control, .. }
+                | ContentBlock::ToolResult { cache_control, .. } => {
+                    *cache_control = Some(CacheControl::ephemeral());
+                    return Some((mi, bi));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Removes thinking blocks (used for the one-shot stale-signature retry).
 pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
     messages
