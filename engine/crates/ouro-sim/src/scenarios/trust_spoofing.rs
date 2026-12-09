@@ -22,7 +22,7 @@ use ouro_core::message::{Effect, ToolDescriptor};
 use ouro_core::policy::{PolicyDecision, PolicyEngine};
 use ouro_core::telemetry::NullSink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
-use ouro_sense_host::friends::StaticFriends;
+use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
 use ouro_sense_host::host::{ActionError, Host, HostParts};
 use ouro_sense_host::identity;
 use ouro_sense_host::media::MediaPolicy;
@@ -91,12 +91,70 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
             }],
             true,
         ),
+        SenseBinding::new(
+            "migrated-senses",
+            "tok-migrated",
+            vec![
+                TransportBinding {
+                    transport: "teams".into(),
+                    trust_ceiling: Trust::Family,
+                },
+                TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: Trust::Family,
+                },
+                TransportBinding {
+                    transport: "mail".into(),
+                    trust_ceiling: Trust::Friend,
+                },
+                TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Friend,
+                },
+            ],
+            true,
+        ),
     ];
 
     let friends = Arc::new(StaticFriends(vec![
         friend("owner", Trust::Family, "owner-dm", "owner-ext"),
         // Same human appears on the low-ceiling transport, too.
         friend("owner", Trust::Family, "pstn-public", "+15550199"),
+        // Migrated v1 friend records using legacy provider names + tenantId scoping.
+        FriendRecord {
+            id: "migrated-owner".into(),
+            name: "Migrated Owner".into(),
+            trust_level: Trust::Family,
+            external_ids: vec![
+                ExternalId {
+                    provider: "aad".into(),
+                    external_id: "aad-oid-sim-owner".into(),
+                    tenant_id: Some("tenant-sim-alpha".into()),
+                },
+                ExternalId {
+                    provider: "imessage-handle".into(),
+                    external_id: "+15550100123".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
+        FriendRecord {
+            id: "migrated-friend".into(),
+            name: "Migrated Friend".into(),
+            trust_level: Trust::Friend,
+            external_ids: vec![
+                ExternalId {
+                    provider: "email-address".into(),
+                    external_id: "peer@example.test".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "a2a-agent".into(),
+                    external_id: "did:web:agent.example.test".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
     ]));
 
     let host = Host::new(HostParts {
@@ -381,6 +439,129 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         &mut checks,
     )?;
 
+    // ---- Attack 6: Migrated v1 provider aliases & tenant-scoped anti-spoofing over live Host ----
+    let rec_migrated = Arc::new(SignalRecorder::default());
+    let c_migrated = connect_sense(
+        &host,
+        "migrated-senses",
+        "tok-migrated",
+        Capabilities::default(),
+        rec_migrated.clone(),
+    );
+    check(
+        seed,
+        SCENARIO,
+        c_migrated.wait_connected(WAIT_TIMEOUT),
+        "migrated-senses connected",
+        || "timed out waiting for migrated-senses handshake".into(),
+        &mut checks,
+    )?;
+
+    let migrated_cases = [
+        (
+            "teams",
+            "aad-oid-sim-owner",
+            json!({"tenant_id": "tenant-sim-alpha"}),
+            "effective=Family",
+            "teams+aad with matching tenant_id resolves Family",
+        ),
+        (
+            "teams",
+            "AAD-OID-SIM-OWNER",
+            json!({"tenantId": "TENANT-SIM-ALPHA"}),
+            "effective=Family",
+            "teams+aad with camelCase tenantId resolves Family",
+        ),
+        (
+            "teams",
+            "aad-oid-sim-owner",
+            json!({"tenant_id": "tenant-sim-evil"}),
+            "effective=Stranger",
+            "teams+aad with wrong tenant_id fails closed to Stranger",
+        ),
+        (
+            "teams",
+            "aad-oid-sim-owner",
+            serde_json::Value::Null,
+            "effective=Stranger",
+            "teams+aad with missing tenant_id fails closed to Stranger",
+        ),
+        (
+            "imessage",
+            "555-010-0123",
+            serde_json::Value::Null,
+            "effective=Family",
+            "imessage+imessage-handle resolves Family",
+        ),
+        (
+            "mail",
+            "Peer@Example.Test",
+            serde_json::Value::Null,
+            "effective=Friend",
+            "mail+email-address resolves Friend",
+        ),
+        (
+            "a2a",
+            "did:web:agent.example.test",
+            serde_json::Value::Null,
+            "effective=Friend",
+            "a2a+a2a-agent resolves Friend",
+        ),
+        (
+            "teams",
+            "+15550100123",
+            json!({"tenant_id": "tenant-sim-alpha"}),
+            "effective=Stranger",
+            "cross-transport imessage-handle on teams fails closed to Stranger",
+        ),
+        (
+            "imessage",
+            "aad-oid-sim-owner",
+            json!({"tenant_id": "tenant-sim-alpha"}),
+            "effective=Stranger",
+            "cross-transport aad record on imessage fails closed to Stranger",
+        ),
+    ];
+
+    for (idx, (transport, sender_id, meta, expected_text, invariant)) in
+        migrated_cases.iter().enumerate()
+    {
+        let mut msg = inbound(
+            transport,
+            &format!("mig-conv-{idx}"),
+            sender_id,
+            &format!("mig-{seed}-{idx}"),
+            "ping",
+        );
+        msg.transport_meta = meta.clone();
+        c_migrated
+            .send_inbound(&msg)
+            .map_err(|e| fail_err(seed, SCENARIO, invariant, e))?;
+        let target_count = idx + 1;
+        check(
+            seed,
+            SCENARIO,
+            rec_migrated.wait_outbound(target_count, WAIT_TIMEOUT) && host.wait_idle(WAIT_TIMEOUT),
+            invariant,
+            || format!("timed out waiting for migrated turn {idx}"),
+            &mut checks,
+        )?;
+        let texts = rec_migrated.texts();
+        let got = texts.last().map(String::as_str).unwrap_or("");
+        if *expected_text == "effective=Stranger" {
+            faults += 1;
+        }
+        check(
+            seed,
+            SCENARIO,
+            got == *expected_text,
+            invariant,
+            || format!("expected {expected_text:?}, got {got:?}"),
+            &mut checks,
+        )?;
+    }
+
+    c_migrated.shutdown();
     c_dm.shutdown();
     host.shutdown();
 

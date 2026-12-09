@@ -246,6 +246,43 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
 }
 
 #[test]
+fn fetch_url_is_registered_trust_gated_and_ssrf_hardened() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+
+    for low_trust in [Trust::Stranger, Trust::Acquaintance] {
+        let mut req = TurnRequest::new(
+            &format!("fetch-denied-{low_trust:?}"),
+            r#"/tool fetch_url {"url":"https://example.com/"}"#,
+        );
+        req.trust = low_trust;
+        let turn = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
+        assert!(
+            turn.text.contains("friend trust") || turn.text.contains("requires Friend"),
+            "expected trust denial for {low_trust:?}, got: {}",
+            turn.text
+        );
+    }
+
+    for high_trust in [Trust::Friend, Trust::Family] {
+        let mut req = TurnRequest::new(
+            &format!("fetch-ssrf-{high_trust:?}"),
+            r#"/tool fetch_url {"url":"http://169.254.169.254/latest/meta-data/"}"#,
+        );
+        req.trust = high_trust;
+        let turn = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
+        assert!(
+            turn.text.contains("refused") && turn.text.contains("169.254.169.254"),
+            "expected fetch_url to pass trust gate and enforce SSRF for {high_trust:?}, got: {}",
+            turn.text
+        );
+    }
+}
+
+#[test]
 fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());
