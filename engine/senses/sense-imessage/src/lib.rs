@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod event;
+pub mod health;
 pub mod outbound;
 pub mod server;
 pub mod webhook;
@@ -24,12 +25,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
+pub use health::{SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES};
 pub use outbound::{IMessageHandler, OutboundConfig, ShutdownSignal};
 pub use server::WebhookServer;
 pub use webhook::{InboundSink, Webhook, WebhookConfig};
 
 pub const SENSE_ID: &str = "imessage";
 pub const TRANSPORT: &str = "imessage";
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn capabilities() -> Capabilities {
     Capabilities {
@@ -53,6 +56,7 @@ pub struct IMessageConfig {
     pub staging_dir: PathBuf,
     pub allow_loopback_http: bool,
     pub max_attachment_bytes: u64,
+    pub request_timeout: Duration,
     pub outbound: OutboundConfig,
 }
 
@@ -72,6 +76,7 @@ impl IMessageConfig {
             staging_dir,
             allow_loopback_http: is_loopback_http_url(server_url),
             max_attachment_bytes: 10 * 1024 * 1024,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             outbound: OutboundConfig::default(),
         }
     }
@@ -81,6 +86,7 @@ pub struct IMessageSense {
     client: Arc<SenseClient>,
     server: Option<WebhookServer>,
     handler: Arc<IMessageHandler>,
+    send_health: Arc<SendHealth>,
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
 }
@@ -92,13 +98,19 @@ impl IMessageSense {
         host: Arc<dyn Connector>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<IMessageSense> {
+        let send_health = Arc::new(SendHealth::new());
+        send_health.register_secret(&cfg.password);
+        send_health.register_secret(&cfg.webhook_secret);
         let api = Arc::new(
-            BlueBubblesApi::new(BlueBubblesConfig {
-                base_url: cfg.server_url.clone(),
-                password: cfg.password.clone(),
-                allow_loopback_http: cfg.allow_loopback_http,
-                timeout: Duration::from_secs(15),
-            })
+            BlueBubblesApi::with_send_health(
+                BlueBubblesConfig {
+                    base_url: cfg.server_url.clone(),
+                    password: cfg.password.clone(),
+                    allow_loopback_http: cfg.allow_loopback_http,
+                    timeout: cfg.request_timeout,
+                },
+                Arc::clone(&send_health),
+            )
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
         );
         let shutdown = Arc::new(ShutdownSignal::default());
@@ -125,7 +137,7 @@ impl IMessageSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, webhook)?;
+        let server = WebhookServer::start(&cfg.listen, webhook, Arc::clone(&send_health))?;
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
@@ -139,6 +151,7 @@ impl IMessageSense {
             client,
             server: Some(server),
             handler,
+            send_health,
             shutdown,
             upkeep: Some(upkeep),
         })
@@ -154,6 +167,10 @@ impl IMessageSense {
 
     pub fn handler(&self) -> &IMessageHandler {
         &self.handler
+    }
+
+    pub fn send_health(&self) -> &Arc<SendHealth> {
+        &self.send_health
     }
 
     pub fn wait_for_shutdown(&self) {

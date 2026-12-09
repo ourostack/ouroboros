@@ -1,0 +1,1 @@
+- `sense-imessage`'s `GET /health` endpoint now tracks consecutive BlueBubbles outbound `send_text` failures in `SendHealth`, returning structured JSON (`200 OK` while healthy and `503 Service Unavailable` once 2 or more consecutive sends fail) with secret-redacted `last_error` diagnostics and immediate recovery on the next successful send.

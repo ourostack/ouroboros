@@ -1,10 +1,12 @@
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ContentBlock, Frame, Limits, NullSink, OutboundKind, OutboundParams, ReactionParams, method,
+    ContentBlock, Frame, Limits, NullSink, OutboundKind, OutboundParams, ReactionParams, code,
+    method,
 };
 use sense_imessage::event::{ParsedEvent, parse_webhook_event};
-use sense_imessage::{IMessageConfig, IMessageSense};
+use sense_imessage::{IMessageConfig, IMessageSense, SendHealth};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -329,6 +331,410 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     assert_eq!(sent.1["message"], "Proactive check-in");
     assert!(sent.1.get("selectedMessageGuid").is_none());
     drop(calls);
+
+    sense.stop();
+}
+
+enum ScriptedReply {
+    Status(u16, String),
+    Delay(Duration, u16, String),
+}
+
+fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::SocketAddr> {
+    let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| std::io::Error::other("no ip"))?;
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| {
+                    ScriptedReply::Status(
+                        200,
+                        json!({"status": 200, "data": {"guid": "bb-sent-ok"}}).to_string(),
+                    )
+                });
+            match next {
+                ScriptedReply::Status(code, payload) => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(payload)
+                            .with_status_code(tiny_http::StatusCode(code)),
+                    );
+                }
+                ScriptedReply::Delay(delay, code, payload) => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        let _ = req.respond(
+                            tiny_http::Response::from_string(payload)
+                                .with_status_code(tiny_http::StatusCode(code)),
+                        );
+                    });
+                }
+            }
+        }
+    });
+    Ok(addr)
+}
+
+fn get_health(listen: std::net::SocketAddr) -> Result<(u16, Value), String> {
+    let url = format!("http://{listen}/health");
+    match ureq::get(&url).call() {
+        Ok(resp) => {
+            if resp.content_type() != "application/json" {
+                return Err(format!(
+                    "expected application/json, got {}",
+                    resp.content_type()
+                ));
+            }
+            let status = resp.status();
+            let text = resp.into_string().map_err(|e| e.to_string())?;
+            let json = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            Ok((status, json))
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            if resp.content_type() != "application/json" {
+                return Err(format!(
+                    "expected application/json, got {}",
+                    resp.content_type()
+                ));
+            }
+            let text = resp.into_string().map_err(|e| e.to_string())?;
+            let json = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            Ok((status, json))
+        }
+        Err(e) => Err(format!("GET /health failed: {e}")),
+    }
+}
+
+fn send_outbound(
+    host: &MockHost,
+    id: u64,
+    key: &str,
+    text: &str,
+) -> Result<Result<Value, ouro_sense_sdk::RpcError>, String> {
+    let out = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: key.into(),
+        transport: "imessage".into(),
+        conversation_id: "iMessage;-;+15550100002".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: text.into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    if !host.push(method::OUTBOUND, &out, Some(id)) {
+        return Err("host.push returned false".into());
+    }
+    match host.recv(Duration::from_secs(3)) {
+        Some(Frame::Response {
+            id: got_id,
+            outcome,
+        }) if got_id == id => Ok(outcome),
+        other => Err(format!(
+            "expected response frame for id {id}, got {other:?}"
+        )),
+    }
+}
+
+#[test]
+fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
+    let bb_addr = start_scripted_bb(vec![
+        ScriptedReply::Status(
+            500,
+            json!({
+                "status": 500,
+                "message": "Failed to send message!",
+                "error": {
+                    "type": "Server Error",
+                    "message": "Not authorized to send Apple events to Messages. (-1743)"
+                }
+            })
+            .to_string(),
+        ),
+        ScriptedReply::Status(
+            500,
+            json!({
+                "status": 500,
+                "error": {
+                    "message": "Not authorized to send Apple events to Messages. (-1743)"
+                }
+            })
+            .to_string(),
+        ),
+        ScriptedReply::Status(
+            200,
+            json!({"status": 200, "data": {"guid": "bb-recovered-1"}}).to_string(),
+        ),
+        ScriptedReply::Status(503, json!({"message": "Private API offline"}).to_string()),
+        ScriptedReply::Status(502, json!({"message": "Bad gateway"}).to_string()),
+    ])
+    .unwrap();
+
+    let (host, connector) = MockHost::new("tok-bb-health", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-secret-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense = IMessageSense::start(
+        cfg,
+        "tok-bb-health",
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    // 1. Starts 200 OK with ok: true and 0 consecutive failures.
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["consecutive_send_failures"], 0);
+    assert!(body["last_success_ms"].is_null());
+    assert!(body.get("last_error").is_none());
+
+    // 2. Single transient failure returns RETRYABLE and keeps /health 200 OK with count 1.
+    let err1 = send_outbound(&host, 101, "fail-1", "first try")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err1.code, code::RETRYABLE);
+    assert!(err1.message.contains("-1743"));
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["consecutive_send_failures"], 1);
+    assert!(body["last_error"].as_str().unwrap().contains("-1743"));
+    assert!(body["last_failure_ms"].as_u64().is_some());
+    assert!(body["last_success_ms"].is_null());
+
+    // 3. Second consecutive failure flips /health to 503 Service Unavailable with ok: false.
+    let err2 = send_outbound(&host, 102, "fail-2", "second try")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err2.code, code::RETRYABLE);
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["consecutive_send_failures"], 2);
+    assert!(body["last_error"].as_str().unwrap().contains("-1743"));
+    assert!(body["last_failure_ms"].as_u64().is_some());
+    assert!(body["last_success_ms"].is_null());
+
+    // 4. Subsequent successful send immediately recovers /health to 200 OK with count 0.
+    let ok = send_outbound(&host, 103, "ok-1", "recovered")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok["external_message_id"], "bb-recovered-1");
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["consecutive_send_failures"], 0);
+    assert!(body.get("last_error").is_none());
+    let first_success_ms = body["last_success_ms"].as_u64().unwrap();
+    assert!(first_success_ms > 0);
+
+    // 5. Degrading again preserves last_success_ms while reporting 503 after 2 failures.
+    let err3 = send_outbound(&host, 104, "fail-3", "blip")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err3.code, code::RETRYABLE);
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["consecutive_send_failures"], 1);
+    assert_eq!(body["last_success_ms"], first_success_ms);
+
+    let err4 = send_outbound(&host, 105, "fail-4", "down again")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err4.code, code::RETRYABLE);
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["consecutive_send_failures"], 2);
+    assert_eq!(body["last_success_ms"], first_success_ms);
+    assert!(body["last_error"].as_str().unwrap().contains("502"));
+
+    sense.stop();
+}
+
+#[test]
+fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
+    let password = "ultra-secret-bb-password-999";
+    let bb_addr = start_scripted_bb(vec![
+        ScriptedReply::Delay(
+            Duration::from_millis(350),
+            200,
+            json!({"status": 200, "data": {"guid": "late-1"}}).to_string(),
+        ),
+        ScriptedReply::Delay(
+            Duration::from_millis(350),
+            200,
+            json!({"status": 200, "data": {"guid": "late-2"}}).to_string(),
+        ),
+        ScriptedReply::Status(
+            200,
+            json!({"status": 200, "data": {"guid": "bb-after-timeout"}}).to_string(),
+        ),
+    ])
+    .unwrap();
+
+    let (host, connector) = MockHost::new("tok-bb-timeout", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        password,
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    cfg.request_timeout = Duration::from_millis(100);
+    let sense = IMessageSense::start(
+        cfg,
+        "tok-bb-timeout",
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    let err1 = send_outbound(&host, 201, "to-1", "first timeout")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err1.code, code::RETRYABLE);
+    assert!(err1.message.contains("timed out"), "got: {}", err1.message);
+    assert!(!err1.message.contains(password));
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["consecutive_send_failures"], 1);
+
+    let err2 = send_outbound(&host, 202, "to-2", "second timeout")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err2.code, code::RETRYABLE);
+    assert!(!err2.message.contains(password));
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["consecutive_send_failures"], 2);
+    let last_err = body["last_error"].as_str().unwrap();
+    assert!(last_err.contains("timed out"), "got: {last_err}");
+    assert!(!last_err.contains(password));
+
+    let ok = send_outbound(&host, 203, "to-3", "recovered")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok["external_message_id"], "bb-after-timeout");
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["consecutive_send_failures"], 0);
+    assert!(body.get("last_error").is_none());
+
+    sense.stop();
+}
+
+#[test]
+fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
+    let password = "my-super-secret-bb-pass";
+    let health = SendHealth::new();
+    health.register_secret(password);
+    health.record_failure(
+        1000,
+        "failed POST http://127.0.0.1:1234/api/v1/message/text?password=my-super-secret-bb-pass&token=tok_abc123 Authorization: Bearer secret_jwt_xyz",
+    );
+    let snap1 = health.snapshot();
+    assert!(snap1.ok);
+    assert_eq!(snap1.consecutive_send_failures, 1);
+    let err1 = snap1.last_error.unwrap();
+    assert!(!err1.contains(password), "leaked password: {err1}");
+    assert!(!err1.contains("tok_abc123"), "leaked token: {err1}");
+    assert!(!err1.contains("secret_jwt_xyz"), "leaked bearer: {err1}");
+    assert!(err1.contains("[REDACTED]"));
+
+    health.record_failure(2000, &format!("echoed {password} and secret=shhh"));
+    let snap = health.snapshot();
+    assert!(!snap.ok);
+    assert_eq!(snap.consecutive_send_failures, 2);
+    let err = snap.last_error.unwrap();
+    assert!(!err.contains(password), "leaked password: {err}");
+    assert!(!err.contains("shhh"), "leaked secret param: {err}");
+    assert!(err.contains("[REDACTED]"));
+
+    // Also verify end-to-end when BlueBubbles echoes password in a 500 JSON error body.
+    let bb_addr = start_scripted_bb(vec![
+        ScriptedReply::Status(
+            500,
+            json!({
+                "status": 500,
+                "error": {
+                    "message": format!("upstream failed for ?password={password}&token=leaked-tok with {password}")
+                }
+            })
+            .to_string(),
+        ),
+        ScriptedReply::Status(
+            500,
+            json!({
+                "status": 500,
+                "error": {
+                    "message": format!("upstream failed for ?password={password}&token=leaked-tok with {password}")
+                }
+            })
+            .to_string(),
+        ),
+    ])
+    .unwrap();
+    let (host, connector) = MockHost::new("tok-bb-redact", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        password,
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense = IMessageSense::start(
+        cfg,
+        "tok-bb-redact",
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    let e1 = send_outbound(&host, 301, "red-1", "hi")
+        .unwrap()
+        .unwrap_err();
+    assert!(!e1.message.contains(password));
+    assert!(!e1.message.contains("leaked-tok"));
+    let e2 = send_outbound(&host, 302, "red-2", "hi again")
+        .unwrap()
+        .unwrap_err();
+    assert!(!e2.message.contains(password));
+    assert!(!e2.message.contains("leaked-tok"));
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 503);
+    let health_err = body["last_error"].as_str().unwrap();
+    assert!(!health_err.contains(password));
+    assert!(!health_err.contains("leaked-tok"));
+    assert!(health_err.contains("[REDACTED]"));
 
     sense.stop();
 }
