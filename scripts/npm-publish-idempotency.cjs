@@ -12,10 +12,14 @@ const os = require("os");
 const path = require("path");
 
 function runNpm(args, cwd) {
-  // npm publish lists every packed file as a notice, so leave room for a large package before spawnSync kills the child.
-  const result = spawnSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
-  if (result.error) throw new Error(`npm ${args[0]} did not run to completion (${result.error.code ?? result.error.message})`);
-  return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr };
+  const result = spawnSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (result.error) {
+    // Keep the partial output spawnSync captured (ENOBUFS and timeouts leave some) alongside the code and signal.
+    const partial = boundedOutput({ stdout: result.stdout, stderr: result.stderr });
+    throw new Error(`npm ${args[0]} did not run to completion (${result.error.code ?? result.error.message}; exit ${result.status ?? "none"}${result.signal ? `, signal ${result.signal}` : ""}); partial output:\n${partial}`);
+  }
+  const { status, signal, stdout, stderr } = result;
+  return { status, signal, stdout, stderr };
 }
 
 function lookupPublishedVersion(spec, npm = runNpm) {
@@ -188,7 +192,7 @@ if (require.main === module) {
     console.log(`${result.spec}: ${result.outcome}`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    // process.exit would cut a long message still queued on a piped stderr.
+    // Avoids process.exit with a long message possibly still queued on a piped stderr (suspected, not shown, to have cut one).
     process.exitCode = 1;
   }
 }
