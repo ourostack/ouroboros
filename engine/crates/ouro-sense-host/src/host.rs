@@ -405,11 +405,12 @@ impl Host {
             .binding(&link.sense_id)
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
-        identity::bind(
+        identity::bind_in_tenant(
             binding,
             self.inner.friends.as_ref(),
             &p.transport,
             &p.sender_external_id,
+            tenant_of(&p),
         )
         .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
@@ -528,11 +529,12 @@ impl Host {
             return;
         };
         let p = &job.params;
-        let Ok(sender) = identity::bind(
+        let Ok(sender) = identity::bind_in_tenant(
             binding,
             self.inner.friends.as_ref(),
             &p.transport,
             &p.sender_external_id,
+            tenant_of(p),
         ) else {
             let _ = self.inner.store.complete_turn(&job.key);
             return;
@@ -1417,4 +1419,9 @@ fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
             },
         ],
     }
+}
+
+/// The tenant a plugin reported in `transport_meta`; evidence only, used to narrow identity matches.
+fn tenant_of(p: &InboundParams) -> Option<&str> {
+    p.transport_meta.get("tenant_id").and_then(Value::as_str)
 }

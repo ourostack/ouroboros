@@ -1,0 +1,1 @@
+Teams direct messages from a migrated friend now keep their trust after cutting over to Rust v2: a Teams sender is recognised by the AAD object id stored under `provider: "aad"` in migrated friend records, and a stored `tenantId` must equal the tenant the sense reports (a record with a tenant never matches a sender that reports none).

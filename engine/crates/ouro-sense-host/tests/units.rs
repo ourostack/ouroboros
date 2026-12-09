@@ -8,8 +8,10 @@ use ouro_sense_host::auth::Authenticator;
 use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
-use ouro_sense_host::identity::{BindError, bind};
+use ouro_sense_host::friends::{
+    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
+};
+use ouro_sense_host::identity::{BindError, bind, bind_in_tenant};
 use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
 use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
 use ouro_sense_sdk::{AttachmentRef, Capabilities, ComposedUi, UiAction, UiFact, UiStyle};
@@ -153,6 +155,87 @@ fn binding() -> SenseBinding {
         }],
         true,
     )
+}
+
+fn teams_binding() -> SenseBinding {
+    SenseBinding::new(
+        "chat",
+        "tok",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    )
+}
+
+#[test]
+fn teams_senders_match_migrated_aad_records_within_their_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/ari.json"),
+        r#"{"id":"f1","name":"Ari","trustLevel":"family","externalIds":[{"provider":"aad","externalId":"oid-1","tenantId":"tenant-a"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("friends/lee.json"),
+        r#"{"id":"f2","name":"Lee","trustLevel":"friend","externalIds":[{"provider":"aad","externalId":"oid-2"}]}"#,
+    )
+    .unwrap();
+    let bundle = BundleFriends::new(dir.path());
+    let fixed = StaticFriends(vec![FriendRecord {
+        id: "f3".into(),
+        name: "Kim".into(),
+        trust_level: Trust::Friend,
+        external_ids: vec![ExternalId {
+            provider: "aad".into(),
+            external_id: "oid-3".into(),
+            tenant_id: Some("tenant-a".into()),
+        }],
+    }]);
+    let tenant_scoped = |dir: &dyn FriendDirectory, id: &str| {
+        assert!(
+            dir.lookup_in_tenant("teams", id, Some("tenant-a"))
+                .is_some()
+        );
+        assert!(
+            dir.lookup_in_tenant("teams", id, Some("tenant-b"))
+                .is_none()
+        );
+        assert!(dir.lookup_in_tenant("teams", id, None).is_none());
+        assert!(dir.lookup_in_tenant("dm", id, Some("tenant-a")).is_none());
+    };
+    tenant_scoped(&bundle, "oid-1");
+    tenant_scoped(&fixed, "oid-3");
+    // A record with no stored tenant matches regardless of the reported one.
+    assert!(
+        bundle
+            .lookup_in_tenant("teams", "oid-2", Some("tenant-z"))
+            .is_some()
+    );
+    assert!(bundle.lookup("teams", "oid-2").is_some());
+    let ari = bind_in_tenant(
+        &teams_binding(),
+        &bundle,
+        "teams",
+        "oid-1",
+        Some("tenant-a"),
+    )
+    .unwrap();
+    assert_eq!(
+        (ari.friend_trust, ari.friend_id.as_deref()),
+        (Trust::Family, Some("f1"))
+    );
+    let spoof = bind_in_tenant(
+        &teams_binding(),
+        &bundle,
+        "teams",
+        "oid-1",
+        Some("tenant-b"),
+    )
+    .unwrap();
+    assert_eq!((spoof.effective, spoof.friend_id), (Trust::Stranger, None));
 }
 
 #[test]

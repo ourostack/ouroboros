@@ -77,6 +77,7 @@ pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecor
         external_ids: vec![ExternalId {
             provider: transport.into(),
             external_id: ext.into(),
+            tenant_id: None,
         }],
     }
 }
