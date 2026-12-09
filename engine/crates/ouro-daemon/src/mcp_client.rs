@@ -73,6 +73,27 @@ pub enum McpEntryTransport {
 pub struct McpServerEntry {
     pub name: String,
     pub transport: McpEntryTransport,
+    pub require_approval: bool,
+}
+
+/// Classifies an MCP tool's `(Effect, confirm)` pair from its MCP annotations and per-server
+/// `requireApproval` setting:
+/// - `readOnlyHint == true` -> `(Effect::Read, false)` (`McpClientTools::execute` still enforces
+///   `Trust::Friend` minimum).
+/// - `destructiveHint == true` (and `readOnlyHint != true`) -> `(Effect::Consequential, require_approval)`
+///   so Friend/Family can use configured MCP servers (such as Playwright browser tools) without
+///   approval spam by default (matching `shell`), while servers configured with
+///   `"requireApproval": true` still suspend for digest-bound human approval.
+/// - Otherwise (unannotated or `destructiveHint == false`) -> `(Effect::Write, false)` (allowed
+///   for Friend/Family without approval, denied for Stranger/Acquaintance).
+pub fn classify_tool_effect(tool: &Tool, require_approval: bool) -> (Effect, bool) {
+    if tool.read_only_hint() {
+        (Effect::Read, false)
+    } else if tool.destructive_hint() {
+        (Effect::Consequential, require_approval)
+    } else {
+        (Effect::Write, false)
+    }
 }
 
 enum ServerState {
@@ -188,6 +209,19 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
         {
             continue;
         }
+        let require_approval = match obj
+            .get("requireApproval")
+            .or_else(|| obj.get("require_approval"))
+        {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                diagnostics.push(format!(
+                    "mcpServers.{name}: `requireApproval` must be a boolean"
+                ));
+                continue;
+            }
+        };
         let kind = obj.get("type").and_then(Value::as_str);
         if let Some(command) = obj
             .get("command")
@@ -233,6 +267,7 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
                     env,
                     cwd,
                 },
+                require_approval,
             });
         } else if let Some(url) = obj
             .get("url")
@@ -266,6 +301,7 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
                     url: url.to_string(),
                     headers,
                 },
+                require_approval,
             });
         } else {
             diagnostics.push(format!(
@@ -753,12 +789,7 @@ impl ToolExecutor for McpClientTools {
             };
             for tool in tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
-                let (effect, confirm) = if tool.destructive_hint() {
-                    (Effect::Consequential, true)
-                } else {
-                    // Non-read effect enforces Trust::Friend minimum in PolicyEngine.
-                    (Effect::Write, false)
-                };
+                let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
                 out.push(
                     ToolDescriptor::new(
                         name,

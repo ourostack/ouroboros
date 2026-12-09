@@ -1636,15 +1636,15 @@ impl Daemon {
     }
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
+        let sense = req
+            .transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+            .unwrap_or("cli");
         let mut lines = vec![
             format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
-            format!(
-                "sense: {}",
-                req.transport
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("local")
-            ),
+            format!("sense: {sense}"),
         ];
         match (
             req.sender_name
