@@ -1,0 +1,1 @@
+When a package publish fails, the release job now reports npm's own error lines, exit status and signal instead of the long list of packed files, and no longer cuts a long message short when it exits. Previously a failed publish could end its log mid-file-list with no error shown.
