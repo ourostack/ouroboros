@@ -438,6 +438,63 @@ impl CredentialManager {
         }
     }
 
+    /// Resolves a `vault:<item>/<field>` or `vault?:<item>/<field>` secret reference through the
+    /// configured agent vault (falling back to OS keychain entries for this agent) and registers
+    /// any resolved secret with [`SecretRedactor`] so it cannot leak into outputs or logs.
+    pub fn resolve_vault_ref(
+        &self,
+        item_path: &str,
+        field: &str,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        let item = item_path.trim();
+        let field = field.trim();
+        if item.is_empty() || field.is_empty() {
+            return Err(CredentialError::Invalid {
+                provider: item_path.into(),
+                detail: "vault reference must specify non-empty `<item>/<field>`".into(),
+            });
+        }
+        if let Some(vault) = &self.vault {
+            match vault.get_secret(item, field) {
+                Ok(Some(val)) if !val.trim().is_empty() => {
+                    let trimmed = val.trim();
+                    self.register_redaction(trimmed);
+                    return Ok(Some(Zeroizing::new(trimmed.to_string())));
+                }
+                Ok(_) => {}
+                Err(detail) => {
+                    return Err(CredentialError::Backend {
+                        backend: vault.backend_name(),
+                        detail,
+                    });
+                }
+            }
+        }
+        let compound = format!("{item}/{field}");
+        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), &compound)
+            && !val.trim().is_empty()
+        {
+            let trimmed = val.trim();
+            self.register_redaction(trimmed);
+            return Ok(Some(Zeroizing::new(trimmed.to_string())));
+        }
+        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), item) {
+            let trimmed = val.trim();
+            if trimmed.starts_with('{')
+                && let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Some(inner) = map.get(field).and_then(serde_json::Value::as_str)
+            {
+                let inner = inner.trim();
+                if !inner.is_empty() {
+                    self.register_redaction(inner);
+                    return Ok(Some(Zeroizing::new(inner.to_string())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn cache_secret(&self, provider: &str, secret: &str) -> Zeroizing<String> {
         let trimmed = secret.trim();
         self.redactor.add_vault_value(trimmed);

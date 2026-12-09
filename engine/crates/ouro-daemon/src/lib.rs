@@ -7,6 +7,7 @@ pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
 pub mod mcp_bridge;
+pub mod mcp_client;
 pub mod providers;
 pub mod sense_bridge;
 pub mod synthetic;
@@ -19,9 +20,9 @@ use crate::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, build_base_tools,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, ImportReceipt,
-    InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path,
-    export_snapshots_with_options, import_v1_arc,
+    ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, HabitInput,
+    ImportReceipt, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart,
+    bundle_db_path, export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -58,16 +59,20 @@ pub use credentials::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
+pub use mcp_client::McpClientTools;
 pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
 pub use sense_bridge::{
     DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
     ensure_sense_token, host_config_from_daemon, sense_token_path, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
-pub use tools::DaemonTools;
+pub use tools::{DaemonTools, RuntimeIntrospection};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
@@ -203,6 +208,7 @@ pub struct Daemon {
     sandbox: OnceLock<Arc<Sandbox>>,
     extensions: BundleExtensions,
     credentials: Arc<CredentialManager>,
+    mcp_tools: Arc<McpClientTools>,
     /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
     custom_tools: Option<Arc<dyn ToolExecutor>>,
     /// Extra tool executors (such as MCP client tools) composed alongside built-in tools.
@@ -274,6 +280,11 @@ impl Daemon {
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
         ));
+        let mcp_tools = Arc::new(McpClientTools::from_bundle(
+            bundle.root(),
+            Arc::clone(&credentials),
+            Arc::clone(&redactor),
+        ));
         Ok(Self {
             bundle,
             workspace_root,
@@ -283,6 +294,7 @@ impl Daemon {
             sandbox: OnceLock::new(),
             extensions,
             credentials,
+            mcp_tools,
             custom_tools: None,
             extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
@@ -329,8 +341,17 @@ impl Daemon {
     }
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
-        self.credentials = credentials;
+        self.credentials = Arc::clone(&credentials);
+        self.mcp_tools = Arc::new(McpClientTools::from_bundle(
+            self.bundle.root(),
+            credentials,
+            Arc::clone(&self.redactor),
+        ));
         self
+    }
+
+    pub fn mcp_tools(&self) -> &Arc<McpClientTools> {
+        &self.mcp_tools
     }
 
     pub fn with_tools(mut self, tools: Box<dyn ToolExecutor>) -> Self {
@@ -375,11 +396,73 @@ impl Daemon {
         self.sink.events()
     }
 
+    fn runtime_introspection(&self) -> RuntimeIntrospection {
+        let lane = |l: LaneName| {
+            let lane = self.bundle.agent.lane(l);
+            json!({
+                "provider": lane.provider,
+                "model": lane.model,
+                "complete": lane.is_complete(),
+            })
+        };
+        let plugins: Vec<Value> = self
+            .extensions
+            .plugins
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "version": p.version,
+                    "skills_count": p.skills.len(),
+                    "mcp_servers_count": p.mcp_servers.len(),
+                })
+            })
+            .collect();
+        let configured_senses = self
+            .bundle
+            .agent
+            .senses
+            .iter()
+            .map(|(k, v)| (k.clone(), v.enabled))
+            .collect();
+        RuntimeIntrospection {
+            agent_name: self.bundle.agent.name.clone(),
+            lanes: json!({
+                "outward": lane(LaneName::Outward),
+                "inner": lane(LaneName::Inner),
+            }),
+            configured_senses,
+            plugins,
+            plugin_diagnostics: self.extensions.plugin_diagnostics.clone(),
+            skill_count: self.extensions.skill_names().len(),
+            skill_notes: self.extensions.skill_notes.clone(),
+        }
+    }
+
     fn ensure_state(&self) -> Result<&Arc<SharedState>> {
         if let Some(s) = self.state.get() {
             return Ok(s);
         }
         let arc = Arc::new(ArcStore::open_bundle(self.bundle.root())?);
+        // Sync valid `<bundle>/habits/*.md` definitions (skipping operational logs/scripts/ledgers)
+        // into SQLite `habits`, and refresh `bundle-meta.json` `runtimeVersion` non-destructively.
+        let habit_inputs: Vec<HabitInput> = self
+            .bundle
+            .habits
+            .iter()
+            .map(|h| HabitInput {
+                file: h.file.clone(),
+                title: h.title.clone(),
+                cadence: h.cadence.clone(),
+                last_run: h.last_run.clone(),
+                status: h.status.clone(),
+                frontmatter: h.frontmatter.clone(),
+                body: h.body.clone(),
+            })
+            .collect();
+        let _ = arc.sync_habits(&habit_inputs);
+        let _ = update_bundle_runtime_version(self.bundle.root(), ENGINE_VERSION);
+
         let exporter = Arc::new(DebouncedSnapshotExporter::new(
             (*arc).clone(),
             self.bundle.root(),
@@ -403,6 +486,9 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             on_arc_write: Some(on_write),
             sense_host: Arc::clone(&self.sense_host),
+            skills: Arc::new(self.extensions.skills.clone()),
+            mcp_tools: Arc::clone(&self.mcp_tools),
+            runtime_info: self.runtime_introspection(),
             extra: self.extra_tools.clone(),
         });
         // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
@@ -625,6 +711,7 @@ impl Daemon {
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
             "senses": sense_bridge::senses_snapshot(self, effective_host),
+            "mcp_servers": self.mcp_tools.status_snapshot(),
         }))
     }
 
@@ -645,6 +732,7 @@ impl Daemon {
             "diagnostics": diagnostics,
             "plugin_diagnostics": self.extensions.plugin_diagnostics,
             "skill_notes": self.extensions.skill_notes,
+            "mcp_diagnostics": self.mcp_tools.diagnostics(),
             "sandbox": self.sandbox().capabilities().to_json(),
             "summary": counts(diagnostics),
         })

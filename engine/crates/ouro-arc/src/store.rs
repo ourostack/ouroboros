@@ -512,6 +512,10 @@ impl ArcStore {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.lock()
+    }
+
     /// Runs `f` in one `IMMEDIATE` transaction: commit on `Ok`, roll back on `Err`.
     pub fn transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut guard = self.lock();

@@ -167,7 +167,11 @@ impl FsTools {
             .take(limit)
             .map(|(i, l)| format!("{:>6}\t{l}", i + 1))
             .collect();
-        let end = (offset - 1 + shown.len()).min(total);
+        let end = if shown.is_empty() {
+            0
+        } else {
+            (offset - 1 + shown.len()).min(total)
+        };
         Ok(format!(
             "{}\n[lines {}-{} of {total}]",
             shown.join("\n"),
@@ -299,37 +303,66 @@ fn schema(required: &[&str], props: Value) -> Value {
 
 impl ToolExecutor for FsTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let s = json!({"type": "string"});
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a text file in the workspace with line numbers (optional offset and limit).",
-                schema(&["path"], json!({"path": s, "offset": {"type": "integer"}, "limit": {"type": "integer"}})),
+                "Read a UTF-8 text file inside the workspace root with 1-based line numbers and optional offset and limit pagination. Accepts a workspace-relative path (up to 1 MiB) and returns numbered lines plus a range footer; paths escaping the workspace or traversing external symlinks are refused. Read-only with no side effects. Use load_skill for skills and arc_query for state/ouro.db instead of reading raw SQLite files or scanning skill directories.",
+                schema(
+                    &["path"],
+                    json!({
+                        "path": {"type": "string", "description": "Workspace-relative path to the UTF-8 text file."},
+                        "offset": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                    }),
+                ),
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create or overwrite a text file in the workspace.",
-                schema(&["path", "content"], json!({"path": s, "content": s})),
+                "Create a new UTF-8 text file or completely overwrite an existing file inside the workspace root, creating missing parent directories automatically. Accepts a workspace-relative path and full content string, returning the byte count written; paths outside the workspace or through escaping or dangling symlinks are refused. Modifies local files and requires Friend or Family trust. Prefer edit_file for targeted edits to existing files, and use desk_record_write, friend_note_write, arc_upsert, or report_friction for structured memory and friction records.",
+                schema(
+                    &["path", "content"],
+                    json!({
+                        "path": {"type": "string", "description": "Workspace-relative destination file path."},
+                        "content": {"type": "string", "description": "Complete UTF-8 text to write to the file."}
+                    }),
+                ),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "edit_file",
-                "Replace one exact string in a workspace file; refuses ambiguous matches unless replace_all is set.",
+                "Replace exact literal text in an existing UTF-8 workspace file while leaving the rest of the file untouched. Accepts path, old, new, and an optional replace_all flag (default false), returning the number of replacements; refuses when old is absent or matches multiple locations unless replace_all is true. Modifies local files inside the workspace boundary and requires Friend or Family trust. Use write_file when creating a new file or replacing the entire file, and call read_file first when you need exact surrounding lines.",
                 schema(
                     &["path", "old", "new"],
-                    json!({"path": s, "old": s, "new": s, "replace_all": {"type": "boolean"}}),
+                    json!({
+                        "path": {"type": "string", "description": "Workspace-relative path of the existing UTF-8 file to edit."},
+                        "old": {"type": "string", "description": "Exact non-empty literal text to find and replace."},
+                        "new": {"type": "string", "description": "Replacement text to substitute for old."},
+                        "replace_all": {"type": "boolean", "description": "Set true to replace every occurrence instead of requiring a single unique match (default false)."}
+                    }),
                 ),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "glob",
-                "List workspace files matching a glob such as `src/**/*.rs`.",
-                schema(&["pattern"], json!({"pattern": s})),
+                "List files inside the workspace root whose relative paths match a glob pattern (`*` and `?` stay within one segment, `**` crosses directories), skipping `.git` and capping output at 500 paths. Accepts a glob pattern string and returns sorted relative paths or `no matches`. Read-only with no side effects. Prefer this over shell `find` for discovering workspace files, and use list_skills or arc_query rather than globbing skills or database files.",
+                schema(
+                    &["pattern"],
+                    json!({
+                        "pattern": {"type": "string", "description": "Glob pattern relative to the workspace root (for example `src/**/*.rs`)."}
+                    }),
+                ),
             ),
             ToolDescriptor::new(
                 "grep",
-                "Search workspace files with a regular expression; optional path and glob filter.",
-                schema(&["pattern"], json!({"pattern": s, "path": s, "glob": s})),
+                "Search UTF-8 text files inside the workspace root with a regular expression, optionally scoped to a subdirectory or file path and a glob filter. Accepts pattern plus optional path and glob strings, returning up to 500 `file:line:text` matches. Read-only with no side effects. Prefer this over shell `grep` or `rg` for workspace text search, and use desk_search or arc_query for searching structured continuity memory.",
+                schema(
+                    &["pattern"],
+                    json!({
+                        "pattern": {"type": "string", "description": "Regular expression pattern to match against file lines."},
+                        "path": {"type": "string", "description": "Optional workspace-relative file or directory to restrict the search."},
+                        "glob": {"type": "string", "description": "Optional glob pattern to filter candidate relative file paths."}
+                    }),
+                ),
             ),
         ]
     }

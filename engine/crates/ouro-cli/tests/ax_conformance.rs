@@ -133,6 +133,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "auth",
         "bundle inspect",
         "migrate-arc",
+        "db compact",
         "senses",
         "approvals",
         "mcp-serve",
@@ -214,6 +215,45 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let v = assert_valid_ax_outcome(&mig);
     assert_eq!(v["action"], "migrate-arc");
     assert!(v["data"]["export"].is_object());
+
+    // 4b. db compact (with populated flight_events + age/cap pruning + VACUUM)
+    {
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        for i in 0..5 {
+            store
+                .append_flight_event("2020-01-01", &json!({"old": i}))
+                .unwrap();
+        }
+        for i in 0..3 {
+            store
+                .append_flight_event("2099-01-01", &json!({"keep": i}))
+                .unwrap();
+        }
+    }
+    let cmp = call(&[
+        "db",
+        "compact",
+        "--bundle",
+        b,
+        "--retain-days",
+        "30",
+        "--max-rows",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(cmp.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&cmp);
+    assert_eq!(v["action"], "db compact");
+    assert_eq!(v["data"]["before_rows"], 8);
+    assert_eq!(v["data"]["deleted_by_age"], 5);
+    assert_eq!(v["data"]["deleted_by_cap"], 1);
+    assert_eq!(v["data"]["after_rows"], 2);
+    assert_eq!(v["data"]["vacuumed"], true);
+
+    // Invalid --retain-days exits with EXIT_USAGE (2) and one-line fix.
+    let bad_cmp = call(&["db", "compact", "--bundle", b, "--retain-days", "nope"]);
+    assert_eq!(bad_cmp.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&bad_cmp);
 
     // 5. senses (read, --pause, --resume)
     let sen = call(&["senses", "--bundle", b, "--json"]);
