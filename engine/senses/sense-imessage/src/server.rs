@@ -1,5 +1,7 @@
-//! HTTP listener for BlueBubbles webhooks (`POST /webhook`). Enforces body cap before parse.
+//! HTTP listener for BlueBubbles webhooks (`POST /webhook`) and health (`GET /health`).
+//! Enforces body cap before parse.
 
+use crate::health::SendHealth;
 use crate::webhook::Webhook;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -18,7 +20,11 @@ pub struct WebhookServer {
 }
 
 impl WebhookServer {
-    pub fn start(listen: &str, webhook: Arc<Webhook>) -> std::io::Result<Self> {
+    pub fn start(
+        listen: &str,
+        webhook: Arc<Webhook>,
+        send_health: Arc<SendHealth>,
+    ) -> std::io::Result<Self> {
         let server = Server::http(listen)
             .map_err(|e| std::io::Error::other(format!("bind {listen}: {e}")))?;
         let addr = server
@@ -30,7 +36,7 @@ impl WebhookServer {
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match server.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Some(req)) => serve_one(req, &webhook),
+                    Ok(Some(req)) => serve_one(req, &webhook, &send_health),
                     Ok(None) => {}
                     Err(_) => break,
                 }
@@ -55,11 +61,23 @@ impl WebhookServer {
     }
 }
 
-fn serve_one(mut req: tiny_http::Request, webhook: &Webhook) {
+fn serve_one(mut req: tiny_http::Request, webhook: &Webhook, send_health: &SendHealth) {
     let url_str = req.url().to_string();
     let path = url_str.split('?').next().unwrap_or("");
     if path == "/health" && *req.method() == Method::Get {
-        let _ = req.respond(Response::from_string("ok").with_status_code(StatusCode(200)));
+        let snapshot = send_health.snapshot();
+        let status = if snapshot.ok { 200 } else { 503 };
+        let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| {
+            format!(
+                r#"{{"ok":{},"consecutive_send_failures":{},"last_success_ms":null}}"#,
+                snapshot.ok, snapshot.consecutive_send_failures
+            )
+        });
+        let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+        if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
+            resp = resp.with_header(h);
+        }
+        let _ = req.respond(resp);
         return;
     }
     if *req.method() != Method::Post || (path != "/webhook" && path != "/") {

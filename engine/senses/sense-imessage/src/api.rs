@@ -1,11 +1,15 @@
 //! BlueBubbles REST client: sends text, replies, edits, tapbacks, typing state, and downloads
 //! attachments. Never leaks the server password in error strings.
 
-use ouro_sense_sdk::{RpcError, code};
+use crate::health::{SendHealth, sanitize_error_message};
+use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
+
+const MAX_ERROR_BODY_BYTES: u64 = 4_096;
 
 /// Returns true when `raw` explicitly uses plain `http://` targeting a loopback host
 /// (`127.0.0.1`, `localhost`, or `[::1]`).
@@ -28,10 +32,18 @@ pub struct BlueBubblesApi {
     base: Url,
     password: String,
     agent: ureq::Agent,
+    send_health: Arc<SendHealth>,
 }
 
 impl BlueBubblesApi {
     pub fn new(cfg: BlueBubblesConfig) -> Result<Self, String> {
+        Self::with_send_health(cfg, Arc::new(SendHealth::new()))
+    }
+
+    pub fn with_send_health(
+        cfg: BlueBubblesConfig,
+        send_health: Arc<SendHealth>,
+    ) -> Result<Self, String> {
         let mut base =
             Url::parse(cfg.base_url.trim()).map_err(|e| format!("bad server url: {e}"))?;
         if cfg.password.trim().is_empty() {
@@ -54,14 +66,21 @@ impl BlueBubblesApi {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(cfg.timeout)
             .timeout_read(cfg.timeout)
+            .timeout_write(cfg.timeout)
             .timeout(cfg.timeout)
             .redirects(0)
             .build();
+        send_health.register_secret(&cfg.password);
         Ok(Self {
             base,
             password: cfg.password,
             agent,
+            send_health,
         })
+    }
+
+    pub fn send_health(&self) -> Arc<SendHealth> {
+        Arc::clone(&self.send_health)
     }
 
     fn endpoint(&self, path: &str) -> Result<String, RpcError> {
@@ -80,7 +99,7 @@ impl BlueBubblesApi {
             .post(&url)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
-        handle_json_response(path, resp)
+        handle_json_response(path, resp, &self.password)
     }
 
     /// Sends a text message (optionally replying to a message guid) and returns the server guid.
@@ -100,8 +119,18 @@ impl BlueBubblesApi {
         if let (Some(reply), Some(obj)) = (reply_to_guid, payload.as_object_mut()) {
             obj.insert("selectedMessageGuid".into(), json!(reply));
         }
-        let body = self.post_json("api/v1/message/text", &payload)?;
-        Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
+        let outcome = self.post_json("api/v1/message/text", &payload);
+        let now = now_ms();
+        match outcome {
+            Ok(body) => {
+                self.send_health.record_ok(now);
+                Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
+            }
+            Err(err) => {
+                self.send_health.record_failure(now, &err.message);
+                Err(err)
+            }
+        }
     }
 
     /// Edits an already-sent message via the BlueBubbles private API.
@@ -141,7 +170,7 @@ impl BlueBubblesApi {
         } else {
             self.agent.delete(&url).call()
         };
-        let _ = handle_json_response(&path, resp)?;
+        let _ = handle_json_response(&path, resp, &self.password)?;
         Ok(())
     }
 
@@ -150,13 +179,11 @@ impl BlueBubblesApi {
         let url = self.endpoint(&path)?;
         let resp = match self.agent.get(&url).call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(s, _)) => return Err(classify_status(&path, s)),
-            Err(_) => {
-                return Err(RpcError::new(
-                    code::RETRYABLE,
-                    format!("BlueBubbles attachment download failed for {path}"),
-                ));
+            Err(ureq::Error::Status(s, r)) => {
+                let detail = extract_response_error_detail(r, &self.password);
+                return Err(classify_status(&path, s, detail.as_deref()));
             }
+            Err(ureq::Error::Transport(t)) => return Err(classify_transport(&path, &t)),
         };
         if let Some(len) = resp
             .header("content-length")
@@ -185,7 +212,7 @@ impl BlueBubblesApi {
     pub fn check_health(&self) -> Result<(), RpcError> {
         let path = "api/v1/server/info";
         let url = self.endpoint(path)?;
-        let _ = handle_json_response(path, self.agent.get(&url).call())?;
+        let _ = handle_json_response(path, self.agent.get(&url).call(), &self.password)?;
         Ok(())
     }
 }
@@ -205,35 +232,118 @@ fn encode_segment(seg: &str) -> String {
 fn handle_json_response(
     path: &str,
     resp: Result<ureq::Response, ureq::Error>,
+    password: &str,
 ) -> Result<Value, RpcError> {
     match resp {
         Ok(r) => {
             let text = r.into_string().unwrap_or_default();
             if text.trim().is_empty() {
-                Ok(Value::Null)
-            } else {
-                Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+                return Ok(Value::Null);
             }
+            let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+            if let Some(status) = parsed.get("status").and_then(Value::as_u64)
+                && (400..=599).contains(&status)
+            {
+                let detail = extract_json_error_detail(&parsed, password);
+                return Err(classify_status(path, status as u16, detail.as_deref()));
+            }
+            Ok(parsed)
         }
-        Err(ureq::Error::Status(status, _)) => Err(classify_status(path, status)),
-        Err(_) => Err(RpcError::new(
-            code::RETRYABLE,
-            format!("BlueBubbles request failed on {path}"),
-        )),
+        Err(ureq::Error::Status(status, r)) => {
+            let detail = extract_response_error_detail(r, password);
+            Err(classify_status(path, status, detail.as_deref()))
+        }
+        Err(ureq::Error::Transport(t)) => Err(classify_transport(path, &t)),
     }
 }
 
-fn classify_status(path: &str, status: u16) -> RpcError {
-    if status == 429 || status >= 500 {
-        RpcError::new(
-            code::RETRYABLE,
-            format!("BlueBubbles HTTP {status} on {path}"),
-        )
+fn extract_response_error_detail(resp: ureq::Response, password: &str) -> Option<String> {
+    let mut buf = Vec::new();
+    if resp
+        .into_reader()
+        .take(MAX_ERROR_BODY_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return None;
+    }
+    let parsed = serde_json::from_slice::<Value>(&buf).ok()?;
+    extract_json_error_detail(&parsed, password)
+}
+
+fn extract_json_error_detail(body: &Value, password: &str) -> Option<String> {
+    let raw = body
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| body.get("error").and_then(Value::as_str))
+        .or_else(|| body.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let secrets = if password.is_empty() {
+        Vec::new()
     } else {
-        RpcError::new(
+        vec![password.to_string()]
+    };
+    let clean = sanitize_error_message(raw, &secrets);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn is_timeout_transport(t: &ureq::Transport) -> bool {
+    let mut cur = std::error::Error::source(t);
+    while let Some(err) = cur {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
+fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
+    if is_timeout_transport(t) {
+        return RpcError::new(
+            code::RETRYABLE,
+            format!("BlueBubbles request timed out on {path}"),
+        );
+    }
+    match t.kind() {
+        ureq::ErrorKind::Dns => RpcError::new(
+            code::RETRYABLE,
+            format!("BlueBubbles DNS lookup failed on {path}"),
+        ),
+        ureq::ErrorKind::ConnectionFailed => RpcError::new(
+            code::RETRYABLE,
+            format!("BlueBubbles connection failed on {path}"),
+        ),
+        ureq::ErrorKind::Io => {
+            RpcError::new(code::RETRYABLE, format!("BlueBubbles I/O error on {path}"))
+        }
+        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => RpcError::new(
             code::TERMINAL,
-            format!("BlueBubbles HTTP {status} on {path}"),
-        )
+            format!("BlueBubbles invalid request URL on {path}"),
+        ),
+        _ => RpcError::new(
+            code::RETRYABLE,
+            format!("BlueBubbles request failed on {path}"),
+        ),
+    }
+}
+
+fn classify_status(path: &str, status: u16, detail: Option<&str>) -> RpcError {
+    let msg = match detail {
+        Some(d) if !d.is_empty() => format!("BlueBubbles HTTP {status} on {path}: {d}"),
+        _ => format!("BlueBubbles HTTP {status} on {path}"),
+    };
+    if status == 408 || status == 429 || status >= 500 {
+        RpcError::new(code::RETRYABLE, msg)
+    } else {
+        RpcError::new(code::TERMINAL, msg)
     }
 }
 

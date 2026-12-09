@@ -153,6 +153,10 @@ impl IMessageHandler {
         );
     }
 
+    pub fn send_health(&self) -> Arc<crate::health::SendHealth> {
+        self.api.send_health()
+    }
+
     fn reply_to(&self, chat_guid: &str, thread_id: Option<&str>) -> Option<String> {
         lock(&self.replies)
             .target(
