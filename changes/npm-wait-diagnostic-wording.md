@@ -1,0 +1,1 @@
+The release waiters now say only what they observed when npm shows no version for a commit: no matching version was seen in the queried registry within the budget, and whether the publish step succeeded must be checked separately. Previously the image waiter blamed the publish job, and the verify step blamed propagation delay, neither of which it had evidence for.
