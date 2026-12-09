@@ -28,13 +28,24 @@ pub fn bind(
     transport: &str,
     external_id: &str,
 ) -> Result<BoundSender, BindError> {
+    bind_in_tenant(binding, directory, transport, external_id, None)
+}
+
+/// [`bind`] with the tenant the plugin reported. It can only narrow a match, never widen one.
+pub fn bind_in_tenant(
+    binding: &SenseBinding,
+    directory: &dyn FriendDirectory,
+    transport: &str,
+    external_id: &str,
+    tenant: Option<&str>,
+) -> Result<BoundSender, BindError> {
     let ceiling = binding
         .ceiling_for(transport)
         .ok_or_else(|| BindError::TransportNotBound {
             sense_id: binding.sense_id.clone(),
             transport: transport.into(),
         })?;
-    let friend = directory.lookup(transport, external_id);
+    let friend = directory.lookup_in_tenant(transport, external_id, tenant);
     let friend_trust = friend.as_ref().map_or(Trust::Stranger, |f| f.trust_level);
     Ok(BoundSender {
         transport: transport.into(),

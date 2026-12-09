@@ -367,6 +367,7 @@ pub fn run_idle_daemon(bundle: &Path, senses: usize) -> Result<(), String> {
         friend_ids.push(ExternalId {
             provider: transport,
             external_id: "alex-synth-1".into(),
+            tenant_id: None,
         });
     }
     let friends = StaticFriends(vec![FriendRecord {

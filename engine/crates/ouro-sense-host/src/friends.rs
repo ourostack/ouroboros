@@ -10,6 +10,23 @@ use std::path::PathBuf;
 pub struct ExternalId {
     pub provider: String,
     pub external_id: String,
+    /// Migrated Teams records carry the AAD tenant next to the object id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+}
+
+impl ExternalId {
+    /// Whether this stored identity is the inbound sender. Teams events carry the sender's AAD
+    /// object id, which migrated v1 records store under provider `aad`. A stored tenant must
+    /// equal the inbound tenant; an inbound sender without one never matches a tenant-bound
+    /// record.
+    fn matches(&self, transport: &str, external_id: &str, tenant: Option<&str>) -> bool {
+        let provider_ok =
+            self.provider == transport || (transport == "teams" && self.provider == "aad");
+        provider_ok
+            && self.external_id == external_id
+            && self.tenant_id.as_deref().is_none_or(|t| Some(t) == tenant)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,20 +41,34 @@ pub struct FriendRecord {
 }
 
 pub trait FriendDirectory: Send + Sync {
-    fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord>;
+    fn lookup_in_tenant(
+        &self,
+        transport: &str,
+        external_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<FriendRecord>;
+
+    fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord> {
+        self.lookup_in_tenant(transport, external_id, None)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct StaticFriends(pub Vec<FriendRecord>);
 
 impl FriendDirectory for StaticFriends {
-    fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord> {
+    fn lookup_in_tenant(
+        &self,
+        transport: &str,
+        external_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<FriendRecord> {
         self.0
             .iter()
             .find(|f| {
                 f.external_ids
                     .iter()
-                    .any(|e| e.provider == transport && e.external_id == external_id)
+                    .any(|e| e.matches(transport, external_id, tenant))
             })
             .cloned()
     }
@@ -58,7 +89,12 @@ impl BundleFriends {
 }
 
 impl FriendDirectory for BundleFriends {
-    fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord> {
+    fn lookup_in_tenant(
+        &self,
+        transport: &str,
+        external_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<FriendRecord> {
         let mut entries: Vec<_> = std::fs::read_dir(&self.dir).ok()?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -75,7 +111,7 @@ impl FriendDirectory for BundleFriends {
             if record
                 .external_ids
                 .iter()
-                .any(|e| e.provider == transport && e.external_id == external_id)
+                .any(|e| e.matches(transport, external_id, tenant))
             {
                 return Some(record);
             }
