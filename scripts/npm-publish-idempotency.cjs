@@ -12,9 +12,10 @@ const os = require("os");
 const path = require("path");
 
 function runNpm(args, cwd) {
-  const result = spawnSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  if (result.error) throw result.error;
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  // npm publish lists every packed file as a notice, so leave room for a large package before spawnSync kills the child.
+  const result = spawnSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+  if (result.error) throw new Error(`npm ${args[0]} did not run to completion (${result.error.code ?? result.error.message})`);
+  return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr };
 }
 
 function lookupPublishedVersion(spec, npm = runNpm) {
@@ -126,6 +127,15 @@ function boundedOutput(result) {
   return `stdout:\n${boundedStream(result.stdout)}\nstderr:\n${boundedStream(result.stderr)}`;
 }
 
+// npm's failure is its "npm error" lines; the "npm notice" file list around them can be thousands of lines long and
+// once hid the error entirely. Falls back to the bounded streams when npm printed no error line.
+function describeNpmFailure(result) {
+  const lines = `${result.stderr ?? ""}\n${result.stdout ?? ""}`.split("\n").map((line) => line.trim()).filter((line) => /^npm (error|ERR!)/.test(line));
+  const how = `exit ${result.status ?? "none"}${result.signal ? `, signal ${result.signal}` : ""}`;
+  const body = lines.length > 0 ? boundedStream(lines.join("\n")) : boundedOutput(result);
+  return `${body} (${how})`;
+}
+
 function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
   const { attempts = 40, intervalMs = 15000, sleep = sleepSync } = wait;
   const { name, version } = readPackageIdentity(cwd);
@@ -146,7 +156,7 @@ function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
         const staged = /\bE409\b/.test(output) || (/\bE403\b/.test(output) && /previously published versions/.test(output));
         if (!staged || !waitForStagedVersion(spec, npm, { attempts, intervalMs, sleep })) {
           throw new Error(
-            `npm publish ${spec} failed: ${published.stderr.trim()}` +
+            `npm publish ${spec} failed: ${describeNpmFailure(published)}` +
               (staged ? ` (published or staged by another publish but still unreadable after ${attempts} polls)` : ""),
           );
         }
@@ -178,7 +188,8 @@ if (require.main === module) {
     console.log(`${result.spec}: ${result.outcome}`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    // process.exit would cut a long message still queued on a piped stderr.
+    process.exitCode = 1;
   }
 }
 

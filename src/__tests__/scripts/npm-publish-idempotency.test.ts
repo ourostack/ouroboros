@@ -190,6 +190,33 @@ describe("npm publish idempotency", () => {
       .toThrow(`${SPEC} is already on npm with different contents`)
   })
 
+  it("keeps npm's error lines, status and signal when a long file list surrounds them", () => {
+    const local = tarball("local", SAME_FILES)
+    const notices = Array.from({ length: 3000 }, (_, i) => `npm notice 1.0kB vendor/desk/file-${i}.ts`).join("\n")
+    const fake = fakeNpm({
+      local,
+      remote: null,
+      publish: () => ({ status: null, signal: "SIGKILL", stdout: "", stderr: `${notices}\nnpm error code E500\nnpm error 500 registry exploded` } as unknown as NpmResult),
+    })
+
+    let message = ""
+    try {
+      publishPackageIdempotently({ cwd: work, tag: "latest" }, fake.npm)
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toContain("npm error code E500\nnpm error 500 registry exploded")
+    expect(message).toContain("(exit none, signal SIGKILL)")
+    expect(message).not.toContain("npm notice")
+  })
+
+  it("shows the bounded streams when npm printed no error line", () => {
+    const local = tarball("local", SAME_FILES)
+    const fake = fakeNpm({ local, remote: null, publish: () => fail(Array.from({ length: 40 }, (_, i) => `npm notice line ${i}`).join("\n")) })
+
+    expect(() => publishPackageIdempotently({ cwd: work, tag: "latest" }, fake.npm)).toThrow(/lines omitted[\s\S]*\(exit 1\)/)
+  })
+
   it("rethrows the publish error when npm still has no such version", () => {
     const local = tarball("local", SAME_FILES)
     const fake = fakeNpm({ local, remote: null, publish: () => fail("npm error code E500 boom") })
