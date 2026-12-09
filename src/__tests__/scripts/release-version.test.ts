@@ -962,7 +962,7 @@ describe("runReleaseVersionCli", { timeout: 30_000 }, () => {
     clock = 0
     const late = run({ "0.1.0-alpha.11": { commit: "e".repeat(40) } }, 30)
     expect(late.code).toBe(1)
-    expect(late.err.join("\n")).toContain(`npm has published no version from ${head(root).slice(0, 12)} after 30s`)
+    expect(late.err.join("\n")).toContain(`No npm version matching commit ${head(root).slice(0, 12)} was observed after 30s`)
   })
 
   it("keeps waiting through npm errors until the deadline, and names the last one if it gives up", () => {
