@@ -13,6 +13,7 @@ mod backoff;
 mod bundle;
 mod error;
 mod export;
+mod fts;
 mod habits;
 mod import;
 mod jobs;
@@ -32,6 +33,11 @@ pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
     export_snapshots_with_options, rebuild_from_snapshots,
+};
+pub use fts::{
+    DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
+    MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
+    build_fts_query_candidates,
 };
 pub use habits::{
     HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,

@@ -1,0 +1,1082 @@
+//! SQLite FTS5 + BM25 + recency personal memory index (`memory_fts`).
+//!
+//! Incrementally indexes:
+//! - SQLite continuity tables: `episodes`, `obligations`, `obligations/inner`, `cares`,
+//!   `commitments`, `intentions`, `packets`, and `habits`.
+//! - Bundle markdown & friend records: `desk/_record/diary/*.md`, `desk/_record/notes/*.md`,
+//!   and `friends/*.json`.
+//!
+//! Queries are sanitized against FTS5 syntax hazards (unbalanced quotes, hyphens, colons,
+//! operators, punctuation) with graceful fallback from exact AND -> prefix AND -> prefix OR,
+//! ranked by BM25 relevance combined with a smooth recency boost.
+
+use crate::error::{ArcError, Result};
+use crate::store::{
+    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
+};
+use crate::util::{day_from_ms, sha256_hex, to_i64};
+use rusqlite::types::Value as Sql;
+use rusqlite::{params, params_from_iter};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+pub const DEFAULT_MEMORY_LIMIT: usize = 10;
+pub const MAX_MEMORY_LIMIT: usize = 25;
+
+pub const KIND_DIARY: &str = "diary";
+pub const KIND_NOTES: &str = "notes";
+pub const KIND_FRIENDS: &str = "friends";
+
+/// SQLite continuity kinds indexed automatically into `memory_fts`.
+pub const MEMORY_INDEXED_SQLITE_KINDS: &[&str] = &[
+    KIND_EPISODES,
+    KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER,
+    KIND_CARES,
+    KIND_COMMITMENTS,
+    KIND_INTENTIONS,
+    KIND_PACKETS,
+    KIND_HABITS,
+];
+
+/// Every memory kind supported by `memory_fts` and `recall_memory`.
+pub const MEMORY_KINDS: &[&str] = &[
+    KIND_EPISODES,
+    KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER,
+    KIND_CARES,
+    KIND_COMMITMENTS,
+    KIND_INTENTIONS,
+    KIND_PACKETS,
+    KIND_HABITS,
+    KIND_DIARY,
+    KIND_NOTES,
+    KIND_FRIENDS,
+];
+
+const MAX_INDEXED_BODY_BYTES: usize = 128 * 1024;
+const MAX_SNIPPET_CHARS: usize = 320;
+const MAX_TITLE_CHARS: usize = 180;
+const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MemorySyncReceipt {
+    pub inserted: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MemoryHit {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub snippet: String,
+    pub updated_at_ms: u64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemorySearchOptions {
+    pub kinds: Vec<String>,
+    pub limit: usize,
+    pub now_ms: u64,
+}
+
+impl Default for MemorySearchOptions {
+    fn default() -> Self {
+        Self {
+            kinds: Vec::new(),
+            limit: DEFAULT_MEMORY_LIMIT,
+            now_ms: 0,
+        }
+    }
+}
+
+struct PendingDoc {
+    doc_id: String,
+    kind: String,
+    title: String,
+    body: String,
+    explicit_ts_ms: Option<u64>,
+    content_sha256: String,
+}
+
+impl PendingDoc {
+    fn new(kind: &str, id: &str, title: String, body: String, explicit_ts_ms: Option<u64>) -> Self {
+        let clean_title = truncate_chars(title.trim(), MAX_TITLE_CHARS);
+        let bounded_body = truncate_utf8_bytes(body.trim(), MAX_INDEXED_BODY_BYTES);
+        let doc_id = format!("{kind}:{id}");
+        let mut digest_input =
+            String::with_capacity(kind.len() + clean_title.len() + bounded_body.len() + 4);
+        digest_input.push_str(kind);
+        digest_input.push('\0');
+        digest_input.push_str(&clean_title);
+        digest_input.push('\0');
+        digest_input.push_str(&bounded_body);
+        let content_sha256 = sha256_hex(digest_input.as_bytes());
+        Self {
+            doc_id,
+            kind: kind.to_string(),
+            title: clean_title,
+            body: bounded_body,
+            explicit_ts_ms,
+            content_sha256,
+        }
+    }
+}
+
+fn is_bundle_kind(kind: &str) -> bool {
+    matches!(kind, KIND_DIARY | KIND_NOTES | KIND_FRIENDS)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Pure-integer civil date -> days since Unix epoch (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SSZ`, fractional seconds, or `±HH:MM` offsets into
+/// Unix epoch milliseconds.
+pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+
+    let mut hour: u64 = 0;
+    let mut minute: u64 = 0;
+    let mut second: u64 = 0;
+    let mut millis: u64 = 0;
+    let mut tz_offset_secs: i64 = 0;
+
+    if s.len() >= 19 && matches!(b.get(10), Some(b'T' | b't' | b' ')) {
+        hour = s.get(11..13)?.parse().ok()?;
+        minute = s.get(14..16)?.parse().ok()?;
+        second = s.get(17..19)?.parse().ok()?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let mut rest = &s[19..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            let frac = &after_dot[..frac_len];
+            if !frac.is_empty() {
+                let mut ms_str = frac.chars().take(3).collect::<String>();
+                while ms_str.len() < 3 {
+                    ms_str.push('0');
+                }
+                millis = ms_str.parse().unwrap_or(0);
+            }
+            rest = &after_dot[frac_len..];
+        }
+        if let Some(sign_ch) = rest.chars().next()
+            && (sign_ch == '+' || sign_ch == '-')
+            && rest.len() >= 6
+            && rest.as_bytes().get(3) == Some(&b':')
+        {
+            let oh: i64 = rest.get(1..3)?.parse().ok()?;
+            let om: i64 = rest.get(4..6)?.parse().ok()?;
+            let sign = if sign_ch == '+' { 1 } else { -1 };
+            tz_offset_secs = sign * (oh * 3600 + om * 60);
+        }
+    }
+
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::try_from(hour * 3600 + minute * 60 + second).ok()?)?
+        .checked_sub(tz_offset_secs)?;
+    if total_secs < 0 {
+        return None;
+    }
+    u64::try_from(total_secs)
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(millis)
+}
+
+fn extract_timestamp_value(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        if n >= 100_000_000_000 {
+            return Some(n);
+        }
+        if n >= 1_000_000_000 {
+            return n.checked_mul(1000);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            if n >= 100_000_000_000 {
+                return Some(n);
+            }
+            if n >= 1_000_000_000 {
+                return n.checked_mul(1000);
+            }
+        }
+        return parse_iso_timestamp_ms(s);
+    }
+    None
+}
+
+fn extract_timestamp_ms(body: &Value) -> Option<u64> {
+    let obj = body.as_object()?;
+    for key in [
+        "updatedAtMs",
+        "updated_at_ms",
+        "updatedAt",
+        "updated_at",
+        "lastModified",
+        "last_modified",
+        "timestamp",
+        "lastRun",
+        "last_run",
+        "createdAtMs",
+        "created_at_ms",
+        "createdAt",
+        "created_at",
+    ] {
+        if let Some(val) = obj.get(key)
+            && let Some(ts) = extract_timestamp_value(val)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn extract_json_title(body: &Value, fallback_id: &str) -> String {
+    if let Some(obj) = body.as_object() {
+        for key in [
+            "title",
+            "summary",
+            "name",
+            "subject",
+            "label",
+            "description",
+        ] {
+            if let Some(s) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_string();
+            }
+        }
+    }
+    fallback_id.to_string()
+}
+
+fn flatten_json_into(value: &Value, prefix: Option<&str>, out: &mut String, budget: usize) {
+    if out.len() >= budget {
+        return;
+    }
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => {
+            if let Some(k) = prefix {
+                out.push_str(k);
+                out.push_str(": ");
+            }
+            out.push_str(if *b { "true" } else { "false" });
+            out.push('\n');
+        }
+        Value::Number(n) => {
+            if let Some(k) = prefix {
+                out.push_str(k);
+                out.push_str(": ");
+            }
+            out.push_str(&n.to_string());
+            out.push('\n');
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(k) = prefix {
+                out.push_str(k);
+                out.push_str(": ");
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+        Value::Array(items) => {
+            for item in items {
+                flatten_json_into(item, prefix, out, budget);
+                if out.len() >= budget {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            // Skip metadata-only noise keys like `savedAt` when a nested object carries a `value`.
+            if let Some(inner_val) = map.get("value")
+                && map.len() <= 3
+                && map
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "value" | "savedAt" | "saved_at" | "source"))
+            {
+                flatten_json_into(inner_val, prefix, out, budget);
+                return;
+            }
+            for (k, v) in map {
+                flatten_json_into(v, Some(k.as_str()), out, budget);
+                if out.len() >= budget {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn flatten_json_text(body: &Value) -> String {
+    let mut out = String::new();
+    flatten_json_into(body, None, &mut out, MAX_INDEXED_BODY_BYTES);
+    out.trim().to_string()
+}
+
+fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            let clean = heading.trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path)
+        .to_string()
+}
+
+fn diary_timestamp_ms(rel_path: &str, full_path: &Path) -> Option<u64> {
+    let stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path);
+    let mtime = file_mtime_ms(full_path);
+    if stem.len() >= 10
+        && let Some(day_start_ms) = parse_iso_timestamp_ms(&stem[..10])
+    {
+        // If mtime falls on the exact same UTC calendar day as the filename, preserve intra-day
+        // mtime ordering; otherwise anchor at 12:00Z of the diary's date so copied historical
+        // diary files retain their real date instead of today's copy mtime.
+        if let Some(mt) = mtime
+            && day_from_ms(mt) == stem[..10]
+        {
+            return Some(mt);
+        }
+        return Some(day_start_ms + 12 * 3_600_000);
+    }
+    mtime
+}
+
+fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_markdown_files(base, &path, out);
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            let rel_str = rel
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_str.is_empty() {
+                out.push((rel_str, path));
+            }
+        }
+    }
+}
+
+fn format_friend_body(val: &Value) -> String {
+    let mut out = String::new();
+    let Some(obj) = val.as_object() else {
+        return out;
+    };
+    for key in [
+        "name",
+        "relationship",
+        "role",
+        "trustLevel",
+        "trust",
+        "about",
+        "summary",
+        "preferences",
+        "notes",
+        "tags",
+    ] {
+        if let Some(v) = obj.get(key) {
+            flatten_json_into(v, Some(key), &mut out, MAX_INDEXED_BODY_BYTES);
+        }
+    }
+    if let Some(ext) = obj.get("externalIds").and_then(Value::as_array) {
+        for item in ext {
+            if let Some(m) = item.as_object() {
+                let provider = m.get("provider").and_then(Value::as_str).unwrap_or("");
+                let handle = m
+                    .get("externalId")
+                    .or_else(|| m.get("external_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !provider.is_empty() && !handle.is_empty() {
+                    out.push_str(&format!("handle ({provider}): {handle}\n"));
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
+    let mut docs = Vec::new();
+
+    // 1. desk/_record/diary/*.md
+    let diary_dir = bundle_root.join("desk").join("_record").join("diary");
+    let mut diary_files = Vec::new();
+    collect_markdown_files(&diary_dir, &diary_dir, &mut diary_files);
+    for (rel, path) in diary_files {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && !text.trim().is_empty()
+        {
+            let title = extract_markdown_title(&text, &rel);
+            let ts = diary_timestamp_ms(&rel, &path);
+            docs.push(PendingDoc::new(KIND_DIARY, &rel, title, text, ts));
+        }
+    }
+
+    // 2. desk/_record/notes/*.md
+    let notes_dir = bundle_root.join("desk").join("_record").join("notes");
+    let mut note_files = Vec::new();
+    collect_markdown_files(&notes_dir, &notes_dir, &mut note_files);
+    for (rel, path) in note_files {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && !text.trim().is_empty()
+        {
+            let title = extract_markdown_title(&text, &rel);
+            let ts = file_mtime_ms(&path);
+            docs.push(PendingDoc::new(KIND_NOTES, &rel, title, text, ts));
+        }
+    }
+
+    // 3. friends/*.json
+    let friends_dir = bundle_root.join("friends");
+    if let Ok(rd) = std::fs::read_dir(&friends_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if !path.is_file()
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if !val.is_object() {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("friend")
+                .to_string();
+            let id = val
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&stem)
+                .to_string();
+            let title = val
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let body = format_friend_body(&val);
+            if body.is_empty() && title.is_empty() {
+                continue;
+            }
+            let ts = extract_timestamp_ms(&val).or_else(|| file_mtime_ms(&path));
+            docs.push(PendingDoc::new(KIND_FRIENDS, &id, title, body, ts));
+        }
+    }
+
+    docs
+}
+
+fn extract_alnum_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn quote_fts_term(term: &str) -> String {
+    let escaped = term.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+/// Builds a prioritized list of safe, syntax-valid FTS5 `MATCH` queries from arbitrary user text:
+/// 1. Exact quoted AND (preserving balanced `"quoted phrases"` when present),
+/// 2. Prefix AND (`"tok"* "tok2"*`),
+/// 3. Prefix OR (`"tok"* OR "tok2"*`) for natural-language/punctuated queries with partial overlap.
+pub fn build_fts_query_candidates(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut phrases: Vec<String> = Vec::new();
+    let mut loose_tokens: Vec<String> = Vec::new();
+
+    // Extract balanced quoted phrases if the quote count is even and >= 2.
+    let quote_count = trimmed.chars().filter(|&c| c == '"').count();
+    if quote_count >= 2 && quote_count.is_multiple_of(2) {
+        let mut in_quotes = false;
+        let mut buf = String::new();
+        for ch in trimmed.chars() {
+            if ch == '"' {
+                if in_quotes {
+                    let words = extract_alnum_tokens(&buf);
+                    if words.len() >= 2 {
+                        phrases.push(words.join(" "));
+                    } else {
+                        loose_tokens.extend(words);
+                    }
+                    buf.clear();
+                    in_quotes = false;
+                } else {
+                    loose_tokens.extend(extract_alnum_tokens(&buf));
+                    buf.clear();
+                    in_quotes = true;
+                }
+            } else {
+                buf.push(ch);
+            }
+        }
+        loose_tokens.extend(extract_alnum_tokens(&buf));
+    } else {
+        loose_tokens = extract_alnum_tokens(trimmed);
+    }
+
+    // Collect every individual word across phrases + loose tokens for prefix/OR fallbacks.
+    let mut all_words: Vec<String> = Vec::new();
+    for p in &phrases {
+        all_words.extend(extract_alnum_tokens(p));
+    }
+    all_words.extend(loose_tokens.iter().cloned());
+
+    // Drop single-character possessive fragments (e.g. `"s"` from `"Ari's"`) when longer words exist.
+    let has_multi_char = all_words.iter().any(|w| w.chars().count() >= 2);
+    let filter_words = |words: Vec<String>| -> Vec<String> {
+        let mut seen = HashSet::new();
+        words
+            .into_iter()
+            .filter(|w| !has_multi_char || w.chars().count() >= 2)
+            .filter(|w| seen.insert(w.to_ascii_lowercase()))
+            .collect()
+    };
+
+    let filtered_loose = filter_words(loose_tokens);
+    let filtered_all = filter_words(all_words);
+
+    if phrases.is_empty() && filtered_all.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |q: String| {
+        if !q.is_empty() && !candidates.contains(&q) {
+            candidates.push(q);
+        }
+    };
+
+    // 1. Exact AND (with preserved phrases if any)
+    let mut exact_parts: Vec<String> = phrases.iter().map(|p| quote_fts_term(p)).collect();
+    exact_parts.extend(filtered_loose.iter().map(|t| quote_fts_term(t)));
+    if !exact_parts.is_empty() {
+        push_unique(exact_parts.join(" "));
+    }
+
+    // 2. Prefix AND across all filtered words
+    if !filtered_all.is_empty() {
+        let prefix_and = filtered_all
+            .iter()
+            .map(|t| format!("{}*", quote_fts_term(t)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        push_unique(prefix_and);
+    }
+
+    // 3. Prefix OR across all filtered words (only needed when 2+ words exist)
+    if filtered_all.len() >= 2 {
+        let prefix_or = filtered_all
+            .iter()
+            .map(|t| format!("{}*", quote_fts_term(t)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        push_unique(prefix_or);
+    }
+
+    candidates
+}
+
+fn score_bm25_with_recency(bm25_val: f64, updated_at_ms: u64, now_ms: u64) -> f64 {
+    // SQLite FTS5 bm25() returns negative numbers where more negative means more relevant.
+    let raw_bm25 = if bm25_val.is_finite() {
+        (-bm25_val).max(0.0)
+    } else {
+        0.0
+    };
+    let recency_factor = if updated_at_ms == 0 || now_ms == 0 {
+        0.0
+    } else if now_ms <= updated_at_ms {
+        1.0
+    } else {
+        let age_days = (now_ms - updated_at_ms) as f64 / 86_400_000.0;
+        (-age_days * std::f64::consts::LN_2 / RECENCY_HALF_LIFE_DAYS).exp()
+    };
+    let combined = raw_bm25 * (1.0 + 0.35 * recency_factor) + (0.15 * recency_factor);
+    (combined * 10_000.0).round() / 10_000.0
+}
+
+fn sql_value_to_u64(v: Sql) -> u64 {
+    match v {
+        Sql::Integer(i) => u64::try_from(i).unwrap_or(0),
+        Sql::Real(f) if f.is_finite() && f >= 0.0 => f as u64,
+        Sql::Text(s) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn clean_snippet(raw: &str, fallback_body: &str, fallback_title: &str) -> String {
+    let source = if !raw.trim().is_empty() {
+        raw
+    } else if !fallback_body.trim().is_empty() {
+        fallback_body
+    } else {
+        fallback_title
+    };
+    let collapsed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, MAX_SNIPPET_CHARS)
+}
+
+impl ArcStore {
+    /// Returns `true` when bundled SQLite has FTS5 enabled and `memory_fts` is present.
+    pub fn fts5_available(&self) -> Result<bool> {
+        let conn = self.lock_conn();
+        let compiled: i64 =
+            conn.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| {
+                r.get(0)
+            })?;
+        let table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(compiled == 1 && table_exists == 1)
+    }
+
+    /// Incrementally synchronizes `memory_fts` across SQLite continuity tables and (when
+    /// `bundle_root` is provided) `desk/_record/diary/*.md`, `desk/_record/notes/*.md`, and
+    /// `friends/*.json`. Unchanged documents incur zero FTS writes.
+    pub fn sync_memory_index(
+        &self,
+        bundle_root: Option<&Path>,
+        now_ms: u64,
+    ) -> Result<MemorySyncReceipt> {
+        // Perform filesystem reads before acquiring the SQLite write lock.
+        let bundle_docs = bundle_root.map(collect_bundle_docs).unwrap_or_default();
+        let sync_bundle = bundle_root.is_some();
+
+        self.transaction(|tx| {
+            let conn = tx.conn();
+
+            // Collect current SQLite continuity documents inside the transaction snapshot.
+            let mut docs: Vec<PendingDoc> = Vec::new();
+            for &kind in MEMORY_INDEXED_SQLITE_KINDS {
+                for rec in tx.list_records(kind)? {
+                    let title = extract_json_title(&rec.body, &rec.id);
+                    let body = flatten_json_text(&rec.body);
+                    let explicit_ts = extract_timestamp_ms(&rec.body);
+                    docs.push(PendingDoc::new(kind, &rec.id, title, body, explicit_ts));
+                }
+            }
+            docs.extend(bundle_docs);
+
+            // Load existing index metadata: doc_id -> (fts_rowid, kind, sha, updated_at_ms).
+            let mut existing: HashMap<String, (i64, String, String, u64)> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT doc_id, fts_rowid, kind, content_sha256, updated_at_ms \
+                     FROM memory_fts_meta",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for (doc_id, rowid, kind, sha, ts) in rows {
+                    existing.insert(doc_id, (rowid, kind, sha, u64::try_from(ts).unwrap_or(0)));
+                }
+            }
+
+            let mut receipt = MemorySyncReceipt::default();
+            let mut seen: HashSet<String> = HashSet::with_capacity(docs.len());
+
+            for doc in docs {
+                if !seen.insert(doc.doc_id.clone()) {
+                    continue;
+                }
+                if let Some((old_rowid, old_kind, old_sha, old_ts)) = existing.get(&doc.doc_id) {
+                    let ts_unchanged = match doc.explicit_ts_ms {
+                        Some(explicit) => explicit == *old_ts,
+                        None => true,
+                    };
+                    if *old_kind == doc.kind && *old_sha == doc.content_sha256 && ts_unchanged {
+                        receipt.unchanged += 1;
+                        continue;
+                    }
+                    let new_ts = doc.explicit_ts_ms.unwrap_or(now_ms);
+                    let ts_i64 = to_i64(new_ts, "updated_at_ms")?;
+                    conn.execute(
+                        "DELETE FROM memory_fts WHERE rowid = ?1",
+                        params![old_rowid],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO memory_fts (doc_id, kind, title, body, updated_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![doc.doc_id, doc.kind, doc.title, doc.body, ts_i64],
+                    )?;
+                    let new_rowid = conn.last_insert_rowid();
+                    conn.execute(
+                        "UPDATE memory_fts_meta \
+                         SET fts_rowid = ?1, kind = ?2, content_sha256 = ?3, updated_at_ms = ?4 \
+                         WHERE doc_id = ?5",
+                        params![new_rowid, doc.kind, doc.content_sha256, ts_i64, doc.doc_id],
+                    )?;
+                    receipt.updated += 1;
+                } else {
+                    let new_ts = doc.explicit_ts_ms.unwrap_or(now_ms);
+                    let ts_i64 = to_i64(new_ts, "updated_at_ms")?;
+                    conn.execute(
+                        "INSERT INTO memory_fts (doc_id, kind, title, body, updated_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![doc.doc_id, doc.kind, doc.title, doc.body, ts_i64],
+                    )?;
+                    let new_rowid = conn.last_insert_rowid();
+                    conn.execute(
+                        "INSERT INTO memory_fts_meta \
+                         (doc_id, fts_rowid, kind, content_sha256, updated_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![doc.doc_id, new_rowid, doc.kind, doc.content_sha256, ts_i64],
+                    )?;
+                    receipt.inserted += 1;
+                }
+            }
+
+            // Prune stale documents removed from SQLite (and bundle files if bundle_root was given).
+            for (doc_id, (old_rowid, old_kind, _, _)) in existing {
+                if seen.contains(&doc_id) {
+                    continue;
+                }
+                if is_bundle_kind(&old_kind) && !sync_bundle {
+                    continue;
+                }
+                conn.execute(
+                    "DELETE FROM memory_fts WHERE rowid = ?1",
+                    params![old_rowid],
+                )?;
+                conn.execute(
+                    "DELETE FROM memory_fts_meta WHERE doc_id = ?1",
+                    params![doc_id],
+                )?;
+                receipt.removed += 1;
+            }
+
+            Ok(receipt)
+        })
+    }
+
+    /// Searches `memory_fts` using safe sanitized FTS5 queries with BM25 relevance + recency boost.
+    pub fn search_memory(
+        &self,
+        query: &str,
+        options: &MemorySearchOptions,
+    ) -> Result<Vec<MemoryHit>> {
+        let mut normalized_kinds: Vec<String> = Vec::new();
+        for raw_kind in &options.kinds {
+            let trimmed = raw_kind.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !MEMORY_KINDS.contains(&trimmed) {
+                return Err(ArcError::Invalid {
+                    what: "kinds",
+                    detail: format!(
+                        "unknown memory kind `{trimmed}`; valid kinds: {}",
+                        MEMORY_KINDS.join(", ")
+                    ),
+                });
+            }
+            if !normalized_kinds.iter().any(|k| k == trimmed) {
+                normalized_kinds.push(trimmed.to_string());
+            }
+        }
+
+        let candidates = build_fts_query_candidates(query);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limit = if options.limit == 0 {
+            DEFAULT_MEMORY_LIMIT
+        } else {
+            options.limit.min(MAX_MEMORY_LIMIT)
+        };
+        let fetch_limit = i64::try_from((limit * 4).clamp(40, 200)).unwrap_or(100);
+
+        let conn = self.lock_conn();
+        for fts_query in &candidates {
+            let mut sql = String::from(
+                "SELECT doc_id, kind, title, body, updated_at_ms, \
+                 snippet(memory_fts, -1, '', '', '...', 32) AS snip, \
+                 bm25(memory_fts, 0.0, 0.0, 2.0, 1.0, 0.0) AS rank \
+                 FROM memory_fts WHERE memory_fts MATCH ?1",
+            );
+            let mut bind_args: Vec<Sql> = vec![Sql::Text(fts_query.clone())];
+            if !normalized_kinds.is_empty() {
+                let placeholders: Vec<String> = normalized_kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| {
+                        bind_args.push(Sql::Text(k.clone()));
+                        format!("?{}", i + 2)
+                    })
+                    .collect();
+                sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+            }
+            let limit_idx = bind_args.len() + 1;
+            sql.push_str(&format!(" ORDER BY rank ASC LIMIT ?{limit_idx}"));
+            bind_args.push(Sql::Integer(fetch_limit));
+
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let rows_res = stmt.query_map(params_from_iter(bind_args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Sql>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, f64>(6)?,
+                ))
+            });
+            let Ok(mapped) = rows_res else {
+                continue;
+            };
+            let Ok(rows) = mapped.collect::<std::result::Result<Vec<_>, _>>() else {
+                continue;
+            };
+            if rows.is_empty() {
+                continue;
+            }
+
+            let mut scored: Vec<MemoryHit> = rows
+                .into_iter()
+                .map(|(doc_id, kind, title, body, raw_ts, snip, bm25_val)| {
+                    let updated_at_ms = sql_value_to_u64(raw_ts);
+                    let score = score_bm25_with_recency(bm25_val, updated_at_ms, options.now_ms);
+                    let id = doc_id
+                        .strip_prefix(&format!("{kind}:"))
+                        .unwrap_or(&doc_id)
+                        .to_string();
+                    let snippet = clean_snippet(snip.as_deref().unwrap_or(""), &body, &title);
+                    MemoryHit {
+                        kind,
+                        id,
+                        title,
+                        snippet,
+                        updated_at_ms,
+                        score,
+                    }
+                })
+                .collect();
+
+            scored.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            scored.truncate(limit);
+            return Ok(scored);
+        }
+
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts_query_sanitizer_handles_punctuation_quotes_and_operators() {
+        let q1 = build_fts_query_candidates("What's Ari's coffee-order? (urgent!)");
+        assert!(!q1.is_empty());
+        assert_eq!(q1[0], r#""What" "Ari" "coffee" "order" "urgent""#);
+        assert!(q1.last().unwrap().contains(" OR "));
+
+        let q2 = build_fts_query_candidates(r#"NOT OR AND "unclosed quote: foo/bar-baz"#);
+        assert!(!q2.is_empty());
+        assert!(q2[0].contains(r#""NOT""#));
+        assert!(q2[0].contains(r#""baz""#));
+
+        let q3 = build_fts_query_candidates(r#""no emojis" ari"#);
+        assert_eq!(q3[0], r#""no emojis" "ari""#);
+
+        assert!(build_fts_query_candidates("??? --- !!!").is_empty());
+        assert!(build_fts_query_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn iso_timestamp_parser_handles_dates_utc_and_offsets() {
+        let day = parse_iso_timestamp_ms("2026-01-01").unwrap();
+        assert_eq!(day, 1_767_225_600_000);
+        let full = parse_iso_timestamp_ms("2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(full, 1_767_225_600_000);
+        let with_offset = parse_iso_timestamp_ms("2026-01-01T01:00:00+01:00").unwrap();
+        assert_eq!(with_offset, 1_767_225_600_000);
+        assert!(parse_iso_timestamp_ms("not-a-date").is_none());
+    }
+
+    #[test]
+    fn bm25_recency_boost_prefers_newer_equal_matches_without_overpowering_relevance() {
+        let now = 1_796_860_800_000u64; // 2026-12-10
+        let recent = now - 86_400_000; // 1 day ago
+        let old = now - 90 * 86_400_000; // 90 days ago
+
+        // Identical BM25 -> newer strictly wins.
+        let s_recent = score_bm25_with_recency(-2.5, recent, now);
+        let s_old = score_bm25_with_recency(-2.5, old, now);
+        assert!(s_recent > s_old, "{s_recent} vs {s_old}");
+
+        // Much stronger BM25 on older doc still beats weak recent doc.
+        let s_strong_old = score_bm25_with_recency(-8.0, old, now);
+        let s_weak_recent = score_bm25_with_recency(-0.5, recent, now);
+        assert!(
+            s_strong_old > s_weak_recent,
+            "{s_strong_old} vs {s_weak_recent}"
+        );
+    }
+}

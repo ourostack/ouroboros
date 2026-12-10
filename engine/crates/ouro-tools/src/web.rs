@@ -24,7 +24,7 @@ pub const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_REDIRECTS: usize = 5;
 
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const YOUTUBE_ANDROID_USER_AGENT: &str =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 14)";
@@ -463,14 +463,14 @@ impl ToolExecutor for WebTools {
     }
 }
 
-struct HttpBody {
-    status: u16,
-    content_type: String,
-    bytes: Vec<u8>,
-    truncated: bool,
+pub(crate) struct HttpBody {
+    pub(crate) status: u16,
+    pub(crate) content_type: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
-fn read_response_body(
+pub(crate) fn read_response_body(
     resp: ureq::Response,
     parsed: Url,
     max_bytes: usize,
@@ -506,15 +506,15 @@ fn read_response_body(
     })
 }
 
-fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
+pub(crate) fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| "request timed out".to_string())
 }
 
-struct PinnedResolver {
-    addrs: Vec<SocketAddr>,
+pub(crate) struct PinnedResolver {
+    pub(crate) addrs: Vec<SocketAddr>,
 }
 
 impl ureq::Resolver for PinnedResolver {
@@ -602,7 +602,7 @@ fn ip_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
     !is_forbidden_ip(ip)
 }
 
-fn parse_and_check_url_syntax(raw_url: &str) -> Result<Url, String> {
+pub(crate) fn parse_and_check_url_syntax(raw_url: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL `{raw_url}`: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -621,7 +621,7 @@ fn parse_and_check_url_syntax(raw_url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-fn validate_and_resolve(
+pub(crate) fn validate_and_resolve(
     raw_url: &str,
     allow_loopback: bool,
 ) -> Result<(Url, Vec<SocketAddr>), String> {
@@ -902,7 +902,7 @@ fn convert_tags_to_text(input: &str) -> String {
     out
 }
 
-fn strip_all_tags(input: &str) -> String {
+pub(crate) fn strip_all_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(lt) = rest.find('<') {

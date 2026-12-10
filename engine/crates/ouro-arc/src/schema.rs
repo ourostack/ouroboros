@@ -161,11 +161,32 @@ fn migration_2() -> String {
         .to_string()
 }
 
+/// SQLite FTS5 personal memory index (`memory_fts`) and incremental sync metadata
+/// (`memory_fts_meta`) for BM25 + recency full-text recall.
+fn migration_3() -> String {
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+        doc_id UNINDEXED,
+        kind UNINDEXED,
+        title,
+        body,
+        updated_at_ms UNINDEXED,
+        tokenize='porter unicode61'
+    );
+    CREATE TABLE IF NOT EXISTS memory_fts_meta (
+        doc_id TEXT PRIMARY KEY,
+        fts_rowid INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub(crate) fn migrations() -> Vec<String> {
-    vec![migration_1(), migration_2()]
+    vec![migration_1(), migration_2(), migration_3()]
 }
 
 pub(crate) fn read_version(conn: &Connection) -> Result<u32> {
