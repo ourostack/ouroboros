@@ -26,15 +26,21 @@ pub enum Scenario {
     NoticeStormDedupBackoff,
     TrustCeilingAdversarialSpoofing,
     ConcurrentTurnsSubagentBudgets,
+    ApprovalCrashRestartReplay,
+    ProviderFailoverMultiLane,
+    SenseDisconnectReconnectQueue,
 }
 
-pub const ALL_SCENARIOS: [Scenario; 6] = [
+pub const ALL_SCENARIOS: [Scenario; 9] = [
     Scenario::SqliteWalCrashRecovery,
     Scenario::SideEffectCrashReconcile,
     Scenario::ProviderOutagePauseCompaction,
     Scenario::NoticeStormDedupBackoff,
     Scenario::TrustCeilingAdversarialSpoofing,
     Scenario::ConcurrentTurnsSubagentBudgets,
+    Scenario::ApprovalCrashRestartReplay,
+    Scenario::ProviderFailoverMultiLane,
+    Scenario::SenseDisconnectReconnectQueue,
 ];
 
 impl Scenario {
@@ -46,6 +52,9 @@ impl Scenario {
             Scenario::NoticeStormDedupBackoff => "notice_storm_dedup_backoff",
             Scenario::TrustCeilingAdversarialSpoofing => "trust_ceiling_adversarial_spoofing",
             Scenario::ConcurrentTurnsSubagentBudgets => "concurrent_turns_subagent_budgets",
+            Scenario::ApprovalCrashRestartReplay => "approval_crash_restart_replay",
+            Scenario::ProviderFailoverMultiLane => "provider_failover_multi_lane",
+            Scenario::SenseDisconnectReconnectQueue => "sense_disconnect_reconnect_queue",
         }
     }
 

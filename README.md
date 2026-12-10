@@ -8,15 +8,76 @@
 
 **A personal and coding agent harness with durable memory, co-equal pluggable senses, native OS sandboxing, and a clean-sheet Rust v2 engine.**
 
-[ouroboros.bot](https://ouroboros.bot/) · [Rust v2 Engine (`engine/`)](engine/README.md) · [RFC 0001](docs/rfc/0001-ouroboros-v2-rust-engine.md) · [v1 → v2 Cutover](docs/migrations/v1-to-v2-cutover.md) · [Plugins (`plugins/`)](plugins/README.md) · [Docs Index](docs/README.md) · [`@ouro.bot/cli` on npm](https://www.npmjs.com/package/@ouro.bot/cli)
+[ouroboros.bot](https://ouroboros.bot/) · [Rust v2 Architecture & Matrix](docs/architecture/rust-v2-architecture.md) · [Unhobbling Audit](docs/architecture/unhobbling-audit.md) · [Rust v2 Engine (`engine/`)](engine/README.md) · [RFC 0001](docs/rfc/0001-ouroboros-v2-rust-engine.md) · [v1 → v2 Cutover](docs/migrations/v1-to-v2-cutover.md) · [Plugins (`plugins/`)](plugins/README.md) · [Docs Index](docs/README.md) · [`@ouro.bot/cli` on npm](https://www.npmjs.com/package/@ouro.bot/cli)
 
 ```sh
-# Shipping v1 runtime (Node 22+ alpha on npm)
-npx ouro.bot@latest up
-
-# Rust v2 engine preview (build stripped ouro-v2 binary from source)
+# 1. Install / build Rust v2 (`ouro-v2`, single static-SQLite binary)
 (cd engine && cargo build --release --locked --bin ouro-v2)
+
+# 2. Store a provider credential, verify the bundle, and run
+./engine/target/release/ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic
+./engine/target/release/ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+./engine/target/release/ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
+./engine/target/release/ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "status check" --json
+
+# Or install the shipping TypeScript v1 alpha (Node 22+)
+npx ouro.bot@latest up
 ```
+
+## Install, Configure & Run Rust v2 (`ouro-v2`)
+
+### 1. Install
+
+- **Build from source** (uses the repo-pinned Rust toolchain in `engine/rust-toolchain.toml`):
+  ```bash
+  cd engine && cargo build --release --locked --bin ouro-v2
+  # Binary: engine/target/release/ouro-v2 (stripped ~8.9 MB, static SQLite)
+  ```
+- **Prebuilt binaries:** Download a `v2-*` GitHub prerelease archive (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) with `SHA256SUMS.txt` and SLSA provenance.
+- **Distroless OCI container** (13.4 MB, non-root, zero exposed ports):
+  ```bash
+  docker build -f engine/Dockerfile.v2 -t ouro-v2:local engine
+  docker run --rm ouro-v2:local help --json
+  ```
+
+### 2. Configure (`~/AgentBundles/<agent>.ouro/agent.json`)
+
+Every agent lives in a portable `.ouro` bundle (`agent.json`, `psyche/`, `arc/`, `desk/`, `habits/`, `friends/`, `skills/`). Configure provider lanes (`outward` for human-facing senses, `inner` for agent-facing turns), optional `effort`/`thinking`/`maxTokens`, and external `mcpServers` with vault secret injection (`vault:<item>/<field>` required, `vault?:<item>/<field>` optional):
+
+```json
+{
+  "name": "atlas",
+  "outward": { "provider": "anthropic", "model": "claude-sonnet-4-6", "effort": "high" },
+  "inner": { "provider": "anthropic", "model": "claude-sonnet-4-6", "effort": "medium" },
+  "senses": { "cli": { "enabled": true }, "ahp": { "enabled": true } },
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["@playwright/mcp@latest"],
+      "env": { "OPTIONAL_PROXY": "vault?:services/playwright/proxy" }
+    }
+  }
+}
+```
+
+### 3. Run & Operate
+
+```bash
+ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check --json
+ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --export --json
+ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "summarize open obligations" --json
+ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
+ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 db compact --bundle ~/AgentBundles/<agent>.ouro --retain-days 30 --json
+ouro-v2 mcp-serve --agent <agent>                                   # MCP 2025-11-25 (stdio or --http)
+ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro              # ACP server for IDEs
+ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
+```
+
+For offline smoke tests without API keys, pass `--synthetic` to `up`, `run-turn`, `mcp-serve`, or `acp-serve`. To migrate an existing v1 `.ouro` bundle with lossless rollback, see [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
 
 ## Two Engines on `main`: Honest Transition Status
 
@@ -24,32 +85,35 @@ Ouroboros is transitioning from its shipping TypeScript runtime (`src/`) to a cl
 
 | Track | Where it lives | How to run it | Status |
 |---|---|---|---|
-| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (`@ouro.bot/cli`, Node >= 22, macOS / Linux / WSL2) | **Shipping alpha** — day-to-day npm release; survival fixes only during transition |
 | **v2 (Rust Engine)** | `engine/`, `plugins/` | `ouro-v2` from source, `v2-*` GitHub prereleases (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`), or `engine/Dockerfile.v2` | **Preview on `main`** — feature-complete 22-crate workspace, native Apple & Windows companions, reversible `.ouro` cutover via [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md) |
+| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (`@ouro.bot/cli`, Node >= 22, macOS / Linux / WSL2) | **Shipping alpha** — day-to-day npm release; survival fixes only during transition |
 
 ## What Makes Ouroboros Different
 
-- **Durable memory & continuity (`ouro-arc`).** Agents live in portable `.ouro` bundles backed in v2 by a statically bundled SQLite WAL store (`state/ouro.db`) with generation-checked CAS records, deterministic git-synced `arc/` snapshots, a maintained Desk record (`desk/_record/`), mandatory `beforeTrim` memory flushes before summarizing compaction (with mechanical non-LLM outage fallback so history never wipes to `[]`), and lossless v1 `arc/` import with rollback.
-- **Co-equal pluggable senses (Sense Protocol v1).** Every channel runs out-of-process behind one authenticated protocol and inherits the same unified turn loop, per-conversation locks, durable inbound/turn/side-effect journals, deterministic outbound notice router with non-LLM `/pause`, digest-bound approvals, and host-owned trust ceilings:
+See [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md) for the full personal-agent & coding-harness capability matrix comparing Ouroboros Rust v2 against OpenClaw, GHCP, and Pi.
+
+- **Durable memory & continuity (`ouro-arc`).** Agents live in portable `.ouro` bundles backed in v2 by a statically bundled SQLite WAL store (`state/ouro.db`) with generation-checked CAS records, deterministic git-synced `arc/` snapshots, SQLite-synced YAML-frontmatter `habits/*.md`, read-only `arc_query` + `ouro-v2 db compact`, a maintained Desk record (`desk/_record/` + deduplicated `desk/_friction/`), mandatory `beforeTrim` memory flushes before summarizing compaction (with mechanical non-LLM outage fallback so history never wipes to `[]`), and lossless v1 `arc/` import with rollback.
+- **Co-equal pluggable senses (Sense Protocol v1).** Every channel runs out-of-process behind one authenticated protocol and inherits the same unified turn loop, per-conversation FIFO locks, durable inbound/turn/side-effect journals, deterministic outbound notice router with non-LLM `/pause`, digest-bound approvals, and host-owned 4-tier trust ceilings (`Family` / `Friend` / `Acquaintance` / `Stranger`):
   - **AHP `1.0.0`** (`sense-ahp`) — native loopback WebSocket peer & task sessions for AHP clients
-  - **Teams** (`sense-teams`) — Bot Framework RS256 JWT verification, Adaptive Cards, streaming edits
+  - **Teams** (`sense-teams`) — Bot Framework RS256 JWT + tenant verification, Adaptive Cards, streaming edits
   - **iMessage** (`sense-imessage`) — BlueBubbles single trunk + lane metadata, reactions, typing keepalives
   - **Telegram** (`sense-telegram`) — Bot API with tokenized digest-bound inline approval cards
   - **Mail** (`sense-mail`) — hosted `ouro-work-substrate` (`RSA_PKCS1_OAEP_PADDING` + AES-256-GCM, fail-closed auth quarantine) / IMAP / HEY, with zero embedded cleartext SMTP
   - **Voice** (`sense-voice`) — Twilio Media Streams & OpenAI Realtime SIP, calibrated `response.cancel` barge-in, PSTN caller-ID trust ceiling, typed call control (`voice_pass`, `voice_send_dtmf`, `voice_end_call`)
   - **Signed A2A** (`sense-a2a`) — Ed25519 / X25519 `did:key` sealed envelopes, restart-safe replay seen-ledger, OS keychain/vault key custody, and offline `friends-relay` support
-- **Modern coding-harness parity.**
-  - **MCP `2025-11-25` + App Views + OAuth 2.1** (`ouro-mcp`): stdio and Streamable HTTP/SSE client and server, `ui://` MCP App Views, PKCE OAuth, and vault-backed secret injection
+- **Unhobbled modern coding-harness parity.**
+  - **Prompt cache & unhobbling** ([`docs/architecture/unhobbling-audit.md`](docs/architecture/unhobbling-audit.md)): 3-breakpoint prompt caching (BP1 psyche, BP2 sorted tools, BP3 rolling conversation), uncached `volatile_context`, `16,384` default output tokens clamped per model, model-aware 200k–1M+ context windows, and unified `effort`/adaptive thinking negotiation
+  - **MCP `2025-11-25` + App Views + OAuth 2.1** (`ouro-mcp` & `ouro-daemon`): runtime `agent.json` `mcpServers` stdio/HTTP client with `vault:` / `vault?:` secret injection and `mcp__<server>__<tool>` namespacing, plus `ouro-v2 mcp-serve` (`ui://` MCP App Views, PKCE OAuth)
   - **ACP** (`ouro-v2 acp-serve`): Agent Client Protocol server on stdio for IDEs and agent panes
-  - **Agent Plugins 1.0** (`plugins/`): standalone persona bridge (`plugins/ouroboros-agent/`) and extracted product verticals (`sanctuary-butler`, `rsvp`, `trips`, `commerce`, optional macOS `hackamore-bridge`) cataloged in [`plugins/marketplace.json`](plugins/marketplace.json) with mandatory 40-char commit SHA & `ouro-plugin-tree/1` SHA-256 tree pinning (mutable branch refs rejected), plus embedded `skill-management`
-  - **Native OS sandboxing** (`ouro-sandbox`): macOS Seatbelt, Linux Landlock + `seccomp-bpf`, Windows Restricted Token / Job Object / AppContainer + Firewall, optional verified OCI container fallback, and fail-closed startup capability probes
-  - **In-process sub-agents & declarative turn hooks**: `subagent_spawn` / `status` / `cancel` with narrowed capabilities, sandbox inheritance, step/token/time budgets, and verify-before-relay provenance, alongside `hooks.toml`/`hooks.json` lifecycle hooks and 17-class + live-vault secret redaction
+  - **Agent Plugins 1.0 & progressive-disclosure skills** (`plugins/`, `list_skills`/`load_skill`): standalone persona bridge (`plugins/ouroboros-agent/`) and extracted product verticals (`sanctuary-butler`, `rsvp`, `trips`, `commerce`, optional macOS `hackamore-bridge`) cataloged in [`plugins/marketplace.json`](plugins/marketplace.json) with mandatory 40-char commit SHA & `ouro-plugin-tree/1` SHA-256 tree pinning (mutable branch refs rejected), plus embedded `skill-management`
+  - **Native OS sandboxing** (`ouro-sandbox`): macOS Seatbelt, Linux Landlock + `seccomp-bpf`, Windows Restricted Token / Job Object / AppContainer + Firewall, optional verified OCI container fallback, SSRF-hardened `fetch_url`, and fail-closed startup capability probes
+  - **In-process sub-agents & declarative turn hooks**: `subagent_spawn` / `status` / `cancel` with narrowed capabilities, sandbox inheritance, `24`-step / `160k`-token / `300s` budgets, dynamic per-step bound orientation, `LoopBreaker`, and verify-before-relay provenance, alongside `hooks.json` lifecycle hooks and 17-class + live-vault secret redaction
 - **Native Ouro HX companions & Ouro AX CLI.**
   - **Native desktop apps** built on Ouro HX and Composed UI (`ouroboros.companion/1`), connecting only to `ouro-daemon`'s bearer-authenticated loopback Control API (`127.0.0.1`, `/v1/*` + `WS /v1/events`): [macOS SwiftUI (`engine/apps/apple/README.md`)](engine/apps/apple/README.md) and [Windows WinUI 3 (`engine/apps/windows/README.md`)](engine/apps/windows/README.md).
   - **Every door gets a sign, for the agent inside.** Each in-turn tool, CLI command, and MCP tool carries an [Ouro AX](https://ui.ouroboros.bot/ax/) card naming when to use it, its consent class, and concrete error fixes. [CI counts every door](.github/workflows/ax-xray.yml) on every pull request with `--conformance`; the legacy baseline [`ax/census.baseline.json`](ax/census.baseline.json) is empty.
 - **Errors go back to the agent, not to you.** When a model request or tool call fails, structured diagnostics return to the agent so it can recover in-turn; only what requires a person (MFA/passkey, payment, irreversible consent, or a real outage) surfaces to you.
 
-## Verified Rust v2 Resource Budgets & Simulation
+## Verified Rust v2 Resource Budgets, Evals & Simulation
 
 Measured on Linux `x86_64` release builds (`engine/`, Rust `1.100.1`, edition `2024`, `unsafe_code = "forbid"`, zero production `unwrap`/`expect`/`panic`, 22 acyclic crates verified by `engine/tools/check-dag.py`):
 
@@ -59,11 +123,12 @@ Measured on Linux `x86_64` release builds (`engine/`, Rust `1.100.1`, edition `2
 | **Cold startup latency (p95)** | **15.5 ms** | `<= 150 ms` daemon / `<= 25 ms` CLI | `ouro-eval bench --iterations 7 --settle-ms 500` |
 | **Stripped `ouro-v2` binary** | **8.9 MB** | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
 | **Distroless OCI container** (`engine/Dockerfile.v2`, non-root, zero exposed ports) | **13.4 MB** | Minimal non-root image | `docker build -f engine/Dockerfile.v2 engine` |
-| **Deterministic fault injection (`ouro-sim`)** | **400 seeds / 2,400 runs** | 6 fault scenarios, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
+| **Behavioral & harness-quality benchmarks (`ouro-eval`)** | **11 evals / 99 assertions** | Cache stability, trust matrix, pacing/loop-breaker, adversarial redaction, multi-tool compaction, sandbox, migration | `cargo run --locked -p ouro-eval -- run` |
+| **Deterministic fault injection (`ouro-sim`)** | **9 fault scenarios** (16 seeds on PR / 400 seeds on `main`) | 0 failures, 0 wall-clock sleeps, exact seed replay | `cargo run --locked -p ouro-sim -- --seeds 16` |
 
 See [`engine/README.md`](engine/README.md) for the complete 22-crate architecture, `ouro-v2` CLI reference, and release packaging workflow.
 
-## Quickstart
+## Shipping v1 Quickstart & Unraid Butler
 
 ### 1. Shipping v1 Runtime (`npx ouro.bot@latest`)
 
@@ -80,32 +145,7 @@ ouro status
 
 `ouro.bot` is the `npx` bootstrap wrapper (`packages/ouro.bot/`): it installs `@ouro.bot/cli` into `~/.ouro-cli/` and wires the day-to-day `ouro` command.
 
-### 2. Rust v2 Engine Preview (`ouro-v2`)
-
-Build and run `ouro-v2` directly from `engine/` (or download a `v2-*` prerelease archive with `SHA256SUMS.txt` and SLSA provenance from GitHub Releases):
-
-```bash
-cd engine
-cargo build --release --locked --bin ouro-v2
-
-./target/release/ouro-v2 --version
-./target/release/ouro-v2 help --json
-./target/release/ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
-./target/release/ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
-./target/release/ouro-v2 mcp-serve --agent <agent> --synthetic
-./target/release/ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro --synthetic
-```
-
-Or run the 13.4 MB distroless container:
-
-```bash
-docker build -f engine/Dockerfile.v2 -t ouro-v2:local engine
-docker run --rm ouro-v2:local help --json
-```
-
-To migrate an existing v1 `.ouro` bundle onto Rust v2 with lossless rollback, follow [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
-
-### 3. Ouro Butler on Unraid
+### 2. Ouro Butler on Unraid
 
 Ouro Butler looks after an Unraid 7.2+ server with you over Telegram (alpha). Read [`deploy/unraid/INSTALL.md`](deploy/unraid/INSTALL.md) first, then install from the Unraid web terminal:
 
@@ -205,6 +245,8 @@ node scripts/validate-v2-plugins.mjs && node scripts/validate-v2-plugins.mjs --s
 
 ## Where To Read Next
 
+- [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md) — Personal-agent & coding-harness capability matrix (Ouroboros Rust v2 vs OpenClaw, GHCP, Pi), unhobbling, `mcpServers` + `vault?:`, trust tiers, habits/autonomy, `ouro-v2 db compact`, and native companions.
+- [`docs/architecture/unhobbling-audit.md`](docs/architecture/unhobbling-audit.md) — H1–H4 harness unhobbling & prompt audit with verified before/after metrics.
 - [`engine/README.md`](engine/README.md) — Rust v2 22-crate workspace, verified budgets, `ouro-v2` CLI, `ouro-sim`, and `ouro-eval`.
 - [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md) — Accepted Ouroboros v2 architecture RFC.
 - [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md) — Step-by-step v1-to-v2 bundle, sense, and plugin cutover runbook with rollback.

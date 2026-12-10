@@ -1,6 +1,6 @@
 # Ouroboros Rust v2 Engine — Unhobbling & Prompt Audit
 
-Audit of the Rust v2 engine (`engine/crates/`) guided by Anthropic's unhobbling harness checklist (H1–H4) and prompt audit (1a–1f, Group 3). Every finding below was verified directly in code and fixed in this pass without touching sibling capability crates (`ouro-tools`, `ouro-arc`, `ouro-daemon/src/tools.rs`, `ouro-cli`).
+Audit of the Rust v2 engine (`engine/crates/`) guided by Anthropic's unhobbling harness checklist (H1–H4) and prompt audit (1a–1f, Group 3). See [`rust-v2-architecture.md`](rust-v2-architecture.md) for the complete Rust v2 architecture overview and personal-agent/coding-harness capability matrix. Every finding below was verified directly in code and fixed in this pass without touching sibling capability crates (`ouro-tools`, `ouro-arc`, `ouro-daemon/src/tools.rs`, `ouro-cli`).
 
 ## Harness Findings (H1–H4) & Fixes
 
@@ -40,6 +40,6 @@ All prompt constants and tool descriptors across `engine/crates/` were scanned:
 | `python3 engine/tools/check-dag.py` | 22 crates acyclic | `dependency graph ok: 22 crates, acyclic, no forbidden edges` |
 | `cargo fmt --all --check` & `cargo clippy --workspace --all-targets --locked -- -D warnings` | — | Green (0 warnings) |
 | `cargo test --workspace --locked` | — | `560 passed, 0 failed, 1 ignored` (22 crates) |
-| `ouro-eval run` | 5/5 cases (44 assertions) | `6/6 PASS` (50 assertions, including `unhobbling_cache_and_loop_invariants`) |
-| `ouro-sim --seeds 3` | — | `18 runs \| 277 checks \| 3226 faults injected \| PASS` |
+| `ouro-eval run` | 5/5 cases (44 assertions) | `11/11 PASS` (99 assertions, including unhobbling, cache stability, trust matrix, pacing/loop-breaker, adversarial redaction, and multi-tool compaction evals) |
+| `ouro-sim --seeds 5` | 6 scenarios | `45 runs \| 9 scenarios \| PASS` (expanded with approval crash-restart replay, multi-lane 429/503 failover, and sense disconnect/reconnect queue) |
 | `ouro-eval bench` (debug, 3 mock senses) | — | Idle RSS `15.05 MB` (`<= 35.0 MB` budget), cold startup p50 `130.51 ms` |

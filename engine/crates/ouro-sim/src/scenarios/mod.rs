@@ -1,6 +1,9 @@
+pub mod approval_crash;
 pub mod concurrency_budgets;
 pub mod notice_storm;
+pub mod provider_failover;
 pub mod provider_outage;
+pub mod sense_reconnect;
 pub mod side_effect;
 pub mod sqlite_wal;
 pub mod trust_spoofing;
@@ -29,6 +32,9 @@ pub fn execute(seed: u64, scenario: Scenario) -> Result<ScenarioReport, SimFailu
         Scenario::NoticeStormDedupBackoff => notice_storm::run(seed),
         Scenario::TrustCeilingAdversarialSpoofing => trust_spoofing::run(seed),
         Scenario::ConcurrentTurnsSubagentBudgets => concurrency_budgets::run(seed),
+        Scenario::ApprovalCrashRestartReplay => approval_crash::run(seed),
+        Scenario::ProviderFailoverMultiLane => provider_failover::run(seed),
+        Scenario::SenseDisconnectReconnectQueue => sense_reconnect::run(seed),
     }
 }
 

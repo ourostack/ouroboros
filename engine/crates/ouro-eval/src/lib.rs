@@ -5,4 +5,5 @@
 pub mod bench;
 pub mod evals;
 pub mod fixtures;
+pub mod harness_evals;
 pub mod telemetry;

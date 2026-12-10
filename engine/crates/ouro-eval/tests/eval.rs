@@ -3,10 +3,13 @@
 use ouro_arc::ArcStore;
 use ouro_eval::bench::{parse_linux_vm_rss_bytes, read_process_rss_bytes};
 use ouro_eval::evals::{
-    eval_compaction_before_trim_vs_trim_only, eval_digest_bound_approval_tamper_rejection,
-    eval_os_sandbox_enforcement, eval_secret_redaction_all_token_classes,
-    eval_unhobbling_cache_and_loop_invariants, eval_v1_nested_arc_migration_fidelity,
-    run_all_evals,
+    eval_compaction_before_trim_vs_trim_only, eval_compaction_fidelity_and_continuity_retention,
+    eval_digest_bound_approval_tamper_rejection, eval_os_sandbox_enforcement,
+    eval_prompt_cache_prefix_stability_across_turns,
+    eval_secret_redaction_adversarial_tool_outputs, eval_secret_redaction_all_token_classes,
+    eval_subagent_budget_pacing_and_loop_breaker_resilience,
+    eval_trust_tier_isolation_and_anti_spoofing_matrix, eval_unhobbling_cache_and_loop_invariants,
+    eval_v1_nested_arc_migration_fidelity, run_all_evals,
 };
 use ouro_eval::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_eval::telemetry::{
@@ -57,10 +60,45 @@ fn eval_f_unhobbling_cache_and_loop_invariants() {
 }
 
 #[test]
+fn eval_g_prompt_cache_prefix_stability_across_turns() {
+    let r = eval_prompt_cache_prefix_stability_across_turns();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+    assert!(r.assertions >= 11);
+}
+
+#[test]
+fn eval_h_trust_tier_isolation_and_anti_spoofing_matrix() {
+    let r = eval_trust_tier_isolation_and_anti_spoofing_matrix();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+    assert!(r.assertions >= 13);
+}
+
+#[test]
+fn eval_i_subagent_budget_pacing_and_loop_breaker_resilience() {
+    let r = eval_subagent_budget_pacing_and_loop_breaker_resilience();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+    assert!(r.assertions >= 9);
+}
+
+#[test]
+fn eval_j_secret_redaction_adversarial_tool_outputs() {
+    let r = eval_secret_redaction_adversarial_tool_outputs();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+    assert!(r.assertions >= 7);
+}
+
+#[test]
+fn eval_k_compaction_fidelity_and_continuity_retention() {
+    let r = eval_compaction_fidelity_and_continuity_retention();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+    assert!(r.assertions >= 9);
+}
+
+#[test]
 fn full_eval_suite_passes_and_serializes_cleanly() {
     let suite = run_all_evals();
     assert!(suite.passed, "failed cases: {:?}", suite.cases);
-    assert_eq!(suite.cases.len(), 6);
+    assert_eq!(suite.cases.len(), 11);
     let json = serde_json::to_string(&suite).unwrap();
     assert!(json.contains("ouro.eval.suite.v1"));
 }

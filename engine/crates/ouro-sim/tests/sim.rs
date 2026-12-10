@@ -39,7 +39,7 @@ fn prng_is_purely_deterministic_and_replay_command_is_exact() {
         replay_command(1337),
         "OURO_SIM_SEED=1337 cargo test -p ouro-sim -- --nocapture"
     );
-    assert_eq!(ALL_SCENARIOS.len(), 6);
+    assert_eq!(ALL_SCENARIOS.len(), 9);
 }
 
 #[test]
@@ -70,4 +70,19 @@ fn sim_trust_ceiling_and_adversarial_plugin_spoofing() {
 #[test]
 fn sim_concurrent_turn_locks_and_subagent_budget_isolation() {
     run_for_scenario(Scenario::ConcurrentTurnsSubagentBudgets);
+}
+
+#[test]
+fn sim_approval_crash_restart_and_duplicate_webhook_replay() {
+    run_for_scenario(Scenario::ApprovalCrashRestartReplay);
+}
+
+#[test]
+fn sim_provider_429_503_outage_failover_across_lanes() {
+    run_for_scenario(Scenario::ProviderFailoverMultiLane);
+}
+
+#[test]
+fn sim_sense_disconnect_reconnect_ordered_queue() {
+    run_for_scenario(Scenario::SenseDisconnectReconnectQueue);
 }
