@@ -9,7 +9,9 @@
 
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
+use crate::credentials::CredentialManager;
 use crate::mcp_client::McpClientTools;
+use crate::memory_tools::MemoryTools;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
@@ -33,7 +35,10 @@ use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
-use ouro_tools::{CompositeTools, FsTools, JobManager, ShellTools, VisionTools, WebTools};
+use ouro_tools::{
+    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FsTools, JobManager,
+    SearchKeyProvider, ShellTools, VisionTools, WebSearchTools, WebTools,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -740,7 +745,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "desk_search",
-                "Run a case-insensitive substring search across `desk/_record/diary/`, `desk/_record/notes/`, and typed continuity records in `state/ouro.db`, returning up to 50 redacted snippets with source pointers. Accepts a required query string and performs no mutations. Read-only with no side effects. Use this for quick keyword recall across prose notes and continuity records; use arc_query when you need SQL filtering, sorting, counts, or schema inspection over `ouro.db`.",
+                "Run a case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/`, and typed continuity records in `state/ouro.db`, returning up to 50 redacted snippets with source pointers. Accepts a required query string and performs no mutations. Read-only with no side effects. Use this for exact literal substrings, IDs, or URLs; use recall_memory for BM25 + recency ranked natural-language recall across memory and friend profiles, and arc_query for SQL filtering, sorting, counts, or schema inspection over `ouro.db`.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -946,11 +951,63 @@ pub struct BaseToolsSpec<'a> {
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
-/// Builds the full base toolset for a bundle workspace: durable memory + read-only SQLite
-/// introspection + runtime status + friction reporting + progressive-disclosure skills + confined
-/// fs + sandboxed shell with persistent `ouro-arc` background jobs + web reader + configured MCP
-/// client tools + any caller-supplied extra executors.
+struct DaemonSearchKeyProvider {
+    credentials: Option<Arc<CredentialManager>>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl SearchKeyProvider for DaemonSearchKeyProvider {
+    fn get_key(&self, name: &str) -> Option<String> {
+        if let Some(creds) = &self.credentials {
+            let vault_candidates: &[(&str, &str)] = match name {
+                ENV_BRAVE_SEARCH_API_KEY => &[
+                    ("providers/brave-search", "api_key"),
+                    ("providers/brave", "api_key"),
+                    ("runtime/config", ENV_BRAVE_SEARCH_API_KEY),
+                    ("runtime/config", "brave_search_api_key"),
+                ],
+                ENV_TAVILY_API_KEY => &[
+                    ("providers/tavily", "api_key"),
+                    ("runtime/config", ENV_TAVILY_API_KEY),
+                    ("runtime/config", "tavily_api_key"),
+                ],
+                _ => &[],
+            };
+            for &(item, field) in vault_candidates {
+                if let Ok(Some(secret)) = creds.resolve_vault_ref(item, field) {
+                    let trimmed = secret.as_str().trim();
+                    if !trimmed.is_empty() {
+                        self.redactor.add_vault_value(trimmed);
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                self.redactor.add_vault_value(trimmed);
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+}
+
+/// Builds the full base toolset for a bundle workspace: durable memory + FTS5 BM25 recall +
+/// read-only SQLite introspection + runtime status + friction reporting + progressive-disclosure
+/// skills + confined fs + sandboxed shell with persistent `ouro-arc` background jobs + web reader
+/// + web search + configured MCP client tools + any caller-supplied extra executors.
 pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
+    build_base_tools_with_credentials(spec, None)
+}
+
+/// Like [`build_base_tools`], additionally wiring vault-backed search API key resolution via
+/// `credentials` for `web_search` (falling back to env vars and DuckDuckGo HTML when absent).
+pub fn build_base_tools_with_credentials(
+    spec: BaseToolsSpec<'_>,
+    credentials: Option<Arc<CredentialManager>>,
+) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
     let jobs_dir = spec.bundle_root.join("state").join("jobs");
     let overflow_dir = spec.bundle_root.join("state").join("overflow");
     let jobs = Arc::new(JobManager::new(
@@ -968,8 +1025,8 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
             .with_sense_host(spec.sense_host)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
-    let mut schedule_tools = ScheduleTools::new(spec.store, spec.clock)
-        .with_redactor(spec.redactor)
+    let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_redactor(Arc::clone(&spec.redactor))
         .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
         .with_habits_owner(habits_owner)
         .with_runner_slot(habit_runner);
@@ -977,6 +1034,12 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
         schedule_tools = schedule_tools.with_arc_write_hook(hook);
     }
+    let memory_tools = MemoryTools::new(
+        spec.bundle_root.to_path_buf(),
+        spec.store,
+        spec.clock,
+        Arc::clone(&spec.redactor),
+    );
     let skill_tools = SkillTools::new(spec.skills);
     let fs = FsTools::new(spec.workspace_root);
     let shell = ShellTools::new(
@@ -987,15 +1050,21 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
     )
     .with_overflow_dir(overflow_dir);
     let web = WebTools::new();
+    let web_search = WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
+        credentials,
+        redactor: spec.redactor,
+    }));
     let vision = VisionTools::new(spec.workspace_root);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
         Arc::new(schedule_tools),
+        Arc::new(memory_tools),
         Arc::new(skill_tools),
         Arc::new(fs),
         Arc::new(vision),
         Arc::new(shell),
         Arc::new(web),
+        Arc::new(web_search),
         spec.mcp_tools,
     ];
     members.extend(spec.extra);

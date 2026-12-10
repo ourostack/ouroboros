@@ -6,8 +6,10 @@
 pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
+pub mod friend_context;
 pub mod mcp_bridge;
 pub mod mcp_client;
+pub mod memory_tools;
 pub mod providers;
 pub mod schedule_tools;
 pub mod scheduler;
@@ -21,7 +23,8 @@ use crate::providers::LaneExecutor;
 use crate::schedule_tools::HabitRunnerSlot;
 use crate::scheduler::LiveHabitRunner;
 use crate::tools::{
-    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, build_base_tools,
+    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
+    build_base_tools_with_credentials,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -69,10 +72,12 @@ pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
 };
+pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
 pub use mcp_client::McpClientTools;
+pub use memory_tools::MemoryTools;
 pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
 pub use schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
@@ -610,20 +615,23 @@ impl Daemon {
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
         });
-        let (built_tools, jobs) = build_base_tools(BaseToolsSpec {
-            bundle_root: self.bundle.root(),
-            workspace_root: &self.workspace_root,
-            store: Arc::clone(&arc),
-            sandbox: Arc::clone(self.sandbox()),
-            clock: Arc::clone(&self.clock),
-            redactor: Arc::clone(&self.redactor),
-            on_arc_write: Some(on_write),
-            sense_host: Arc::clone(&self.sense_host),
-            skills: Arc::new(self.extensions.skills.clone()),
-            mcp_tools: Arc::clone(&self.mcp_tools),
-            runtime_info: self.runtime_introspection(),
-            extra: self.extra_tools.clone(),
-        });
+        let (built_tools, jobs) = build_base_tools_with_credentials(
+            BaseToolsSpec {
+                bundle_root: self.bundle.root(),
+                workspace_root: &self.workspace_root,
+                store: Arc::clone(&arc),
+                sandbox: Arc::clone(self.sandbox()),
+                clock: Arc::clone(&self.clock),
+                redactor: Arc::clone(&self.redactor),
+                on_arc_write: Some(on_write),
+                sense_host: Arc::clone(&self.sense_host),
+                skills: Arc::new(self.extensions.skills.clone()),
+                mcp_tools: Arc::clone(&self.mcp_tools),
+                runtime_info: self.runtime_introspection(),
+                extra: self.extra_tools.clone(),
+            },
+            Some(Arc::clone(&self.credentials)),
+        );
         // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
@@ -1780,7 +1788,36 @@ impl Daemon {
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
 
-        let volatile = self.volatile_context(req);
+        let mut volatile = self.volatile_context(req);
+        if let Some(friend_id) = req
+            .friend_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let opened_arc;
+            let arc_ref = match self.state.get() {
+                Some(s) => Some(s.arc.as_ref()),
+                None => {
+                    opened_arc = self.open_arc_readonly().ok().flatten();
+                    opened_arc.as_ref()
+                }
+            };
+            if let Some(friend_ctx) = friend_context::build_friend_context(
+                self.bundle.root(),
+                arc_ref,
+                friend_id,
+                req.sender_name.as_deref(),
+            ) {
+                let redacted = self.redactor.redact(&friend_ctx);
+                if !redacted.is_empty() {
+                    if !volatile.is_empty() {
+                        volatile.push('\n');
+                    }
+                    volatile.push_str(&redacted);
+                }
+            }
+        }
         let mut input = ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,
