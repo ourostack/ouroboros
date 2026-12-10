@@ -10,6 +10,7 @@
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
 use crate::mcp_client::McpClientTools;
+use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
     KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
@@ -55,6 +56,9 @@ pub struct RuntimeIntrospection {
     pub plugin_diagnostics: Vec<String>,
     pub skill_count: usize,
     pub skill_notes: Vec<String>,
+    pub habit_paid_turns_per_day: Option<u32>,
+    pub habits_owner: Option<String>,
+    pub habit_runner: HabitRunnerSlot,
 }
 
 pub struct DaemonTools {
@@ -954,14 +958,24 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
         Arc::clone(&spec.sandbox),
         jobs_dir,
     ));
-    let mut daemon_tools = DaemonTools::new(spec.bundle_root.to_path_buf(), spec.clock)
+    let habit_paid_turns_per_day = spec.runtime_info.habit_paid_turns_per_day;
+    let habits_owner = spec.runtime_info.habits_owner.clone();
+    let habit_runner = spec.runtime_info.habit_runner.clone();
+    let mut daemon_tools =
+        DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
+            .with_redactor(Arc::clone(&spec.redactor))
+            .with_store(Arc::clone(&spec.store))
+            .with_sense_host(spec.sense_host)
+            .with_mcp_tools(Arc::clone(&spec.mcp_tools))
+            .with_runtime_info(spec.runtime_info);
+    let mut schedule_tools = ScheduleTools::new(spec.store, spec.clock)
         .with_redactor(spec.redactor)
-        .with_store(spec.store)
-        .with_sense_host(spec.sense_host)
-        .with_mcp_tools(Arc::clone(&spec.mcp_tools))
-        .with_runtime_info(spec.runtime_info);
+        .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
+        .with_habits_owner(habits_owner)
+        .with_runner_slot(habit_runner);
     if let Some(hook) = spec.on_arc_write {
-        daemon_tools = daemon_tools.with_arc_write_hook(hook);
+        daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
+        schedule_tools = schedule_tools.with_arc_write_hook(hook);
     }
     let skill_tools = SkillTools::new(spec.skills);
     let fs = FsTools::new(spec.workspace_root);
@@ -976,6 +990,7 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
     let vision = VisionTools::new(spec.workspace_root);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
+        Arc::new(schedule_tools),
         Arc::new(skill_tools),
         Arc::new(fs),
         Arc::new(vision),

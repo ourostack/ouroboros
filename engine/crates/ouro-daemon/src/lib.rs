@@ -9,6 +9,8 @@ pub mod credentials;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod providers;
+pub mod schedule_tools;
+pub mod scheduler;
 pub mod sense_bridge;
 pub mod synthetic;
 pub mod tools;
@@ -16,6 +18,8 @@ pub mod tools;
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::providers::LaneExecutor;
+use crate::schedule_tools::HabitRunnerSlot;
+use crate::scheduler::LiveHabitRunner;
 use crate::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, build_base_tools,
 };
@@ -70,6 +74,14 @@ pub use mcp_bridge::{
 };
 pub use mcp_client::McpClientTools;
 pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
+pub use schedule_tools::{
+    HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
+    ScheduleTools,
+};
+pub use scheduler::{
+    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
+    read_local_machine_id, run_habit_now_on_daemon, scheduler_lane,
+};
 pub use sense_bridge::{
     DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
     ensure_sense_token, host_config_from_daemon, sense_token_path, senses_snapshot,
@@ -86,7 +98,7 @@ pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -238,14 +250,18 @@ pub struct Daemon {
     state: OnceLock<Arc<SharedState>>,
     /// Live `ouro-sense-host::Host` attached when the daemon serves out-of-process sense plugins.
     sense_host: Arc<Mutex<Option<Host>>>,
-    /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, and ACP.
-    session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
+    session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Live model executor attached for manual `run_habit_now` invocations inside turns.
+    habit_model: Arc<Mutex<Option<Arc<dyn ModelExecutor>>>>,
+    /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
+    habit_runner_slot: HabitRunnerSlot,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
 /// characters stay verbatim for compatibility; any sanitized or truncated id gets an 8-hex
 /// SHA-256 suffix so two distinct session ids can never collide.
-fn sanitize(session: &str) -> String {
+pub(crate) fn sanitize(session: &str) -> String {
     let clean: String = session
         .chars()
         .map(|c| {
@@ -270,7 +286,7 @@ fn sanitize(session: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
-fn format_trust(trust: Trust) -> &'static str {
+pub(crate) fn format_trust(trust: Trust) -> &'static str {
     match trust {
         Trust::Stranger => "Stranger",
         Trust::Acquaintance => "Acquaintance",
@@ -302,7 +318,7 @@ pub fn format_utc_iso8601(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn append_volatile_block(system: &mut Vec<SystemBlock>, text: &str) {
+pub(crate) fn append_volatile_block(system: &mut Vec<SystemBlock>, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -400,8 +416,17 @@ impl Daemon {
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             sense_host: Arc::new(Mutex::new(None)),
-            session_locks: Mutex::new(HashMap::new()),
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
+            habit_model: Arc::new(Mutex::new(None)),
+            habit_runner_slot: HabitRunnerSlot::new(),
         })
+    }
+
+    pub fn set_model(&self, model: Arc<dyn ModelExecutor>) {
+        *self
+            .habit_model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(model);
     }
 
     pub fn attach_sense_host(&self, host: Host) {
@@ -536,6 +561,14 @@ impl Daemon {
             plugin_diagnostics: self.extensions.plugin_diagnostics.clone(),
             skill_count: self.extensions.skill_names().len(),
             skill_notes: self.extensions.skill_notes.clone(),
+            habit_paid_turns_per_day: self.bundle.agent.habit_paid_turns_per_day,
+            habits_owner: self
+                .bundle
+                .agent
+                .presence
+                .habits_owner()
+                .map(str::to_string),
+            habit_runner: self.habit_runner_slot.clone(),
         }
     }
 
@@ -595,6 +628,19 @@ impl Daemon {
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
+        let runner = Arc::new(LiveHabitRunner {
+            bundle: self.bundle.clone(),
+            store: Arc::clone(&arc),
+            clock: Arc::clone(&self.clock),
+            redactor: Arc::clone(&self.redactor),
+            sink: Arc::clone(&self.sink),
+            policy: self.policy.clone(),
+            session_locks: Arc::clone(&self.session_locks),
+            model_slot: Arc::clone(&self.habit_model),
+            base_tools: Arc::downgrade(&base_tools),
+            exporter: Arc::downgrade(&exporter),
+        });
+        self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
             arc,
             jobs,
@@ -1596,7 +1642,7 @@ impl Daemon {
         }))
     }
 
-    fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
+    pub fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .session_locks
             .lock()
@@ -1605,6 +1651,12 @@ impl Daemon {
             map.entry(session.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    /// Returns `true` when an active turn currently holds the per-session lock for `session`.
+    pub fn is_session_busy(&self, session: &str) -> bool {
+        let lock = self.session_lock(session);
+        lock.try_lock().is_err()
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -1823,6 +1875,9 @@ impl Daemon {
         self.check_ready()?;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
+        if let Some(ref m) = child_model {
+            self.set_model(Arc::clone(m));
+        }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let key = req
@@ -1853,6 +1908,9 @@ impl Daemon {
         self.check_ready()?;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
+        if let Some(ref m) = child_model {
+            self.set_model(Arc::clone(m));
+        }
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
@@ -1922,6 +1980,97 @@ impl Daemon {
             ));
         }
         Ok(())
+    }
+
+    fn check_ready_for_scheduled_lane(&self, lane: LaneName) -> Result<()> {
+        let blocking: Vec<Diagnostic> = self
+            .bundle
+            .diagnostics()
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .filter(|d| {
+                // Allow scheduled runs falling back to `outward` when only `inner` is unconfigured.
+                !(lane == LaneName::Outward
+                    && matches!(d.code.as_str(), "lane_missing" | "provider_model_missing")
+                    && d.message.contains("`inner`"))
+            })
+            .cloned()
+            .collect();
+        if !blocking.is_empty() {
+            return Err(DaemonError::BundleNotReady(blocking));
+        }
+        Ok(())
+    }
+
+    /// Non-blocking scheduled turn runner used by [`BackgroundScheduler`] and `run_habit_now`.
+    /// Returns `Ok(None)` immediately if `req.session` is currently held by another active turn.
+    pub fn try_run_scheduled_turn_arc(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Result<Option<TurnReport>> {
+        self.check_ready_for_scheduled_lane(req.lane)?;
+        let model_name = self.lane_model(req.lane)?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(&req.session);
+        let Ok(_guard) = session_lock.try_lock() else {
+            return Ok(None);
+        };
+        self.set_model(Arc::clone(&model));
+        let arc = &shared.arc;
+        let now = self.clock.now_ms();
+        let key = req
+            .inbound_key
+            .clone()
+            .unwrap_or_else(|| format!("sched:{}:{now}", sanitize(&req.session)));
+        let payload = json!({"session": req.session, "message": req.message});
+        arc.record_inbound(
+            &InboundEvent {
+                transport: req.transport.as_deref().unwrap_or("scheduler"),
+                idempotency_key: &key,
+                payload: &payload,
+            },
+            now,
+        )?;
+        match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { .. } => {}
+            TurnStart::AlreadyRunning => return Ok(Some(report(&key, "in_progress", ""))),
+            TurnStart::AlreadyCompleted => {
+                return Ok(Some(report(
+                    &key,
+                    "duplicate",
+                    "already handled; the model was not called again",
+                )));
+            }
+            TurnStart::Exhausted { attempts } => {
+                return Ok(Some(report(
+                    &key,
+                    "abandoned",
+                    &format!("gave up after {attempts} attempts"),
+                )));
+            }
+        }
+        let m_ref = Arc::clone(&model);
+        match self.attempt(
+            req,
+            &model_name,
+            shared,
+            m_ref.as_ref(),
+            Some(model),
+            &key,
+            CancelToken::new(),
+            None,
+        ) {
+            Ok(r) => {
+                arc.complete_turn(&key)?;
+                let _ = shared.exporter.flush_if_due();
+                Ok(Some(r))
+            }
+            Err(e) => {
+                arc.fail_turn(&key, &e.to_string(), MAX_TURN_ATTEMPTS)?;
+                Err(e)
+            }
+        }
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {

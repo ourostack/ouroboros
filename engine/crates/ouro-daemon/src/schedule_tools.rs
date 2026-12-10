@@ -1,0 +1,534 @@
+//! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
+//! inspecting synced habits and daily budgets, cancelling scheduled tasks, and manually
+//! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
+//! `run_habit_now`).
+
+use ouro_arc::{
+    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask, day_from_ms,
+    extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
+    format_iso8601_utc, parse_iso8601_utc_ms,
+};
+use ouro_core::redact::SecretRedactor;
+use ouro_core::{
+    Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    random_hex,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, PoisonError};
+
+const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
+const MS_PER_MINUTE: u64 = 60_000;
+
+/// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HabitRunOutcome {
+    pub habit_id: String,
+    pub status: String,
+    pub steps: u32,
+    pub summary: String,
+    pub receipt: HabitReceipt,
+}
+
+/// Callback interface allowing `run_habit_now` to execute a live habit turn on the owning daemon
+/// without creating a strong `Arc` reference cycle.
+pub trait HabitRunner: Send + Sync {
+    fn run_habit_now(&self, habit_id: &str) -> std::result::Result<HabitRunOutcome, String>;
+}
+
+/// Thread-safe, `Clone` + `Default` slot holding an optional [`HabitRunner`].
+#[derive(Clone, Default)]
+pub struct HabitRunnerSlot(Arc<Mutex<Option<Arc<dyn HabitRunner>>>>);
+
+impl std::fmt::Debug for HabitRunnerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let attached = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("HabitRunnerSlot")
+            .field("attached", &attached)
+            .finish()
+    }
+}
+
+impl HabitRunnerSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, runner: Arc<dyn HabitRunner>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(runner);
+    }
+
+    pub fn get(&self) -> Option<Arc<dyn HabitRunner>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// `ToolExecutor` exposing `schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
+/// and `run_habit_now`.
+pub struct ScheduleTools {
+    store: Arc<ArcStore>,
+    clock: Arc<dyn Clock>,
+    redactor: Arc<SecretRedactor>,
+    on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    habit_paid_turns_per_day: Option<u32>,
+    habits_owner: Option<String>,
+    runner: HabitRunnerSlot,
+}
+
+fn trust_str(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Stranger => "stranger",
+        Trust::Acquaintance => "acquaintance",
+        Trust::Friend => "friend",
+        Trust::Family => "family",
+    }
+}
+
+impl ScheduleTools {
+    pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            store,
+            clock,
+            redactor: Arc::new(SecretRedactor::new()),
+            on_arc_write: None,
+            habit_paid_turns_per_day: None,
+            habits_owner: None,
+            runner: HabitRunnerSlot::new(),
+        }
+    }
+
+    pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    pub fn with_arc_write_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_arc_write = Some(hook);
+        self
+    }
+
+    pub fn with_habit_paid_turns_per_day(mut self, cap: Option<u32>) -> Self {
+        self.habit_paid_turns_per_day = cap;
+        self
+    }
+
+    pub fn with_habits_owner(mut self, owner: Option<String>) -> Self {
+        self.habits_owner = owner;
+        self
+    }
+
+    pub fn with_runner_slot(mut self, slot: HabitRunnerSlot) -> Self {
+        self.runner = slot;
+        self
+    }
+
+    pub fn with_runner(self, runner: Arc<dyn HabitRunner>) -> Self {
+        self.runner.set(runner);
+        self
+    }
+
+    fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`schedule_task` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let title = input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`title` (non-empty string) is required".to_string())?;
+        let prompt = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`prompt` (non-empty string) is required".to_string())?;
+
+        let run_at = input
+            .get("run_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let in_minutes_val = input
+            .get("in_minutes")
+            .or_else(|| input.get("delay_minutes"));
+        let every_minutes_val = input.get("every_minutes");
+        let cron_str = input
+            .get("cron")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let has_in_minutes = in_minutes_val.is_some_and(|v| !v.is_null());
+        let has_every_minutes = every_minutes_val.is_some_and(|v| !v.is_null());
+        let selectors = usize::from(run_at.is_some())
+            + usize::from(has_in_minutes)
+            + usize::from(has_every_minutes)
+            + usize::from(cron_str.is_some());
+        if selectors == 0 {
+            return Err(
+                "specify exactly one schedule timing parameter: `run_at` (ISO-8601 UTC), \
+                 `in_minutes`, `every_minutes`, or `cron` (5-field UTC)"
+                    .into(),
+            );
+        }
+        if selectors > 1 {
+            return Err(
+                "pass only one of `run_at`, `in_minutes`, `every_minutes`, or `cron`".into(),
+            );
+        }
+
+        let target_sense = input
+            .get("target_sense")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let target_conversation_id = input
+            .get("target_conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if target_sense.is_some() != target_conversation_id.is_some() {
+            return Err(
+                "`target_sense` and `target_conversation_id` must be provided together".into(),
+            );
+        }
+
+        let now_ms = self.clock.now_ms();
+        let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
+            let run_at_ms = parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?;
+            if run_at_ms < now_ms {
+                return Err(format!(
+                    "`run_at` ({}) is in the past; current UTC time is {}",
+                    format_iso8601_utc(run_at_ms),
+                    format_iso8601_utc(now_ms)
+                ));
+            }
+            (format_iso8601_utc(run_at_ms), run_at_ms, true)
+        } else if let Some(v) = in_minutes_val.filter(|v| !v.is_null()) {
+            let mins = v
+                .as_u64()
+                .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
+                .ok_or_else(|| {
+                    format!("`in_minutes` must be an integer between 1 and {MAX_MINUTES_SCHEDULE}")
+                })?;
+            let run_at_ms = now_ms
+                .checked_add(mins * MS_PER_MINUTE)
+                .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
+            (format_iso8601_utc(run_at_ms), run_at_ms, true)
+        } else if let Some(v) = every_minutes_val.filter(|v| !v.is_null()) {
+            let mins = v
+                .as_u64()
+                .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
+                .ok_or_else(|| {
+                    format!(
+                        "`every_minutes` must be an integer between 1 and {MAX_MINUTES_SCHEDULE}"
+                    )
+                })?;
+            let next_ms = now_ms
+                .checked_add(mins * MS_PER_MINUTE)
+                .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
+            (format!("{mins}m"), next_ms, false)
+        } else if let Some(cron_raw) = cron_str {
+            let expr = CronExpr::parse(cron_raw).map_err(|e| e.to_string())?;
+            let next_ms = expr.next_after(now_ms).ok_or_else(|| {
+                format!("cron expression `{cron_raw}` has no upcoming valid UTC date")
+            })?;
+            (cron_raw.to_string(), next_ms, false)
+        } else {
+            return Err("a schedule timing parameter is required".into());
+        };
+
+        let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
+        let task = ScheduledTask {
+            id: id.clone(),
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            schedule,
+            next_run_ms: Some(next_run_ms),
+            last_run_ms: None,
+            enabled: true,
+            one_shot,
+            target_sense,
+            target_conversation_id,
+            created_by_session: Some(ctx.session_id.clone()),
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(now_ms),
+            trust: Some(trust_str(ctx.trust).into()),
+        };
+
+        self.store
+            .create_scheduled_task(&task)
+            .map_err(|e| e.to_string())?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+
+        let payload = json!({
+            "scheduled": true,
+            "task": task,
+            "next_run_utc": format_iso8601_utc(next_run_ms),
+        });
+        let scrubbed = self.redactor.redact_value(&payload);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn list_scheduled_tasks(&self, input: &Value) -> Result<String, String> {
+        let include_completed = input
+            .get("include_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let now_ms = self.clock.now_ms();
+        let day_utc = day_from_ms(now_ms);
+        let paused = self.store.flag("paused").unwrap_or(false);
+        let used_today = self
+            .store
+            .count_paid_habit_turns_for_day(&day_utc)
+            .map_err(|e| e.to_string())?;
+        let remaining_today = self
+            .habit_paid_turns_per_day
+            .map(|cap| cap.saturating_sub(used_today));
+
+        let all_tasks = self
+            .store
+            .list_scheduled_tasks()
+            .map_err(|e| e.to_string())?;
+        let mut scheduled_tasks = Vec::new();
+        for task in all_tasks {
+            let is_active = task.enabled && matches!(task.status.as_str(), "active" | "running");
+            if !include_completed && !is_active {
+                continue;
+            }
+            let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
+            scheduled_tasks.push(json!({
+                "id": task.id,
+                "title": task.title,
+                "prompt": task.prompt,
+                "schedule": task.schedule,
+                "next_run_ms": task.next_run_ms,
+                "next_run_utc": task.next_run_ms.map(format_iso8601_utc),
+                "last_run_ms": task.last_run_ms,
+                "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
+                "enabled": task.enabled,
+                "one_shot": task.one_shot,
+                "status": task.status,
+                "target_sense": task.target_sense,
+                "target_conversation_id": task.target_conversation_id,
+                "created_by_session": task.created_by_session,
+                "last_receipt": last_receipt,
+            }));
+        }
+
+        let habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
+        let mut habits = Vec::new();
+        for rec in habit_records {
+            let title = rec
+                .body
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&rec.id)
+                .to_string();
+            let status = extract_habit_status(&rec.body).to_string();
+            let cadence = extract_habit_schedule_str(&rec.body);
+            let last_receipt = self.store.latest_habit_receipt(&rec.id).ok().flatten();
+            let fm_last = extract_habit_last_run_ms(&rec.body);
+            let effective_last = match (last_receipt.as_ref().map(|r| r.ran_at_ms), fm_last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let next_run_ms = if status.eq_ignore_ascii_case("active") {
+                cadence
+                    .as_deref()
+                    .and_then(|c| ScheduleExpr::parse(c).ok())
+                    .and_then(|expr| expr.habit_next_run_ms(effective_last, now_ms))
+            } else {
+                None
+            };
+            habits.push(json!({
+                "id": rec.id,
+                "title": title,
+                "status": status,
+                "cadence": cadence,
+                "last_run_ms": effective_last,
+                "last_run_utc": effective_last.map(format_iso8601_utc),
+                "next_run_ms": next_run_ms,
+                "next_run_utc": next_run_ms.map(format_iso8601_utc),
+                "last_receipt": last_receipt,
+            }));
+        }
+
+        let payload = json!({
+            "now_ms": now_ms,
+            "now_utc": format_iso8601_utc(now_ms),
+            "paused": paused,
+            "habits_owner": self.habits_owner,
+            "budget": {
+                "day_utc": day_utc,
+                "used_today": used_today,
+                "daily_cap": self.habit_paid_turns_per_day,
+                "remaining_today": remaining_today,
+                "unlimited": self.habit_paid_turns_per_day.is_none(),
+            },
+            "scheduled_tasks": scheduled_tasks,
+            "habits": habits,
+        });
+        let scrubbed = self.redactor.redact_value(&payload);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn cancel_scheduled_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`cancel_scheduled_task` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        let task = self
+            .store
+            .cancel_scheduled_task(id)
+            .map_err(|e| e.to_string())?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        let payload = json!({
+            "cancelled": true,
+            "task": task,
+        });
+        let scrubbed = self.redactor.redact_value(&payload);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn run_habit_now(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`run_habit_now` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        if ctx.session_id == format!("habit:{id}") || ctx.subagent_depth >= 2 {
+            return Err(format!(
+                "refusing recursive trigger of habit `{id}` from session `{}`",
+                ctx.session_id
+            ));
+        }
+        let runner = self
+            .runner
+            .get()
+            .ok_or_else(|| format!("no live model executor is attached to run habit `{id}`"))?;
+        let outcome = runner.run_habit_now(id)?;
+        let payload = json!({
+            "ran": true,
+            "habit_id": outcome.habit_id,
+            "status": outcome.status,
+            "steps": outcome.steps,
+            "summary": outcome.summary,
+            "receipt": outcome.receipt,
+        });
+        let scrubbed = self.redactor.redact_value(&payload);
+        Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+}
+
+impl ToolExecutor for ScheduleTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                "schedule_task",
+                "Schedule a durable one-shot reminder or recurring autonomous task in `state/ouro.db` that wakes the agent on the background scheduler. Accepts required `title` and `prompt`, exactly one timing selector (`run_at` ISO-8601 UTC timestamp, `in_minutes` delay, `every_minutes` interval, or 5-field UTC `cron`), plus optional `target_sense` and `target_conversation_id` so the woken turn can deliver updates proactively via `send_message`. Mutates `scheduled_tasks` in `ouro.db`, triggers background turns later, and requires Friend or Family trust. Use this for reminders and recurring follow-ups; use `list_scheduled_tasks` to inspect upcoming runs and `cancel_scheduled_task` to stop one.",
+                json!({
+                    "type": "object",
+                    "required": ["title", "prompt"],
+                    "properties": {
+                        "title": {"type": "string", "description": "Short human-readable title for the reminder or scheduled task."},
+                        "prompt": {"type": "string", "description": "Instructions or reminder context executed when the task wakes up."},
+                        "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`). Mutually exclusive with `in_minutes`, `every_minutes`, and `cron`."},
+                        "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time. Mutually exclusive with `run_at`, `every_minutes`, and `cron`."},
+                        "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Mutually exclusive with `run_at`, `in_minutes`, and `cron`."},
+                        "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Mutually exclusive with `run_at`, `in_minutes`, and `every_minutes`."},
+                        "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
+                        "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "list_scheduled_tasks",
+                "List all active and completed `scheduled_tasks` plus synced bundle `habits` from `state/ouro.db`, including each item's computed `next_run_ms`, latest execution receipt from `habit_receipts`, pause flag state, and today's remaining `habitPaidTurnsPerDay` budget. Accepts an optional `include_completed` boolean (default `true`) and returns a redacted JSON summary. Read-only with no side effects and available at all trust levels. Use this to inspect upcoming reminders, habit cadences, and recent background run outcomes instead of querying SQLite tables manually.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "include_completed": {"type": "boolean", "description": "Whether to include completed, cancelled, and interrupted tasks (default `true`)."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "cancel_scheduled_task",
+                "Cancel and disable a scheduled task in `state/ouro.db` by its `id` so the background scheduler will not fire it again. Accepts a required `id` string and returns the updated cancelled task record with `enabled: false` and `next_run_ms: null`. Mutates `scheduled_tasks` in `ouro.db` and requires Friend or Family trust. Use `list_scheduled_tasks` first to confirm the exact task `id`; this cancels scheduled tasks only and does not delete markdown habit files under `habits/`.",
+                json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Identifier of the scheduled task to cancel."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "run_habit_now",
+                "Manually trigger one synced bundle habit by its `id` right now without waiting for its next scheduled cadence tick. Accepts a required habit `id` (the stem of `habits/<id>.md`), runs one isolated turn on the `inner` lane (falling back to `outward` if unconfigured), records a durable receipt in `habit_receipts`, and returns the receipt plus execution summary. Executes a live model turn with tool access, writes `habit_receipts`, and requires Friend or Family trust. Use `list_scheduled_tasks` to inspect valid synced habit ids; use `schedule_task` to schedule a one-off or recurring task instead.",
+                json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Synced habit identifier (stem of `habits/<id>.md`, for example `morning-check`)."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let result = match call.name.as_str() {
+            "schedule_task" => self.schedule_task(&call.input, ctx),
+            "list_scheduled_tasks" => self.list_scheduled_tasks(&call.input),
+            "cancel_scheduled_task" => self.cancel_scheduled_task(&call.input, ctx),
+            "run_habit_now" => self.run_habit_now(&call.input, ctx),
+            other => Err(format!(
+                "unknown schedule tool `{other}` in session {}",
+                ctx.session_id
+            )),
+        };
+        match result {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(text) => ToolOutcome::error(text),
+        }
+    }
+}

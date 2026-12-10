@@ -1,0 +1,1601 @@
+//! Durable scheduling engine for habits and scheduled tasks in `ouro.db`.
+//!
+//! Pure-Rust UTC scheduling with zero additional external crates:
+//! - One-shot ISO-8601 UTC timestamps (`2026-12-10T17:00:00Z`, fractional seconds, offsets)
+//! - Simple intervals (`30m`, `2h`, `1d`, `1w`, `every 15m`, `hourly`, `daily`, `weekly`)
+//! - Standard 5-field UTC cron expressions (`min hour dom month dow`, Vixie dom/dow semantics)
+//! - Idempotent transactional due-claim semantics on `scheduled_tasks` (never double-fires on crash/restart)
+//! - Durable execution ledger in `habit_receipts` with UTC-day paid-turn counting.
+
+use crate::error::{ArcError, Result};
+use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
+use crate::util::{day_from_ms, validate_id};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const MS_PER_SECOND: u64 = 1_000;
+const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
+const MS_PER_HOUR: u64 = 60 * MS_PER_MINUTE;
+const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
+const MAX_CRON_SEARCH_YEARS: i32 = 9;
+
+/// Decomposed UTC date and time with day-of-week (`0` = Sunday .. `6` = Saturday).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtcDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub dow: u8,
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since Unix epoch (`1970-01-01` = 0) via Howard Hinnant's civil algorithm.
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since Unix epoch (`1970-01-01` = 0) into `(year, month, day)`.
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year as i32, month as u8, day as u8)
+}
+
+fn dow_from_days(days: i64) -> u8 {
+    // 1970-01-01 was Thursday (4).
+    (days + 4).rem_euclid(7) as u8
+}
+
+/// Converts an epoch-millisecond timestamp to [`UtcDateTime`].
+pub fn utc_from_ms(ms: u64) -> UtcDateTime {
+    let total_secs = ms / MS_PER_SECOND;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    UtcDateTime {
+        year,
+        month,
+        day,
+        hour: (secs_of_day / 3_600) as u8,
+        minute: ((secs_of_day % 3_600) / 60) as u8,
+        second: (secs_of_day % 60) as u8,
+        dow: dow_from_days(days),
+    }
+}
+
+/// Converts a validated UTC calendar tuple into epoch milliseconds.
+fn ms_from_utc(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    millis: u64,
+) -> Option<u64> {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 || millis >= 1_000 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    if secs < 0 {
+        return None;
+    }
+    (secs as u64).checked_mul(1_000)?.checked_add(millis)
+}
+
+/// Formats epoch milliseconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_iso8601_utc(ms: u64) -> String {
+    let dt = utc_from_ms(ms);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+/// Returns `00:00:00Z` of the UTC day containing `ms`.
+pub fn start_of_utc_day_ms(ms: u64) -> u64 {
+    (ms / MS_PER_DAY) * MS_PER_DAY
+}
+
+/// Returns `00:00:00Z` of the next UTC day after `ms`.
+pub fn next_utc_day_start_ms(ms: u64) -> u64 {
+    ((ms / MS_PER_DAY).saturating_add(1)).saturating_mul(MS_PER_DAY)
+}
+
+fn parse_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Parses an ISO-8601 / RFC-3339 timestamp with `Z` or `±HH:MM` offset into UTC epoch ms.
+///
+/// Accepts `YYYY-MM-DDTHH:MM:SSZ`, `YYYY-MM-DDTHH:MM:SS.sssZ`, `YYYY-MM-DDTHH:MMZ`, and
+/// explicit timezone offsets like `+00:00` or `-05:00`.
+pub fn parse_iso8601_utc_ms(raw: &str) -> Result<u64> {
+    let bad = |detail: &str| ArcError::Invalid {
+        what: "ISO-8601 timestamp",
+        detail: format!("`{raw}`: {detail}"),
+    };
+    let s = raw.trim();
+    if s.len() < 16 {
+        return Err(bad(
+            "expected RFC-3339 UTC format like 2026-12-10T17:00:00Z",
+        ));
+    }
+    let sep_pos = s
+        .find(['T', 't', ' '])
+        .ok_or_else(|| bad("missing T date/time separator"))?;
+    let date_part = &s[..sep_pos];
+    let rest = &s[sep_pos + 1..];
+
+    let mut date_it = date_part.split('-');
+    let year_str = date_it.next().ok_or_else(|| bad("missing year"))?;
+    let month_str = date_it.next().ok_or_else(|| bad("missing month"))?;
+    let day_str = date_it.next().ok_or_else(|| bad("missing day"))?;
+    if date_it.next().is_some() || year_str.len() != 4 || month_str.len() != 2 || day_str.len() != 2
+    {
+        return Err(bad("date must be YYYY-MM-DD"));
+    }
+    let year = parse_digits(year_str).ok_or_else(|| bad("invalid year"))? as i32;
+    let month = parse_digits(month_str).ok_or_else(|| bad("invalid month"))? as u8;
+    let day = parse_digits(day_str).ok_or_else(|| bad("invalid day"))? as u8;
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return Err(bad("invalid calendar date"));
+    }
+
+    // Split timezone suffix (`Z`/`z`, `+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`).
+    let (time_and_frac, offset_secs): (&str, i64) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0)
+    } else {
+        let tz_pos = rest
+            .rfind(['+', '-'])
+            .ok_or_else(|| bad("missing UTC timezone suffix (`Z` or `±HH:MM`)"))?;
+        let sign: i64 = if rest.as_bytes().get(tz_pos) == Some(&b'-') {
+            -1
+        } else {
+            1
+        };
+        let tz_digits = &rest[tz_pos + 1..];
+        let (tz_h, tz_m) = if let Some((h, m)) = tz_digits.split_once(':') {
+            if h.len() != 2 || m.len() != 2 {
+                return Err(bad("timezone offset must be ±HH:MM"));
+            }
+            (
+                parse_digits(h).ok_or_else(|| bad("invalid offset hour"))?,
+                parse_digits(m).ok_or_else(|| bad("invalid offset minute"))?,
+            )
+        } else if tz_digits.len() == 4 {
+            (
+                parse_digits(&tz_digits[..2]).ok_or_else(|| bad("invalid offset hour"))?,
+                parse_digits(&tz_digits[2..]).ok_or_else(|| bad("invalid offset minute"))?,
+            )
+        } else {
+            return Err(bad("timezone offset must be ±HH:MM"));
+        };
+        if tz_h > 23 || tz_m > 59 {
+            return Err(bad("timezone offset out of range"));
+        }
+        (
+            &rest[..tz_pos],
+            sign * (i64::from(tz_h) * 3_600 + i64::from(tz_m) * 60),
+        )
+    };
+
+    let (time_part, millis) = match time_and_frac.split_once('.') {
+        Some((t, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("invalid fractional seconds"));
+            }
+            let mut ms_str = String::with_capacity(3);
+            for ch in frac.chars().take(3) {
+                ms_str.push(ch);
+            }
+            while ms_str.len() < 3 {
+                ms_str.push('0');
+            }
+            let ms = ms_str
+                .parse::<u64>()
+                .map_err(|_| bad("invalid milliseconds"))?;
+            (t, ms)
+        }
+        None => (time_and_frac, 0),
+    };
+
+    let parts: Vec<&str> = time_part.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(bad("time must be HH:MM or HH:MM:SS"));
+    }
+    if parts.iter().any(|p| p.len() != 2) {
+        return Err(bad("time fields must be two digits"));
+    }
+    let hour = parse_digits(parts[0]).ok_or_else(|| bad("invalid hour"))? as u8;
+    let minute = parse_digits(parts[1]).ok_or_else(|| bad("invalid minute"))? as u8;
+    let second = if parts.len() == 3 {
+        parse_digits(parts[2]).ok_or_else(|| bad("invalid second"))? as u8
+    } else {
+        0
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(bad("time component out of range"));
+    }
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)
+        .and_then(|d| {
+            d.checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+        })
+        .ok_or_else(|| bad("timestamp overflow"))?;
+    let utc_secs = local_secs
+        .checked_sub(offset_secs)
+        .ok_or_else(|| bad("timestamp underflow"))?;
+    if utc_secs < 0 {
+        return Err(bad("timestamp precedes Unix epoch"));
+    }
+    (utc_secs as u64)
+        .checked_mul(1_000)
+        .and_then(|s| s.checked_add(millis))
+        .ok_or_else(|| bad("timestamp millisecond overflow"))
+}
+
+/// Parsed 5-field UTC cron expression (`min hour dom month dow`).
+///
+/// Uses standard Vixie cron semantics: when both `dom` and `dow` are restricted (neither is `*`),
+/// a calendar day matches if either `dom` OR `dow` matches. `dow` accepts `0`..=`7` (`0` and `7`
+/// both mean Sunday) as well as `SUN`..`SAT`, and `month` accepts `1`..=`12` or `JAN`..`DEC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronExpr {
+    raw: String,
+    minutes: u64,
+    hours: u32,
+    dom: u32,
+    dom_wildcard: bool,
+    months: u16,
+    dow: u8,
+    dow_wildcard: bool,
+}
+
+fn month_name(tok: &str) -> Option<u8> {
+    match tok.to_ascii_uppercase().as_str() {
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
+    }
+}
+
+fn dow_name(tok: &str) -> Option<u8> {
+    match tok.to_ascii_uppercase().as_str() {
+        "SUN" => Some(0),
+        "MON" => Some(1),
+        "TUE" => Some(2),
+        "WED" => Some(3),
+        "THU" => Some(4),
+        "FRI" => Some(5),
+        "SAT" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_cron_atom(
+    tok: &str,
+    min: u8,
+    max: u8,
+    allow_seven_as_zero: bool,
+    name_fn: Option<fn(&str) -> Option<u8>>,
+) -> std::result::Result<u8, String> {
+    let v = if let Some(f) = name_fn
+        && let Some(named) = f(tok)
+    {
+        named
+    } else {
+        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid token `{tok}`"));
+        }
+        tok.parse::<u8>()
+            .map_err(|_| format!("value `{tok}` out of range"))?
+    };
+    let upper = if allow_seven_as_zero { 7 } else { max };
+    if v < min || v > upper {
+        return Err(format!("value `{tok}` must be within {min}..={upper}"));
+    }
+    Ok(v)
+}
+
+fn parse_cron_field(
+    field: &str,
+    min: u8,
+    max: u8,
+    allow_seven_as_zero: bool,
+    name_fn: Option<fn(&str) -> Option<u8>>,
+) -> std::result::Result<(u64, bool), String> {
+    if field.is_empty() {
+        return Err("empty field".into());
+    }
+    let is_wildcard = field == "*";
+    let mut mask = 0u64;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return Err("empty list item".into());
+        }
+        let (base, step) = match part.split_once('/') {
+            Some((b, s)) => {
+                if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("invalid step `{s}`"));
+                }
+                let step_v = s
+                    .parse::<u8>()
+                    .map_err(|_| format!("step `{s}` out of range"))?;
+                if step_v == 0 {
+                    return Err("step must be >= 1".into());
+                }
+                (b, step_v)
+            }
+            None => (part, 1u8),
+        };
+        let (start, end) = if base == "*" {
+            (min, max)
+        } else if let Some((a, b)) = base.split_once('-') {
+            let start = parse_cron_atom(a, min, max, allow_seven_as_zero, name_fn)?;
+            let end = parse_cron_atom(b, min, max, allow_seven_as_zero, name_fn)?;
+            if start > end {
+                return Err(format!("range start `{a}` exceeds end `{b}`"));
+            }
+            (start, end)
+        } else {
+            let single = parse_cron_atom(base, min, max, allow_seven_as_zero, name_fn)?;
+            if part.contains('/') {
+                let effective_start = if allow_seven_as_zero && single == 7 {
+                    0
+                } else {
+                    single
+                };
+                (effective_start, max)
+            } else {
+                (single, single)
+            }
+        };
+        let mut cur = start;
+        while cur <= end {
+            let bit = if allow_seven_as_zero && cur == 7 {
+                0
+            } else {
+                cur
+            };
+            mask |= 1u64 << bit;
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if mask == 0 {
+        return Err("field matched no values".into());
+    }
+    Ok((mask, is_wildcard))
+}
+
+impl CronExpr {
+    /// Parses a 5-field UTC cron expression (`min hour dom month dow`) or standard `@` macro.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let expanded = match trimmed.to_ascii_lowercase().as_str() {
+            "@hourly" => "0 * * * *",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@weekly" => "0 0 * * 0",
+            "@monthly" => "0 0 1 * *",
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            _ => trimmed,
+        };
+        let fields: Vec<&str> = expanded.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(ArcError::Invalid {
+                what: "cron expression",
+                detail: format!(
+                    "`{raw}`: expected 5 UTC fields (`min hour dom month dow`), got {}",
+                    fields.len()
+                ),
+            });
+        }
+        let map_err = |label: &str, detail: String| ArcError::Invalid {
+            what: "cron expression",
+            detail: format!("`{raw}` ({label}): {detail}"),
+        };
+        let (minutes, _) =
+            parse_cron_field(fields[0], 0, 59, false, None).map_err(|e| map_err("minute", e))?;
+        let (hours, _) =
+            parse_cron_field(fields[1], 0, 23, false, None).map_err(|e| map_err("hour", e))?;
+        let (dom, dom_wildcard) =
+            parse_cron_field(fields[2], 1, 31, false, None).map_err(|e| map_err("dom", e))?;
+        let (months, _) = parse_cron_field(fields[3], 1, 12, false, Some(month_name))
+            .map_err(|e| map_err("month", e))?;
+        let (dow, dow_wildcard) = parse_cron_field(fields[4], 0, 6, true, Some(dow_name))
+            .map_err(|e| map_err("dow", e))?;
+
+        Ok(Self {
+            raw: trimmed.to_string(),
+            minutes,
+            hours: hours as u32,
+            dom: dom as u32,
+            dom_wildcard,
+            months: months as u16,
+            dow: dow as u8,
+            dow_wildcard,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    fn matches_month(&self, month: u8) -> bool {
+        (self.months & (1u16 << month)) != 0
+    }
+
+    fn matches_day(&self, day: u8, dow: u8) -> bool {
+        let dom_hit = (self.dom & (1u32 << day)) != 0;
+        let dow_hit = (self.dow & (1u8 << dow)) != 0;
+        if !self.dom_wildcard && !self.dow_wildcard {
+            dom_hit || dow_hit
+        } else {
+            dom_hit && dow_hit
+        }
+    }
+
+    fn next_hour_from(&self, start_hour: u8) -> Option<u8> {
+        (start_hour..=23).find(|h| (self.hours & (1u32 << h)) != 0)
+    }
+
+    fn next_minute_from(&self, start_min: u8) -> Option<u8> {
+        (start_min..=59).find(|m| (self.minutes & (1u64 << m)) != 0)
+    }
+
+    /// Returns `true` when `dt` (ignoring seconds) matches this UTC cron expression.
+    pub fn matches(&self, dt: UtcDateTime) -> bool {
+        self.matches_month(dt.month)
+            && self.matches_day(dt.day, dt.dow)
+            && (self.hours & (1u32 << dt.hour)) != 0
+            && (self.minutes & (1u64 << dt.minute)) != 0
+    }
+
+    /// Computes the earliest UTC millisecond strictly after `after_ms` matching this expression.
+    /// Returns `None` for impossible dates (e.g., February 31).
+    pub fn next_after(&self, after_ms: u64) -> Option<u64> {
+        let start_min_ms = (after_ms / MS_PER_MINUTE)
+            .checked_add(1)?
+            .checked_mul(MS_PER_MINUTE)?;
+        let start = utc_from_ms(start_min_ms);
+        let max_year = start.year.saturating_add(MAX_CRON_SEARCH_YEARS);
+
+        let mut year = start.year;
+        let mut month = start.month;
+        let mut day = start.day;
+        let mut hour = start.hour;
+        let mut minute = start.minute;
+
+        while year <= max_year {
+            if !self.matches_month(month) {
+                month += 1;
+                if month > 12 {
+                    month = 1;
+                    year += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+
+            let dim = days_in_month(year, month);
+            if day > dim {
+                month += 1;
+                if month > 12 {
+                    month = 1;
+                    year += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+
+            let dow = dow_from_days(days_from_civil(year, month, day));
+            if !self.matches_day(day, dow) {
+                day += 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+
+            match self.next_hour_from(hour) {
+                Some(h) if h == hour => {}
+                Some(h) => {
+                    hour = h;
+                    minute = 0;
+                }
+                None => {
+                    day += 1;
+                    hour = 0;
+                    minute = 0;
+                    continue;
+                }
+            }
+
+            match self.next_minute_from(minute) {
+                Some(m) => {
+                    return ms_from_utc(year, month, day, hour, m, 0, 0);
+                }
+                None => {
+                    if hour == 23 {
+                        day += 1;
+                        hour = 0;
+                    } else {
+                        hour += 1;
+                    }
+                    minute = 0;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Parses interval shorthands used in `habits/*.md` frontmatter and scheduling tools into ms.
+///
+/// Accepts `"30m"`, `"2h"`, `"1d"`, `"1w"`, `"90s"`, `"every 30m"`, `"every:15m"`,
+/// `"every_minutes:30"`, `"hourly"`, `"daily"`, `"weekly"`.
+pub fn parse_interval_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "hourly" | "every_hour" | "every hour" => return Some(MS_PER_HOUR),
+        "daily" | "every_day" | "every day" => return Some(MS_PER_DAY),
+        "weekly" | "every_week" | "every week" => return Some(7 * MS_PER_DAY),
+        _ => {}
+    }
+
+    if let Some(rest) = lower
+        .strip_prefix("every_minutes:")
+        .or_else(|| lower.strip_prefix("every_minutes="))
+    {
+        let mins = rest.trim().parse::<u64>().ok()?;
+        return if mins > 0 {
+            mins.checked_mul(MS_PER_MINUTE)
+        } else {
+            None
+        };
+    }
+
+    let body = lower
+        .strip_prefix("every:")
+        .or_else(|| lower.strip_prefix("every "))
+        .unwrap_or(&lower)
+        .trim();
+    if body.len() < 2 {
+        return None;
+    }
+    let unit = body.as_bytes()[body.len() - 1];
+    let num_str = body[..body.len() - 1].trim();
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = num_str.parse::<u64>().ok()?;
+    if count == 0 {
+        return None;
+    }
+    let factor = match unit {
+        b's' => MS_PER_SECOND,
+        b'm' => MS_PER_MINUTE,
+        b'h' => MS_PER_HOUR,
+        b'd' => MS_PER_DAY,
+        b'w' => 7 * MS_PER_DAY,
+        _ => return None,
+    };
+    count.checked_mul(factor)
+}
+
+/// Parsed schedule specification shared across `habits` and `scheduled_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleExpr {
+    Once { run_at_ms: u64, raw: String },
+    Interval { interval_ms: u64, raw: String },
+    Cron(CronExpr),
+}
+
+impl ScheduleExpr {
+    /// Parses a schedule string: ISO-8601 UTC timestamp, interval shorthand, or 5-field UTC cron.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ArcError::Invalid {
+                what: "schedule",
+                detail: "schedule expression must not be empty".into(),
+            });
+        }
+        if let Some(ms) = parse_interval_ms(trimmed) {
+            return Ok(Self::Interval {
+                interval_ms: ms,
+                raw: trimmed.to_string(),
+            });
+        }
+        if let Some(ts) = trimmed.strip_prefix("at:") {
+            let run_at_ms = parse_iso8601_utc_ms(ts.trim())?;
+            return Ok(Self::Once {
+                run_at_ms,
+                raw: format_iso8601_utc(run_at_ms),
+            });
+        }
+        if let Ok(run_at_ms) = parse_iso8601_utc_ms(trimmed) {
+            return Ok(Self::Once {
+                run_at_ms,
+                raw: format_iso8601_utc(run_at_ms),
+            });
+        }
+        if trimmed.starts_with('@') || trimmed.split_whitespace().count() == 5 {
+            return Ok(Self::Cron(CronExpr::parse(trimmed)?));
+        }
+        Err(ArcError::Invalid {
+            what: "schedule",
+            detail: format!(
+                "`{raw}`: expected ISO-8601 UTC timestamp, interval (e.g. `30m`, `2h`, `1d`, `daily`), or 5-field UTC cron (`min hour dom month dow`)"
+            ),
+        })
+    }
+
+    pub fn is_one_shot(&self) -> bool {
+        matches!(self, Self::Once { .. })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Once { raw, .. } | Self::Interval { raw, .. } => raw,
+            Self::Cron(c) => c.as_str(),
+        }
+    }
+
+    /// Computes the next run time strictly after `after_ms`.
+    pub fn next_run_after(&self, after_ms: u64) -> Option<u64> {
+        match self {
+            Self::Once { run_at_ms, .. } => (*run_at_ms > after_ms).then_some(*run_at_ms),
+            Self::Interval { interval_ms, .. } => after_ms.checked_add(*interval_ms),
+            Self::Cron(cron) => cron.next_after(after_ms),
+        }
+    }
+
+    /// Computes the next run timestamp for a habit given its optional `last_run_ms` and `now_ms`.
+    ///
+    /// - When `last_run_ms` is known, returns `next_run_after(last_run_ms)` (if `<= now_ms`, the
+    ///   habit is due immediately).
+    /// - When `last_run_ms` is `None`:
+    ///   - Intervals are immediately due (`Some(now_ms)`).
+    ///   - Cron expressions check if today's UTC occurrence has already occurred (and if so,
+    ///     return that occurrence so it fires once); otherwise return the next future occurrence.
+    ///   - One-shot timestamps return `Some(run_at_ms)`.
+    pub fn habit_next_run_ms(&self, last_run_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+        if let Some(last) = last_run_ms {
+            return self.next_run_after(last);
+        }
+        match self {
+            Self::Once { run_at_ms, .. } => Some(*run_at_ms),
+            Self::Interval { .. } => Some(now_ms),
+            Self::Cron(cron) => {
+                let day_start = start_of_utc_day_ms(now_ms);
+                let today_utc = day_from_ms(now_ms);
+                let probe_before = day_start.saturating_sub(1);
+                if let Some(first_today) = cron.next_after(probe_before)
+                    && day_from_ms(first_today) == today_utc
+                    && first_today <= now_ms
+                {
+                    return Some(first_today);
+                }
+                cron.next_after(now_ms)
+            }
+        }
+    }
+}
+
+/// Extracts the schedule string from a synced habit JSON body, checking `cadence`, `schedule`,
+/// and `interval` at both top-level and inside `frontmatter`.
+pub fn extract_habit_schedule_str(body: &Value) -> Option<String> {
+    let pick = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    for key in ["cadence", "schedule", "interval"] {
+        if let Some(v) = pick(body, key) {
+            return Some(v);
+        }
+    }
+    if let Some(fm) = body.get("frontmatter") {
+        for key in ["cadence", "schedule", "interval"] {
+            if let Some(v) = pick(fm, key) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the effective habit status (`"active"` when omitted).
+pub fn extract_habit_status(body: &Value) -> &str {
+    body.get("status")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("frontmatter")
+                .and_then(|fm| fm.get("status"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("active")
+}
+
+/// Extracts `lastRun` / `last_run` from a synced habit body as UTC epoch milliseconds.
+pub fn extract_habit_last_run_ms(body: &Value) -> Option<u64> {
+    for key in ["lastRun", "last_run"] {
+        if let Some(v) = body.get(key) {
+            if let Some(ms) = v.as_u64() {
+                return Some(ms);
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(ms) = parse_iso8601_utc_ms(s)
+            {
+                return Some(ms);
+            }
+        }
+    }
+    if let Some(fm) = body.get("frontmatter") {
+        for key in ["lastRun", "last_run"] {
+            if let Some(s) = fm.get(key).and_then(Value::as_str)
+                && let Ok(ms) = parse_iso8601_utc_ms(s)
+            {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+/// Persistent scheduled task stored in `ouro.db`'s `scheduled_tasks` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub schedule: String,
+    pub next_run_ms: Option<u64>,
+    pub last_run_ms: Option<u64>,
+    pub enabled: bool,
+    pub one_shot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sense: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session: Option<String>,
+    /// `"active"`, `"running"`, `"completed"`, `"cancelled"`, `"failed"`, or `"interrupted"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+}
+
+/// A scheduled task atomically claimed for execution, including its pre-claim `next_run_ms` so
+/// a busy-session retry can cleanly release the claim without losing the occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedScheduledTask {
+    pub task: ScheduledTask,
+    pub previous_next_run_ms: Option<u64>,
+    pub previous_last_run_ms: Option<u64>,
+    pub claim_token: String,
+}
+
+fn default_receipt_kind() -> String {
+    "habit".to_string()
+}
+
+/// Durable execution receipt stored in `ouro.db`'s `habit_receipts` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HabitReceipt {
+    pub id: String,
+    pub habit_id: String,
+    #[serde(default = "default_receipt_kind")]
+    pub kind: String,
+    pub ran_at_ms: u64,
+    #[serde(default)]
+    pub day_utc: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub paid_turn: bool,
+}
+
+impl HabitReceipt {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: impl Into<String>,
+        habit_id: impl Into<String>,
+        kind: impl Into<String>,
+        ran_at_ms: u64,
+        outcome: impl Into<String>,
+        steps: u32,
+        summary: impl Into<String>,
+        paid_turn: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            habit_id: habit_id.into(),
+            kind: kind.into(),
+            ran_at_ms,
+            day_utc: day_from_ms(ran_at_ms),
+            outcome: outcome.into(),
+            steps,
+            summary: summary.into(),
+            paid_turn,
+        }
+    }
+}
+
+fn parse_task_record(rec: Record) -> Option<(ScheduledTask, u64)> {
+    serde_json::from_value::<ScheduledTask>(rec.body)
+        .ok()
+        .map(|task| (task, rec.generation))
+}
+
+fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
+    let mut receipt = serde_json::from_value::<HabitReceipt>(rec.body).ok()?;
+    if receipt.id.is_empty() {
+        receipt.id = rec.id;
+    }
+    if receipt.day_utc.is_empty() {
+        receipt.day_utc = day_from_ms(receipt.ran_at_ms);
+    }
+    Some(receipt)
+}
+
+impl ArcStore {
+    /// Creates a new [`ScheduledTask`] record in `scheduled_tasks` at generation 1.
+    pub fn create_scheduled_task(&self, task: &ScheduledTask) -> Result<u64> {
+        validate_id("scheduled task id", &task.id)?;
+        let body = serde_json::to_value(task)?;
+        self.put_record(KIND_SCHEDULED_TASKS, &task.id, &body)
+    }
+
+    /// Reads one [`ScheduledTask`] by id.
+    pub fn get_scheduled_task(&self, id: &str) -> Result<Option<Record<ScheduledTask>>> {
+        let Some(rec) = self.get_record(KIND_SCHEDULED_TASKS, id)? else {
+            return Ok(None);
+        };
+        let task: ScheduledTask =
+            serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                table: KIND_SCHEDULED_TASKS.into(),
+                id: id.into(),
+                detail: e.to_string(),
+            })?;
+        Ok(Some(Record {
+            id: rec.id,
+            generation: rec.generation,
+            body: task,
+        }))
+    }
+
+    /// Lists all scheduled tasks ordered by `next_run_ms` (nulls last) then `id`.
+    pub fn list_scheduled_tasks(&self) -> Result<Vec<ScheduledTask>> {
+        let mut tasks: Vec<ScheduledTask> = self
+            .list(KIND_SCHEDULED_TASKS)?
+            .into_iter()
+            .filter_map(|r| parse_task_record(r).map(|(t, _)| t))
+            .collect();
+        tasks.sort_by(|a, b| match (a.next_run_ms, b.next_run_ms) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.id.cmp(&b.id)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        });
+        Ok(tasks)
+    }
+
+    /// Cancels and disables a scheduled task by id atomically.
+    pub fn cancel_scheduled_task(&self, id: &str) -> Result<ScheduledTask> {
+        self.transaction(|tx| {
+            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+                return Err(ArcError::NotFound {
+                    kind: KIND_SCHEDULED_TASKS.into(),
+                    id: id.into(),
+                });
+            };
+            let mut task: ScheduledTask =
+                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                    table: KIND_SCHEDULED_TASKS.into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })?;
+            task.enabled = false;
+            task.status = "cancelled".into();
+            task.next_run_ms = None;
+            task.claim_token = None;
+            task.claimed_at_ms = None;
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                id,
+                rec.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(task)
+        })
+    }
+
+    /// Atomically claims the earliest due active scheduled task inside an `IMMEDIATE` transaction.
+    ///
+    /// Double-fire prevention:
+    /// - One-shot tasks are immediately marked `status = "running"`, `enabled = false`,
+    ///   `next_run_ms = None`, so even a crash before completion can never fire them again.
+    /// - Recurring tasks immediately advance `next_run_ms = schedule.next_run_after(now_ms)` and
+    ///   set `status = "running"`, so crash recovery never replays the crashed occurrence.
+    pub fn claim_due_scheduled_task(
+        &self,
+        now_ms: u64,
+        claim_token: &str,
+        one_shot_only: bool,
+        skip_ids: &[String],
+    ) -> Result<Option<ClaimedScheduledTask>> {
+        self.transaction(|tx| {
+            let mut candidates: Vec<(ScheduledTask, u64)> = tx
+                .list_records(KIND_SCHEDULED_TASKS)?
+                .into_iter()
+                .filter_map(parse_task_record)
+                .filter(|(t, _)| {
+                    t.enabled
+                        && t.status == "active"
+                        && (!one_shot_only || t.one_shot)
+                        && !skip_ids.iter().any(|s| s == &t.id)
+                        && t.next_run_ms.is_some_and(|next| next <= now_ms)
+                })
+                .collect();
+            candidates.sort_by(|(a, _), (b, _)| {
+                a.next_run_ms
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.next_run_ms.unwrap_or(u64::MAX))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let Some((mut task, generation)) = candidates.into_iter().next() else {
+                return Ok(None);
+            };
+            let previous_next_run_ms = task.next_run_ms;
+            let previous_last_run_ms = task.last_run_ms;
+
+            task.status = "running".into();
+            task.last_run_ms = Some(now_ms);
+            task.claim_token = Some(claim_token.to_string());
+            task.claimed_at_ms = Some(now_ms);
+            if task.one_shot {
+                task.enabled = false;
+                task.next_run_ms = None;
+            } else {
+                let next = ScheduleExpr::parse(&task.schedule)
+                    .ok()
+                    .and_then(|expr| expr.next_run_after(now_ms));
+                task.next_run_ms = next;
+                if next.is_none() {
+                    task.enabled = false;
+                }
+            }
+
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                &task.id,
+                generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(Some(ClaimedScheduledTask {
+                task,
+                previous_next_run_ms,
+                previous_last_run_ms,
+                claim_token: claim_token.to_string(),
+            }))
+        })
+    }
+
+    /// Releases a claim without running (used when a target interactive session is busy so the
+    /// task remains eligible on the next scheduler tick).
+    pub fn release_scheduled_task_claim(&self, claimed: &ClaimedScheduledTask) -> Result<bool> {
+        self.transaction(|tx| {
+            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, &claimed.task.id)? else {
+                return Ok(false);
+            };
+            let mut task: ScheduledTask =
+                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                    table: KIND_SCHEDULED_TASKS.into(),
+                    id: claimed.task.id.clone(),
+                    detail: e.to_string(),
+                })?;
+            if task.status != "running"
+                || task.claim_token.as_deref() != Some(claimed.claim_token.as_str())
+            {
+                return Ok(false);
+            }
+            task.status = "active".into();
+            task.enabled = true;
+            task.next_run_ms = claimed.previous_next_run_ms;
+            task.last_run_ms = claimed.previous_last_run_ms;
+            task.claim_token = None;
+            task.claimed_at_ms = None;
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                &task.id,
+                rec.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Finalizes a claimed scheduled task after execution completes.
+    pub fn complete_scheduled_task(
+        &self,
+        id: &str,
+        claim_token: &str,
+        outcome: &str,
+    ) -> Result<Option<ScheduledTask>> {
+        self.transaction(|tx| {
+            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+                return Ok(None);
+            };
+            let mut task: ScheduledTask =
+                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                    table: KIND_SCHEDULED_TASKS.into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })?;
+            // If cancelled externally while running, respect cancellation.
+            if task.status == "cancelled" {
+                return Ok(Some(task));
+            }
+            if task.claim_token.as_deref() != Some(claim_token) {
+                return Ok(Some(task));
+            }
+            task.claim_token = None;
+            task.claimed_at_ms = None;
+            if task.one_shot {
+                task.enabled = false;
+                task.next_run_ms = None;
+                task.status = if matches!(outcome, "completed" | "completed_truncated") {
+                    "completed".into()
+                } else {
+                    "failed".into()
+                };
+            } else if task.next_run_ms.is_some() {
+                task.enabled = true;
+                task.status = "active".into();
+            } else {
+                task.enabled = false;
+                task.status = "completed".into();
+            }
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                id,
+                rec.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(Some(task))
+        })
+    }
+
+    /// Defers an active recurring scheduled task until at least `until_ms` (e.g. next UTC day
+    /// when `habitPaidTurnsPerDay` is reached).
+    pub fn defer_scheduled_task(&self, id: &str, until_ms: u64) -> Result<Option<ScheduledTask>> {
+        self.transaction(|tx| {
+            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+                return Ok(None);
+            };
+            let mut task: ScheduledTask =
+                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                    table: KIND_SCHEDULED_TASKS.into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })?;
+            if !task.enabled || task.status != "active" || task.one_shot {
+                return Ok(Some(task));
+            }
+            let new_next = task.next_run_ms.map_or(until_ms, |cur| cur.max(until_ms));
+            task.next_run_ms = Some(new_next);
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                id,
+                rec.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(Some(task))
+        })
+    }
+
+    /// Reconciles tasks left in `"running"` state by a previous crashed daemon process.
+    ///
+    /// One-shot tasks become `"interrupted"` and stay disabled (never double-firing); recurring
+    /// tasks return to `"active"` with the already-advanced `next_run_ms`.
+    pub fn reconcile_interrupted_scheduled_tasks(&self) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let mut reconciled = Vec::new();
+            for rec in tx.list_records(KIND_SCHEDULED_TASKS)? {
+                let Some((mut task, generation)) = parse_task_record(rec) else {
+                    continue;
+                };
+                if task.status != "running" {
+                    continue;
+                }
+                task.claim_token = None;
+                task.claimed_at_ms = None;
+                if task.one_shot {
+                    task.enabled = false;
+                    task.next_run_ms = None;
+                    task.status = "interrupted".into();
+                } else if task.next_run_ms.is_some() {
+                    task.enabled = true;
+                    task.status = "active".into();
+                } else {
+                    task.enabled = false;
+                    task.status = "interrupted".into();
+                }
+                tx.cas_update(
+                    KIND_SCHEDULED_TASKS,
+                    &task.id,
+                    generation,
+                    &serde_json::to_value(&task)?,
+                )?;
+                reconciled.push(task.id);
+            }
+            Ok(reconciled)
+        })
+    }
+
+    /// Persists one durable execution receipt in `habit_receipts`.
+    pub fn record_habit_receipt(&self, receipt: &HabitReceipt) -> Result<u64> {
+        validate_id("habit receipt id", &receipt.id)?;
+        let mut stored = receipt.clone();
+        if stored.day_utc.is_empty() {
+            stored.day_utc = day_from_ms(stored.ran_at_ms);
+        }
+        let body = serde_json::to_value(&stored)?;
+        self.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
+    }
+
+    /// Lists durable execution receipts from `habit_receipts`, newest first.
+    pub fn list_habit_receipts(&self, habit_id: Option<&str>) -> Result<Vec<HabitReceipt>> {
+        let mut receipts: Vec<HabitReceipt> = self
+            .list(KIND_HABIT_RECEIPTS)?
+            .into_iter()
+            .filter_map(parse_receipt_record)
+            .filter(|r| habit_id.is_none_or(|id| r.habit_id == id))
+            .collect();
+        receipts.sort_by(|a, b| b.ran_at_ms.cmp(&a.ran_at_ms).then_with(|| b.id.cmp(&a.id)));
+        Ok(receipts)
+    }
+
+    /// Returns the most recent execution receipt for `habit_id`, if any.
+    pub fn latest_habit_receipt(&self, habit_id: &str) -> Result<Option<HabitReceipt>> {
+        Ok(self.list_habit_receipts(Some(habit_id))?.into_iter().next())
+    }
+
+    /// Counts paid habit/scheduled turns recorded on the given UTC day (`YYYY-MM-DD`).
+    pub fn count_paid_habit_turns_for_day(&self, day_utc: &str) -> Result<u32> {
+        let count = self
+            .list(KIND_HABIT_RECEIPTS)?
+            .into_iter()
+            .filter_map(parse_receipt_record)
+            .filter(|r| {
+                r.paid_turn && (r.day_utc == day_utc || day_from_ms(r.ran_at_ms) == day_utc)
+            })
+            .count();
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn iso8601_utc_parse_and_format_roundtrip_and_offsets() {
+        let ms = parse_iso8601_utc_ms("2026-12-10T17:00:00Z").unwrap();
+        assert_eq!(format_iso8601_utc(ms), "2026-12-10T17:00:00Z");
+        let dt = utc_from_ms(ms);
+        assert_eq!(
+            (
+                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.dow
+            ),
+            (2026, 12, 10, 17, 0, 0, 4) // Thursday
+        );
+
+        // Fractional seconds and non-UTC offsets normalize cleanly to UTC.
+        let with_ms = parse_iso8601_utc_ms("2026-12-10T17:00:00.250Z").unwrap();
+        assert_eq!(with_ms, ms + 250);
+        let with_offset = parse_iso8601_utc_ms("2026-12-10T12:00:00-05:00").unwrap();
+        assert_eq!(with_offset, ms);
+        let no_secs = parse_iso8601_utc_ms("2026-12-10T17:00Z").unwrap();
+        assert_eq!(no_secs, ms);
+
+        // Leap day valid in 2028, invalid in 2026.
+        assert!(parse_iso8601_utc_ms("2028-02-29T00:00:00Z").is_ok());
+        assert!(parse_iso8601_utc_ms("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_iso8601_utc_ms("2026-13-01T00:00:00Z").is_err());
+        assert!(parse_iso8601_utc_ms("2026-12-10T25:00:00Z").is_err());
+        assert!(parse_iso8601_utc_ms("2026-12-10T17:00:00").is_err());
+        assert!(parse_iso8601_utc_ms("1969-12-31T23:59:59Z").is_err());
+    }
+
+    #[test]
+    fn interval_parser_handles_habit_frontmatter_and_shorthands() {
+        assert_eq!(parse_interval_ms("30m"), Some(30 * MS_PER_MINUTE));
+        assert_eq!(parse_interval_ms("2h"), Some(2 * MS_PER_HOUR));
+        assert_eq!(parse_interval_ms("1d"), Some(MS_PER_DAY));
+        assert_eq!(parse_interval_ms("1w"), Some(7 * MS_PER_DAY));
+        assert_eq!(parse_interval_ms("every 15m"), Some(15 * MS_PER_MINUTE));
+        assert_eq!(parse_interval_ms("every:45m"), Some(45 * MS_PER_MINUTE));
+        assert_eq!(
+            parse_interval_ms("every_minutes:10"),
+            Some(10 * MS_PER_MINUTE)
+        );
+        assert_eq!(parse_interval_ms("hourly"), Some(MS_PER_HOUR));
+        assert_eq!(parse_interval_ms("daily"), Some(MS_PER_DAY));
+        assert_eq!(parse_interval_ms("weekly"), Some(7 * MS_PER_DAY));
+        assert_eq!(parse_interval_ms("0m"), None);
+        assert_eq!(parse_interval_ms("-5m"), None);
+        assert_eq!(parse_interval_ms("not-a-cadence"), None);
+    }
+
+    #[test]
+    fn cron_evaluator_handles_steps_ranges_lists_names_weekdays_and_leap_years() {
+        // Every 15 minutes.
+        let c = CronExpr::parse("*/15 * * * *").unwrap();
+        let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(c.next_after(t0).unwrap()),
+            "2026-12-10T10:15:00Z"
+        );
+        // Sub-minute timestamp at 10:14:59 advances to 10:15:00.
+        let t1 = parse_iso8601_utc_ms("2026-12-10T10:14:59Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(c.next_after(t1).unwrap()),
+            "2026-12-10T10:15:00Z"
+        );
+
+        // Weekdays at 09:30 UTC (2026-12-11 is Friday -> next is Monday 2026-12-14).
+        let weekdays = CronExpr::parse("30 9 * * MON-FRI").unwrap();
+        let fri_after = parse_iso8601_utc_ms("2026-12-11T09:30:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(weekdays.next_after(fri_after).unwrap()),
+            "2026-12-14T09:30:00Z"
+        );
+
+        // Sunday as both 0 and 7 (2026-12-13 is Sunday).
+        let sun7 = CronExpr::parse("0 8 * * 7").unwrap();
+        let sun0 = CronExpr::parse("0 8 * * 0").unwrap();
+        let sat = parse_iso8601_utc_ms("2026-12-12T12:00:00Z").unwrap();
+        assert_eq!(sun7.next_after(sat), sun0.next_after(sat));
+        assert_eq!(
+            format_iso8601_utc(sun7.next_after(sat).unwrap()),
+            "2026-12-13T08:00:00Z"
+        );
+
+        // Vixie cron OR semantics when BOTH dom and dow are restricted:
+        // "0 9 15 * 1" matches EITHER the 15th OR any Monday!
+        // Starting Thursday 2026-12-10T10:00:00Z -> next Monday is Dec 14, then Dec 15 (Tuesday)!
+        let vixie = CronExpr::parse("0 9 15 * 1").unwrap();
+        let thu = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+        let first = vixie.next_after(thu).unwrap();
+        assert_eq!(format_iso8601_utc(first), "2026-12-14T09:00:00Z");
+        let second = vixie.next_after(first).unwrap();
+        assert_eq!(format_iso8601_utc(second), "2026-12-15T09:00:00Z");
+
+        // Month names + list + range-step + year rollover.
+        let complex = CronExpr::parse("5,35 22-23/1 31 DEC *").unwrap();
+        let dec31 = parse_iso8601_utc_ms("2026-12-31T23:35:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(complex.next_after(dec31).unwrap()),
+            "2027-12-31T22:05:00Z"
+        );
+
+        // Leap day jump across 4 years (2026 -> 2028) and 8 years across century (2096 -> 2104).
+        let leap = CronExpr::parse("0 0 29 FEB *").unwrap();
+        let y2026 = parse_iso8601_utc_ms("2026-03-01T00:00:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(leap.next_after(y2026).unwrap()),
+            "2028-02-29T00:00:00Z"
+        );
+        let y2096 = parse_iso8601_utc_ms("2096-03-01T00:00:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(leap.next_after(y2096).unwrap()),
+            "2104-02-29T00:00:00Z"
+        );
+
+        // Impossible date (Feb 31) returns None cleanly without hanging.
+        let impossible = CronExpr::parse("0 0 31 2 *").unwrap();
+        assert_eq!(impossible.next_after(y2026), None);
+
+        // Invalid cron syntax rejected.
+        assert!(CronExpr::parse("* * * *").is_err());
+        assert!(CronExpr::parse("60 * * * *").is_err());
+        assert!(CronExpr::parse("* 24 * * *").is_err());
+        assert!(CronExpr::parse("* * 0 * *").is_err());
+        assert!(CronExpr::parse("* * * 13 *").is_err());
+        assert!(CronExpr::parse("* * * * 8").is_err());
+        assert!(CronExpr::parse("*/0 * * * *").is_err());
+        assert!(CronExpr::parse("10-5 * * * *").is_err());
+    }
+
+    #[test]
+    fn schedule_expr_and_habit_next_run_semantics() {
+        let now = parse_iso8601_utc_ms("2026-12-10T09:05:00Z").unwrap();
+        let cron = ScheduleExpr::parse("0 9 * * *").unwrap();
+        // Never run before, today's 09:00 already passed -> due immediately at today 09:00.
+        assert_eq!(
+            format_iso8601_utc(cron.habit_next_run_ms(None, now).unwrap()),
+            "2026-12-10T09:00:00Z"
+        );
+        // After running at 09:05 -> next is tomorrow 09:00.
+        assert_eq!(
+            format_iso8601_utc(cron.habit_next_run_ms(Some(now), now).unwrap()),
+            "2026-12-11T09:00:00Z"
+        );
+        // Before 09:00 with no prior run -> waits until today 09:00.
+        let early = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+        assert_eq!(
+            format_iso8601_utc(cron.habit_next_run_ms(None, early).unwrap()),
+            "2026-12-10T09:00:00Z"
+        );
+
+        let hb_body = json!({
+            "frontmatter": {"schedule": "15m", "status": "active", "lastRun": "2026-12-10T08:00:00Z"}
+        });
+        assert_eq!(extract_habit_schedule_str(&hb_body).as_deref(), Some("15m"));
+        assert_eq!(extract_habit_status(&hb_body), "active");
+        assert_eq!(extract_habit_last_run_ms(&hb_body), Some(early));
+    }
+
+    #[test]
+    fn scheduled_tasks_due_claim_is_idempotent_and_crash_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+
+        let one_shot = ScheduledTask {
+            id: "rem-1".into(),
+            title: "Call Alice".into(),
+            prompt: "Remind me to call Alice".into(),
+            schedule: format_iso8601_utc(t0),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: Some("teams".into()),
+            target_conversation_id: Some("conv-1".into()),
+            created_by_session: Some("cli".into()),
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0 - 60_000),
+            trust: Some("family".into()),
+        };
+        store.create_scheduled_task(&one_shot).unwrap();
+
+        let recurring = ScheduledTask {
+            id: "rec-1".into(),
+            title: "Hourly check".into(),
+            prompt: "Check build status".into(),
+            schedule: "1h".into(),
+            next_run_ms: Some(t0 + 1_000),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: false,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: Some("cli".into()),
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0 - 60_000),
+            trust: Some("friend".into()),
+        };
+        store.create_scheduled_task(&recurring).unwrap();
+
+        // Claim at t0: gets rem-1 first; second claim at t0 gets None (rec-1 not due until t0+1000).
+        let c1 = store
+            .claim_due_scheduled_task(t0, "claim-a", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.task.id, "rem-1");
+        assert!(!c1.task.enabled);
+        assert_eq!(c1.task.status, "running");
+        assert!(
+            store
+                .claim_due_scheduled_task(t0, "claim-b", false, &[])
+                .unwrap()
+                .is_none()
+        );
+
+        // Simulate crash before completion + daemon restart reconciliation:
+        // one-shot task becomes "interrupted" and NEVER double-fires!
+        let reconciled = store.reconcile_interrupted_scheduled_tasks().unwrap();
+        assert_eq!(reconciled, vec!["rem-1"]);
+        let after = store.get_scheduled_task("rem-1").unwrap().unwrap().body;
+        assert_eq!(after.status, "interrupted");
+        assert!(!after.enabled);
+        assert!(
+            store
+                .claim_due_scheduled_task(t0, "claim-c", false, &[])
+                .unwrap()
+                .is_none()
+        );
+
+        // Claim recurring at t0 + 1_000 -> advances next_run_ms to t0 + 1_000 + 1h immediately.
+        let c2 = store
+            .claim_due_scheduled_task(t0 + 1_000, "claim-d", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.task.id, "rec-1");
+        assert_eq!(c2.task.next_run_ms, Some(t0 + 1_000 + MS_PER_HOUR));
+        // Crash recovery on recurring returns it to "active" with the advanced next_run_ms (no replay!).
+        let rec2 = store.reconcile_interrupted_scheduled_tasks().unwrap();
+        assert_eq!(rec2, vec!["rec-1"]);
+        assert!(
+            store
+                .claim_due_scheduled_task(t0 + 2_000, "claim-e", false, &[])
+                .unwrap()
+                .is_none()
+        );
+        // Fires again at the next hour.
+        let c3 = store
+            .claim_due_scheduled_task(t0 + 1_000 + MS_PER_HOUR, "claim-f", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3.task.id, "rec-1");
+        store
+            .complete_scheduled_task("rec-1", "claim-f", "completed")
+            .unwrap();
+        let cancelled = store.cancel_scheduled_task("rec-1").unwrap();
+        assert!(!cancelled.enabled);
+        assert_eq!(cancelled.status, "cancelled");
+    }
+
+    #[test]
+    fn habit_receipts_and_daily_paid_turn_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let day1 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+        let day2 = parse_iso8601_utc_ms("2026-12-11T08:00:00Z").unwrap();
+
+        store
+            .record_habit_receipt(&HabitReceipt::new(
+                "rcpt-1",
+                "morning-check",
+                "habit",
+                day1,
+                "completed",
+                2,
+                "All clear",
+                true,
+            ))
+            .unwrap();
+        store
+            .record_habit_receipt(&HabitReceipt::new(
+                "rcpt-2",
+                "morning-check",
+                "habit",
+                day1 + 60_000,
+                "skipped",
+                0,
+                "Deferred",
+                false,
+            ))
+            .unwrap();
+        store
+            .record_habit_receipt(&HabitReceipt::new(
+                "rcpt-3",
+                "evening-review",
+                "habit",
+                day1 + 120_000,
+                "completed",
+                1,
+                "Done",
+                true,
+            ))
+            .unwrap();
+        store
+            .record_habit_receipt(&HabitReceipt::new(
+                "rcpt-4",
+                "morning-check",
+                "habit",
+                day2,
+                "completed",
+                1,
+                "Next day",
+                true,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            store.count_paid_habit_turns_for_day("2026-12-10").unwrap(),
+            2
+        );
+        assert_eq!(
+            store.count_paid_habit_turns_for_day("2026-12-11").unwrap(),
+            1
+        );
+        assert_eq!(
+            store.count_paid_habit_turns_for_day("2026-12-12").unwrap(),
+            0
+        );
+        let latest = store
+            .latest_habit_receipt("morning-check")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, "rcpt-4");
+    }
+}
