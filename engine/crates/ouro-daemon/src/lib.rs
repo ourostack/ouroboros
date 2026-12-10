@@ -19,6 +19,8 @@ use crate::providers::LaneExecutor;
 use crate::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, build_base_tools,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, HabitInput,
     ImportReceipt, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart,
@@ -30,11 +32,13 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
 };
-use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn};
+use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::turn::{
+    TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn, run_turn_streaming,
+};
 use ouro_core::{
-    CancelToken, Clock, Message, ModelExecutor, OsRng, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolExecutor, Trust, estimate_tokens, sort_tool_descriptors,
+    CancelToken, Clock, ContentBlock, Message, ModelExecutor, OsRng, SubagentSpec, SystemBlock,
+    SystemClock, ToolContext, ToolExecutor, Trust, estimate_tokens, sort_tool_descriptors,
 };
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, Compactor,
@@ -43,11 +47,13 @@ use ouro_mind::{
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
+use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_tools::JobManager;
 use ouro_tools::with_subagents;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -155,6 +161,8 @@ pub struct TurnRequest {
     pub sender_name: Option<String>,
     /// Bound sender friend record ID resolved through the friend directory.
     pub friend_id: Option<String>,
+    /// Validated `vlm_safe` staged image attachments to embed as multimodal `ContentBlock::Media`.
+    pub media: Vec<StagedMedia>,
 }
 
 impl TurnRequest {
@@ -168,6 +176,7 @@ impl TurnRequest {
             transport: None,
             sender_name: None,
             friend_id: None,
+            media: Vec::new(),
         }
     }
 }
@@ -312,6 +321,38 @@ fn append_volatile_block(system: &mut Vec<SystemBlock>, text: &str) {
 fn counts(diagnostics: &[Diagnostic]) -> Value {
     let n = |sev| diagnostics.iter().filter(|d| d.severity == sev).count();
     json!({"error": n(Severity::Error), "warning": n(Severity::Warning), "info": n(Severity::Info)})
+}
+
+fn read_vlm_image_bytes(
+    path: &Path,
+    mime: &str,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    let meta = std::fs::metadata(path).map_err(|_| "unreadable")?;
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    if meta.len() == 0 {
+        return Err("empty");
+    }
+    if meta.len() > max_bytes {
+        return Err("exceeds_max_vlm_bytes");
+    }
+    let file = std::fs::File::open(path).map_err(|_| "open_failed")?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read_failed")?;
+    if bytes.is_empty() {
+        return Err("empty");
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err("exceeds_max_vlm_bytes");
+    }
+    if !magic_matches(mime, &bytes) {
+        return Err("magic_mismatch");
+    }
+    Ok(bytes)
 }
 
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
@@ -1711,6 +1752,104 @@ impl Daemon {
     /// Runs one journaled turn: inbound journal, turn attempt, optional compaction, the turn
     /// loop (with full built-in tools + sub-agents), then durable history.
     pub fn run_turn(&self, req: &TurnRequest, model: &dyn ModelExecutor) -> Result<TurnReport> {
+        self.run_turn_journaled_inner(req, model, None, None)
+    }
+
+    /// Runs one journaled turn while forwarding live assistant text deltas to `on_delta`.
+    pub fn run_turn_streaming(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnReport> {
+        self.run_turn_journaled_inner(req, model, None, Some(on_delta))
+    }
+
+    /// Runs a turn WITHOUT recording an inbound/turn-attempt journal entry — used by
+    /// `ouro-sense-host::Host`, which already owns inbound and turn-attempt journaling.
+    pub fn run_turn_unjournaled(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        self.run_turn_unjournaled_inner(req, model, None, cancel, None)
+    }
+
+    /// Runs an unjournaled turn while forwarding live assistant text deltas to `on_delta`.
+    pub fn run_turn_unjournaled_streaming(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        cancel: CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnReport> {
+        self.run_turn_unjournaled_inner(req, model, None, cancel, Some(on_delta))
+    }
+
+    /// Runs an unjournaled turn with an `Arc<dyn ModelExecutor>` so in-process sub-agents
+    /// spawned from senses share the exact same live provider/failover model.
+    pub fn run_turn_unjournaled_arc(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+        cancel: CancelToken,
+    ) -> Result<TurnReport> {
+        let m_ref = Arc::clone(&model);
+        self.run_turn_unjournaled_inner(req, m_ref.as_ref(), Some(model), cancel, None)
+    }
+
+    /// Runs an unjournaled turn with an `Arc<dyn ModelExecutor>` while forwarding live assistant
+    /// text deltas to `on_delta` (used by `DaemonTurnRunner` for live Teams/iMessage/CLI edits).
+    pub fn run_turn_unjournaled_arc_streaming(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+        cancel: CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnReport> {
+        let m_ref = Arc::clone(&model);
+        self.run_turn_unjournaled_inner(req, m_ref.as_ref(), Some(model), cancel, Some(on_delta))
+    }
+
+    fn run_turn_unjournaled_inner(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        cancel: CancelToken,
+        on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnReport> {
+        self.check_ready()?;
+        let model_name = self.lane_model(req.lane)?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(&req.session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = req
+            .inbound_key
+            .clone()
+            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
+        let result = self.attempt(
+            req,
+            &model_name,
+            shared,
+            model,
+            child_model,
+            &key,
+            cancel,
+            on_delta,
+        )?;
+        let _ = shared.exporter.flush_if_due();
+        Ok(result)
+    }
+
+    fn run_turn_journaled_inner(
+        &self,
+        req: &TurnRequest,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnReport> {
         self.check_ready()?;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
@@ -1754,9 +1893,10 @@ impl Daemon {
             &model_name,
             shared,
             model,
-            None,
+            child_model,
             &key,
             CancelToken::new(),
+            on_delta,
         ) {
             Ok(r) => {
                 arc.complete_turn(&key)?;
@@ -1768,59 +1908,6 @@ impl Daemon {
                 Err(e)
             }
         }
-    }
-
-    /// Runs a turn WITHOUT recording an inbound/turn-attempt journal entry — used by
-    /// `ouro-sense-host::Host`, which already owns inbound and turn-attempt journaling.
-    pub fn run_turn_unjournaled(
-        &self,
-        req: &TurnRequest,
-        model: &dyn ModelExecutor,
-        cancel: CancelToken,
-    ) -> Result<TurnReport> {
-        self.check_ready()?;
-        let model_name = self.lane_model(req.lane)?;
-        let shared = self.ensure_state()?;
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = req
-            .inbound_key
-            .clone()
-            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
-        let result = self.attempt(req, &model_name, shared, model, None, &key, cancel)?;
-        let _ = shared.exporter.flush_if_due();
-        Ok(result)
-    }
-
-    /// Runs an unjournaled turn with an `Arc<dyn ModelExecutor>` so in-process sub-agents
-    /// spawned from senses share the exact same live provider/failover model.
-    pub fn run_turn_unjournaled_arc(
-        &self,
-        req: &TurnRequest,
-        model: Arc<dyn ModelExecutor>,
-        cancel: CancelToken,
-    ) -> Result<TurnReport> {
-        self.check_ready()?;
-        let model_name = self.lane_model(req.lane)?;
-        let shared = self.ensure_state()?;
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = req
-            .inbound_key
-            .clone()
-            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
-        let m_ref = Arc::clone(&model);
-        let result = self.attempt(
-            req,
-            &model_name,
-            shared,
-            m_ref.as_ref(),
-            Some(model),
-            &key,
-            cancel,
-        )?;
-        let _ = shared.exporter.flush_if_due();
-        Ok(result)
     }
 
     fn check_ready(&self) -> Result<()> {
@@ -1837,6 +1924,54 @@ impl Daemon {
         Ok(())
     }
 
+    fn build_user_message(&self, req: &TurnRequest) -> Message {
+        if req.media.is_empty() {
+            return Message::user_text(&req.message);
+        }
+        let mut blocks = Vec::new();
+        if !req.message.is_empty() {
+            blocks.push(ContentBlock::text(&req.message));
+        }
+        for item in &req.media {
+            if !item.vlm_safe
+                || !matches!(
+                    item.mime.as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                )
+            {
+                continue;
+            }
+            match read_vlm_image_bytes(&item.original, &item.mime, DEFAULT_MAX_VLM_BYTES) {
+                Ok(bytes) => {
+                    let b64 = B64.encode(&bytes);
+                    blocks.push(ContentBlock::media(
+                        format!("data:{};base64,{b64}", item.mime),
+                        item.mime.clone(),
+                        item.name.clone().or_else(|| Some(item.handle.clone())),
+                    ));
+                }
+                Err(reason) => {
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "staged_media_skipped",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("handle", item.handle.as_str())
+                        .attr("mime", item.mime.as_str())
+                        .attr("reason", reason),
+                    );
+                }
+            }
+        }
+        if blocks.is_empty() {
+            Message::user_text(&req.message)
+        } else {
+            Message::user(blocks)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
@@ -1847,6 +1982,7 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         key: &str,
         cancel: CancelToken,
+        on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         let mut history = self.load_history(&req.session)?;
         let hooks = Arc::new(self.hooks()?);
@@ -1897,7 +2033,11 @@ impl Daemon {
         if !injected.is_empty() {
             append_volatile_block(&mut cfg.system, &injected.join("\n"));
         }
-        let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(&req.message))?;
+        let user_message = self.build_user_message(req);
+        let outcome = match on_delta {
+            Some(cb) => run_turn_streaming(&deps, &cfg, &mut history, user_message, cb)?,
+            None => run_turn(&deps, &cfg, &mut history, user_message)?,
+        };
         self.save_history(&req.session, &history)?;
         Ok(self.render(key, outcome, compaction.triggered))
     }
@@ -1909,64 +2049,20 @@ impl Daemon {
         req: &TurnRequest,
         model: Arc<dyn ModelExecutor>,
     ) -> Result<TurnReport> {
-        self.check_ready()?;
-        let model_name = self.lane_model(req.lane)?;
-        let shared = self.ensure_state()?;
-        let arc = &shared.arc;
-        let now = self.clock.now_ms();
-        let key = req
-            .inbound_key
-            .clone()
-            .unwrap_or_else(|| format!("cli:{}:{now}", sanitize(&req.session)));
-        let payload = json!({"session": req.session, "message": req.message});
-        arc.record_inbound(
-            &InboundEvent {
-                transport: "cli",
-                idempotency_key: &key,
-                payload: &payload,
-            },
-            now,
-        )?;
-        match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
-            TurnStart::Started { .. } => {}
-            TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
-            TurnStart::AlreadyCompleted => {
-                return Ok(report(
-                    &key,
-                    "duplicate",
-                    "already handled; the model was not called again",
-                ));
-            }
-            TurnStart::Exhausted { attempts } => {
-                return Ok(report(
-                    &key,
-                    "abandoned",
-                    &format!("gave up after {attempts} attempts"),
-                ));
-            }
-        }
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let m_ref = Arc::clone(&model);
-        match self.attempt(
-            req,
-            &model_name,
-            shared,
-            m_ref.as_ref(),
-            Some(model),
-            &key,
-            CancelToken::new(),
-        ) {
-            Ok(r) => {
-                arc.complete_turn(&key)?;
-                let _ = shared.exporter.flush_if_due();
-                Ok(r)
-            }
-            Err(e) => {
-                arc.fail_turn(&key, &e.to_string(), MAX_TURN_ATTEMPTS)?;
-                Err(e)
-            }
-        }
+        self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), None)
+    }
+
+    /// Runs a journaled turn with an `Arc<dyn ModelExecutor>` while forwarding live assistant
+    /// text deltas to `on_delta`.
+    pub fn run_turn_arc_streaming(
+        &self,
+        req: &TurnRequest,
+        model: Arc<dyn ModelExecutor>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnReport> {
+        let m_ref = Arc::clone(&model);
+        self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(on_delta))
     }
 
     fn deps<'a>(

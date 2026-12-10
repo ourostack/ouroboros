@@ -742,3 +742,76 @@ fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     assert_eq!(b["max_tokens"], json!(64_000));
     assert_eq!(b["output_config"], json!({"effort": "high"}));
 }
+
+#[test]
+fn tool_result_media_sets_vision_header_and_routes_across_all_three_families() {
+    let (t, _, p) = setup();
+    let make_req = |model: &str| {
+        let mut r = req(model);
+        r.messages = vec![
+            Message::user_text("check screenshot"),
+            Message::assistant(vec![ContentBlock::tool_use(
+                "v1",
+                "view_image",
+                json!({"path": "shot.png"}),
+            )]),
+            Message::user(vec![ContentBlock::tool_result_with_media(
+                "v1",
+                "Loaded shot.png",
+                false,
+                vec![ContentBlock::media(
+                    "data:image/png;base64,iVBORw0KGgo=",
+                    "image/png",
+                    Some("shot.png".into()),
+                )],
+            )]),
+        ];
+        r
+    };
+
+    // 1. Messages route (Claude): tool_result content array with image block + vision header.
+    events(&p, &make_req("claude-sonnet-4.5"));
+    let r_msg = t.last_request().unwrap();
+    assert!(r_msg.url.ends_with("/v1/messages"));
+    assert_eq!(r_msg.header("copilot-vision-request"), Some("true"));
+    assert_eq!(
+        r_msg.body_json().unwrap()["messages"][2]["content"][0]["content"][1]["type"],
+        "image"
+    );
+
+    // 2. Chat Completions route (GPT-4.1): role:"tool" string + trailing role:"user" image_url + vision header.
+    events(&p, &make_req("gpt-4.1"));
+    let r_chat = t.last_request().unwrap();
+    assert!(r_chat.url.ends_with("/chat/completions"));
+    assert_eq!(r_chat.header("copilot-vision-request"), Some("true"));
+    let chat_msgs = &r_chat.body_json().unwrap()["messages"];
+    assert_eq!(chat_msgs[2]["role"], "tool");
+    assert_eq!(chat_msgs[2]["content"], "Loaded shot.png");
+    assert_eq!(chat_msgs[3]["role"], "user");
+    assert_eq!(
+        chat_msgs[3]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+
+    // 3. Responses route (GPT-5): function_call_output string + trailing user message input_image + vision header.
+    events(&p, &make_req("gpt-5"));
+    let r_resp = t.last_request().unwrap();
+    assert!(r_resp.url.ends_with("/responses"));
+    assert_eq!(r_resp.header("copilot-vision-request"), Some("true"));
+    let resp_input = &r_resp.body_json().unwrap()["input"];
+    assert_eq!(resp_input[2]["type"], "function_call_output");
+    assert_eq!(resp_input[2]["output"], "Loaded shot.png");
+    assert_eq!(resp_input[3]["role"], "user");
+    assert_eq!(
+        resp_input[3]["content"][1]["image_url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+
+    // 4. Discovered vision:false model refuses tool-result images before hitting the network.
+    let before = t.request_count();
+    let err = fail(&p, &make_req("grok-code-fast-1"));
+    assert!(
+        matches!(err, ModelError::Invalid(ref m) if m.contains("does not support image input"))
+    );
+    assert_eq!(t.request_count(), before);
+}

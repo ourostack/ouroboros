@@ -355,3 +355,115 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
     // A tool outside the base set is refused, never silently dropped.
     assert!(run(tools.as_ref(), "nope", json!({})).is_error);
 }
+
+#[test]
+fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
+    use ouro_tools::VisionTools;
+    use ouro_tools::vision::MAX_IMAGE_BYTES;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("shots")).unwrap();
+
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
+    let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00".to_vec();
+
+    std::fs::write(workspace.path().join("shots/ui.png"), &png_bytes).unwrap();
+    std::fs::write(workspace.path().join("shots/photo.jpg"), &jpg_bytes).unwrap();
+    std::fs::write(workspace.path().join("shots/anim.gif"), &gif_bytes).unwrap();
+    std::fs::write(workspace.path().join("shots/diagram.webp"), &webp_bytes).unwrap();
+    std::fs::write(workspace.path().join("shots/no_ext"), &png_bytes).unwrap();
+    std::fs::write(workspace.path().join("shots/empty.png"), b"").unwrap();
+    std::fs::write(workspace.path().join("shots/fake.png"), b"not an image").unwrap();
+    std::fs::write(workspace.path().join("shots/mismatch.png"), &jpg_bytes).unwrap();
+
+    let mut huge = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    huge.resize((MAX_IMAGE_BYTES + 1) as usize, 0);
+    std::fs::write(workspace.path().join("shots/huge.png"), &huge).unwrap();
+
+    let outside_png = outside.path().join("secret.png");
+    std::fs::write(&outside_png, &png_bytes).unwrap();
+
+    let vision = VisionTools::new(workspace.path());
+
+    // 1. All four supported formats + extensionless PNG succeed and attach real base64 data URLs.
+    for (rel_path, expected_mime) in [
+        ("shots/ui.png", "image/png"),
+        ("shots/photo.jpg", "image/jpeg"),
+        ("shots/anim.gif", "image/gif"),
+        ("shots/diagram.webp", "image/webp"),
+        ("shots/no_ext", "image/png"),
+    ] {
+        let out = run(&vision, "view_image", json!({"path": rel_path}));
+        assert!(!out.is_error, "{rel_path}: {}", out.content);
+        assert_eq!(out.media.len(), 1, "{rel_path}");
+        match &out.media[0] {
+            ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } => {
+                assert_eq!(mime_type, expected_mime);
+                assert!(
+                    handle.starts_with(&format!("data:{expected_mime};base64,")),
+                    "{handle}"
+                );
+                assert_eq!(alt_text.as_deref(), Some(rel_path));
+            }
+            other => panic!("expected Media block, got {other:?}"),
+        }
+    }
+
+    // Explicit matching mime_type passes; mismatched mime_type fails.
+    let ok_explicit = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": "image/png"}),
+    );
+    assert!(!ok_explicit.is_error);
+    let bad_explicit = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": "image/webp"}),
+    );
+    assert!(bad_explicit.is_error && bad_explicit.media.is_empty());
+
+    // 2. Magic-byte failures, extension mismatch, empty file, and >5 MiB file are rejected.
+    for bad in [
+        "shots/fake.png",
+        "shots/mismatch.png",
+        "shots/empty.png",
+        "shots/huge.png",
+    ] {
+        let out = run(&vision, "view_image", json!({"path": bad}));
+        assert!(out.is_error, "expected error for {bad}: {}", out.content);
+        assert!(out.media.is_empty(), "error outcome must attach no media");
+    }
+
+    // 3. Confinement escapes (traversal, absolute path, escaping symlink, dangling symlink) fail closed.
+    let traversal = run(&vision, "view_image", json!({"path": "../secret.png"}));
+    assert!(traversal.is_error && traversal.content.contains("outside the workspace"));
+    let abs = run(
+        &vision,
+        "view_image",
+        json!({"path": outside_png.to_string_lossy()}),
+    );
+    assert!(abs.is_error && abs.content.contains("outside the workspace"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_png, workspace.path().join("shots/escape.png"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.png"),
+            workspace.path().join("shots/dangling.png"),
+        )
+        .unwrap();
+        let esc = run(&vision, "view_image", json!({"path": "shots/escape.png"}));
+        assert!(esc.is_error && esc.media.is_empty(), "{}", esc.content);
+        let dang = run(&vision, "view_image", json!({"path": "shots/dangling.png"}));
+        assert!(dang.is_error && dang.media.is_empty(), "{}", dang.content);
+    }
+}

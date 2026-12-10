@@ -721,3 +721,104 @@ fn sweep_with_a_terse_model_and_an_oversized_window_pressure() {
         sweep(seed, terse(), true);
     }
 }
+
+#[test]
+fn compaction_handles_inline_base64_media_without_premature_trigger_or_base64_leak() {
+    // 1. One 200 KiB inline base64 image (~50k raw base64 tokens) must NOT blow past a 16k window
+    //    and force compaction; it estimates ~1,600 tokens instead of raw base64 length.
+    let marker_b64 = format!("UNIQUEB64MARKER{}", "Q".repeat(200_000));
+    let data_url = format!("data:image/png;base64,{marker_b64}");
+    let sink = MemoryTranscriptSink::new();
+    let model = ScriptedModel::echo();
+    let mut small_session = vec![
+        Message::user(vec![
+            ContentBlock::text("check this screenshot"),
+            ContentBlock::media(data_url.clone(), "image/png", Some("shot.png".into())),
+        ]),
+        Message::assistant_text("looks good"),
+    ];
+    let realistic_cfg = CompactionConfig::new(
+        "outward",
+        "model-a",
+        ContextBudget::new(16_000, 0.72, 0.92, 1_000),
+    );
+    let no_trigger = run_with(
+        &model,
+        &tools(),
+        realistic_cfg,
+        &mut small_session,
+        &sink,
+        true,
+    )
+    .unwrap();
+    assert!(
+        !no_trigger.triggered,
+        "a single inline image must not falsely trigger compaction (tokens_before={})",
+        no_trigger.tokens_before
+    );
+    assert!(
+        no_trigger.tokens_before < 2_500,
+        "expected bounded media token estimate, got {}",
+        no_trigger.tokens_before
+    );
+
+    // 2. When compaction DOES trigger on a session carrying both user and tool-result images,
+    //    neither render_span nor any model request receives raw base64 payloads!
+    let mut big_session = vec![
+        Message::user(vec![
+            ContentBlock::text("first image"),
+            ContentBlock::media(data_url.clone(), "image/png", Some("inbound.png".into())),
+        ]),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "v1",
+            "view_image",
+            serde_json::json!({"path": "shots/ui.png"}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "v1",
+            "Loaded shots/ui.png",
+            false,
+            vec![ContentBlock::media(
+                data_url,
+                "image/png",
+                Some("shots/ui.png".into()),
+            )],
+        )]),
+        Message::assistant_text("analyzed"),
+    ];
+    big_session.extend(session_of(12));
+
+    let rendered = ouro_mind::extract::render_span(&big_session[..4]);
+    assert!(
+        !rendered.contains("UNIQUEB64MARKER"),
+        "render_span leaked raw base64: {}",
+        &rendered[..rendered.len().min(400)]
+    );
+    assert!(rendered.contains("[inline image/png"), "{rendered}");
+    assert!(rendered.contains("inbound.png"), "{rendered}");
+    assert!(rendered.contains("shots/ui.png"), "{rendered}");
+
+    let seen_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sp = std::sync::Arc::clone(&seen_prompts);
+    let spy_model = ScriptedModel::new(Box::new(move |req, _| {
+        let joined: String = req
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        sp.lock().unwrap().push(joined);
+        Ok(vec![ModelEvent::TextDelta("compact summary".into())])
+    }));
+    let sink2 = MemoryTranscriptSink::new();
+    let rep = run(&spy_model, &mut big_session, &sink2, true).unwrap();
+    assert!(rep.triggered && !rep.passes.is_empty());
+    let prompts = seen_prompts.lock().unwrap();
+    assert!(!prompts.is_empty());
+    for p in prompts.iter() {
+        assert!(
+            !p.contains("UNIQUEB64MARKER"),
+            "compaction LLM prompt leaked raw base64!"
+        );
+    }
+}

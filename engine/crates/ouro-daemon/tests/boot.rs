@@ -664,6 +664,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         },
         attempt: 1,
         cancel: CancelToken::new(),
+        media: Vec::new(),
     };
     let reply = runner.run(&sense_req, &mut |_| {});
     assert!(matches!(reply, TurnReply::Text(ref t) if t.contains("ping from teams")));
@@ -858,5 +859,206 @@ fn session_start_hook_injected_context_reaches_uncached_system_block() {
         seen[0].system[1]
             .text
             .contains("session hook note: verify builds")
+    );
+}
+
+#[test]
+fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
+    struct StreamingCaptureModel {
+        seen: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelExecutor for StreamingCaptureModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _c: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let events = vec![
+                Ok(ModelEvent::ThinkingDelta("examining pixels".into())),
+                Ok(ModelEvent::TextDelta("I see ".into())),
+                Ok(ModelEvent::TextDelta("a blue ".into())),
+                Ok(ModelEvent::TextDelta("square.".into())),
+                Ok(ModelEvent::Usage(Usage {
+                    input_tokens: 100,
+                    output_tokens: 12,
+                    ..Usage::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ];
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = Arc::new(StreamingCaptureModel {
+        seen: Mutex::new(Vec::new()),
+    });
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+
+    let staging = dir.path().join("staged");
+    std::fs::create_dir_all(&staging).unwrap();
+    let png_path = staging.join("photo.png");
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let pdf_path = staging.join("notes.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7 content").unwrap();
+
+    let sense_req = SenseTurnRequest {
+        session_id: "imessage:chat-9".into(),
+        text: "what is in this picture?\n[attachment attachment:imessage:1 \"photo.png\" image/png 12 bytes]".into(),
+        sender: BoundSender {
+            transport: "imessage".into(),
+            external_id: "+15551234567".into(),
+            friend_id: Some("friend-sam".into()),
+            display_name: Some("Sam".into()),
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+        media: vec![
+            ouro_sense_host::media::StagedMedia {
+                handle: "attachment:imessage:1".into(),
+                mime: "image/png".into(),
+                bytes: png_bytes.len() as u64,
+                name: Some("photo.png".into()),
+                original: png_path,
+                vlm_safe: true,
+            },
+            ouro_sense_host::media::StagedMedia {
+                handle: "attachment:imessage:2".into(),
+                mime: "application/pdf".into(),
+                bytes: 16,
+                name: Some("notes.pdf".into()),
+                original: pdf_path,
+                vlm_safe: false,
+            },
+        ],
+    };
+
+    let mut streamed_chunks = Vec::new();
+    let reply = runner.run(&sense_req, &mut |chunk| {
+        streamed_chunks.push(chunk.to_string());
+    });
+    assert_eq!(reply, TurnReply::Text("I see a blue square.".into()));
+    assert_eq!(streamed_chunks, vec!["I see ", "a blue ", "square."]);
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let user_msg = &seen[0].messages[0];
+    assert_eq!(user_msg.content.len(), 2, "text + 1 vlm_safe PNG only");
+    match &user_msg.content[1] {
+        ContentBlock::Media {
+            handle,
+            mime_type,
+            alt_text,
+        } => {
+            assert_eq!(mime_type, "image/png");
+            assert_eq!(alt_text.as_deref(), Some("photo.png"));
+            assert!(
+                handle.starts_with("data:image/png;base64,"),
+                "unexpected handle: {handle}"
+            );
+            assert!(
+                ouro_providers::media::resolve(handle, mime_type).is_ok(),
+                "providers::media::resolve must accept staged data URL"
+            );
+        }
+        other => panic!("expected ContentBlock::Media, got {other:?}"),
+    }
+}
+
+#[test]
+fn view_image_round_trips_real_pixels_through_daemon_turn_and_provider_serialization() {
+    struct VisionRoundTripModel {
+        step: AtomicUsize,
+        seen: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelExecutor for VisionRoundTripModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _c: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let idx = self.step.fetch_add(1, Ordering::SeqCst);
+            let events = if idx == 0 {
+                vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "img-call-1",
+                        "view_image",
+                        json!({"path": "shots/screen.png"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+            } else {
+                vec![
+                    Ok(ModelEvent::TextDelta("Verified the screenshot.".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    std::fs::create_dir_all(root.join("shots")).unwrap();
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    std::fs::write(root.join("shots/screen.png"), &png_bytes).unwrap();
+
+    let daemon = Daemon::open(&root).unwrap();
+    let model = Arc::new(VisionRoundTripModel {
+        step: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let report = daemon
+        .run_turn_arc(
+            &TurnRequest::new("vision-rt", "inspect shots/screen.png"),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.text, "Verified the screenshot.");
+
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let step2 = &seen[1];
+    assert!(ouro_providers::media::has_media(&step2.messages));
+
+    // All three provider wire serializers accept the live step-2 ModelRequest cleanly!
+    let anthropic_body = ouro_providers::anthropic::build_body(step2).unwrap();
+    assert_eq!(
+        anthropic_body["messages"][2]["content"][0]["content"][1]["type"],
+        "image"
+    );
+    let chat_body = ouro_providers::chat::build_body(
+        step2,
+        &ouro_providers::chat::ChatOptions {
+            max_tokens_field: ouro_providers::chat::MaxTokensField::MaxCompletionTokens,
+            reasoning_effort: None,
+            max_output_tokens_limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(chat_body["messages"][0]["role"], "system");
+    assert_eq!(chat_body["messages"][3]["role"], "tool");
+    assert_eq!(chat_body["messages"][4]["role"], "user");
+    assert_eq!(chat_body["messages"][4]["content"][1]["type"], "image_url");
+
+    let responses_body = ouro_providers::responses::build_body(step2, None).unwrap();
+    assert_eq!(responses_body["input"][2]["type"], "function_call_output");
+    assert_eq!(responses_body["input"][3]["role"], "user");
+    assert_eq!(
+        responses_body["input"][3]["content"][1]["type"],
+        "input_image"
     );
 }

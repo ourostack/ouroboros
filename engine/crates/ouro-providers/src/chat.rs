@@ -237,7 +237,18 @@ pub(crate) fn run(
     ))
 }
 
-fn user_parts(blocks: &[&ContentBlock]) -> Result<Value, ModelError> {
+fn image_url_part(handle: &str, mime_type: &str) -> Result<Value, ModelError> {
+    let url = match media::resolve(handle, mime_type)? {
+        MediaRef::Base64 { mime, data } => media::data_url(mime, data),
+        MediaRef::Url(u) => u.to_string(),
+    };
+    Ok(json!({ "type": "image_url", "image_url": { "url": url } }))
+}
+
+fn user_parts(
+    blocks: &[&ContentBlock],
+    tool_media: &[(&str, &ContentBlock)],
+) -> Result<Value, ModelError> {
     let mut parts = Vec::new();
     for b in blocks {
         match b {
@@ -246,19 +257,33 @@ fn user_parts(blocks: &[&ContentBlock]) -> Result<Value, ModelError> {
             }
             ContentBlock::Media {
                 handle, mime_type, ..
-            } => {
-                let url = match media::resolve(handle, mime_type)? {
-                    MediaRef::Base64 { mime, data } => media::data_url(mime, data),
-                    MediaRef::Url(u) => u.to_string(),
-                };
-                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
-            }
+            } => parts.push(image_url_part(handle, mime_type)?),
             ContentBlock::ToolReference { tool_name } => {
                 parts.push(json!({ "type": "text", "text": format!("[tool available: {tool_name}]") }));
             }
             ContentBlock::CompactionSummary { text, .. } => parts.push(
                 json!({ "type": "text", "text": format!("Summary of earlier conversation:\n{text}") }),
             ),
+            _ => {}
+        }
+    }
+    for (tool_use_id, mb) in tool_media {
+        match mb {
+            ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } => {
+                let label = match alt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(alt) => format!("[image returned by tool result {tool_use_id}: {alt}]"),
+                    None => format!("[image returned by tool result {tool_use_id}]"),
+                };
+                parts.push(json!({ "type": "text", "text": label }));
+                parts.push(image_url_part(handle, mime_type)?);
+            }
+            ContentBlock::Text { text, .. } if !text.is_empty() => {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
             _ => {}
         }
     }
@@ -274,16 +299,23 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
     match m.role {
         Role::User => {
             // Tool messages must directly follow the assistant tool_calls they answer.
+            // OpenAI Chat Completions rejects `image_url` inside `role: "tool"`, so any images
+            // returned by tools are attached in one follow-up `role: "user"` vision message.
+            let mut tool_media: Vec<(&str, &ContentBlock)> = Vec::new();
             for b in &m.content {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
                     content,
+                    media,
                     ..
                 } = b
                 {
                     out.push(
                         json!({ "role": "tool", "tool_call_id": tool_use_id, "content": content }),
                     );
+                    for mb in media {
+                        tool_media.push((tool_use_id.as_str(), mb));
+                    }
                 }
             }
             let rest: Vec<&ContentBlock> = m
@@ -291,7 +323,7 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
                 .iter()
                 .filter(|b| !matches!(b, ContentBlock::ToolResult { .. }))
                 .collect();
-            let content = user_parts(&rest)?;
+            let content = user_parts(&rest, &tool_media)?;
             let empty = match &content {
                 Value::String(s) => s.is_empty(),
                 Value::Array(a) => a.is_empty(),

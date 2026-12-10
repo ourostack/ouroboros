@@ -325,3 +325,65 @@ fn http_status_mapping_through_adapter() {
         ["invalid", "quota", "rate", "unavailable", "overflow"]
     );
 }
+
+#[test]
+fn inbound_media_and_tool_result_media_serialize_valid_chat_payload() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("gpt-4o");
+    r.messages = vec![
+        Message::user(vec![
+            ContentBlock::text("compare these"),
+            ContentBlock::media(
+                "data:image/jpeg;base64,/9j/4AAQ",
+                "image/jpeg",
+                Some("inbound.jpg".into()),
+            ),
+        ]),
+        Message::assistant(vec![
+            ContentBlock::tool_use("c1", "read_file", json!({"path": "a.txt"})),
+            ContentBlock::tool_use("c2", "view_image", json!({"path": "shot.png"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("c1", "text contents", false),
+            ContentBlock::tool_result_with_media(
+                "c2",
+                "Loaded shot.png",
+                false,
+                vec![ContentBlock::media(
+                    "data:image/png;base64,iVBORw0KGgo=",
+                    "image/png",
+                    Some("shot.png".into()),
+                )],
+            ),
+        ]),
+    ];
+    events(&provider(&t), &r);
+    let m = &body(&t, 0)["messages"];
+    // Inbound user message carries text + image_url cleanly.
+    assert_eq!(
+        m[0],
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "compare these" },
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQ" } }
+            ]
+        })
+    );
+    // All role:"tool" messages directly follow assistant tool_calls with string content only.
+    assert_eq!(
+        m[2],
+        json!({"role": "tool", "tool_call_id": "c1", "content": "text contents"})
+    );
+    assert_eq!(
+        m[3],
+        json!({"role": "tool", "tool_call_id": "c2", "content": "Loaded shot.png"})
+    );
+    // Tool-result image attaches as a trailing role:"user" multimodal message (no image_url inside role:"tool").
+    assert_eq!(m[4]["role"], "user");
+    assert_eq!(
+        m[4]["content"][1],
+        json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}})
+    );
+}

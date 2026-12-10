@@ -53,6 +53,8 @@ pub enum ContentBlock {
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<ContentBlock>,
     },
     /// Opaque, signed provider thinking that must round-trip losslessly.
     Thinking {
@@ -104,6 +106,34 @@ impl ContentBlock {
             content: content.into(),
             is_error,
             cache_control: None,
+            media: Vec::new(),
+        }
+    }
+
+    pub fn tool_result_with_media(
+        id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+        media: Vec<ContentBlock>,
+    ) -> Self {
+        Self::ToolResult {
+            tool_use_id: id.into(),
+            content: content.into(),
+            is_error,
+            cache_control: None,
+            media,
+        }
+    }
+
+    pub fn media(
+        handle: impl Into<String>,
+        mime_type: impl Into<String>,
+        alt_text: Option<String>,
+    ) -> Self {
+        Self::Media {
+            handle: handle.into(),
+            mime_type: mime_type.into(),
+            alt_text,
         }
     }
 
@@ -229,27 +259,39 @@ pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+/// Sensible byte-equivalent budget for an inline image (~1,600 tokens) so raw base64 payloads
+/// do not falsely blow past compaction thresholds.
+const ESTIMATED_MEDIA_BYTES: usize = 6_400;
+
+fn estimate_block_bytes(b: &ContentBlock) -> usize {
+    match b {
+        ContentBlock::Text { text, .. } => text.len(),
+        ContentBlock::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
+        ContentBlock::ToolResult { content, media, .. } => {
+            content.len() + media.iter().map(estimate_block_bytes).sum::<usize>()
+        }
+        ContentBlock::Thinking { thinking, .. } => thinking.len(),
+        ContentBlock::RedactedThinking { data, .. } => data.len(),
+        ContentBlock::Media {
+            handle, alt_text, ..
+        } => {
+            let alt = alt_text.as_deref().map_or(0, str::len);
+            if handle.starts_with("data:") {
+                ESTIMATED_MEDIA_BYTES + alt
+            } else {
+                handle.len().min(ESTIMATED_MEDIA_BYTES) + 256 + alt
+            }
+        }
+        ContentBlock::ToolReference { tool_name } => tool_name.len(),
+        ContentBlock::CompactionSummary { text, .. } => text.len(),
+    }
+}
+
 /// Rough token estimate (4 bytes per token) used for budgeting, never for billing.
 pub fn estimate_tokens(messages: &[Message]) -> usize {
     let bytes: usize = messages
         .iter()
-        .map(|m| {
-            m.content
-                .iter()
-                .map(|b| match b {
-                    ContentBlock::Text { text, .. } => text.len(),
-                    ContentBlock::ToolUse { name, input, .. } => {
-                        name.len() + input.to_string().len()
-                    }
-                    ContentBlock::ToolResult { content, .. } => content.len(),
-                    ContentBlock::Thinking { thinking, .. } => thinking.len(),
-                    ContentBlock::RedactedThinking { data, .. } => data.len(),
-                    ContentBlock::Media { handle, .. } => handle.len() + 256,
-                    ContentBlock::ToolReference { tool_name } => tool_name.len(),
-                    ContentBlock::CompactionSummary { text, .. } => text.len(),
-                })
-                .sum::<usize>()
-        })
+        .map(|m| m.content.iter().map(estimate_block_bytes).sum::<usize>())
         .sum();
     bytes.div_ceil(4)
 }

@@ -142,12 +142,51 @@ pub(crate) fn build_body_with_limit(
                         ContentBlock::ToolResult {
                             tool_use_id,
                             content,
+                            media,
                             ..
-                        } => input.push(json!({
-                            "type": "function_call_output",
-                            "call_id": tool_use_id,
-                            "output": content,
-                        })),
+                        } => {
+                            input.push(json!({
+                                "type": "function_call_output",
+                                "call_id": tool_use_id,
+                                "output": content,
+                            }));
+                            // Attach any tool-result images in the trailing user vision message
+                            // so `function_call_output.output` remains a wire-universal string.
+                            for mb in media {
+                                match mb {
+                                    ContentBlock::Media {
+                                        handle,
+                                        mime_type,
+                                        alt_text,
+                                    } => {
+                                        let label = match alt_text
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            Some(alt) => format!(
+                                                "[image returned by tool result {tool_use_id}: {alt}]"
+                                            ),
+                                            None => format!(
+                                                "[image returned by tool result {tool_use_id}]"
+                                            ),
+                                        };
+                                        let url = match media::resolve(handle, mime_type)? {
+                                            MediaRef::Base64 { mime, data } => {
+                                                media::data_url(mime, data)
+                                            }
+                                            MediaRef::Url(u) => u.to_string(),
+                                        };
+                                        parts.push(json!({ "type": "input_text", "text": label }));
+                                        parts.push(json!({ "type": "input_image", "image_url": url }));
+                                    }
+                                    ContentBlock::Text { text, .. } if !text.is_empty() => {
+                                        parts.push(json!({ "type": "input_text", "text": text }));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         ContentBlock::Text { text, .. } if !text.is_empty() => {
                             parts.push(json!({ "type": "input_text", "text": text }));
                         }
