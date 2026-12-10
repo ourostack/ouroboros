@@ -213,11 +213,13 @@ impl Webhook {
     }
 
     fn deliver_once(&self, act: &Activity, params: &InboundParams) -> Result<(), Reply> {
-        self.hub.observe_reply(
-            &params.conversation_id,
-            params.thread_id.as_deref(),
-            &crate::inbound::activity_key(act),
-        );
+        if act.kind == "message" {
+            self.hub.observe_reply(
+                &params.conversation_id,
+                params.thread_id.as_deref(),
+                &crate::inbound::activity_key(act),
+            );
+        }
         match self.sink.send_inbound(params) {
             Ok(_) => {
                 lock(&self.seen).insert(&params.idempotency_key, ());

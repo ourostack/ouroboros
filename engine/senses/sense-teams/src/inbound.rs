@@ -1,7 +1,8 @@
 //! Activity to Sense Protocol inbound conversion, including attachment staging.
 
 use crate::activity::{
-    Activity, host_and_port, is_forbidden_ip, origin_of, parse_rfc3339_ms, url_allowed,
+    Activity, host_and_port, is_forbidden_ip, is_trusted_teams_media_host, origin_of,
+    parse_rfc3339_ms, url_allowed,
 };
 use crate::card::choice_from_value;
 use crate::hub::Hub;
@@ -10,8 +11,9 @@ use ouro_chat_sense::reaction::from_platform;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,11 +60,41 @@ pub fn activity_key(act: &Activity) -> String {
 }
 
 pub fn idempotency_key(act: &Activity) -> String {
+    if act.kind == "messageReaction" {
+        // Teams reuses the reacted message's activity `id` for `messageReaction` activities, so
+        // distinguish reactions by sender, added reaction set, and timestamp while still deduping
+        // identical webhook retries.
+        let mut names: Vec<String> = act
+            .reactions_added
+            .iter()
+            .map(|r| r.kind.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        names.sort();
+        let mut h = Sha256::new();
+        h.update(act.sender_id().as_bytes());
+        h.update([0]);
+        h.update(act.reply_to_id.as_deref().unwrap_or("").as_bytes());
+        h.update([0]);
+        h.update(act.timestamp.as_deref().unwrap_or("").as_bytes());
+        h.update([0]);
+        for name in &names {
+            h.update(name.as_bytes());
+            h.update([0]);
+        }
+        let digest = h.finalize();
+        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        return format!(
+            "teams:{}:{}:rxn-{hex}",
+            act.conversation.id,
+            activity_key(act)
+        );
+    }
     format!("teams:{}:{}", act.conversation.id, activity_key(act))
 }
 
 /// Builds the inbound event for a verified activity, or `None` when it carries nothing the
-/// agent should see (typing, conversation updates, empty messages).
+/// agent should see (typing, conversation updates, empty messages, self echoes, removed reactions).
 pub fn build_inbound(
     act: &Activity,
     hub: &Hub,
@@ -73,6 +105,9 @@ pub fn build_inbound(
     if act.conversation.id.is_empty() || act.sender_id().is_empty() {
         return None;
     }
+    if !act.recipient.id.is_empty() && act.from.id == act.recipient.id {
+        return None;
+    }
     let conv = act.conversation.id.as_str();
     let mut thread_id = None;
     let blocks = match act.kind.as_str() {
@@ -81,13 +116,26 @@ pub fn build_inbound(
             message_blocks(act, hub, &attachments, &attachment_errors)?
         }
         "messageReaction" => {
-            let target = act.reply_to_id.clone().filter(|s| !s.is_empty())?;
+            let target = act
+                .reply_to_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| act.id.as_deref().map(str::trim).filter(|s| !s.is_empty()))?
+                .to_string();
             let blocks: Vec<ContentBlock> = act
                 .reactions_added
                 .iter()
-                .map(|r| ContentBlock::Reaction {
-                    target_external_id: target.clone(),
-                    name: from_platform(&r.kind).map_or_else(|| r.kind.clone(), str::to_string),
+                .filter_map(|r| {
+                    let trimmed = r.kind.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(ContentBlock::Reaction {
+                        target_external_id: target.clone(),
+                        name: from_platform(trimmed)
+                            .map_or_else(|| trimmed.to_string(), str::to_string),
+                    })
                 })
                 .collect();
             if blocks.is_empty() {
@@ -184,17 +232,19 @@ pub struct Candidate {
     pub url: String,
     pub name: String,
     pub mime: String,
-    /// Inline images live behind the connector and need the bot token; file downloads carry
-    /// their own pre-authorized URL.
+    /// Inline images live behind the connector / Teams media hosts and need the bot token;
+    /// file downloads carry their own pre-authorized URL.
     pub needs_bot_token: bool,
 }
 
 pub fn candidates(act: &Activity) -> Vec<Candidate> {
     let service_origin = origin_of(&act.service_url);
     let mut out = Vec::new();
+    let mut seen_urls = HashSet::new();
     for (i, a) in act.attachments.iter().enumerate() {
         let name = a.name.clone().unwrap_or_else(|| format!("attachment-{i}"));
-        if a.content_type == FILE_DOWNLOAD_INFO {
+        let ct = normalize_mime(&a.content_type);
+        if ct == FILE_DOWNLOAD_INFO {
             let Some(url) = a.content.get("downloadUrl").and_then(Value::as_str) else {
                 continue;
             };
@@ -202,26 +252,100 @@ pub fn candidates(act: &Activity) -> Vec<Candidate> {
                 .content
                 .get("fileType")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Path::new(&name).extension().and_then(|e| e.to_str()))
                 .unwrap_or("");
-            out.push(Candidate {
-                url: url.into(),
-                name,
-                mime: mime_for_extension(file_type).into(),
-                needs_bot_token: false,
-            });
-        } else if !a.content_type.starts_with("text/html")
-            && !a.content_type.starts_with("application/vnd.microsoft.card")
+            let mime = mime_for_extension(file_type).to_string();
+            if seen_urls.insert(url.to_string()) {
+                out.push(Candidate {
+                    url: url.into(),
+                    name,
+                    mime,
+                    needs_bot_token: false,
+                });
+            }
+        } else if !ct.starts_with("text/html")
+            && !ct.starts_with("application/vnd.microsoft.card")
             && let Some(url) = a.content_url.as_deref().filter(|u| !u.is_empty())
+            && seen_urls.insert(url.to_string())
         {
+            let needs_bot_token = (service_origin.is_some() && origin_of(url) == service_origin)
+                || is_trusted_teams_media_host(url);
             out.push(Candidate {
                 url: url.into(),
                 name,
-                mime: a.content_type.clone(),
-                needs_bot_token: service_origin.is_some() && origin_of(url) == service_origin,
+                mime: ct,
+                needs_bot_token,
             });
         }
     }
+    // Some Teams clients embed pasted inline images only as `<img src="...">` inside a `text/html`
+    // attachment. Extract trusted Teams/service-origin image URLs without duplicating ones already
+    // declared in explicit attachments.
+    for (i, a) in act.attachments.iter().enumerate() {
+        if !normalize_mime(&a.content_type).starts_with("text/html") {
+            continue;
+        }
+        let Some(html) = a.content.as_str() else {
+            continue;
+        };
+        for (j, url) in extract_html_img_srcs(html).into_iter().enumerate() {
+            let trusted = (service_origin.is_some() && origin_of(&url) == service_origin)
+                || is_trusted_teams_media_host(&url);
+            if trusted && seen_urls.insert(url.clone()) {
+                out.push(Candidate {
+                    url,
+                    name: format!("inline-image-{i}-{j}"),
+                    mime: "image/*".into(),
+                    needs_bot_token: true,
+                });
+            }
+        }
+    }
     out
+}
+
+fn normalize_mime(raw: &str) -> String {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpg" => "image/jpeg".into(),
+        _ => base,
+    }
+}
+
+/// Sniffs concrete image/PDF MIME types from magic bytes so Teams' wildcard `image/*` or
+/// mislabeled inline attachments reach the vision pipeline with accurate MIME types.
+pub fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"%PDF") {
+        Some("application/pdf")
+    } else {
+        None
+    }
+}
+
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "application/pdf" => Some("pdf"),
+        _ => None,
+    }
 }
 
 fn mime_for_extension(ext: &str) -> &'static str {
@@ -240,6 +364,58 @@ fn mime_for_extension(ext: &str) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     }
+}
+
+fn extract_html_img_srcs(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("<img") {
+        let tag_start = offset + rel;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel;
+        let tag_orig = &html[tag_start..tag_end];
+        let tag_lower = &lower[tag_start..tag_end];
+        if let Some(src_rel) = find_attr_value(tag_orig, tag_lower, "src") {
+            let unescaped = src_rel.replace("&amp;", "&");
+            if !unescaped.is_empty() {
+                urls.push(unescaped);
+            }
+        }
+        offset = tag_end + 1;
+    }
+    urls
+}
+
+fn find_attr_value(tag_orig: &str, tag_lower: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=");
+    let mut start = 0;
+    while let Some(rel) = tag_lower[start..].find(&needle) {
+        let pos = start + rel;
+        let boundary_ok = pos == 0 || tag_lower.as_bytes()[pos - 1].is_ascii_whitespace();
+        let val_start = pos + needle.len();
+        if boundary_ok && val_start < tag_orig.len() {
+            let rest = &tag_orig[val_start..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    return Some(quoted[..end].trim().to_string());
+                }
+            } else if let Some(quoted) = rest.strip_prefix('\'') {
+                if let Some(end) = quoted.find('\'') {
+                    return Some(quoted[..end].trim().to_string());
+                }
+            } else {
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                return Some(rest[..end].trim().to_string());
+            }
+        }
+        start = val_start;
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +471,81 @@ impl Stager {
         (refs, errors)
     }
 
+    fn mime_allowed(&self, mime: &str) -> bool {
+        self.cfg
+            .allowed_mimes
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(mime))
+    }
+
+    fn precheck_allowed(&self, declared: &str, name: &str) -> bool {
+        if self.mime_allowed(declared) {
+            return true;
+        }
+        if declared == "image/*" {
+            return self
+                .cfg
+                .allowed_mimes
+                .iter()
+                .any(|m| m.to_ascii_lowercase().starts_with("image/"));
+        }
+        if (declared.is_empty() || declared == "application/octet-stream")
+            && let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
+        {
+            let guessed = mime_for_extension(ext);
+            return self.mime_allowed(guessed);
+        }
+        false
+    }
+
+    fn resolve_mime(
+        &self,
+        declared: &str,
+        response_ct: Option<&str>,
+        name: &str,
+        body: &[u8],
+    ) -> Result<String, String> {
+        if let Some(sniffed) = detect_mime_from_bytes(body) {
+            if self.mime_allowed(sniffed) {
+                return Ok(sniffed.to_string());
+            }
+            return Err(format!("media type {sniffed} is not allowed"));
+        }
+        if let Some(ct) = response_ct {
+            let norm = normalize_mime(ct);
+            if !norm.is_empty()
+                && norm != "application/octet-stream"
+                && norm != "image/*"
+                && self.mime_allowed(&norm)
+            {
+                return Ok(norm);
+            }
+        }
+        if !declared.is_empty()
+            && declared != "application/octet-stream"
+            && declared != "image/*"
+            && self.mime_allowed(declared)
+        {
+            return Ok(declared.to_string());
+        }
+        if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
+            let guessed = mime_for_extension(ext);
+            if guessed != "application/octet-stream" && self.mime_allowed(guessed) {
+                return Ok(guessed.to_string());
+            }
+        }
+        let label = if declared.is_empty() {
+            "unknown"
+        } else {
+            declared
+        };
+        Err(format!("media type {label} is not allowed"))
+    }
+
     fn fetch(&self, key: &str, index: usize, c: &Candidate) -> Result<AttachmentRef, String> {
         use std::net::ToSocketAddrs;
-        if !self.cfg.allowed_mimes.contains(&c.mime) {
+        let declared = normalize_mime(&c.mime);
+        if !self.precheck_allowed(&declared, &c.name) {
             return Err(format!("media type {} is not allowed", c.mime));
         }
         if !url_allowed(&c.url, self.cfg.allow_loopback_http) {
@@ -324,18 +572,31 @@ impl Stager {
             .timeout(Duration::from_secs(60))
             .redirects(0)
             .build();
-        let mut req = agent.get(&c.url);
-        if c.needs_bot_token {
-            let token = self
-                .tokens
-                .token()
-                .map_err(|e| format!("no bot token: {e}"))?;
-            req = req.set("Authorization", &format!("Bearer {token}"));
-        }
-        let resp = req.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("download answered HTTP {code}"),
-            ureq::Error::Transport(t) => format!("download failed: {}", t.kind()),
-        })?;
+        let mut refreshed = false;
+        let resp = loop {
+            let mut req = agent.get(&c.url);
+            if c.needs_bot_token {
+                let token = self
+                    .tokens
+                    .token()
+                    .map_err(|e| format!("no bot token: {e}"))?;
+                req = req.set("Authorization", &format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => break r,
+                Err(ureq::Error::Status(401, _)) if c.needs_bot_token && !refreshed => {
+                    refreshed = true;
+                    self.tokens.invalidate();
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    return Err(format!("download answered HTTP {code}"));
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    return Err(format!("download failed: {}", t.kind()));
+                }
+            }
+        };
+        let response_ct = resp.header("Content-Type").map(str::to_string);
         if resp
             .header("Content-Length")
             .and_then(|v| v.parse::<u64>().ok())
@@ -352,17 +613,29 @@ impl Stager {
         if size > self.cfg.max_bytes {
             return Err(format!("larger than {} bytes", self.cfg.max_bytes));
         }
+        let mime = self.resolve_mime(&declared, response_ct.as_deref(), &c.name, &body)?;
+        let staged_name = ensure_extension(&c.name, &mime);
         let dir = self.cfg.dir.join(key);
         std::fs::create_dir_all(&dir).map_err(|e| format!("staging failed: {}", e.kind()))?;
-        let path = dir.join(format!("{index}-{}", sanitize(&c.name, 80)));
+        let path = dir.join(format!("{index}-{}", sanitize(&staged_name, 80)));
         std::fs::write(&path, &body).map_err(|e| format!("staging failed: {}", e.kind()))?;
         Ok(AttachmentRef {
             handle: format!("attachment:teams:{key}-{index}"),
-            mime: c.mime.clone(),
+            mime,
             bytes: size,
-            name: Some(c.name.clone()),
+            name: Some(staged_name),
             path: Some(path.to_string_lossy().into_owned()),
         })
+    }
+}
+
+fn ensure_extension(name: &str, mime: &str) -> String {
+    if Path::new(name).extension().is_some() {
+        return name.to_string();
+    }
+    match extension_for_mime(mime) {
+        Some(ext) => format!("{name}.{ext}"),
+        None => name.to_string(),
     }
 }
 

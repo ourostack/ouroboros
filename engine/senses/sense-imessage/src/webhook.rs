@@ -151,21 +151,71 @@ impl Webhook {
                 msg_guid,
             );
         }
-        if !pending_attachments.is_empty() && std::fs::create_dir_all(&self.cfg.staging_dir).is_ok()
-        {
-            for (idx, desc) in pending_attachments.iter().enumerate() {
-                if let Ok(bytes) = self
-                    .api
-                    .download_attachment(&desc.guid, self.cfg.max_attachment_bytes)
+        if !pending_attachments.is_empty() {
+            let mut staged = Vec::new();
+            let mut errors = Vec::new();
+            if let Err(e) = std::fs::create_dir_all(&self.cfg.staging_dir) {
+                errors.push(serde_json::json!({
+                    "reason": format!("staging dir failed: {}", e.kind()),
+                }));
+            } else {
+                for (desc, mut slot) in pending_attachments.iter().zip(params.attachments.drain(..))
                 {
-                    let safe_name = sanitize_filename(&desc.guid, desc.name.as_deref());
-                    let path = self.cfg.staging_dir.join(safe_name);
-                    if std::fs::write(&path, &bytes).is_ok()
-                        && let Some(slot) = params.attachments.get_mut(idx)
+                    match self
+                        .api
+                        .download_attachment(&desc.guid, self.cfg.max_attachment_bytes)
                     {
-                        slot.bytes = bytes.len() as u64;
-                        slot.path = Some(path.to_string_lossy().into_owned());
+                        Ok(bytes) => {
+                            let mime = resolve_mime(&desc.mime, desc.name.as_deref(), &bytes);
+                            let safe_name =
+                                sanitize_filename(&desc.guid, desc.name.as_deref(), &mime);
+                            let path = self.cfg.staging_dir.join(safe_name);
+                            match std::fs::write(&path, &bytes) {
+                                Ok(()) => {
+                                    slot.mime = mime;
+                                    slot.bytes = bytes.len() as u64;
+                                    slot.path = Some(path.to_string_lossy().into_owned());
+                                    staged.push(slot);
+                                }
+                                Err(e) => {
+                                    errors.push(serde_json::json!({
+                                        "guid": desc.guid,
+                                        "name": desc.name,
+                                        "reason": format!("staging write failed: {}", e.kind()),
+                                    }));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(serde_json::json!({
+                                "guid": desc.guid,
+                                "name": desc.name,
+                                "reason": e.message,
+                            }));
+                        }
                     }
+                }
+            }
+            params.attachments = staged;
+            if !errors.is_empty() {
+                self.telemetry.emit(
+                    TelemetryEvent::new(
+                        "sense_imessage",
+                        "attachment_skipped",
+                        Level::Warn,
+                        now_ms(),
+                    )
+                    .attr("count", errors.len()),
+                );
+                if let Some(meta) = params.transport_meta.as_object_mut() {
+                    meta.insert("attachment_errors".into(), Value::Array(errors));
+                }
+                if params.content_blocks.is_empty() && params.attachments.is_empty() {
+                    params
+                        .content_blocks
+                        .push(ouro_sense_sdk::ContentBlock::Text {
+                            text: "[attachment could not be fetched]".into(),
+                        });
                 }
             }
         }
@@ -190,7 +240,77 @@ impl Webhook {
     }
 }
 
-fn sanitize_filename(guid: &str, name: Option<&str>) -> String {
+fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
+    if let Some(sniffed) = detect_mime_from_bytes(bytes) {
+        return sniffed.to_string();
+    }
+    let norm = declared
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let norm = if norm == "image/jpg" {
+        "image/jpeg".to_string()
+    } else {
+        norm
+    };
+    if !norm.is_empty() && norm != "application/octet-stream" {
+        return norm;
+    }
+    if let Some(ext) = name
+        .and_then(|n| std::path::Path::new(n).extension())
+        .and_then(|e| e.to_str())
+    {
+        return mime_for_extension(ext).to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("image/heic")
+    } else if bytes.starts_with(b"%PDF") {
+        Some("application/pdf")
+    } else {
+        None
+    }
+}
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" | "heif" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" => "heic",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+fn sanitize_filename(guid: &str, name: Option<&str>, mime: &str) -> String {
     let raw = name.unwrap_or(guid);
     let clean: String = raw
         .chars()
@@ -203,7 +323,7 @@ fn sanitize_filename(guid: &str, name: Option<&str>) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     if clean.is_empty() || clean == "." || clean == ".." {
-        format!("{hash}.bin")
+        format!("{hash}.{}", extension_for_mime(mime))
     } else {
         format!("{hash}-{clean}")
     }

@@ -107,10 +107,13 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         });
     }
 
-    let text = data
+    let text: String = data
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .chars()
+        .filter(|c| !matches!(c, '\u{fffc}' | '\u{200b}' | '\u{feff}'))
+        .collect::<String>()
         .trim()
         .to_string();
     let pending_attachments = extract_attachments(data);

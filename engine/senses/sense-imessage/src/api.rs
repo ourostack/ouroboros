@@ -133,6 +133,83 @@ impl BlueBubblesApi {
         }
     }
 
+    /// Sends a local file attachment via BlueBubbles' multipart attachment endpoint.
+    pub fn send_attachment(
+        &self,
+        chat_guid: &str,
+        file_path: &std::path::Path,
+        filename: &str,
+        mime: &str,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
+        let bytes = std::fs::read(file_path).map_err(|e| {
+            RpcError::new(
+                code::TERMINAL,
+                format!("cannot read attachment file: {}", e.kind()),
+            )
+        })?;
+        let path = "api/v1/message/attachment";
+        let url = self.endpoint(path)?;
+        let boundary = format!("ouro-bb-boundary-{}", now_ms());
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+            .collect();
+        let safe_name = if safe_name.trim().is_empty() {
+            "attachment.bin".to_string()
+        } else {
+            safe_name
+        };
+        let safe_mime = if mime.trim().is_empty() || mime.contains(['\r', '\n']) {
+            "application/octet-stream"
+        } else {
+            mime.trim()
+        };
+        let mut body = Vec::with_capacity(bytes.len() + 512);
+        for (field, val) in [
+            ("chatGuid", chat_guid),
+            ("tempGuid", temp_guid),
+            ("name", safe_name.as_str()),
+            ("method", "private-api"),
+        ] {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{val}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{safe_name}\"\r\nContent-Type: {safe_mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let resp = self
+            .agent
+            .post(&url)
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send_bytes(&body);
+        let outcome = handle_json_response(path, resp, &self.password);
+        let now = now_ms();
+        match outcome {
+            Ok(parsed) => {
+                self.send_health.record_ok(now);
+                Ok(extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string()))
+            }
+            Err(err) => {
+                self.send_health.record_failure(now, &err.message);
+                Err(err)
+            }
+        }
+    }
+
     /// Edits an already-sent message via the BlueBubbles private API.
     pub fn edit_message(&self, message_guid: &str, edited_text: &str) -> Result<(), RpcError> {
         let path = format!("api/v1/message/{}/edit", encode_segment(message_guid));

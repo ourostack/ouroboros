@@ -391,3 +391,177 @@ fn numbered_reply_answers_an_offered_option_once() {
         "options are single-use"
     );
 }
+
+#[test]
+fn inline_images_stage_wildcard_mimes_magic_bytes_html_img_and_401_retry() {
+    use sense_teams::TokenProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RotatingToken(AtomicUsize);
+    impl TokenProvider for RotatingToken {
+        fn token(&self) -> Result<String, String> {
+            Ok(format!("tok-{}", self.0.load(Ordering::SeqCst)))
+        }
+        fn invalidate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let fake = Fake::start();
+    // Real magic headers for PNG, JPEG, WebP, GIF, PDF, plus an executable disguised as image/*.
+    fake.serve_file(
+        "/v3/attachments/img-png/views/original",
+        b"\x89PNG\r\n\x1a\npayload",
+    );
+    fake.serve_file(
+        "/v3/attachments/img-jpg/views/original",
+        &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+    );
+    fake.serve_file(
+        "/v3/attachments/img-webp/views/original",
+        b"RIFF\x24\x00\x00\x00WEBPdata",
+    );
+    fake.serve_file("/v3/attachments/img-gif/views/original", b"GIF89a\x01\x00");
+    fake.serve_file("/files/deck.pdf", b"%PDF-1.7\nbody");
+    fake.serve_file(
+        "/v3/attachments/fake-img/views/original",
+        b"MZ\x90\x00not-an-image",
+    );
+    // First GET returns 401 -> stager invalidates token and retries with refreshed token.
+    fake.fail_next_get(401);
+
+    let staging = tempfile::tempdir().unwrap();
+    let hub = Arc::new(Hub::new());
+    let sink = Arc::new(Sink::default());
+    let mut sc = StagerConfig::new(staging.path().to_path_buf());
+    sc.allow_loopback_http = true;
+    let tokens = Arc::new(RotatingToken(AtomicUsize::new(1)));
+    let webhook = Webhook::new(
+        JwtValidator::new(Arc::new(StaticKeySet::new(vec![key().jwk.clone()])), APP_ID),
+        WebhookConfig {
+            allowed_tenants: vec![],
+            allow_loopback_http: true,
+        },
+        Arc::clone(&hub),
+        Arc::new(Stager::new(sc, tokens.clone())),
+        sink.clone(),
+        Arc::new(NullSink),
+    );
+
+    let mut act = message(&fake.url, "img-all", "check these screenshots");
+    act["attachments"] = json!([
+        // Inline PNG with Teams' literal `image/*` wildcard and no filename.
+        {"contentType": "image/*", "contentUrl": format!("{}/v3/attachments/img-png/views/original", fake.url)},
+        // Mislabeled `image/png; charset=utf-8` whose real bytes are JPEG.
+        {"contentType": "image/png; charset=utf-8", "name": "photo.jpg",
+         "contentUrl": format!("{}/v3/attachments/img-jpg/views/original", fake.url)},
+        // Inline GIF with uppercase MIME.
+        {"contentType": "IMAGE/GIF", "name": "anim.gif",
+         "contentUrl": format!("{}/v3/attachments/img-gif/views/original", fake.url)},
+        // File download missing `fileType` — falls back to filename extension + magic bytes.
+        {"contentType": "application/vnd.microsoft.teams.file.download.info", "name": "deck.pdf",
+         "content": {"downloadUrl": format!("{}/files/deck.pdf", fake.url)}},
+        // Inline WebP embedded ONLY in `text/html` `<img src="...">` (plus a duplicate PNG that must not be fetched twice).
+        {"contentType": "text/html",
+         "content": format!(
+             "<p><img src=\"{}/v3/attachments/img-webp/views/original\"><img src=\"{}/v3/attachments/img-png/views/original\"></p>",
+             fake.url, fake.url
+         )},
+        // Executable disguised as `image/*` must be rejected after magic inspection.
+        {"contentType": "image/*", "contentUrl": format!("{}/v3/attachments/fake-img/views/original", fake.url)},
+    ]);
+
+    let reply = webhook.handle(Some(&bearer(&fake.url)), act.to_string().as_bytes());
+    assert_eq!(reply.status, 200);
+    let ev = sink.wait_events(1);
+    assert_eq!(ev.len(), 1);
+    let p = &ev[0];
+
+    let mimes: Vec<&str> = p.attachments.iter().map(|a| a.mime.as_str()).collect();
+    assert_eq!(
+        mimes,
+        vec![
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "application/pdf",
+            "image/webp"
+        ]
+    );
+    assert!(
+        p.attachments[0].name.as_deref().unwrap().ends_with(".png"),
+        "unnamed wildcard image gets .png extension: {:?}",
+        p.attachments[0].name
+    );
+    assert!(p.attachments[4].name.as_deref().unwrap().ends_with(".webp"));
+    for att in &p.attachments {
+        let path = att.path.as_deref().expect("staged path");
+        assert!(std::path::Path::new(path).is_file());
+    }
+    // Disguised executable rejected cleanly into attachment_errors.
+    let errs = p.transport_meta["attachment_errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0]["reason"].as_str().unwrap().contains("not allowed"));
+    // 401 triggered a single token refresh.
+    assert_eq!(tokens.0.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn reactions_avoid_message_id_collision_and_suppress_blank_turns() {
+    let r = rig(&[], true, 1 << 20);
+
+    // 1. User sends message with id "msg-42".
+    let user_msg = message(SVC, "msg-42", "hello team");
+    assert_eq!(post(&r, &user_msg).status, 200);
+    assert_eq!(r.sink.wait_events(1).len(), 1);
+
+    // 2. Reaction reusing the SAME activity id "msg-42" (real Teams behavior) is NOT dropped as a
+    //    duplicate of the message, and does NOT overwrite ReplyMap!
+    let mut rxn_like = message(SVC, "msg-42", "");
+    rxn_like["type"] = json!("messageReaction");
+    rxn_like["replyToId"] = json!("msg-42");
+    rxn_like["reactionsAdded"] = json!([{"type": "like"}]);
+    rxn_like.as_object_mut().unwrap().remove("text");
+    assert_eq!(post(&r, &rxn_like).status, 200);
+    assert_eq!(r.sink.wait_events(2).len(), 2);
+
+    // Exact retry of the same reaction IS deduplicated.
+    assert_eq!(post(&r, &rxn_like).status, 200);
+    assert_eq!(r.sink.events.lock().unwrap().len(), 2);
+
+    // Distinct reaction ("heart") on the same message id "msg-42" IS delivered.
+    let mut rxn_heart = rxn_like.clone();
+    rxn_heart["reactionsAdded"] = json!([{"type": "heart"}]);
+    assert_eq!(post(&r, &rxn_heart).status, 200);
+    assert_eq!(r.sink.wait_events(3).len(), 3);
+
+    // 3. Removal-only reaction produces ZERO inbound events (no spurious blank turn).
+    let mut rxn_removed = message(SVC, "msg-42", "");
+    rxn_removed["type"] = json!("messageReaction");
+    rxn_removed["replyToId"] = json!("msg-42");
+    rxn_removed["reactionsAdded"] = json!([]);
+    rxn_removed["reactionsRemoved"] = json!([{"type": "like"}]);
+    rxn_removed.as_object_mut().unwrap().remove("text");
+    assert_eq!(post(&r, &rxn_removed).status, 200);
+
+    // 4. Empty reaction kind & mention-only / zero-width-space messages produce ZERO turns.
+    let mut rxn_blank = message(SVC, "msg-42", "");
+    rxn_blank["type"] = json!("messageReaction");
+    rxn_blank["replyToId"] = json!("msg-42");
+    rxn_blank["reactionsAdded"] = json!([{"type": "   "}]);
+    rxn_blank.as_object_mut().unwrap().remove("text");
+    assert_eq!(post(&r, &rxn_blank).status, 200);
+
+    let mut mention_only = message(SVC, "blank-1", "<at>Bot</at>\u{200b}  \u{feff}");
+    mention_only["entities"] = json!([
+        {"type": "mention", "text": "<at>Bot</at>", "mentioned": {"id": "28:bot-1", "name": "Bot"}},
+    ]);
+    assert_eq!(post(&r, &mention_only).status, 200);
+
+    // Still only 3 events total (message + like + heart).
+    assert_eq!(r.sink.events.lock().unwrap().len(), 3);
+    assert_eq!(
+        r.hub.reply_to("19:conv-1@thread.v2", None).as_deref(),
+        Some("msg-42")
+    );
+}

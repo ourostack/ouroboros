@@ -99,6 +99,8 @@ pub struct Activity {
     #[serde(default)]
     pub reactions_added: Vec<MessageReaction>,
     #[serde(default)]
+    pub reactions_removed: Vec<MessageReaction>,
+    #[serde(default)]
     pub channel_data: Option<ChannelData>,
 }
 
@@ -147,8 +149,36 @@ impl Activity {
                 text = text.replace(tag, &format!("@{name}"));
             }
         }
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        let stripped: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+            .collect();
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
     }
+}
+
+/// True for HTTPS URLs hosted on Microsoft's Bot Framework / Teams media domains where the bot's
+/// bearer token may safely be sent to fetch inline images.
+pub fn is_trusted_teams_media_host(url: &str) -> bool {
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        return false;
+    }
+    let Some(host) = host_of(url) else {
+        return false;
+    };
+    let bare = host.trim_matches(['[', ']']);
+    const SUFFIXES: [&str; 4] = [
+        "botframework.com",
+        "trafficmanager.net",
+        "teams.microsoft.com",
+        "skype.com",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        bare == *suffix
+            || (bare.len() > suffix.len()
+                && bare.ends_with(suffix)
+                && bare.as_bytes()[bare.len() - suffix.len() - 1] == b'.')
+    })
 }
 
 /// True for non-private `https` URLs, and for loopback `http`/`https` ONLY when

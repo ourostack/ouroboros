@@ -738,3 +738,354 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
 
     sense.stop();
 }
+
+#[test]
+fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconnect() {
+    use ouro_sense_sdk::{SenseHandler, TypingParams, TypingState};
+    use sense_imessage::{
+        BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig, ShutdownSignal,
+    };
+
+    type MethodCallLog = Arc<Mutex<Vec<(String, String)>>>;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let bb_addr = server.server_addr().to_ip().unwrap();
+    let calls: MethodCallLog = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = Arc::clone(&calls);
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let method = req.method().to_string();
+            let url = req.url().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            calls_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((method, url.clone()));
+            let reply = if url.starts_with("/api/v1/message/text") {
+                json!({"status": 200, "data": {"guid": "bb-msg-1"}}).to_string()
+            } else {
+                json!({"status": 200}).to_string()
+            };
+            let _ = req.respond(tiny_http::Response::from_string(reply));
+        }
+    });
+
+    let api = Arc::new(
+        BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: format!("http://{bb_addr}"),
+            password: "pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    let handler = IMessageHandler::new(
+        api,
+        OutboundConfig {
+            typing_refresh_ms: 4_000,
+            typing_max_ms: 120_000,
+            ..OutboundConfig::default()
+        },
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+    let chat = "iMessage;-;+15550177777";
+    let tp = |state| TypingParams {
+        meta: ouro_sense_sdk::HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        transport: "imessage".into(),
+        conversation_id: chat.into(),
+        thread_id: None,
+        state,
+    };
+    let count_typing = |m: &str| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, url)| method == m && url.contains("/typing"))
+            .count()
+    };
+
+    // 1. Start typing, refresh via tick, then reply -> automatically stops typing with DELETE.
+    handler.typing(tp(TypingState::Start));
+    assert_eq!(count_typing("POST"), 1);
+    let now = ouro_sense_sdk::now_ms();
+    handler.tick(now + 4_500);
+    assert_eq!(count_typing("POST"), 2);
+    handler
+        .outbound(OutboundParams {
+            meta: ouro_sense_sdk::HostMeta {
+                nonce: "n".into(),
+                seq: 2,
+            },
+            idempotency_key: "reply-clears-typing".into(),
+            transport: "imessage".into(),
+            conversation_id: chat.into(),
+            thread_id: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: "Done!".into(),
+            composed_ui: None,
+            attachments: vec![],
+        })
+        .unwrap();
+    assert_eq!(count_typing("DELETE"), 1);
+    handler.tick(now + 12_000);
+    assert_eq!(count_typing("POST"), 2, "no further typing after reply");
+
+    // 2. Expiry past typing_max_ms sends DELETE .../typing cleanly.
+    handler.typing(tp(TypingState::Start));
+    let start_ts = ouro_sense_sdk::now_ms();
+    assert_eq!(count_typing("POST"), 3);
+    handler.tick(start_ts + 125_000);
+    assert_eq!(count_typing("DELETE"), 2, "expired typing must send DELETE");
+
+    // 3. Pause clears active typing with DELETE .../typing.
+    handler.typing(tp(TypingState::Start));
+    assert_eq!(count_typing("POST"), 4);
+    handler.pause(true);
+    assert_eq!(count_typing("DELETE"), 3, "pause must send DELETE");
+    handler.pause(false);
+
+    // 4. End-to-end disconnect cleanup: dropping the host connection triggers DELETE .../typing via upkeep.
+    let (host, connector) = MockHost::new("tok-bb-dc", Limits::default(), true);
+    let connector_handle = connector.share();
+    let staging = tempfile::tempdir().unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "pass",
+        "hook",
+        staging.path().to_path_buf(),
+    );
+    cfg.outbound.typing_refresh_ms = 500;
+    let sense =
+        IMessageSense::start(cfg, "tok-bb-dc", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+
+    let deletes_before = count_typing("DELETE");
+    let posts_before = count_typing("POST");
+    assert!(host.push(method::TYPING, &tp(TypingState::Start), None));
+    for _ in 0..120 {
+        if count_typing("POST") > posts_before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(count_typing("POST") > posts_before);
+
+    MockHost::refuse_next(&connector_handle, 99);
+    host.drop_connection();
+    for _ in 0..100 {
+        if count_typing("DELETE") > deletes_before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        count_typing("DELETE") > deletes_before,
+        "host disconnect must trigger DELETE /typing"
+    );
+    sense.stop();
+}
+
+#[test]
+fn imessage_mobile_formatting_cleans_markdown_and_never_splits_urls() {
+    use sense_imessage::{chunk_imessage, format_for_imessage};
+
+    let md = "\
+### Deploy Summary
+**Status**: *green* on `prod_east_1` (2 * 3 * 4 checks)
+See [Release PR #42](https://github.com/ourostack/ouroboros/pull/42) for details.
+
+| Env | Result |
+|---|---|
+| prod | **ok** |
+
+```rust
+let raw_stars = \"**keep inside code**\";
+```";
+
+    let formatted = format_for_imessage(md);
+    assert!(
+        !formatted.contains("**Status**")
+            && !formatted.contains("**ok**")
+            && !formatted.contains("###")
+            && !formatted.contains("```"),
+        "ugly markdown markers leaked into iMessage text:\n{formatted}"
+    );
+    assert!(formatted.contains("Deploy Summary"));
+    assert!(formatted.contains("Status: green on prod_east_1 (2 * 3 * 4 checks)"));
+    assert!(
+        formatted.contains("Release PR #42: https://github.com/ourostack/ouroboros/pull/42"),
+        "markdown link should format cleanly for mobile tapping:\n{formatted}"
+    );
+    assert!(formatted.contains("- Env: prod, Result: ok"));
+    assert!(
+        formatted.contains("let raw_stars = \"**keep inside code**\";"),
+        "code body should be preserved verbatim:\n{formatted}"
+    );
+
+    let url = "https://example.com/very/long/path/to/report?id=1234567890";
+    let long = format!("Please review this link right now: {url} and reply when ready.");
+    let chunks = chunk_imessage(&long, 60);
+    assert!(
+        chunks.iter().any(|c| c.contains(url)),
+        "URL was split across chunks: {chunks:?}"
+    );
+}
+
+#[test]
+fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
+    use ouro_sense_sdk::AttachmentRef;
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let bb_addr = server.server_addr().to_ip().unwrap();
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let mut body = Vec::new();
+            let _ = req.as_reader().read_to_end(&mut body);
+            let body_lossy = String::from_utf8_lossy(&body).into_owned();
+            seen_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((url.clone(), body_lossy));
+            if url.starts_with("/api/v1/attachment/att-png/download") {
+                let _ = req.respond(tiny_http::Response::from_data(
+                    b"\x89PNG\r\n\x1a\nimg".to_vec(),
+                ));
+            } else if url.starts_with("/api/v1/attachment/att-bad/download") {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"message":"not found"}"#)
+                        .with_status_code(404),
+                );
+            } else if url.starts_with("/api/v1/message/attachment") {
+                let _ = req.respond(tiny_http::Response::from_string(
+                    json!({"status": 200, "data": {"guid": "bb-att-sent-1"}}).to_string(),
+                ));
+            } else {
+                let _ = req.respond(tiny_http::Response::from_string(
+                    json!({"status": 200, "data": {"guid": "bb-txt-sent-1"}}).to_string(),
+                ));
+            }
+        }
+    });
+
+    let (host, connector) = MockHost::new("tok-bb-att", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "tok-bb-att", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    // 1. Inbound photo with Apple's `\u{fffc}` text and generic `application/octet-stream` MIME
+    //    gets `\u{fffc}` stripped and real `image/png` MIME sniffed from magic bytes!
+    let inbound_payload = json!({
+        "type": "new-message",
+        "data": {
+            "guid": "msg-att-1",
+            "isFromMe": false,
+            "chatGuid": "iMessage;-;+15550188888",
+            "handle": {"address": "+15550188888"},
+            "text": "\u{fffc}check this",
+            "attachments": [
+                {"guid": "att-png", "mimeType": "application/octet-stream", "totalBytes": 11, "transferName": "shot.png"},
+                {"guid": "att-bad", "mimeType": "image/jpeg", "totalBytes": 100, "transferName": "missing.jpg"}
+            ]
+        }
+    });
+    let resp = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-BlueBubbles-Secret", "hook-secret")
+        .send_string(&inbound_payload.to_string())
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let Frame::Request { params, .. } = host
+        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .expect("inbound attachment event")
+    else {
+        panic!("expected request");
+    };
+    assert_eq!(params["content_blocks"][0]["text"], "check this");
+    let atts = params["attachments"].as_array().unwrap();
+    assert_eq!(
+        atts.len(),
+        1,
+        "failed download must not forward unbacked slot"
+    );
+    assert_eq!(atts[0]["mime"], "image/png");
+    assert!(std::path::Path::new(atts[0]["path"].as_str().unwrap()).is_file());
+    let errs = params["transport_meta"]["attachment_errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(errs.len(), 1);
+
+    // 2. Outbound message with a real local file uploads via `/api/v1/message/attachment`, and an
+    //    unbacked attachment (no path) is noted in text rather than silently dropped.
+    let local_file = staging.path().join("out.png");
+    std::fs::write(&local_file, b"\x89PNG\r\n\x1a\nout").unwrap();
+    let out = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "out-att-1".into(),
+        transport: "imessage".into(),
+        conversation_id: "iMessage;-;+15550188888".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Here is the chart".into(),
+        composed_ui: None,
+        attachments: vec![
+            AttachmentRef {
+                handle: "attachment:imessage:local-1".into(),
+                mime: "image/png".into(),
+                bytes: 11,
+                name: Some("chart.png".into()),
+                path: Some(local_file.to_string_lossy().into_owned()),
+            },
+            AttachmentRef {
+                handle: "attachment:imessage:missing-2".into(),
+                mime: "application/pdf".into(),
+                bytes: 42,
+                name: Some("brief.pdf".into()),
+                path: None,
+            },
+        ],
+    };
+    assert!(host.push(method::OUTBOUND, &out, Some(401)));
+    assert!(matches!(
+        host.recv(Duration::from_secs(2)),
+        Some(Frame::Response {
+            id: 401,
+            outcome: Ok(_)
+        })
+    ));
+    let recorded = seen.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|(u, b)| u.starts_with("/api/v1/message/attachment") && b.contains("chart.png")),
+        "local attachment must upload to /api/v1/message/attachment"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(u, b)| u.starts_with("/api/v1/message/text")
+                && b.contains("brief.pdf")
+                && b.contains("not delivered")),
+        "unbacked attachment must be noted, not silently dropped"
+    );
+
+    sense.stop();
+}

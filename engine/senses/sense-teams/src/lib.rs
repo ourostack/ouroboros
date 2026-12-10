@@ -44,9 +44,11 @@
 pub mod activity;
 pub mod card;
 pub mod connector;
+pub mod health;
 pub mod hub;
 pub mod inbound;
 pub mod jwt;
+pub mod markdown;
 pub mod outbound;
 pub mod server;
 pub mod token;
@@ -54,16 +56,18 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use connector::BotApi;
+pub use health::{SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES};
 pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
 pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
+pub use markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_markdown_bounded, chunk_teams_markdown};
 pub use outbound::{OutboundConfig, ShutdownSignal, TeamsHandler};
 pub use server::WebhookServer;
 pub use token::{ClientCredentials, StaticToken, TokenProvider};
@@ -98,6 +102,8 @@ pub struct TeamsConfig {
     pub allow_loopback_http: bool,
     pub outbound: OutboundConfig,
     pub max_attachment_bytes: u64,
+    /// Additional secrets (such as the Bot Framework app secret) to scrub from `/health` errors.
+    pub redact_secrets: Vec<String>,
 }
 
 impl TeamsConfig {
@@ -111,6 +117,7 @@ impl TeamsConfig {
             allow_loopback_http: false,
             outbound: OutboundConfig::default(),
             max_attachment_bytes: 10 * 1024 * 1024,
+            redact_secrets: vec![],
         }
     }
 }
@@ -120,6 +127,7 @@ pub struct TeamsSense {
     client: Arc<SenseClient>,
     server: Option<WebhookServer>,
     handler: Arc<TeamsHandler>,
+    send_health: Arc<SendHealth>,
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
 }
@@ -134,13 +142,22 @@ impl TeamsSense {
         tokens: Arc<dyn TokenProvider>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<TeamsSense> {
+        let send_health = Arc::new(SendHealth::new());
+        send_health.register_secret(sense_token);
+        for secret in &cfg.redact_secrets {
+            send_health.register_secret(secret);
+        }
         let hub = Arc::new(match cfg.conversations_file.clone() {
             Some(path) => {
                 Hub::with_conversations_file(path, cfg.allow_loopback_http, Some(&cfg.app_id))?
             }
             None => Hub::new(),
         });
-        let api = Arc::new(BotApi::new(Arc::clone(&tokens), cfg.allow_loopback_http));
+        let api = Arc::new(BotApi::with_send_health(
+            Arc::clone(&tokens),
+            cfg.allow_loopback_http,
+            Arc::clone(&send_health),
+        ));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(TeamsHandler::new(
             Arc::clone(&hub),
@@ -169,12 +186,21 @@ impl TeamsSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, webhook)?;
+        let server = WebhookServer::start(&cfg.listen, webhook, Arc::clone(&send_health))?;
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
+            let client_weak = Arc::downgrade(&client);
             std::thread::spawn(move || {
+                let mut last_reconnects = 0u64;
                 while !shutdown.wait(Duration::from_millis(500)) {
+                    if let Some(c) = client_weak.upgrade() {
+                        let reconnects = c.counters().get("reconnects").copied().unwrap_or(0);
+                        if c.health().0 == HealthStatus::Error || reconnects > last_reconnects {
+                            last_reconnects = reconnects;
+                            handler.stop_all_typing();
+                        }
+                    }
                     handler.tick(ouro_sense_sdk::now_ms());
                 }
             })
@@ -183,6 +209,7 @@ impl TeamsSense {
             client,
             server: Some(server),
             handler,
+            send_health,
             shutdown,
             upkeep: Some(upkeep),
         })
@@ -200,16 +227,21 @@ impl TeamsSense {
         &self.handler
     }
 
+    pub fn send_health(&self) -> &Arc<SendHealth> {
+        &self.send_health
+    }
+
     /// Blocks until the host asks the plugin to shut down.
     pub fn wait_for_shutdown(&self) {
         while !self.shutdown.wait(Duration::from_secs(1)) {}
     }
 
-    /// Stops listening, settles open streams and disconnects from the host.
+    /// Stops listening, clears typing, settles open streams and disconnects from the host.
     pub fn stop(mut self) {
         if let Some(server) = self.server.take() {
             server.stop();
         }
+        self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();
         if let Some(t) = self.upkeep.take() {

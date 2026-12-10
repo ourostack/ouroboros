@@ -1,5 +1,6 @@
-//! The HTTP listener in front of [`Webhook`].
+//! The HTTP listener in front of [`Webhook`] (`POST /api/messages`) and health (`GET /health`).
 
+use crate::health::SendHealth;
 use crate::webhook::{MESSAGES_PATH, Reply, Webhook};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -9,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
+const HEALTH_PATH: &str = "/health";
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 
@@ -19,7 +21,11 @@ pub struct WebhookServer {
 }
 
 impl WebhookServer {
-    pub fn start(listen: &str, webhook: Arc<Webhook>) -> std::io::Result<Self> {
+    pub fn start(
+        listen: &str,
+        webhook: Arc<Webhook>,
+        send_health: Arc<SendHealth>,
+    ) -> std::io::Result<Self> {
         let server = Server::http(listen).map_err(|e| std::io::Error::other(e.to_string()))?;
         let addr = server
             .server_addr()
@@ -46,9 +52,10 @@ impl WebhookServer {
                     continue;
                 }
                 let webhook = Arc::clone(&webhook);
+                let send_health = Arc::clone(&send_health);
                 let active = Arc::clone(&active);
                 std::thread::spawn(move || {
-                    serve(request, &webhook);
+                    serve(request, &webhook, &send_health);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -78,8 +85,29 @@ impl Drop for WebhookServer {
     }
 }
 
-fn serve(mut request: Request, webhook: &Webhook) {
+fn serve(mut request: Request, webhook: &Webhook, send_health: &SendHealth) {
     let path = request.url().split('?').next().unwrap_or("").to_string();
+    if path == HEALTH_PATH {
+        let reply = if *request.method() == Method::Get {
+            let snapshot = send_health.snapshot();
+            let status = if snapshot.ok { 200 } else { 503 };
+            let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| {
+                format!(
+                    r#"{{"ok":{},"consecutive_send_failures":{},"last_success_ms":null}}"#,
+                    snapshot.ok, snapshot.consecutive_send_failures
+                )
+            });
+            Reply {
+                status,
+                body: Some(body),
+                retry_after_secs: None,
+            }
+        } else {
+            plain(405)
+        };
+        respond(request, &reply);
+        return;
+    }
     let reply = if path != MESSAGES_PATH {
         plain(404)
     } else if *request.method() != Method::Post {
