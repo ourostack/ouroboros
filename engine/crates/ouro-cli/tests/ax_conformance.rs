@@ -139,6 +139,8 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "mcp-serve",
         "acp-serve",
         "run-turn",
+        "chat",
+        "update",
         "help",
     ];
     for name in required_commands {
@@ -307,7 +309,41 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(v["action"], "run-turn");
     assert_eq!(v["data"]["text"], "synthetic reply: hello ax");
 
-    // 9. down (when not running -> clean idempotent outcome)
+    // 9. chat (piped non-TTY fallback + slash commands + valid outcome/1 in --json mode)
+    let chat_args: Vec<String> = [
+        "chat",
+        "--bundle",
+        b,
+        "--synthetic",
+        "--session",
+        "ax-repl",
+        "--trust",
+        "family",
+        "--json",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let chat_script = b"/status\nhello repl\n/tools\n/quit\n".to_vec();
+    let chat_out = run(&chat_args, &mut Cursor::new(chat_script));
+    assert_eq!(chat_out.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&chat_out);
+    assert_eq!(v["action"], "chat");
+    assert_eq!(v["data"]["turns"], 1);
+    assert_eq!(v["data"]["commands"], 3);
+
+    // 10. update validates --repo and --version flags deterministically with EXIT_USAGE (2)
+    let bad_repo = call(&["update", "--repo", "not-a-repo", "--check"]);
+    assert_eq!(bad_repo.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&bad_repo);
+
+    let bad_ver = call(&["update", "--version", "v1-0.1.0", "--check", "--json"]);
+    assert_eq!(bad_ver.exit, EXIT_USAGE);
+    let v = assert_valid_ax_outcome(&bad_ver);
+    assert_eq!(v["state"], "refused");
+    assert_eq!(v["error"]["code"], "usage");
+
+    // 11. down (when not running -> clean idempotent outcome)
     let down = call(&["down", "--bundle", b, "--json"]);
     assert_eq!(down.exit, EXIT_DONE);
     let v = assert_valid_ax_outcome(&down);
@@ -456,6 +492,44 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
         turn_json["data"]["text"],
         "synthetic reply: via live daemon"
     );
+
+    // `chat` pipes cleanly through the live daemon Control API in non-TTY mode!
+    let mut chat_child = Command::new(exe)
+        .args([
+            "chat",
+            "--bundle",
+            b,
+            "--session",
+            "live-chat",
+            "--trust",
+            "family",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut child_in = chat_child.stdin.take().unwrap();
+        child_in
+            .write_all(b"/status\nhello live chat\n/sessions\n/quit\n")
+            .unwrap();
+    }
+    let chat_out = chat_child.wait_with_output().unwrap();
+    assert!(
+        chat_out.status.success(),
+        "chat failed: stderr={}",
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    let chat_stdout = String::from_utf8_lossy(&chat_out.stdout);
+    assert!(chat_stdout.contains("mode=daemon"), "{chat_stdout}");
+    assert!(
+        chat_stdout.contains("synthetic reply: hello live chat"),
+        "{chat_stdout}"
+    );
+    assert!(chat_stdout.contains("live-cli"), "{chat_stdout}");
+    assert!(chat_stdout.contains("goodbye."), "{chat_stdout}");
 
     // `senses --pause` toggles live daemon pause!
     let paused = run_bin(&["senses", "--bundle", b, "--pause", "--json"]);

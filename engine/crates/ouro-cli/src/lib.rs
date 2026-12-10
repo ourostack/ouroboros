@@ -10,7 +10,9 @@
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
 pub mod ax;
+pub mod chat;
 mod serve;
+pub mod updater;
 
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
@@ -28,7 +30,7 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
@@ -433,6 +435,68 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 run-turn --synthetic --message 'hello' --json",
     },
     Command {
+        name: "chat",
+        aliases: &[],
+        summary: "Start an interactive terminal chat REPL (or piped non-TTY loop) with slash commands",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt("session", "Session id to start or resume (default: chat)"),
+            LANE,
+            Flag::enum_opt(
+                "trust",
+                &["family", "friend"],
+                "Trust level for chat turns: family or friend (default: family)",
+            ),
+            Flag::bool_opt(
+                "local",
+                "Run turns locally even if ouro-daemon is running for this bundle",
+            ),
+            SYNTHETIC,
+            CRED_FILE,
+            ALLOW_ENV,
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "bundle_not_ready",
+            "credential_required",
+            "provider_unsupported",
+        ],
+        example: "ouro-v2 chat --bundle ~/AgentBundles/me.ouro --trust family",
+    },
+    Command {
+        name: "update",
+        aliases: &[],
+        summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        flags: &[
+            Flag::bool_opt(
+                "check",
+                "Check for the latest v2-* release and print its SHA-256 without modifying disk",
+            ),
+            Flag::str_opt(
+                "version",
+                "Specific v2-* release tag to check or install (e.g. v2-0.1.0)",
+            ),
+            Flag::str_opt(
+                "install-dir",
+                "Target directory for atomic binary installation (default: directory of current ouro-v2 binary)",
+            ),
+            Flag::str_opt(
+                "repo",
+                "GitHub repository in <owner>/<repo> form (default: ourostack/ouroboros)",
+            ),
+        ],
+        refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
+        example: "ouro-v2 update --check --json",
+    },
+    Command {
         name: "help",
         aliases: &[],
         summary: "Print machine-readable command catalog (--json) or human help",
@@ -620,7 +684,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             json = true;
         } else if a == "--help" || a == "-h" {
             help_flag = true;
-        } else if a == "--version" || a == "-V" {
+        } else if (a == "--version" || a == "-V") && words.is_empty() && raw_flags.is_empty() {
             version_flag = true;
         } else if let Some(rest) = a.strip_prefix("--") {
             if let Some((name, val)) = rest.split_once('=') {
@@ -2085,6 +2149,191 @@ fn execute(
         });
     }
 
+    if p.command == "update" {
+        let repo = flag(p, "repo").unwrap_or(updater::DEFAULT_REPO);
+        if let Err(problem) = updater::validate_repo(repo) {
+            return Err(Usage {
+                thing: "--repo".into(),
+                problem,
+                fix: format!("pass `--repo {}`", updater::DEFAULT_REPO),
+                valid: vec![updater::DEFAULT_REPO.into()],
+            });
+        }
+        let requested_version = flag(p, "version").map(str::to_string);
+        if let Some(ref tag) = requested_version
+            && let Err(problem) = updater::validate_tag(tag)
+        {
+            return Err(Usage {
+                thing: "--version".into(),
+                problem,
+                fix: format!(
+                    "pass a `v2-*` release tag, e.g. `{TOOL_NAME} update --version v2-0.1.0 --check`"
+                ),
+                valid: vec!["v2-<semver>".into()],
+            });
+        }
+        let target = match updater::current_target() {
+            Ok(t) => t,
+            Err(problem) => {
+                let o = OutcomeBuilder::failed(
+                    "update",
+                    AxErrorShape {
+                        code: "unsupported_target".into(),
+                        exit: EXIT_ERROR,
+                        thing: "update".into(),
+                        problem,
+                        fix: Some(
+                            "build `ouro-v2` from source with `cargo build --release`".into(),
+                        ),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                });
+            }
+        };
+        let opts = updater::UpdateOptions {
+            current_version: cli_version().to_string(),
+            repo: repo.to_string(),
+            requested_version,
+            check_only: has(p, "check"),
+            install_dir: flag(p, "install-dir").map(PathBuf::from),
+            target,
+        };
+        let transport = updater::HttpsReleaseTransport::new(cli_version());
+        return Ok(match updater::run_update(&opts, &transport) {
+            Ok(updater::UpdateResult::Check(rep)) => {
+                let text = if rep.update_available {
+                    format!(
+                        "update available: {} -> {} ({}, sha256={})",
+                        rep.current_version, rep.latest_version, rep.asset, rep.sha256
+                    )
+                } else {
+                    format!(
+                        "up to date: {} (latest {}, sha256={})",
+                        rep.current_version, rep.latest_version, rep.sha256
+                    )
+                };
+                let mut out = OutcomeBuilder::done("update", &text);
+                out.target = Some(AxRef {
+                    kind: "release".into(),
+                    id: rep.latest_version.clone(),
+                    name: Some(rep.asset.clone()),
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "queried GitHub Releases and SHA256SUMS.txt without modifying disk".into(),
+                };
+                out.data = Some(rep.to_json());
+                if rep.update_available {
+                    out.next = vec![next_step(
+                        format!("{TOOL_NAME} update --version {} --json", rep.latest_version),
+                        "download, verify SHA-256, and atomically install this release",
+                    )];
+                }
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                }
+            }
+            Ok(updater::UpdateResult::UpToDate(rep)) => {
+                let text = format!(
+                    "already up to date: {} (latest {})",
+                    rep.current_version, rep.latest_version
+                );
+                let mut out = OutcomeBuilder::done("update", &text);
+                out.target = Some(AxRef {
+                    kind: "release".into(),
+                    id: rep.latest_version.clone(),
+                    name: Some(rep.asset.clone()),
+                });
+                out.data = Some(rep.to_json());
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                }
+            }
+            Ok(updater::UpdateResult::Installed(ins)) => {
+                let text = format!(
+                    "updated ouro-v2 {} -> {} in {} ({} binary/binaries, sha256={})",
+                    ins.current_version,
+                    ins.latest_version,
+                    ins.install_dir.display(),
+                    ins.installed_binaries.len(),
+                    ins.sha256
+                );
+                let mut out = OutcomeBuilder::done("update", &text);
+                out.target = Some(AxRef {
+                    kind: "release".into(),
+                    id: ins.latest_version.clone(),
+                    name: Some(ins.asset.clone()),
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
+                };
+                out.data = Some(ins.to_json());
+                out.next = vec![next_step(
+                    format!("{TOOL_NAME} --version"),
+                    "confirm the installed binary version",
+                )];
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                }
+            }
+            Err(problem) => {
+                let code = if problem.contains("SHA-256") {
+                    "checksum_mismatch"
+                } else {
+                    "update_failed"
+                };
+                let fix = if code == "checksum_mismatch" {
+                    format!(
+                        "retry `{TOOL_NAME} update --check --json` or verify the release assets on https://github.com/{repo}/releases"
+                    )
+                } else {
+                    format!(
+                        "check network connectivity and retry `{TOOL_NAME} update --check --json`"
+                    )
+                };
+                let o = OutcomeBuilder::failed(
+                    "update",
+                    AxErrorShape {
+                        code: code.into(),
+                        exit: EXIT_ERROR,
+                        thing: "update".into(),
+                        problem,
+                        fix: Some(fix),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                }
+            }
+        });
+    }
+
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let bundle_dir = match resolve_bundle_dir(p) {
@@ -2835,6 +3084,95 @@ fn execute(
                             text,
                         }
                     }
+                }
+            }
+        }
+        "chat" => {
+            let chat_trust = match flag(p, "trust") {
+                Some("friend") => Trust::Friend,
+                _ => Trust::Family,
+            };
+            let session = flag(p, "session").unwrap_or("chat").to_string();
+            let live = if has(p, "local") || has(p, "synthetic") {
+                None
+            } else {
+                live_client_for(daemon.bundle().root())
+            };
+            let backend = match live {
+                Some((desc, client)) => chat::ChatBackend::Live {
+                    daemon: &daemon,
+                    client,
+                    addr: desc.addr,
+                },
+                None => {
+                    let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                        Ok(m) => m,
+                        Err(o) => {
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            return Ok(ExecResult::Outcome { outcome: o, text });
+                        }
+                    };
+                    chat::ChatBackend::Local {
+                        daemon: &daemon,
+                        model,
+                    }
+                }
+            };
+            let mut stdout_opt = stdout;
+            let interactive = !p.json
+                && stdout_opt.is_some()
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal();
+            let stream_output = !p.json && stdout_opt.is_some();
+            let summary = {
+                let writer_ref: Option<&mut dyn Write> =
+                    stdout_opt.as_mut().map(|b| &mut **b as &mut dyn Write);
+                chat::run_chat(
+                    &backend,
+                    chat::ChatOptions {
+                        session,
+                        lane,
+                        trust: chat_trust,
+                        interactive,
+                        stream_output,
+                    },
+                    stdin,
+                    writer_ref,
+                )
+            };
+            if stream_output {
+                ExecResult::ProtocolDone
+            } else {
+                let text = summary.text();
+                let mut out = OutcomeBuilder::done(
+                    "chat",
+                    format!(
+                        "Chat session `{}` finished ({} turn(s), {} command(s)).",
+                        summary.session, summary.turns, summary.commands
+                    ),
+                );
+                out.target = Some(AxRef {
+                    kind: "conversation".into(),
+                    id: summary.session.clone(),
+                    name: None,
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "processed chat session turns and slash commands cleanly".into(),
+                };
+                out.data = Some(summary.to_data_json());
+                out.next = vec![next_step(
+                    format!("{TOOL_NAME} chat --session {}", summary.session),
+                    "resume this chat session",
+                )];
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
                 }
             }
         }

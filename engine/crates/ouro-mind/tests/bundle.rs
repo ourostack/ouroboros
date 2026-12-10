@@ -6,6 +6,7 @@ use common::*;
 use ouro_mind::diagnostics::codes;
 use ouro_mind::{
     Bundle, BundleError, DeskKind, DeskRecord, LaneName, PSYCHE_FILES, RepairActor, Severity,
+    ShellConfig, ShellNetworkMode, expand_tilde,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -319,6 +320,49 @@ fn load_errors_are_explicit() {
         Bundle::load(dir.path()),
         Err(BundleError::NotAnObject { .. })
     ));
+}
+
+#[test]
+fn shell_config_defaults_fail_closed_and_parses_opt_in_family_profile() {
+    let (_d, default_bundle) = bundle_with(agent_json());
+    assert_eq!(default_bundle.agent.shell, ShellConfig::default());
+    assert_eq!(
+        default_bundle.agent.shell.family_network,
+        ShellNetworkMode::Deny
+    );
+
+    let extra_read = tempdir().unwrap();
+    let extra_write = tempdir().unwrap();
+    let mut a = agent_json();
+    a["shell"] = json!({
+        "familyNetwork": "allow",
+        "extraReadRoots": [extra_read.path().to_string_lossy()],
+        "extraWriteRoots": [extra_write.path().to_string_lossy(), "relative/ignored", "/tmp/../bad"],
+    });
+    let (_d2, opted) = bundle_with(a);
+    assert_eq!(opted.agent.shell.family_network, ShellNetworkMode::Allow);
+    assert_eq!(
+        opted.agent.shell.extra_read_roots,
+        vec![extra_read.path().to_string_lossy().into_owned()]
+    );
+    assert_eq!(
+        opted.agent.shell.extra_write_roots,
+        vec![extra_write.path().to_string_lossy().into_owned()]
+    );
+    assert!(opted.diagnostic(codes::SHELL_CONFIG_INVALID).is_some());
+
+    // Invalid familyNetwork fails closed to Deny with a warning.
+    let mut bad = agent_json();
+    bad["shell"] = json!({"familyNetwork": "wide-open"});
+    let (_d3, bad_b) = bundle_with(bad);
+    assert_eq!(bad_b.agent.shell.family_network, ShellNetworkMode::Deny);
+    assert!(bad_b.diagnostic(codes::SHELL_CONFIG_INVALID).is_some());
+
+    // Tilde expansion helper expands ~ and ~/... cleanly and rejects ~user.
+    let home = std::path::Path::new("/Users/example");
+    assert_eq!(expand_tilde("~/code", Some(home)), Some(home.join("code")));
+    assert_eq!(expand_tilde("~", Some(home)), Some(home.to_path_buf()));
+    assert_eq!(expand_tilde("~other/code", Some(home)), None);
 }
 
 #[test]

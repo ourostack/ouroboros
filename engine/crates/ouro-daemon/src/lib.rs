@@ -628,6 +628,7 @@ impl Daemon {
                 skills: Arc::new(self.extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 runtime_info: self.runtime_introspection(),
+                shell_config: self.bundle.agent.shell.clone(),
                 extra: self.extra_tools.clone(),
             },
             Some(Arc::clone(&self.credentials)),
@@ -668,6 +669,73 @@ impl Daemon {
 
     pub fn job_manager(&self) -> Result<Arc<JobManager>> {
         Ok(Arc::clone(&self.ensure_state()?.jobs))
+    }
+
+    /// Returns the sorted tool descriptors available to turns in this daemon.
+    pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
+        let mut descs = self.ensure_state()?.base_tools.descriptors();
+        sort_tool_descriptors(&mut descs);
+        Ok(descs)
+    }
+
+    /// Runs a compaction pass on `session` history, archiving raw transcripts first.
+    pub fn compact_session(
+        &self,
+        session: &str,
+        lane: LaneName,
+        trust: Trust,
+        model: Option<&dyn ModelExecutor>,
+    ) -> Result<Value> {
+        let model_name = self.lane_model(lane)?;
+        let shared = self.ensure_state()?;
+        let session_lock = self.session_lock(session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut history = self.load_history(session)?;
+        let before_messages = history.len();
+        let before_tokens = estimate_tokens(&history);
+        if before_messages <= 2 {
+            return Ok(json!({
+                "session": session,
+                "before_messages": before_messages,
+                "after_messages": before_messages,
+                "before_tokens": before_tokens,
+                "after_tokens": before_tokens,
+                "compacted": false,
+            }));
+        }
+        let fallback_model = SyntheticModel;
+        let exec: &dyn ModelExecutor = model.unwrap_or(&fallback_model);
+        let tight_window = (before_tokens / 2).max(2_560);
+        let budget = ContextBudget::new(tight_window, 0.25, 0.50, 256);
+        let mut cfg = CompactionConfig::new(lane.as_str(), &model_name, budget);
+        cfg.summary_max_tokens = 512;
+        cfg.flush_max_tokens = 256;
+        let compactor = Compactor::new(exec, shared.base_tools.as_ref(), cfg);
+        let tool_ctx = ToolContext {
+            bundle_id: self.bundle.agent.name.clone(),
+            session_id: session.into(),
+            trust,
+            approved: false,
+            subagent_depth: 0,
+        };
+        let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+        let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
+        ctx.provider_available = model.is_some();
+        ctx.overhead_tokens = tight_window / 2;
+        let report = compactor.compact(&mut history, &ctx)?;
+        if report.triggered {
+            self.save_history(session, &history)?;
+        }
+        let after_messages = history.len();
+        let after_tokens = estimate_tokens(&history);
+        Ok(json!({
+            "session": session,
+            "before_messages": before_messages,
+            "after_messages": after_messages,
+            "before_tokens": before_tokens,
+            "after_tokens": after_tokens,
+            "compacted": report.triggered,
+        }))
     }
 
     pub fn mark_snapshots_dirty(&self) {

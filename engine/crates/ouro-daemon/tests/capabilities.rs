@@ -782,6 +782,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
         skills: Arc::new(d.extensions().skills.clone()),
         mcp_tools: Arc::clone(d.mcp_tools()),
         runtime_info: ouro_daemon::RuntimeIntrospection::default(),
+        shell_config: ouro_mind::ShellConfig::default(),
         extra: Vec::new(),
     });
 
@@ -801,6 +802,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
         "read_file",
         "write_file",
         "edit_file",
+        "apply_patch",
         "glob",
         "grep",
         "view_image",
