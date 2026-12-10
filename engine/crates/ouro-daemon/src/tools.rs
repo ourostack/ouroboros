@@ -32,7 +32,7 @@ use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
-use ouro_tools::{CompositeTools, FsTools, JobManager, ShellTools, WebTools};
+use ouro_tools::{CompositeTools, FsTools, JobManager, ShellTools, VisionTools, WebTools};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -973,10 +973,12 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
     )
     .with_overflow_dir(overflow_dir);
     let web = WebTools::new();
+    let vision = VisionTools::new(spec.workspace_root);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
         Arc::new(skill_tools),
         Arc::new(fs),
+        Arc::new(vision),
         Arc::new(shell),
         Arc::new(web),
         spec.mcp_tools,

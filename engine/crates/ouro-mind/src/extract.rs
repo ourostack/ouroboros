@@ -167,6 +167,21 @@ pub fn mechanical_summary_text(facts: &SpanFacts, pointer: &str) -> String {
     )
 }
 
+fn summarize_media_block(handle: &str, mime_type: &str, alt_text: Option<&str>) -> String {
+    if let Some(rest) = handle.strip_prefix("data:") {
+        let approx_bytes = rest
+            .split_once(',')
+            .map(|(_, data)| (data.trim_end_matches('=').len() * 3) / 4)
+            .unwrap_or(0);
+        match alt_text.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(alt) => format!("media [inline {mime_type}, ~{approx_bytes} bytes, alt: {alt}]"),
+            None => format!("media [inline {mime_type}, ~{approx_bytes} bytes]"),
+        }
+    } else {
+        format!("media {handle} ({mime_type})")
+    }
+}
+
 /// Plain-text rendering of a span, so a summary request is valid however the span was cut.
 pub fn render_span(messages: &[Message]) -> String {
     let mut out = String::new();
@@ -186,10 +201,26 @@ pub fn render_span(messages: &[Message]) -> String {
                     tool_use_id,
                     content,
                     is_error,
+                    media,
                     ..
                 } => {
                     let err = if *is_error { " ERROR" } else { "" };
                     out.push_str(&format!("tool_result{err} (id {tool_use_id}): {content}"));
+                    for mb in media {
+                        if let ContentBlock::Media {
+                            handle,
+                            mime_type,
+                            alt_text,
+                        } = mb
+                        {
+                            out.push('\n');
+                            out.push_str(&summarize_media_block(
+                                handle,
+                                mime_type,
+                                alt_text.as_deref(),
+                            ));
+                        }
+                    }
                 }
                 ContentBlock::CompactionSummary { kind, text, .. } => {
                     let k = match kind {
@@ -199,9 +230,15 @@ pub fn render_span(messages: &[Message]) -> String {
                     out.push_str(&format!("earlier {k} compaction summary: {text}"));
                 }
                 ContentBlock::Media {
-                    handle, mime_type, ..
+                    handle,
+                    mime_type,
+                    alt_text,
                 } => {
-                    out.push_str(&format!("media {handle} ({mime_type})"));
+                    out.push_str(&summarize_media_block(
+                        handle,
+                        mime_type,
+                        alt_text.as_deref(),
+                    ));
                 }
                 ContentBlock::ToolReference { tool_name } => {
                     out.push_str(&format!("tool reference {tool_name}"));

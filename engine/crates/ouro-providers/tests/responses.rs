@@ -132,3 +132,66 @@ fn effort_and_max_output_tokens_clamp_on_responses() {
     assert!(body(&t, 1).get("reasoning").is_none());
     assert_eq!(body(&t, 1)["max_output_tokens"], json!(32_768));
 }
+
+#[test]
+fn inbound_media_and_tool_result_media_serialize_valid_responses_payload() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("gpt-5");
+    r.messages = vec![
+        Message::user(vec![
+            ContentBlock::text("look at inbound"),
+            ContentBlock::media(
+                "data:image/webp;base64,UklGRg==",
+                "image/webp",
+                Some("in.webp".into()),
+            ),
+        ]),
+        Message::assistant(vec![
+            ContentBlock::tool_use("c1", "read_file", json!({"path": "x"})),
+            ContentBlock::tool_use("c2", "view_image", json!({"path": "shot.png"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("c1", "plain text", false),
+            ContentBlock::tool_result_with_media(
+                "c2",
+                "Loaded shot.png",
+                false,
+                vec![ContentBlock::media(
+                    "data:image/png;base64,iVBORw0KGgo=",
+                    "image/png",
+                    Some("shot.png".into()),
+                )],
+            ),
+        ]),
+    ];
+    events(&provider(&t), &r);
+    let inp = &body(&t, 0)["input"];
+    assert_eq!(
+        inp[0],
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "look at inbound" },
+                { "type": "input_image", "image_url": "data:image/webp;base64,UklGRg==" }
+            ]
+        })
+    );
+    // function_call_output items come first with pure string output.
+    assert_eq!(
+        inp[3],
+        json!({"type": "function_call_output", "call_id": "c1", "output": "plain text"})
+    );
+    assert_eq!(
+        inp[4],
+        json!({"type": "function_call_output", "call_id": "c2", "output": "Loaded shot.png"})
+    );
+    // Trailing user message carries the tool-result input_image.
+    assert_eq!(inp[5]["type"], "message");
+    assert_eq!(inp[5]["role"], "user");
+    assert_eq!(
+        inp[5]["content"][1],
+        json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+    );
+}

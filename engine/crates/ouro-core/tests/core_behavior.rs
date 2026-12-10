@@ -1273,3 +1273,241 @@ fn subagent_tools_use_unhobbled_default_budgets() {
     assert_eq!(captured.max_tokens, 160_000);
     assert_eq!(captured.timeout_ms, 300_000);
 }
+
+#[test]
+fn run_turn_streaming_forwards_live_deltas_handles_tools_and_skips_blank_retry() {
+    // 1. Multi-step tool turn: ThinkingDelta + ToolUse on step 1 emit nothing; step 2 streams live.
+    let rig = Rig::new(vec![
+        vec![
+            ModelEvent::ThinkingDelta("planning...".into()),
+            ModelEvent::Block(ContentBlock::tool_use(
+                "c1",
+                "read_file",
+                json!({"path": "a.txt"}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![
+            ModelEvent::TextDelta("Hello ".into()),
+            ModelEvent::TextDelta("live ".into()),
+            ModelEvent::TextDelta("world!".into()),
+            ModelEvent::Usage(Usage {
+                input_tokens: 12,
+                output_tokens: 8,
+                ..Default::default()
+            }),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+    ]);
+    let mut history = Vec::new();
+    let mut deltas = Vec::new();
+    let out = run_turn_streaming(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("hi"),
+        &mut |chunk| deltas.push(chunk.to_string()),
+    )
+    .unwrap();
+    assert_eq!(deltas, vec!["Hello ", "live ", "world!"]);
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 2,
+            ..
+        } if text == "Hello live world!"
+    ));
+    assert_eq!(history.last().unwrap().text(), "Hello live world!");
+
+    // 2. Blank-turn retry never emits spurious whitespace deltas.
+    let rig = Rig::new(vec![
+        vec![
+            ModelEvent::TextDelta("   \n\t ".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+        vec![
+            ModelEvent::TextDelta("  ".into()),
+            ModelEvent::TextDelta("Recovered".into()),
+            ModelEvent::TextDelta("!".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+    ]);
+    let mut history = Vec::new();
+    let mut deltas = Vec::new();
+    let out = run_turn_streaming(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("retry"),
+        &mut |chunk| deltas.push(chunk.to_string()),
+    )
+    .unwrap();
+    assert_eq!(deltas, vec!["  Recovered", "!"]);
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 2,
+            ..
+        } if text == "  Recovered!"
+    ));
+
+    // 3. resume_turn_streaming forwards live deltas after approval.
+    let rig = Rig::new(vec![
+        call("c1", "send_money", json!({"amount": 5})),
+        vec![
+            ModelEvent::TextDelta("Sent ".into()),
+            ModelEvent::TextDelta("$5.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let mut resume_deltas = Vec::new();
+    let resumed = resume_turn_streaming(&rig.deps(), &cfg(), &mut history, &answer, &mut |chunk| {
+        resume_deltas.push(chunk.to_string())
+    })
+    .unwrap();
+    assert_eq!(resume_deltas, vec!["Sent ", "$5."]);
+    assert!(matches!(
+        resumed,
+        TurnOutcome::Completed { ref text, .. } if text == "Sent $5."
+    ));
+}
+
+#[test]
+fn tool_outcome_media_propagates_to_tool_result_and_respects_post_hook_block() {
+    struct ImageTool;
+    impl ToolExecutor for ImageTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("view_image", "view", json!({}))]
+        }
+        fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+            ToolOutcome::ok_with_media(
+                "Loaded screenshot.png",
+                vec![ContentBlock::media(
+                    "data:image/png;base64,iVBORw0KGgo=",
+                    "image/png",
+                    Some("screenshot.png".into()),
+                )],
+            )
+        }
+    }
+
+    let model = Scripted::new(vec![
+        call("v1", "view_image", json!({"path": "screenshot.png"})),
+        say("I see a button."),
+    ]);
+    let tools = ImageTool;
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let approvals = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut history = Vec::new();
+    run_turn(&deps, &cfg(), &mut history, Message::user_text("look")).unwrap();
+    let ContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        is_error,
+        media,
+        ..
+    } = &history[2].content[0]
+    else {
+        panic!("expected ToolResult");
+    };
+    assert_eq!(tool_use_id, "v1");
+    assert_eq!(content, "Loaded screenshot.png");
+    assert!(!is_error);
+    assert_eq!(media.len(), 1);
+    assert!(matches!(
+        &media[0],
+        ContentBlock::Media {
+            handle,
+            mime_type,
+            alt_text: Some(alt),
+        } if handle == "data:image/png;base64,iVBORw0KGgo=" && mime_type == "image/png" && alt == "screenshot.png"
+    ));
+
+    // When a PostToolUse hook blocks the tool output, attached media must also be cleared.
+    let blocking_hooks = Hooks::from_json(
+        r#"{"hooks":[{"event":"postToolUse","matcher":"view_image","action":{"decision":"block","reason":"redacted image"}}]}"#,
+        Arc::new(SecretRedactor::new()),
+    )
+    .unwrap();
+    let model2 = Scripted::new(vec![
+        call("v2", "view_image", json!({"path": "secret.png"})),
+        say("blocked"),
+    ]);
+    let deps2 = TurnDeps {
+        model: &model2,
+        hooks: &blocking_hooks,
+        ..deps
+    };
+    let mut history2 = Vec::new();
+    run_turn(&deps2, &cfg(), &mut history2, Message::user_text("look")).unwrap();
+    let ContentBlock::ToolResult {
+        is_error, media, ..
+    } = &history2[2].content[0]
+    else {
+        panic!("expected ToolResult");
+    };
+    assert!(*is_error);
+    assert!(media.is_empty(), "blocked tool result must drop media");
+}
+
+#[test]
+fn estimate_tokens_bounds_inline_base64_media_and_counts_tool_result_media() {
+    let huge_b64 = format!("data:image/png;base64,{}", "A".repeat(4 * 1024 * 1024));
+    let user_msg = Message::user(vec![
+        ContentBlock::text("what is this?"),
+        ContentBlock::media(huge_b64.clone(), "image/png", Some("shot.png".into())),
+    ]);
+    let tokens = estimate_tokens(&[user_msg]);
+    assert!(
+        (1_500..2_500).contains(&tokens),
+        "inline 4 MiB base64 image should estimate ~1,600 tokens, got {tokens}"
+    );
+
+    let tool_msg = Message::user(vec![ContentBlock::tool_result_with_media(
+        "t1",
+        "Loaded shot.png",
+        false,
+        vec![ContentBlock::media(
+            huge_b64,
+            "image/png",
+            Some("shot.png".into()),
+        )],
+    )]);
+    let tool_tokens = estimate_tokens(&[tool_msg]);
+    assert!(
+        (1_500..2_500).contains(&tool_tokens),
+        "tool result image should estimate ~1,600 tokens, got {tool_tokens}"
+    );
+}

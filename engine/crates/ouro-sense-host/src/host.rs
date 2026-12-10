@@ -590,9 +590,15 @@ impl Host {
             .iter()
             .any(|b| matches!(b, ContentBlock::Text { .. }));
         let mut media_notes = Vec::new();
+        let mut staged_media = Vec::new();
         for att in &p.attachments {
             match media::validate(&self.inner.config.media, &p.transport, att) {
-                Ok(m) => media_notes.push(m.describe()),
+                Ok(m) => {
+                    media_notes.push(m.describe());
+                    if m.vlm_safe {
+                        staged_media.push(m);
+                    }
+                }
                 Err(e) => {
                     self.emit(
                         "media_rejected",
@@ -651,6 +657,7 @@ impl Host {
             sender: ctx.sender.clone(),
             attempt,
             cancel,
+            media: staged_media,
         };
         let mut stream = StreamState::default();
         let reply = self

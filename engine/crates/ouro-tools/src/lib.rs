@@ -9,6 +9,7 @@ pub mod plugins;
 pub mod shell;
 pub mod skills;
 pub mod toolset;
+pub mod vision;
 pub mod web;
 
 pub use fs::FsTools;
@@ -16,4 +17,5 @@ pub use jobs::{JobError, JobManager};
 pub use shell::ShellTools;
 pub use skills::{LenientSkillsLoad, SkillTools, load_bundle_skills_lenient, parse_legacy_skill};
 pub use toolset::{CompositeTools, base_tools, with_subagents};
+pub use vision::VisionTools;
 pub use web::WebTools;
