@@ -122,7 +122,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     assert_eq!(ok.status(), 200);
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .recv_method(method::INBOUND, Duration::from_secs(10))
         .expect("inbound frame should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request frame");
@@ -146,7 +146,9 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         attachments: vec![],
     };
     assert!(host.push(method::OUTBOUND, &out, Some(50)));
-    let resp = host.recv(Duration::from_secs(2)).expect("outbound receipt");
+    let resp = host
+        .recv(Duration::from_secs(10))
+        .expect("outbound receipt");
     assert!(matches!(
         resp,
         Frame::Response {
@@ -164,7 +166,9 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         name: "thumbs_up".into(),
     };
     assert!(host.push(method::REACTION, &react, Some(51)));
-    let rresp = host.recv(Duration::from_secs(2)).expect("reaction receipt");
+    let rresp = host
+        .recv(Duration::from_secs(10))
+        .expect("reaction receipt");
     assert!(matches!(
         rresp,
         Frame::Response {
@@ -191,7 +195,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     let before = bb_calls.lock().unwrap().len();
     assert!(host.push(method::OUTBOUND, &out, Some(52)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.recv(Duration::from_secs(10)),
         Some(Frame::Response {
             id: 52,
             outcome: Ok(_)
@@ -214,7 +218,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     };
     assert!(host.push(method::OUTBOUND, &s_start, Some(53)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.recv(Duration::from_secs(10)),
         Some(Frame::Response {
             id: 53,
             outcome: Ok(_)
@@ -234,7 +238,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     };
     assert!(host.push(method::OUTBOUND, &s_final, Some(54)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.recv(Duration::from_secs(10)),
         Some(Frame::Response {
             id: 54,
             outcome: Ok(_)

@@ -31,6 +31,7 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_SNIPPET_CHARS: usize = 400;
 
 const DDG_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const DDG_LITE_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 
@@ -114,6 +115,14 @@ pub trait SearchHttpClient: Send + Sync {
         url: &str,
         headers: &[(&str, &str)],
         payload: &Value,
+        deadline: Instant,
+    ) -> Result<SearchHttpResponse, String>;
+
+    fn post_form(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        form_body: &str,
         deadline: Instant,
     ) -> Result<SearchHttpResponse, String>;
 }
@@ -264,6 +273,55 @@ impl SearchHttpClient for SsrfSafeHttpClient {
             truncated: body.truncated,
         })
     }
+
+    fn post_form(
+        &self,
+        raw_url: &str,
+        headers: &[(&str, &str)],
+        form_body: &str,
+        deadline: Instant,
+    ) -> Result<SearchHttpResponse, String> {
+        let remaining = remaining_timeout(deadline)?;
+        let (parsed, pinned_addrs) = validate_and_resolve(raw_url, self.allow_loopback())?;
+        let agent = ureq::AgentBuilder::new()
+            .resolver(PinnedResolver {
+                addrs: pinned_addrs,
+            })
+            .timeout_connect(remaining)
+            .timeout_read(remaining)
+            .timeout(remaining)
+            .redirects(0)
+            .build();
+        let mut req = agent
+            .post(parsed.as_str())
+            .set("Content-Type", "application/x-www-form-urlencoded")
+            .set("Accept-Encoding", "identity");
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = match req.send_string(form_body) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("HTTP {code} posting form to search endpoint"));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(format!("search form POST request failed: {t}"));
+            }
+        };
+        if !(200..300).contains(&resp.status()) {
+            return Err(format!(
+                "HTTP {} posting form to search endpoint",
+                resp.status()
+            ));
+        }
+        let body = read_response_body(resp, parsed, self.max_bytes)?;
+        Ok(SearchHttpResponse {
+            status: body.status,
+            content_type: body.content_type,
+            body: body.bytes,
+            truncated: body.truncated,
+        })
+    }
 }
 
 pub struct WebSearchTools {
@@ -271,6 +329,7 @@ pub struct WebSearchTools {
     keys: Arc<dyn SearchKeyProvider>,
     timeout: Duration,
     ddg_endpoint: String,
+    ddg_lite_endpoint: String,
     brave_endpoint: String,
     tavily_endpoint: String,
 }
@@ -288,6 +347,7 @@ impl WebSearchTools {
             keys: Arc::new(EnvSearchKeyProvider),
             timeout: DEFAULT_SEARCH_TIMEOUT,
             ddg_endpoint: DDG_HTML_ENDPOINT.to_string(),
+            ddg_lite_endpoint: DDG_LITE_ENDPOINT.to_string(),
             brave_endpoint: BRAVE_SEARCH_ENDPOINT.to_string(),
             tavily_endpoint: TAVILY_SEARCH_ENDPOINT.to_string(),
         }
@@ -368,21 +428,57 @@ impl WebSearchTools {
         max_results: usize,
         deadline: Instant,
     ) -> Result<Vec<SearchHit>, String> {
-        let mut url = Url::parse(&self.ddg_endpoint)
-            .map_err(|e| format!("invalid DuckDuckGo endpoint: {e}"))?;
-        url.query_pairs_mut().append_pair("q", effective_query);
-        let headers = [
+        let html_body = encode_ddg_html_form(effective_query);
+        let html_headers = [
             ("User-Agent", BROWSER_USER_AGENT),
             (
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             ),
             ("Accept-Language", "en-US,en;q=0.9"),
-            ("Accept-Encoding", "identity"),
+            ("Referer", "https://html.duckduckgo.com/"),
+            ("Origin", "https://html.duckduckgo.com"),
         ];
-        let resp = self.http.get(url.as_str(), &headers, deadline)?;
+        let resp = self
+            .http
+            .post_form(&self.ddg_endpoint, &html_headers, &html_body, deadline)?;
         let html = String::from_utf8_lossy(&resp.body);
-        Ok(parse_ddg_html(&html, max_results))
+        let hits = parse_ddg_html(&html, max_results);
+        if !is_ddg_challenge(resp.status, &html, &hits) {
+            return Ok(hits);
+        }
+
+        let lite_body = encode_ddg_lite_form(effective_query);
+        let lite_headers = [
+            ("User-Agent", BROWSER_USER_AGENT),
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+            ("Accept-Language", "en-US,en;q=0.9"),
+            ("Referer", "https://lite.duckduckgo.com/"),
+            ("Origin", "https://lite.duckduckgo.com"),
+        ];
+        match self
+            .http
+            .post_form(&self.ddg_lite_endpoint, &lite_headers, &lite_body, deadline)
+        {
+            Ok(lite_resp) => {
+                let lite_html = String::from_utf8_lossy(&lite_resp.body);
+                let lite_hits = parse_ddg_html(&lite_html, max_results);
+                if is_ddg_challenge(lite_resp.status, &lite_html, &lite_hits) {
+                    return Err(format!(
+                        "DuckDuckGo returned a bot challenge on both HTML (HTTP {}) and Lite (HTTP {}) endpoints; configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search",
+                        resp.status, lite_resp.status
+                    ));
+                }
+                Ok(lite_hits)
+            }
+            Err(lite_err) => Err(format!(
+                "DuckDuckGo HTML returned a bot challenge (HTTP {}) and Lite fallback failed ({lite_err}); configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search",
+                resp.status
+            )),
+        }
     }
 
     fn search_brave(
@@ -521,6 +617,44 @@ impl ToolExecutor for WebSearchTools {
             Err(err) => ToolOutcome::error(err),
         }
     }
+}
+
+fn encode_ddg_html_form(query: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer
+        .append_pair("q", query)
+        .append_pair("b", "")
+        .append_pair("kl", "us-en");
+    serializer.finish()
+}
+
+fn encode_ddg_lite_form(query: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer
+        .append_pair("q", query)
+        .append_pair("kl", "us-en");
+    serializer.finish()
+}
+
+fn is_ddg_challenge(status: u16, html: &str, hits: &[SearchHit]) -> bool {
+    if status == 202 {
+        return true;
+    }
+    if !hits.is_empty() {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    [
+        "anomaly-modal",
+        "anomaly.js",
+        "unfortunately, bots use duckduckgo",
+        "select all squares",
+        "challenge-form",
+        "cc=botnet",
+        "captcha",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// Normalizes an optional `site` filter such as `https://docs.rs/rusqlite/` -> `docs.rs/rusqlite`.
@@ -977,24 +1111,48 @@ mod tests {
         url: String,
         headers: Vec<(String, String)>,
         payload: Option<Value>,
+        form_body: Option<String>,
     }
 
     struct FakeHttp {
         recorded: Mutex<Vec<RecordedReq>>,
-        response: SearchHttpResponse,
+        responses: Mutex<std::collections::VecDeque<Result<SearchHttpResponse, String>>>,
+        fallback_response: SearchHttpResponse,
     }
 
     impl FakeHttp {
         fn ok(content_type: &str, body: impl Into<Vec<u8>>) -> Arc<Self> {
             Arc::new(Self {
                 recorded: Mutex::new(Vec::new()),
-                response: SearchHttpResponse {
+                responses: Mutex::new(std::collections::VecDeque::new()),
+                fallback_response: SearchHttpResponse {
                     status: 200,
                     content_type: content_type.into(),
                     body: body.into(),
                     truncated: false,
                 },
             })
+        }
+
+        fn sequence(items: Vec<Result<SearchHttpResponse, String>>) -> Arc<Self> {
+            Arc::new(Self {
+                recorded: Mutex::new(Vec::new()),
+                responses: Mutex::new(items.into()),
+                fallback_response: SearchHttpResponse {
+                    status: 200,
+                    content_type: "text/html".into(),
+                    body: Vec::new(),
+                    truncated: false,
+                },
+            })
+        }
+
+        fn next_response(&self) -> Result<SearchHttpResponse, String> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(self.fallback_response.clone()))
         }
     }
 
@@ -1013,8 +1171,9 @@ mod tests {
                     .map(|(k, v)| ((*k).into(), (*v).into()))
                     .collect(),
                 payload: None,
+                form_body: None,
             });
-            Ok(self.response.clone())
+            self.next_response()
         }
 
         fn post_json(
@@ -1032,8 +1191,29 @@ mod tests {
                     .map(|(k, v)| ((*k).into(), (*v).into()))
                     .collect(),
                 payload: Some(payload.clone()),
+                form_body: None,
             });
-            Ok(self.response.clone())
+            self.next_response()
+        }
+
+        fn post_form(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            form_body: &str,
+            _deadline: Instant,
+        ) -> Result<SearchHttpResponse, String> {
+            self.recorded.lock().unwrap().push(RecordedReq {
+                method: "POST_FORM".into(),
+                url: url.into(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect(),
+                payload: None,
+                form_body: Some(form_body.to_string()),
+            });
+            self.next_response()
         }
     }
 
@@ -1363,6 +1543,220 @@ mod tests {
                 json!({"query": "ok", "site": "bad site"})
             )
             .is_error
+        );
+    }
+
+    #[test]
+    fn ddg_posts_form_encoded_body_with_referer_and_origin() {
+        let html = r#"<div class="result"><a class="result__a" href="https://rust-lang.org/">Rust</a><a class="result__snippet">Systems language</a></div>"#;
+        let fake = FakeHttp::ok("text/html", html);
+        let tools = WebSearchTools::new()
+            .with_http_client(Arc::clone(&fake) as Arc<dyn SearchHttpClient>)
+            .with_key_provider(StaticKeys::empty());
+
+        let out = call(
+            &tools,
+            Trust::Friend,
+            json!({"query": "rust & cargo", "max_results": 5}),
+        );
+        assert!(!out.is_error, "{}", out.content);
+        let reqs = fake.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST_FORM");
+        assert_eq!(reqs[0].url, DDG_HTML_ENDPOINT);
+        assert_eq!(
+            reqs[0].form_body.as_deref(),
+            Some("q=rust+%26+cargo&b=&kl=us-en")
+        );
+        assert!(
+            reqs[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Referer" && v == "https://html.duckduckgo.com/")
+        );
+        assert!(
+            reqs[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Origin" && v == "https://html.duckduckgo.com")
+        );
+    }
+
+    #[test]
+    fn ddg_http_202_challenge_falls_back_to_lite_and_errors_if_both_challenged() {
+        // 1. HTML returns HTTP 202 challenge -> falls back to Lite POST and parses Lite hits.
+        let lite_html = r#"<table><tr><td><a class="result-link" href="/l/?uddg=https%3A%2F%2Fdocs.rs%2F">Docs.rs</a></td></tr><tr><td class="result-snippet">Rust crate documentation.</td></tr></table>"#;
+        let fake_fallback = FakeHttp::sequence(vec![
+            Ok(SearchHttpResponse {
+                status: 202,
+                content_type: "text/html".into(),
+                body: b"<html><body>Unfortunately, bots use DuckDuckGo too.</body></html>".to_vec(),
+                truncated: false,
+            }),
+            Ok(SearchHttpResponse {
+                status: 200,
+                content_type: "text/html".into(),
+                body: lite_html.as_bytes().to_vec(),
+                truncated: false,
+            }),
+        ]);
+        let tools = WebSearchTools::new()
+            .with_http_client(Arc::clone(&fake_fallback) as Arc<dyn SearchHttpClient>)
+            .with_key_provider(StaticKeys::empty());
+
+        let out = call(&tools, Trust::Friend, json!({"query": "rust docs"}));
+        assert!(!out.is_error, "{}", out.content);
+        let parsed: WebSearchResponse = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(parsed.backend, SearchBackend::Duckduckgo);
+        assert_eq!(parsed.result_count, 1);
+        assert_eq!(parsed.results[0].url, "https://docs.rs/");
+        let reqs = fake_fallback.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].url, DDG_HTML_ENDPOINT);
+        assert_eq!(reqs[1].url, DDG_LITE_ENDPOINT);
+        assert_eq!(reqs[1].method, "POST_FORM");
+        assert_eq!(reqs[1].form_body.as_deref(), Some("q=rust+docs&kl=us-en"));
+        assert!(
+            reqs[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Referer" && v == "https://lite.duckduckgo.com/")
+        );
+
+        // 2. Both HTML (202) and Lite (202) challenged -> clear error mentioning bot challenge
+        //    and Brave/Tavily key configuration (never silently returning result_count: 0).
+        let fake_both = FakeHttp::sequence(vec![
+            Ok(SearchHttpResponse {
+                status: 202,
+                content_type: "text/html".into(),
+                body: b"<html><div class=\"anomaly-modal\">challenge</div></html>".to_vec(),
+                truncated: false,
+            }),
+            Ok(SearchHttpResponse {
+                status: 202,
+                content_type: "text/html".into(),
+                body: b"<html><form id=\"challenge-form\">captcha</form></html>".to_vec(),
+                truncated: false,
+            }),
+        ]);
+        let tools_both = WebSearchTools::new()
+            .with_http_client(fake_both)
+            .with_key_provider(StaticKeys::empty());
+        let err = call(&tools_both, Trust::Friend, json!({"query": "rust"}));
+        assert!(
+            err.is_error,
+            "expected challenge error, got: {}",
+            err.content
+        );
+        assert!(err.content.contains("bot challenge"), "{}", err.content);
+        assert!(
+            err.content.contains(ENV_BRAVE_SEARCH_API_KEY)
+                && err.content.contains(ENV_TAVILY_API_KEY),
+            "{}",
+            err.content
+        );
+
+        // 3. HTTP 200 anomaly/CAPTCHA page with 0 hits also triggers Lite fallback.
+        let fake_captcha_200 = FakeHttp::sequence(vec![
+            Ok(SearchHttpResponse {
+                status: 200,
+                content_type: "text/html".into(),
+                body: b"<html><body><script src=\"/anomaly.js\"></script></body></html>".to_vec(),
+                truncated: false,
+            }),
+            Ok(SearchHttpResponse {
+                status: 200,
+                content_type: "text/html".into(),
+                body: lite_html.as_bytes().to_vec(),
+                truncated: false,
+            }),
+        ]);
+        let tools_cap = WebSearchTools::new()
+            .with_http_client(Arc::clone(&fake_captcha_200) as Arc<dyn SearchHttpClient>)
+            .with_key_provider(StaticKeys::empty());
+        let ok_cap = call(&tools_cap, Trust::Friend, json!({"query": "rust"}));
+        assert!(!ok_cap.is_error, "{}", ok_cap.content);
+        assert_eq!(fake_captcha_200.recorded.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ssrf_safe_http_client_post_form_sends_form_content_type_and_body_and_blocks_loopback() {
+        let strict = SsrfSafeHttpClient::new();
+        let err = strict
+            .post_form(
+                "http://127.0.0.1:8080/html/",
+                &[],
+                "q=test&b=&kl=us-en",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(err.contains("private, local, or non-routable"), "{err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut raw = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                raw.push_str(&line);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            let _ = std::io::Read::read_exact(&mut reader, &mut body_buf);
+            raw.push_str(&String::from_utf8_lossy(&body_buf));
+            *captured_srv.lock().unwrap() = raw;
+
+            let body = "<html>challenge</html>";
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut client = SsrfSafeHttpClient::new();
+        client.allow_loopback = true;
+        let resp = client
+            .post_form(
+                &format!("http://{addr}/html/"),
+                &[
+                    ("Referer", "https://html.duckduckgo.com/"),
+                    ("Origin", "https://html.duckduckgo.com"),
+                ],
+                "q=hello+world&b=&kl=us-en",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp.status, 202);
+        let req_text = captured.lock().unwrap();
+        assert!(req_text.starts_with("POST /html/ HTTP/1.1"), "{req_text}");
+        assert!(
+            req_text
+                .to_ascii_lowercase()
+                .contains("content-type: application/x-www-form-urlencoded"),
+            "{req_text}"
+        );
+        assert!(
+            req_text.ends_with("q=hello+world&b=&kl=us-en"),
+            "{req_text}"
         );
     }
 }
