@@ -6,7 +6,7 @@ use crate::migration::agent_json_diagnostics;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Fixed read order of the stable system-prompt prefix.
 pub const PSYCHE_FILES: [&str; 5] = [
@@ -125,6 +125,35 @@ impl PresenceConfig {
     }
 }
 
+/// Network scope opted into for `Trust::Family` shell turns via `agent.json` `"shell"`.
+/// Defaults to [`ShellNetworkMode::Deny`] (fail-closed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShellNetworkMode {
+    #[default]
+    Deny,
+    Loopback,
+    Allow,
+}
+
+impl ShellNetworkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Loopback => "loopback",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// Optional `agent.json` `"shell"` configuration elevating `Trust::Family` shell turns while
+/// keeping `Trust::Friend` locked down and `Trust::Stranger` denied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShellConfig {
+    pub family_network: ShellNetworkMode,
+    pub extra_read_roots: Vec<String>,
+    pub extra_write_roots: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentConfig {
     pub name: String,
@@ -132,6 +161,7 @@ pub struct AgentConfig {
     pub senses: BTreeMap<String, SenseConfig>,
     pub vault: VaultCoordinates,
     pub context: ContextSettings,
+    pub shell: ShellConfig,
     pub outward: Lane,
     pub inner: Lane,
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
@@ -485,6 +515,179 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let vars = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let vars = ["HOME", "USERPROFILE"];
+    vars.iter().find_map(|key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// Expands a leading `~`, `~/...`, or `~\...` against `home`. Rejects `~user` forms and NUL bytes.
+pub fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if trimmed == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let base = home?;
+        return Some(base.join(rest));
+    }
+    if trimmed.starts_with('~') {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn parse_shell_roots(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    field_label: &str,
+    home: Option<&Path>,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    let Some(raw) = first_key(obj, keys) else {
+        return Vec::new();
+    };
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let Some(items) = raw.as_array() else {
+        diags.push(Diagnostic::new(
+            Severity::Warning,
+            codes::SHELL_CONFIG_INVALID,
+            format!("`shell.{field_label}` must be an array of absolute directory paths; ignoring it"),
+            RepairActor::AgentRunnable,
+            format!("Set `shell.{field_label}` in agent.json to an array of strings such as [\"~/code\"]."),
+        ));
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str() else {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::SHELL_CONFIG_INVALID,
+                format!("an entry in `shell.{field_label}` is not a string and was skipped"),
+                RepairActor::AgentRunnable,
+                format!("Use absolute or `~/...` path strings in `shell.{field_label}`."),
+            ));
+            continue;
+        };
+        let Some(expanded) = expand_tilde(text, home) else {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::SHELL_CONFIG_INVALID,
+                format!(
+                    "`shell.{field_label}` entry `{text}` could not be expanded and was skipped"
+                ),
+                RepairActor::AgentRunnable,
+                format!(
+                    "Replace `{text}` in `shell.{field_label}` with an absolute path or `~/...`."
+                ),
+            ));
+            continue;
+        };
+        let has_parent = expanded
+            .components()
+            .any(|c| matches!(c, Component::ParentDir));
+        if !expanded.is_absolute() || has_parent {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::SHELL_CONFIG_INVALID,
+                format!("`shell.{field_label}` entry `{text}` must be a clean absolute path (no `..`); skipped"),
+                RepairActor::AgentRunnable,
+                format!("Use an absolute directory path without `..` in `shell.{field_label}`."),
+            ));
+            continue;
+        }
+        let s = expanded.to_string_lossy().into_owned();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellConfig {
+    let Some(raw) = root.get("shell") else {
+        return ShellConfig::default();
+    };
+    if raw.is_null() {
+        return ShellConfig::default();
+    }
+    let Some(obj) = raw.as_object() else {
+        diags.push(Diagnostic::new(
+            Severity::Warning,
+            codes::SHELL_CONFIG_INVALID,
+            "`shell` in agent.json must be an object; defaulting to fail-closed deny",
+            RepairActor::AgentRunnable,
+            "Set `shell` in agent.json to an object with optional `familyNetwork`, `extraReadRoots`, and `extraWriteRoots`.",
+        ));
+        return ShellConfig::default();
+    };
+    let family_network = match first_key(obj, &["familyNetwork", "family_network"]) {
+        None | Some(Value::Null) => ShellNetworkMode::Deny,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "deny" | "" => ShellNetworkMode::Deny,
+            "loopback" => ShellNetworkMode::Loopback,
+            "allow" => ShellNetworkMode::Allow,
+            other => {
+                diags.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::SHELL_CONFIG_INVALID,
+                    format!(
+                        "`shell.familyNetwork` value `{other}` is unrecognized; defaulting fail-closed to `deny`"
+                    ),
+                    RepairActor::AgentRunnable,
+                    "Set `shell.familyNetwork` in agent.json to `\"deny\"`, `\"loopback\"`, or `\"allow\"`.",
+                ));
+                ShellNetworkMode::Deny
+            }
+        },
+        Some(_) => {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::SHELL_CONFIG_INVALID,
+                "`shell.familyNetwork` must be a string (`deny`, `loopback`, or `allow`); defaulting fail-closed to `deny`",
+                RepairActor::AgentRunnable,
+                "Set `shell.familyNetwork` in agent.json to `\"deny\"`, `\"loopback\"`, or `\"allow\"`.",
+            ));
+            ShellNetworkMode::Deny
+        }
+    };
+    let home = user_home_dir();
+    let extra_read_roots = parse_shell_roots(
+        obj,
+        &["extraReadRoots", "extra_read_roots"],
+        "extraReadRoots",
+        home.as_deref(),
+        diags,
+    );
+    let extra_write_roots = parse_shell_roots(
+        obj,
+        &["extraWriteRoots", "extra_write_roots"],
+        "extraWriteRoots",
+        home.as_deref(),
+        diags,
+    );
+    ShellConfig {
+        family_network,
+        extra_read_roots,
+        extra_write_roots,
+    }
+}
+
 fn parse_senses(root: &Map<String, Value>) -> BTreeMap<String, SenseConfig> {
     let Some(senses) = root.get("senses").and_then(Value::as_object) else {
         return BTreeMap::new();
@@ -711,6 +914,7 @@ impl Bundle {
         let outward = parse_lane(&obj, LaneName::Outward, &name, &mut diagnostics);
         let inner = parse_lane(&obj, LaneName::Inner, &name, &mut diagnostics);
         let context = parse_context(&obj, &mut diagnostics);
+        let shell = parse_shell(&obj, &mut diagnostics);
         let provider_fallback = obj
             .get("providerFallback")
             .filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
@@ -722,6 +926,7 @@ impl Bundle {
             senses: parse_senses(&obj),
             vault: parse_vault(&obj),
             context,
+            shell,
             outward,
             inner,
             provider_fallback,

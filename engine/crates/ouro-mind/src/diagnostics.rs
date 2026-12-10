@@ -60,4 +60,5 @@ pub mod codes {
     pub const ENGINE_MARKER_LEGACY: &str = "engine_marker_legacy";
     pub const PSYCHE_FILE_MISSING: &str = "psyche_file_missing";
     pub const HABIT_FRONTMATTER_MISSING: &str = "habit_frontmatter_missing";
+    pub const SHELL_CONFIG_INVALID: &str = "shell_config_invalid";
 }

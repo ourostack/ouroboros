@@ -5,6 +5,7 @@
 pub mod fs;
 pub mod hackamore;
 pub mod jobs;
+pub mod patch;
 pub mod plugins;
 pub mod search;
 pub mod shell;
@@ -15,12 +16,13 @@ pub mod web;
 
 pub use fs::FsTools;
 pub use jobs::{JobError, JobManager};
+pub use patch::{FileChangeKind, PatchSummary, PatchTools, TouchedFile};
 pub use search::{
     ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, SearchBackend, SearchHit, SearchHttpClient,
     SearchHttpResponse, SearchKeyProvider, WebSearchResponse, WebSearchTools, parse_ddg_html,
     unwrap_ddg_url,
 };
-pub use shell::ShellTools;
+pub use shell::{FamilyShellProfile, ShellTools};
 pub use skills::{LenientSkillsLoad, SkillTools, load_bundle_skills_lenient, parse_legacy_skill};
 pub use toolset::{CompositeTools, base_tools, with_subagents};
 pub use vision::VisionTools;

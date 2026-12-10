@@ -1,0 +1,1357 @@
+//! Native SHA-256-verified self-updater (`ouro-v2 update`) fetching `v2-*` GitHub Releases.
+//!
+//! Replaces the legacy Node v1 updater with a fail-closed Rust implementation:
+//! - detects the current OS/arch release target (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+//!   `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`),
+//! - queries GitHub Releases over HTTPS for the latest `v2-*` release (or `--version <tag>`),
+//! - verifies the downloaded archive against `SHA256SUMS.txt` in constant time (fail-closed!),
+//! - stages extracted binaries (`ouro-v2` + `sense-*`) inside `--install-dir` and swaps them
+//!   atomically with `.bak` rollback on error.
+
+use ouro_core::{OsRng, random_hex};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
+const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseTarget {
+    pub triple: &'static str,
+    pub archive_ext: &'static str,
+    pub exe_suffix: &'static str,
+}
+
+impl ReleaseTarget {
+    pub fn archive_name(&self, tag: &str) -> String {
+        format!("ouro-v2-{tag}-{}.{}", self.triple, self.archive_ext)
+    }
+
+    pub fn main_binary_name(&self) -> String {
+        format!("ouro-v2{}", self.exe_suffix)
+    }
+}
+
+/// Maps `(std::env::consts::OS, std::env::consts::ARCH)` to the published GitHub Release target.
+pub fn detect_target(os: &str, arch: &str) -> Result<ReleaseTarget, String> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok(ReleaseTarget {
+            triple: "aarch64-apple-darwin",
+            archive_ext: "tar.gz",
+            exe_suffix: "",
+        }),
+        ("macos", "x86_64") => Ok(ReleaseTarget {
+            triple: "x86_64-apple-darwin",
+            archive_ext: "tar.gz",
+            exe_suffix: "",
+        }),
+        ("linux", "aarch64") => Ok(ReleaseTarget {
+            triple: "aarch64-unknown-linux-gnu",
+            archive_ext: "tar.gz",
+            exe_suffix: "",
+        }),
+        ("linux", "x86_64") => Ok(ReleaseTarget {
+            triple: "x86_64-unknown-linux-gnu",
+            archive_ext: "tar.gz",
+            exe_suffix: "",
+        }),
+        ("windows", "x86_64") => Ok(ReleaseTarget {
+            triple: "x86_64-pc-windows-msvc",
+            archive_ext: "zip",
+            exe_suffix: ".exe",
+        }),
+        _ => Err(format!(
+            "unsupported platform `{os}/{arch}`; supported targets are aarch64-apple-darwin, x86_64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc"
+        )),
+    }
+}
+
+pub fn current_target() -> Result<ReleaseTarget, String> {
+    detect_target(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedVersion {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    prerelease: Vec<PreIdent>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let core =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core != Ordering::Equal {
+            return core;
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parses `v2-0.1.0`, `v2-0.1.0-alpha.12`, `0.1.0`, `v0.2.0-rc.1+meta`, etc. into SemVer 2.0.0.
+pub fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("v2-")
+        .or_else(|| trimmed.strip_prefix("V2-"))
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut nums = core_str.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_str {
+        if pre.is_empty() {
+            return None;
+        }
+        for part in pre.split('.') {
+            if part.is_empty() {
+                return None;
+            }
+            if part.bytes().all(|b| b.is_ascii_digit()) {
+                let n = part.parse::<u64>().ok()?;
+                prerelease.push(PreIdent::Numeric(n));
+            } else {
+                prerelease.push(PreIdent::Alpha(part.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    Some(parse_version(a)?.cmp(&parse_version(b)?))
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` (or `current` is an
+/// unversioned dev/dryrun label while `candidate` is a valid release version).
+pub fn is_newer(current: &str, candidate: &str) -> bool {
+    match (parse_version(current), parse_version(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        (None, Some(_)) => current.trim() != candidate.trim(),
+        _ => false,
+    }
+}
+
+pub fn validate_repo(repo: &str) -> Result<(), String> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(format!(
+            "invalid `--repo` `{repo}`; expected `<owner>/<repo>` (for example `{DEFAULT_REPO}`)"
+        ));
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_part(owner) || !valid_part(name) || name.contains('/') {
+        return Err(format!(
+            "invalid `--repo` `{repo}`; expected `<owner>/<repo>` with safe identifier characters"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_tag(tag: &str) -> Result<(), String> {
+    if tag.is_empty()
+        || !tag.starts_with("v2-")
+        || tag.contains("..")
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid `--version` tag `{tag}`; expected a `v2-*` release tag (e.g. `v2-0.1.0`)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_https_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!(
+            "refusing non-HTTPS release URL `{url}`; updates require HTTPS"
+        ));
+    }
+    Ok(())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<String, String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid expected SHA-256 digest `{expected_hex}` (must be 64 hex characters)"
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if !ct_eq(actual.as_bytes(), expected.as_bytes()) {
+        return Err(format!(
+            "SHA-256 checksum mismatch (expected {expected}, actual {actual}); update aborted"
+        ));
+    }
+    Ok(actual)
+}
+
+/// Parses GNU `sha256sum`-compatible `SHA256SUMS.txt` and extracts the 64-hex digest for
+/// `asset_name`. Fails closed if missing, malformed, or duplicated with conflicting hashes.
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(raw_file)) = (parts.next(), parts.next()) else {
+            return Err(format!(
+                "{CHECKSUMS_ASSET_NAME}:{}: malformed checksum entry",
+                idx + 1
+            ));
+        };
+        if parts.next().is_some()
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "{CHECKSUMS_ASSET_NAME}:{}: invalid SHA-256 entry",
+                idx + 1
+            ));
+        }
+        let file = raw_file
+            .strip_prefix('*')
+            .unwrap_or(raw_file)
+            .strip_prefix("./")
+            .unwrap_or(raw_file.strip_prefix('*').unwrap_or(raw_file));
+        if file == asset_name {
+            let lower = hash.to_ascii_lowercase();
+            if let Some(prev) = &found
+                && prev != &lower
+            {
+                return Err(format!(
+                    "{CHECKSUMS_ASSET_NAME}: conflicting SHA-256 digests for `{asset_name}`"
+                ));
+            }
+            found = Some(lower);
+        }
+    }
+    found.ok_or_else(|| {
+        format!("{CHECKSUMS_ASSET_NAME} does not contain a checksum for `{asset_name}`")
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseMeta {
+    pub tag_name: String,
+    pub prerelease: bool,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
+    if obj.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let tag_name = obj
+        .get("tag_name")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if !tag_name.starts_with("v2-") {
+        return None;
+    }
+    let prerelease = obj
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let assets = obj
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(Value::as_str)?.to_string();
+                    let download_url = a
+                        .get("browser_download_url")
+                        .and_then(Value::as_str)?
+                        .to_string();
+                    Some(ReleaseAsset { name, download_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ReleaseMeta {
+        tag_name,
+        prerelease,
+        assets,
+    })
+}
+
+/// Selects the requested `v2-*` tag or highest SemVer `v2-*` release from GitHub Releases JSON.
+pub fn select_release(payload: &Value, requested_tag: Option<&str>) -> Result<ReleaseMeta, String> {
+    if let Some(tag) = requested_tag {
+        if let Some(meta) = parse_release_object(payload)
+            && meta.tag_name == tag
+        {
+            return Ok(meta);
+        }
+        if let Some(arr) = payload.as_array()
+            && let Some(meta) = arr
+                .iter()
+                .filter_map(parse_release_object)
+                .find(|r| r.tag_name == tag)
+        {
+            return Ok(meta);
+        }
+        return Err(format!("release `{tag}` was not found"));
+    }
+
+    let arr = payload
+        .as_array()
+        .ok_or_else(|| "GitHub Releases API response was not a JSON array".to_string())?;
+    let candidates: Vec<ReleaseMeta> = arr.iter().filter_map(parse_release_object).collect();
+    if candidates.is_empty() {
+        return Err("no published `v2-*` GitHub Releases found".into());
+    }
+    let mut best: Option<(Option<ParsedVersion>, ReleaseMeta)> = None;
+    for rel in candidates {
+        let ver = parse_version(&rel.tag_name);
+        let take = match (&best, &ver) {
+            (None, _) => true,
+            (Some((Some(bv), _)), Some(cv)) => cv > bv,
+            (Some((None, _)), Some(_)) => true,
+            _ => false,
+        };
+        if take {
+            best = Some((ver, rel));
+        }
+    }
+    best.map(|(_, rel)| rel)
+        .ok_or_else(|| "no published `v2-*` GitHub Releases found".into())
+}
+
+pub fn select_assets(
+    release: &ReleaseMeta,
+    target: ReleaseTarget,
+) -> Result<(ReleaseAsset, ReleaseAsset), String> {
+    let want_archive = target.archive_name(&release.tag_name);
+    let archive = release
+        .assets
+        .iter()
+        .find(|a| a.name == want_archive)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "release `{}` has no asset `{want_archive}` for target `{}`",
+                release.tag_name, target.triple
+            )
+        })?;
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_ASSET_NAME)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "release `{}` is missing `{CHECKSUMS_ASSET_NAME}`; refusing unverified install",
+                release.tag_name
+            )
+        })?;
+    validate_https_url(&archive.download_url)?;
+    validate_https_url(&checksums.download_url)?;
+    Ok((archive, checksums))
+}
+
+/// Injectable network transport so updater logic is 100% unit-testable with zero network calls.
+pub trait ReleaseTransport {
+    fn get_json(&self, url: &str) -> Result<Value, String>;
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
+}
+
+pub struct HttpsReleaseTransport {
+    agent: ureq::Agent,
+    user_agent: String,
+}
+
+impl HttpsReleaseTransport {
+    pub fn new(current_version: &str) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(15))
+            .build();
+        Self {
+            agent,
+            user_agent: format!("ouro-v2/{current_version}"),
+        }
+    }
+
+    fn read_capped(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take((max_bytes as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading HTTP response body: {e}"))?;
+        if buf.len() > max_bytes {
+            return Err(format!(
+                "download exceeded safety limit of {max_bytes} bytes"
+            ));
+        }
+        Ok(buf)
+    }
+}
+
+impl ReleaseTransport for HttpsReleaseTransport {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        validate_https_url(url)?;
+        let resp = self
+            .agent
+            .get(url)
+            .set("User-Agent", &self.user_agent)
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("GitHub Releases request failed for `{url}`: {e}"))?;
+        let bytes = Self::read_capped(resp, MAX_API_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON from `{url}`: {e}"))
+    }
+
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        validate_https_url(url)?;
+        let resp = self
+            .agent
+            .get(url)
+            .set("User-Agent", &self.user_agent)
+            .call()
+            .map_err(|e| format!("download failed for `{url}`: {e}"))?;
+        Self::read_capped(resp, max_bytes)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateOptions {
+    pub current_version: String,
+    pub repo: String,
+    pub requested_version: Option<String>,
+    pub check_only: bool,
+    pub install_dir: Option<PathBuf>,
+    pub target: ReleaseTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub target: String,
+    pub repo: String,
+    pub asset: String,
+    pub download_url: String,
+    pub sha256: String,
+}
+
+impl CheckReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "current_version": self.current_version,
+            "latest_version": self.latest_version,
+            "update_available": self.update_available,
+            "target": self.target,
+            "repo": self.repo,
+            "asset": self.asset,
+            "download_url": self.download_url,
+            "sha256": self.sha256,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallReport {
+    pub current_version: String,
+    pub latest_version: String,
+    pub updated: bool,
+    pub target: String,
+    pub repo: String,
+    pub asset: String,
+    pub sha256: String,
+    pub install_dir: PathBuf,
+    pub installed_binaries: Vec<String>,
+}
+
+impl InstallReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "current_version": self.current_version,
+            "latest_version": self.latest_version,
+            "updated": self.updated,
+            "verified": true,
+            "target": self.target,
+            "repo": self.repo,
+            "asset": self.asset,
+            "sha256": self.sha256,
+            "install_dir": self.install_dir.to_string_lossy(),
+            "installed_binaries": self.installed_binaries,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateResult {
+    Check(CheckReport),
+    Installed(InstallReport),
+    UpToDate(CheckReport),
+}
+
+fn validate_archive_member(raw: &str) -> Result<(), String> {
+    let member = raw.trim_end_matches(['\r', '\n']);
+    if member.is_empty() {
+        return Ok(());
+    }
+    if member.contains('\0')
+        || member.starts_with('/')
+        || member.starts_with('\\')
+        || member.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(format!("unsafe absolute archive member `{member}`"));
+    }
+    let normalized = member.replace('\\', "/");
+    for comp in Path::new(&normalized).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(format!("unsafe archive member path traversal `{member}`"));
+        }
+    }
+    Ok(())
+}
+
+fn tar_executable() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            let bsdtar = PathBuf::from(sys_root).join("System32").join("tar.exe");
+            if bsdtar.is_file() {
+                return bsdtar;
+            }
+        }
+        PathBuf::from("tar.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("tar")
+    }
+}
+
+fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
+    let tar = tar_executable();
+    let list_out = Command::new(&tar)
+        .arg("-tzf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("failed to inspect release archive with tar: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "release archive inspection failed: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        validate_archive_member(line)?;
+    }
+
+    let extract_out = Command::new(&tar)
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(staging_dir)
+        .output()
+        .map_err(|e| format!("failed to extract release archive with tar: {e}"))?;
+    if !extract_out.status.success() {
+        return Err(format!(
+            "release archive extraction failed: {}",
+            String::from_utf8_lossy(&extract_out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn extract_zip(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let arch_q = ps_single_quote(&archive_path.to_string_lossy());
+        let dest_q = ps_single_quote(&staging_dir.to_string_lossy());
+        let list_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             $z = [System.IO.Compression.ZipFile]::OpenRead({arch_q}); \
+             try {{ foreach ($e in $z.Entries) {{ Write-Output $e.FullName }} }} finally {{ $z.Dispose() }}"
+        );
+        let list_out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &list_script])
+            .output()
+            .map_err(|e| format!("failed to inspect zip archive via powershell: {e}"))?;
+        if !list_out.status.success() {
+            return Err(format!(
+                "zip archive inspection failed: {}",
+                String::from_utf8_lossy(&list_out.stderr).trim()
+            ));
+        }
+        for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+            validate_archive_member(line)?;
+        }
+
+        let extract_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             [System.IO.Compression.ZipFile]::ExtractToDirectory({arch_q}, {dest_q})"
+        );
+        let ext_out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &extract_script])
+            .output()
+            .map_err(|e| format!("failed to extract zip archive via powershell: {e}"))?;
+        if !ext_out.status.success() {
+            return Err(format!(
+                "zip archive extraction failed: {}",
+                String::from_utf8_lossy(&ext_out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (archive_path, staging_dir);
+        Err("zip archive extraction is only used on Windows targets".into())
+    }
+}
+
+fn is_installable_binary_name(name: &str, exe_suffix: &str) -> bool {
+    let Some(base) = name.strip_suffix(exe_suffix) else {
+        return false;
+    };
+    if base.is_empty()
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    base == "ouro-v2" || base.starts_with("sense-")
+}
+
+fn collect_staged_binaries(
+    dir: &Path,
+    depth: usize,
+    exe_suffix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    if depth > 2 {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read staging dir `{}`: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot inspect staged entry `{}`: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink `{}` inside release archive",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            collect_staged_binaries(&path, depth + 1, exe_suffix, out)?;
+        } else if meta.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && is_installable_binary_name(name, exe_suffix)
+        {
+            if meta.len() == 0 {
+                return Err(format!("extracted binary `{name}` is empty"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("cannot chmod `{name}`: {e}"))?;
+            }
+            if out.iter().any(|(existing, _)| existing == name) {
+                return Err(format!("duplicate binary `{name}` inside release archive"));
+            }
+            out.push((name.to_string(), path));
+        }
+    }
+    Ok(())
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SwappedBinary {
+    target: PathBuf,
+    backup: PathBuf,
+    had_existing: bool,
+}
+
+fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
+    let mut issues = Vec::new();
+    for entry in swapped.iter().rev() {
+        if entry.had_existing {
+            let _ = std::fs::remove_file(&entry.target);
+            if let Err(e) = std::fs::rename(&entry.backup, &entry.target) {
+                issues.push(format!(
+                    "failed to restore `{}` from `{}`: {e}",
+                    entry.target.display(),
+                    entry.backup.display()
+                ));
+            }
+        } else if let Err(e) = std::fs::remove_file(&entry.target)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            issues.push(format!(
+                "failed to remove newly placed `{}`: {e}",
+                entry.target.display()
+            ));
+        }
+    }
+    issues
+}
+
+/// Atomically installs staged binaries into `install_dir` via same-filesystem renames, moving
+/// any existing binaries to `<name>.bak` first and rolling back all prior swaps on any error.
+pub fn install_binaries_atomically(
+    install_dir: &Path,
+    staged_binaries: &[(String, PathBuf)],
+) -> Result<Vec<String>, String> {
+    if staged_binaries.is_empty() {
+        return Err("no binaries staged for installation".into());
+    }
+    let mut swapped: Vec<SwappedBinary> = Vec::with_capacity(staged_binaries.len());
+
+    for (name, staged_path) in staged_binaries {
+        let target = install_dir.join(name);
+        let backup = install_dir.join(format!("{name}.bak"));
+
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.is_dir()
+        {
+            let rb = rollback_swapped(&swapped);
+            return Err(format!(
+                "cannot replace `{}`: destination is a directory{}",
+                target.display(),
+                if rb.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (rollback issues: {})", rb.join("; "))
+                }
+            ));
+        }
+
+        if backup.exists()
+            && let Err(e) = std::fs::remove_file(&backup)
+        {
+            let rb = rollback_swapped(&swapped);
+            return Err(format!(
+                "cannot clear previous backup `{}`: {e}{}",
+                backup.display(),
+                if rb.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (rollback issues: {})", rb.join("; "))
+                }
+            ));
+        }
+
+        let had_existing = std::fs::symlink_metadata(&target).is_ok();
+        if had_existing && let Err(e) = std::fs::rename(&target, &backup) {
+            let rb = rollback_swapped(&swapped);
+            return Err(format!(
+                "cannot move existing `{}` to backup `{}`: {e}{}",
+                target.display(),
+                backup.display(),
+                if rb.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (rollback issues: {})", rb.join("; "))
+                }
+            ));
+        }
+
+        if let Err(e) = std::fs::rename(staged_path, &target) {
+            if had_existing {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            let rb = rollback_swapped(&swapped);
+            return Err(format!(
+                "cannot atomically rename staged binary into `{}`: {e}{}",
+                target.display(),
+                if rb.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (rollback issues: {})", rb.join("; "))
+                }
+            ));
+        }
+
+        swapped.push(SwappedBinary {
+            target,
+            backup,
+            had_existing,
+        });
+    }
+
+    // Best-effort cleanup of `.bak` backups after all swaps succeed (on Windows, a running
+    // `.exe.bak` may stay locked until process exit, which is safe).
+    for entry in &swapped {
+        if entry.had_existing {
+            let _ = std::fs::remove_file(&entry.backup);
+        }
+    }
+
+    Ok(staged_binaries.iter().map(|(n, _)| n.clone()).collect())
+}
+
+pub fn default_install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current ouro-v2 binary: {e}"))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "cannot determine install directory from current executable path".into())
+}
+
+/// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
+/// release from GitHub Releases using `transport`.
+pub fn run_update(
+    opts: &UpdateOptions,
+    transport: &dyn ReleaseTransport,
+) -> Result<UpdateResult, String> {
+    validate_repo(&opts.repo)?;
+    if let Some(tag) = &opts.requested_version {
+        validate_tag(tag)?;
+    }
+
+    let api_url = match &opts.requested_version {
+        Some(tag) => format!(
+            "https://api.github.com/repos/{}/releases/tags/{tag}",
+            opts.repo
+        ),
+        None => format!(
+            "https://api.github.com/repos/{}/releases?per_page=50",
+            opts.repo
+        ),
+    };
+    let release_json = transport.get_json(&api_url)?;
+    let release = select_release(&release_json, opts.requested_version.as_deref())?;
+    let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
+
+    let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?;
+    let expected_sha256 = parse_sha256sums(&sums_text, &archive_asset.name)?;
+
+    let update_available = match &opts.requested_version {
+        Some(_) => {
+            compare_versions(&opts.current_version, &release.tag_name) != Some(Ordering::Equal)
+                && opts.current_version.trim() != release.tag_name.trim()
+        }
+        None => is_newer(&opts.current_version, &release.tag_name),
+    };
+
+    let check_report = CheckReport {
+        current_version: opts.current_version.clone(),
+        latest_version: release.tag_name.clone(),
+        update_available,
+        target: opts.target.triple.to_string(),
+        repo: opts.repo.clone(),
+        asset: archive_asset.name.clone(),
+        download_url: archive_asset.download_url.clone(),
+        sha256: expected_sha256.clone(),
+    };
+
+    if opts.check_only {
+        return Ok(UpdateResult::Check(check_report));
+    }
+
+    if !update_available && opts.requested_version.is_none() {
+        return Ok(UpdateResult::UpToDate(check_report));
+    }
+
+    let install_dir = match &opts.install_dir {
+        Some(dir) => dir.clone(),
+        None => default_install_dir()?,
+    };
+    std::fs::create_dir_all(&install_dir).map_err(|e| {
+        format!(
+            "cannot prepare install directory `{}`: {e}",
+            install_dir.display()
+        )
+    })?;
+
+    let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
+    let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
+
+    // Stage inside `install_dir` so final `rename` is guaranteed same-filesystem atomic.
+    let staging_dir = install_dir.join(format!(
+        ".ouro-v2-update-staging-{}-{}",
+        std::process::id(),
+        random_hex(&OsRng, 8)
+    ));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "cannot create staging directory `{}`: {e}",
+            staging_dir.display()
+        )
+    })?;
+    let _cleanup = StagingDirGuard(staging_dir.clone());
+
+    let archive_file = staging_dir.join(&archive_asset.name);
+    std::fs::write(&archive_file, &archive_bytes)
+        .map_err(|e| format!("cannot write staged archive: {e}"))?;
+
+    let extract_dir = staging_dir.join("extracted");
+    match opts.target.archive_ext {
+        "tar.gz" => {
+            std::fs::create_dir_all(&extract_dir)
+                .map_err(|e| format!("cannot create extraction directory: {e}"))?;
+            extract_tar_gz(&archive_file, &extract_dir)?;
+        }
+        "zip" => extract_zip(&archive_file, &extract_dir)?,
+        other => return Err(format!("unsupported archive format `{other}`")),
+    }
+
+    let mut staged_binaries = Vec::new();
+    collect_staged_binaries(
+        &extract_dir,
+        0,
+        opts.target.exe_suffix,
+        &mut staged_binaries,
+    )?;
+    let main_bin = opts.target.main_binary_name();
+    if !staged_binaries.iter().any(|(name, _)| name == &main_bin) {
+        return Err(format!(
+            "release archive `{}` did not contain `{main_bin}`",
+            archive_asset.name
+        ));
+    }
+
+    let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries)?;
+
+    Ok(UpdateResult::Installed(InstallReport {
+        current_version: opts.current_version.clone(),
+        latest_version: release.tag_name,
+        updated: true,
+        target: opts.target.triple.to_string(),
+        repo: opts.repo.clone(),
+        asset: archive_asset.name,
+        sha256: verified_sha256,
+        install_dir,
+        installed_binaries,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct MockTransport {
+        json_map: BTreeMap<String, Value>,
+        bytes_map: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl ReleaseTransport for MockTransport {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            self.json_map
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("unexpected JSON URL in test: {url}"))
+        }
+
+        fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+            let data = self
+                .bytes_map
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("unexpected bytes URL in test: {url}"))?;
+            if data.len() > max_bytes {
+                return Err("exceeded max_bytes".into());
+            }
+            Ok(data)
+        }
+    }
+
+    fn build_mock_archive(target: ReleaseTarget, tag: &str, binaries: &[(&str, &[u8])]) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let stem = format!("ouro-v2-{tag}-{}", target.triple);
+        let payload_dir = tmp.path().join(&stem);
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        for (name, bytes) in binaries {
+            let file = payload_dir.join(format!("{name}{}", target.exe_suffix));
+            std::fs::write(&file, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let archive_path = tmp.path().join(target.archive_name(tag));
+        if target.archive_ext == "tar.gz" {
+            let status = Command::new(tar_executable())
+                .arg("-czf")
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(tmp.path())
+                .arg(&stem)
+                .status()
+                .unwrap();
+            assert!(status.success(), "tar -czf failed");
+        } else {
+            #[cfg(windows)]
+            {
+                let src_q = ps_single_quote(&tmp.path().join(&stem).to_string_lossy());
+                let dst_q = ps_single_quote(&archive_path.to_string_lossy());
+                let script = format!(
+                    "$ErrorActionPreference = 'Stop'; \
+                     Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+                     [System.IO.Compression.ZipFile]::CreateFromDirectory({src_q}, {dst_q}, [System.IO.Compression.CompressionLevel]::Fastest, $true)"
+                );
+                let status = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "powershell CreateFromDirectory failed");
+            }
+            #[cfg(not(windows))]
+            {
+                panic!("zip creation test helper is only invoked on windows targets");
+            }
+        }
+        std::fs::read(&archive_path).unwrap()
+    }
+
+    #[test]
+    fn target_detection_covers_all_five_release_platforms_and_rejects_unknown() {
+        assert_eq!(
+            detect_target("macos", "aarch64").unwrap().triple,
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            detect_target("macos", "x86_64").unwrap().triple,
+            "x86_64-apple-darwin"
+        );
+        assert_eq!(
+            detect_target("linux", "aarch64").unwrap().triple,
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            detect_target("linux", "x86_64").unwrap().triple,
+            "x86_64-unknown-linux-gnu"
+        );
+        let win = detect_target("windows", "x86_64").unwrap();
+        assert_eq!(win.triple, "x86_64-pc-windows-msvc");
+        assert_eq!(win.archive_ext, "zip");
+        assert_eq!(win.exe_suffix, ".exe");
+        assert!(detect_target("freebsd", "riscv64").is_err());
+    }
+
+    #[test]
+    fn semver_and_alpha_prerelease_comparison_orders_correctly() {
+        assert!(is_newer("v2-0.1.0-alpha.1", "v2-0.1.0-alpha.2"));
+        assert!(is_newer("v2-0.1.0-alpha.2", "v2-0.1.0-alpha.10"));
+        assert!(is_newer("v2-0.1.0-alpha.10", "v2-0.1.0-beta.1"));
+        assert!(is_newer("v2-0.1.0-beta.1", "v2-0.1.0-rc.1"));
+        assert!(is_newer("v2-0.1.0-rc.1", "v2-0.1.0"));
+        assert!(is_newer("0.1.0", "v2-0.2.0-alpha.1"));
+        assert!(!is_newer("0.1.0", "v2-0.1.0"));
+        assert!(!is_newer("v2-0.2.0", "v2-0.1.9"));
+        assert_eq!(compare_versions("v2-0.1.0", "0.1.0"), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn check_only_and_verified_atomic_install_and_tamper_rejection() {
+        let target = current_target().unwrap();
+        let tag = "v2-0.2.0-alpha.2";
+        let asset_name = target.archive_name(tag);
+        let archive_bytes = build_mock_archive(
+            target,
+            tag,
+            &[
+                ("ouro-v2", b"#!/bin/sh\necho new-ouro-v2\n"),
+                ("sense-mail", b"#!/bin/sh\necho new-sense-mail\n"),
+            ],
+        );
+        let good_sha = sha256_hex(&archive_bytes);
+        let sums = format!("{good_sha}  {asset_name}\n");
+
+        let api_url = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=50");
+        let asset_url = format!("https://example.invalid/releases/{tag}/{asset_name}");
+        let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
+        let releases = json!([
+            {
+                "tag_name": "v0.9.9",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v2-0.1.0-alpha.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": asset_name, "browser_download_url": asset_url},
+                    {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+                ]
+            }
+        ]);
+
+        let mut json_map = BTreeMap::new();
+        json_map.insert(api_url.clone(), releases);
+        let mut bytes_map = BTreeMap::new();
+        bytes_map.insert(sums_url.clone(), sums.as_bytes().to_vec());
+        bytes_map.insert(asset_url.clone(), archive_bytes.clone());
+        let transport = MockTransport {
+            json_map: json_map.clone(),
+            bytes_map: bytes_map.clone(),
+        };
+
+        // 1. --check reports update metadata without mutating disk.
+        let install_dir = tempfile::tempdir().unwrap();
+        let main_bin_path = install_dir.path().join(target.main_binary_name());
+        std::fs::write(&main_bin_path, b"old-ouro-v2").unwrap();
+
+        let check = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: true,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &transport,
+        )
+        .unwrap();
+        let UpdateResult::Check(rep) = check else {
+            panic!("expected Check result");
+        };
+        assert_eq!(rep.latest_version, tag);
+        assert!(rep.update_available);
+        assert_eq!(rep.sha256, good_sha);
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+
+        // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
+        let mut tampered = archive_bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0xFF;
+        let mut bad_bytes_map = bytes_map;
+        bad_bytes_map.insert(asset_url.clone(), tampered);
+        let bad_transport = MockTransport {
+            json_map,
+            bytes_map: bad_bytes_map,
+        };
+        let err = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &bad_transport,
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 checksum mismatch"), "{err}");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        assert!(
+            !install_dir
+                .path()
+                .join(format!("sense-mail{}", target.exe_suffix))
+                .exists()
+        );
+
+        // 3. Verified archive swaps binaries atomically into install_dir.
+        let installed = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &transport,
+        )
+        .unwrap();
+        let UpdateResult::Installed(ins) = installed else {
+            panic!("expected Installed result");
+        };
+        assert_eq!(ins.latest_version, tag);
+        assert_eq!(ins.sha256, good_sha);
+        assert_eq!(
+            std::fs::read(&main_bin_path).unwrap(),
+            b"#!/bin/sh\necho new-ouro-v2\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                install_dir
+                    .path()
+                    .join(format!("sense-mail{}", target.exe_suffix))
+            )
+            .unwrap(),
+            b"#!/bin/sh\necho new-sense-mail\n"
+        );
+        assert!(ins.installed_binaries.contains(&target.main_binary_name()));
+    }
+
+    #[test]
+    fn atomic_swap_rolls_back_first_binary_when_second_binary_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".staging");
+        std::fs::create_dir(&staging).unwrap();
+
+        // Existing binary 1 that must be restored on failure.
+        std::fs::write(dir.path().join("ouro-v2"), b"original-v1").unwrap();
+        // Make destination for binary 2 a directory so swapping binary 2 fails!
+        std::fs::create_dir(dir.path().join("sense-mail")).unwrap();
+
+        let staged_1 = staging.join("ouro-v2");
+        let staged_2 = staging.join("sense-mail");
+        std::fs::write(&staged_1, b"new-v2").unwrap();
+        std::fs::write(&staged_2, b"new-sense-mail").unwrap();
+
+        let err = install_binaries_atomically(
+            dir.path(),
+            &[
+                ("ouro-v2".into(), staged_1),
+                ("sense-mail".into(), staged_2),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("destination is a directory"), "{err}");
+        // Binary 1 was rolled back cleanly from `.bak`!
+        assert_eq!(
+            std::fs::read(dir.path().join("ouro-v2")).unwrap(),
+            b"original-v1"
+        );
+        assert!(!dir.path().join("ouro-v2.bak").exists());
+    }
+
+    #[test]
+    fn rejects_non_https_urls_and_archive_path_traversal_members() {
+        assert!(validate_https_url("http://example.invalid/a.tar.gz").is_err());
+        assert!(validate_https_url("file:///tmp/a.tar.gz").is_err());
+        assert!(validate_https_url("https://github.com/ourostack/ouroboros").is_ok());
+
+        assert!(validate_archive_member("../evil").is_err());
+        assert!(validate_archive_member("foo/../../evil").is_err());
+        assert!(validate_archive_member("/etc/passwd").is_err());
+        assert!(validate_archive_member("C:\\Windows\\evil.exe").is_err());
+        assert!(validate_archive_member("ouro-v2-v2-0.1.0-x86_64/ouro-v2").is_ok());
+    }
+}

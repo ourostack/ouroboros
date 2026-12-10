@@ -30,14 +30,14 @@ use ouro_core::{
     SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall,
     ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
 };
-use ouro_mind::{DeskKind, DeskRecord};
-use ouro_sandbox::{Sandbox, SandboxSpec};
+use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
+use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{
-    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FsTools, JobManager,
-    SearchKeyProvider, ShellTools, VisionTools, WebSearchTools, WebTools,
+    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FamilyShellProfile, FsTools,
+    JobManager, PatchTools, SearchKeyProvider, ShellTools, VisionTools, WebSearchTools, WebTools,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -948,6 +948,7 @@ pub struct BaseToolsSpec<'a> {
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
     pub runtime_info: RuntimeIntrospection,
+    pub shell_config: ShellConfig,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -994,10 +995,26 @@ impl SearchKeyProvider for DaemonSearchKeyProvider {
     }
 }
 
+/// Converts `agent.json` `"shell"` configuration into the opt-in [`FamilyShellProfile`] applied
+/// strictly to `Trust::Family` shell turns.
+pub fn family_shell_profile(cfg: &ShellConfig) -> FamilyShellProfile {
+    let network = match cfg.family_network {
+        ShellNetworkMode::Deny => NetworkScope::Deny,
+        ShellNetworkMode::Loopback => NetworkScope::Loopback,
+        ShellNetworkMode::Allow => NetworkScope::Unrestricted,
+    };
+    FamilyShellProfile {
+        network,
+        extra_read_roots: cfg.extra_read_roots.iter().map(PathBuf::from).collect(),
+        extra_write_roots: cfg.extra_write_roots.iter().map(PathBuf::from).collect(),
+    }
+}
+
 /// Builds the full base toolset for a bundle workspace: durable memory + FTS5 BM25 recall +
 /// read-only SQLite introspection + runtime status + friction reporting + progressive-disclosure
-/// skills + confined fs + sandboxed shell with persistent `ouro-arc` background jobs + web reader
-/// + web search + configured MCP client tools + any caller-supplied extra executors.
+/// skills + confined fs + multi-file patch + sandboxed shell with persistent `ouro-arc` background
+/// jobs + web reader + web search + configured MCP client tools + any caller-supplied extra
+/// executors.
 pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
     build_base_tools_with_credentials(spec, None)
 }
@@ -1042,13 +1059,18 @@ pub fn build_base_tools_with_credentials(
     );
     let skill_tools = SkillTools::new(spec.skills);
     let fs = FsTools::new(spec.workspace_root);
-    let shell = ShellTools::new(
+    let patch = PatchTools::new(spec.workspace_root);
+    let mut shell = ShellTools::new(
         spec.workspace_root,
         SandboxSpec::locked_down("workspace"),
         spec.sandbox,
         Arc::clone(&jobs),
     )
-    .with_overflow_dir(overflow_dir);
+    .with_overflow_dir(overflow_dir)
+    .with_redactor(Arc::clone(&spec.redactor));
+    if spec.shell_config != ShellConfig::default() {
+        shell = shell.with_family_profile(family_shell_profile(&spec.shell_config));
+    }
     let web = WebTools::new();
     let web_search = WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
         credentials,
@@ -1061,6 +1083,7 @@ pub fn build_base_tools_with_credentials(
         Arc::new(memory_tools),
         Arc::new(skill_tools),
         Arc::new(fs),
+        Arc::new(patch),
         Arc::new(vision),
         Arc::new(shell),
         Arc::new(web),

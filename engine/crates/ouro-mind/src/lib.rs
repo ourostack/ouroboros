@@ -18,7 +18,8 @@ pub mod transcript;
 pub use budget::{BudgetReport, BudgetState, ContextBudget, DEFAULT_CONTEXT_WINDOW};
 pub use bundle::{
     AgentConfig, Bundle, BundleError, BundleMeta, ContextSettings, Habit, Lane, LaneName,
-    PSYCHE_FILES, PresenceConfig, PsycheFile, SenseConfig, Skill, VaultCoordinates,
+    PSYCHE_FILES, PresenceConfig, PsycheFile, SenseConfig, ShellConfig, ShellNetworkMode, Skill,
+    VaultCoordinates, expand_tilde,
 };
 pub use compaction::{
     BEFORE_TRIM_TOOLS, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
