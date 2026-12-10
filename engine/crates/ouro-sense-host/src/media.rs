@@ -5,6 +5,9 @@
 use ouro_sense_sdk::AttachmentRef;
 use std::path::{Path, PathBuf};
 
+/// Default maximum size (5 MiB) for an image forwarded directly to a vision model.
+pub const DEFAULT_MAX_VLM_BYTES: u64 = 5 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct MediaPolicy {
     pub staging_root: PathBuf,
@@ -19,7 +22,7 @@ impl MediaPolicy {
         Self {
             staging_root: staging_root.into(),
             max_bytes: 25 * 1024 * 1024,
-            max_vlm_bytes: 5 * 1024 * 1024,
+            max_vlm_bytes: DEFAULT_MAX_VLM_BYTES,
             allowed_mimes: [
                 "image/jpeg",
                 "image/png",
@@ -59,7 +62,7 @@ pub enum MediaError {
 
 /// A validated attachment: `original` is always kept; `vlm_safe` says whether it can go to a
 /// vision model unchanged (a normalized variant is the plugin's or a later stage's job).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedMedia {
     pub handle: String,
     pub mime: String,
@@ -161,7 +164,7 @@ pub fn validate(
     })
 }
 
-fn magic_matches(mime: &str, head: &[u8]) -> bool {
+pub fn magic_matches(mime: &str, head: &[u8]) -> bool {
     match mime {
         "image/jpeg" => head.starts_with(&[0xFF, 0xD8, 0xFF]),
         "image/png" => head.starts_with(&[0x89, b'P', b'N', b'G']),

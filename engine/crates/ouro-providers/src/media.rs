@@ -14,6 +14,7 @@ pub fn resolve<'a>(handle: &'a str, mime_type: &'a str) -> Result<MediaRef<'a>, 
         if let Some((mime, data)) = rest
             .split_once(',')
             .and_then(|(meta, data)| meta.strip_suffix(";base64").map(|m| (m, data)))
+            && !data.is_empty()
         {
             let mime = if mime.is_empty() { mime_type } else { mime };
             return Ok(MediaRef::Base64 { mime, data });
@@ -26,11 +27,19 @@ pub fn resolve<'a>(handle: &'a str, mime_type: &'a str) -> Result<MediaRef<'a>, 
     ))
 }
 
+fn block_has_media(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Media { .. } => true,
+        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_media),
+        _ => false,
+    }
+}
+
 pub fn has_media(messages: &[Message]) -> bool {
     messages
         .iter()
         .flat_map(|m| &m.content)
-        .any(|b| matches!(b, ContentBlock::Media { .. }))
+        .any(block_has_media)
 }
 
 pub fn data_url(mime: &str, data: &str) -> String {

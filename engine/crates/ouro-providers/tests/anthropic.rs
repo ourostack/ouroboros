@@ -257,6 +257,7 @@ fn cache_control_placement() {
             content: "ok".into(),
             is_error: true,
             cache_control: Some(CacheControl::ephemeral()),
+            media: Vec::new(),
         }]),
     ];
     events(&provider(&t), &r);
@@ -487,6 +488,61 @@ fn max_tokens_clamps_to_catalog_limit_and_effort_serializes_when_supported() {
     events(&p, &r4);
     assert_eq!(body(&t, 3)["max_tokens"], json!(16_384));
     assert_eq!(body(&t, 3)["output_config"], json!({"effort": "xhigh"}));
+}
+
+#[test]
+fn tool_result_with_media_serializes_as_multimodal_content_array() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.messages = vec![
+        Message::user_text("inspect screen"),
+        Message::assistant(vec![
+            ContentBlock::tool_use("t_text", "read_file", json!({"path": "a.txt"})),
+            ContentBlock::tool_use("t_img", "view_image", json!({"path": "shot.png"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("t_text", "hello", false),
+            ContentBlock::tool_result_with_media(
+                "t_img",
+                "Loaded shot.png (image/png, 8 bytes).",
+                false,
+                vec![ContentBlock::media(
+                    "data:image/png;base64,iVBORw0KGgo=",
+                    "image/png",
+                    Some("shot.png".into()),
+                )],
+            ),
+        ]),
+    ];
+    events(&provider(&t), &r);
+    let results = &body(&t, 0)["messages"][2]["content"];
+    assert_eq!(
+        results[0],
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "t_text",
+            "content": "hello"
+        })
+    );
+    assert_eq!(
+        results[1],
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "t_img",
+            "content": [
+                { "type": "text", "text": "Loaded shot.png (image/png, 8 bytes)." },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo="
+                    }
+                }
+            ]
+        })
+    );
 }
 
 use ouro_core::exec::ModelExecutor;

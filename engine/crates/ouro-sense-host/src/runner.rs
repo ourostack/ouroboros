@@ -2,6 +2,7 @@
 //! never learns which transport the words came from beyond the bound sender.
 
 use crate::identity::BoundSender;
+use crate::media::StagedMedia;
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -10,7 +11,9 @@ use ouro_core::message::Message;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn};
+use ouro_core::turn::{
+    TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn_streaming,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,6 +25,8 @@ pub struct TurnRequest {
     pub sender: BoundSender,
     pub attempt: u32,
     pub cancel: CancelToken,
+    /// Validated `vlm_safe` image attachments ready for multimodal vision encoding.
+    pub media: Vec<StagedMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,13 +191,13 @@ impl CoreTurnRunner {
 }
 
 impl TurnRunner for CoreTurnRunner {
-    fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let text = req.text.clone();
         self.drive(
             &req.session_id,
             req.sender.effective,
             &req.cancel,
-            move |d, c, h| run_turn(d, c, h, Message::user_text(text)),
+            move |d, c, h| run_turn_streaming(d, c, h, Message::user_text(text), on_delta),
         )
     }
 

@@ -753,3 +753,91 @@ fn send_proactive_delivers_journals_dedupes_and_respects_pause_switch() {
 
     client.shutdown();
 }
+
+#[test]
+fn inbound_vlm_safe_images_populate_turn_request_media_and_deltas_stream_live() {
+    // 1. VLM-safe PNG populates req.media; PDF and oversized PNG stay in textual media_notes only.
+    let seen_media = Arc::new(Mutex::new(Vec::<ouro_sense_host::media::StagedMedia>::new()));
+    let seen_text = Arc::new(Mutex::new(String::new()));
+    let sm = seen_media.clone();
+    let st = seen_text.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, on_delta| {
+            *sm.lock().unwrap() = req.media.clone();
+            *st.lock().unwrap() = req.text.clone();
+            on_delta("Saw ");
+            on_delta("the image!");
+            TurnReply::Text("Saw the image!".into())
+        }),
+        |cfg| {
+            cfg.media.max_vlm_bytes = 128;
+        },
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+
+    let small_png = png(rig.dir.path(), "small.png");
+    let big_png_path = rig.dir.path().join("staging").join("big.png");
+    let mut big_bytes = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    big_bytes.resize(256, 0);
+    std::fs::write(&big_png_path, &big_bytes).unwrap();
+    let pdf_path = rig.dir.path().join("staging").join("doc.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7 body").unwrap();
+
+    let mut p = dm("vis-1", "check these");
+    p.attachments = vec![
+        AttachmentRef {
+            handle: "attachment:chat-dm:img1".into(),
+            mime: "image/png".into(),
+            bytes: 72,
+            name: Some("small.png".into()),
+            path: Some(small_png),
+        },
+        AttachmentRef {
+            handle: "attachment:chat-dm:img2".into(),
+            mime: "image/png".into(),
+            bytes: 256,
+            name: Some("big.png".into()),
+            path: Some(big_png_path.to_string_lossy().into()),
+        },
+        AttachmentRef {
+            handle: "attachment:chat-dm:pdf1".into(),
+            mime: "application/pdf".into(),
+            bytes: 13,
+            name: Some("doc.pdf".into()),
+            path: Some(pdf_path.to_string_lossy().into()),
+        },
+    ];
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let media = seen_media.lock().unwrap();
+    assert_eq!(media.len(), 1, "only vlm_safe image enters req.media");
+    assert_eq!(media[0].handle, "attachment:chat-dm:img1");
+    assert_eq!(media[0].mime, "image/png");
+    assert!(media[0].vlm_safe);
+
+    let text = seen_text.lock().unwrap();
+    assert!(text.contains("attachment:chat-dm:img1"), "{text}");
+    assert!(text.contains("attachment:chat-dm:img2") && text.contains("not viewable as-is"));
+    assert!(text.contains("attachment:chat-dm:pdf1"), "{text}");
+
+    // Live streaming sent StreamStart -> StreamUpdate -> StreamFinal!
+    let outbound = rec.outbound.lock().unwrap();
+    let kinds: Vec<OutboundKind> = outbound.iter().map(|o| o.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            OutboundKind::StreamStart,
+            OutboundKind::StreamUpdate,
+            OutboundKind::StreamFinal,
+        ]
+    );
+    assert_eq!(outbound[0].text, "Saw ");
+    assert_eq!(outbound[1].text, "Saw the image!");
+    assert_eq!(outbound[2].text, "Saw the image!");
+    client.shutdown();
+}

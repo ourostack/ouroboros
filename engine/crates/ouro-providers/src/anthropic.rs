@@ -281,6 +281,19 @@ fn text_block(text: &str, cc: Option<&CacheControl>) -> Value {
     b
 }
 
+fn image_block(handle: &str, mime_type: &str) -> Result<Value, ModelError> {
+    Ok(match media::resolve(handle, mime_type)? {
+        MediaRef::Base64 { mime, data } => json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": mime, "data": data }
+        }),
+        MediaRef::Url(url) => json!({
+            "type": "image",
+            "source": { "type": "url", "url": url }
+        }),
+    })
+}
+
 fn convert_message(
     index: usize,
     message: &Message,
@@ -308,8 +321,37 @@ fn convert_message(
                 content,
                 is_error,
                 cache_control,
+                media,
             } => {
-                let mut b = json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content });
+                let wire_content = if media.is_empty() {
+                    json!(content)
+                } else {
+                    let mut parts = Vec::new();
+                    if !content.is_empty() {
+                        parts.push(json!({ "type": "text", "text": content }));
+                    }
+                    for mb in media {
+                        match mb {
+                            ContentBlock::Media {
+                                handle, mime_type, ..
+                            } => parts.push(image_block(handle, mime_type)?),
+                            ContentBlock::Text { text, .. } if !text.is_empty() => {
+                                parts.push(json!({ "type": "text", "text": text }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if parts.is_empty() {
+                        json!(content)
+                    } else {
+                        Value::Array(parts)
+                    }
+                };
+                let mut b = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": wire_content,
+                });
                 if *is_error {
                     b["is_error"] = json!(true);
                 }
@@ -334,16 +376,7 @@ fn convert_message(
             ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
             ContentBlock::Media {
                 handle, mime_type, ..
-            } => blocks.push(match media::resolve(handle, mime_type)? {
-                MediaRef::Base64 { mime, data } => json!({
-                    "type": "image",
-                    "source": { "type": "base64", "media_type": mime, "data": data }
-                }),
-                MediaRef::Url(url) => json!({
-                    "type": "image",
-                    "source": { "type": "url", "url": url }
-                }),
-            }),
+            } => blocks.push(image_block(handle, mime_type)?),
             ContentBlock::ToolReference { tool_name } => {
                 let target = blocks.iter_mut().rev().find(|b| b["type"] == "tool_result");
                 match target {

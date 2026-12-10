@@ -94,17 +94,19 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 }
 
 impl TurnRunner for DaemonTurnRunner {
-    fn run(&self, req: &SenseTurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+    fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
         turn.transport = Some(req.sender.transport.clone());
         turn.sender_name = req.sender.display_name.clone();
         turn.friend_id = req.sender.friend_id.clone();
-        match self.daemon.run_turn_unjournaled_arc(
+        turn.media = req.media.clone();
+        match self.daemon.run_turn_unjournaled_arc_streaming(
             &turn,
             Arc::clone(&self.model),
             req.cancel.clone(),
+            on_delta,
         ) {
             Ok(report) => reply_from_report(report),
             Err(err) => reply_from_error(err),

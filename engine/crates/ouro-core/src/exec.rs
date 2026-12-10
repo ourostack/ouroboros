@@ -286,8 +286,25 @@ impl ModelResponse {
 /// Folds a stream into one response: adjacent text deltas merge into one text block,
 /// and thinking deltas not followed by a signed block are dropped (they are not replayable).
 pub fn collect_response(stream: ModelStream) -> Result<ModelResponse, ModelError> {
+    collect_response_streaming(stream, |_| {})
+}
+
+/// Folds a stream into one response while invoking `on_delta` for assistant `TextDelta` chunks in
+/// real time.
+///
+/// Leading whitespace before the first non-whitespace character is buffered so a whitespace-only
+/// response (which may trigger a blank-turn retry) never emits spurious deltas. Once a `ToolUse`
+/// block arrives in the same step, any trailing text deltas are still collected into `blocks`
+/// without being forwarded to `on_delta`.
+pub fn collect_response_streaming(
+    stream: ModelStream,
+    mut on_delta: impl FnMut(&str),
+) -> Result<ModelResponse, ModelError> {
     let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut text = String::new();
+    let mut pending_ws = String::new();
+    let mut emitted_non_ws = false;
+    let mut saw_tool_use = false;
     let mut usage = Usage::default();
     let mut stop = StopReason::EndTurn;
     let flush = |text: &mut String, blocks: &mut Vec<ContentBlock>| {
@@ -297,9 +314,32 @@ pub fn collect_response(stream: ModelStream) -> Result<ModelResponse, ModelError
     };
     for event in stream {
         match event? {
-            ModelEvent::TextDelta(t) => text.push_str(&t),
+            ModelEvent::TextDelta(t) => {
+                if !t.is_empty() {
+                    text.push_str(&t);
+                    if !saw_tool_use {
+                        if emitted_non_ws {
+                            on_delta(&t);
+                        } else if t.trim().is_empty() {
+                            pending_ws.push_str(&t);
+                        } else {
+                            emitted_non_ws = true;
+                            if !pending_ws.is_empty() {
+                                let mut combined = std::mem::take(&mut pending_ws);
+                                combined.push_str(&t);
+                                on_delta(&combined);
+                            } else {
+                                on_delta(&t);
+                            }
+                        }
+                    }
+                }
+            }
             ModelEvent::ThinkingDelta(_) => {}
             ModelEvent::Block(b) => {
+                if matches!(b, ContentBlock::ToolUse { .. }) {
+                    saw_tool_use = true;
+                }
                 flush(&mut text, &mut blocks);
                 blocks.push(b);
             }
@@ -350,6 +390,8 @@ pub struct ToolContext {
 pub struct ToolOutcome {
     pub content: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<ContentBlock>,
 }
 
 impl ToolOutcome {
@@ -357,6 +399,15 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: false,
+            media: Vec::new(),
+        }
+    }
+
+    pub fn ok_with_media(content: impl Into<String>, media: Vec<ContentBlock>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            media,
         }
     }
 
@@ -364,6 +415,7 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: true,
+            media: Vec::new(),
         }
     }
 }

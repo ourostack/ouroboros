@@ -5,7 +5,7 @@ use crate::breaker::{BreakReason, BreakerConfig, LoopBreaker};
 use crate::exec::{
     CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
     StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, Trust, Usage,
-    collect_response,
+    collect_response, collect_response_streaming,
 };
 use crate::hooks::{HookEvent, Hooks};
 use crate::message::{
@@ -142,11 +142,33 @@ pub fn run_turn(
     history: &mut Vec<Message>,
     user: Message,
 ) -> Result<TurnOutcome, TurnError> {
+    run_turn_inner(deps, cfg, history, user, None)
+}
+
+/// Runs a turn like [`run_turn`], forwarding assistant `TextDelta` chunks to `on_delta` in real
+/// time while collecting the complete response for history, tool calls, usage, and blank-turn retry.
+pub fn run_turn_streaming(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    user: Message,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<TurnOutcome, TurnError> {
+    run_turn_inner(deps, cfg, history, user, Some(on_delta))
+}
+
+fn run_turn_inner(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    user: Message,
+    on_delta: Option<&mut dyn FnMut(&str)>,
+) -> Result<TurnOutcome, TurnError> {
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info));
     history.push(user);
     let mut usage = Usage::default();
-    let outcome = drive(deps, cfg, history, &mut usage, false)?;
+    let outcome = drive(deps, cfg, history, &mut usage, false, on_delta)?;
     deps.telemetry
         .emit(event(deps, cfg, "turn_end", Level::Info));
     Ok(outcome)
@@ -160,6 +182,28 @@ pub fn resume_turn(
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     answer: &ApprovalAnswer,
+) -> Result<TurnOutcome, TurnError> {
+    resume_turn_inner(deps, cfg, history, answer, None)
+}
+
+/// Resumes a suspended turn like [`resume_turn`], streaming assistant `TextDelta` chunks to
+/// `on_delta` in real time.
+pub fn resume_turn_streaming(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    answer: &ApprovalAnswer,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<TurnOutcome, TurnError> {
+    resume_turn_inner(deps, cfg, history, answer, Some(on_delta))
+}
+
+fn resume_turn_inner(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    answer: &ApprovalAnswer,
+    on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<TurnOutcome, TurnError> {
     let checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
     if checkpoint.session_id != cfg.session_id {
@@ -204,7 +248,7 @@ pub fn resume_turn(
             return Ok(TurnOutcome::Cancelled);
         }
     }
-    drive(deps, cfg, history, &mut usage, true)
+    drive(deps, cfg, history, &mut usage, true, on_delta)
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -280,10 +324,12 @@ fn drive(
     history: &mut Vec<Message>,
     usage: &mut Usage,
     prior_tool_effect: bool,
+    mut on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::new(cfg.breaker.clone());
     let mut ran_tool = prior_tool_effect;
     let mut empty_retried = false;
+    let mut emitted_prior_step = false;
     loop {
         if deps.cancel.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
@@ -324,7 +370,26 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
 
-        let response = collect_response(deps.model.complete(&request, deps.cancel)?)?;
+        let stream = deps.model.complete(&request, deps.cancel)?;
+        let response = match on_delta.as_deref_mut() {
+            Some(cb) => {
+                let mut emitted_this_step = false;
+                let resp = collect_response_streaming(stream, |chunk| {
+                    if !emitted_this_step {
+                        if emitted_prior_step {
+                            cb("\n\n");
+                        }
+                        emitted_this_step = true;
+                    }
+                    cb(chunk);
+                })?;
+                if emitted_this_step {
+                    emitted_prior_step = true;
+                }
+                resp
+            }
+            None => collect_response(stream)?,
+        };
         usage.add(&response.usage);
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
@@ -479,8 +544,8 @@ fn process_calls(
             }
         }
 
-        let (mut content, mut is_error) = match early {
-            Some(pair) => pair,
+        let (mut content, mut is_error, mut media) = match early {
+            Some((text, err)) => (text, err, Vec::new()),
             None => {
                 let ctx = ToolContext {
                     bundle_id: cfg.bundle_id.clone(),
@@ -490,7 +555,7 @@ fn process_calls(
                     subagent_depth: cfg.subagent_depth,
                 };
                 let out = deps.tools.execute(&call, &ctx);
-                (out.content, out.is_error)
+                (out.content, out.is_error, out.media)
             }
         };
         content = deps.redactor.redact(&content);
@@ -503,6 +568,7 @@ fn process_calls(
         if let Some(reason) = post.blocked {
             content = format!("blocked by hook: {reason}");
             is_error = true;
+            media.clear();
         } else if let Some(replaced) = post.content {
             content = deps.redactor.redact(&replaced);
         }
@@ -511,10 +577,11 @@ fn process_calls(
                 .attr("tool", call.name.as_str())
                 .attr("is_error", is_error),
         );
-        results.push(ContentBlock::tool_result(
+        results.push(ContentBlock::tool_result_with_media(
             &call.id,
             content.clone(),
             is_error,
+            media,
         ));
 
         if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
