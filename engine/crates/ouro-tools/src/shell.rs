@@ -15,6 +15,32 @@ use std::sync::Arc;
 
 const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let vars = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let vars = ["HOME", "USERPROFILE"];
+    vars.iter().find_map(|key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn expand_tilde_cwd(raw: &str, home: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    if raw == "~" {
+        let base = home.ok_or_else(|| "cannot expand `~`: HOME is not set".to_string())?;
+        return Ok(base.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let base = home.ok_or_else(|| format!("cannot expand `{raw}`: HOME is not set"))?;
+        return Ok(base.join(rest));
+    }
+    Err(format!(
+        "`{raw}` uses unsupported `~user` syntax; use `~/` or an absolute path"
+    ))
+}
+
 /// Opt-in shell elevation applied ONLY when `ctx.trust == Trust::Family`.
 /// Defaults to fail-closed (`NetworkScope::Deny`, no extra filesystem roots).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,15 +142,28 @@ impl ShellTools {
     }
 
     fn resolve_cwd(&self, requested: &str, trust: Trust) -> Result<PathBuf, String> {
+        self.resolve_cwd_with_home(requested, trust, user_home_dir().as_deref())
+    }
+
+    fn resolve_cwd_with_home(
+        &self,
+        requested: &str,
+        trust: Trust,
+        home: Option<&std::path::Path>,
+    ) -> Result<PathBuf, String> {
         if requested.contains('\0') {
             return Err("path contains NUL byte".into());
         }
-        if let Ok(path) = contain(&self.workspace, requested) {
-            return Ok(path);
-        }
-        let req_path = std::path::Path::new(requested);
-        if req_path.is_absolute()
-            && let Ok(canon_req) = ouro_sandbox::canonical(req_path)
+        let expanded = if requested.starts_with('~') {
+            expand_tilde_cwd(requested, home)?
+        } else {
+            if let Ok(path) = contain(&self.workspace, requested) {
+                return Ok(path);
+            }
+            PathBuf::from(requested)
+        };
+        if expanded.is_absolute()
+            && let Ok(canon_req) = ouro_sandbox::canonical(&expanded)
         {
             if let Ok(canon_ws) = ouro_sandbox::canonical(&self.workspace)
                 && canon_req.starts_with(&canon_ws)
@@ -458,5 +497,118 @@ mod tests {
             shell.effective_spec(Trust::Friend).network,
             NetworkScope::Deny
         );
+    }
+
+    #[test]
+    fn resolve_cwd_expands_tilde_and_stays_fail_closed() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let work = fake_home.path().join("AgentBundles/ouro.ouro");
+        let work_sub = work.join("sub");
+        let extra_read = fake_home.path().join("docs");
+        let extra_write = fake_home.path().join("code");
+        let extra_repo = extra_write.join("ouroboros");
+        let outside = fake_home.path().join("private");
+        for d in [&work_sub, &extra_read, &extra_repo, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let state = tempfile::tempdir().unwrap();
+        let profile = FamilyShellProfile {
+            network: NetworkScope::Deny,
+            extra_read_roots: vec![extra_read.clone()],
+            extra_write_roots: vec![extra_write.clone()],
+        };
+        let shell = make_shell(
+            &work,
+            state.path(),
+            Some(profile),
+            Arc::new(SecretRedactor::new()),
+        );
+        let home = Some(fake_home.path());
+
+        // `~/...` inside workspace succeeds for both Friend and Family.
+        let resolved_ws = shell
+            .resolve_cwd_with_home("~/AgentBundles/ouro.ouro/sub", Trust::Friend, home)
+            .unwrap();
+        assert_eq!(resolved_ws, ouro_sandbox::canonical(&work_sub).unwrap());
+
+        // `~/...` inside extra_write_roots and extra_read_roots succeeds ONLY for Family.
+        let resolved_write = shell
+            .resolve_cwd_with_home("~/code/ouroboros", Trust::Family, home)
+            .unwrap();
+        assert_eq!(
+            resolved_write,
+            ouro_sandbox::canonical(&extra_repo).unwrap()
+        );
+        assert!(
+            shell
+                .resolve_cwd_with_home("~/code/ouroboros", Trust::Friend, home)
+                .is_err()
+        );
+
+        let resolved_read = shell
+            .resolve_cwd_with_home("~/docs", Trust::Family, home)
+            .unwrap();
+        assert_eq!(resolved_read, ouro_sandbox::canonical(&extra_read).unwrap());
+        assert!(
+            shell
+                .resolve_cwd_with_home("~/docs", Trust::Friend, home)
+                .is_err()
+        );
+
+        // Bare `~` outside allowed roots is rejected; allowed when home itself is an allowed root.
+        assert!(
+            shell
+                .resolve_cwd_with_home("~", Trust::Family, home)
+                .is_err()
+        );
+        let home_allowed_shell = make_shell(
+            &work,
+            state.path(),
+            Some(FamilyShellProfile {
+                network: NetworkScope::Deny,
+                extra_read_roots: vec![fake_home.path().to_path_buf()],
+                extra_write_roots: Vec::new(),
+            }),
+            Arc::new(SecretRedactor::new()),
+        );
+        assert_eq!(
+            home_allowed_shell
+                .resolve_cwd_with_home("~", Trust::Family, home)
+                .unwrap(),
+            ouro_sandbox::canonical(fake_home.path()).unwrap()
+        );
+
+        // Outside paths, parent traversal, `~otheruser`, and missing HOME all fail closed.
+        assert!(
+            shell
+                .resolve_cwd_with_home("~/private", Trust::Family, home)
+                .is_err()
+        );
+        assert!(
+            shell
+                .resolve_cwd_with_home("~/code/../private", Trust::Family, home)
+                .is_err()
+        );
+        let other_err = shell
+            .resolve_cwd_with_home("~otheruser/code", Trust::Family, home)
+            .unwrap_err();
+        assert!(other_err.contains("unsupported `~user`"), "{other_err}");
+        assert!(
+            shell
+                .resolve_cwd_with_home("~/code", Trust::Family, None)
+                .is_err()
+        );
+
+        // Symlink inside an allowed root escaping outside fails closed even via `~/...`.
+        #[cfg(unix)]
+        {
+            let escape_link = extra_write.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(
+                shell
+                    .resolve_cwd_with_home("~/code/escape", Trust::Family, home)
+                    .is_err()
+            );
+        }
     }
 }

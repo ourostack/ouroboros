@@ -264,6 +264,45 @@ fn mcp_client_stdio_roundtrip_vault_env_redaction_trust_and_drop() {
 }
 
 #[test]
+fn mcp_client_stdio_defaults_cwd_to_bundle_root_when_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = base_bundle(
+        dir.path(),
+        json!({
+            "mcpServers": {
+                "defaultcwd": {
+                    "command": current_exe(),
+                    "args": helper_args("serve_fake_mcp_child")
+                }
+            }
+        }),
+    );
+
+    let redactor = Arc::new(SecretRedactor::new());
+    let creds = Arc::new(CredentialManager::new("parity", Arc::clone(&redactor)));
+    let mcp =
+        McpClientTools::from_bundle(&root, creds, redactor).with_timeout(Duration::from_secs(10));
+
+    let out = mcp.execute(
+        &ToolCall {
+            id: "t-default-cwd".into(),
+            name: "mcp__defaultcwd__inspect_env".into(),
+            input: json!({"label": "cwd-check"}),
+        },
+        &tool_ctx(Trust::Friend),
+    );
+    assert!(!out.is_error, "{}", out.content);
+    let payload: Value = serde_json::from_str(&out.content).unwrap();
+    let reported_cwd = PathBuf::from(payload["cwd"].as_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(&reported_cwd).unwrap(),
+        std::fs::canonicalize(&root).unwrap(),
+        "stdio MCP server without explicit cwd must default to bundle_root"
+    );
+    drop(mcp);
+}
+
+#[test]
 fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_servers() {
     let dir = tempfile::tempdir().unwrap();
     let root = base_bundle(dir.path(), json!({}));

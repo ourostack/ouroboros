@@ -973,16 +973,24 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
     )
     .unwrap();
 
-    // Poll briefly for the background scheduler thread's startup tick to complete the due task.
+    // Poll briefly for the background scheduler thread's startup tick to complete the due task
+    // and persist both the habit receipt and the final completed/disabled task state.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(rcpt) = store.latest_habit_receipt("rem-autostart").unwrap() {
-            assert_eq!(rcpt.outcome, "completed");
+        let receipt_done = store
+            .latest_habit_receipt("rem-autostart")
+            .unwrap()
+            .is_some_and(|rcpt| rcpt.outcome == "completed");
+        let task_done = store
+            .get_scheduled_task("rem-autostart")
+            .unwrap()
+            .is_some_and(|row| row.body.status == "completed" && !row.body.enabled);
+        if receipt_done && task_done {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "background scheduler did not fire due task within 5s"
+            "background scheduler did not complete due task within 5s"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

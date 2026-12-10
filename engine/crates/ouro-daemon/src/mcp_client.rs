@@ -31,6 +31,45 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let vars = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let vars = ["HOME", "USERPROFILE"];
+    vars.iter().find_map(|key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn resolve_stdio_cwd(
+    bundle_root: &Path,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let Some(path) = cwd else {
+        return Ok(bundle_root.to_path_buf());
+    };
+    if let Some(raw) = path.to_str()
+        && raw.trim_start().starts_with('~')
+    {
+        let expanded = ouro_mind::expand_tilde(raw, home).ok_or_else(|| {
+            format!("cannot expand `cwd` `{raw}` (expected `~/...`, relative, or absolute path)")
+        })?;
+        return if expanded.is_absolute() {
+            Ok(expanded)
+        } else {
+            Ok(bundle_root.join(expanded))
+        };
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(bundle_root.join(path))
+    }
+}
+
 fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -459,14 +498,18 @@ fn connect_entry(
                         };
                     }
                 };
-            let resolved_cwd = cwd.as_ref().map(|p| {
-                if p.is_absolute() {
-                    p.clone()
-                } else {
-                    bundle_root.join(p)
-                }
-            });
-            match StdioTransport::spawn(command, args, &resolved_env, resolved_cwd.as_deref()) {
+            let resolved_cwd =
+                match resolve_stdio_cwd(bundle_root, cwd.as_deref(), user_home_dir().as_deref()) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        return ConnectOutcome {
+                            result: Err(err),
+                            notes,
+                        };
+                    }
+                };
+            match StdioTransport::spawn(command, args, &resolved_env, Some(resolved_cwd.as_path()))
+            {
                 Ok(t) => Box::new(t),
                 Err(e) => {
                     return ConnectOutcome {
@@ -859,5 +902,42 @@ impl ToolExecutor for McpClientTools {
                 ToolOutcome::error(msg)
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_stdio_cwd_defaults_to_bundle_root_and_expands_tilde() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("agent.ouro");
+        let home = tmp.path().join("home");
+        let abs = tmp.path().join("opt-mcp");
+
+        assert_eq!(
+            resolve_stdio_cwd(&bundle, None, Some(&home)).unwrap(),
+            bundle
+        );
+        assert_eq!(
+            resolve_stdio_cwd(&bundle, Some(Path::new("sub/dir")), Some(&home)).unwrap(),
+            bundle.join("sub/dir")
+        );
+        assert_eq!(
+            resolve_stdio_cwd(&bundle, Some(&abs), Some(&home)).unwrap(),
+            abs
+        );
+        assert_eq!(
+            resolve_stdio_cwd(&bundle, Some(Path::new("~")), Some(&home)).unwrap(),
+            home
+        );
+        assert_eq!(
+            resolve_stdio_cwd(&bundle, Some(Path::new("~/code/mcp")), Some(&home)).unwrap(),
+            home.join("code/mcp")
+        );
+        assert!(resolve_stdio_cwd(&bundle, Some(Path::new("~other/mcp")), Some(&home)).is_err());
+        assert!(resolve_stdio_cwd(&bundle, Some(Path::new("~/code/mcp")), None).is_err());
     }
 }

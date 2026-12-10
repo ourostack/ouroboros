@@ -16,9 +16,11 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_API_REDIRECTS: usize = 5;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -449,6 +451,58 @@ pub fn select_assets(
     Ok((archive, checksums))
 }
 
+fn resolve_github_token_from<F>(get_var: F) -> Option<Zeroizing<String>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|key| {
+        get_var(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(Zeroizing::new)
+    })
+}
+
+fn env_github_token() -> Option<Zeroizing<String>> {
+    resolve_github_token_from(|key| std::env::var(key).ok())
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        &after_open[..close]
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn extract_url_origin(url: &str) -> Option<&str> {
+    let scheme_len = if url.starts_with("https://") {
+        "https://".len()
+    } else if url.starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    let rest = &url[scheme_len..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&url[..scheme_len + authority_end])
+}
+
+pub fn is_github_api_host(url: &str) -> bool {
+    url.starts_with("https://") && extract_url_host(url).as_deref() == Some("api.github.com")
+}
+
 /// Injectable network transport so updater logic is 100% unit-testable with zero network calls.
 pub trait ReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String>;
@@ -457,7 +511,13 @@ pub trait ReleaseTransport {
 
 pub struct HttpsReleaseTransport {
     agent: ureq::Agent,
+    api_agent: ureq::Agent,
     user_agent: String,
+    github_token: Option<Zeroizing<String>>,
+    #[cfg(test)]
+    allow_http_in_tests: bool,
+    #[cfg(test)]
+    api_origin_override: Option<String>,
 }
 
 impl HttpsReleaseTransport {
@@ -467,10 +527,46 @@ impl HttpsReleaseTransport {
             .timeout_read(Duration::from_secs(60))
             .timeout_write(Duration::from_secs(15))
             .build();
+        let api_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(15))
+            .redirects(0)
+            .build();
         Self {
             agent,
+            api_agent,
             user_agent: format!("ouro-v2/{current_version}"),
+            github_token: env_github_token(),
+            #[cfg(test)]
+            allow_http_in_tests: false,
+            #[cfg(test)]
+            api_origin_override: None,
         }
+    }
+
+    pub fn with_github_token(mut self, token: Option<String>) -> Self {
+        self.github_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Zeroizing::new);
+        self
+    }
+
+    fn validate_url(&self, url: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if self.allow_http_in_tests && url.starts_with("http://") {
+            return Ok(());
+        }
+        validate_https_url(url)
+    }
+
+    fn should_attach_github_token(&self, url: &str) -> bool {
+        #[cfg(test)]
+        if let Some(origin) = &self.api_origin_override {
+            return extract_url_origin(url).is_some_and(|o| o.eq_ignore_ascii_case(origin));
+        }
+        is_github_api_host(url)
     }
 
     fn read_capped(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -490,20 +586,70 @@ impl HttpsReleaseTransport {
 
 impl ReleaseTransport for HttpsReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String> {
-        validate_https_url(url)?;
-        let resp = self
-            .agent
-            .get(url)
-            .set("User-Agent", &self.user_agent)
-            .set("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| format!("GitHub Releases request failed for `{url}`: {e}"))?;
-        let bytes = Self::read_capped(resp, MAX_API_BYTES)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON from `{url}`: {e}"))
+        let mut current = url.to_string();
+        for hop in 0..=MAX_API_REDIRECTS {
+            self.validate_url(&current)?;
+            let mut req = self
+                .api_agent
+                .get(&current)
+                .set("User-Agent", &self.user_agent)
+                .set("Accept", "application/vnd.github+json");
+            if let Some(token) = &self.github_token
+                && self.should_attach_github_token(&current)
+            {
+                req = req.set("Authorization", &format!("Bearer {}", token.as_str()));
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(ureq::Error::Status(403, _)) => {
+                    if self.github_token.is_none() {
+                        return Err(format!(
+                            "GitHub Releases API returned HTTP 403 for `{current}` (likely unauthenticated GitHub API rate limit); set `GITHUB_TOKEN` or `GH_TOKEN` in your environment and retry"
+                        ));
+                    }
+                    return Err(format!(
+                        "GitHub Releases API returned HTTP 403 for `{current}` (rate limit or insufficient token permissions)"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "GitHub Releases request failed for `{current}`: {e}"
+                    ));
+                }
+            };
+            let status = resp.status();
+            if (300..400).contains(&status) {
+                let Some(location) = resp.header("location") else {
+                    return Err(format!(
+                        "HTTP {status} redirect without Location header for `{current}`"
+                    ));
+                };
+                if hop >= MAX_API_REDIRECTS {
+                    return Err(format!(
+                        "too many redirects (exceeded limit of {MAX_API_REDIRECTS}) for `{url}`"
+                    ));
+                }
+                let loc = location.trim();
+                current = if loc.starts_with('/') {
+                    let origin = extract_url_origin(&current)
+                        .ok_or_else(|| format!("cannot resolve redirect origin for `{current}`"))?;
+                    format!("{origin}{loc}")
+                } else {
+                    loc.to_string()
+                };
+                continue;
+            }
+            let bytes = Self::read_capped(resp, MAX_API_BYTES)?;
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid JSON from `{current}`: {e}"));
+        }
+        Err(format!(
+            "too many redirects (exceeded limit of {MAX_API_REDIRECTS}) for `{url}`"
+        ))
     }
 
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        validate_https_url(url)?;
+        self.validate_url(url)?;
         let resp = self
             .agent
             .get(url)
@@ -1353,5 +1499,202 @@ mod tests {
         assert!(validate_archive_member("/etc/passwd").is_err());
         assert!(validate_archive_member("C:\\Windows\\evil.exe").is_err());
         assert!(validate_archive_member("ouro-v2-v2-0.1.0-x86_64/ouro-v2").is_ok());
+    }
+
+    #[test]
+    fn github_token_resolution_and_api_host_matching_are_strict() {
+        // Prefers GITHUB_TOKEN over GH_TOKEN, trims whitespace, ignores empty values.
+        let both = resolve_github_token_from(|k| match k {
+            "GITHUB_TOKEN" => Some("  ghp_primary  ".into()),
+            "GH_TOKEN" => Some("ghp_secondary".into()),
+            _ => None,
+        });
+        assert_eq!(both.as_deref().map(String::as_str), Some("ghp_primary"));
+
+        let fallback = resolve_github_token_from(|k| match k {
+            "GITHUB_TOKEN" => Some("   ".into()),
+            "GH_TOKEN" => Some("gho_fallback".into()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback.as_deref().map(String::as_str),
+            Some("gho_fallback")
+        );
+
+        let none = resolve_github_token_from(|_| None);
+        assert!(none.is_none());
+
+        // Host check permits ONLY https://api.github.com (no CDN, no http, no userinfo).
+        assert!(is_github_api_host(
+            "https://api.github.com/repos/ourostack/ouroboros/releases"
+        ));
+        assert!(is_github_api_host(
+            "https://API.GITHUB.COM:443/repos/ourostack/ouroboros/releases"
+        ));
+        assert!(!is_github_api_host(
+            "http://api.github.com/repos/ourostack/ouroboros/releases"
+        ));
+        assert!(!is_github_api_host(
+            "https://objects.githubusercontent.com/release.tar.gz"
+        ));
+        assert!(!is_github_api_host(
+            "https://github.com/ourostack/ouroboros/releases/download/v2-alpha.6/SHA256SUMS.txt"
+        ));
+        assert!(!is_github_api_host(
+            "https://api.github.com@evil.example/releases"
+        ));
+        assert!(!is_github_api_host("https://api.github.com.evil.example/"));
+    }
+
+    #[test]
+    fn https_transport_attaches_token_only_to_api_host_never_leaks_on_redirect_and_hints_on_403() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        fn read_request_headers(stream: &mut std::net::TcpStream) -> Vec<String> {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_string());
+            }
+            lines
+        }
+
+        // Server 1 acts as the GitHub API origin; Server 2 acts as a non-API redirect/CDN origin.
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+
+        let api_headers_seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cdn_headers_seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let api_seen = Arc::clone(&api_headers_seen);
+        let api_handle = std::thread::spawn(move || {
+            // Request 1: API returns 302 redirect to CDN origin.
+            let (mut s1, _) = api_listener.accept().unwrap();
+            let h1 = read_request_headers(&mut s1);
+            api_seen.lock().unwrap().push(h1);
+            let loc = format!("http://{cdn_addr}/redirected.json");
+            let r1 = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s1.write_all(r1.as_bytes());
+            let _ = s1.flush();
+
+            // Request 2: API returns 403 rate limit when called without a token.
+            let (mut s2, _) = api_listener.accept().unwrap();
+            let h2 = read_request_headers(&mut s2);
+            api_seen.lock().unwrap().push(h2);
+            let body = r#"{"message":"API rate limit exceeded"}"#;
+            let r2 = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s2.write_all(r2.as_bytes());
+            let _ = s2.flush();
+        });
+
+        let cdn_seen = Arc::clone(&cdn_headers_seen);
+        let cdn_handle = std::thread::spawn(move || {
+            // Request 1: Redirect target for get_json.
+            let (mut s1, _) = cdn_listener.accept().unwrap();
+            let h1 = read_request_headers(&mut s1);
+            cdn_seen.lock().unwrap().push(h1);
+            let body = r#"{"ok":true}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s1.write_all(r1.as_bytes());
+            let _ = s1.flush();
+
+            // Request 2: Asset download via get_bytes (must never carry Authorization).
+            let (mut s2, _) = cdn_listener.accept().unwrap();
+            let h2 = read_request_headers(&mut s2);
+            cdn_seen.lock().unwrap().push(h2);
+            let body2 = b"asset-bytes";
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body2.len()
+            );
+            let _ = s2.write_all(r2.as_bytes());
+            let _ = s2.write_all(body2);
+            let _ = s2.flush();
+        });
+
+        // 1. With token: API origin receives Bearer token; redirect origin
+        //    and `get_bytes` downloads MUST NOT receive Authorization.
+        let mut authed =
+            HttpsReleaseTransport::new("0.1.0").with_github_token(Some("ghp_secret_123".into()));
+        authed.allow_http_in_tests = true;
+        authed.api_origin_override = Some(format!("http://{api_addr}"));
+
+        let val = authed
+            .get_json(&format!(
+                "http://{api_addr}/repos/ourostack/ouroboros/releases"
+            ))
+            .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let bytes = authed
+            .get_bytes(&format!("http://{cdn_addr}/archive.tar.gz"), 1024)
+            .unwrap();
+        assert_eq!(bytes, b"asset-bytes");
+
+        // 2. Without token: HTTP 403 surfaces a clear rate-limit hint naming GITHUB_TOKEN / GH_TOKEN.
+        let mut unauthed = HttpsReleaseTransport::new("0.1.0").with_github_token(None);
+        unauthed.allow_http_in_tests = true;
+        unauthed.api_origin_override = Some(format!("http://{api_addr}"));
+
+        let err = unauthed
+            .get_json(&format!(
+                "http://{api_addr}/repos/ourostack/ouroboros/releases"
+            ))
+            .unwrap_err();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert!(err.contains("rate limit"), "{err}");
+        assert!(
+            err.contains("GITHUB_TOKEN") && err.contains("GH_TOKEN"),
+            "{err}"
+        );
+
+        api_handle.join().unwrap();
+        cdn_handle.join().unwrap();
+
+        let api_reqs = api_headers_seen.lock().unwrap();
+        assert_eq!(api_reqs.len(), 2);
+        assert!(
+            api_reqs[0]
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("authorization: bearer ghp_secret_123")),
+            "expected Bearer token on API host, got: {:?}",
+            api_reqs[0]
+        );
+        assert!(
+            !api_reqs[1]
+                .iter()
+                .any(|h| h.to_ascii_lowercase().starts_with("authorization:")),
+            "unauthenticated request must not send Authorization: {:?}",
+            api_reqs[1]
+        );
+
+        let cdn_reqs = cdn_headers_seen.lock().unwrap();
+        assert_eq!(cdn_reqs.len(), 2);
+        for (idx, req_hdrs) in cdn_reqs.iter().enumerate() {
+            assert!(
+                !req_hdrs
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().starts_with("authorization:")),
+                "CDN/redirect request {idx} leaked Authorization header: {req_hdrs:?}"
+            );
+        }
     }
 }
