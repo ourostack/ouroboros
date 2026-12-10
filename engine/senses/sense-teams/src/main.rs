@@ -104,6 +104,7 @@ fn run() -> Result<(), String> {
     let mut cfg = TeamsConfig::new(&app_id, &listen, staging);
     cfg.allowed_tenants = a.tenants.clone();
     cfg.conversations_file = a.conversations_file.clone();
+    cfg.redact_secrets.push(app_secret.clone());
     let sense = TeamsSense::start(
         cfg,
         &sense_token,

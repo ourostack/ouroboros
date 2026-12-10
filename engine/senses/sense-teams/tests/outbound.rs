@@ -504,3 +504,361 @@ fn typing_sends_keepalives_until_stopped_and_not_while_paused() {
     r.handler.typing(typing(TypingState::Start));
     assert_eq!(r.fake.posts().len(), 2);
 }
+
+#[test]
+fn typing_keepalive_stops_on_outbound_send_and_max_duration() {
+    let r = rig(4000);
+    let typing = |state| TypingParams {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        transport: "teams".into(),
+        conversation_id: CONV.into(),
+        thread_id: None,
+        state,
+    };
+
+    // 1. Outbound message immediately stops active typing keepalives.
+    r.handler.typing(typing(TypingState::Start));
+    let now = ouro_sense_sdk::now_ms();
+    r.handler.tick(now + 3_600);
+    assert_eq!(r.fake.posts().len(), 2, "initial + 1 keepalive at ~3.5s");
+    r.handler
+        .outbound(msg("reply-stops-typing", "done"))
+        .unwrap();
+    let count_after_send = r.fake.posts().len();
+    r.handler.tick(now + 10_000);
+    assert_eq!(
+        r.fake.posts().len(),
+        count_after_send,
+        "outbound reply must stop typing keepalives"
+    );
+
+    // 2. StreamStart also stops typing keepalives.
+    r.handler.typing(typing(TypingState::Start));
+    let before_stream = r.fake.posts().len();
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamStart,
+            "ss-1",
+            Some("st-t"),
+            "Starting",
+        ))
+        .unwrap();
+    let after_stream = r.fake.posts().len();
+    assert_eq!(after_stream, before_stream + 1);
+    r.handler.tick(now + 20_000);
+    assert_eq!(
+        r.fake.posts().len(),
+        after_stream,
+        "stream start must stop typing keepalives"
+    );
+
+    // 3. Max duration (~120s) bounds keepalive even without TypingState::Stop.
+    r.handler.typing(typing(TypingState::Start));
+    let start_ts = ouro_sense_sdk::now_ms();
+    let before_max = r.fake.posts().len();
+    r.handler.tick(start_ts + 3_600);
+    assert_eq!(r.fake.posts().len(), before_max + 1);
+    r.handler.tick(start_ts + 125_000);
+    assert_eq!(
+        r.fake.posts().len(),
+        before_max + 1,
+        "typing expires cleanly past typing_max_ms"
+    );
+}
+
+#[test]
+fn bot_api_refreshes_oauth_token_once_on_401_and_tracks_health() {
+    use sense_teams::{ClientCredentials, SendHealth, TokenProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RotatingToken {
+        generation: AtomicUsize,
+        invalidations: AtomicUsize,
+    }
+
+    impl TokenProvider for RotatingToken {
+        fn token(&self) -> Result<String, String> {
+            let n = self.generation.load(Ordering::SeqCst);
+            Ok(format!("tok-v{n}"))
+        }
+
+        fn invalidate(&self) {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let fake = Fake::start();
+    let health = Arc::new(SendHealth::new());
+    let tokens = Arc::new(RotatingToken {
+        generation: AtomicUsize::new(1),
+        invalidations: AtomicUsize::new(0),
+    });
+    let api = BotApi::with_send_health(tokens.clone(), true, Arc::clone(&health));
+    let conv = ConversationRef {
+        service_url: fake.url.clone(),
+        bot: Account {
+            id: "28:bot-1".into(),
+            name: None,
+            aad_object_id: None,
+        },
+        user: Account::default(),
+    };
+
+    // First attempt gets 401 -> token invalidated & refreshed -> second attempt succeeds.
+    fake.fail_next(401, None);
+    let act = BotApi::message_activity(CONV, &conv, "hello", None, vec![]);
+    let id = api.send(CONV, &conv, None, &act).unwrap();
+    assert_eq!(id, "m1");
+    assert_eq!(tokens.invalidations.load(Ordering::SeqCst), 1);
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0].auth.as_deref(), Some("Bearer tok-v1"));
+    assert_eq!(posts[1].auth.as_deref(), Some("Bearer tok-v2"));
+    assert_eq!(health.snapshot().consecutive_send_failures, 0);
+    assert!(health.snapshot().last_success_ms.is_some());
+
+    // Two consecutive 401s fail cleanly after exactly one refresh retry and record health failure.
+    fake.fail_next(401, None);
+    fake.fail_next(401, None);
+    let err = api.send(CONV, &conv, None, &act).unwrap_err();
+    assert_eq!(err.code, code::TERMINAL);
+    assert_eq!(tokens.invalidations.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.posts().len(), 4);
+    assert_eq!(health.snapshot().consecutive_send_failures, 1);
+
+    // Also verify ClientCredentials fetches, caches, refreshes on invalidate, and scrubs secrets.
+    let oauth_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let oauth_url = format!(
+        "http://{}/token",
+        oauth_server.server_addr().to_ip().unwrap()
+    );
+    let secret = "super-secret-oauth-client-secret";
+    let secret_copy = secret.to_string();
+    std::thread::spawn(move || {
+        for (idx, mut req) in oauth_server.incoming_requests().take(3).enumerate() {
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let resp = match idx {
+                0 => tiny_http::Response::from_string(
+                    json!({"access_token": "oauth-1", "expires_in": "3600"}).to_string(),
+                ),
+                1 => tiny_http::Response::from_string(
+                    json!({"access_token": "oauth-2", "expires_in": 3600}).to_string(),
+                ),
+                _ => tiny_http::Response::from_string(
+                    json!({"error_description": format!("bad client_secret={secret_copy}")})
+                        .to_string(),
+                )
+                .with_status_code(401),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+
+    let creds = ClientCredentials::with_endpoint(APP_ID, secret, &oauth_url, "scope");
+    assert_eq!(creds.token().unwrap(), "oauth-1");
+    assert_eq!(creds.token().unwrap(), "oauth-1", "cached");
+    creds.invalidate();
+    assert_eq!(creds.token().unwrap(), "oauth-2", "refreshed");
+    creds.invalidate();
+    let token_err = creds.token().unwrap_err();
+    assert!(!token_err.contains(secret), "leaked secret: {token_err}");
+    assert!(token_err.contains("[REDACTED]"));
+}
+
+#[test]
+fn markdown_chunking_preserves_code_fences_links_and_byte_budget() {
+    use sense_teams::chunk_teams_markdown;
+
+    // 1. Code fence splitting closes and reopens with the exact language info string.
+    let code = format!(
+        "Intro line\n```rust\n{}\n```",
+        (0..20)
+            .map(|i| format!("let value_{i:02} = compute_something({i});"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let chunks = chunk_teams_markdown(&code, 120, 24_000);
+    assert!(chunks.len() >= 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        assert!(
+            chunk.chars().count() <= 120,
+            "chunk {idx} exceeded max_chars"
+        );
+        let fence_lines = chunk
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(
+            fence_lines % 2,
+            0,
+            "chunk {idx} left an unclosed code fence:\n{chunk}"
+        );
+    }
+    assert!(
+        chunks[1].starts_with("```rust\n"),
+        "reopened fence lost language tag: {}",
+        chunks[1]
+    );
+
+    // 2. Markdown links are never split mid-link when a chunk boundary falls inside them.
+    let link = "[Read the full architecture guide](https://example.com/docs/v2/architecture)";
+    let doc =
+        format!("Here is a quick summary before the link. {link} and a little trailing note.");
+    let link_chunks = chunk_teams_markdown(&doc, 80, 24_000);
+    assert!(
+        link_chunks.iter().any(|c| c.contains(link)),
+        "markdown link was split across chunks: {link_chunks:?}"
+    );
+
+    // 3. UTF-8 byte budget bounds multibyte emoji / CJK messages below Teams' ~28 KB limit.
+    let emojis = "🚀 ".repeat(100); // 100 * 5 = 500 bytes, 200 chars
+    let byte_chunks = chunk_teams_markdown(&emojis, 4000, 120);
+    assert!(byte_chunks.len() >= 5);
+    for c in &byte_chunks {
+        assert!(
+            c.len() <= 120,
+            "chunk exceeded max_bytes: {} bytes",
+            c.len()
+        );
+    }
+}
+
+#[test]
+fn stream_429_retry_after_backs_off_updates_and_final_still_lands() {
+    let fake = Fake::start();
+    let hub = Arc::new(Hub::new());
+    hub.remember(
+        CONV,
+        ConversationRef {
+            service_url: fake.url.clone(),
+            bot: Account {
+                id: "28:bot-1".into(),
+                name: Some("Bot".into()),
+                aad_object_id: None,
+            },
+            user: Account::default(),
+        },
+    );
+    let cfg = OutboundConfig {
+        max_chars: 4000,
+        // Allow immediate updates so we can observe 429 backoff behavior directly.
+        throttle: StreamThrottle {
+            min_interval_ms: 0,
+            min_delta_chars: 1,
+            stall_ms: 15_000,
+        },
+        ..OutboundConfig::default()
+    };
+    let handler = TeamsHandler::new(
+        Arc::clone(&hub),
+        Arc::new(BotApi::new(Arc::new(StaticToken("bot-token".into())), true)),
+        cfg,
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+
+    let sid = Some("s-429");
+    handler
+        .outbound(params(OutboundKind::StreamStart, "s429-0", sid, "Start"))
+        .unwrap();
+
+    // Update hits 429 with Retry-After: 5 -> returns RETRYABLE and arms backoff.
+    fake.fail_next(429, Some(5));
+    let err = err_of(handler.outbound(params(
+        OutboundKind::StreamUpdate,
+        "s429-1",
+        sid,
+        "Start plus more text",
+    )));
+    assert_eq!(err.code, code::RETRYABLE);
+    assert_eq!(err.data.unwrap()["retry_after_ms"], 5000);
+    let posts_after_429 = fake.posts().len();
+
+    // Subsequent update during backoff window does not hammer Teams.
+    handler
+        .outbound(params(
+            OutboundKind::StreamUpdate,
+            "s429-2",
+            sid,
+            "Start plus more text and even more",
+        ))
+        .unwrap();
+    assert_eq!(fake.posts().len(), posts_after_429);
+
+    // Final flush ALWAYS delivers the complete final text via PUT.
+    handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "s429-f",
+            sid,
+            "Final complete answer!",
+        ))
+        .unwrap();
+    let posts = fake.posts();
+    assert_eq!(posts.last().unwrap().method, "PUT");
+    assert_eq!(posts.last().unwrap().body["text"], "Final complete answer!");
+}
+
+#[test]
+fn stream_final_supports_composed_ui_and_empty_cancel_frame() {
+    let r = rig(4000);
+
+    // 1. StreamFinal with composed_ui edits the message with an Adaptive Card and offers options.
+    let sid = Some("s-card");
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamStart,
+            "sc-0",
+            sid,
+            "Checking...",
+        ))
+        .unwrap();
+    let mut fin = params(OutboundKind::StreamFinal, "sc-f", sid, "");
+    fin.composed_ui = Some(ComposedUi {
+        title: "Approve action?".into(),
+        body: "Needs confirmation.".into(),
+        facts: vec![],
+        actions: vec![UiAction {
+            id: "approve".into(),
+            label: "Approve".into(),
+            style: UiStyle::Primary,
+            approval_digest: Some("dg-stream".into()),
+        }],
+    });
+    r.handler.outbound(fin).unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts[1].method, "PUT");
+    assert_eq!(
+        posts[1].body["attachments"][0]["contentType"],
+        "application/vnd.microsoft.card.adaptive"
+    );
+    assert_eq!(r.hub.take_option(CONV, 1).unwrap().digest, "dg-stream");
+
+    // 2. StreamFinal with empty text (cancel/silent) flushes already-streamed latest text cleanly.
+    let sid2 = Some("s-cancel");
+    r.handler
+        .outbound(params(OutboundKind::StreamStart, "sx-0", sid2, "Partial"))
+        .unwrap();
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamUpdate,
+            "sx-1",
+            sid2,
+            "Partial answer before cancel",
+        ))
+        .unwrap();
+    r.handler
+        .outbound(params(OutboundKind::StreamFinal, "sx-f", sid2, ""))
+        .unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts.last().unwrap().method, "PUT");
+    assert_eq!(
+        posts.last().unwrap().body["text"],
+        "Partial answer before cancel"
+    );
+}

@@ -1,20 +1,21 @@
 //! Outbound handler: maps Sense Protocol frames onto BlueBubbles REST calls using
-//! `ouro-chat-sense` chunking, mobile formatting, reply targeting, throttled streaming edits,
-//! typing keepalives, and tapback reactions.
+//! iMessage plain-text formatting, URL-safe chunking, reply targeting, throttled streaming edits,
+//! typing keepalives, tapback reactions, and attachment delivery.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
-use ouro_chat_sense::chunk::chunk_markdown;
-use ouro_chat_sense::format::mobile_format;
+use crate::format::{chunk_imessage, format_for_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionResult, DeliveryReceipt, OutboundKind, OutboundParams,
-    ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, code, now_ms,
+    ActionName, ActionRequest, ActionResult, AttachmentRef, DeliveryReceipt, OutboundKind,
+    OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, code,
+    now_ms,
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -157,6 +158,32 @@ impl IMessageHandler {
         self.api.send_health()
     }
 
+    /// Stops any active typing keepalive for one chat and notifies BlueBubbles to clear the
+    /// typing indicator when it was active.
+    pub fn stop_typing(&self, chat_guid: &str) {
+        if let Some(mut t) = lock(&self.typing).remove(chat_guid) {
+            t.keep.stop();
+            let _ = self.api.set_typing(chat_guid, false);
+        }
+    }
+
+    /// Stops all active typing keepalives and sends BlueBubbles stop-typing calls for every
+    /// active chat (used on pause, disconnect, and shutdown).
+    pub fn stop_all_typing(&self) {
+        let active: Vec<String> = {
+            let mut typing = lock(&self.typing);
+            let chats: Vec<String> = typing.keys().cloned().collect();
+            for t in typing.values_mut() {
+                t.keep.stop();
+            }
+            typing.clear();
+            chats
+        };
+        for chat in active {
+            let _ = self.api.set_typing(&chat, false);
+        }
+    }
+
     fn reply_to(&self, chat_guid: &str, thread_id: Option<&str>) -> Option<String> {
         lock(&self.replies)
             .target(
@@ -171,7 +198,7 @@ impl IMessageHandler {
     }
 
     fn render(&self, text: &str) -> Vec<String> {
-        chunk_markdown(&mobile_format(text), self.cfg.max_chars)
+        chunk_imessage(&format_for_imessage(text), self.cfg.max_chars)
     }
 
     fn emit(&self, name: &str, level: Level, detail: &str) {
@@ -189,29 +216,82 @@ impl IMessageHandler {
         r
     }
 
+    fn send_attachments(
+        &self,
+        chat_guid: &str,
+        idempotency_key: &str,
+        attachments: &[AttachmentRef],
+    ) -> Result<(Option<String>, Vec<String>), RpcError> {
+        let mut first_guid = None;
+        let mut undelivered = Vec::new();
+        for (idx, att) in attachments.iter().enumerate() {
+            let label = att
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("attachment-{}", idx + 1));
+            let Some(path_str) = att.path.as_deref().filter(|s| !s.trim().is_empty()) else {
+                undelivered.push(label);
+                continue;
+            };
+            let path = Path::new(path_str);
+            if !path.is_file() {
+                undelivered.push(label);
+                continue;
+            }
+            let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
+            let guid = self
+                .api
+                .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)?;
+            if first_guid.is_none() {
+                first_guid = Some(guid);
+            }
+        }
+        Ok((first_guid, undelivered))
+    }
+
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut text = p.text.clone();
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
         }
+        let (att_guid, undelivered) =
+            self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
+        if !undelivered.is_empty() {
+            let note = format!(
+                "({} attachment(s) not delivered: {})",
+                undelivered.len(),
+                undelivered.join(", ")
+            );
+            if text.trim().is_empty() {
+                text = note;
+            } else {
+                text.push_str("\n\n");
+                text.push_str(&note);
+            }
+        }
         let parts = self.render(&text);
-        if parts.iter().all(|s| s.trim().is_empty()) {
+        let has_text = parts.iter().any(|s| !s.trim().is_empty());
+        if !has_text && att_guid.is_none() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
         let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
-        let mut first_guid = String::new();
-        for (idx, part) in parts.iter().enumerate() {
-            let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
-            let guid = self.api.send_text(
-                &p.conversation_id,
-                part,
-                if idx == 0 { reply_to.as_deref() } else { None },
-                &temp_guid,
-            )?;
-            if idx == 0 {
-                first_guid = guid;
+        let mut first_guid = att_guid.unwrap_or_default();
+        if has_text {
+            for (idx, part) in parts.iter().enumerate() {
+                let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
+                let guid = self.api.send_text(
+                    &p.conversation_id,
+                    part,
+                    if idx == 0 { reply_to.as_deref() } else { None },
+                    &temp_guid,
+                )?;
+                if idx == 0 {
+                    first_guid = guid;
+                }
             }
         }
+        self.stop_typing(&p.conversation_id);
         Ok(self.record_receipt(&p.idempotency_key, &first_guid))
     }
 
@@ -237,6 +317,7 @@ impl IMessageHandler {
         let guid =
             self.api
                 .send_text(&p.conversation_id, &first, reply_to.as_deref(), &temp_guid)?;
+        self.stop_typing(&p.conversation_id);
         let stream = Stream {
             chat_guid: p.conversation_id.clone(),
             reply_to,
@@ -284,14 +365,35 @@ impl IMessageHandler {
         let Some(stream) = lock(&self.streams).get(sid).cloned() else {
             return self.send_message(p);
         };
+        let (_, undelivered) =
+            self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
         let mut s = lock(&stream);
         s.touched_ms = now_ms();
-        s.latest = p.text.clone();
-        let _ = s.session.finalize(&p.text);
+        if let Some(ui) = &p.composed_ui {
+            s.latest = format_composed_ui(ui);
+        } else if !p.text.trim().is_empty() {
+            s.latest = p.text.clone();
+        }
+        if !undelivered.is_empty() {
+            let note = format!(
+                "({} attachment(s) not delivered: {})",
+                undelivered.len(),
+                undelivered.join(", ")
+            );
+            if s.latest.trim().is_empty() {
+                s.latest = note;
+            } else {
+                s.latest.push_str("\n\n");
+                s.latest.push_str(&note);
+            }
+        }
+        let latest = s.latest.clone();
+        let _ = s.session.finalize(&latest);
         self.reconcile(&mut s)?;
         s.settled = true;
         let guid = s.message_guid.clone();
         drop(s);
+        self.stop_typing(&p.conversation_id);
         lock(&self.streams).remove(sid);
         Ok(self.record_receipt(&p.idempotency_key, &guid))
     }
@@ -336,13 +438,27 @@ impl IMessageHandler {
                 lock(&self.streams).remove(&sid);
             }
         }
-        let mut typing = lock(&self.typing);
-        typing.retain(|_, t| now.saturating_sub(t.started_ms) <= self.cfg.typing_max_ms);
-        let due: Vec<String> = typing
-            .iter_mut()
-            .filter_map(|(chat, t)| t.keep.tick(now).then(|| chat.clone()))
-            .collect();
-        drop(typing);
+        let (expired, due) = {
+            let mut typing = lock(&self.typing);
+            let expired: Vec<String> = typing
+                .iter()
+                .filter(|(_, t)| now.saturating_sub(t.started_ms) > self.cfg.typing_max_ms)
+                .map(|(chat, _)| chat.clone())
+                .collect();
+            for chat in &expired {
+                if let Some(mut t) = typing.remove(chat) {
+                    t.keep.stop();
+                }
+            }
+            let due: Vec<String> = typing
+                .iter_mut()
+                .filter_map(|(chat, t)| t.keep.tick(now).then(|| chat.clone()))
+                .collect();
+            (expired, due)
+        };
+        for chat in expired {
+            let _ = self.api.set_typing(&chat, false);
+        }
         for chat in due {
             let _ = self.api.set_typing(&chat, true);
         }
@@ -482,18 +598,19 @@ impl SenseHandler for IMessageHandler {
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         if paused {
-            lock(&self.typing).clear();
+            self.stop_all_typing();
         }
     }
 
     fn shutdown(&self, _reason: &str) {
+        self.stop_all_typing();
         self.flush_all();
         self.shutdown.trigger();
     }
 }
 
 fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
-    let mut lines = vec![format!("**{}**", ui.title)];
+    let mut lines = vec![ui.title.clone()];
     if !ui.body.trim().is_empty() {
         lines.push(ui.body.clone());
     }

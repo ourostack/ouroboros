@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod event;
+pub mod format;
 pub mod health;
 pub mod outbound;
 pub mod server;
@@ -18,13 +19,14 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
+pub use format::{chunk_imessage, format_for_imessage};
 pub use health::{SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES};
 pub use outbound::{IMessageHandler, OutboundConfig, ShutdownSignal};
 pub use server::WebhookServer;
@@ -141,8 +143,17 @@ impl IMessageSense {
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
+            let client_weak = Arc::downgrade(&client);
             std::thread::spawn(move || {
+                let mut last_reconnects = 0u64;
                 while !shutdown.wait(Duration::from_millis(500)) {
+                    if let Some(c) = client_weak.upgrade() {
+                        let reconnects = c.counters().get("reconnects").copied().unwrap_or(0);
+                        if c.health().0 == HealthStatus::Error || reconnects > last_reconnects {
+                            last_reconnects = reconnects;
+                            handler.stop_all_typing();
+                        }
+                    }
                     handler.tick(ouro_sense_sdk::now_ms());
                 }
             })
@@ -181,6 +192,7 @@ impl IMessageSense {
         if let Some(server) = self.server.take() {
             server.stop();
         }
+        self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();
         if let Some(t) = self.upkeep.take() {

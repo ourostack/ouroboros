@@ -1,25 +1,29 @@
 //! Outbound: Sense Protocol frames to Bot Framework activities.
 
 use crate::card::{ADAPTIVE_CARD_CONTENT_TYPE, adaptive_card, choices, fallback_text};
-use crate::connector::{BotApi, ConversationRef};
+use crate::connector::{BotApi, ConversationRef, retry_after_ms};
+use crate::health::SendHealth;
 use crate::hub::{Bounded, Hub, emit, lock};
-use ouro_chat_sense::chunk::chunk_markdown;
-use ouro_chat_sense::format::mobile_format;
+use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
-    DeliveryReceipt, OutboundKind, OutboundParams, RpcError, SenseHandler, TypingParams,
-    TypingState, code, now_ms,
+    ComposedUi, DeliveryReceipt, OutboundKind, OutboundParams, RpcError, SenseHandler,
+    TypingParams, TypingState, code, now_ms,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
+
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
     /// Characters per Teams message; longer text is split with Markdown-safe chunking.
     pub max_chars: usize,
+    /// UTF-8 bytes per Teams message; keeps payloads safely under Teams' ~28 KB activity limit.
+    pub max_bytes: usize,
     pub throttle: StreamThrottle,
     pub typing_refresh_ms: u64,
     /// A typing indicator never outlives this, even if the host forgets to stop it.
@@ -30,8 +34,9 @@ impl Default for OutboundConfig {
     fn default() -> Self {
         Self {
             max_chars: 4000,
+            max_bytes: DEFAULT_TEAMS_MAX_BYTES,
             throttle: StreamThrottle::default(),
-            typing_refresh_ms: 3_000,
+            typing_refresh_ms: 3_500,
             typing_max_ms: 120_000,
         }
     }
@@ -78,9 +83,12 @@ struct Stream {
     session: StreamSession,
     on_screen: String,
     latest: String,
+    composed_ui: Option<ComposedUi>,
+    card_sent: bool,
     extra_sent: usize,
     settled: bool,
     touched_ms: u64,
+    retry_not_before_ms: u64,
 }
 
 struct Typing {
@@ -119,8 +127,28 @@ impl TeamsHandler {
         }
     }
 
+    pub fn send_health(&self) -> Arc<SendHealth> {
+        self.api.send_health()
+    }
+
+    /// Stops any active typing keepalive for one conversation.
+    pub fn stop_typing(&self, conv_id: &str) {
+        if let Some(mut t) = lock(&self.typing).remove(conv_id) {
+            t.keep.stop();
+        }
+    }
+
+    /// Stops all active typing keepalives (used on pause, disconnect, and shutdown).
+    pub fn stop_all_typing(&self) {
+        let mut typing = lock(&self.typing);
+        for t in typing.values_mut() {
+            t.keep.stop();
+        }
+        typing.clear();
+    }
+
     fn render(&self, text: &str) -> Vec<String> {
-        chunk_markdown(&mobile_format(text), self.cfg.max_chars)
+        chunk_teams_markdown(text, self.cfg.max_chars, self.cfg.max_bytes)
     }
 
     fn receipt(id: &str) -> DeliveryReceipt {
@@ -201,6 +229,7 @@ impl TeamsHandler {
             );
             self.store(&p.idempotency_key, Delivery::Partial(ids.clone()));
         }
+        self.stop_typing(&p.conversation_id);
         if let Some(ui) = &p.composed_ui {
             let options = choices(ui);
             if options.iter().any(Option::is_some) {
@@ -244,6 +273,7 @@ impl TeamsHandler {
         let id = self
             .api
             .send(&p.conversation_id, conv, reply_to.as_deref(), &activity)?;
+        self.stop_typing(&p.conversation_id);
         let stream = Stream {
             conv_id: p.conversation_id.clone(),
             conv: conv.clone(),
@@ -252,9 +282,12 @@ impl TeamsHandler {
             session,
             on_screen: first,
             latest: p.text.clone(),
+            composed_ui: None,
+            card_sent: false,
             extra_sent: 0,
             settled: false,
             touched_ms: now,
+            retry_not_before_ms: 0,
         };
         lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
         Ok(self.done(&p.idempotency_key, &id))
@@ -268,12 +301,27 @@ impl TeamsHandler {
         let now = now_ms();
         s.touched_ms = now;
         s.latest = p.text.clone();
-        if let Some(text) = s.session.update(&p.text, now) {
+        if now >= s.retry_not_before_ms
+            && let Some(text) = s.session.update(&p.text, now)
+        {
             let first = self.render(&text).swap_remove(0);
             if !first.trim().is_empty() && first != s.on_screen {
-                self.api
-                    .update_text(&s.conv_id, &s.conv, &s.message_id, &first)?;
-                s.on_screen = first;
+                match self
+                    .api
+                    .update_text(&s.conv_id, &s.conv, &s.message_id, &first)
+                {
+                    Ok(()) => {
+                        s.on_screen = first;
+                        s.retry_not_before_ms = 0;
+                    }
+                    Err(e) => {
+                        if let Some(ms) = retry_after_ms(&e) {
+                            s.retry_not_before_ms =
+                                now.saturating_add(ms.min(MAX_STREAM_RETRY_BACKOFF_MS));
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
         let id = s.message_id.clone();
@@ -292,12 +340,40 @@ impl TeamsHandler {
         };
         let mut s = lock(&stream);
         s.touched_ms = now_ms();
-        s.latest = p.text.clone();
-        let _ = s.session.finalize(&p.text);
+        if let Some(ui) = &p.composed_ui {
+            let mut text = fallback_text(ui);
+            if !p.attachments.is_empty() {
+                text.push_str(&format!(
+                    "\n\n({} attachment(s) not delivered: this sense cannot upload media)",
+                    p.attachments.len()
+                ));
+            }
+            s.latest = text;
+            s.composed_ui = Some(ui.clone());
+        } else if !p.text.trim().is_empty() || !p.attachments.is_empty() {
+            let mut text = p.text.clone();
+            if !p.attachments.is_empty() {
+                text.push_str(&format!(
+                    "\n\n({} attachment(s) not delivered: this sense cannot upload media)",
+                    p.attachments.len()
+                ));
+            }
+            s.latest = text;
+        }
+        let latest = s.latest.clone();
+        let _ = s.session.finalize(&latest);
         self.reconcile(&mut s)?;
         s.settled = true;
         let id = s.message_id.clone();
+        let ui = s.composed_ui.clone();
         drop(s);
+        self.stop_typing(&p.conversation_id);
+        if let Some(ui) = &ui {
+            let options = choices(ui);
+            if options.iter().any(Option::is_some) {
+                self.hub.offer_options(&p.conversation_id, options);
+            }
+        }
         if let Some(sid) = &p.stream_id {
             lock(&self.streams).remove(sid);
         }
@@ -316,17 +392,47 @@ impl TeamsHandler {
         let Some(first) = parts.first() else {
             return Ok(());
         };
-        if !first.trim().is_empty() && *first != s.on_screen {
+        let card = s.composed_ui.as_ref().map(adaptive_card);
+        let card_on_first = card.is_some() && parts.len() == 1 && !s.card_sent;
+        if (!first.trim().is_empty() && *first != s.on_screen) || card_on_first {
+            let attachments = if card_on_first && let Some(c) = &card {
+                vec![serde_json::json!({
+                    "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
+                    "content": c,
+                })]
+            } else {
+                vec![]
+            };
             self.api
-                .update_text(&s.conv_id, &s.conv, &s.message_id, first)?;
+                .update_activity(&s.conv_id, &s.conv, &s.message_id, first, attachments)?;
             s.on_screen = first.clone();
+            if card_on_first {
+                s.card_sent = true;
+            }
         }
         while s.extra_sent + 1 < parts.len() {
-            let part = &parts[s.extra_sent + 1];
-            let activity =
-                BotApi::message_activity(&s.conv_id, &s.conv, part, s.reply_to.as_deref(), vec![]);
+            let idx = s.extra_sent + 1;
+            let part = &parts[idx];
+            let attach_card = !s.card_sent && idx + 1 == parts.len();
+            let attachments = match (&card, attach_card) {
+                (Some(c), true) => vec![serde_json::json!({
+                    "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
+                    "content": c,
+                })],
+                _ => vec![],
+            };
+            let activity = BotApi::message_activity(
+                &s.conv_id,
+                &s.conv,
+                part,
+                s.reply_to.as_deref(),
+                attachments,
+            );
             self.api
                 .send(&s.conv_id, &s.conv, s.reply_to.as_deref(), &activity)?;
+            if attach_card && card.is_some() {
+                s.card_sent = true;
+            }
             s.extra_sent += 1;
         }
         Ok(())
@@ -344,15 +450,24 @@ impl TeamsHandler {
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
             }
-            if s.session.is_finalized() && !s.settled {
+            if s.session.is_finalized() && !s.settled && now >= s.retry_not_before_ms {
                 match self.reconcile(&mut s) {
-                    Ok(()) => s.settled = true,
-                    Err(e) => emit(
-                        self.telemetry.as_ref(),
-                        "stream_flush_failed",
-                        Level::Warn,
-                        &[("code", e.code.into())],
-                    ),
+                    Ok(()) => {
+                        s.settled = true;
+                        s.retry_not_before_ms = 0;
+                    }
+                    Err(e) => {
+                        if let Some(ms) = retry_after_ms(&e) {
+                            s.retry_not_before_ms =
+                                now.saturating_add(ms.min(MAX_STREAM_RETRY_BACKOFF_MS));
+                        }
+                        emit(
+                            self.telemetry.as_ref(),
+                            "stream_flush_failed",
+                            Level::Warn,
+                            &[("code", e.code.into())],
+                        );
+                    }
                 }
             }
             if s.settled && now.saturating_sub(s.touched_ms) > 600_000 {
@@ -441,9 +556,7 @@ impl SenseHandler for TeamsHandler {
                 self.send_typing(&p.conversation_id);
             }
             TypingState::Stop => {
-                if let Some(mut t) = lock(&self.typing).remove(&p.conversation_id) {
-                    t.keep.stop();
-                }
+                self.stop_typing(&p.conversation_id);
             }
         }
     }
@@ -451,11 +564,12 @@ impl SenseHandler for TeamsHandler {
     fn pause(&self, paused: bool) {
         self.hub.set_paused(paused);
         if paused {
-            lock(&self.typing).clear();
+            self.stop_all_typing();
         }
     }
 
     fn shutdown(&self, _reason: &str) {
+        self.stop_all_typing();
         self.flush_all();
         self.shutdown.trigger();
     }

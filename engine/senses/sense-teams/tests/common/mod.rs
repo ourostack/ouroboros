@@ -96,14 +96,18 @@ pub struct Req {
 struct Scripted {
     status: u16,
     retry_after: Option<u64>,
+    body: Option<String>,
 }
+
+type ServedFiles = Arc<Mutex<HashMap<String, (Vec<u8>, Option<String>)>>>;
 
 /// Fake Bot Framework connector plus static file host, on a loopback port.
 pub struct Fake {
     pub url: String,
     pub requests: Arc<Mutex<Vec<Req>>>,
     script: Arc<Mutex<VecDeque<Scripted>>>,
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    get_script: Arc<Mutex<VecDeque<u16>>>,
+    files: ServedFiles,
     stop: Arc<AtomicBool>,
 }
 
@@ -113,11 +117,13 @@ impl Fake {
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script: Arc<Mutex<VecDeque<Scripted>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let get_script: Arc<Mutex<VecDeque<u16>>> = Arc::new(Mutex::new(VecDeque::new()));
         let files = Arc::new(Mutex::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (r, s, f, st) = (
+        let (r, s, gs, f, st) = (
             Arc::clone(&requests),
             Arc::clone(&script),
+            Arc::clone(&get_script),
             Arc::clone(&files),
             Arc::clone(&stop),
         );
@@ -144,9 +150,23 @@ impl Fake {
                         auth,
                         body: Value::Null,
                     });
+                    if let Some(status) = gs.lock().unwrap().pop_front()
+                        && status >= 400
+                    {
+                        let _ = req.respond(Response::from_string("{}").with_status_code(status));
+                        continue;
+                    }
                     let found = f.lock().unwrap().get(&path).cloned();
                     let _ = match found {
-                        Some(bytes) => req.respond(Response::from_data(bytes)),
+                        Some((bytes, ct)) => {
+                            let mut resp = Response::from_data(bytes);
+                            if let Some(ct) = ct
+                                && let Ok(h) = Header::from_bytes("Content-Type", ct)
+                            {
+                                resp = resp.with_header(h);
+                            }
+                            req.respond(resp)
+                        }
                         None => req.respond(Response::from_string("").with_status_code(404)),
                     };
                     continue;
@@ -160,7 +180,9 @@ impl Fake {
                 let scripted = s.lock().unwrap().pop_front();
                 let response = match scripted {
                     Some(sc) if sc.status >= 400 => {
-                        let mut resp = Response::from_string("{}").with_status_code(sc.status);
+                        let mut resp =
+                            Response::from_string(sc.body.unwrap_or_else(|| "{}".to_string()))
+                                .with_status_code(sc.status);
                         if let Some(ra) = sc.retry_after {
                             resp = resp.with_header(
                                 Header::from_bytes("Retry-After", ra.to_string()).unwrap(),
@@ -180,6 +202,7 @@ impl Fake {
             url,
             requests,
             script,
+            get_script,
             files,
             stop,
         }
@@ -190,14 +213,36 @@ impl Fake {
         self.script.lock().unwrap().push_back(Scripted {
             status,
             retry_after,
+            body: None,
         });
+    }
+
+    /// The next POST/PUT answers with this status and custom JSON body.
+    pub fn fail_next_with_body(&self, status: u16, retry_after: Option<u64>, body: &str) {
+        self.script.lock().unwrap().push_back(Scripted {
+            status,
+            retry_after,
+            body: Some(body.into()),
+        });
+    }
+
+    /// The next GET answers with this status instead of serving the file.
+    pub fn fail_next_get(&self, status: u16) {
+        self.get_script.lock().unwrap().push_back(status);
     }
 
     pub fn serve_file(&self, path: &str, bytes: &[u8]) {
         self.files
             .lock()
             .unwrap()
-            .insert(path.into(), bytes.to_vec());
+            .insert(path.into(), (bytes.to_vec(), None));
+    }
+
+    pub fn serve_file_with_ct(&self, path: &str, bytes: &[u8], content_type: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.into(), (bytes.to_vec(), Some(content_type.into())));
     }
 
     pub fn posts(&self) -> Vec<Req> {
