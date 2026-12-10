@@ -217,9 +217,9 @@ describe("npm publish idempotency", () => {
         "#!/usr/bin/env node",
         "const a = process.argv[2]",
         "if (a === 'pack') { console.log(JSON.stringify([{ filename: 'x.tgz' }])); process.exit(0) }",
-        "if (a === 'view') { console.error('npm error code E404'); process.exit(1) }",
+        "if (a === 'view') { console.error('npm error code E404'); process.exitCode = 1; return }",
         "for (let i = 0; i < 3000; i += 1) console.error('npm notice 1.0kB vendor/desk/file-' + i + '.ts')",
-        "console.error('npm error code E500'); console.error('npm error 500 registry exploded'); process.exit(1)",
+        "console.error('npm error code E500'); console.error('npm error 500 registry exploded'); process.exitCode = 1",
       ].join("\n")
       fs.writeFileSync(path.join(bin, "npm"), fakeNpm, { mode: 0o755 })
       const run = spawnSync(process.execPath, [path.resolve(__dirname, "../../../scripts/npm-publish-idempotency.cjs"), "publish", "latest"], {
