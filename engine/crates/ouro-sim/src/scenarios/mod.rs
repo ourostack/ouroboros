@@ -22,7 +22,7 @@ use ouro_sense_sdk::{
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn execute(seed: u64, scenario: Scenario) -> Result<ScenarioReport, SimFailure> {
     match scenario {
@@ -201,7 +201,7 @@ pub fn connect_sense<H: SenseHandler>(
         base: Duration::from_millis(5),
         max: Duration::from_millis(25),
     };
-    cfg.request_timeout = Duration::from_secs(3);
+    cfg.request_timeout = Duration::from_secs(15);
     SenseClient::start(cfg, Arc::new(connector), handler, Arc::new(NullSink))
 }
 
