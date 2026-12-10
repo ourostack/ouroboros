@@ -54,6 +54,14 @@ pub struct EvalSuiteReport {
     pub cases: Vec<EvalCaseReport>,
 }
 
+pub use crate::harness_evals::{
+    eval_compaction_fidelity_and_continuity_retention,
+    eval_prompt_cache_prefix_stability_across_turns,
+    eval_secret_redaction_adversarial_tool_outputs,
+    eval_subagent_budget_pacing_and_loop_breaker_resilience,
+    eval_trust_tier_isolation_and_anti_spoofing_matrix,
+};
+
 pub fn run_all_evals() -> EvalSuiteReport {
     let cases = vec![
         eval_compaction_before_trim_vs_trim_only(),
@@ -62,6 +70,11 @@ pub fn run_all_evals() -> EvalSuiteReport {
         eval_os_sandbox_enforcement(),
         eval_v1_nested_arc_migration_fidelity(),
         eval_unhobbling_cache_and_loop_invariants(),
+        eval_prompt_cache_prefix_stability_across_turns(),
+        eval_trust_tier_isolation_and_anti_spoofing_matrix(),
+        eval_subagent_budget_pacing_and_loop_breaker_resilience(),
+        eval_secret_redaction_adversarial_tool_outputs(),
+        eval_compaction_fidelity_and_continuity_retention(),
     ];
     let passed = cases.iter().all(|c| c.passed);
     EvalSuiteReport {
