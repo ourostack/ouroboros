@@ -2,6 +2,7 @@
 //! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
+use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, TurnRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -185,11 +186,20 @@ struct ServerState {
     listen_addr: SocketAddr,
     write_descriptor: bool,
     active: AtomicUsize,
+    scheduler: Mutex<Option<SchedulerHandle>>,
 }
 
 impl ServerState {
     fn request_shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(sched) = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            sched.stop();
+        }
         let _ = self.daemon.flush_snapshots_now();
         self.daemon.detach_sense_host();
         self.events.publish(
@@ -250,23 +260,25 @@ impl ControlServer {
         if let Some(ref host) = sense_host {
             daemon.attach_sense_host(host.clone());
         }
+        daemon.set_model(Arc::clone(&model));
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
-            model,
+            model: Arc::clone(&model),
             sense_host,
             sense_socket: sense_socket.clone(),
             token: token.clone(),
             default_lane: config.default_lane,
             started_at_ms,
-            events,
+            events: Arc::clone(&events),
             stop: Arc::clone(&stop),
             listen_addr: addr,
             write_descriptor: config.write_descriptor,
             active: AtomicUsize::new(0),
+            scheduler: Mutex::new(None),
         });
 
         if config.write_descriptor {
@@ -282,6 +294,15 @@ impl ControlServer {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
             })?;
         }
+
+        let sched_handle =
+            BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default())
+                .with_events(events)
+                .spawn();
+        *state
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sched_handle);
 
         let accept_state = Arc::clone(&state);
         let thread = std::thread::spawn(move || {

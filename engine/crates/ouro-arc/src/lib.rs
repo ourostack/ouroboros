@@ -19,6 +19,7 @@ mod jobs;
 mod journals;
 mod query;
 mod runtime;
+mod schedule;
 mod schema;
 mod store;
 mod util;
@@ -51,6 +52,12 @@ pub use query::{
     inspect_db_stats, query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
 pub use runtime::{NoticeDecision, NoticePolicy};
+pub use schedule::{
+    ClaimedScheduledTask, CronExpr, HabitReceipt, ScheduleExpr, ScheduledTask, UtcDateTime,
+    extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
+    format_iso8601_utc, next_utc_day_start_ms, parse_interval_ms, parse_iso8601_utc_ms,
+    start_of_utc_day_ms, utc_from_ms,
+};
 pub use schema::SCHEMA_VERSION;
 pub use store::{
     ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES,
