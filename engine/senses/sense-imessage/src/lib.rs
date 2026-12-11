@@ -27,7 +27,9 @@ use std::time::Duration;
 
 pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
 pub use format::{chunk_imessage, format_for_imessage};
-pub use health::{SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES};
+pub use health::{
+    SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES, WebhookRejection,
+};
 pub use outbound::{IMessageHandler, OutboundConfig, ShutdownSignal};
 pub use server::WebhookServer;
 pub use webhook::{InboundSink, Webhook, WebhookConfig};
