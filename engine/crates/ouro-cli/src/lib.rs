@@ -2457,12 +2457,31 @@ fn execute(
         "doctor" => {
             let data = daemon.doctor();
             let ok = data["ok"] == json!(true);
-            let text = if ok {
+            let summary = if ok {
                 "no problems found".to_string()
             } else {
                 "problems found".to_string()
             };
-            let mut out = OutcomeBuilder::done("doctor", &text);
+            let text = if ok {
+                summary.clone()
+            } else {
+                let mut lines = vec![summary.clone()];
+                if let Some(diags) = data["diagnostics"].as_array() {
+                    for d in diags {
+                        let sev = d["severity"].as_str().unwrap_or("warning");
+                        let code = d["code"].as_str().unwrap_or("finding");
+                        let msg = d["message"].as_str().unwrap_or("");
+                        let repair = d["repair"].as_str().unwrap_or("");
+                        if repair.is_empty() {
+                            lines.push(format!("  [{sev}] {code}: {msg}"));
+                        } else {
+                            lines.push(format!("  [{sev}] {code}: {msg} Fix: {repair}"));
+                        }
+                    }
+                }
+                lines.join("\n")
+            };
+            let mut out = OutcomeBuilder::done("doctor", &summary);
             out.target = Some(AxRef {
                 kind: "bundle".into(),
                 id: agent,
@@ -2472,7 +2491,8 @@ fn execute(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "completed bundle manifest, provider lane, plugin, and sandbox checks".into(),
+                how: "completed bundle manifest, provider lane, plugin, sense health, and sandbox checks"
+                    .into(),
             };
             out.data = Some(data);
             out.next = vec![next_step(

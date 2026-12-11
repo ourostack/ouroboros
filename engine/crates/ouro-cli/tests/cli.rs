@@ -196,6 +196,189 @@ fn doctor_exits_with_findings_when_the_bundle_has_a_blocking_problem() {
 }
 
 #[test]
+fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_failures() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn spawn_health_server(
+        status: u16,
+        reason: &'static str,
+        body: Value,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_str = body.to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    fn imessage_bundle(dir: &Path, name: &str, port: u16) -> PathBuf {
+        let root = dir.join(format!("{name}.ouro"));
+        write(
+            &root,
+            "agent.json",
+            &json!({
+                "name": name,
+                "outward": {"provider": "synthetic", "model": "m1"},
+                "inner": {"provider": "synthetic", "model": "m1"},
+                "senses": {
+                    "cli": {"enabled": true},
+                    "imessage": {
+                        "enabled": true,
+                        "health_url": format!("http://127.0.0.1:{port}/health")
+                    }
+                }
+            })
+            .to_string(),
+        );
+        write(&root, "psyche/SOUL.md", "I keep promises.");
+        root
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Healthy /health -> exit 0, imessage_sense_health ok, zero warnings.
+    let (healthy_port, h1) = spawn_health_server(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "consecutive_send_failures": 0,
+            "last_success_ms": 1000,
+            "last_inbound_ms": 2000,
+            "rejected_webhooks": 0
+        }),
+    );
+    let healthy_root = imessage_bundle(dir.path(), "healthy-im", healthy_port);
+    let out1 = call(&[
+        "doctor",
+        "--bundle",
+        healthy_root.to_str().unwrap(),
+        "--json",
+    ]);
+    h1.join().unwrap();
+    assert_eq!(out1.exit, EXIT_DONE);
+    let v1 = json_of(&out1);
+    assert_eq!(v1["data"]["ok"], true);
+    assert_eq!(v1["data"]["summary"]["warning"], 0);
+    assert!(
+        v1["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "imessage_sense_health" && c["ok"] == true)
+    );
+
+    // 2. rejected_webhooks > 0 -> exit 3 (findings), Warning diagnostic with redacted rejection + fix.
+    let (rej_port, h2) = spawn_health_server(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "consecutive_send_failures": 0,
+            "last_success_ms": 1000,
+            "last_inbound_ms": null,
+            "rejected_webhooks": 2,
+            "last_webhook_rejection": {
+                "status": 401,
+                "path": "/bluebubbles-webhook?ouroWebhook=leak-me-not",
+                "reason": "invalid webhook secret (?ouroWebhook=leak-me-not)",
+                "at_ms": 99000
+            }
+        }),
+    );
+    let rej_root = imessage_bundle(dir.path(), "rej-im", rej_port);
+    let out2 = call(&["doctor", "--bundle", rej_root.to_str().unwrap(), "--json"]);
+    h2.join().unwrap();
+    assert_eq!(out2.exit, EXIT_FINDINGS);
+    let v2 = json_of(&out2);
+    assert_eq!(v2["data"]["ok"], false);
+    assert_eq!(v2["data"]["summary"]["warning"], 1);
+    let diag2 = v2["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "imessage_webhook_rejected")
+        .expect("imessage_webhook_rejected warning");
+    assert_eq!(diag2["severity"], "warning");
+    assert!(diag2["message"].as_str().unwrap().contains("HTTP 401"));
+    assert!(
+        diag2["message"]
+            .as_str()
+            .unwrap()
+            .contains("/bluebubbles-webhook")
+    );
+    assert!(!out2.stdout.contains("leak-me-not"));
+    assert!(
+        diag2["repair"]
+            .as_str()
+            .unwrap()
+            .contains("check BlueBubbles webhook URL/secret")
+    );
+
+    // 3. HTTP 503 with consecutive_send_failures > 0 -> exit 3 (findings), Warning diagnostic.
+    let (fail_port, h3) = spawn_health_server(
+        503,
+        "Service Unavailable",
+        json!({
+            "ok": false,
+            "consecutive_send_failures": 3,
+            "last_error": "BlueBubbles HTTP 500 ?password=secret-pw-123: AppleEvent -1743",
+            "last_failure_ms": 120000,
+            "last_success_ms": 1000,
+            "last_inbound_ms": 2000,
+            "rejected_webhooks": 0
+        }),
+    );
+    let fail_root = imessage_bundle(dir.path(), "fail-im", fail_port);
+    let out3 = call(&["doctor", "--bundle", fail_root.to_str().unwrap(), "--json"]);
+    h3.join().unwrap();
+    assert_eq!(out3.exit, EXIT_FINDINGS);
+    let v3 = json_of(&out3);
+    assert_eq!(v3["data"]["ok"], false);
+    assert_eq!(v3["data"]["summary"]["warning"], 1);
+    let diag3 = v3["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "imessage_send_failing")
+        .expect("imessage_send_failing warning");
+    assert_eq!(diag3["severity"], "warning");
+    assert!(
+        diag3["message"]
+            .as_str()
+            .unwrap()
+            .contains("3 consecutive outbound send failure(s)")
+    );
+    assert!(
+        diag3["message"]
+            .as_str()
+            .unwrap()
+            .contains("AppleEvent -1743")
+    );
+    assert!(!out3.stdout.contains("secret-pw-123"));
+}
+
+#[test]
 fn run_turn_synthetic_keeps_a_session_and_replays_are_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "anthropic");
