@@ -1093,3 +1093,176 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
 
     sense.stop();
 }
+
+#[test]
+fn legacy_bluebubbles_webhook_path_and_ourowebhook_query_dispatches_inbound() {
+    let (bb_addr, _bb_calls) = start_mock_bb().unwrap();
+    let (host, connector) = MockHost::new("tok-bb-legacy", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-server-pass",
+        "legacy-hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense = IMessageSense::start(
+        cfg,
+        "tok-bb-legacy",
+        Arc::new(connector),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 0);
+    assert!(body["last_inbound_ms"].is_null());
+    assert!(body.get("last_webhook_rejection").is_none());
+
+    let payload = json!({
+        "type": "new-message",
+        "data": {
+            "guid": "msg-legacy-1",
+            "isFromMe": false,
+            "chatGuid": "iMessage;-;+15550123456",
+            "handle": {"address": "+15550123456"},
+            "text": "hello via legacy bluebubbles webhook"
+        }
+    });
+    let resp = ureq::post(&format!(
+        "http://{listen}/bluebubbles-webhook?password=bb-server-pass&ouroWebhook=legacy-hook-secret"
+    ))
+    .send_string(&payload.to_string())
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let frame = host
+        .recv_method(method::INBOUND, Duration::from_secs(10))
+        .expect("legacy webhook inbound frame should reach host");
+    let Frame::Request { params, .. } = frame else {
+        panic!("expected request frame");
+    };
+    assert_eq!(params["transport"], "imessage");
+    assert_eq!(params["conversation_id"], "iMessage;-;+15550123456");
+    assert_eq!(params["sender_external_id"], "+15550123456");
+    assert_eq!(
+        params["content_blocks"][0]["text"],
+        "hello via legacy bluebubbles webhook"
+    );
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 0);
+    assert!(body["last_inbound_ms"].as_u64().unwrap_or(0) > 0);
+    assert!(body.get("last_webhook_rejection").is_none());
+
+    sense.stop();
+}
+
+#[test]
+fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
+    let (bb_addr, _bb_calls) = start_mock_bb().unwrap();
+    let (_host, connector) = MockHost::new("tok-bb-rej", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let bb_password = "super-secret-bb-password-xyz";
+    let hook_secret = "super-secret-webhook-token-abc";
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        bb_password,
+        hook_secret,
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "tok-bb-rej", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    // 1. 404 on unknown path with query secrets increments rejected_webhooks and leaks nothing.
+    let res_404 = ureq::post(&format!(
+        "http://{listen}/wrong-path?password={bb_password}&secret=wrong-qs-secret&ouroWebhook=wrong-legacy-secret"
+    ))
+    .send_string("{}");
+    assert!(matches!(res_404, Err(ureq::Error::Status(404, _))));
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 1);
+    assert_eq!(body["last_webhook_rejection"]["status"], 404);
+    assert_eq!(body["last_webhook_rejection"]["path"], "/wrong-path");
+    assert_eq!(
+        body["last_webhook_rejection"]["reason"],
+        "unknown webhook path"
+    );
+    assert!(
+        body["last_webhook_rejection"]["at_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    let body_str = body.to_string();
+    assert!(!body_str.contains(bb_password));
+    assert!(!body_str.contains(hook_secret));
+    assert!(!body_str.contains("wrong-qs-secret"));
+    assert!(!body_str.contains("wrong-legacy-secret"));
+
+    // 2. 401 on wrong secret via legacy query param increments rejected_webhooks and leaks nothing.
+    let res_401 = ureq::post(&format!(
+        "http://{listen}/bluebubbles-webhook?password={bb_password}&ouroWebhook=wrong-legacy-401"
+    ))
+    .send_string("{}");
+    assert!(matches!(res_401, Err(ureq::Error::Status(401, _))));
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 2);
+    assert_eq!(body["last_webhook_rejection"]["status"], 401);
+    assert_eq!(
+        body["last_webhook_rejection"]["path"],
+        "/bluebubbles-webhook"
+    );
+    assert_eq!(
+        body["last_webhook_rejection"]["reason"],
+        "invalid webhook secret"
+    );
+    let body_str = body.to_string();
+    assert!(!body_str.contains(bb_password));
+    assert!(!body_str.contains("wrong-legacy-401"));
+
+    // 3. 404 when a registered secret appears directly inside the path segment still redacts it.
+    let res_path_secret =
+        ureq::post(&format!("http://{listen}/wrong/{hook_secret}")).send_string("{}");
+    assert!(matches!(res_path_secret, Err(ureq::Error::Status(404, _))));
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 3);
+    assert_eq!(body["last_webhook_rejection"]["status"], 404);
+    assert_eq!(body["last_webhook_rejection"]["path"], "/wrong/[REDACTED]");
+    assert!(!body.to_string().contains(hook_secret));
+
+    // 4. 401 when no secret is presented reports missing webhook secret.
+    let res_missing = ureq::post(&format!("http://{listen}/webhook")).send_string("{}");
+    assert!(matches!(res_missing, Err(ureq::Error::Status(401, _))));
+
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected_webhooks"], 4);
+    assert_eq!(body["last_webhook_rejection"]["status"], 401);
+    assert_eq!(body["last_webhook_rejection"]["path"], "/webhook");
+    assert_eq!(
+        body["last_webhook_rejection"]["reason"],
+        "missing webhook secret"
+    );
+
+    sense.stop();
+}

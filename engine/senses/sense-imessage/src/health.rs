@@ -1,8 +1,9 @@
-//! Outbound send health tracker for `sense-imessage`.
+//! Outbound send health and inbound webhook observability tracker for `sense-imessage`.
 //!
 //! Tracks consecutive BlueBubbles `send_text` / reply failures so `GET /health` stops claiming
 //! `200 OK` when outbound delivery is persistently broken (for example when macOS revokes Apple
-//! Events TCC permission with `-1743` or BlueBubbles times out repeatedly).
+//! Events TCC permission with `-1743` or BlueBubbles times out repeatedly), alongside inbound
+//! webhook delivery timestamps and secret-redacted webhook rejection diagnostics.
 
 use crate::outbound::lock;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,14 @@ pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 const MAX_LAST_ERROR_CHARS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRejection {
+    pub status: u16,
+    pub path: String,
+    pub reason: String,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendHealthSnapshot {
     pub ok: bool,
     pub consecutive_send_failures: u32,
@@ -24,6 +33,10 @@ pub struct SendHealthSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_failure_ms: Option<u64>,
     pub last_success_ms: Option<u64>,
+    pub last_inbound_ms: Option<u64>,
+    pub rejected_webhooks: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_webhook_rejection: Option<WebhookRejection>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +45,9 @@ struct SendHealthState {
     last_error: Option<String>,
     last_failure_ms: Option<u64>,
     last_success_ms: Option<u64>,
+    last_inbound_ms: Option<u64>,
+    rejected_webhooks: u64,
+    last_webhook_rejection: Option<WebhookRejection>,
     redacted_secrets: Vec<String>,
 }
 
@@ -81,6 +97,36 @@ impl SendHealth {
         s.last_failure_ms = Some(now_ms);
     }
 
+    /// Records an authenticated inbound webhook handled cleanly (`200 OK`).
+    pub fn record_inbound_ok(&self, now_ms: u64) {
+        let mut s = lock(&self.state);
+        s.last_inbound_ms = Some(now_ms);
+    }
+
+    /// Records a rejected inbound webhook (`401` / `404`) with query strings stripped from `path`
+    /// and all secrets scrubbed via `sanitize_error_message`, returning the sanitized record.
+    pub fn record_webhook_rejection(
+        &self,
+        now_ms: u64,
+        status: u16,
+        path_or_url: &str,
+        reason: &str,
+    ) -> WebhookRejection {
+        let mut s = lock(&self.state);
+        let stripped_path = path_or_url.split(['?', '#']).next().unwrap_or("");
+        let clean_path = sanitize_diagnostic(stripped_path, &s.redacted_secrets, "/");
+        let clean_reason = sanitize_diagnostic(reason, &s.redacted_secrets, "webhook rejected");
+        let rejection = WebhookRejection {
+            status,
+            path: clean_path,
+            reason: clean_reason,
+            at_ms: now_ms,
+        };
+        s.rejected_webhooks = s.rejected_webhooks.saturating_add(1);
+        s.last_webhook_rejection = Some(rejection.clone());
+        rejection
+    }
+
     /// Returns whether outbound sending is currently healthy.
     pub fn is_healthy(&self) -> bool {
         lock(&self.state).consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES
@@ -95,14 +141,21 @@ impl SendHealth {
             last_error: s.last_error.clone(),
             last_failure_ms: s.last_failure_ms,
             last_success_ms: s.last_success_ms,
+            last_inbound_ms: s.last_inbound_ms,
+            rejected_webhooks: s.rejected_webhooks,
+            last_webhook_rejection: s.last_webhook_rejection.clone(),
         }
     }
 }
 
-/// Scrubs known secret literals, sensitive query parameters (`password=...`, `token=...`,
-/// `secret=...`, etc.), and `Bearer` tokens from diagnostic strings, then normalizes whitespace
-/// and bounds length.
+/// Scrubs known secret literals, sensitive query parameters (`password=...`, `secret=...`,
+/// `ouroWebhook=...`, `token=...`, etc.), and `Bearer` tokens from diagnostic strings, then
+/// normalizes whitespace and bounds length.
 pub(crate) fn sanitize_error_message(raw: &str, secrets: &[String]) -> String {
+    sanitize_diagnostic(raw, secrets, "BlueBubbles outbound send failed")
+}
+
+fn sanitize_diagnostic(raw: &str, secrets: &[String], fallback: &str) -> String {
     let mut cleaned = raw.to_string();
     for secret in secrets {
         if !secret.is_empty() {
@@ -115,7 +168,7 @@ pub(crate) fn sanitize_error_message(raw: &str, secrets: &[String]) -> String {
     let normalized: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if normalized.is_empty() {
-        return "BlueBubbles outbound send failed".to_string();
+        return fallback.to_string();
     }
 
     if normalized.chars().count() > MAX_LAST_ERROR_CHARS {
@@ -131,9 +184,10 @@ pub(crate) fn sanitize_error_message(raw: &str, secrets: &[String]) -> String {
 }
 
 fn redact_query_secrets(input: &str) -> String {
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 8] = [
         "password=",
         "secret=",
+        "ourowebhook=",
         "token=",
         "api_key=",
         "apikey=",
@@ -206,4 +260,63 @@ fn redact_bearer_tokens(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_rejection_tracks_count_keeps_ok_and_redacts_secrets() {
+        let health = SendHealth::new();
+        health.register_secret("bb-pass-123");
+        health.register_secret("hook-secret-456");
+
+        let rej = health.record_webhook_rejection(
+            1_000,
+            404,
+            "/bad-path?password=bb-pass-123&secret=wrong-sec&ouroWebhook=wrong-legacy",
+            "rejected ?ouroWebhook=wrong-legacy&password=bb-pass-123 Bearer jwt-tok",
+        );
+        assert_eq!(rej.status, 404);
+        assert_eq!(rej.path, "/bad-path");
+        assert_eq!(rej.at_ms, 1_000);
+        assert!(!rej.path.contains("bb-pass-123"));
+        assert!(!rej.path.contains("wrong-sec"));
+        assert!(!rej.path.contains("wrong-legacy"));
+        assert!(!rej.reason.contains("bb-pass-123"));
+        assert!(!rej.reason.contains("wrong-legacy"));
+        assert!(!rej.reason.contains("jwt-tok"));
+        assert!(rej.reason.contains("ouroWebhook=[REDACTED]"));
+        assert!(rej.reason.contains("password=[REDACTED]"));
+
+        let rej2 = health.record_webhook_rejection(
+            2_000,
+            401,
+            "/bluebubbles-webhook/hook-secret-456#frag",
+            "invalid webhook secret",
+        );
+        assert_eq!(rej2.path, "/bluebubbles-webhook/[REDACTED]");
+
+        health.record_inbound_ok(3_000);
+        let snap = health.snapshot();
+        assert!(snap.ok);
+        assert_eq!(snap.rejected_webhooks, 2);
+        assert_eq!(snap.last_inbound_ms, Some(3_000));
+        assert_eq!(snap.last_success_ms, None);
+        assert_eq!(snap.last_webhook_rejection, Some(rej2));
+    }
+
+    #[test]
+    fn sanitize_error_message_redacts_ourowebhook_query_param() {
+        let cleaned = sanitize_error_message(
+            "POST /bluebubbles-webhook?password=pw1&ouroWebhook=wh2&other=visible",
+            &[],
+        );
+        assert!(!cleaned.contains("pw1"));
+        assert!(!cleaned.contains("wh2"));
+        assert!(cleaned.contains("password=[REDACTED]"));
+        assert!(cleaned.contains("ouroWebhook=[REDACTED]"));
+        assert!(cleaned.contains("other=visible"));
+    }
 }
