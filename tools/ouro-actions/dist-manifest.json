@@ -1,21 +1,21 @@
 {
-  "coreTag": "v1.14.3",
+  "coreTag": "v1.14.4",
   "files": {
     "dist/a2ui/ouro-a2ui-catalog.mts": "7d4bb33a72ce4d18dd04d1f166639f024006264561477837f4b6e63e6d16bf37",
     "dist/a2ui/ouro-a2ui.mts": "e77db180bc0e9b33e4f09543e5c93b79df0246a7b0325260b75ed2361189345b",
     "dist/actions/ouro-actions-android.mts": "40364c8dab73be0fdb66c93b3065cb8969944da8f59e205056718e23057ae14f",
     "dist/actions/ouro-actions-tools.mts": "f0587c06f63884795d409e64066f8c60a7adaacb471dbbb67e17fae5479d243e",
     "dist/actions/ouro-actions-windows.mts": "34a702baa57a6a6584d897d2a8700b6e02b89d4bc0abed56c28b12b9c501e15c",
-    "dist/actions/ouro-actions.mts": "9ebd680c3731a1e4c115876fad15ae100c641735de356af57d4822fe52760e11",
-    "dist/android/OuroTokens.kt": "4792fe6cc4886ef86f0fb2ea292636b5147b8a07e282fad20ea15fafba14a8a9",
-    "dist/apple/OuroTokens.swift": "46c643bb3b38f4806ae8575f251c7b15e54a1be281468e6496509bba3f38c5b8",
+    "dist/actions/ouro-actions.mts": "cabfd32a629db5633cd35c4ae185a17b2e27aaf086cfccaae3204e6386c8b101",
+    "dist/android/OuroTokens.kt": "b71537c04acbb6d6baa628637574fefbf98f55accda04c60826763971f8c65db",
+    "dist/apple/OuroTokens.swift": "bd8df939e47fc642a4665beb44216ed752936b5bb852f2df3b40f7cd67209180",
     "dist/ax/actions.claims.json": "944f48be5f9409dd70e0774dfe4976fef9cc3ba3f4ab4b9231df428700523f1a",
     "dist/ax/apple.claims.json": "4216bfdce2983fb95a722b208cdb944315e87d5b8b5b7d0056b8edcb2208254d",
     "dist/composed/ouro-chat-approval.mts": "a39b560285b6aa6c3256b1919392b3045cfa8923e5ea5113036628aa88cbc01f",
     "dist/composed/ouro-composed.mts": "33d62bd7d35c7f7e63e16861bb7bf9cbab27c3892e7893168cb3dd6c063f1d51",
     "dist/composed/ouro-mcp-app.mts": "9b61d5d000f09cfd7cfcb13d057fb1bb1f0bea9bcedda5eb54a80ba8a11cac33",
     "dist/feel/feel.spec.json": "83b434d8f1628bd39e27f6325ad563c5e129ebd2bbbdee44ebb18f82e46781ef",
-    "dist/hx/a2ui/catalog.json": "139e91bdfe6e802ac15c686e2cb2a22ea86d3192c017fc0e048f00466eb38191",
+    "dist/hx/a2ui/catalog.json": "bc9c7bd9318fc337120217a5f834be4f3ae629b9e73f7f07c19d89aae4b1743d",
     "dist/hx/components.claims.json": "9c49e61817aaf68225c582034b6d5af067fbff53374c13504479b7795ac7b1bb",
     "dist/hx/components/avatar.spec.json": "466333297f1c2cb6ab97e18e46466130a18b200a2d8f8e43a0ea62b7fe062449",
     "dist/hx/components/badge.spec.json": "e22b1cd393ffcce5aecb6cbd2dec46151b13b3d96aa95a47159e01230965d43c",
@@ -52,7 +52,7 @@
     "dist/hx/components/table.spec.json": "b731de676f2b35324b151a5415efc584eb6f5e7f59ed1019c28b5eef3b1b8476",
     "dist/hx/components/tabs.spec.json": "03dc31c76ed1609cec921e1081754a74dbdde5132c9d08fd40fe09b7808a72d8",
     "dist/hx/components/text-field.spec.json": "7af3c66a74eb818a97a76415f04549e3c1a442195795f59ef3be323422c98b2c",
-    "dist/swatches.html": "148ed3f9b959c6c27c0f2906ef1cd47409615afe1c32ed5cd1cbb416fa3bd5c4",
+    "dist/swatches.html": "d138d15cea194f95184e9e6943b6291d81adf9e91286b6051039ca950084b7ff",
     "dist/web/ouro-base.css": "3b369e20e129f706295408b28de39ad2f852ce835e6e8910f86b882b16d330d4",
     "dist/web/ouro-theme.css": "6f7e97db190525375fab41d94fa8f12ee138a09f9651a58b4743bf978c81dc01",
     "dist/web/plain/ouro-base.css": "0d8ae0249779f7e9eeffddd475d44dfa83a62a87c1b40a707e5632c1b34f8758",
@@ -64,7 +64,7 @@
     "dist/web/themes/cookbook.css": "577c1c6bdf1658af0a7e87c494fcc4af2450178a8557e627b024603c91674f1d",
     "dist/web/themes/coral.css": "aeba81da6c7d96edabcf77bc82d9812f15ec5b6bbcdd26d54d649a4036f6ba41",
     "dist/web/themes/pearl.css": "269c92d93fb1b170bd26f30fb41492c24bf8ab76e2cd9882b65d38fc12fdd694",
-    "dist/windows/OuroTokens.cs": "56f30d25b2004a4957110279588ed640811eae2ec431a2f0d12e37774e11257b",
-    "dist/windows/OuroTokens.xaml": "38a9cbae21bbefe5dd0b16fb84877a52590c43f0468f81e8bd6518c5536d6df6"
+    "dist/windows/OuroTokens.cs": "993b462d67745705032c4552741eca51c29b5d878ede87a3324e5969beb34866",
+    "dist/windows/OuroTokens.xaml": "962dba6143e8abc982da95ab0b134dd10c5620e6c7e892ff9779d13c710648c4"
   }
 }
