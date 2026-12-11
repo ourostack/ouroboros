@@ -141,50 +141,89 @@ impl PartialOrd for ParsedVersion {
     }
 }
 
-/// Parses `v2-0.1.0`, `v2-0.1.0-alpha.12`, `0.1.0`, `v0.2.0-rc.1+meta`, etc. into SemVer 2.0.0.
+fn parse_prerelease(pre: &str) -> Option<Vec<PreIdent>> {
+    if pre.is_empty() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    for part in pre.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            let n = part.parse::<u64>().ok()?;
+            prerelease.push(PreIdent::Numeric(n));
+        } else {
+            prerelease.push(PreIdent::Alpha(part.to_ascii_lowercase()));
+        }
+    }
+    Some(prerelease)
+}
+
+/// Parses full SemVer 2.0.0 tags (`v2-0.1.0`, `v2-0.1.0-alpha.12`, `0.1.0`, `v0.2.0-rc.1+meta`)
+/// as well as short `v2-<prerelease>.<N>` release tags (`v2-alpha.6`, `v2-beta.1`, `v2-rc.1`),
+/// normalizing short `v2-<prerelease>.<N>` tags to `0.0.0-<prerelease>` so they order cleanly
+/// before `v2-0.1.0` while unversioned labels such as `v2-dryrun` remain `None`.
 pub fn parse_version(raw: &str) -> Option<ParsedVersion> {
     let trimmed = raw.trim();
-    let stripped = trimmed
+    let (has_v2_prefix, stripped) = if let Some(s) = trimmed
         .strip_prefix("v2-")
         .or_else(|| trimmed.strip_prefix("V2-"))
-        .or_else(|| trimmed.strip_prefix('v'))
+    {
+        (true, s)
+    } else if let Some(s) = trimmed
+        .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
+    {
+        (false, s)
+    } else {
+        (false, trimmed)
+    };
     let without_build = stripped.split('+').next().unwrap_or(stripped);
     let (core_str, pre_str) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (without_build, None),
     };
     let mut nums = core_str.split('.');
-    let major = nums.next()?.parse::<u64>().ok()?;
-    let minor = nums.next()?.parse::<u64>().ok()?;
-    let patch = nums.next()?.parse::<u64>().ok()?;
-    if nums.next().is_some() {
-        return None;
+    if let (Some(major), Some(minor), Some(patch), None) = (
+        nums.next().and_then(|s| s.parse::<u64>().ok()),
+        nums.next().and_then(|s| s.parse::<u64>().ok()),
+        nums.next().and_then(|s| s.parse::<u64>().ok()),
+        nums.next(),
+    ) {
+        let prerelease = match pre_str {
+            Some(pre) => parse_prerelease(pre)?,
+            None => Vec::new(),
+        };
+        return Some(ParsedVersion {
+            major,
+            minor,
+            patch,
+            prerelease,
+        });
     }
-    let mut prerelease = Vec::new();
-    if let Some(pre) = pre_str {
-        if pre.is_empty() {
-            return None;
-        }
-        for part in pre.split('.') {
-            if part.is_empty() {
-                return None;
-            }
-            if part.bytes().all(|b| b.is_ascii_digit()) {
-                let n = part.parse::<u64>().ok()?;
-                prerelease.push(PreIdent::Numeric(n));
-            } else {
-                prerelease.push(PreIdent::Alpha(part.to_ascii_lowercase()));
-            }
+
+    if has_v2_prefix {
+        let prerelease = parse_prerelease(without_build)?;
+        let starts_with_alpha = matches!(
+            prerelease.first(),
+            Some(PreIdent::Alpha(s)) if s.bytes().all(|b| b.is_ascii_alphabetic())
+        );
+        let has_numeric_tail = prerelease.len() >= 2
+            && prerelease[1..]
+                .iter()
+                .any(|p| matches!(p, PreIdent::Numeric(_)));
+        if starts_with_alpha && has_numeric_tail {
+            return Some(ParsedVersion {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                prerelease,
+            });
         }
     }
-    Some(ParsedVersion {
-        major,
-        minor,
-        patch,
-        prerelease,
-    })
+
+    None
 }
 
 pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
@@ -1302,6 +1341,7 @@ mod tests {
 
     #[test]
     fn semver_and_alpha_prerelease_comparison_orders_correctly() {
+        // Full SemVer 2.0.0 tags
         assert!(is_newer("v2-0.1.0-alpha.1", "v2-0.1.0-alpha.2"));
         assert!(is_newer("v2-0.1.0-alpha.2", "v2-0.1.0-alpha.10"));
         assert!(is_newer("v2-0.1.0-alpha.10", "v2-0.1.0-beta.1"));
@@ -1311,6 +1351,144 @@ mod tests {
         assert!(!is_newer("0.1.0", "v2-0.1.0"));
         assert!(!is_newer("v2-0.2.0", "v2-0.1.9"));
         assert_eq!(compare_versions("v2-0.1.0", "0.1.0"), Some(Ordering::Equal));
+
+        // Short `v2-<prerelease>.<N>` tags (e.g. live `v2-alpha.6` -> `v2-alpha.7` releases)
+        assert_eq!(
+            compare_versions("v2-alpha.6", "v2-alpha.7"),
+            Some(Ordering::Less)
+        );
+        assert!(is_newer("v2-alpha.6", "v2-alpha.7"));
+        assert!(!is_newer("v2-alpha.7", "v2-alpha.6"));
+        assert_eq!(
+            compare_versions("v2-alpha.9", "v2-alpha.10"),
+            Some(Ordering::Less)
+        );
+        assert!(is_newer("v2-alpha.9", "v2-alpha.10"));
+        assert_eq!(
+            compare_versions("v2-alpha.7", "v2-alpha.7"),
+            Some(Ordering::Equal)
+        );
+        assert!(!is_newer("v2-alpha.7", "v2-alpha.7"));
+        assert_eq!(
+            compare_versions("v2-alpha.7", "v2-beta.1"),
+            Some(Ordering::Less)
+        );
+        assert!(is_newer("v2-alpha.7", "v2-beta.1"));
+        assert!(is_newer("v2-beta.1", "v2-rc.1"));
+        assert!(is_newer("v2-rc.1", "v2-0.1.0"));
+        assert_eq!(
+            compare_versions("v2-alpha.7", "v2-0.1.0"),
+            Some(Ordering::Less)
+        );
+        assert!(is_newer("v2-alpha.7", "v2-0.1.0"));
+        assert!(is_newer("v2-alpha.7", "v2-0.1.0-alpha.1"));
+
+        // Unversioned labels remain `None` so dryrun/dev builds still see real releases as newer.
+        assert_eq!(parse_version("v2-dryrun"), None);
+        assert_eq!(parse_version("v2-foo.bar"), None);
+        assert_eq!(parse_version("v2-alpha."), None);
+        assert!(is_newer("v2-dryrun", "v2-alpha.7"));
+
+        // `select_release` chooses highest short prerelease numerically and full SemVer above it.
+        let alpha_releases = json!([
+            {"tag_name": "v2-alpha.6", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-alpha.10", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-alpha.7", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-dryrun", "draft": false, "prerelease": true, "assets": []}
+        ]);
+        assert_eq!(
+            select_release(&alpha_releases, None).unwrap().tag_name,
+            "v2-alpha.10"
+        );
+
+        let mixed_releases = json!([
+            {"tag_name": "v2-alpha.10", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-beta.1", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-rc.1", "draft": false, "prerelease": true, "assets": []},
+            {"tag_name": "v2-0.1.0", "draft": false, "prerelease": false, "assets": []}
+        ]);
+        assert_eq!(
+            select_release(&mixed_releases, None).unwrap().tag_name,
+            "v2-0.1.0"
+        );
+    }
+
+    #[test]
+    fn run_update_detects_short_v2_alpha_upgrade_and_up_to_date() {
+        let target = current_target().unwrap();
+        let tag = "v2-alpha.7";
+        let asset_name = target.archive_name(tag);
+        let archive_bytes =
+            build_mock_archive(target, tag, &[("ouro-v2", b"#!/bin/sh\necho alpha7\n")]);
+        let good_sha = sha256_hex(&archive_bytes);
+        let sums = format!("{good_sha}  {asset_name}\n");
+
+        let api_url = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=50");
+        let asset_url = format!("https://example.invalid/releases/{tag}/{asset_name}");
+        let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
+        let releases = json!([
+            {
+                "tag_name": "v2-alpha.6",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": asset_name, "browser_download_url": asset_url},
+                    {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+                ]
+            }
+        ]);
+
+        let mut json_map = BTreeMap::new();
+        json_map.insert(api_url, releases);
+        let mut bytes_map = BTreeMap::new();
+        bytes_map.insert(sums_url, sums.as_bytes().to_vec());
+        bytes_map.insert(asset_url, archive_bytes);
+        let transport = MockTransport {
+            json_map,
+            bytes_map,
+        };
+
+        let check = run_update(
+            &UpdateOptions {
+                current_version: "v2-alpha.6".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: true,
+                install_dir: None,
+                target,
+            },
+            &transport,
+        )
+        .unwrap();
+        let UpdateResult::Check(rep) = check else {
+            panic!("expected Check result");
+        };
+        assert_eq!(rep.latest_version, "v2-alpha.7");
+        assert!(rep.update_available);
+
+        let same = run_update(
+            &UpdateOptions {
+                current_version: "v2-alpha.7".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: None,
+                target,
+            },
+            &transport,
+        )
+        .unwrap();
+        let UpdateResult::UpToDate(rep) = same else {
+            panic!("expected UpToDate result");
+        };
+        assert_eq!(rep.latest_version, "v2-alpha.7");
+        assert!(!rep.update_available);
     }
 
     #[test]

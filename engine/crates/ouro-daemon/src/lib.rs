@@ -7,6 +7,7 @@ pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
 pub mod friend_context;
+pub mod imessage_health;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
@@ -945,17 +946,33 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
-        let diagnostics = self.bundle.diagnostics();
+        let mut diagnostics = self.bundle.diagnostics().to_vec();
         let plugin_ok = self.extensions.plugin_diagnostics.is_empty();
-        let checks = vec![
+        let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle.agent.outward.is_complete()}),
             json!({"check": "inner_lane_complete", "ok": self.bundle.agent.inner.is_complete()}),
             json!({"check": "no_blocking_diagnostics", "ok": !self.bundle.has_errors()}),
             json!({"check": "plugins_and_skills_valid", "ok": plugin_ok}),
         ];
+
+        let attached_host = self.sense_host();
+        let imessage_report = imessage_health::check_bundle_imessage_health(
+            &self.bundle,
+            attached_host.as_ref(),
+            &self.redactor,
+        );
+        let imessage_health_json = if let Some(report) = imessage_report {
+            let healthy = report.diagnostics.is_empty();
+            checks.push(json!({"check": "imessage_sense_health", "ok": healthy}));
+            diagnostics.extend(report.diagnostics.clone());
+            Some(report.to_json())
+        } else {
+            None
+        };
+
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
-        json!({
+        let mut out = json!({
             "ok": ok,
             "checks": checks,
             "diagnostics": diagnostics,
@@ -963,8 +980,12 @@ impl Daemon {
             "skill_notes": self.extensions.skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
             "sandbox": self.sandbox().capabilities().to_json(),
-            "summary": counts(diagnostics),
-        })
+            "summary": counts(&diagnostics),
+        });
+        if let Some(health) = imessage_health_json {
+            out["imessage_health"] = health;
+        }
+        out
     }
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {

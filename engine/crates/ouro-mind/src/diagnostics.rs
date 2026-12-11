@@ -61,4 +61,6 @@ pub mod codes {
     pub const PSYCHE_FILE_MISSING: &str = "psyche_file_missing";
     pub const HABIT_FRONTMATTER_MISSING: &str = "habit_frontmatter_missing";
     pub const SHELL_CONFIG_INVALID: &str = "shell_config_invalid";
+    pub const IMESSAGE_WEBHOOK_REJECTED: &str = "imessage_webhook_rejected";
+    pub const IMESSAGE_SEND_FAILING: &str = "imessage_send_failing";
 }
