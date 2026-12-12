@@ -975,7 +975,34 @@ async function checkCli(ctx: Context) {
       const ok = w.code !== usageCode && answer.ok && isWait(answer.value) && validateWait(answer.value).ok;
       rec.add("cli.read-names-wait", cmd.name, ok ? "pass" : "fail", ok ? `next: ${clip(named.join(" "), 120)}` : `${brief(w)}; the wait it names is not a wait/1 that validates`);
     }
+    // One wait on several conversations: the reads' lists give the refs, and the resume command must carry every one.
+    const listed: string[] = [];
+    const collect = (value: unknown, key: string | null) => {
+      if (Array.isArray(value)) {
+        if (key && ["conversation", "chat", "room", "channel"].includes(singular(key))) {
+          for (const item of value) if (isRecord(item) && typeof item["ref"] === "string" && !item["ref"].includes("#")) listed.push(item["ref"]);
+        }
+        for (const item of value) collect(item, key);
+      } else if (isRecord(value)) for (const [k, v] of Object.entries(value)) collect(v, k);
+    };
+    for (const r of reads) {
+      const doc = parseJson(r.json.stdout);
+      if (doc.ok) collect(doc.value, r.cmd.name.split(" ").at(-1)!);
+    }
+    const other = listed.find((ref) => ref !== convRef);
+    if (other === undefined) rec.add("cli.wait-several-refs", waiter.name, "skip", "the reads list one conversation");
+    else {
+      const m = await call([...waiter.words, convRef, other, "--timeout", "1s", "--json"], null, Math.max(opts.timeoutMs, 15_000));
+      const answer = parseJson(m.stdout);
+      const w = answer.ok && isWait(answer.value) ? answer.value : null;
+      const valid = m.code !== usageCode && w !== null && validateWait(w).ok;
+      const resume = splitCommand(w?.resume?.command ?? "");
+      // A wait that timed out goes on from its resume command, which must keep both.
+      const ok = valid && (w.state !== "timed-out" || (resume.includes(convRef) && resume.includes(other)));
+      rec.add("cli.wait-several-refs", `${waiter.name} <conversation> <conversation>`, ok ? "pass" : "fail", ok ? `${clip(m.shown, 120)}: a wait/1 on both` : `${brief(m)}; not a wait/1 that validates and resumes on both ${convRef} and ${other}`);
+    }
   } else if (waiter) {
+    rec.add("cli.wait-several-refs", waiter.name, "skip", "no conversation ref harvested from the reads");
     rec.add("cli.wait-on-refs", waiter.name, "skip", "no conversation ref harvested from the reads");
     rec.add("cli.wait-typed", waiter.name, "skip", "no conversation ref harvested from the reads");
     rec.add("cli.read-names-wait", waiter.name, "skip", "no conversation ref harvested from the reads");
