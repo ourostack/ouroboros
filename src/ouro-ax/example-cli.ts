@@ -72,6 +72,23 @@ const exampleCli = defineCli({
       text: (list) => list.map((r) => `[${r.ref}] ${r.title}`).join("\n"),
     }),
     defineCommand({
+      name: "read",
+      summary: "The messages in a room, oldest first.",
+      effect: "private",
+      readOnly: true,
+      args: [{ name: "room", description: "The room's short id.", required: true, source: "rooms" }],
+      output: "{ room, messages, cursor, next }",
+      examples: ["notes read abc123"],
+      run: (input) => {
+        const ref = String(input["room"]);
+        const r = room(ref);
+        const cursor = String(r.messages.length);
+        // From the cursor this read ends at, so a message that lands before the agent starts waiting is still new.
+        return { room: { ref, title: r.title }, messages: r.messages, cursor, next: [nextStep(`notes watch ${ref} --cursor ${cursor} --timeout 2m`, "wait for the next message")] };
+      },
+      text: (res) => [...(res.messages.length ? res.messages.map((m) => `${m.at} ${m.by}: ${m.summary}`) : [`Nothing in "${res.room.title}" yet.`]), ...res.next.map((n) => `Next: ${n.command}  (${n.why})`)].join("\n"),
+    }),
+    defineCommand({
       name: "note",
       summary: "Add a private note to a room.",
       effect: "private",

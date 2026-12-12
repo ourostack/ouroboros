@@ -847,7 +847,7 @@ async function checkCli(ctx: Context) {
   type Planned = { cmd: CliCommand; plan: { words: string[]; placeholder: string | null } };
   const withPlan = plans.filter((p): p is Planned => p.plan !== null);
   const planned = [...withPlan.filter((p) => !p.plan.placeholder), ...withPlan.filter((p) => p.plan.placeholder)];
-  const reads: { cmd: CliCommand; args: string[] }[] = [];
+  const reads: { cmd: CliCommand; args: string[]; json: RunResult & { shown: string } }[] = [];
   const reports: { cmd: CliCommand; report: ChecksReport; json: RunResult & { shown: string }; text: RunResult & { shown: string } }[] = [];
   for (const { cmd, plan } of planned) {
     let words = plan.words;
@@ -860,8 +860,8 @@ async function checkCli(ctx: Context) {
       words = words.map((t) => (t.startsWith("<") ? v : t));
     }
     const args = [...cmd.words, ...words];
-    reads.push({ cmd, args });
     const c = await call([...args, "--json"]);
+    reads.push({ cmd, args, json: c });
     if (c.timedOut) {
       const ls = lines(c.stdout).filter((l) => l.trim());
       if (!ls.length) rec.add("cli.read-json", cmd.name, "skip", `\`${c.shown}\` streamed nothing in ${opts.timeoutMs} ms`);
@@ -947,9 +947,38 @@ async function checkCli(ctx: Context) {
     const j = parseJson(t.stdout);
     const v = j.ok && isWait(j.value) ? validateWait(j.value) : null;
     rec.add("cli.wait-typed", `${waiter.name} <conversation> --json`, v?.ok ? "pass" : "fail", v ? (v.ok ? `wait/1, state ${String((j as { value: { state: string } }).value.state)}` : v.errors.join("; ")) : `${brief(t)}; not a wait/1`);
+    // A read of the conversation hands the agent the wait from where it stopped reading, so nothing lands unseen in between.
+    // A read that streams is a wait of its own, and ends at no cursor.
+    const convReads = reads.filter((r) => !r.json.timedOut && r.args.slice(r.cmd.words.length).includes(convRef));
+    for (const { cmd, json: r } of convReads) {
+      const doc = parseJson(r.stdout);
+      const value = doc.ok && isRecord(doc.value) ? doc.value : {};
+      const cursor = typeof value["cursor"] === "string" ? value["cursor"] : null;
+      const steps = (Array.isArray(value["next"]) ? value["next"] : []).filter(isRecord).map((n) => String(n["command"]));
+      const named = steps
+        .map((command) => splitCommand(command))
+        .filter((w) => w[0] === name)
+        .map((w) => w.slice(1))
+        .find((w) => {
+          const at = w.indexOf("--cursor");
+          const given = w[at + 1] ?? "";
+          return waiter.words.every((x, i) => w[i] === x) && w[waiter.words.length] === convRef && at !== -1 && /^[^-]/.test(given) && (cursor === null || given === cursor);
+        });
+      if (!named) {
+        rec.add("cli.read-names-wait", cmd.name, "fail", `\`${clip(r.shown, 120)}\` ${steps.length ? `names ${clip(steps.join("; "), 160)}` : "names no next step"}, not ${waiter.name} ${convRef} --cursor ${cursor ?? "<cursor>"}`);
+        continue;
+      }
+      const timeout = named.indexOf("--timeout");
+      const run = [...(timeout === -1 ? named : [...named.slice(0, timeout), ...named.slice(timeout + 2)]), "--timeout", "1s", "--json"];
+      const w = await call(run, null, Math.max(opts.timeoutMs, 15_000));
+      const answer = parseJson(w.stdout);
+      const ok = w.code !== usageCode && answer.ok && isWait(answer.value) && validateWait(answer.value).ok;
+      rec.add("cli.read-names-wait", cmd.name, ok ? "pass" : "fail", ok ? `next: ${clip(named.join(" "), 120)}` : `${brief(w)}; the wait it names is not a wait/1 that validates`);
+    }
   } else if (waiter) {
     rec.add("cli.wait-on-refs", waiter.name, "skip", "no conversation ref harvested from the reads");
     rec.add("cli.wait-typed", waiter.name, "skip", "no conversation ref harvested from the reads");
+    rec.add("cli.read-names-wait", waiter.name, "skip", "no conversation ref harvested from the reads");
   }
 
   // What other people see: refused paths, and a preview where the CLI offers one, only against a proven mock.

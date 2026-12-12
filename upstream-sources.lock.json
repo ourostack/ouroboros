@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "de920aa5ecdee31eed405be7f5e9fe79bcc50865",
+      "commit": "9f051a89bdf48ecfd23836596d8dfd78a715818f",
       "license": "MIT",
       "files": [
         {
@@ -20,7 +20,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-claims.ts",
           "generatedPath": "src/ouro-ax/ax-claims.ts",
-          "sha256": "18b34b6820ea581216337e7214be98adac995394cf5ee548f49acf77c798d1c5"
+          "sha256": "79aaacb762274218e6875599f8b665bdf35dbaebcec211291c5964a6f0c4469b"
         },
         {
           "sourcePath": "registry/ouro/ax/cli.ts",
@@ -55,7 +55,7 @@
         {
           "sourcePath": "registry/ouro/ax/example-cli.ts",
           "generatedPath": "src/ouro-ax/example-cli.ts",
-          "sha256": "3e667d0efd78033934dca943b4664fb0ab938819330c8267f9e0ade322ff78b9"
+          "sha256": "6c08b238db8cb9793b6db8e1f2411e49c18bcf5b736369b025f31c5690536951"
         },
         {
           "sourcePath": "registry/ouro/ax/exit-codes.ts",
@@ -145,7 +145,7 @@
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "src/ouro-ax/xray.ts",
-          "sha256": "50463754fd8e38dd039876c61dd14791048c94af973fbcf2acca5c9dbfcbd97d"
+          "sha256": "b591f6c2daaac9ac6c8a552f0b887be9ad6055363b22ef91e008775299f66a7b"
         },
         {
           "sourcePath": "scripts/ouro-census/dist-manifest.json",
