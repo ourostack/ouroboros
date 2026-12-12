@@ -51,15 +51,15 @@ export function writeJsonAtomicSync(filePath: string, value: unknown, options: A
   writeFileAtomicSync(filePath, `${JSON.stringify(value, null, 2)}\n`, options)
 }
 
-/** The async `writeFileAtomicSync`, for large buffers on a sense's hot path. Folders it creates are private (0o700). */
-export async function writeFileAtomic(filePath: string, buffer: Uint8Array): Promise<void> {
+/** The async `writeFileAtomicSync`, for hot paths that must not block the event loop. Folders it creates are private (0o700). */
+export async function writeFileAtomic(filePath: string, contents: string | Uint8Array): Promise<void> {
   const directory = path.dirname(filePath)
   await fsp.mkdir(directory, { recursive: true, mode: 0o700 })
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`
   let handle: fsp.FileHandle | undefined
   try {
     handle = await fsp.open(temporary, "wx", 0o600)
-    await handle.writeFile(buffer)
+    await handle.writeFile(contents)
     await handle.sync()
     await handle.close()
     handle = undefined
@@ -70,4 +70,9 @@ export async function writeFileAtomic(filePath: string, buffer: Uint8Array): Pro
     await handle?.close().catch(() => undefined)
     await fsp.unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error })
   }
+}
+
+/** `writeFileAtomic` for a JSON value, pretty-printed with a trailing newline. */
+export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  await writeFileAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`)
 }

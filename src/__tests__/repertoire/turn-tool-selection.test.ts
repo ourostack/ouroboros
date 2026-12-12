@@ -151,6 +151,28 @@ describe("turn-local canonical tool selection", () => {
     expect(beforeHandler).toHaveBeenCalledOnce()
   })
 
+  it("awaits an async beforeHandler before invoking the tool handler", async () => {
+    const { definition, handler } = addProbe()
+    const order: string[] = []
+    const release = Promise.withResolvers<void>()
+    const beforeHandler = vi.fn(async () => {
+      order.push("before-start")
+      await release.promise
+      order.push("before-done")
+    })
+    handler.mockImplementationOnce(async () => {
+      order.push("handler")
+      return "handler ran"
+    })
+    const context: ToolContext = { ...MCP_CONTEXT, toolSelection: { ordinary: [definition], engine: [] }, beforeHandler }
+    const run = executeTool(definition.tool.function.name, { value: "safe" }, context)
+    await vi.waitFor(() => expect(order).toEqual(["before-start"]))
+    expect(handler).not.toHaveBeenCalled()
+    release.resolve()
+    expect(await run).toEqual({ kind: "handler_succeeded", text: "handler ran" })
+    expect(order).toEqual(["before-start", "before-done", "handler"])
+  })
+
   it("tells the context about an MCP call only once the MCP checks pass and the call goes out", async () => {
     const view = makeMcpView([{ server: "shared", tools: [{ name: "status", description: "Status", inputSchema: {} }] }])
     const [definition] = mcpToolsAsDefinitions(view)

@@ -72,10 +72,10 @@ export interface VoiceUtteranceTurn {
   /** Count a turn starting for this utterance. Never throws: live audio is never replayed, so the count is only a record. */
   beginAttempt(): void
   /**
-   * Note speech or a send before it goes out. Never throws: live audio is never replayed, so a note that cannot be
-   * written must not cost the caller the answer. It is logged instead.
+   * Note speech or a send before it goes out, without blocking the event loop. Never throws: live audio is never
+   * replayed, so a note that cannot be written must not cost the caller the answer. It is logged instead.
    */
-  noteSpoke(spoke: TurnSpoke): void
+  noteSpoke(spoke: TurnSpoke): Promise<void>
   /** Record the utterance's one outcome. Never throws: an outcome it cannot write is failed at the next start. */
   settle(outcome: InboundOutcome, detail?: string): void
 }
@@ -149,9 +149,9 @@ export function recordVoiceUtterance(
         noteFailed("attempt", error)
       }
     },
-    noteSpoke(spoke) {
+    async noteSpoke(spoke) {
       try {
-        journal.markSpoke(id, spoke)
+        await journal.markSpokeAsync(id, spoke)
       } catch (error) {
         noteFailed(spoke.kind, error)
       }

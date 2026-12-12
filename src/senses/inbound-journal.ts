@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
+import * as fsp from "node:fs/promises"
 import * as path from "node:path"
-import { writeJsonAtomicSync } from "../heart/atomic-file"
+import { writeJsonAtomic, writeJsonAtomicSync } from "../heart/atomic-file"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { TurnSpoke } from "./turn-attempts"
 
@@ -62,6 +63,11 @@ export interface InboundJournal<T> {
   refundAttempt(id: string): void
   /** Note that part of the reply may have reached the person, and what it was when the sense knows. */
   markSpoke(id: string, spoke?: TurnSpoke): void
+  /**
+   * Async `markSpoke`: flushes the note without blocking the event loop, serialized per inbound so concurrent notes
+   * preserve every send, keep concurrent sync updates, and cannot leave a pending copy behind after `settle`.
+   */
+  markSpokeAsync(id: string, spoke?: TurnSpoke): Promise<void>
   /** The inbound's recorded outcome, or null when it has none (still pending, never seen, or past retention). */
   outcome(id: string): InboundOutcomeRecord | null
   /** Record the inbound's one outcome. False when it was not pending (never recorded, or already settled). */
@@ -130,11 +136,15 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
     if (fs.existsSync(outcomePath(id))) return null
     return readJson<PendingInbound<T>>(pendingPath(id))
   }
+  const pendingWrites = new Map<string, Promise<void>>()
+  const syncOverlays = new Map<string, Array<(entry: PendingInbound<T>) => PendingInbound<T>>>()
   const update = (id: string, change: (entry: PendingInbound<T>) => PendingInbound<T>): PendingInbound<T> | null => {
     const entry = get(id)
     if (!entry) return null
     const next = change(entry)
     writeJsonAtomicSync(pendingPath(id), next)
+    const overlay = syncOverlays.get(id)
+    if (overlay) overlay.push(change)
     return next
   }
 
@@ -181,6 +191,40 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
     },
     markSpoke(id, spoke) {
       update(id, (entry) => ({ ...entry, spoke: true, ...(spoke ? { spokeRecords: [...(entry.spokeRecords ?? []), spoke] } : {}) }))
+    },
+    markSpokeAsync(id, spoke) {
+      const previous = pendingWrites.get(id) ?? Promise.resolve()
+      const run = previous.then(async () => {
+        const entry = get(id)
+        if (!entry) return
+        let next: PendingInbound<T> = {
+          ...entry,
+          spoke: true,
+          ...(spoke ? { spokeRecords: [...(entry.spokeRecords ?? []), spoke] } : {}),
+        }
+        for (;;) {
+          const overlay: Array<(current: PendingInbound<T>) => PendingInbound<T>> = []
+          syncOverlays.set(id, overlay)
+          try {
+            await writeJsonAtomic(pendingPath(id), next)
+          } finally {
+            syncOverlays.delete(id)
+          }
+          // `settle` ran while we were writing: the outcome stands, so remove the pending copy just renamed into place.
+          if (fs.existsSync(outcomePath(id))) {
+            await fsp.rm(pendingPath(id), { force: true })
+            return
+          }
+          if (overlay.length === 0) return
+          for (const change of overlay) next = change(next)
+        }
+      })
+      const tail = run.catch(() => undefined)
+      pendingWrites.set(id, tail)
+      void tail.finally(() => {
+        if (pendingWrites.get(id) === tail) pendingWrites.delete(id)
+      })
+      return run
     },
     settle(id, outcome, detail) {
       const entry = get(id)

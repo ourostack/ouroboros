@@ -973,6 +973,7 @@ export class TwilioMediaStreamSession {
   private playbackGeneration = 0
   private playbackActive = false
   private closed = false
+  private closeSilentReason: string | undefined
   private started = false
   private inSpeech = false
   private currentFrames: Buffer[] = []
@@ -1023,9 +1024,9 @@ export class TwilioMediaStreamSession {
     })
   }
 
-  end(): void {
+  end(silent?: string): void {
+    this.close(silent)
     this.socket.close()
-    this.close()
   }
 
   /** Feed a raw Twilio message that arrived before this session attached (the bridge holds the first `start`). */
@@ -1174,11 +1175,12 @@ export class TwilioMediaStreamSession {
     this.completeHangupIfRequested("playback_mark")
   }
 
-  private close(): void {
+  private close(silent?: string): void {
     if (this.closed) return
     this.closed = true
+    this.closeSilentReason = silent
     this.clearHangupFallback()
-    if (this.inSpeech) this.finishCurrentUtterance()
+    if (this.inSpeech && !silent) this.finishCurrentUtterance()
     this.playbackGeneration += 1
     this.playbackActive = false
     this.lifecycle?.onClose?.(this, { callSid: this.callSid, outboundId: this.outboundId })
@@ -1346,7 +1348,8 @@ export class TwilioMediaStreamSession {
 
   private async runTranscriptTurn(transcript: VoiceTranscript, wasBargeIn: boolean, record: VoiceUtteranceTurn | null = null): Promise<void> {
     if (this.closed || !this.streamSid) {
-      record?.settle("failed", "the call ended before this was answered")
+      if (this.closeSilentReason) record?.settle("silent", this.closeSilentReason)
+      else record?.settle("failed", "the call ended before this was answered")
       return
     }
     const generation = this.startPlayback("a later reply took its place before it was played")
@@ -1379,9 +1382,13 @@ export class TwilioMediaStreamSession {
     // A turn with a record always reported its outcome; with none there is nothing to record.
     const played = (this.playbackBytesByGeneration.get(generation) ?? 0) > 0
     if (hold.outcome()?.[0] === "answered" && !played) {
-      record?.settle("failed", this.closed
-        ? "the call ended before the reply was played"
-        : this.playbackStartedBecause.get(generation + 1) ?? "the reply could not be sent down the call")
+      if (this.closeSilentReason) {
+        record?.settle("silent", this.closeSilentReason)
+      } else {
+        record?.settle("failed", this.closed
+          ? "the call ended before the reply was played"
+          : this.playbackStartedBecause.get(generation + 1) ?? "the reply could not be sent down the call")
+      }
     } else {
       hold.release()
     }
@@ -2180,6 +2187,9 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   private pendingGatedResponseId: string | null = null
   /** What the caller said and what became of it. Phone calls only: a local audio room has no phone caller. */
   private utterances: RealtimeUtteranceLedger | null = null
+  private audioSendQueue: Promise<void> = Promise.resolve()
+  private pendingAudioSendCount = 0
+  private audioClearGeneration = 0
 
   constructor(
     private readonly socket: VoiceSessionSocket,
@@ -2212,8 +2222,8 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   }
 
   end(silent?: string): void {
-    this.socket.close()
     this.close(silent)
+    this.socket.close()
   }
 
   /** Feed a raw Twilio message that arrived before this session attached (the bridge holds the first `start`). */
@@ -2759,20 +2769,37 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     const itemId = stringField(event.item_id)
     const contentIndex = numberField(event.content_index) ?? 0
     const responseId = stringField(event.response_id) || this.activeRealtimeResponseId || ""
-    // Noted before it can play, so a stopped call's record says what the caller heard.
-    this.utterances?.speaking(responseId)
-    let audioEndMs: number | undefined
-    if (itemId) {
-      let current = this.playbackState
-      if (!current || current.itemId !== itemId || current.contentIndex !== contentIndex) {
-        current = { itemId, contentIndex, sentMs: 0, playedMs: 0 }
-        this.playbackState = current
+    const sendDelta = (): void => {
+      let audioEndMs: number | undefined
+      if (itemId) {
+        let current = this.playbackState
+        if (!current || current.itemId !== itemId || current.contentIndex !== contentIndex) {
+          current = { itemId, contentIndex, sentMs: 0, playedMs: 0 }
+          this.playbackState = current
+        }
+        current.sentMs += pcmuPayloadDurationMs(payload)
+        audioEndMs = current.sentMs
       }
-      current.sentMs += pcmuPayloadDurationMs(payload)
-      audioEndMs = current.sentMs
+      this.sendTwilioMedia(payload)
+      if (itemId && audioEndMs !== undefined) this.sendTwilioMark({ responseId, itemId, contentIndex, audioEndMs })
     }
-    this.sendTwilioMedia(payload)
-    if (itemId && audioEndMs !== undefined) this.sendTwilioMark({ responseId, itemId, contentIndex, audioEndMs })
+    // Noted before it can play, so a stopped call's record says what the caller heard.
+    const speaking = this.utterances?.speaking(responseId)
+    if (!speaking && this.pendingAudioSendCount === 0) {
+      sendDelta()
+      return
+    }
+    const clearGeneration = this.audioClearGeneration
+    this.pendingAudioSendCount += 1
+    this.audioSendQueue = this.audioSendQueue.then(async () => {
+      try {
+        await speaking
+        if (this.closed || clearGeneration !== this.audioClearGeneration) return
+        sendDelta()
+      } finally {
+        this.pendingAudioSendCount -= 1
+      }
+    })
   }
 
   private handleCallerSpeechStarted(): void {
@@ -3249,6 +3276,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   }
 
   private sendTwilioClear(): void {
+    this.audioClearGeneration += 1
     if (this.closed || !this.streamSid || !this.socket.isOpen()) return
     this.disclosure?.noteCleared()
     this.socket.send(JSON.stringify({ event: "clear", streamSid: this.streamSid }))
@@ -3912,7 +3940,7 @@ class OpenAISipPhoneSession {
     // OpenAI sends a reply's audio straight down the SIP call. Its audio part is added just before the audio starts,
     // so speech is noted then, and the audio buffer starting (or audio reflected here) means it reached the caller.
     if (type === "response.content_part.added") {
-      if (isAudioPart(event.part)) this.utterances?.speaking(realtimeResponseId(event))
+      if (isAudioPart(event.part)) void this.utterances?.speaking(realtimeResponseId(event))
       return
     }
     if (type === "output_audio_buffer.started" || type === "response.output_audio.delta") {

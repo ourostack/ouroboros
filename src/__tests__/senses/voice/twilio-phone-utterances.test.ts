@@ -326,6 +326,62 @@ describe("Twilio Media Stream utterance outcomes", () => {
       outcome: "silent", detail: "a voicemail menu answered the call, so it was ended",
     }))
   })
+
+  it("records cascade utterances as silent when async AMD ends the call for a voicemail or fax machine", async () => {
+    const machineReason = "a voicemail or fax machine answered the call, so it was ended"
+
+    // Case 1: ended while transcription is in flight, even when socket.close() fires "close" synchronously.
+    const f1 = await fixture({ mediaMinSpeechMs: 20, mediaSilenceEndMs: 40 })
+    const closeHandlers: Array<() => void> = []
+    const syncCloseSocket: VoiceSessionSocket = {
+      send: () => undefined,
+      close: () => { for (const cb of closeHandlers) cb() },
+      isOpen: () => true,
+      on: ((event: string, cb: () => void) => { if (event === "close") closeHandlers.push(cb) }) as VoiceSessionSocket["on"],
+    }
+    const releaseTranscribe = Promise.withResolvers<void>()
+    vi.mocked(f1.options.transcriber.transcribe).mockImplementationOnce(async (request) => {
+      await releaseTranscribe.promise
+      return buildVoiceTranscript({ utteranceId: request.utteranceId, text: "please leave a message", source: "whisper.cpp" })
+    })
+    const session1 = new TwilioMediaStreamSession(syncCloseSocket, identity({ callSid: "CAamd1", direction: "outbound" }), f1.options, new TwilioAudioStreamJobStore())
+    session1.attach()
+    session1.handleRawMessage(start("CAamd1", {}))
+    await vi.waitFor(() => expect(f1.runSenseTurn).toHaveBeenCalled())
+    speak(session1)
+    await vi.waitFor(() => expect(f1.options.transcriber.transcribe).toHaveBeenCalledOnce())
+    session1.end(machineReason)
+    releaseTranscribe.resolve()
+    await vi.waitFor(() => expect(voiceUtterances(f1.outputDir).outcome("twilio-CAamd1-1")).toMatchObject({
+      outcome: "silent", detail: machineReason,
+    }))
+
+    // Case 2: ended while the turn is running before any audio played, and while more machine speech is mid-frame.
+    const f2 = await fixture({ mediaMinSpeechMs: 20, mediaSilenceEndMs: 40 })
+    const session2 = new TwilioMediaStreamSession(fakeSocket().socket, identity({ callSid: "CAamd2", direction: "outbound" }), f2.options, new TwilioAudioStreamJobStore())
+    session2.attach()
+    session2.handleRawMessage(start("CAamd2", {}))
+    await vi.waitFor(() => expect(f2.runSenseTurn).toHaveBeenCalled())
+    const releaseTurn = Promise.withResolvers<void>()
+    const realTurn = f2.runSenseTurn.getMockImplementation()!
+    f2.runSenseTurn.mockImplementationOnce(async (request) => {
+      await releaseTurn.promise
+      return realTurn(request)
+    })
+    const greetingTurns = f2.runSenseTurn.mock.calls.length
+    speak(session2)
+    await vi.waitFor(() => expect(f2.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
+    // Feed voiced frames without trailing silence so `inSpeech` is true when async AMD ends the call.
+    for (let i = 0; i < 4; i += 1) session2.handleRawMessage(media(0x00))
+    session2.end(machineReason)
+    releaseTurn.resolve()
+    await vi.waitFor(() => expect(voiceUtterances(f2.outputDir).outcome("twilio-CAamd2-1")).toMatchObject({
+      outcome: "silent", detail: machineReason,
+    }))
+    // The mid-flight voicemail audio did not enqueue a second utterance.
+    expect(voiceUtterances(f2.outputDir).get("twilio-CAamd2-2")).toBeNull()
+    expect(voiceUtterances(f2.outputDir).outcome("twilio-CAamd2-2")).toBeNull()
+  })
 })
 
 describe("voice utterances a stopped process left", () => {

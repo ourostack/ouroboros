@@ -148,7 +148,7 @@ async function runRecordedVoiceTurn(options: VoiceLoopbackTurnOptions, said: { n
     deliveryIndex += 1
     const segmentUtteranceId = `${options.transcript.utteranceId}-${deliveryIndex}-${delivery.kind}`
     // Noted before it can play, so a stopped call's record says what the caller heard.
-    utterance?.noteSpoke(turnSpoke(`speech:${delivery.kind}`, delivery.text))
+    await utterance?.noteSpoke(turnSpoke(`speech:${delivery.kind}`, delivery.text))
     try {
       const spoken = await options.tts.synthesize({
         utteranceId: segmentUtteranceId,
@@ -232,7 +232,7 @@ async function runRecordedVoiceTurn(options: VoiceLoopbackTurnOptions, said: { n
 
   try {
     said.nothing = !turn.response.trim()
-    if (!said.nothing) utterance?.noteSpoke(turnSpoke("speech:text", turn.response))
+    if (!said.nothing) await utterance?.noteSpoke(turnSpoke("speech:text", turn.response))
     const spoken: VoiceTtsResult = await options.tts.synthesize({
       utteranceId: options.transcript.utteranceId,
       text: turn.response,

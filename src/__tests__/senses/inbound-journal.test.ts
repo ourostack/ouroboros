@@ -1,7 +1,8 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import * as atomicFile from "../../heart/atomic-file"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
 import { turnSpoke } from "../../senses/turn-attempts"
 
@@ -13,6 +14,7 @@ function agentRoot(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -176,5 +178,101 @@ describe("the shared inbound journal", () => {
     openInboundJournal(root, "test-sense", { now: () => now })
     expect(readInboundOutcome(root, "test-sense", "old")).toBeNull()
     expect(readInboundOutcome(root, "test-sense", "new")).not.toBeNull()
+  })
+
+  it("serializes concurrent async spoke notes on the same inbound and ignores missing inbounds", async () => {
+    const root = agentRoot()
+    const journal = openInboundJournal<{ text: string }>(root, "test-sense")
+    journal.record("message-1", { text: "hello" })
+    await journal.markSpokeAsync("missing")
+    const realWrite = atomicFile.writeJsonAtomic
+    const releaseFirst = Promise.withResolvers<void>()
+    let writes = 0
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementation(async (filePath, value) => {
+      writes += 1
+      if (writes === 1) await releaseFirst.promise
+      return realWrite(filePath, value)
+    })
+
+    const first = journal.markSpokeAsync("message-1", turnSpoke("speech:speak", "One."))
+    const second = journal.markSpokeAsync("message-1", turnSpoke("speech:settle", "Two."))
+    const third = journal.markSpokeAsync("message-1")
+    releaseFirst.resolve()
+    await Promise.all([first, second, third])
+
+    const entry = openInboundJournal(root, "test-sense").get("message-1")
+    expect(entry?.spoke).toBe(true)
+    expect(entry?.spokeRecords?.map((spoke) => spoke.kind)).toEqual(["speech:speak", "speech:settle"])
+  })
+
+  it("runs a queued async spoke note even after an earlier write failed", async () => {
+    const root = agentRoot()
+    const journal = openInboundJournal<{ text: string }>(root, "test-sense")
+    journal.record("message-1", { text: "hello" })
+    const realWrite = atomicFile.writeJsonAtomic
+    vi.spyOn(atomicFile, "writeJsonAtomic")
+      .mockRejectedValueOnce(new Error("transient EIO"))
+      .mockImplementationOnce((filePath, value) => realWrite(filePath, value))
+
+    const first = journal.markSpokeAsync("message-1", turnSpoke("speech:speak", "One."))
+    const second = journal.markSpokeAsync("message-1", turnSpoke("speech:settle", "Two."))
+    await expect(first).rejects.toThrow("transient EIO")
+    await second
+    expect(journal.get("message-1")?.spokeRecords?.map((spoke) => spoke.kind)).toEqual(["speech:settle"])
+  })
+
+  it("preserves a synchronous update that landed while an async spoke write was in flight", async () => {
+    const root = agentRoot()
+    const journal = openInboundJournal<{ text: string }>(root, "test-sense")
+    journal.record("message-1", { text: "hello" })
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let writes = 0
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementation(async (filePath, value) => {
+      writes += 1
+      if (writes === 1) {
+        started.resolve()
+        await release.promise
+      }
+      return realWrite(filePath, value)
+    })
+
+    const note = journal.markSpokeAsync("message-1", turnSpoke("speech:text", "Hello."))
+    await started.promise
+    journal.beginAttempt("message-1")
+    release.resolve()
+    await note
+
+    expect(openInboundJournal(root, "test-sense").get("message-1")).toMatchObject({
+      attempts: 1,
+      spoke: true,
+      spokeRecords: [expect.objectContaining({ kind: "speech:text" })],
+    })
+  })
+
+  it("does not leave a pending file behind when settle runs while an async spoke write is in flight", async () => {
+    const root = agentRoot()
+    const journal = openInboundJournal<{ text: string }>(root, "test-sense")
+    journal.record("message-1", { text: "hello" })
+    journal.beginAttempt("message-1")
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const first = journal.markSpokeAsync("message-1", turnSpoke("speech:speak", "One."))
+    const second = journal.markSpokeAsync("message-1", turnSpoke("speech:settle", "Two."))
+    await started.promise
+    expect(journal.settle("message-1", "answered")).toBe(true)
+    release.resolve()
+    await Promise.all([first, second])
+
+    expect(journal.outcome("message-1")).toMatchObject({ outcome: "answered", attempts: 1 })
+    expect(fs.readdirSync(path.join(root, "state", "senses", "test-sense", "pending-inbound"))).toEqual([])
   })
 })

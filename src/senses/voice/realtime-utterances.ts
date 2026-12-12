@@ -18,8 +18,11 @@ export interface RealtimeUtteranceLedger {
    * while a tool runs: those answer nobody.
    */
   replyStarted(responseId: string, answers: boolean): void
-  /** The reply's audio is about to reach the caller: noted once on what it answers, before it goes. */
-  speaking(responseId: string): void
+  /**
+   * The reply's audio is about to reach the caller: noted once on what it answers, before it goes. Returns a promise
+   * while that note is writing to disk, or undefined once it has landed or when the reply answers nobody.
+   */
+  speaking(responseId: string): Promise<void> | undefined
   /** Some of the reply's audio played to the caller, so what it answers is answered. */
   played(responseId: string): void
   /**
@@ -27,8 +30,8 @@ export interface RealtimeUtteranceLedger {
    * hands its utterances on to the next reply.
    */
   replyDone(responseId: string, madeAudio?: boolean): void
-  /** A tool is about to run. One that may message a person is noted on every utterance still waiting. */
-  toolSending(name: string, args: Record<string, unknown>): void
+  /** A tool is about to run. One that may message a person is noted on every utterance still waiting, before it runs. */
+  toolSending(name: string, args: Record<string, unknown>): Promise<void>
   /**
    * Audio sent for a reply was cleared before it played; `reason` says what took its place. The reply may still
    * stream more audio afterwards, which can play, so it fails only once it finished with nothing left to play.
@@ -58,8 +61,10 @@ export interface RealtimeUtteranceCall {
 
 interface Reply {
   utterances: VoiceUtteranceTurn[]
-  /** Its speech was noted on what it answers. */
+  /** Its speech was noted on what it answers (or its note is writing now). */
   spoke: boolean
+  /** Resolves once its speech note has landed on disk for every utterance it answers. */
+  speakingNote?: Promise<void>
   /** Some of its audio was sent and has neither played nor been cleared. */
   unheard: boolean
   /** OpenAI finished it. */
@@ -106,12 +111,16 @@ export function realtimeUtteranceLedger(call: RealtimeUtteranceCall): RealtimeUt
     },
     speaking(responseId) {
       const reply = replies.get(responseId)
-      if (!reply) return
+      if (!reply) return undefined
       reply.unheard = true
-      if (reply.spoke) return
+      if (reply.spoke) return reply.speakingNote
       reply.spoke = true
       const spoke = turnSpoke("speech:audio", null)
-      for (const utterance of reply.utterances) utterance.noteSpoke(spoke)
+      const note = Promise.all(reply.utterances.map((utterance) => utterance.noteSpoke(spoke))).then(() => {
+        reply.speakingNote = undefined
+      })
+      reply.speakingNote = note
+      return note
     },
     played(responseId) {
       const reply = replies.get(responseId)
@@ -131,11 +140,13 @@ export function realtimeUtteranceLedger(call: RealtimeUtteranceCall): RealtimeUt
       if (reply.cut) settleAll(reply.utterances, "failed", reply.cut)
       else waiting = [...reply.utterances, ...waiting]
     },
-    toolSending(name, args) {
+    async toolSending(name, args) {
       const spoke = turnSpokeForTool(name, textArgs(args))
       if (!spoke) return
-      for (const reply of replies.values()) for (const utterance of reply.utterances) utterance.noteSpoke(spoke)
-      for (const utterance of waiting) utterance.noteSpoke(spoke)
+      const writes: Array<Promise<void>> = []
+      for (const reply of replies.values()) for (const utterance of reply.utterances) writes.push(utterance.noteSpoke(spoke))
+      for (const utterance of waiting) writes.push(utterance.noteSpoke(spoke))
+      await Promise.all(writes)
     },
     hangingUp() {
       for (const reply of replies.values()) if (!reply.spoke) for (const utterance of reply.utterances) unansweredByChoice.add(utterance)

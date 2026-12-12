@@ -384,7 +384,7 @@ export interface ChannelCallbacks {
   /** Called just before a call reaches its handler (or, for speak and ponder, its engine-side effect). A call
    *  refused before then (bad arguments, a guard, no approval path) or a find_tools lookup gets onToolStart and
    *  onToolEnd but never this, so a sense can tell a turn that acted from one that only tried to. */
-  onToolDispatch?(name: string): void;
+  onToolDispatch?(name: string): void | Promise<void>;
   onToolEnd(name: string, summary: string, success: boolean): void;
   /** Called after each tool result is pushed to messages. Use for incremental session persistence. */
   onToolResult?(messages: OpenAI.ChatCompletionMessageParam[]): void;
@@ -2936,7 +2936,7 @@ async function runCountedTurn(
           let terminalSucceeded = false
           try {
             if (options?.execTool && !relationship) {
-              callbacks.onToolDispatch?.(soleTerminalCall.name)
+              await callbacks.onToolDispatch?.(soleTerminalCall.name)
               terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, trustedToolContext)
               terminalSucceeded = true
             } else {
@@ -3474,7 +3474,7 @@ async function runCountedTurn(
               });
               continue;
             }
-            callbacks.onToolDispatch?.("speak");
+            await callbacks.onToolDispatch?.("speak");
             callbacks.onTextChunk(speakMessage);
             let speakDeliveryError: Error | null = null;
             try {
@@ -3514,7 +3514,7 @@ async function runCountedTurn(
             const parsedArgs = normalizeLegacyPonderArgs(parsePonderPayload(tc.arguments));
             const argSummary = summarizeArgs(tc.name, parsedArgs as Record<string, string>, toolSelection);
             callbacks.onToolStart(tc.name, parsedArgs as Record<string, string>);
-            callbacks.onToolDispatch?.(tc.name);
+            await callbacks.onToolDispatch?.(tc.name);
             let toolResult: string;
             let success = false;
 
@@ -3698,7 +3698,7 @@ async function runCountedTurn(
             const executionToolContext = routineActionSelection && augmentedToolContext ? { ...augmentedToolContext, routineActionSelection } : augmentedToolContext
             if (options?.execTool && !relationship) {
               invoked = true
-              callbacks.onToolDispatch?.(tc.name)
+              await callbacks.onToolDispatch?.(tc.name)
               toolResult = await options.execTool(tc.name, args, withToolImageSink(trustedToolContext))
               success = true
             } else {
