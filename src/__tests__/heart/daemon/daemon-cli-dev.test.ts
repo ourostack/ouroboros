@@ -26,6 +26,19 @@ vi.mock("../../../heart/daemon/startup-tui", () => ({
   pollDaemonStartup: vi.fn(async () => ({ stable: [], degraded: [] })),
 }))
 
+function createDeterministicClock(startMs = Date.parse("2026-04-10T05:02:36.000Z")): {
+  now: () => number
+  sleep: ReturnType<typeof vi.fn>
+} {
+  let nowMs = startMs
+  return {
+    now: () => nowMs,
+    sleep: vi.fn(async (ms: number) => {
+      nowMs += ms
+    }),
+  }
+}
+
 function makeDeps(overrides: Partial<OuroCliDeps> = {}): OuroCliDeps {
   return {
     socketPath: "/tmp/ouro-test.sock",
@@ -35,6 +48,7 @@ function makeDeps(overrides: Partial<OuroCliDeps> = {}): OuroCliDeps {
     checkSocketAlive: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true),
     cleanupStaleSocket: vi.fn(),
     fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
+    ...createDeterministicClock(),
     ...overrides,
   }
 }
