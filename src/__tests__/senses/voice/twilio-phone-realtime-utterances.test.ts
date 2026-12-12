@@ -19,7 +19,7 @@ import {
   type TwilioPhoneBridgeOptions,
   type VoiceSessionSocket,
 } from "../../../senses/voice/twilio-phone"
-import { recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
+import { closeVoiceUtteranceBridge, openVoiceUtteranceBridge, recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
 
 const AUTH_TOKEN = "twilio-auth-token-for-tests"
 const BASE_URL = "https://voice.example.com"
@@ -573,5 +573,238 @@ describe("Realtime and SIP utterances a stopped process left", () => {
       outcome: "failed", detail: "the voice sense restarted after 1 send (speech:audio at 2026-11-23T10:00:00.000Z) went out; live audio is not replayed",
     })
     expect(voiceUtterances(outputDir).outcome("realtime-CAold-item-1")).toMatchObject({ outcome: "failed" })
+  })
+})
+
+/** A Realtime local audio room session, past its opening disclosure (or joined silently on consent). */
+async function localAudioCall(options: { disclosure?: "spoken" | "silent"; ownerAlone?: boolean } = {}) {
+  const disclosure = options.disclosure ?? "spoken"
+  const openai = await fakeOpenAI()
+  const { outputDir, agentRoot } = await outputFolder()
+  vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
+  const bridgeOptions = { ...baseOptions(outputDir, agentRoot, openai.url), conversationEngine: "openai-realtime" } as TwilioPhoneBridgeOptions
+  const socket = twilioSocket()
+  const bridge = openVoiceUtteranceBridge()
+  cleanups.push(() => closeVoiceUtteranceBridge(bridge))
+  const identity: VoiceCallIdentity = {
+    callSid: "local-audio-room1",
+    agentName: "slugger",
+    direction: "inbound",
+    from: "local-audio-room",
+    to: "local-audio:slugger",
+    engine: "openai-realtime",
+    friendId: "ari",
+    local: {
+      mode: "conversation",
+      ownerAlone: options.ownerAlone === true,
+      ownerName: "Ari",
+      participants: "Ari, Sam",
+      occasion: "design review",
+      disclosure,
+      ...(disclosure === "silent" ? { consentStatement: "Ari said everyone agreed to a silent join" } : {}),
+    },
+  }
+  const session = new TwilioOpenAIRealtimeMediaStreamSession(socket.socket, identity, bridgeOptions, { utteranceBridge: bridge })
+  session.attach()
+  cleanups.push(() => session.end())
+  session.handleRawMessage(JSON.stringify({ event: "start", start: { streamSid: "MZlocal-audio-room1", callSid: "local-audio-room1", customParameters: {} } }))
+  if (disclosure === "spoken") {
+    await vi.waitFor(() => expect(openai.creates()).toHaveLength(1), { timeout: 10_000 })
+    openai.send({ type: "response.created", response: { id: "disclosure-1" } })
+    openai.send({ type: "response.output_audio.delta", response_id: "disclosure-1", item_id: "item-disc", content_index: 0, delta: AUDIO })
+    openai.send({ type: "response.output_audio_transcript.done", response_id: "disclosure-1", item_id: "item-disc", transcript: "I'm slugger, Ari's AI assistant; I'm transcribing." })
+    openai.send({ type: "response.done", response: { id: "disclosure-1", status: "completed" } })
+    await vi.waitFor(() => expect(socket.marks().some((name) => name.startsWith("disclosure-"))).toBe(true))
+    for (const mark of socket.marks()) session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
+  } else {
+    await vi.waitFor(() => expect(openai.received.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
+  }
+  const journal = voiceUtterances(outputDir)
+  return {
+    openai, socket, session, outputDir, journal, bridge,
+    async roomSays(itemId: string, transcript = "Hey Slugger, what do you think?") {
+      const before = openai.creates().length
+      openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: itemId, transcript })
+      await vi.waitFor(() => expect(journal.get(`local-audio-local-audio-room1-${itemId}`)).not.toBeNull())
+      await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1), { timeout: 5_000 })
+    },
+    async replies(responseId: string) {
+      const marks = socket.marks().length
+      openai.send({ type: "response.created", response: { id: responseId } })
+      openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
+      await vi.waitFor(() => expect(socket.marks()).toHaveLength(marks + 1))
+      return socket.marks().at(-1)!
+    },
+  }
+}
+
+describe("Local audio room Realtime utterance outcomes", () => {
+  it("records local-audio transport, waits for async speech note before playback, and settles answered only after mark echo", async () => {
+    const call = await localAudioCall()
+    const id = "local-audio-local-audio-room1-item-1"
+    expect(call.journal.pending()).toEqual([])
+    await call.roomSays("item-1", "Hey Slugger, what time is it?")
+    expect(call.journal.get(id)).toMatchObject({
+      attempts: 1,
+      spoke: false,
+      payload: {
+        callSid: "local-audio-room1",
+        friendId: "ari",
+        sessionKey: "local-audio-local-audio-room1",
+        transport: "local-audio",
+        owner: { pid: process.pid, bridge: call.bridge },
+      },
+    })
+
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const sentMedia: string[] = []
+    call.socket.onSend.push((event) => {
+      if (event.event === "media") {
+        expect(call.journal.get(id)?.spoke).toBe(true)
+        sentMedia.push((event.media as { payload: string }).payload)
+      }
+    })
+    const delta1 = Buffer.alloc(160, 0x31).toString("base64")
+    const delta2 = Buffer.alloc(160, 0x32).toString("base64")
+    call.openai.send({ type: "response.created", response: { id: "resp-1" } })
+    call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-r1", content_index: 0, delta: delta1 })
+    call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-r1", content_index: 0, delta: delta2 })
+    await started.promise
+
+    // Speech note is still writing asynchronously: event loop runs and no audio has reached local playback yet.
+    let timerRan = false
+    await new Promise<void>((resolve) => setTimeout(() => { timerRan = true; resolve() }, 10))
+    expect(timerRan).toBe(true)
+    expect(sentMedia).toEqual([])
+
+    release.resolve()
+    await vi.waitFor(() => expect(sentMedia).toEqual([delta1, delta2]))
+    call.openai.send({ type: "response.done", response: { id: "resp-1", status: "completed" } })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(call.journal.outcome(id)).toBeNull()
+
+    call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: call.socket.marks().at(-1) } }))
+    expect(call.journal.outcome(id)).toMatchObject({ outcome: "answered", attempts: 1 })
+  })
+
+  it("settles intentional room silence as silent without leaking into later addressed turns", async () => {
+    const call = await localAudioCall({ disclosure: "silent" })
+    const silentId = "local-audio-local-audio-room1-item-chatter"
+    const addressedId = "local-audio-local-audio-room1-item-question"
+
+    await call.roomSays("item-chatter", "Sam, did you see the game last night?")
+    call.openai.send({ type: "response.created", response: { id: "resp-quiet" } })
+    call.openai.send({ type: "response.done", response: { id: "resp-quiet", status: "completed", output: [] } })
+    await vi.waitFor(() => expect(call.journal.outcome(silentId)).toMatchObject({
+      outcome: "silent", detail: "stayed silent in the local audio room", attempts: 1,
+    }))
+
+    await call.roomSays("item-question", "Slugger, can you chime in?")
+    const mark = await call.replies("resp-spoken")
+    call.openai.send({ type: "response.done", response: { id: "resp-spoken", status: "completed" } })
+    call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
+    expect(call.journal.outcome(addressedId)).toMatchObject({ outcome: "answered", attempts: 1 })
+    expect(call.journal.outcome(silentId)).toMatchObject({ outcome: "silent" })
+  })
+
+  it("hands a tool-calling response on to the follow-up reply", async () => {
+    const call = await localAudioCall({ disclosure: "silent" })
+    const toneId = "local-audio-local-audio-room1-item-tone"
+    await call.roomSays("item-tone", "Slugger, play a quick tone then tell me when done.")
+    call.openai.send({ type: "response.created", response: { id: "resp-tool" } })
+    call.openai.send({
+      type: "response.function_call_arguments.done", response_id: "resp-tool", call_id: "call-tone", name: "voice_play_audio",
+      arguments: JSON.stringify({ source: "tone", durationMs: 40, label: "beep" }),
+    })
+    call.openai.send({ type: "response.done", response: { id: "resp-tool", status: "completed", output: [{ type: "function_call" }] } })
+    await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(2), { timeout: 5_000 })
+    expect(call.journal.outcome(toneId)).toBeNull()
+    const mark = await call.replies("resp-after-tone")
+    call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
+    expect(call.journal.outcome(toneId)).toMatchObject({ outcome: "answered" })
+  })
+
+  it("settles voice_end_call without a spoken reply as silent", async () => {
+    const call = await localAudioCall({ disclosure: "silent" })
+    const byeId = "local-audio-local-audio-room1-item-bye"
+    vi.spyOn(tools, "rejectionWithoutApprover").mockResolvedValue(null)
+    vi.spyOn(tools, "execTool").mockImplementation(async (_name, _args, ctx) => {
+      ctx?.voiceCall?.requestEnd()
+      return "leaving"
+    })
+    await call.roomSays("item-bye", "Slugger, you can leave now.")
+    call.openai.send({ type: "response.created", response: { id: "resp-bye" } })
+    call.openai.send({ type: "response.function_call_arguments.done", response_id: "resp-bye", call_id: "call-end", name: "voice_end_call", arguments: "{}" })
+    call.openai.send({ type: "response.done", response: { id: "resp-bye", status: "completed", output: [{ type: "function_call" }] } })
+    await vi.waitFor(() => expect(tools.execTool).toHaveBeenCalled())
+    call.session.handleRawMessage(JSON.stringify({ event: "stop" }))
+    expect(call.journal.outcome(byeId)).toMatchObject({
+      outcome: "silent", detail: "the local audio session was ended without a spoken reply",
+    })
+  })
+
+  it("settles local-audio failures honestly on barge-in, response error, disconnect, and quiet leave with unplayed speech", async () => {
+    const call = await localAudioCall({ disclosure: "silent" })
+
+    // Barge-in before audio played fails with room-specific wording.
+    await call.roomSays("item-barge", "Slugger, explain this.")
+    await call.replies("resp-barge")
+    for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
+    call.openai.send({ type: "input_audio_buffer.speech_started" })
+    await vi.waitFor(() => expect(call.socket.sent.some((event) => event.event === "clear")).toBe(true))
+    call.openai.send({ type: "response.done", response: { id: "resp-barge", status: "cancelled" } })
+    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-barge")).toMatchObject({
+      outcome: "failed", detail: "someone in the room spoke before the reply was played",
+    }))
+
+    // Response failure without audio settles as failed (not silent).
+    await call.roomSays("item-err", "Slugger, try again.")
+    call.openai.send({ type: "response.created", response: { id: "resp-err" } })
+    call.openai.send({ type: "response.done", response: { id: "resp-err", status: "failed", output: [] } })
+    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-err")).toMatchObject({
+      outcome: "failed", detail: "the Realtime response failed before audio played",
+    }))
+
+    // Quiet leave settles unstarted utterances as silent and unplayed speech as failed.
+    await call.roomSays("item-unplayed", "Slugger, one more thing.")
+    await call.replies("resp-unplayed")
+    call.openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-waiting", transcript: "Actually never mind." })
+    await vi.waitFor(() => expect(call.journal.get("local-audio-local-audio-room1-item-waiting")).not.toBeNull())
+    call.session.leave("the local audio session left without a spoken reply")
+    expect(call.journal.outcome("local-audio-local-audio-room1-item-unplayed")).toMatchObject({
+      outcome: "failed", detail: "the local audio session ended before the reply was played",
+    })
+    expect(call.journal.outcome("local-audio-local-audio-room1-item-waiting")).toMatchObject({
+      outcome: "silent", detail: "the local audio session left without a spoken reply",
+    })
+
+    // Disconnect before reply settles as failed.
+    const disconnected = await localAudioCall({ disclosure: "silent" })
+    await disconnected.roomSays("item-drop", "Slugger?")
+    disconnected.openai.sockets[0]!.close()
+    await vi.waitFor(() => expect(disconnected.journal.outcome("local-audio-local-audio-room1-item-drop")).toMatchObject({
+      outcome: "failed", detail: "the local audio session ended before this was answered",
+    }))
+  })
+
+  it("handles leave() cleanly even before a session has started", async () => {
+    const { outputDir, agentRoot } = await outputFolder()
+    const socket = twilioSocket()
+    const identity: VoiceCallIdentity = {
+      callSid: "local-audio-prestart", agentName: "slugger", direction: "inbound",
+      from: "local-audio-room", to: "local-audio:slugger", engine: "openai-realtime",
+      local: { mode: "conversation", ownerAlone: false, disclosure: "silent", consentStatement: "everyone agreed" },
+    }
+    const session = new TwilioOpenAIRealtimeMediaStreamSession(socket.socket, identity, baseOptions(outputDir, agentRoot, "ws://127.0.0.1:9"))
+    expect(() => session.leave("the local audio session left without a spoken reply")).not.toThrow()
+    expect(socket.socket.isOpen()).toBe(false)
   })
 })

@@ -25,6 +25,7 @@ import {
 } from "./local-audio-transport"
 import { resolveLocalAudioRealtimeOptions } from "./twilio-phone-runtime"
 import type { OpenAIRealtimeTwilioOptions, TwilioPhoneBridgeOptions } from "./twilio-phone"
+import { failLeftoverVoiceUtterances } from "./utterances"
 
 export { parseNotifySession }
 type NotifyTarget = NonNullable<LocalAudioJoinRequest["notify"]>
@@ -110,10 +111,13 @@ export async function runLocalAudioJoin(request: LocalAudioJoinRequest, deps: Lo
     stopRequested = true
     if (transport) void transport.leave("left")
   })
+  let ownsDir = false
   try {
     // A server from before the lock existed, or one that answers without owning the lock.
     const legacy = await sendLocalAudioControl(paths, "status", 2_000)
     if (legacy.ok) refuse((legacy.status as { callSid: string }).callSid)
+    ownsDir = true
+    failLeftoverVoiceUtterances(paths.dir, "start", undefined, { transport: "local-audio" })
     writeJoinStatus(paths, { state: "starting" })
     try {
       const openaiRealtime = await deps.resolveRealtime(request.agentName)
@@ -147,6 +151,7 @@ export async function runLocalAudioJoin(request: LocalAudioJoinRequest, deps: Lo
     if (request.notify) await deps.notifyOwner(request.agentName, request.notify, endedNotice(summary))
     return summary
   } finally {
+    if (ownsDir) failLeftoverVoiceUtterances(paths.dir, "shutdown", undefined, { transport: "local-audio" })
     stopListening()
     lock.release()
   }

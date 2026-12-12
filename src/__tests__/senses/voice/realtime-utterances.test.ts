@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nerves from "../../../nerves/runtime"
-import { isAudioPart, realtimeUtteranceLedger, responseMadeAudio } from "../../../senses/voice/realtime-utterances"
+import { isAudioPart, realtimeUtteranceLedger, responseMadeAudio, responseMadeToolCall, responseStatus } from "../../../senses/voice/realtime-utterances"
 import { voiceUtterances } from "../../../senses/voice/utterances"
 
 const dirs: string[] = []
@@ -12,7 +12,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
 
-function ledger(engine: "openai-realtime" | "openai-sip" = "openai-realtime") {
+function ledger(engine: "openai-realtime" | "openai-sip" | "local-audio" = "openai-realtime") {
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "voice-realtime-utterances-"))
   dirs.push(outputDir)
   const calls = realtimeUtteranceLedger({ outputDir, engine, callSid: "CA/one", friendId: "ari", sessionKey: "twilio-phone-ari" })
@@ -228,10 +228,86 @@ describe("realtime utterance ledger", () => {
     calls.played("resp-1")
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "failed" })
   })
+
+  it("records local audio utterances with local-audio transport, room silence as silent, and non-completed replies as failed", async () => {
+    const { calls, outcome, pending } = ledger("local-audio")
+    calls.heard("")
+    expect(pending("local-audio-CA-one-room-1")).toMatchObject({
+      attempts: 1, spoke: false, payload: { callSid: "CA/one", friendId: "ari", sessionKey: "twilio-phone-ari", transport: "local-audio" },
+    })
+    // A completed reply with no audio and no tool call is intentional room silence and does not carry over.
+    calls.replyStarted("resp-silent", true)
+    calls.replyDone("resp-silent", { calledTool: false, status: "completed" })
+    expect(outcome("local-audio-CA-one-room-1")).toMatchObject({ outcome: "silent", detail: "stayed silent in the local audio room" })
+
+    // A tool-calling reply hands its utterance on to the follow-up reply, which answers once played.
+    calls.heard("item-tool")
+    calls.replyStarted("resp-tool", true)
+    calls.replyDone("resp-tool", { calledTool: true, status: "completed" })
+    expect(outcome("local-audio-CA-one-item-tool")).toBeNull()
+    calls.replyStarted("resp-followup", true)
+    await calls.speaking("resp-followup")
+    calls.replyDone("resp-followup", { calledTool: false, status: "completed" })
+    expect(outcome("local-audio-CA-one-item-tool")).toBeNull()
+    calls.played("resp-followup")
+    expect(outcome("local-audio-CA-one-item-tool")).toMatchObject({ outcome: "answered", attempts: 1 })
+
+    // Non-completed no-audio replies fail honestly instead of being treated as intentional silence.
+    calls.heard("item-failed")
+    calls.replyStarted("resp-failed", true)
+    calls.replyDone("resp-failed", { calledTool: false, status: "failed" })
+    expect(outcome("local-audio-CA-one-item-failed")).toMatchObject({
+      outcome: "failed", detail: "the Realtime response failed before audio played",
+    })
+
+    calls.heard("item-cancelled")
+    calls.replyStarted("resp-cancelled", true)
+    calls.replyDone("resp-cancelled", { calledTool: false, status: "cancelled" })
+    expect(outcome("local-audio-CA-one-item-cancelled")).toMatchObject({
+      outcome: "failed", detail: "the Realtime response was cancelled before audio played",
+    })
+
+    calls.heard("item-incomplete")
+    calls.replyStarted("resp-incomplete", true)
+    calls.replyDone("resp-incomplete", { calledTool: false, status: "incomplete" })
+    expect(outcome("local-audio-CA-one-item-incomplete")).toMatchObject({
+      outcome: "failed", detail: "the Realtime response ended incomplete before audio played",
+    })
+  })
+
+  it("distinguishes quiet local-audio leave and disconnect, and emits local-audio unanswered events", async () => {
+    vi.spyOn(nerves, "emitNervesEvent")
+    const split = ledger("local-audio")
+    split.calls.heard("item-1")
+    split.calls.replyStarted("resp-1", true)
+    await split.calls.speaking("resp-1")
+    split.calls.heard("item-2")
+    split.calls.hangingUp("the local audio session left without a spoken reply")
+    split.calls.ended()
+    expect(split.outcome("local-audio-CA-one-item-1")).toMatchObject({
+      outcome: "failed", detail: "the local audio session ended before the reply was played",
+    })
+    expect(split.outcome("local-audio-CA-one-item-2")).toMatchObject({
+      outcome: "silent", detail: "the local audio session left without a spoken reply",
+    })
+    expect(unanswered().at(-1)).toEqual({ engine: "local-audio", callSid: "CA-one", failed: 1, silent: 1 })
+
+    const defaultHangup = ledger("local-audio")
+    defaultHangup.calls.heard("item-1")
+    defaultHangup.calls.hangingUp()
+    defaultHangup.calls.heard("item-2")
+    defaultHangup.calls.ended()
+    expect(defaultHangup.outcome("local-audio-CA-one-item-1")).toMatchObject({
+      outcome: "silent", detail: "the local audio session was ended without a spoken reply",
+    })
+    expect(defaultHangup.outcome("local-audio-CA-one-item-2")).toMatchObject({
+      outcome: "failed", detail: "the local audio session ended before this was answered",
+    })
+  })
 })
 
-describe("responseMadeAudio", () => {
-  it("finds audio in a finished response's output", () => {
+describe("responseMadeAudio, responseMadeToolCall, and responseStatus", () => {
+  it("finds audio, tool calls, and status in a finished response's output", () => {
     expect(responseMadeAudio({ response: { output: [{ type: "message", content: [{ type: "output_audio" }] }] } })).toBe(true)
     expect(responseMadeAudio({ response: { output: [{ type: "message", content: [{ type: "audio" }] }] } })).toBe(true)
     expect(responseMadeAudio({ response: { output: [{ type: "function_call" }, { type: "message", content: [{ type: "output_text" }] }] } })).toBe(false)
@@ -242,5 +318,16 @@ describe("responseMadeAudio", () => {
     expect(isAudioPart({ type: "output_audio" })).toBe(true)
     expect(isAudioPart({ type: "output_text" })).toBe(false)
     expect(isAudioPart(undefined)).toBe(false)
+
+    expect(responseMadeToolCall({ response: { output: [{ type: "function_call" }] } })).toBe(true)
+    expect(responseMadeToolCall({ response: { output: [null, "x", { type: "message" }] } })).toBe(false)
+    expect(responseMadeToolCall({ response: { output: "x" } })).toBe(false)
+    expect(responseMadeToolCall({})).toBe(false)
+
+    expect(responseStatus({ response: { status: "completed" } })).toBe("completed")
+    expect(responseStatus({ response: { status: "  failed  " } })).toBe("failed")
+    expect(responseStatus({ response: { status: "   " } })).toBeUndefined()
+    expect(responseStatus({ response: { status: 42 } })).toBeUndefined()
+    expect(responseStatus({})).toBeUndefined()
   })
 })

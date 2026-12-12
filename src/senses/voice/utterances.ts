@@ -16,10 +16,10 @@ export interface VoiceUtterancePayload {
   friendId: string
   sessionKey: string
   /**
-   * How the audio arrived: a Media Stream utterance or a Twilio recording webhook on the cascade path, or a caller
-   * turn the OpenAI Realtime or SIP engine heard.
+   * How the audio arrived: a Media Stream utterance or a Twilio recording webhook on the cascade path, a caller turn
+   * the OpenAI Realtime or SIP engine heard, or a room utterance in a local audio session.
    */
-  transport: "media-stream" | "recording" | "openai-realtime" | "openai-sip"
+  transport: "media-stream" | "recording" | "openai-realtime" | "openai-sip" | "local-audio"
   /** Who made the record. Records an older build wrote have none. */
   owner?: VoiceUtteranceOwner
 }
@@ -176,13 +176,24 @@ function settleQuietly(journal: InboundJournal<VoiceUtterancePayload>, id: strin
   }
 }
 
+export interface FailLeftoverVoiceUtterancesOptions {
+  /** Only sweep leftover records from this transport, leaving other transports' records alone. */
+  transport?: VoiceUtterancePayload["transport"]
+}
+
 /**
  * Record every utterance a stopped call left as failed, and return how many were recorded. Runs once a bridge is
  * listening and when it shuts down, as `bridge`: it records its own and those whose bridge closed or whose process
- * stopped, and leaves those of a bridge still open, here or in another live process, to the next sweep. Never throws:
- * one it cannot record stays pending for the next sweep.
+ * stopped, and leaves those of a bridge still open, here or in another live process, to the next sweep. Pass
+ * `options.transport` to scope the sweep to one transport (for example `"local-audio"`). Never throws: one it cannot
+ * record stays pending for the next sweep.
  */
-export function failLeftoverVoiceUtterances(outputDir: string, when: "start" | "shutdown", bridge?: string): number {
+export function failLeftoverVoiceUtterances(
+  outputDir: string,
+  when: "start" | "shutdown",
+  bridge?: string,
+  options?: FailLeftoverVoiceUtterancesOptions,
+): number {
   let journal: InboundJournal<VoiceUtterancePayload>
   let leftover: Array<PendingInbound<VoiceUtterancePayload>>
   try {
@@ -192,10 +203,13 @@ export function failLeftoverVoiceUtterances(outputDir: string, when: "start" | "
     recordFailed(outputDir, error)
     return 0
   }
-  const stopped = when === "start" ? "the voice sense restarted" : "the voice sense shut down"
+  const transport = options?.transport
   let failed = 0
   for (const entry of leftover) {
+    if (transport && entry.payload.transport !== transport) continue
     if (!ownerStopped(entry.payload.owner, bridge)) continue
+    const subject = entry.payload.transport === "local-audio" ? "the local audio session" : "the voice sense"
+    const stopped = when === "start" ? `${subject} restarted` : `${subject} shut down`
     const heard = entry.spoke ? `after ${describeTurnSpokes(entry.spokeRecords)} went out` : "before this was answered"
     if (settleQuietly(journal, entry.id, "failed", `${stopped} ${heard}; live audio is not replayed`)) failed += 1
   }
@@ -205,7 +219,7 @@ export function failLeftoverVoiceUtterances(outputDir: string, when: "start" | "
       component: "senses",
       event: "senses.voice_utterances_left_failed",
       message: "recorded voice utterances a stopped call left as failed; live audio is not replayed",
-      meta: { when, failed },
+      meta: { when, failed, ...(transport ? { transport } : {}) },
     })
   }
   return failed

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -29,6 +30,7 @@ import {
   type LocalAudioJoinDeps,
 } from "../../../senses/voice/local-audio-join"
 import type { LocalAudioDeviceTransport, LocalAudioJoinRequest } from "../../../senses/voice/local-audio-transport"
+import { closeVoiceUtteranceBridge, openVoiceUtteranceBridge, recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
 
 let root: string
 let agentRoot: string
@@ -634,5 +636,68 @@ describe("remaining branches", () => {
     expect(typeof defaultLocalAudioJoinDeps().agentRoot("slugger")).toBe("string")
     h.transport.finish()
     await joined
+  })
+})
+
+describe("local-audio startup and exit utterance sweeps", () => {
+  it("sweeps crashed local-audio leftovers on start and loose leftovers on exit while leaving live sessions and phone utterances alone", async () => {
+    const paths = localAudioPaths(agentRoot)
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid!
+    const journal = voiceUtterances(paths.dir)
+    const liveLocal = openVoiceUtteranceBridge()
+    const livePhone = openVoiceUtteranceBridge()
+    try {
+      journal.record("local-audio-crashed-join", {
+        callSid: "local-audio-old", friendId: "local-audio-room", sessionKey: "local-audio-old", transport: "local-audio",
+        owner: { pid: stoppedPid, bridge: "crashed" },
+      })
+      recordVoiceUtterance(paths.dir, "local-audio-live-other", {
+        callSid: "local-audio-other", friendId: "local-audio-room", sessionKey: "local-audio-other", transport: "local-audio",
+      }, liveLocal)
+      recordVoiceUtterance(paths.dir, "realtime-phone-keep", {
+        callSid: "CAphone", friendId: "ari", sessionKey: "twilio-phone-ari", transport: "openai-realtime",
+      }, livePhone)
+
+      const h = makeDeps()
+      const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
+      await vi.waitFor(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
+      expect(journal.outcome("local-audio-crashed-join")).toMatchObject({
+        outcome: "failed", detail: "the local audio session restarted before this was answered; live audio is not replayed",
+      })
+      expect(journal.get("local-audio-live-other")).not.toBeNull()
+      expect(journal.get("realtime-phone-keep")).not.toBeNull()
+
+      // A loose local-audio record left without a bridge is swept when the join exits.
+      recordVoiceUtterance(paths.dir, "local-audio-loose-exit", {
+        callSid: "local-audio-abc", friendId: "local-audio-room", sessionKey: "local-audio-abc", transport: "local-audio",
+      })
+      h.transport.finish("left")
+      await joined
+      expect(journal.outcome("local-audio-loose-exit")).toMatchObject({
+        outcome: "failed", detail: "the local audio session shut down before this was answered; live audio is not replayed",
+      })
+      expect(journal.get("local-audio-live-other")).not.toBeNull()
+      expect(journal.get("realtime-phone-keep")).not.toBeNull()
+    } finally {
+      closeVoiceUtteranceBridge(liveLocal)
+      closeVoiceUtteranceBridge(livePhone)
+    }
+  })
+
+  it("never sweeps utterances when a second join is refused by a running session", async () => {
+    const paths = localAudioPaths(agentRoot)
+    const journal = voiceUtterances(paths.dir)
+    const server = new LocalAudioControlServer(paths, { status: () => ({ state: "joined", callSid: "local-audio-live" }) as never, leave: async () => undefined })
+    await server.start()
+    try {
+      recordVoiceUtterance(paths.dir, "local-audio-running-loose", {
+        callSid: "local-audio-live", friendId: "local-audio-room", sessionKey: "local-audio-live", transport: "local-audio",
+      })
+      await expect(runLocalAudioJoin(request, makeDeps().deps)).rejects.toThrow(/already running/)
+      expect(journal.get("local-audio-running-loose")).not.toBeNull()
+      expect(journal.outcome("local-audio-running-loose")).toBeNull()
+    } finally {
+      await server.close()
+    }
   })
 })
