@@ -118,7 +118,8 @@ const exampleCli = defineCli({
           summary: `Posted to "${r.title}". Everyone in it can see it.`,
           postcondition: { checked: true, holds: seen, how: "read the room's last message back" },
           receipt: { id: `m${r.messages.length}`, at: clock().toISOString(), by: "agent", why: String(input["why"]) },
-          next: [nextStep(`notes watch ${ref}`, "wait for a reply")],
+          // From the cursor just after this message, so a reply that lands before the agent starts waiting is still new.
+          next: [nextStep(`notes watch ${ref} --cursor ${r.messages.length} --timeout 2m`, "wait for a reply")],
         });
       },
     }),

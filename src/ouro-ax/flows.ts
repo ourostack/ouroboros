@@ -1,4 +1,4 @@
-export { at, checkCall, defineFlow, defineSuite, inProcess, listedCommands, main, matches, report, runFlows, runSuite, spawned, unlisted };
+export { at, checkCall, defineFlow, defineSuite, inProcess, listedCommands, main, matches, nextWaitFinding, report, runFlows, runSuite, spawned, unlisted };
 export type { Driver, Expect, Finding, Flow, FlowReport, FlowSuite, Harness, HarnessStep, Match, Mock, Ran, RequestStep, Rubric, RunStep, Step, StderrRule };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -338,6 +338,41 @@ function unlisted(flow: Flow, listed: ReadonlySet<string>): string[] {
   return [...words].filter((w) => !listed.has(w));
 }
 
+/**
+ * The check every action a flow runs gets when the tool has a wait (`watch` or `wait`): an outcome other people see,
+ * done or queued, names that wait in `next` on the action's target and from a `--cursor`, so an answer that lands
+ * before the agent starts waiting is still new to it. Null when the call printed no such outcome.
+ *
+ * @claim "Null when the call printed no such outcome" registry/ouro/ax/flows.test.mts verify:testExists(registry/ouro/ax/flows.test.mts::an action other people see names the tool's wait on its target, from a cursor, or it is a finding with the fix)
+ * @claim "names that wait in `next` on the action's target and from a `--cursor`" registry/ouro/ax/flows.test.mts verify:testExists(registry/ouro/ax/flows.test.mts::an action other people see names the tool's wait on its target, from a cursor, or it is a finding with the fix)
+ * @claim "an answer that lands before the agent starts waiting is still new to it" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::the wait a post names hears a reply that lands before the agent starts waiting)
+ */
+function nextWaitFinding(flow: Pick<Flow, "id" | "surface">, step: Pick<StepBase, "id" | "known">, ran: Ran, options: { tool: string; wait: string }): Finding | null {
+  const j = parsed(ran.out);
+  const o = j.ok && isObject(j.value) ? j.value : null;
+  const target = o && isObject(o["target"]) ? o["target"]["id"] : undefined;
+  if (!o || o["ax"] !== "outcome/1" || o["effect"] !== "others" || (o["state"] !== "done" && o["state"] !== "queued") || typeof target !== "string") return null;
+  const commands = (Array.isArray(o["next"]) ? o["next"] : []).filter(isObject).map((n) => String(n["command"] ?? ""));
+  const pass = commands.some((c) => {
+    const w = c.trim().split(/\s+/);
+    const cursor = w.indexOf("--cursor");
+    return w[0] === options.tool && w[1] === options.wait && w[2] === target && cursor !== -1 && /^[^-]/.test(w[cursor + 1] ?? "");
+  });
+  return {
+    flow: flow.id,
+    step: step.id,
+    surface: flow.surface,
+    cell: null,
+    check: "next-wait-from-cursor",
+    pass,
+    ms: 0,
+    rubric: "predictable",
+    selector: "next[].command",
+    ...(pass ? {} : { evidence: commands.length ? `next: ${clip(commands.join("; "))}` : "next names nothing", fix: `name the wait in next: ${options.tool} ${options.wait} ${target} --cursor <the cursor just after this action>` }),
+    ...(step.known ? { known: step.known } : {}),
+  };
+}
+
 const fill = (s: string, vars: Readonly<Record<string, string>>) => s.replace(/\{(\w+)\}/g, (all, k: string) => vars[k] ?? all);
 
 async function post(url: string, body: unknown): Promise<Response> {
@@ -354,6 +389,7 @@ async function runFlows(suite: FlowSuite, mock: Mock, options: { dir: string; sl
   const findings: Finding[] = [];
   const env = (flow: Flow) => ({ ...mock.env, ...flow.env });
   const listed = listedCommands(await suite.cli(["help", "--json"], { ...mock.env }), await suite.cli(["--help"], { ...mock.env }));
+  const wait = ["watch", "wait"].find((w) => listed.has(w));
   const stateOf = async (flow: Flow) => {
     const r = await suite.cli(suite.state!, env(flow));
     const j = parsed(r.out);
@@ -384,6 +420,8 @@ async function runFlows(suite: FlowSuite, mock: Mock, options: { dir: string; sl
         ran = { code: r.status, out: await r.text(), err: "", ms: Math.round(performance.now() - started) };
       }
       findings.push(...checkCall(flow, step, ran, { tool: suite.tool, slack: options.slack ?? 1, ...("run" in step ? { argv: step.run } : {}), ...(suite.brandNames ? { brandNames: suite.brandNames } : {}) }));
+      const named = "run" in step && wait ? nextWaitFinding(flow, step, ran, { tool: suite.tool, wait }) : null;
+      if (named) findings.push({ ...knownOf(named.check), ...named });
       const j = parsed(ran.out);
       for (const [name, p] of Object.entries(step.save ?? {})) {
         const v = j.ok ? at(j.value, p).values[0] : undefined;
