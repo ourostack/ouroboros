@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import {
   buildEncryptedStoredMailMessage,
+  decryptMailJson,
   decryptMailPayload,
   readDecryptedMailMessage,
   type DecryptedMailMessage,
@@ -16,11 +17,44 @@ import {
   type PrivateMailEnvelope,
   type ResolvedMailAddress,
   type MailScreenerCandidate,
+  type MailScreenerCandidateStatus,
   type StoredMailMessage,
   type StoredMailMessageEncrypted,
 } from "./core"
 import type { MailAccessLogEntry, MailAccessLogListing, MailListFilters, MailMessageIndexRecord, MailroomStore, MailScreenerCandidateFilters } from "./file-store"
+import {
+  ALL_MAIL_PLACEMENTS,
+  buildDecisionTransactionRecord,
+  buildIngestTransactionRecord,
+  buildPlacementTransactionRecord,
+  decisionIntentMatches,
+  isEncryptedPayload,
+  parseMailIngestTransaction,
+  parseMailMutationTransaction,
+  parseMailPlacementRecord,
+  validateStoredEncryptedMessage,
+  verifyCommittedRawPayloadMatch,
+  verifyDecryptedRawMatchesCommitted,
+  type ApplyMailDecisionTransactionInput,
+  type MailIngestTransactionRecord,
+  type MailMessageRecoveryOptions,
+  type MailMessageRecoveryResult,
+  type MailMutationTransactionRecord,
+  type MailPlacementRecord,
+  type PendingTransactionsRecoveryResult,
+} from "./ingest-recovery"
+import { mailDecisionCandidateStatus, mailDecisionPlacement } from "./policy"
 import { syncMailSearchCacheMetadata, upsertMailSearchCacheDocument, type MailSearchCacheOptions } from "./search-cache"
+
+export type {
+  ApplyMailDecisionTransactionInput,
+  MailIngestTransactionRecord,
+  MailMessageRecoveryOptions,
+  MailMessageRecoveryResult,
+  MailMutationTransactionRecord,
+  MailPlacementRecord,
+  PendingTransactionsRecoveryResult,
+}
 
 const MESSAGE_INDEX_PREFIX = "message-index"
 const MESSAGE_INDEX_SORT_MAX_MS = 9_999_999_999_999
@@ -40,6 +74,9 @@ const MESSAGE_LIST_SCAN_CONCURRENCY = 32
 // An encrypted raw object is uploaded before its message commits, so a young unreferenced object may be in flight.
 const DEFAULT_ORPHAN_RAW_MIN_AGE_MS = 24 * 60 * 60 * 1000
 const ENCRYPTED_RAW_OBJECT_PATTERN = /^raw\/([^/]+)\.[a-f0-9]{64}\.json$/
+const TRANSACTION_BLOB_PATTERN = /^transactions\/([^/]+)\.(?:ingest|mutation)\.json$/
+const MAX_PLACEMENT_CAS_ATTEMPTS = 5
+const MAX_CONVERGENCE_PASSES = 4
 
 export interface EncryptedRawSweepResult {
   scanned: number
@@ -84,13 +121,14 @@ interface DownloadBlobClientLike {
   name?: string
   exists(): Promise<boolean>
   downloadToBuffer(offset?: number, count?: number, options?: { abortSignal?: AbortSignal }): Promise<Buffer>
+  getProperties?: (options?: { abortSignal?: AbortSignal }) => Promise<{ etag?: string; contentLength?: number }>
 }
 
 interface UploadBlobClientLike {
   name?: string
   uploadData(data: Buffer, options?: {
     abortSignal?: AbortSignal
-    conditions?: { ifNoneMatch?: string }
+    conditions?: { ifNoneMatch?: string; ifMatch?: string }
   }): Promise<unknown>
 }
 
@@ -176,59 +214,12 @@ function isBlobNotFoundError(error: unknown): boolean {
     message.includes("missing blob")
 }
 
-function messageDestinationMatches(message: StoredMailMessage, resolved: ResolvedMailAddress): boolean {
-  return message.agentId === resolved.agentId &&
-    message.mailboxId === resolved.mailboxId &&
-    message.recipient.toLowerCase() === resolved.address.toLowerCase()
+function isPreconditionFailedError(error: unknown): boolean {
+  return (error as { statusCode?: unknown } | null)?.statusCode === 412
 }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0
-}
-
-function isEncryptedPayload(value: unknown): value is EncryptedPayload {
-  if (typeof value !== "object" || value === null) return false
-  const payload = value as Partial<EncryptedPayload>
-  return payload.algorithm === "RSA-OAEP-SHA256+A256GCM" &&
-    isNonEmptyString(payload.keyId) &&
-    isNonEmptyString(payload.wrappedKey) &&
-    isNonEmptyString(payload.iv) &&
-    isNonEmptyString(payload.authTag) &&
-    isNonEmptyString(payload.ciphertext)
-}
-
-function validateCommittedEncryptedMessage(
-  value: unknown,
-  expectedId: string,
-  resolved: ResolvedMailAddress,
-  label: "committed message" | "committed winner",
-): StoredMailMessageEncrypted {
-  if (typeof value !== "object" || value === null) {
-    throw new Error(`${label} ${expectedId} is invalid: expected an object`)
-  }
-  const message = value as Partial<StoredMailMessageEncrypted>
-  if (message.schemaVersion !== 1 || message.id !== expectedId) {
-    throw new Error(`${label} ${expectedId} is invalid: message identity does not match its committed path`)
-  }
-  if (!isNonEmptyString(message.agentId) || !isNonEmptyString(message.mailboxId) || !isNonEmptyString(message.recipient)) {
-    throw new Error(`${label} ${expectedId} is invalid: resolved destination metadata is incomplete`)
-  }
-  if (!messageDestinationMatches(message as StoredMailMessage, resolved)) {
-    throw new Error(`${label} ${expectedId} belongs to a different resolved destination`)
-  }
-  if (message.bodyForm !== "encrypted" || !isEncryptedPayload(message.privateEnvelope) || "private" in message) {
-    throw new Error(`${label} ${expectedId} is invalid: committed body is not a coherent encrypted payload`)
-  }
-  const rawPrefix = `raw/${expectedId}.`
-  const rawFingerprint = isNonEmptyString(message.rawObject) && message.rawObject.startsWith(rawPrefix) && message.rawObject.endsWith(".json")
-    ? message.rawObject.slice(rawPrefix.length, -".json".length)
-    : ""
-  if (!/^[a-f0-9]{64}$/.test(rawFingerprint) ||
-    !isNonEmptyString(message.rawSha256) || !/^[a-f0-9]{64}$/.test(message.rawSha256) ||
-    typeof message.rawSize !== "number" || !Number.isSafeInteger(message.rawSize) || message.rawSize < 0) {
-    throw new Error(`${label} ${expectedId} is invalid: encrypted raw metadata is incoherent`)
-  }
-  return message as StoredMailMessageEncrypted
 }
 
 async function downloadJson<T>(blob: DownloadBlobClientLike, timeoutMs: number): Promise<T | null> {
@@ -246,6 +237,25 @@ async function downloadJson<T>(blob: DownloadBlobClientLike, timeoutMs: number):
     }
   }
   throw normalizeBlobOperationError("download", blob, timeoutMs, lastError)
+}
+
+async function downloadJsonWithEtag<T>(
+  blob: DownloadBlobClientLike,
+  timeoutMs: number,
+): Promise<{ value: T | null; etag?: string }> {
+  if (typeof blob.getProperties !== "function") {
+    return { value: await downloadJson<T>(blob, timeoutMs) }
+  }
+  let etag: string | undefined
+  try {
+    const properties = await withBlobOperationTimeout(timeoutMs, (abortSignal) => blob.getProperties!({ abortSignal }))
+    etag = properties.etag
+  } catch (error) {
+    if (isBlobNotFoundError(error)) return { value: null }
+    throw normalizeBlobOperationError("download", blob, timeoutMs, error)
+  }
+  const value = await downloadJson<T>(blob, timeoutMs)
+  return { value, etag }
 }
 
 async function downloadIndexedJson<T>(blob: DownloadBlobClientLike, timeoutMs: number): Promise<T | null> {
@@ -429,6 +439,18 @@ export class AzureBlobMailroomStore implements MailroomStore {
 
   private candidateBlob(id: string) {
     return this.container.getBlockBlobClient(`candidates/${id}.json`)
+  }
+
+  private placementBlob(id: string) {
+    return this.container.getBlockBlobClient(`placements/${id}.json`)
+  }
+
+  private ingestTransactionBlob(id: string) {
+    return this.container.getBlockBlobClient(`transactions/${id}.ingest.json`)
+  }
+
+  private mutationTransactionBlob(id: string) {
+    return this.container.getBlockBlobClient(`transactions/${id}.mutation.json`)
   }
 
   private rawBlob(objectName: string) {
@@ -659,6 +681,13 @@ export class AzureBlobMailroomStore implements MailroomStore {
         referenced.add(message.rawObject)
       })
 
+      const txNames: string[] = []
+      for await (const item of this.container.listBlobsFlat({ prefix: "transactions/" })) txNames.push(item.name)
+      await mapWithConcurrency(txNames, this.messageFetchConcurrency, async (name) => {
+        const tx = await downloadJson<{ rawObject?: unknown }>(this.container.getBlockBlobClient(name), this.blobOperationTimeoutMs)
+        if (isNonEmptyString(tx?.rawObject)) referenced.add(tx.rawObject)
+      })
+
       const candidates: Array<{ name: string; messageId: string; ageMs: number | null }> = []
       let scanned = 0
       for await (const item of this.container.listBlobsFlat({ prefix: "raw/" })) {
@@ -677,9 +706,11 @@ export class AzureBlobMailroomStore implements MailroomStore {
           skippedYoung += 1
           continue
         }
-        // Re-read the owner at delete time: a commit may have landed since the scan.
+        // Re-read the owner and any in-flight ingest transaction at delete time: a commit may have landed since the scan.
         const owner = await downloadJson<{ rawObject?: unknown }>(this.messageBlob(candidate.messageId), this.blobOperationTimeoutMs)
         if (owner?.rawObject === candidate.name) continue
+        const ingestTx = await downloadJson<{ rawObject?: unknown }>(this.ingestTransactionBlob(candidate.messageId), this.blobOperationTimeoutMs)
+        if (ingestTx?.rawObject === candidate.name) continue
         if (!dryRun) await this.rawBlob(candidate.name).deleteIfExists()
         deleted += 1
       }
@@ -711,6 +742,324 @@ export class AzureBlobMailroomStore implements MailroomStore {
     }
   }
 
+  private async readIngestTransaction(messageId: string): Promise<MailIngestTransactionRecord | null> {
+    const raw = await downloadJson<unknown>(this.ingestTransactionBlob(messageId), this.blobOperationTimeoutMs)
+    return parseMailIngestTransaction(raw, messageId)
+  }
+
+  private async readMutationTransaction(messageId: string): Promise<MailMutationTransactionRecord | null> {
+    const raw = await downloadJson<unknown>(this.mutationTransactionBlob(messageId), this.blobOperationTimeoutMs)
+    return parseMailMutationTransaction(raw, messageId)
+  }
+
+  private async saveMutationTransactionIfMatching(tx: MailMutationTransactionRecord): Promise<boolean> {
+    const current = await this.readMutationTransaction(tx.messageId)
+    if (current?.txId !== tx.txId) return false
+    await uploadJson(this.mutationTransactionBlob(tx.messageId), tx, this.blobOperationTimeoutMs)
+    return true
+  }
+
+  private async deleteIngestTransactionIfMatching(messageId: string, txId: string): Promise<void> {
+    const current = await this.readIngestTransaction(messageId)
+    if (current?.txId === txId) {
+      await this.ingestTransactionBlob(messageId).deleteIfExists()
+    }
+  }
+
+  private async deleteMutationTransactionIfMatching(messageId: string, txId: string): Promise<void> {
+    const current = await this.readMutationTransaction(messageId)
+    if (current?.txId === txId) {
+      await this.mutationTransactionBlob(messageId).deleteIfExists()
+    }
+  }
+
+  private async resolveAuthoritativePlacement(
+    message: Pick<StoredMailMessage, "id" | "placement">,
+  ): Promise<{ placement: MailPlacement; revision: number; decisionId?: string; fromRecord: boolean }> {
+    const rawRecord = await downloadJson<unknown>(this.placementBlob(message.id), this.blobOperationTimeoutMs)
+    const record = parseMailPlacementRecord(rawRecord, message.id)
+    if (record) {
+      return {
+        placement: record.placement,
+        revision: record.revision,
+        ...(record.decisionId ? { decisionId: record.decisionId } : {}),
+        fromRecord: true,
+      }
+    }
+    return { placement: message.placement, revision: 0, fromRecord: false }
+  }
+
+  private async writeAuthoritativePlacementForTx(input: {
+    message: Pick<StoredMailMessage, "id" | "agentId">
+    txId: string
+    baseRevision: number
+    targetPlacement: MailPlacement
+    decisionId?: string
+    updatedAt: string
+  }): Promise<{ record: MailPlacementRecord; applied: boolean }> {
+    const blob = this.placementBlob(input.message.id)
+    for (let attempt = 1; attempt <= MAX_PLACEMENT_CAS_ATTEMPTS; attempt += 1) {
+      const { value: rawCurrent, etag } = await downloadJsonWithEtag<unknown>(blob, this.blobOperationTimeoutMs)
+      const current = parseMailPlacementRecord(rawCurrent, input.message.id)
+      const currentRevision = current?.revision ?? 0
+      if (current?.txId === input.txId) {
+        return { record: current, applied: true }
+      }
+      if (current && currentRevision > input.baseRevision) {
+        return { record: current, applied: false }
+      }
+      const next: MailPlacementRecord = {
+        schemaVersion: 1,
+        messageId: input.message.id,
+        agentId: input.message.agentId,
+        placement: input.targetPlacement,
+        revision: currentRevision + 1,
+        updatedAt: input.updatedAt,
+        txId: input.txId,
+        ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+      }
+      const conditions = !current
+        ? { ifNoneMatch: "*" }
+        : etag
+          ? { ifMatch: etag }
+          : undefined
+      try {
+        await blob.uploadData(blobText(next), conditions ? { conditions } : undefined)
+        return { record: next, applied: true }
+      } catch (error) {
+        if (isPreconditionFailedError(error)) continue
+        throw error
+      }
+    }
+    throw new Error(`authoritative placement update for ${input.message.id} conflicted after ${MAX_PLACEMENT_CAS_ATTEMPTS} attempts`)
+  }
+
+  private async verifyCommittedRawBlob(
+    committed: StoredMailMessageEncrypted,
+    label: "committed message" | "committed winner",
+  ): Promise<EncryptedPayload> {
+    const payload = await downloadJson<unknown>(this.rawBlob(committed.rawObject), this.blobOperationTimeoutMs)
+    if (!isEncryptedPayload(payload)) {
+      throw new Error(`${label} ${committed.id} raw object ${committed.rawObject} is missing or invalid`)
+    }
+    if (payload.keyId !== committed.privateEnvelope.keyId) {
+      throw new Error(
+        `${label} ${committed.id} raw object key ${payload.keyId} does not match committed key ${committed.privateEnvelope.keyId}`,
+      )
+    }
+    return payload
+  }
+
+  private async syncMessageBlobPlacement(
+    committed: StoredMailMessage,
+    authoritativePlacement: MailPlacement,
+  ): Promise<StoredMailMessage> {
+    if (committed.placement === authoritativePlacement) return committed
+    const updated: StoredMailMessage = { ...committed, placement: authoritativePlacement }
+    await this.messageBlob(committed.id).uploadData(blobText(updated))
+    return updated
+  }
+
+  private async reconcileMessageIndexes(message: StoredMailMessage, pruneStale: boolean): Promise<void> {
+    await this.putMessageIndex(message)
+    if (!pruneStale) return
+    for (const placement of ALL_MAIL_PLACEMENTS) {
+      if (placement === message.placement) continue
+      await this.removeMessageIndex({ ...message, placement })
+    }
+  }
+
+  private async ensureIngestCandidate(
+    committed: StoredMailMessage,
+    candidate: MailScreenerCandidate,
+    authoritative: { placement: MailPlacement; revision: number; decisionId?: string },
+  ): Promise<void> {
+    const blob = this.candidateBlob(candidate.id)
+    const existing = await downloadJson<MailScreenerCandidate>(blob, this.blobOperationTimeoutMs)
+    if (existing) return
+    if (authoritative.placement !== candidate.placement || authoritative.decisionId !== undefined) return
+    try {
+      await blob.uploadData(blobText(candidate), { conditions: { ifNoneMatch: "*" } })
+    } catch (error) {
+      if (isPreconditionFailedError(error)) return
+      throw error
+    }
+    // Post-create check: if a placement change raced with our new pending candidate, do not leave a stray pending candidate behind.
+    const afterAuthoritative = await this.resolveAuthoritativePlacement(committed)
+    const afterMutation = await this.readMutationTransaction(committed.id)
+    if (afterMutation?.kind === "decision") return
+    if (afterAuthoritative.placement !== candidate.placement || afterAuthoritative.decisionId !== undefined) {
+      const current = await downloadJson<MailScreenerCandidate>(blob, this.blobOperationTimeoutMs)
+      if (current?.status === "pending") {
+        await blob.deleteIfExists()
+      }
+    }
+  }
+
+  private async reconcileDecisionCandidate(
+    message: StoredMailMessage,
+    decision: MailDecisionRecord,
+    targetStatus: MailScreenerCandidateStatus,
+    authoritativePlacement: MailPlacement,
+  ): Promise<void> {
+    const candidateId = decision.candidateId ?? `candidate_${message.id}`
+    const blob = this.candidateBlob(candidateId)
+    const existing = await downloadJson<MailScreenerCandidate>(blob, this.blobOperationTimeoutMs)
+    if (!existing) return
+    if (
+      existing.resolvedByDecisionId === decision.id &&
+      existing.status === targetStatus &&
+      existing.placement === authoritativePlacement
+    ) {
+      return
+    }
+    await blob.uploadData(blobText({
+      ...existing,
+      placement: authoritativePlacement,
+      status: targetStatus,
+      lastSeenAt: decision.createdAt,
+      resolvedByDecisionId: decision.id,
+    }))
+  }
+
+  private async advanceMutationTransaction(
+    effective: StoredMailMessage,
+    mutationTx: MailMutationTransactionRecord,
+  ): Promise<MailMutationTransactionRecord> {
+    let currentTx = mutationTx
+    if (currentTx.kind === "decision" && currentTx.decision) {
+      const decision = currentTx.decision
+      if (currentTx.stage === "decision-pending") {
+        await this.recordMailDecision(decision)
+        currentTx = { ...currentTx, stage: "decision-written", updatedAt: new Date().toISOString() }
+        if (!await this.saveMutationTransactionIfMatching(currentTx)) return currentTx
+      }
+      if (currentTx.stage === "decision-written") {
+        const placed = await this.writeAuthoritativePlacementForTx({
+          message: effective,
+          txId: currentTx.txId,
+          baseRevision: currentTx.baseRevision,
+          targetPlacement: currentTx.targetPlacement,
+          decisionId: decision.id,
+          updatedAt: decision.createdAt,
+        })
+        if (!placed.applied) {
+          await this.deleteMutationTransactionIfMatching(effective.id, currentTx.txId)
+          return currentTx
+        }
+        currentTx = {
+          ...currentTx,
+          stage: "placement-written",
+          targetRevision: placed.record.revision,
+          updatedAt: new Date().toISOString(),
+        }
+        await this.saveMutationTransactionIfMatching(currentTx)
+      }
+      return currentTx
+    }
+    if (currentTx.kind === "placement" && currentTx.stage === "placement-pending") {
+      const placed = await this.writeAuthoritativePlacementForTx({
+        message: effective,
+        txId: currentTx.txId,
+        baseRevision: currentTx.baseRevision,
+        targetPlacement: currentTx.targetPlacement,
+        updatedAt: currentTx.updatedAt,
+      })
+      if (!placed.applied) {
+        await this.deleteMutationTransactionIfMatching(effective.id, currentTx.txId)
+        return currentTx
+      }
+      currentTx = {
+        ...currentTx,
+        stage: "placement-written",
+        targetRevision: placed.record.revision,
+        updatedAt: new Date().toISOString(),
+      }
+      await this.saveMutationTransactionIfMatching(currentTx)
+    }
+    return currentTx
+  }
+
+  private async convergeMessageSurfaces(input: {
+    committed: StoredMailMessage
+    expectedCandidate?: MailScreenerCandidate
+    verifiedPrivateEnvelope?: PrivateMailEnvelope
+    pruneStaleIndexes: boolean
+  }): Promise<StoredMailMessage> {
+    let effective = input.committed
+    let pruneStale = input.pruneStaleIndexes
+
+    for (let pass = 1; pass <= MAX_CONVERGENCE_PASSES; pass += 1) {
+      let mutationTx = await this.readMutationTransaction(effective.id)
+      if (mutationTx) {
+        mutationTx = await this.advanceMutationTransaction(effective, mutationTx)
+      }
+
+      const authoritative = await this.resolveAuthoritativePlacement(effective)
+      effective = await this.syncMessageBlobPlacement(effective, authoritative.placement)
+
+      if (
+        mutationTx?.kind === "decision" &&
+        mutationTx.decision &&
+        mutationTx.targetCandidateStatus &&
+        authoritative.decisionId === mutationTx.decision.id
+      ) {
+        await this.reconcileDecisionCandidate(
+          effective,
+          mutationTx.decision,
+          mutationTx.targetCandidateStatus,
+          authoritative.placement,
+        )
+      } else if (input.expectedCandidate) {
+        await this.ensureIngestCandidate(effective, input.expectedCandidate, authoritative)
+      }
+
+      const beforeIndexAuth = await this.resolveAuthoritativePlacement(effective)
+      if (beforeIndexAuth.revision !== authoritative.revision || beforeIndexAuth.placement !== authoritative.placement) {
+        pruneStale = true
+        continue
+      }
+
+      await this.reconcileMessageIndexes(effective, pruneStale || authoritative.fromRecord)
+
+      const beforeCacheAuth = await this.resolveAuthoritativePlacement(effective)
+      if (beforeCacheAuth.revision !== authoritative.revision || beforeCacheAuth.placement !== authoritative.placement) {
+        pruneStale = true
+        continue
+      }
+
+      if (input.verifiedPrivateEnvelope) {
+        this.upsertMailSearchCache(effective, input.verifiedPrivateEnvelope)
+      } else {
+        this.syncMailSearchCache(effective)
+      }
+
+      const afterAuth = await this.resolveAuthoritativePlacement(effective)
+      const afterMutation = await this.readMutationTransaction(effective.id)
+      const mutationSettled = afterMutation === null || afterMutation.txId === mutationTx?.txId
+      if (
+        afterAuth.revision === authoritative.revision &&
+        afterAuth.placement === authoritative.placement &&
+        mutationSettled
+      ) {
+        if (mutationTx && afterMutation?.txId === mutationTx.txId) {
+          await this.deleteMutationTransactionIfMatching(effective.id, mutationTx.txId)
+        }
+        return effective
+      }
+      pruneStale = true
+    }
+
+    emitNervesEvent({
+      level: "error",
+      component: "senses",
+      event: "senses.mail_blob_store_convergence_failed",
+      message: "azure blob mailroom store message surfaces did not stabilize",
+      meta: { id: input.committed.id, passes: MAX_CONVERGENCE_PASSES },
+    })
+    throw new Error(`mail message ${input.committed.id} did not stabilize after ${MAX_CONVERGENCE_PASSES} convergence passes`)
+  }
+
   async putRawMessage(input: {
     resolved: ResolvedMailAddress
     envelope: MailEnvelopeInput
@@ -732,22 +1081,41 @@ export class AzureBlobMailroomStore implements MailroomStore {
       )
     }
     if (existing) {
-      const committed = validateCommittedEncryptedMessage(existing, message.id, input.resolved, "committed message")
-      this.upsertMailSearchCache(committed, privateEnvelope)
-      await this.putMessageIndex(committed)
+      const committed = validateStoredEncryptedMessage(existing, message.id, "committed message", input.resolved)
+      verifyCommittedRawPayloadMatch(committed, message, "committed message")
+      await this.verifyCommittedRawBlob(committed, "committed message")
+      const ingestTx = await this.readIngestTransaction(committed.id)
+      const converged = await this.convergeMessageSurfaces({
+        committed,
+        expectedCandidate: candidate ?? ingestTx?.candidate,
+        verifiedPrivateEnvelope: privateEnvelope,
+        pruneStaleIndexes: true,
+      })
+      if (ingestTx) {
+        await this.deleteIngestTransactionIfMatching(committed.id, ingestTx.txId)
+      }
       emitNervesEvent({
         component: "senses",
         event: "senses.mail_blob_store_dedupe",
         message: "azure blob mailroom store deduped existing message",
-        meta: { id: message.id, agentId: message.agentId },
+        meta: { id: converged.id, agentId: converged.agentId },
       })
-      return { created: false, message: committed }
+      return { created: false, message: converged }
     }
-    await this.rawBlob(message.rawObject).uploadData(blobText(rawPayload))
+    const rawBlob = this.rawBlob(message.rawObject)
+    try {
+      await rawBlob.uploadData(blobText(rawPayload), { conditions: { ifNoneMatch: "*" } })
+    } catch (error) {
+      if (!isPreconditionFailedError(error)) throw error
+      const existingRaw = await downloadJson<unknown>(rawBlob, this.blobOperationTimeoutMs)
+      if (!isEncryptedPayload(existingRaw) || existingRaw.keyId !== input.resolved.keyId) {
+        throw new Error(`committed raw object ${message.rawObject} is invalid or does not match key ${input.resolved.keyId}`)
+      }
+    }
     try {
       await messageBlob.uploadData(blobText(message), { conditions: { ifNoneMatch: "*" } })
     } catch (error) {
-      if ((error as { statusCode?: unknown } | null)?.statusCode !== 412) throw error
+      if (!isPreconditionFailedError(error)) throw error
       let winner: StoredMailMessage | null
       try {
         winner = await downloadJson<StoredMailMessage>(messageBlob, this.blobOperationTimeoutMs)
@@ -758,7 +1126,9 @@ export class AzureBlobMailroomStore implements MailroomStore {
         )
       }
       if (!winner) throw new Error(`committed winner ${message.id} could not be read: message blob is absent`)
-      const committed = validateCommittedEncryptedMessage(winner, message.id, input.resolved, "committed winner")
+      const committed = validateStoredEncryptedMessage(winner, message.id, "committed winner", input.resolved)
+      verifyCommittedRawPayloadMatch(committed, message, "committed winner")
+      await this.verifyCommittedRawBlob(committed, "committed winner")
       if (committed.rawObject !== message.rawObject) {
         try {
           await this.rawBlob(message.rawObject).deleteIfExists()
@@ -777,28 +1147,44 @@ export class AzureBlobMailroomStore implements MailroomStore {
           })
         }
       }
-      this.upsertMailSearchCache(committed, privateEnvelope)
-      await this.putMessageIndex(committed)
+      const ingestTx = await this.readIngestTransaction(committed.id)
+      const converged = await this.convergeMessageSurfaces({
+        committed,
+        expectedCandidate: candidate ?? ingestTx?.candidate,
+        verifiedPrivateEnvelope: privateEnvelope,
+        pruneStaleIndexes: true,
+      })
+      if (ingestTx) {
+        await this.deleteIngestTransactionIfMatching(committed.id, ingestTx.txId)
+      }
       emitNervesEvent({
         component: "senses",
         event: "senses.mail_blob_store_dedupe",
         message: "azure blob mailroom store deduped existing message",
-        meta: { id: committed.id, agentId: committed.agentId },
+        meta: { id: converged.id, agentId: converged.agentId },
       })
-      return { created: false, message: committed }
+      return { created: false, message: converged }
     }
-    await this.putMessageIndex(message)
-    this.upsertMailSearchCache(message, privateEnvelope)
-    if (candidate) {
-      await this.candidateBlob(candidate.id).uploadData(blobText(candidate))
-    }
+    const ingestTx = buildIngestTransactionRecord({
+      message,
+      ...(candidate ? { candidate } : {}),
+      updatedAt: new Date().toISOString(),
+    })
+    await uploadJson(this.ingestTransactionBlob(message.id), ingestTx, this.blobOperationTimeoutMs)
+    const converged = await this.convergeMessageSurfaces({
+      committed: message,
+      expectedCandidate: candidate,
+      verifiedPrivateEnvelope: privateEnvelope,
+      pruneStaleIndexes: false,
+    })
+    await this.deleteIngestTransactionIfMatching(message.id, ingestTx.txId)
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_blob_store_message_written",
       message: "azure blob mailroom store wrote message",
-      meta: { id: message.id, agentId: message.agentId, candidate: candidate !== undefined },
+      meta: { id: converged.id, agentId: converged.agentId, candidate: candidate !== undefined },
     })
-    return { created: true, message }
+    return { created: true, message: converged }
   }
 
   async getMessage(id: string): Promise<StoredMailMessage | null> {
@@ -854,18 +1240,212 @@ export class AzureBlobMailroomStore implements MailroomStore {
       })
       return null
     }
-    const updated: StoredMailMessage = { ...message, placement }
-    await blob.uploadData(blobText(updated))
-    await this.removeMessageIndex(message)
-    await this.putMessageIndex(updated)
-    this.syncMailSearchCache(updated)
+    const existingTx = await this.readMutationTransaction(id)
+    if (!(existingTx?.kind === "placement" && existingTx.targetPlacement === placement)) {
+      if (existingTx?.kind === "decision" && existingTx.stage === "decision-pending" && existingTx.decision) {
+        await this.recordMailDecision(existingTx.decision)
+      }
+      const currentAuth = await this.resolveAuthoritativePlacement(message)
+      const tx = buildPlacementTransactionRecord({
+        agentId: message.agentId,
+        messageId: message.id,
+        baseRevision: currentAuth.revision,
+        targetPlacement: placement,
+        updatedAt: new Date().toISOString(),
+      })
+      await uploadJson(this.mutationTransactionBlob(id), tx, this.blobOperationTimeoutMs)
+    }
+    const converged = await this.convergeMessageSurfaces({
+      committed: message,
+      pruneStaleIndexes: true,
+    })
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_blob_store_message_placement_updated",
       message: "azure blob mailroom store updated message placement",
-      meta: { id, placement, found: true },
+      meta: { id, placement: converged.placement, found: true },
     })
-    return updated
+    return converged
+  }
+
+  async applyDecisionTransaction(input: ApplyMailDecisionTransactionInput): Promise<MailDecisionRecord> {
+    await this.ensureContainer()
+    let message = await this.getMessage(input.messageId)
+    if (!message || message.agentId !== input.agentId) {
+      throw new Error(`No mail message ${input.messageId} for ${input.agentId}`)
+    }
+
+    const existingTx = await this.readMutationTransaction(input.messageId)
+    if (existingTx?.kind === "decision" && existingTx.decision) {
+      if (decisionIntentMatches(existingTx.decision, input)) {
+        await this.convergeMessageSurfaces({
+          committed: message,
+          pruneStaleIndexes: true,
+        })
+        return existingTx.decision
+      }
+      // Settle any earlier half-applied decision before starting a distinct new decision.
+      message = await this.convergeMessageSurfaces({
+        committed: message,
+        pruneStaleIndexes: true,
+      })
+    }
+
+    if (input.decisionId) {
+      const existingDecision = (await this.listMailDecisions(input.agentId))
+        .find((entry) => entry.id === input.decisionId && entry.messageId === input.messageId)
+      if (existingDecision) {
+        await this.convergeMessageSurfaces({
+          committed: message,
+          pruneStaleIndexes: true,
+        })
+        return existingDecision
+      }
+    }
+
+    const directCandidate = await downloadJson<MailScreenerCandidate>(
+      this.candidateBlob(`candidate_${input.messageId}`),
+      this.blobOperationTimeoutMs,
+    )
+    const candidate = directCandidate?.messageId === input.messageId
+      ? directCandidate
+      : (await this.listScreenerCandidates({ agentId: input.agentId })).find((entry) => entry.messageId === input.messageId)
+
+    const currentAuth = await this.resolveAuthoritativePlacement(message)
+    const nextPlacement = mailDecisionPlacement(input.action)
+    const createdAt = (input.now ?? new Date()).toISOString()
+    const decision: MailDecisionRecord = {
+      schemaVersion: 1,
+      id: input.decisionId ?? `decision_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      agentId: input.agentId,
+      messageId: input.messageId,
+      ...(candidate ? { candidateId: candidate.id } : {}),
+      action: input.action,
+      actor: input.actor,
+      reason: input.reason,
+      previousPlacement: currentAuth.placement,
+      nextPlacement,
+      ...(candidate?.senderEmail ? { senderEmail: candidate.senderEmail } : {}),
+      ...(input.friendId ? { friendId: input.friendId } : {}),
+      createdAt,
+    }
+    const tx = buildDecisionTransactionRecord({
+      decision,
+      baseRevision: currentAuth.revision,
+      targetCandidateStatus: mailDecisionCandidateStatus(input.action),
+      updatedAt: createdAt,
+    })
+    await uploadJson(this.mutationTransactionBlob(input.messageId), tx, this.blobOperationTimeoutMs)
+    await this.convergeMessageSurfaces({
+      committed: message,
+      pruneStaleIndexes: true,
+    })
+    return decision
+  }
+
+  async recoverMessage(
+    messageId: string,
+    options: MailMessageRecoveryOptions = {},
+  ): Promise<MailMessageRecoveryResult> {
+    await this.ensureContainer()
+    emitNervesEvent({
+      component: "senses",
+      event: "senses.mail_blob_store_recovery_start",
+      message: "azure blob mailroom store started message recovery",
+      meta: { messageId },
+    })
+    try {
+      const rawMessage = await downloadJson<StoredMailMessage>(this.messageBlob(messageId), this.blobOperationTimeoutMs)
+      if (!rawMessage) {
+        emitNervesEvent({
+          component: "senses",
+          event: "senses.mail_blob_store_recovery_end",
+          message: "azure blob mailroom store finished message recovery without committed message",
+          meta: { messageId, recovered: false },
+        })
+        return { messageId, recovered: false, message: null }
+      }
+      const committed = validateStoredEncryptedMessage(rawMessage, messageId, "committed message")
+      const committedRaw = await this.verifyCommittedRawBlob(committed, "committed message")
+      const ingestTx = await this.readIngestTransaction(messageId)
+      if (ingestTx) {
+        verifyCommittedRawPayloadMatch(committed, ingestTx, "committed message")
+        if (ingestTx.rawObject !== committed.rawObject) {
+          throw new Error(
+            `committed message ${messageId} raw object ${committed.rawObject} does not match transaction raw object ${ingestTx.rawObject}`,
+          )
+        }
+      }
+      let verifiedPrivateEnvelope: PrivateMailEnvelope | undefined
+      const privateKey = options.privateKeys?.[committed.privateEnvelope.keyId]
+      if (privateKey) {
+        const decryptedRaw = decryptMailPayload(committedRaw, privateKey)
+        verifyDecryptedRawMatchesCommitted(committed, decryptedRaw)
+        verifiedPrivateEnvelope = decryptMailJson<PrivateMailEnvelope>(committed.privateEnvelope, privateKey)
+      }
+      const converged = await this.convergeMessageSurfaces({
+        committed,
+        expectedCandidate: ingestTx?.candidate,
+        verifiedPrivateEnvelope,
+        pruneStaleIndexes: true,
+      }) as StoredMailMessageEncrypted
+      if (ingestTx) {
+        await this.deleteIngestTransactionIfMatching(messageId, ingestTx.txId)
+      }
+      const authoritative = await this.resolveAuthoritativePlacement(converged)
+      emitNervesEvent({
+        component: "senses",
+        event: "senses.mail_blob_store_recovery_end",
+        message: "azure blob mailroom store finished message recovery",
+        meta: {
+          messageId,
+          recovered: true,
+          placement: authoritative.placement,
+          placementRevision: authoritative.revision,
+        },
+      })
+      return {
+        messageId,
+        recovered: true,
+        message: converged,
+        placement: authoritative.placement,
+        placementRevision: authoritative.revision,
+      }
+    } catch (error) {
+      emitNervesEvent({
+        level: "error",
+        component: "senses",
+        event: "senses.mail_blob_store_recovery_error",
+        message: "azure blob mailroom store message recovery failed",
+        meta: { messageId, error: error instanceof Error ? error.message : String(error) },
+      })
+      throw error
+    }
+  }
+
+  async recoverPendingTransactions(
+    options: MailMessageRecoveryOptions & { agentId?: string } = {},
+  ): Promise<PendingTransactionsRecoveryResult> {
+    await this.ensureContainer()
+    const messageIds = new Set<string>()
+    let scanned = 0
+    for await (const item of this.container.listBlobsFlat({ prefix: "transactions/" })) {
+      const match = TRANSACTION_BLOB_PATTERN.exec(item.name)
+      if (!match) continue
+      scanned += 1
+      if (options.agentId) {
+        const tx = await downloadJson<{ agentId?: unknown }>(this.container.getBlockBlobClient(item.name), this.blobOperationTimeoutMs)
+        if (tx?.agentId !== options.agentId) continue
+      }
+      messageIds.add(match[1])
+    }
+    const orderedIds = [...messageIds].sort((left, right) => left.localeCompare(right))
+    let recovered = 0
+    for (const id of orderedIds) {
+      const result = await this.recoverMessage(id, options)
+      if (result.recovered) recovered += 1
+    }
+    return { scanned, recovered, messageIds: orderedIds }
   }
 
   async readRawMime(message: StoredMailMessage, privateKeys: Record<string, string>): Promise<Buffer | null> {
@@ -956,6 +1536,10 @@ export class AzureBlobMailroomStore implements MailroomStore {
     const blob = this.decisionsBlob(entry.agentId)
     const existing = await downloadJson<MailDecisionRecord[]>(blob, this.blobOperationTimeoutMs).catch(() => null)
     const entries = Array.isArray(existing) ? existing : []
+    const existingMatch = entries.find((item) => item.id === complete.id)
+    if (existingMatch) {
+      return existingMatch
+    }
     entries.push(complete)
     await blob.uploadData(blobText(entries))
     emitNervesEvent({
