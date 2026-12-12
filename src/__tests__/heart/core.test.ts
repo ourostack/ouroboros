@@ -160,6 +160,7 @@ import * as nodeFs from "node:fs"
 import * as path from "path"
 import { execSync, spawnSync } from "child_process"
 import * as identity from "../../heart/identity"
+import "../../heart/core"
 import type { ChannelCallbacks } from "../../heart/core"
 
 function expectProviderOnlyControl(messages: any[], callId: string, reason: string): void {
@@ -9151,6 +9152,19 @@ describe("integration: kick + tool_choice required combined", () => {
       makeStream([makeChunk("here is your profile")])
     )
 
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          displayName: "Test User",
+          mail: "test@example.com",
+          jobTitle: "Engineer",
+          department: "R&D",
+          officeLocation: "Building 1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    )
+
     const toolContext = {
       graphToken: "mock-graph-token",
       adoToken: undefined,
@@ -9169,14 +9183,25 @@ describe("integration: kick + tool_choice required combined", () => {
     }
 
     const messages: any[] = [{ role: "system", content: "test" }]
-    await runAgent(messages, callbacks, "teams", undefined, { toolContext } as any)
+    try {
+      await runAgent(messages, callbacks, "teams", undefined, { toolContext } as any)
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "https://graph.microsoft.com/v1.0/me",
+        expect.objectContaining({
+          headers: { Authorization: "Bearer mock-graph-token" },
+        }),
+      )
+    } finally {
+      fetchSpy.mockRestore()
+    }
 
     // The tool should have been executed -- look for the tool result in messages
     const toolMessage = messages.find((m: any) => m.role === "tool" && m.tool_call_id === "tc1")
     expect(toolMessage).toBeDefined()
     // The result should come from the graph_profile handler (not "unknown")
     expect(toolMessage.content).not.toContain("unknown")
-  }, 20_000)
+    expect(toolMessage.content).toContain("Test User")
+  })
 })
 
 describe("tool_choice forcing after kick (Bug 4)", () => {

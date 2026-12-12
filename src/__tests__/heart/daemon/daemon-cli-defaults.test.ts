@@ -452,7 +452,14 @@ describe("daemon CLI default dependency branches", () => {
       fs.mkdirSync(path.dirname(markerPath), { recursive: true })
       fs.writeFileSync(markerPath, "pending\n")
 
-      await expect(deps.startDaemonProcess("/tmp/daemon.sock")).resolves.toEqual({ pid: 2468 })
+      vi.useFakeTimers()
+      try {
+        const startPromise = deps.startDaemonProcess("/tmp/daemon.sock")
+        await vi.advanceTimersByTimeAsync(1_500)
+        await expect(startPromise).resolves.toEqual({ pid: 2468 })
+      } finally {
+        vi.useRealTimers()
+      }
 
       // A loaded plist means no replacement is stranded any more.
       expect(fs.existsSync(markerPath)).toBe(false)
@@ -508,7 +515,14 @@ describe("daemon CLI default dependency branches", () => {
       const { createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
       const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
 
-      await expect(deps.startDaemonProcess("/tmp/daemon.sock")).resolves.toEqual({ pid: null })
+      vi.useFakeTimers()
+      try {
+        const startPromise = deps.startDaemonProcess("/tmp/daemon.sock")
+        await vi.advanceTimersByTimeAsync(1_500)
+        await expect(startPromise).resolves.toEqual({ pid: null })
+      } finally {
+        vi.useRealTimers()
+      }
 
       expect(execSync).toHaveBeenCalledWith(expect.stringContaining("launchctl kickstart -k gui/"), { stdio: "ignore" })
       expect(execSync).not.toHaveBeenCalledWith(expect.stringContaining("launchctl bootstrap gui/"), { stdio: "ignore" })
@@ -560,7 +574,14 @@ describe("daemon CLI default dependency branches", () => {
       const { createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
       const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
 
-      await expect(deps.startDaemonProcess("/tmp/daemon.sock")).resolves.toEqual({ pid: 8642 })
+      vi.useFakeTimers()
+      try {
+        const startPromise = deps.startDaemonProcess("/tmp/daemon.sock")
+        await vi.advanceTimersByTimeAsync(1_500)
+        await expect(startPromise).resolves.toEqual({ pid: 8642 })
+      } finally {
+        vi.useRealTimers()
+      }
 
       expect(execSync).toHaveBeenCalledWith(expect.stringContaining("launchctl kickstart -k gui/"), { stdio: "ignore" })
       expect(execSync).toHaveBeenCalledWith(expect.stringContaining("launchctl bootout gui/"), { stdio: "ignore" })
@@ -735,7 +756,14 @@ describe("daemon CLI default dependency branches", () => {
       const { createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
       const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
 
-      await expect(deps.startDaemonProcess("/tmp/daemon.sock")).resolves.toEqual({ pid: null })
+      vi.useFakeTimers()
+      try {
+        const startPromise = deps.startDaemonProcess("/tmp/daemon.sock")
+        await vi.advanceTimersByTimeAsync(1_500)
+        await expect(startPromise).resolves.toEqual({ pid: null })
+      } finally {
+        vi.useRealTimers()
+      }
 
       expect(execSync).toHaveBeenCalledWith(expect.stringContaining("launchctl bootstrap gui/"), { stdio: "ignore" })
       expect(spawn).not.toHaveBeenCalled()

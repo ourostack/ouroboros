@@ -73,6 +73,13 @@ const mockAgenticRepair = vi.hoisted(() => ({
 }))
 vi.mock("../../../heart/daemon/agentic-repair", () => mockAgenticRepair)
 
+const mockRuntimeMetadata = vi.hoisted(() => ({
+  getRuntimeMetadata: vi.fn(),
+}))
+vi.mock("../../../heart/daemon/runtime-metadata", () => ({
+  getRuntimeMetadata: (...args: unknown[]) => mockRuntimeMetadata.getRuntimeMetadata(...args),
+}))
+
 import {
   createDefaultOuroCliDeps,
   parseOuroCommand,
@@ -105,14 +112,40 @@ const runBootSyncProbeImpl: NonNullable<OuroCliDeps["runBootSyncProbeImpl"]> = v
   durationMs: 0,
 }))
 
+function createDeterministicClock(startMs = Date.parse("2026-04-10T05:02:36.000Z")): {
+  now: () => number
+  sleep: ReturnType<typeof vi.fn>
+} {
+  let nowMs = startMs
+  return {
+    now: () => nowMs,
+    sleep: vi.fn(async (ms: number) => {
+      nowMs += ms
+    }),
+  }
+}
+
 const runOuroCli: typeof runOuroCliImpl = (args, deps) => {
   deps.runBootSyncProbeImpl ??= runBootSyncProbeImpl
+  if (deps.now === undefined && deps.sleep === undefined) {
+    const clock = createDeterministicClock()
+    deps.now = clock.now
+    deps.sleep = clock.sleep
+  }
   return runOuroCliImpl(args, deps)
 }
 
 const PACKAGE_VERSION = JSON.parse(
   fs.readFileSync(path.join(process.cwd(), "package.json"), "utf-8"),
 ) as { version: string }
+
+const DEFAULT_RUNTIME_METADATA = {
+  version: PACKAGE_VERSION.version,
+  lastUpdated: "2026-04-10T05:02:36.000Z",
+  repoRoot: process.cwd(),
+  configFingerprint: "test-config-fingerprint",
+}
+mockRuntimeMetadata.getRuntimeMetadata.mockImplementation(() => DEFAULT_RUNTIME_METADATA)
 
 describe("summarizeDaemonStartupFailure", () => {
   it("prefers the explicit startup failure reason when present", () => {
@@ -861,7 +894,7 @@ describe("ouro CLI execution", () => {
     expect(result).toContain("daemon started")
     expect(deps.startDaemonProcess).toHaveBeenCalledWith("/tmp/ouro-test.sock")
     expect(deps.sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", { kind: "daemon.status" })
-  }, 10_000)
+  })
 
   it("refuses `up` before starting a daemon when the ouro home is on FAT or exFAT", async () => {
     const message = "/userdata/media/.ouro-cli is on exFAT, which has no Unix sockets, symlinks or file permissions."
@@ -896,7 +929,7 @@ describe("ouro CLI execution", () => {
     expect(await runOuroCli(["up"], deps)).toContain("daemon started")
     expect(deps.checkHomeFilesystem).toHaveBeenCalledTimes(1)
     expect(deps.startDaemonProcess).toHaveBeenCalledWith("/tmp/ouro-test.sock")
-  }, 10_000)
+  })
 
   it("fails `up` when the daemon socket dies before final handoff", async () => {
     const writeStdout = vi.fn()
@@ -924,7 +957,7 @@ describe("ouro CLI execution", () => {
     expect(result).toContain("daemon crashed hard")
     expect(deps.sendCommand).not.toHaveBeenCalledWith("/tmp/ouro-test.sock", { kind: "daemon.status" })
     expect(writeStdout).toHaveBeenCalledWith(expect.stringContaining("background service stopped before boot finished"))
-  }, 10_000)
+  })
 
   it("fails `up` when final daemon status does not answer cleanly", async () => {
     const writeStdout = vi.fn()
@@ -952,7 +985,40 @@ describe("ouro CLI execution", () => {
     expect(result).toContain("background service stopped before boot finished")
     expect(result).toContain("daemon status did not answer cleanly")
     expect(writeStdout).toHaveBeenCalledWith(expect.stringContaining("daemon status did not answer cleanly"))
-  }, 10_000)
+  })
+
+  it("drives default startup and final handoff polling timers deterministically when no clock is injected", async () => {
+    vi.useFakeTimers()
+    try {
+      const checkSocketAlive = vi.fn()
+        .mockResolvedValueOnce(false) // boot start pre-check
+        .mockResolvedValueOnce(false) // waitForDaemonStartup poll 1 (500ms)
+        .mockResolvedValueOnce(true)  // waitForDaemonStartup poll 2 (1000ms)
+        .mockResolvedValueOnce(false) // final handoff check 1 (triggers default cliSleep(500))
+        .mockResolvedValue(true)      // final handoff check 2 (500ms later)
+      const deps: OuroCliDeps = {
+        socketPath: "/tmp/ouro-test.sock",
+        sendCommand: sendCommandWithRunningStatus(),
+        startDaemonProcess: vi.fn(async () => ({ pid: 12345 })),
+        writeStdout: vi.fn(),
+        checkSocketAlive,
+        cleanupStaleSocket: vi.fn(),
+        fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
+        runBootSyncProbeImpl,
+      }
+
+      const resultPromise = runOuroCliImpl(["up"], deps)
+      await vi.advanceTimersByTimeAsync(500)
+      await vi.advanceTimersByTimeAsync(500)
+      await vi.advanceTimersByTimeAsync(500)
+      const result = await resultPromise
+
+      expect(result).toContain("daemon started")
+      expect(checkSocketAlive).toHaveBeenCalledTimes(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it("fails `up` when final daemon status reports a non-running state", async () => {
     const writeStdout = vi.fn()
@@ -5085,7 +5151,7 @@ describe("ensureDaemonRunning", () => {
       checkSocketAlive: vi.fn(async () => true),
       cleanupStaleSocket: vi.fn(),
       fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-
+      ...createDeterministicClock(),
     }
 
     const result = await ensureDaemonRunning(deps)
@@ -5125,7 +5191,9 @@ describe("ensureDaemonRunning", () => {
 
     const { ensureDaemonRunning } = await import("../../../heart/daemon/daemon-cli")
     vi.doUnmock("../../../heart/daemon/daemon-runtime-sync")
-    vi.doUnmock("../../../heart/daemon/runtime-metadata")
+    vi.doMock("../../../heart/daemon/runtime-metadata", () => ({
+      getRuntimeMetadata: (...args: unknown[]) => mockRuntimeMetadata.getRuntimeMetadata(...args),
+    }))
     const prepareDaemonRuntimeReplacement = vi.fn()
 
     try {
@@ -5428,7 +5496,7 @@ describe("ensureDaemonRunning", () => {
       checkSocketAlive: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
       cleanupStaleSocket: vi.fn(),
       fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-
+      ...createDeterministicClock(),
     }
 
     const result = await ensureDaemonRunning(deps)
@@ -6032,7 +6100,9 @@ describe("ensureDaemonRunning", () => {
       expect(result.ok).toBe(false)
       expect(result.startupFailureReason).toBeNull()
     } finally {
-      vi.doUnmock("../../../heart/daemon/runtime-metadata")
+      vi.doMock("../../../heart/daemon/runtime-metadata", () => ({
+        getRuntimeMetadata: (...args: unknown[]) => mockRuntimeMetadata.getRuntimeMetadata(...args),
+      }))
       vi.doUnmock("../../../heart/daemon/daemon-runtime-sync")
       vi.resetModules()
     }
@@ -6049,7 +6119,7 @@ describe("ensureDaemonRunning", () => {
       checkSocketAlive: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
       cleanupStaleSocket: vi.fn(),
       fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
-
+      ...createDeterministicClock(),
     }
 
     const result = await ensureDaemonRunning(deps)
@@ -7991,11 +8061,24 @@ describe("ouro thoughts CLI execution", () => {
     ])
     const deps = makeDeps()
 
-    // Schedule SIGINT to fire shortly after follow mode starts
-    const timer = setTimeout(() => process.emit("SIGINT", "SIGINT"), 50)
+    // Emit SIGINT deterministically as soon as follow mode registers its handler
+    const originalOnce = process.once.bind(process)
+    const onceSpy = vi.spyOn(process, "once").mockImplementation(((event: string | symbol, listener: (...args: any[]) => void) => {
+      const registered = originalOnce(event as any, listener)
+      if (event === "SIGINT") {
+        queueMicrotask(() => {
+          process.emit("SIGINT", "SIGINT")
+        })
+      }
+      return registered
+    }) as typeof process.once)
 
-    const result = await runOuroCli(["thoughts", "--agent", testAgentName, "--follow"], deps)
-    clearTimeout(timer)
+    let result: string
+    try {
+      result = await runOuroCli(["thoughts", "--agent", testAgentName, "--follow"], deps)
+    } finally {
+      onceSpy.mockRestore()
+    }
 
     // Should have printed follow banner
     const calls = (deps.writeStdout as ReturnType<typeof vi.fn>).mock.calls.map((c: unknown[]) => c[0])
@@ -8175,7 +8258,7 @@ describe("ouro up startup progress", () => {
     expect(socketIndex).toBeGreaterThan(startIndex)
     expect(healthIndex).toBeGreaterThan(socketIndex)
     expect(stableIndex).toBeGreaterThan(healthIndex)
-  }, 10_000)
+  })
 })
 
 describe("ouro changelog command", () => {
@@ -9581,7 +9664,7 @@ describe("ouro up per-agent progress threading", () => {
     const output = writeStdout.mock.calls.map(([text]) => text).join("\n")
     expect(output).toContain("provider readiness confirmed by daemon status")
     expect(output).not.toContain("agent config validated offline")
-  }, 10_000)
+  })
 
   it("checks only agents homed on this machine during ouro up provider checks", async () => {
     mockHealthCheck.mockClear()
@@ -9639,7 +9722,7 @@ describe("ouro up per-agent progress threading", () => {
     const output = writeStdout.mock.calls.map(([text]) => text).join("\n")
     expect(output).toContain("provider readiness confirmed by daemon status")
     expect(output).not.toContain("homed-elsewhere")
-  }, 10_000)
+  })
 
   it("runs a bounded live provider check when daemon status has configured providers with unknown readiness", async () => {
     mockHealthCheck.mockClear()
@@ -9698,7 +9781,7 @@ describe("ouro up per-agent progress threading", () => {
     }))
     const output = writeStdout.mock.calls.map(([text]) => text).join("\n")
     expect(output).toContain("selected providers answered live checks")
-  }, 10_000)
+  })
 
   it("still validates privateRuntime config when daemon provider readiness rows are available", async () => {
     mockHealthCheck.mockClear()
@@ -9764,7 +9847,7 @@ describe("ouro up per-agent progress threading", () => {
     const output = writeStdout.mock.calls.map(([text]) => text).join("\n")
     expect(output).toContain("privateRuntime.provider")
     expect(output).toContain("ouro use --agent slugger --lane inner")
-  }, 10_000)
+  })
 
   it("preserves privateRuntime config guidance over degraded daemon provider rows for the same agent", async () => {
     mockHealthCheck.mockClear()
@@ -10081,7 +10164,7 @@ describe("ouro up per-agent progress threading", () => {
 
     expect(mockHealthCheck).not.toHaveBeenCalled()
     expect(writeStdout).toHaveBeenCalledWith(expect.stringContaining("Run `ouro use --agent slugger --lane outward --provider openai-codex --model gpt-5.5`."))
-  }, 10_000)
+  })
 
   it("falls back to offline agent config checks when daemon status cannot be read", async () => {
     mockHealthCheck.mockClear()
@@ -10131,7 +10214,7 @@ describe("ouro up per-agent progress threading", () => {
 
     expect(mockConfigCheck).toHaveBeenCalledWith("slugger", expect.any(String))
     expect(mockHealthCheck).not.toHaveBeenCalled()
-  }, 10_000)
+  })
 
   it("does not run live provider health checks during ouro up provider checks when daemon status is unavailable", async () => {
     mockHealthCheck.mockClear()
@@ -10299,7 +10382,7 @@ describe("ouro up post-repair progress phase", () => {
       (call: unknown[]) => call[2] && typeof (call[2] as Record<string, unknown>).onProgress === "function",
     )
     expect(postRepairCallWithOnProgress).toBeDefined()
-  }, 10_000)
+  })
 
   it("wraps post-repair re-check in a progress phase (non-TTY output)", async () => {
     mockHealthCheck.mockResolvedValue({ ok: true })

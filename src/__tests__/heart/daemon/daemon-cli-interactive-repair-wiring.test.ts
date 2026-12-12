@@ -53,6 +53,15 @@ vi.mock("../../../heart/daemon/startup-tui", () => ({
   pollDaemonStartup: (...a: any[]) => mocks.pollDaemonStartup(...a),
 }))
 
+vi.mock("../../../heart/daemon/runtime-metadata", () => ({
+  getRuntimeMetadata: vi.fn(() => ({
+    version: "0.1.0-alpha.test",
+    lastUpdated: "2026-04-10T05:02:36.000Z",
+    repoRoot: process.cwd(),
+    configFingerprint: "test-config-fingerprint",
+  })),
+}))
+
 vi.mock("../../../heart/daemon/interactive-repair", () => ({
   hasRunnableInteractiveRepair: (entry: { errorReason: string; fixHint: string }) => {
     const text = `${entry.errorReason}\n${entry.fixHint}`.toLowerCase()
@@ -113,6 +122,21 @@ import { mergeStartupStability } from "../../../heart/daemon/cli-exec"
 import { getRuntimeMetadata } from "../../../heart/daemon/runtime-metadata"
 import { providerCredentialMissingIssue, vaultLockedIssue, type AgentReadinessIssue } from "../../../heart/daemon/readiness-repair"
 
+function createDeterministicClock(startMs = Date.parse("2026-04-10T05:02:36.000Z")): {
+  now: () => number
+  sleep: ReturnType<typeof vi.fn>
+} {
+  let nowMs = startMs
+  return {
+    now: () => nowMs,
+    sleep: vi.fn(async (ms: number) => {
+      nowMs += ms
+    }),
+  }
+}
+
+let cachedRuntimeOverview: Record<string, string> | null = null
+
 function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
   const runtime = currentRuntimeOverview()
   return {
@@ -144,18 +168,22 @@ function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
     cleanupStaleSocket: vi.fn(),
     fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
     bundlesRoot: "/tmp/ouro-test-bundles-nonexistent",
+    ...createDeterministicClock(),
     ...overrides,
   }
 }
 
 function currentRuntimeOverview(): Record<string, string> {
-  const runtime = getRuntimeMetadata()
-  return {
-    version: runtime.version,
-    lastUpdated: runtime.lastUpdated,
-    repoRoot: runtime.repoRoot,
-    configFingerprint: runtime.configFingerprint,
+  if (!cachedRuntimeOverview) {
+    const runtime = getRuntimeMetadata()
+    cachedRuntimeOverview = {
+      version: runtime.version,
+      lastUpdated: runtime.lastUpdated,
+      repoRoot: runtime.repoRoot,
+      configFingerprint: runtime.configFingerprint,
+    }
   }
+  return cachedRuntimeOverview
 }
 
 describe("ouro up: interactive repair wiring", () => {

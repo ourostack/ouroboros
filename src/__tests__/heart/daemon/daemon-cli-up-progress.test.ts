@@ -40,6 +40,14 @@ vi.mock("../../../heart/daemon/startup-tui", () => ({
   pollDaemonStartup: vi.fn(async () => ({ stable: [], degraded: [] })),
 }))
 
+const mockRuntimeMetadata = vi.hoisted(() => ({
+  getRuntimeMetadata: vi.fn(),
+}))
+
+vi.mock("../../../heart/daemon/runtime-metadata", () => ({
+  getRuntimeMetadata: (...args: unknown[]) => mockRuntimeMetadata.getRuntimeMetadata(...args),
+}))
+
 vi.mock("../../../heart/daemon/up-progress", () => ({
   UpProgress: class MockUpProgress {
     constructor(...args: any[]) {
@@ -57,6 +65,17 @@ vi.mock("../../../heart/daemon/up-progress", () => ({
 }))
 
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+
+const PACKAGE_VERSION = JSON.parse(
+  fs.readFileSync(path.join(process.cwd(), "package.json"), "utf-8"),
+) as { version: string }
+
+mockRuntimeMetadata.getRuntimeMetadata.mockReturnValue({
+  version: PACKAGE_VERSION.version,
+  lastUpdated: "2026-04-10T05:02:36.000Z",
+  repoRoot: process.cwd(),
+  configFingerprint: "test-config-fingerprint",
+})
 
 function daemonStatusOk() {
   return {
@@ -78,6 +97,19 @@ function daemonStatusOk() {
   }
 }
 
+function createDeterministicClock(startMs = Date.parse("2026-04-10T05:02:36.000Z")): {
+  now: () => number
+  sleep: ReturnType<typeof vi.fn>
+} {
+  let nowMs = startMs
+  return {
+    now: () => nowMs,
+    sleep: vi.fn(async (ms: number) => {
+      nowMs += ms
+    }),
+  }
+}
+
 function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
   return {
     socketPath: "/tmp/ouro-test.sock",
@@ -95,6 +127,7 @@ function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
     // Layer 2: stub the boot sync probe so tests don't hit the real git op
     // path against the developer's home bundles.
     runBootSyncProbeImpl: vi.fn(async () => ({ findings: [], durationMs: 0 })),
+    ...createDeterministicClock(),
     ...overrides,
   }
 }
@@ -874,6 +907,8 @@ describe("ouro up: UpProgress integration", () => {
       checkSocketAlive,
       startDaemonProcess: vi.fn(async () => ({ pid: 456 })),
       cleanupStaleSocket: vi.fn(),
+      now: undefined,
+      sleep: undefined,
       startupPollIntervalMs: 1,
       startupTimeoutMs: 10,
     })
