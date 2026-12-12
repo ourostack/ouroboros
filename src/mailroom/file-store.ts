@@ -21,6 +21,7 @@ import {
 } from "./core"
 import { syncMailSearchCacheMetadata, upsertMailSearchCacheDocument, type MailSearchCacheOptions } from "./search-cache"
 import { migrateLocalMailroomToPlaintext } from "./migration"
+import type { ApplyMailDecisionTransactionInput } from "./ingest-recovery"
 
 export interface MailAccessLogEntry {
   id: string
@@ -82,6 +83,7 @@ export interface MailroomStore {
   updateScreenerCandidate(candidate: MailScreenerCandidate): Promise<MailScreenerCandidate>
   listScreenerCandidates(filters: MailScreenerCandidateFilters): Promise<MailScreenerCandidate[]>
   recordMailDecision(entry: Omit<MailDecisionRecord, "schemaVersion" | "id" | "createdAt"> & { id?: string; createdAt?: string }): Promise<MailDecisionRecord>
+  applyDecisionTransaction?(input: ApplyMailDecisionTransactionInput): Promise<MailDecisionRecord>
   listMailDecisions(agentId: string): Promise<MailDecisionRecord[]>
   upsertMailOutbound(record: MailOutboundRecord): Promise<MailOutboundRecord>
   getMailOutbound(id: string): Promise<MailOutboundRecord | null>
@@ -313,7 +315,7 @@ export class FileMailroomStore implements MailroomStore {
     fs.writeFileSync(this.rawPath(message.rawObject), rawMime)
     writeJson(this.messagePath(message.id), message)
     upsertMailSearchCacheDocument(message, privateEnvelope, this.mailSearchCache)
-    if (candidate) {
+    if (candidate && !fs.existsSync(this.candidatePath(candidate.id))) {
       writeJson(this.candidatePath(candidate.id), candidate)
     }
     emitNervesEvent({
@@ -466,7 +468,18 @@ export class FileMailroomStore implements MailroomStore {
       createdAt: entry.createdAt ?? new Date().toISOString(),
     }
     ensureDir(this.decisionsDir)
-    fs.appendFileSync(this.decisionLogPath(entry.agentId), `${JSON.stringify(complete)}\n`, "utf-8")
+    const logPath = this.decisionLogPath(entry.agentId)
+    if (fs.existsSync(logPath)) {
+      const existing = fs.readFileSync(logPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as MailDecisionRecord)
+        .find((item) => item.id === complete.id)
+      if (existing) {
+        return existing
+      }
+    }
+    fs.appendFileSync(logPath, `${JSON.stringify(complete)}\n`, "utf-8")
     emitNervesEvent({
       component: "senses",
       event: "senses.mail_decision_recorded",

@@ -66,6 +66,7 @@ export interface ApplyMailDecisionInput {
   reason: string
   friendId?: string
   now?: Date
+  decisionId?: string
 }
 
 function stableJson(value: unknown): string {
@@ -221,13 +222,13 @@ export function classifyMailPlacement(input: ClassifyMailPlacementInput): MailCl
   })
 }
 
-function decisionPlacement(action: MailDecisionAction): MailPlacement {
+export function mailDecisionPlacement(action: MailDecisionAction): MailPlacement {
   if (action === "discard") return "discarded"
   if (action === "quarantine") return "quarantine"
   return "imbox"
 }
 
-function candidateStatus(action: MailDecisionAction): MailScreenerCandidateStatus {
+export function mailDecisionCandidateStatus(action: MailDecisionAction): MailScreenerCandidateStatus {
   if (action === "discard") return "discarded"
   if (action === "quarantine") return "quarantined"
   if (action === "restore") return "restored"
@@ -249,13 +250,32 @@ export async function listPendingScreenerCandidates(
 }
 
 export async function applyMailDecision(input: ApplyMailDecisionInput): Promise<MailDecisionRecord> {
+  if (typeof input.store.applyDecisionTransaction === "function") {
+    const decision = await input.store.applyDecisionTransaction({
+      agentId: input.agentId,
+      messageId: input.messageId,
+      action: input.action,
+      actor: input.actor,
+      reason: input.reason,
+      ...(input.friendId ? { friendId: input.friendId } : {}),
+      ...(input.now ? { now: input.now } : {}),
+      ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+    })
+    emitNervesEvent({
+      component: "senses",
+      event: "senses.mail_decision_applied",
+      message: "mail decision applied",
+      meta: { agentId: input.agentId, messageId: input.messageId, action: input.action, nextPlacement: decision.nextPlacement },
+    })
+    return decision
+  }
   const message = await input.store.getMessage(input.messageId)
   if (!message || message.agentId !== input.agentId) {
     throw new Error(`No mail message ${input.messageId} for ${input.agentId}`)
   }
   const candidate = (await input.store.listScreenerCandidates({ agentId: input.agentId }))
     .find((entry) => entry.messageId === input.messageId)
-  const nextPlacement = decisionPlacement(input.action)
+  const nextPlacement = mailDecisionPlacement(input.action)
   const decision = await input.store.recordMailDecision({
     agentId: input.agentId,
     messageId: input.messageId,
@@ -267,6 +287,7 @@ export async function applyMailDecision(input: ApplyMailDecisionInput): Promise<
     nextPlacement,
     ...(candidate?.senderEmail ? { senderEmail: candidate.senderEmail } : {}),
     ...(input.friendId ? { friendId: input.friendId } : {}),
+    ...(input.decisionId ? { id: input.decisionId } : {}),
     ...(input.now ? { createdAt: input.now.toISOString() } : {}),
   })
   await input.store.updateMessagePlacement(input.messageId, nextPlacement)
@@ -274,7 +295,7 @@ export async function applyMailDecision(input: ApplyMailDecisionInput): Promise<
     await input.store.updateScreenerCandidate({
       ...candidate,
       placement: nextPlacement,
-      status: candidateStatus(input.action),
+      status: mailDecisionCandidateStatus(input.action),
       lastSeenAt: decision.createdAt,
       resolvedByDecisionId: decision.id,
     })
