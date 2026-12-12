@@ -239,4 +239,62 @@ describe("whose leftover utterances a sweep records as failed", () => {
     expect(voiceUtterances(dir).get("twilio-CA1-live")).not.toBeNull()
     if (!asRoot) expect(voiceUtterances(dir).get("twilio-CA2-unsignalable")).not.toBeNull()
   })
+
+  it("scopes local-audio sweeps to stopped local-audio records and preserves live local-audio and phone records", async () => {
+    const dir = outputDir()
+    const journal = voiceUtterances(dir)
+    const stopped = spawnSync(process.execPath, ["-e", ""]).pid!
+    const liveLocal = openVoiceUtteranceBridge()
+    const closedLocal = openVoiceUtteranceBridge()
+    const livePhone = openVoiceUtteranceBridge()
+    const localPayload: VoiceUtterancePayload = { callSid: "local-audio-1", friendId: "local-audio-room", sessionKey: "local-audio-1", transport: "local-audio" }
+    const phonePayload: VoiceUtterancePayload = { callSid: "CA9", friendId: "ari", sessionKey: "twilio-phone-ari", transport: "openai-realtime" }
+
+    recordVoiceUtterance(dir, "local-audio-live-1", localPayload, liveLocal)
+    const spoke = recordVoiceUtterance(dir, "local-audio-closed-1", localPayload, closedLocal)!
+    await spoke.noteSpoke(turnSpoke("speech:audio", null, null, Date.parse("2026-11-24T10:00:00.000Z")))
+    closeVoiceUtteranceBridge(closedLocal)
+    journal.record("local-audio-dead-pid-1", { ...localPayload, owner: { pid: stopped, bridge: "crashed" } })
+    journal.record("local-audio-live-pid-1", { ...localPayload, owner: { pid: process.ppid, bridge: "other-room" } })
+    journal.record("realtime-phone-dead-1", { ...phonePayload, owner: { pid: stopped, bridge: "old-phone" } })
+    recordVoiceUtterance(dir, "realtime-phone-live-1", phonePayload, livePhone)
+
+    vi.spyOn(nerves, "emitNervesEvent")
+    expect(failLeftoverVoiceUtterances(dir, "start", undefined, { transport: "local-audio" })).toBe(2)
+    expect(journal.outcome("local-audio-closed-1")).toMatchObject({
+      outcome: "failed",
+      detail: "the local audio session restarted after 1 send (speech:audio at 2026-11-24T10:00:00.000Z) went out; live audio is not replayed",
+    })
+    expect(journal.outcome("local-audio-dead-pid-1")).toMatchObject({
+      outcome: "failed",
+      detail: "the local audio session restarted before this was answered; live audio is not replayed",
+    })
+    expect(emitted("senses.voice_utterances_left_failed")).toEqual([
+      expect.objectContaining({ level: "warn", meta: { when: "start", failed: 2, transport: "local-audio" } }),
+    ])
+    // Live local-audio sessions (same process or another live process) and all phone utterances remain untouched.
+    expect(journal.get("local-audio-live-1")).not.toBeNull()
+    expect(journal.get("local-audio-live-pid-1")).not.toBeNull()
+    expect(journal.get("realtime-phone-dead-1")).not.toBeNull()
+    expect(journal.get("realtime-phone-live-1")).not.toBeNull()
+
+    // A phone bridge startup sweep also leaves live local-audio and other live phone records alone.
+    const startingPhone = openVoiceUtteranceBridge()
+    expect(failLeftoverVoiceUtterances(dir, "start", startingPhone)).toBe(1)
+    expect(journal.outcome("realtime-phone-dead-1")).toMatchObject({ outcome: "failed" })
+    expect(journal.get("realtime-phone-live-1")).not.toBeNull()
+    expect(journal.get("local-audio-live-1")).not.toBeNull()
+    expect(journal.get("local-audio-live-pid-1")).not.toBeNull()
+    closeVoiceUtteranceBridge(startingPhone)
+
+    // Shutdown sweep for the closing local-audio bridge fails only its own local-audio records.
+    expect(failLeftoverVoiceUtterances(dir, "shutdown", liveLocal, { transport: "local-audio" })).toBe(1)
+    expect(journal.outcome("local-audio-live-1")).toMatchObject({
+      outcome: "failed",
+      detail: "the local audio session shut down before this was answered; live audio is not replayed",
+    })
+    expect(journal.get("realtime-phone-live-1")).not.toBeNull()
+    closeVoiceUtteranceBridge(liveLocal)
+    closeVoiceUtteranceBridge(livePhone)
+  })
 })

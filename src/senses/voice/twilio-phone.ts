@@ -22,7 +22,7 @@ import { writeVoicePlaybackArtifact } from "./playback"
 import { buildVoiceTranscript } from "./transcript"
 import { runVoiceLoopbackTurn, type VoiceLoopbackTurnResult, type VoiceRunSenseTurn } from "./turn"
 import { closeVoiceUtteranceBridge, failLeftoverVoiceUtterances, openVoiceUtteranceBridge, recordVoiceUtterance, seenVoiceUtterance, type VoiceUtteranceTurn } from "./utterances"
-import { isAudioPart, realtimeUtteranceLedger, responseMadeAudio, type RealtimeUtteranceLedger } from "./realtime-utterances"
+import { isAudioPart, realtimeUtteranceLedger, responseMadeAudio, responseMadeToolCall, responseStatus, type RealtimeUtteranceLedger } from "./realtime-utterances"
 import type { VoiceTranscript, VoiceTranscriber, VoiceTtsService } from "./types"
 import { normalizeTwilioE164PhoneNumber } from "./phone"
 import { prepareVoiceCallAudio } from "./audio-playback"
@@ -2185,7 +2185,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   private callerTurnSequence = 0
   private gatedResponseRequestSequence = 0
   private pendingGatedResponseId: string | null = null
-  /** What the caller said and what became of it. Phone calls only: a local audio room has no phone caller. */
+  /** What the caller or room participants said and what became of it. */
   private utterances: RealtimeUtteranceLedger | null = null
   private audioSendQueue: Promise<void> = Promise.resolve()
   private pendingAudioSendCount = 0
@@ -2224,6 +2224,12 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   end(silent?: string): void {
     this.close(silent)
     this.socket.close()
+  }
+
+  /** End cleanly by choice: utterances with no spoken reply settle as silent, while unplayed speech fails. */
+  leave(reason?: string): void {
+    this.utterances?.hangingUp(reason)
+    this.end()
   }
 
   /** Feed a raw Twilio message that arrived before this session attached (the bridge holds the first `start`). */
@@ -2294,16 +2300,14 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
             callSid: this.callSid,
           })
       this.lifecycle?.onIdentityChange?.(this, { callSid: this.callSid, outboundId: this.outboundId })
-      if (!local) {
-        this.utterances = realtimeUtteranceLedger({
-          outputDir: this.options.outputDir,
-          bridge: this.lifecycle?.utteranceBridge,
-          engine: "openai-realtime",
-          callSid: this.callSid,
-          friendId: this.friendId,
-          sessionKey: this.sessionKey,
-        })
-      }
+      this.utterances = realtimeUtteranceLedger({
+        outputDir: this.options.outputDir,
+        bridge: this.lifecycle?.utteranceBridge,
+        engine: local ? "local-audio" : "openai-realtime",
+        callSid: this.callSid,
+        friendId: this.friendId,
+        sessionKey: this.sessionKey,
+      })
       this.floor = new VoiceFloorController({
         transport: "twilio-media-stream",
         agentName: this.options.agentName,
@@ -2691,7 +2695,8 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
     }
     if (type === "response.done") {
       const responseId = realtimeResponseId(event)
-      this.utterances?.replyDone(responseId)
+      const calledTool = this.toolResponses.has(responseId) || responseMadeToolCall(event)
+      this.utterances?.replyDone(responseId, { calledTool, status: responseStatus(event) })
       this.noteRealtimeResponseDone(responseId)
       if (this.completeRealtimeToolResponse(responseId)) return
       void this.playInitialAudioAfterGreeting()
@@ -2841,7 +2846,11 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
       this.pendingGatedResponseId = null
     }
     this.playbackMarks.clear()
-    this.utterances?.cutOff("the caller spoke again before the reply was played")
+    this.utterances?.cutOff(
+      this.identity.local
+        ? "someone in the room spoke before the reply was played"
+        : "the caller spoke again before the reply was played",
+    )
     this.sendTwilioClear()
     if (!playback?.itemId) return
     this.sendOpenAI({

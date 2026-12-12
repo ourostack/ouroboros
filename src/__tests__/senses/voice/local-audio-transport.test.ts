@@ -1,10 +1,13 @@
+import { spawnSync } from "node:child_process"
 import * as fs from "fs"
 import { EventEmitter } from "events"
 import * as os from "os"
 import * as path from "path"
 import { PassThrough } from "stream"
+import { WebSocketServer, type WebSocket } from "ws"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as nerves from "../../../nerves/runtime"
+import * as mcp from "../../../repertoire/mcp-manager"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
 import type { ChildProcessLike, LocalAudioProcessSpawner } from "../../../senses/voice/local-audio-devices"
 import {
@@ -15,6 +18,7 @@ import {
   type LocalAudioTransportDeps,
 } from "../../../senses/voice/local-audio-transport"
 import type { LocalMediaStreamSocket } from "../../../senses/voice/local-media-stream"
+import { closeVoiceUtteranceBridge, openVoiceUtteranceBridge, recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
 
 class FakeChild extends EventEmitter implements ChildProcessLike {
   stdin = new PassThrough()
@@ -616,5 +620,121 @@ describe("LocalAudioDeviceTransport file mode drains the reply before finishing"
     h.sessions[0]!.socket.send(JSON.stringify({ event: "media", media: { payload: Buffer.alloc(1600, 0x20).toString("base64") } }))
     await h.transport.leave()
     expect(h.transport.status().state).toBe("ended")
+  })
+})
+
+describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () => {
+  it("sweeps crashed local-audio leftovers on start while preserving live local-audio and phone utterances, and settles its bridge on exit", async () => {
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid!
+    const journal = voiceUtterances(dir)
+    const liveLocalBridge = openVoiceUtteranceBridge()
+    const livePhoneBridge = openVoiceUtteranceBridge()
+    try {
+      journal.record("local-audio-crashed-1", {
+        callSid: "local-audio-old", friendId: "local-audio-room", sessionKey: "local-audio-old", transport: "local-audio",
+        owner: { pid: stoppedPid, bridge: "gone" },
+      })
+      recordVoiceUtterance(dir, "local-audio-concurrent-1", {
+        callSid: "local-audio-other", friendId: "local-audio-room", sessionKey: "local-audio-other", transport: "local-audio",
+      }, liveLocalBridge)
+      recordVoiceUtterance(dir, "realtime-phone-1", {
+        callSid: "CAphone", friendId: "ari", sessionKey: "twilio-phone-ari", transport: "openai-realtime",
+      }, livePhoneBridge)
+
+      let receivedBridge: string | undefined
+      const h = harness()
+      const origCreate = h.deps.createSession!
+      h.deps.createSession = (socket, identity, options, lifecycle) => {
+        receivedBridge = lifecycle.utteranceBridge
+        return origCreate(socket, identity, options, lifecycle)
+      }
+      await h.transport.start()
+      expect(typeof receivedBridge).toBe("string")
+      expect(journal.outcome("local-audio-crashed-1")).toMatchObject({
+        outcome: "failed", detail: "the local audio session restarted before this was answered; live audio is not replayed",
+      })
+      expect(journal.get("local-audio-concurrent-1")).not.toBeNull()
+      expect(journal.get("realtime-phone-1")).not.toBeNull()
+
+      // Record an utterance under this transport's bridge to verify shutdown sweep settles it without touching others.
+      recordVoiceUtterance(dir, "local-audio-mine-1", {
+        callSid: h.transport.status().callSid, friendId: "local-audio-room", sessionKey: "local-audio-mine", transport: "local-audio",
+      }, receivedBridge)
+      await h.transport.leave("left")
+      expect(journal.outcome("local-audio-mine-1")).toMatchObject({
+        outcome: "failed", detail: "the local audio session shut down before this was answered; live audio is not replayed",
+      })
+      expect(journal.get("local-audio-concurrent-1")).not.toBeNull()
+      expect(journal.get("realtime-phone-1")).not.toBeNull()
+    } finally {
+      closeVoiceUtteranceBridge(liveLocalBridge)
+      closeVoiceUtteranceBridge(livePhoneBridge)
+    }
+  })
+
+  it("drives the real Realtime session end-to-end: answers after paced playback mark, records room silence, and leaves quietly", async () => {
+    vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
+    const server = new WebSocketServer({ port: 0 })
+    await new Promise<void>((resolve) => server.once("listening", () => resolve()))
+    const sockets: WebSocket[] = []
+    const received: Array<Record<string, unknown>> = []
+    server.on("connection", (ws) => {
+      sockets.push(ws)
+      ws.on("message", (raw) => { received.push(JSON.parse(String(raw)) as Record<string, unknown>) })
+    })
+    try {
+      const port = (server.address() as { port: number }).port
+      const h = harness({ request: { silentConsent: "Ari said everyone agreed to a silent join", idleSilenceMs: 60_000 } })
+      const transport = new LocalAudioDeviceTransport(
+        { agentName: "slugger", silentConsent: "Ari said everyone agreed to a silent join", idleSilenceMs: 60_000 },
+        {
+          ...h.deps,
+          setTimer: undefined,
+          clearTimer: undefined,
+          now: undefined,
+          createSession: undefined,
+          outputLatencyMs: 0,
+          bridgeOptions: {
+            ...h.deps.bridgeOptions,
+            conversationEngine: "openai-realtime",
+            openaiRealtime: { apiKey: "fixture-key", websocketUrl: `ws://127.0.0.1:${port}` } as never,
+          },
+        },
+      )
+      await transport.start()
+      const callSid = transport.status().callSid
+      const journal = voiceUtterances(dir)
+      await vi.waitFor(() => expect(received.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
+
+      // 1. Addressed utterance -> audio plays through PacedPlaybackQueue -> mark echoes -> answered.
+      sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-hi", transcript: "Hey Slugger, hello!" }))
+      await vi.waitFor(() => expect(received.some((event) => event.type === "response.create")).toBe(true), { timeout: 5_000 })
+      sockets[0]!.send(JSON.stringify({ type: "response.created", response: { id: "resp-hi" } }))
+      sockets[0]!.send(JSON.stringify({ type: "response.output_audio.delta", response_id: "resp-hi", item_id: "item-resp-hi", content_index: 0, delta: Buffer.alloc(160, 0x20).toString("base64") }))
+      sockets[0]!.send(JSON.stringify({ type: "response.done", response: { id: "resp-hi", status: "completed" } }))
+      await vi.waitFor(() => expect(journal.outcome(`local-audio-${callSid}-item-hi`)).toMatchObject({ outcome: "answered", attempts: 1 }), { timeout: 5_000 })
+
+      // 2. Unaddressed room chatter -> completed silent response -> silent.
+      const createsBefore = received.filter((event) => event.type === "response.create").length
+      sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-bg", transcript: "Did you see the game?" }))
+      await vi.waitFor(() => expect(received.filter((event) => event.type === "response.create")).toHaveLength(createsBefore + 1), { timeout: 5_000 })
+      sockets[0]!.send(JSON.stringify({ type: "response.created", response: { id: "resp-bg" } }))
+      sockets[0]!.send(JSON.stringify({ type: "response.done", response: { id: "resp-bg", status: "completed", output: [] } }))
+      await vi.waitFor(() => expect(journal.outcome(`local-audio-${callSid}-item-bg`)).toMatchObject({
+        outcome: "silent", detail: "stayed silent in the local audio room",
+      }), { timeout: 5_000 })
+
+      // 3. Operator asks transport to leave while a new utterance is waiting -> quiet leave settles silent.
+      sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-bye", transcript: "Okay wrapping up" }))
+      await vi.waitFor(() => expect(journal.get(`local-audio-${callSid}-item-bye`)).not.toBeNull(), { timeout: 5_000 })
+      await transport.leave("left")
+      expect(journal.outcome(`local-audio-${callSid}-item-bye`)).toMatchObject({
+        outcome: "silent", detail: "the local audio session left without a spoken reply",
+      })
+      expect(journal.pending()).toEqual([])
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

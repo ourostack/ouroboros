@@ -26,6 +26,7 @@ import type { MuteQuery } from "./local-audio-mute"
 import { sanitizeRoomText } from "./local-audio-prompts"
 import { LocalMediaStreamSocket } from "./local-media-stream"
 import { TwilioOpenAIRealtimeMediaStreamSession, type TwilioPhoneBridgeOptions, type VoiceSessionSocket } from "./twilio-phone"
+import { closeVoiceUtteranceBridge, failLeftoverVoiceUtterances, openVoiceUtteranceBridge } from "./utterances"
 
 /** Per-mode caps. Group and listen modes (a later change) add their own entries. */
 export const LOCAL_AUDIO_MODE_LIMITS: Record<LocalAudioMode, { idleSilenceMs: number; maxDurationMs: number }> = {
@@ -92,7 +93,8 @@ export interface LocalAudioEndSummary {
 
 interface LifecycleSession {
   attach(): void
-  end(): void
+  end(silent?: string): void
+  leave?(reason?: string): void
 }
 
 export interface LocalAudioTransportDeps {
@@ -121,7 +123,12 @@ export interface LocalAudioTransportDeps {
     socket: VoiceSessionSocket,
     identity: VoiceCallIdentity,
     options: TwilioPhoneBridgeOptions,
-    lifecycle: { onClose: () => void; onDisclosureSpoken: (atMs: number) => void; onDisclosureFailed: () => void },
+    lifecycle: {
+      onClose: () => void
+      utteranceBridge?: string
+      onDisclosureSpoken: (atMs: number) => void
+      onDisclosureFailed: () => void
+    },
   ) => LifecycleSession
 }
 
@@ -148,6 +155,7 @@ export class LocalAudioDeviceTransport {
   private queue: PacedPlaybackQueue | undefined
   private feeder: PacedFrameFeeder | undefined
   private session: LifecycleSession | undefined
+  private utteranceBridge: string | undefined
   private idleTimer: unknown
   private lastActivityAt = 0
   private lastSpeechAt = 0
@@ -315,9 +323,13 @@ export class LocalAudioDeviceTransport {
       onCaptureFrame: (frame) => this.noteCapture(frame),
       onPlaybackAudio: () => this.notePlayback(),
     })
+    this.utteranceBridge = openVoiceUtteranceBridge()
+    // Live audio is never replayed: sweep local-audio utterances left by stopped sessions, preserving live ones.
+    failLeftoverVoiceUtterances(deps.bridgeOptions.outputDir, "start", this.utteranceBridge, { transport: "local-audio" })
     const createSession = deps.createSession ?? defaultCreateSession
     this.session = createSession(this.socket, identity, deps.bridgeOptions, {
       onClose: () => { void this.finish("session_ended") },
+      utteranceBridge: this.utteranceBridge,
       onDisclosureSpoken: (atMs) => {
         this.disclosureSpokenAt = atMs
         this.writeMetadata({})
@@ -398,11 +410,16 @@ export class LocalAudioDeviceTransport {
     if (this.request.files && this.queue) await this.drainQueue()
     this.state = "ended"
     this.endedAtMs = this.now()
+    if (this.session) {
+      if (reason === "left" && this.session.leave) this.session.leave("the local audio session left without a spoken reply")
+      else this.session.end()
+    }
     this.socket?.close()
     this.feeder?.stop()
     this.queue?.stop()
     if (this.request.files) await this.devices?.finish()
     else this.devices?.stop()
+    this.closeUtteranceBridge()
     const durationMs = this.startedAtMs ? this.endedAtMs - this.startedAtMs : 0
     this.writeMetadata({ endedAt: new Date(this.endedAtMs).toISOString(), endReason: reason, durationMs })
     emitNervesEvent({
@@ -437,6 +454,15 @@ export class LocalAudioDeviceTransport {
     this.feeder?.stop()
     this.queue?.stop()
     this.devices?.stop()
+    this.closeUtteranceBridge()
+  }
+
+  private closeUtteranceBridge(): void {
+    const bridge = this.utteranceBridge
+    if (!bridge) return
+    this.utteranceBridge = undefined
+    failLeftoverVoiceUtterances(this.deps.bridgeOptions.outputDir, "shutdown", bridge, { transport: "local-audio" })
+    closeVoiceUtteranceBridge(bridge)
   }
 
   private metadata: Record<string, unknown> = {}
@@ -493,7 +519,12 @@ export function defaultCreateSession(
   socket: VoiceSessionSocket,
   identity: VoiceCallIdentity,
   options: TwilioPhoneBridgeOptions,
-  lifecycle: { onClose: () => void; onDisclosureSpoken: (atMs: number) => void; onDisclosureFailed: () => void },
+  lifecycle: {
+    onClose: () => void
+    utteranceBridge?: string
+    onDisclosureSpoken: (atMs: number) => void
+    onDisclosureFailed: () => void
+  },
 ): LifecycleSession {
   return new TwilioOpenAIRealtimeMediaStreamSession(socket, identity, options, lifecycle)
 }
