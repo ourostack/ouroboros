@@ -107,9 +107,9 @@ export function turnSpokeForTool(name: string, args: Record<string, string>, now
  * arguments, and `dispatched` fires only for a call that passed its guards. A call refused before its handler sends
  * nothing and is not noted. `onSpoke` may throw (a failed disk write), which stops the call before it runs.
  */
-export function outwardSendTracker(onSpoke: (spoke: TurnSpoke) => void): {
+export function outwardSendTracker(onSpoke: (spoke: TurnSpoke) => void | Promise<void>): {
   started(name: string, args: Record<string, string>): void
-  dispatched(name: string): void
+  dispatched(name: string): void | Promise<void>
 } {
   // Tool calls in a turn run one at a time, so the last started call is the one being dispatched.
   let last: { name: string; args: Record<string, string> } | null = null
@@ -121,7 +121,7 @@ export function outwardSendTracker(onSpoke: (spoke: TurnSpoke) => void): {
       const args = last?.name === name ? last.args : {}
       last = null
       const spoke = turnSpokeForTool(name, args)
-      if (spoke) onSpoke(spoke)
+      if (spoke) return onSpoke(spoke)
     },
   }
 }

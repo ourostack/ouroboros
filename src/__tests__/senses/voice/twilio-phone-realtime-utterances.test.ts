@@ -4,6 +4,7 @@ import * as path from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
+import * as atomicFile from "../../../heart/atomic-file"
 import * as mcp from "../../../repertoire/mcp-manager"
 import * as tools from "../../../repertoire/tools"
 import * as audio from "../../../senses/voice/audio-playback"
@@ -254,7 +255,7 @@ describe("OpenAI Realtime utterance outcomes", () => {
     vi.spyOn(tools, "execTool").mockImplementation(async (_name, _args, ctx) => {
       // Nothing is noted until the tool's own checks pass and it says it is about to run.
       spokeWhenRun.push((call.journal.get(id)?.spokeRecords ?? []).map((spoke) => spoke.kind))
-      ctx?.beforeHandler?.()
+      await ctx?.beforeHandler?.()
       spokeWhenRun.push((call.journal.get(id)?.spokeRecords ?? []).map((spoke) => spoke.kind))
       return "sent"
     })
@@ -338,6 +339,71 @@ describe("OpenAI Realtime utterance outcomes", () => {
       && (event.item as { output?: string }).output === "refused: nobody can approve this on a call")).toBe(true))
     expect(exec).not.toHaveBeenCalled()
     expect(call.journal.get("realtime-CAone-item-1")).toMatchObject({ spoke: false })
+  })
+
+  it("holds Realtime audio deltas in order until the async speech note lands, without blocking the event loop", async () => {
+    const call = await realtimeCall()
+    const id = "realtime-CAone-item-1"
+    await call.callerSays("item-1")
+
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const sentMedia: string[] = []
+    call.twilio.onSend.push((event) => {
+      if (event.event === "media") {
+        expect(call.journal.get(id)?.spoke).toBe(true)
+        sentMedia.push((event.media as { payload: string }).payload)
+      }
+    })
+    const delta1 = Buffer.alloc(160, 0x11).toString("base64")
+    const delta2 = Buffer.alloc(160, 0x22).toString("base64")
+    call.openai.send({ type: "response.created", response: { id: "resp-1" } })
+    call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-r1", content_index: 0, delta: delta1 })
+    call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-r1", content_index: 0, delta: delta2 })
+    await started.promise
+
+    // Event loop remains responsive while the note is in flight, and neither delta has gone to Twilio yet.
+    let timerRan = false
+    await new Promise<void>((resolve) => setTimeout(() => { timerRan = true; resolve() }, 10))
+    expect(timerRan).toBe(true)
+    expect(sentMedia).toEqual([])
+
+    release.resolve()
+    await vi.waitFor(() => expect(sentMedia).toEqual([delta1, delta2]))
+  })
+
+  it("drops queued Realtime audio deltas if barge-in clears playback before the async speech note lands", async () => {
+    const call = await realtimeCall()
+    await call.callerSays("item-1")
+
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const beforeMedia = call.twilio.sent.filter((event) => event.event === "media").length
+    call.openai.send({ type: "response.created", response: { id: "resp-1" } })
+    call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-r1", content_index: 0, delta: AUDIO })
+    await started.promise
+
+    for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
+    call.openai.send({ type: "input_audio_buffer.speech_started" })
+    await vi.waitFor(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
+
+    release.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(call.twilio.sent.filter((event) => event.event === "media")).toHaveLength(beforeMedia)
   })
 })
 
@@ -424,7 +490,7 @@ describe("OpenAI SIP utterance outcomes", () => {
     vi.spyOn(tools, "rejectionWithoutApprover").mockResolvedValue(null)
     vi.spyOn(tools, "execTool").mockImplementation(async (_name, _args, ctx) => {
       spokeWhenRun.push((call.journal.get(id)?.spokeRecords ?? []).map((spoke) => spoke.kind))
-      ctx?.beforeHandler?.()
+      await ctx?.beforeHandler?.()
       spokeWhenRun.push((call.journal.get(id)?.spokeRecords ?? []).map((spoke) => spoke.kind))
       return "sent"
     })
@@ -499,7 +565,7 @@ describe("Realtime and SIP utterances a stopped process left", () => {
   it("records them as failed once the bridge is listening, saying what the caller already heard", async () => {
     const { outputDir, agentRoot } = await outputFolder()
     const left = recordVoiceUtterance(outputDir, "sip-call_old-item-1", { callSid: "call_old", friendId: "ari", sessionKey: "phone", transport: "openai-sip" })!
-    left.noteSpoke({ kind: "speech:audio", sentAt: "2026-11-23T10:00:00.000Z", outboundRecordId: null, textHash: null, textLength: null })
+    await left.noteSpoke({ kind: "speech:audio", sentAt: "2026-11-23T10:00:00.000Z", outboundRecordId: null, textHash: null, textLength: null })
     recordVoiceUtterance(outputDir, "realtime-CAold-item-1", { callSid: "CAold", friendId: "ari", sessionKey: "phone", transport: "openai-realtime" })
     const server = await startTwilioPhoneBridgeServer({ ...baseOptions(outputDir, agentRoot, "ws://127.0.0.1:9"), port: 0, host: "127.0.0.1" })
     cleanups.push(() => closeTwilioPhoneBridgeServer(server))

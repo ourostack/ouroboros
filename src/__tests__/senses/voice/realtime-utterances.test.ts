@@ -28,15 +28,19 @@ function unanswered() {
 }
 
 describe("realtime utterance ledger", () => {
-  it("records what the caller said before a reply is asked for, and answers it once the reply's audio played", () => {
+  it("records what the caller said before a reply is asked for, and answers it once the reply's audio played", async () => {
     const { calls, outcome, pending } = ledger()
     calls.heard("item-1")
     expect(pending("realtime-CA-one-item-1")).toMatchObject({
       attempts: 1, spoke: false, payload: { callSid: "CA/one", friendId: "ari", sessionKey: "twilio-phone-ari", transport: "openai-realtime" },
     })
     calls.replyStarted("resp-1", true)
-    calls.speaking("resp-1")
-    calls.speaking("resp-1")
+    const first = calls.speaking("resp-1")
+    const second = calls.speaking("resp-1")
+    expect(first).toBeInstanceOf(Promise)
+    expect(second).toBe(first)
+    await first
+    expect(calls.speaking("resp-1")).toBeUndefined()
     expect(pending("realtime-CA-one-item-1")).toMatchObject({ spoke: true, spokeRecords: [expect.objectContaining({ kind: "speech:audio" })] })
     calls.played("resp-1")
     calls.played("resp-1")
@@ -51,31 +55,31 @@ describe("realtime utterance ledger", () => {
     expect(pending("sip-CA-one-caller-2")).not.toBeNull()
   })
 
-  it("lets one reply answer everything the caller said since the last one, and not a reply the call asked for itself", () => {
+  it("lets one reply answer everything the caller said since the last one, and not a reply the call asked for itself", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("greeting", false)
-    calls.speaking("greeting")
+    await calls.speaking("greeting")
     calls.played("greeting")
     expect(outcome("realtime-CA-one-item-1")).toBeNull()
     calls.heard("item-2")
     calls.replyStarted("", true)
     calls.replyStarted("resp-1", true)
     calls.replyStarted("resp-2", true)
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.played("resp-1")
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "answered" })
     expect(outcome("realtime-CA-one-item-2")).toMatchObject({ outcome: "answered" })
   })
 
-  it("gives a reply's utterances back to the next reply when it made no audio, such as one that only called a tool", () => {
+  it("gives a reply's utterances back to the next reply when it made no audio, such as one that only called a tool", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("tool-call", true)
     calls.replyDone("tool-call")
     calls.replyDone("unknown")
     calls.replyStarted("follow-up", true)
-    calls.speaking("follow-up")
+    await calls.speaking("follow-up")
     calls.replyDone("follow-up")
     expect(outcome("realtime-CA-one-item-1")).toBeNull()
     calls.played("follow-up")
@@ -94,78 +98,78 @@ describe("realtime utterance ledger", () => {
     expect(outcome("sip-CA-one-item-1")).toMatchObject({ outcome: "answered" })
   })
 
-  it("records a reply whose sent audio was cleared before any played as failed once it finished with nothing more to play", () => {
+  it("records a reply whose sent audio was cleared before any played as failed once it finished with nothing more to play", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
     calls.heard("item-2")
     calls.replyStarted("resp-2", true)
     calls.cutOff("the caller spoke again before the reply was played")
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.cutOff("the caller spoke again before the reply was played")
     expect(outcome("realtime-CA-one-item-1")).toBeNull()
     calls.replyDone("resp-1")
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "failed", detail: "the caller spoke again before the reply was played" })
     expect(outcome("realtime-CA-one-item-2")).toBeNull()
-    calls.speaking("resp-2")
+    await calls.speaking("resp-2")
     calls.played("resp-2")
     expect(outcome("realtime-CA-one-item-2")).toMatchObject({ outcome: "answered" })
   })
 
-  it("records a finished reply as failed as soon as its last audio is cleared", () => {
+  it("records a finished reply as failed as soon as its last audio is cleared", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.replyDone("resp-1")
     expect(outcome("realtime-CA-one-item-1")).toBeNull()
     calls.cutOff("audio a tool played took its place before the reply was played")
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "failed", detail: "audio a tool played took its place before the reply was played" })
   })
 
-  it("answers a reply whose later audio played after its first was cleared", () => {
+  it("answers a reply whose later audio played after its first was cleared", async () => {
     const { calls, outcome, pending } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.cutOff("the caller spoke again before the reply was played")
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.replyDone("resp-1")
     expect(pending("realtime-CA-one-item-1")?.spokeRecords).toHaveLength(1)
     calls.played("resp-1")
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "answered", attempts: 1 })
   })
 
-  it("says what cleared a reply when the call ends before more of it was sent", () => {
+  it("says what cleared a reply when the call ends before more of it was sent", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
-    calls.speaking("resp-1")
+    await calls.speaking("resp-1")
     calls.cutOff("the caller spoke again before the reply was played")
     calls.heard("item-2")
     calls.replyStarted("resp-2", true)
-    calls.speaking("resp-2")
+    await calls.speaking("resp-2")
     calls.cutOff("the caller spoke again before the reply was played")
-    calls.speaking("resp-2")
+    await calls.speaking("resp-2")
     calls.ended()
     expect(outcome("realtime-CA-one-item-1")).toMatchObject({ outcome: "failed", detail: "the caller spoke again before the reply was played" })
     expect(outcome("realtime-CA-one-item-2")).toMatchObject({ outcome: "failed", detail: "the call ended before the reply was played" })
   })
 
-  it("notes a tool that may message a person on every utterance still waiting, before it runs", () => {
+  it("notes a tool that may message a person on every utterance still waiting, before it runs", async () => {
     const { calls, pending } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
     calls.heard("item-2")
-    calls.toolSending("web_search", { query: "weather" })
-    calls.toolSending("send_message", { friendId: "self", content: "later" })
+    await calls.toolSending("web_search", { query: "weather" })
+    await calls.toolSending("send_message", { friendId: "self", content: "later" })
     expect(pending("realtime-CA-one-item-1")).toMatchObject({ spoke: false })
-    calls.toolSending("send_message", { friendId: "ari", content: "on my way", urgent: true })
+    await calls.toolSending("send_message", { friendId: "ari", content: "on my way", urgent: true })
     expect(pending("realtime-CA-one-item-1")).toMatchObject({ spokeRecords: [expect.objectContaining({ kind: "tool:send_message", textLength: 9 })] })
     expect(pending("realtime-CA-one-item-2")).toMatchObject({ spokeRecords: [expect.objectContaining({ kind: "tool:send_message" })] })
   })
 
-  it("records everything still waiting as failed when the call ends, or silent when a voicemail menu answered", () => {
+  it("records everything still waiting as failed when the call ends, or silent when a voicemail menu answered", async () => {
     const { calls, outcome } = ledger()
     vi.spyOn(nerves, "emitNervesEvent")
     calls.heard("item-1")
@@ -186,7 +190,7 @@ describe("realtime utterance ledger", () => {
     const answered = ledger()
     answered.calls.heard("item-1")
     answered.calls.replyStarted("resp-1", true)
-    answered.calls.speaking("resp-1")
+    await answered.calls.speaking("resp-1")
     answered.calls.played("resp-1")
     answered.calls.ended()
     expect(unanswered()).toHaveLength(2)
@@ -194,7 +198,7 @@ describe("realtime utterance ledger", () => {
     expect(voicemail.outcome("sip-CA-one-item-2")).toMatchObject({ outcome: "silent" })
   })
 
-  it("records what the call chose to end without speaking to as silent, and anything it spoke to or heard later as failed", () => {
+  it("records what the call chose to end without speaking to as silent, and anything it spoke to or heard later as failed", async () => {
     const { calls, outcome } = ledger()
     calls.heard("item-1")
     calls.replyStarted("resp-1", true)
@@ -203,7 +207,7 @@ describe("realtime utterance ledger", () => {
     calls.replyStarted("resp-2", true)
     calls.heard("item-3")
     calls.replyStarted("resp-3", true)
-    calls.speaking("resp-3")
+    await calls.speaking("resp-3")
     calls.hangingUp()
     calls.heard("item-4")
     calls.ended()

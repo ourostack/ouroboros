@@ -248,6 +248,29 @@ describe("McpManager", () => {
       expect(beforeCall.mock.invocationCallOrder[0]).toBeLessThan(clientInstances[1].callTool.mock.invocationCallOrder[0])
     })
 
+    it("awaits an async beforeCall hook before calling the MCP client", async () => {
+      const manager = new McpManager()
+      const view = await manager.start(OWNER, { mail: { command: "mail-server" } })
+      const release = Promise.withResolvers<void>()
+      const order: string[] = []
+      const beforeCall = vi.fn(async () => {
+        order.push("before-start")
+        await release.promise
+        order.push("before-done")
+      })
+      clientInstances[0].callTool.mockImplementationOnce(async () => {
+        order.push("client-call")
+        return { content: [{ type: "text", text: "sent" }] }
+      })
+
+      const pending = manager.callTool(fixtureBinding(view, "mail", "send_mail"), { to: "a@b.test" }, OWNER, beforeCall)
+      await vi.waitFor(() => expect(order).toEqual(["before-start"]))
+      expect(clientInstances[0].callTool).not.toHaveBeenCalled()
+      release.resolve()
+      await pending
+      expect(order).toEqual(["before-start", "before-done", "client-call"])
+    })
+
     it("returns error for unknown server", async () => {
       const manager = new McpManager()
 

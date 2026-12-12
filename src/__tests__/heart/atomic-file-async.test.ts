@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { writeFileAtomic } from "../../heart/atomic-file"
+import { writeFileAtomic, writeJsonAtomic } from "../../heart/atomic-file"
 
 let root = ""
 
@@ -28,6 +28,13 @@ describe("writeFileAtomic", () => {
     fs.mkdirSync(path.join(target, "occupied"), { recursive: true })
     await expect(writeFileAtomic(target, Buffer.from("bytes"))).rejects.toThrow()
     expect(fs.readdirSync(root)).toEqual(["dir-in-the-way"])
+  })
+
+  it("writes formatted JSON atomically via writeJsonAtomic", async () => {
+    const target = path.join(root, "nested", "record.json")
+    await writeJsonAtomic(target, { a: 1, ok: true })
+    expect(fs.readFileSync(target, "utf8")).toBe(`${JSON.stringify({ a: 1, ok: true }, null, 2)}\n`)
+    expect(fs.readdirSync(path.dirname(target))).toEqual(["record.json"])
   })
 })
 

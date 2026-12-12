@@ -244,7 +244,7 @@ export interface RunSenseTurnOptions {
    * Called just before a tool that messages a person runs (after its guards pass), so a sense can note the send on
    * disk and never replay the turn into sending it again. Throwing stops that call before it runs.
    */
-  onOutwardSend?: (spoke: TurnSpoke) => void
+  onOutwardSend?: (spoke: TurnSpoke) => void | Promise<void>
   /** Optional frontend event stream for attached clients and durable journals. */
   frontendEventSink?: FrontendTurnEventSink
 }
@@ -729,9 +729,7 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
       if (options.turnMetricsObserver) options.turnMetricsObserver.toolInvocationCount += 1
       emitFrontendEvent({ type: "tool_started", data: { name, args } })
     },
-    onToolDispatch: (name: string) => {
-      outwardSends?.dispatched(name)
-    },
+    onToolDispatch: (name: string) => outwardSends?.dispatched(name),
     onToolEnd: (name: string, _summary: string, success: boolean) => {
       if (name === "settle" && success) terminalDeliveryKind = "settle"
       emitFrontendEvent({ type: "tool_completed", data: { name, summary: _summary, success } })

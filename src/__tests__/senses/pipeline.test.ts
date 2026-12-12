@@ -768,6 +768,27 @@ describe("handleInboundTurn", () => {
       expect(claim.release).toHaveBeenCalledWith({ failed: false })
     })
 
+    it("waits for an async onToolDispatch hook before settling claimed pending messages", async () => {
+      const claim = claimOf()
+      const release = Promise.withResolvers<void>()
+      const callbacks = { ...makeCallbacks(), onToolDispatch: vi.fn(() => release.promise) }
+      const runAgent = vi.fn(async (_messages: unknown, turnCallbacks: { onToolStart(name: string, args: Record<string, string>): void; onToolDispatch?(name: string): void | Promise<void> }) => {
+        turnCallbacks.onToolStart("send_mail", { to: "ana" })
+        const dispatched = turnCallbacks.onToolDispatch?.("send_mail")
+        expect(claim.settle).not.toHaveBeenCalled()
+        release.resolve()
+        await dispatched
+        expect(claim.settle).toHaveBeenCalledOnce()
+        return { usage: usageData, outcome: "errored", errorClassification: "network-error" }
+      })
+      const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), runAgent: runAgent as unknown as InboundTurnInput["runAgent"], callbacks })
+
+      await handleInboundTurn(input)
+
+      expect(callbacks.onToolDispatch).toHaveBeenCalledWith("send_mail")
+      expect(claim.settle).toHaveBeenCalledOnce()
+    })
+
     it("puts claimed pending messages back when the turn's tool calls were all refused before a handler ran", async () => {
       const claim = claimOf()
       // A refused call (bad arguments, a loop guard, no approval path) or a find_tools lookup is shown as started

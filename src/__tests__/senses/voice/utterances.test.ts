@@ -4,6 +4,7 @@ import * as path from "node:path"
 import { spawnSync } from "node:child_process"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nerves from "../../../nerves/runtime"
+import * as atomicFile from "../../../heart/atomic-file"
 import { turnSpoke } from "../../../senses/turn-attempts"
 import {
   failLeftoverVoiceUtterances,
@@ -36,16 +37,64 @@ function emitted(name: string) {
 }
 
 describe("voice utterance records", () => {
-  it("keeps each utterance under the call output folder until its turn settles it", () => {
+  it("keeps each utterance under the call output folder until its turn settles it", async () => {
     const dir = outputDir()
     const utterance = recordVoiceUtterance(dir, "twilio-CA1-RE1", payload)!
     expect(fs.readdirSync(path.join(dir, "utterances", "pending-inbound"))).toHaveLength(1)
     utterance.beginAttempt()
-    utterance.noteSpoke(turnSpoke("speech:text", "Hello."))
+    await utterance.noteSpoke(turnSpoke("speech:text", "Hello."))
     expect(voiceUtterances(dir).get("twilio-CA1-RE1")).toMatchObject({ attempts: 1, spoke: true, payload })
     utterance.settle("answered")
     expect(voiceUtterances(dir).outcome("twilio-CA1-RE1")).toMatchObject({ outcome: "answered", attempts: 1 })
     expect(voiceUtterances(dir).pending()).toEqual([])
+  })
+
+  it("writes speech notes asynchronously without blocking the event loop, and serializes back-to-back notes and settle", async () => {
+    const dir = outputDir()
+    const utterance = recordVoiceUtterance(dir, "twilio-CA1-async", payload)!
+    utterance.beginAttempt()
+    const syncSpy = vi.spyOn(atomicFile, "writeJsonAtomicSync")
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let firstWrite = true
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementation(async (filePath, value) => {
+      if (firstWrite) {
+        firstWrite = false
+        started.resolve()
+        await release.promise
+      }
+      return realWrite(filePath, value)
+    })
+
+    const first = utterance.noteSpoke(turnSpoke("speech:speak", "One second."))
+    const second = utterance.noteSpoke(turnSpoke("speech:settle", "Done."))
+    await started.promise
+    // While the speech note is waiting on disk, other event-loop work still runs.
+    let timerRan = false
+    await new Promise<void>((resolve) => setTimeout(() => { timerRan = true; resolve() }, 10))
+    expect(timerRan).toBe(true)
+    expect(syncSpy).not.toHaveBeenCalled()
+
+    release.resolve()
+    await Promise.all([first, second])
+    expect(voiceUtterances(dir).get("twilio-CA1-async")?.spokeRecords?.map((spoke) => spoke.kind)).toEqual(["speech:speak", "speech:settle"])
+
+    // A settle while a note is in flight still wins and leaves no pending copy behind.
+    const lateStarted = Promise.withResolvers<void>()
+    const lateRelease = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      lateStarted.resolve()
+      await lateRelease.promise
+      return realWrite(filePath, value)
+    })
+    const late = utterance.noteSpoke(turnSpoke("speech:text", "Extra."))
+    await lateStarted.promise
+    utterance.settle("answered")
+    lateRelease.resolve()
+    await late
+    expect(voiceUtterances(dir).outcome("twilio-CA1-async")).toMatchObject({ outcome: "answered", attempts: 1 })
+    expect(fs.readdirSync(path.join(dir, "utterances", "pending-inbound"))).toEqual([])
   })
 
   it("knows an utterance it has already seen, pending or settled", () => {
@@ -79,14 +128,14 @@ describe("voice utterance records", () => {
     expect(voiceUtterances(dir).get("twilio-CA1-RE1")).not.toBeNull()
   })
 
-  it.skipIf(asRoot)("logs a try or a send it cannot note instead of costing the caller the answer", () => {
+  it.skipIf(asRoot)("logs a try or a send it cannot note instead of costing the caller the answer", async () => {
     const dir = outputDir()
     const utterance = recordVoiceUtterance(dir, "twilio-CA1-RE1", payload)!
     vi.spyOn(nerves, "emitNervesEvent")
     fs.chmodSync(path.join(dir, "utterances", "pending-inbound"), 0o500)
     try {
       expect(() => utterance.beginAttempt()).not.toThrow()
-      expect(() => utterance.noteSpoke(turnSpoke("speech:text", "Hello."))).not.toThrow()
+      await expect(utterance.noteSpoke(turnSpoke("speech:text", "Hello."))).resolves.toBeUndefined()
     } finally { fs.chmodSync(path.join(dir, "utterances", "pending-inbound"), 0o700) }
     expect(emitted("senses.voice_utterance_note_failed").map((event) => (event as { meta: { note: string } }).meta.note)).toEqual(["attempt", "speech:text"])
   })
@@ -113,12 +162,12 @@ describe("voice utterance records", () => {
     expect(emitted("senses.voice_utterance_record_failed")).toEqual([expect.objectContaining({ meta: expect.objectContaining({ error: "Error: EIO" }) })])
   })
 
-  it("records every utterance left from a stopped call as failed, naming what was already spoken", () => {
+  it("records every utterance left from a stopped call as failed, naming what was already spoken", async () => {
     const dir = outputDir()
     const journal = voiceUtterances(dir)
     recordVoiceUtterance(dir, "twilio-CA1-1", payload)
     const spoke = recordVoiceUtterance(dir, "twilio-CA1-2", payload)!
-    spoke.noteSpoke(turnSpoke("speech:text", "Half an answer.", null, Date.parse("2026-11-22T10:00:00.000Z")))
+    await spoke.noteSpoke(turnSpoke("speech:text", "Half an answer.", null, Date.parse("2026-11-22T10:00:00.000Z")))
     vi.spyOn(nerves, "emitNervesEvent")
     expect(failLeftoverVoiceUtterances(dir, "start")).toBe(2)
     expect(journal.outcome("twilio-CA1-1")).toMatchObject({

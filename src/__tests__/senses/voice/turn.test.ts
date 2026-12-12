@@ -2,6 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import * as atomicFile from "../../../heart/atomic-file"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import { runVoiceLoopbackTurn } from "../../../senses/voice/turn"
 import { recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
@@ -414,6 +415,7 @@ describe("voice loopback turn", () => {
 describe("voice turn outcomes", () => {
   const dirs: string[] = []
   afterEach(() => {
+    vi.restoreAllMocks()
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
   })
   function utterance(id: string) {
@@ -438,7 +440,7 @@ describe("voice turn outcomes", () => {
     }
     const runSenseTurn = vi.fn(async (request) => {
       await request.deliverySink?.onDelivery({ kind: "speak", text: "One second." })
-      request.onOutwardSend?.(turnSpoke("tool:send_message", null))
+      await request.onOutwardSend?.(turnSpoke("tool:send_message", null))
       await request.deliverySink?.onDelivery({ kind: "settle", text: "Done now." })
       return { response: "One second. Done now.", ponderDeferred: false }
     })
@@ -556,5 +558,75 @@ describe("voice turn outcomes", () => {
       transcript: buildVoiceTranscript({ utteranceId: "utt_no_record", text: "hi", source: "loopback" }),
     })
     expect(runSenseTurn.mock.calls[0]![0]).not.toHaveProperty("onOutwardSend")
+  })
+
+  it("writes speech notes asynchronously without blocking the event loop and finishes each note before TTS starts", async () => {
+    const realWrite = atomicFile.writeJsonAtomic
+    const syncSpy = vi.spyOn(atomicFile, "writeJsonAtomicSync")
+
+    // Case 1: deliverySink.onDelivery (streamed segments)
+    const seg = utterance("utt_async_segment")
+    const segStarted = Promise.withResolvers<void>()
+    const segRelease = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      segStarted.resolve()
+      await segRelease.promise
+      return realWrite(filePath, value)
+    })
+    const segTts: VoiceTtsService = {
+      synthesize: vi.fn(async (request) => {
+        expect(seg.journal.get("utt_async_segment")?.spokeRecords?.map((s) => s.kind)).toEqual(["speech:speak"])
+        return spoken(request.utteranceId)
+      }),
+    }
+    const segRun = runVoiceLoopbackTurn({
+      agentName: "slugger", friendId: "ari", sessionKey: "phone", tts: segTts, utterance: seg.turn,
+      runSenseTurn: vi.fn(async (request) => {
+        await request.deliverySink?.onDelivery({ kind: "speak", text: "Checking now." })
+        return { response: "Checking now.", ponderDeferred: false }
+      }),
+      transcript: buildVoiceTranscript({ utteranceId: "utt_async_segment", text: "status?", source: "loopback" }),
+    })
+    await segStarted.promise
+    // TTS has not started while the note is in flight, and event-loop timers still run.
+    let segTimerRan = false
+    await new Promise<void>((resolve) => setTimeout(() => { segTimerRan = true; resolve() }, 10))
+    expect(segTimerRan).toBe(true)
+    expect(segTts.synthesize).not.toHaveBeenCalled()
+    segRelease.resolve()
+    await segRun
+    expect(segTts.synthesize).toHaveBeenCalledOnce()
+
+    // Case 2: whole-reply fallback synthesis
+    const whole = utterance("utt_async_whole")
+    const wholeStarted = Promise.withResolvers<void>()
+    const wholeRelease = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      wholeStarted.resolve()
+      await wholeRelease.promise
+      return realWrite(filePath, value)
+    })
+    const wholeTts: VoiceTtsService = {
+      synthesize: vi.fn(async (request) => {
+        expect(whole.journal.get("utt_async_whole")?.spokeRecords?.map((s) => s.kind)).toEqual(["speech:text"])
+        return spoken(request.utteranceId)
+      }),
+    }
+    const wholeRun = runVoiceLoopbackTurn({
+      agentName: "slugger", friendId: "ari", sessionKey: "phone", tts: wholeTts, utterance: whole.turn,
+      runSenseTurn: vi.fn(async () => ({ response: "Loud and clear.", ponderDeferred: false })),
+      transcript: buildVoiceTranscript({ utteranceId: "utt_async_whole", text: "hear me?", source: "loopback" }),
+    })
+    await wholeStarted.promise
+    let wholeTimerRan = false
+    await new Promise<void>((resolve) => setTimeout(() => { wholeTimerRan = true; resolve() }, 10))
+    expect(wholeTimerRan).toBe(true)
+    expect(wholeTts.synthesize).not.toHaveBeenCalled()
+    wholeRelease.resolve()
+    await wholeRun
+    expect(wholeTts.synthesize).toHaveBeenCalledOnce()
+
+    // Sync atomic writes were used only for record/beginAttempt/settle, never for speech notes.
+    expect(syncSpy.mock.calls.filter(([, value]) => (value as { spoke?: boolean })?.spoke === true)).toEqual([])
   })
 })
