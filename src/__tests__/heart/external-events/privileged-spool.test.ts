@@ -8,9 +8,9 @@ import { pathToFileURL } from "node:url"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool } from "../../../heart/external-events/router"
-import { useButlerProduct } from "../../test-helpers/butler-product"
+import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../../test-helpers/butler-product"
 
-const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, authorityBarrierUsed: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false }))
+const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false, vanishLockOnStat: false, raceInitRename: false }))
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>()
   return {
@@ -35,6 +35,22 @@ vi.mock("node:fs", async (importOriginal) => {
       if (spoolMock.failReplayLockMkdir && String(target).endsWith("/.privileged-replay.lock")) throw Object.assign(new Error("denied"), { code: "EACCES" })
       return actual.mkdirSync(target, options as never)
     },
+    statSync(target: fs.PathLike, options?: unknown) {
+      if (spoolMock.vanishLockOnStat && String(target).endsWith("/.privileged-replay.lock")) {
+        spoolMock.vanishLockOnStat = false
+        actual.rmdirSync(target)
+      }
+      return actual.statSync(target, options as never)
+    },
+    renameSync(oldPath: fs.PathLike, newPath: fs.PathLike) {
+      if (spoolMock.raceInitRename && String(oldPath).includes(".init-") && String(newPath).endsWith("/sanctuary-usenet")) {
+        spoolMock.raceInitRename = false
+        const winnerLock = path.join(String(newPath), ".privileged-replay.lock")
+        actual.mkdirSync(winnerLock, { recursive: true })
+        actual.writeFileSync(path.join(winnerLock, "owner.json"), JSON.stringify({ token: "winner", pid: 1, processStart: "unknown", leaseUntil: "2099-01-01T00:00:00.000Z" }))
+      }
+      return actual.renameSync(oldPath, newPath)
+    },
     fstatSync(handle: number) {
       const stat = actual.fstatSync(handle)
       return spoolMock.changeOpenedFile ? new Proxy(stat, { get(value, property, receiver) { return property === "size" ? value.size + 1 : Reflect.get(value, property, receiver) } }) : stat
@@ -46,20 +62,6 @@ vi.mock("node:fs", async (importOriginal) => {
     unlinkSync(target: fs.PathLike) {
       if (spoolMock.preserveReplayLock && String(target).endsWith("/.privileged-replay.lock/owner.json")) return
       return actual.unlinkSync(target)
-    },
-    readdirSync(target: fs.PathLike, options?: unknown) {
-      const entries = actual.readdirSync(target, options as never)
-      const barrier = process.env.OURO_TEST_SCANNER_BARRIER
-      const eventRoot = process.env.OURO_TEST_SCANNER_EVENT_ROOT
-      if (barrier && eventRoot && !spoolMock.authorityBarrierUsed && path.resolve(String(target)).startsWith(path.resolve(eventRoot))) {
-        spoolMock.authorityBarrierUsed = true
-        actual.writeFileSync(`${barrier}.${process.pid}`, "ready")
-        const deadline = Date.now() + Number(process.env.OURO_TEST_SCANNER_BARRIER_WAIT_MS ?? 500)
-        while (Date.now() < deadline && actual.readdirSync(path.dirname(barrier)).filter((name) => name.startsWith(path.basename(barrier))).length < 2) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
-        }
-      }
-      return entries
     },
   }
 })
@@ -150,10 +152,137 @@ function runProducerProcess(producerPath: string, input: Record<string, unknown>
   })
 }
 
+interface ScannerProcessOutcome {
+  code: number | null
+  signal: NodeJS.Signals | null
+  stdout: string
+  stderr: string
+  spoolRoot: string
+  result: { accepted: number; rejected: number; replayed: number } | null
+}
+
+interface ScannerProcessConfig {
+  spoolRoot: string
+  eventRoot: string
+  resultPath: string
+  now?: string
+  donePath?: string
+  startBarrier?: { dir: string; prefix: string; id: string; count: number; waitMs: number }
+  lockBarrier?: { dir: string; inLockPrefix: string; releasePrefixes: string[]; inLockReleaseCount: number; waitMs: number }
+}
+
+const SCANNER_CHILD_SCRIPT = [
+  "const fs = require('node:fs');",
+  "const path = require('node:path');",
+  "const ts = require('typescript');",
+  "const config = JSON.parse(process.argv[1]);",
+  "const actual = {",
+  "  lstatSync: fs.lstatSync.bind(fs),",
+  "  readFileSync: fs.readFileSync.bind(fs),",
+  "  readdirSync: fs.readdirSync.bind(fs),",
+  "  writeFileSync: fs.writeFileSync.bind(fs),",
+  "};",
+  "const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);",
+  "require.extensions['.ts'] = (mod, filename) => {",
+  "  const source = actual.readFileSync(filename, 'utf8');",
+  "  const { outputText } = ts.transpileModule(source, {",
+  "    fileName: filename,",
+  "    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },",
+  "  });",
+  "  mod._compile(outputText, filename);",
+  "};",
+  "const resolvedSpool = path.resolve(config.spoolRoot);",
+  "const resolvedEventRoot = path.resolve(config.eventRoot);",
+  "let lockBarrierUsed = false;",
+  "fs.lstatSync = (target, ...rest) => {",
+  "  const stat = actual.lstatSync(target, ...rest);",
+  "  const resolved = path.resolve(String(target));",
+  "  if (resolved !== resolvedSpool && path.dirname(resolved) !== resolvedSpool) return stat;",
+  "  return new Proxy(stat, { get(value, property, receiver) { return property === 'uid' ? 0 : Reflect.get(value, property, receiver); } });",
+  "};",
+  "fs.readFileSync = (target, ...rest) => {",
+  "  if (target === '/proc/self/mountinfo') return config.mountInfoLine;",
+  "  return actual.readFileSync(target, ...rest);",
+  "};",
+  "fs.readdirSync = (target, ...rest) => {",
+  "  const entries = actual.readdirSync(target, ...rest);",
+  "  if (config.lockBarrier && !lockBarrierUsed && path.resolve(String(target)).startsWith(resolvedEventRoot)) {",
+  "    lockBarrierUsed = true;",
+  "    const b = config.lockBarrier;",
+  "    actual.writeFileSync(path.join(b.dir, `${b.inLockPrefix}.${process.pid}`), 'ready');",
+  "    const deadline = Date.now() + b.waitMs;",
+  "    while (Date.now() < deadline) {",
+  "      const names = actual.readdirSync(b.dir);",
+  "      const inLockCount = names.filter((name) => name.startsWith(`${b.inLockPrefix}.`)).length;",
+  "      const released = b.releasePrefixes.some((prefix) => names.some((name) => name.startsWith(prefix)));",
+  "      if (released || (b.inLockReleaseCount > 0 && inLockCount >= b.inLockReleaseCount)) break;",
+  "      sleep(10);",
+  "    }",
+  "  }",
+  "  return entries;",
+  "};",
+  "try {",
+  "  const { BUTLER_AGENT_NAMES } = require(path.join(config.repoRoot, 'src/heart/butler-agent'));",
+  "  const { loadProduct } = require(path.join(config.repoRoot, 'src/heart/product/active'));",
+  "  loadProduct(config.butlerProductPath, () => ({ product: { seamVersion: 1, id: 'butler', agents: [...BUTLER_AGENT_NAMES] } }));",
+  "  const { scanPrivilegedEventSpool } = require(path.join(config.repoRoot, 'src/heart/external-events/router'));",
+  "  if (config.startBarrier) {",
+  "    const sb = config.startBarrier;",
+  "    actual.writeFileSync(path.join(sb.dir, `${sb.prefix}.${sb.id}`), 'arrived');",
+  "    const deadline = Date.now() + sb.waitMs;",
+  "    while (Date.now() < deadline && actual.readdirSync(sb.dir).filter((name) => name.startsWith(`${sb.prefix}.`)).length < sb.count) sleep(10);",
+  "    const arrived = actual.readdirSync(sb.dir).filter((name) => name.startsWith(`${sb.prefix}.`)).length;",
+  "    if (arrived < sb.count) throw new Error(`start barrier timed out: saw ${arrived}/${sb.count}`);",
+  "  }",
+  "  let result;",
+  "  try {",
+  "    result = scanPrivilegedEventSpool({ spoolRoot: config.spoolRoot, eventRoot: config.eventRoot, now: () => config.now });",
+  "  } finally {",
+  "    if (config.donePath) actual.writeFileSync(config.donePath, 'done');",
+  "  }",
+  "  actual.writeFileSync(config.resultPath, JSON.stringify(result));",
+  "} catch (error) {",
+  "  process.stderr.write(`${error && error.stack ? error.stack : String(error)}\\n`);",
+  "  process.exitCode = 1;",
+  "}",
+].join("\n")
+
+function spawnScannerProcess(options: ScannerProcessConfig): { pid: number | undefined; completion: Promise<ScannerProcessOutcome> } {
+  const repoRoot = path.resolve(__dirname, "../../../..")
+  const payload = {
+    ...options,
+    now: options.now ?? NOW,
+    repoRoot,
+    butlerProductPath: BUTLER_PRODUCT_PATH,
+    mountInfoLine: `1 1 0:1 / ${options.spoolRoot.replace(/ /gu, "\\040")} ro,nosuid,nodev - bind none ro\n`,
+  }
+  const child = spawn(process.execPath, ["-e", SCANNER_CHILD_SCRIPT, JSON.stringify(payload)], {
+    stdio: ["ignore", "pipe", "pipe"],
+    cwd: repoRoot,
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (chunk) => { stdout += String(chunk) })
+  child.stderr.on("data", (chunk) => { stderr += String(chunk) })
+  const completion = new Promise<ScannerProcessOutcome>((resolve) => {
+    child.on("close", (code, signal) => {
+      let result: ScannerProcessOutcome["result"] = null
+      if (fs.existsSync(options.resultPath)) {
+        try { result = JSON.parse(fs.readFileSync(options.resultPath, "utf8")) } catch { result = null }
+      }
+      resolve({ code, signal, stdout, stderr, spoolRoot: options.spoolRoot, result })
+    })
+  })
+  return { pid: child.pid, completion }
+}
+
+function formatScannerOutcomes(outcomes: ScannerProcessOutcome[]): string {
+  return JSON.stringify(outcomes.map(({ code, signal, result, stdout, stderr }) => ({ code, signal, result, stdout, stderr })), null, 2)
+}
+
 afterEach(() => {
   spoolMock.root = ""
   spoolMock.readOnly = false
-  spoolMock.authorityBarrierUsed = false
   spoolMock.mountInfo = null
   spoolMock.mountReadError = false
   spoolMock.replaceLockOwner = false
@@ -162,6 +291,8 @@ afterEach(() => {
   spoolMock.preserveReplayLock = false
   spoolMock.oversizedFdRead = false
   spoolMock.skipDurabilityFsync = false
+  spoolMock.vanishLockOnStat = false
+  spoolMock.raceInitRename = false
   for (const value of roots.splice(0)) fs.rmSync(value, { recursive: true, force: true })
 })
 
@@ -425,37 +556,30 @@ describe("privileged external-event spool", () => {
   it("serializes scanner processes before accepting one nonce under different event IDs", async () => {
     const eventRoot = root("ouro-scanner-process-events")
     const barrierDir = root("ouro-scanner-process-barrier")
-    const barrier = path.join(barrierDir, "ready")
-    const testPath = path.resolve(__filename)
-    const vitestPath = path.resolve("node_modules/vitest/vitest.mjs")
-    const run = (index: number): Promise<{ code: number | null; result: { accepted: number; rejected: number; replayed: number } }> => new Promise((resolve) => {
+    const run = (index: number): Promise<ScannerProcessOutcome> => {
       const spoolRoot = root(`ouro-scanner-process-spool-${index}`)
       fs.chmodSync(spoolRoot, 0o755)
       writeSpoolFile(spoolRoot, envelope({ incidentKey: `process-${index}`, transitionId: `process-${index}`, nonce: "e".repeat(64) }))
-      const resultPath = path.join(barrierDir, `result-${index}.json`)
-      const child = spawn(process.execPath, [vitestPath, "run", testPath, "-t", "scanner child process"], {
-        stdio: "ignore",
-        env: { ...process.env, OURO_TEST_SCANNER_CHILD: "1", OURO_TEST_SCANNER_SPOOL_ROOT: spoolRoot, OURO_TEST_SCANNER_EVENT_ROOT: eventRoot, OURO_TEST_SCANNER_RESULT: resultPath, OURO_TEST_SCANNER_BARRIER: barrier },
-      })
-      child.on("close", (code) => resolve({ code, result: JSON.parse(fs.readFileSync(resultPath, "utf8")) }))
-    })
+      return spawnScannerProcess({
+        spoolRoot,
+        eventRoot,
+        resultPath: path.join(barrierDir, `result-${index}.json`),
+        donePath: path.join(barrierDir, `done.${index}`),
+        startBarrier: { dir: barrierDir, prefix: "arrived", id: String(index), count: 2, waitMs: 10_000 },
+        lockBarrier: { dir: barrierDir, inLockPrefix: "in-lock", releasePrefixes: ["done."], inLockReleaseCount: 2, waitMs: 10_000 },
+      }).completion
+    }
     const outcomes = await Promise.all([run(1), run(2)])
-    expect(outcomes.map((outcome) => outcome.code)).toEqual([0, 0])
-    expect(outcomes.reduce((total, outcome) => total + outcome.result.accepted, 0)).toBe(1)
-    expect(outcomes.reduce((total, outcome) => total + outcome.result.replayed, 0)).toBe(0)
-    expect(outcomes.reduce((total, outcome) => total + outcome.result.rejected, 0)).toBe(0)
-    const retryRoot = roots.find((value) => value.includes("spool-2"))!
-    spoofRootOwnership(retryRoot)
-    expect(scanPrivilegedEventSpool({ spoolRoot: retryRoot, eventRoot, now: () => NOW }).replayed).toBe(1)
+    expect(outcomes.map((outcome) => outcome.code), formatScannerOutcomes(outcomes)).toEqual([0, 0])
+    expect(outcomes.every((outcome) => outcome.result !== null), formatScannerOutcomes(outcomes)).toBe(true)
+    expect(outcomes.reduce((total, outcome) => total + outcome.result!.accepted, 0), formatScannerOutcomes(outcomes)).toBe(1)
+    expect(outcomes.reduce((total, outcome) => total + outcome.result!.replayed, 0), formatScannerOutcomes(outcomes)).toBe(0)
+    expect(outcomes.reduce((total, outcome) => total + outcome.result!.rejected, 0), formatScannerOutcomes(outcomes)).toBe(0)
+    expect(listExternalEventStatus(eventRoot)).toHaveLength(1)
+    const contender = outcomes.find((outcome) => outcome.result!.accepted === 0)!
+    spoofRootOwnership(contender.spoolRoot)
+    expect(scanPrivilegedEventSpool({ spoolRoot: contender.spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
   }, 15_000)
-
-  it.skipIf(process.env.OURO_TEST_SCANNER_CHILD !== "1")("scanner child process", () => {
-    const spoolRoot = process.env.OURO_TEST_SCANNER_SPOOL_ROOT!
-    const eventRoot = process.env.OURO_TEST_SCANNER_EVENT_ROOT!
-    spoofRootOwnership(spoolRoot)
-    const result = scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })
-    fs.writeFileSync(process.env.OURO_TEST_SCANNER_RESULT!, JSON.stringify(result))
-  })
 
   it("does not steal an aged global replay lock from its live PID and process start owner", async () => {
     const eventRoot = root("ouro-scanner-live-lease-events")
@@ -466,33 +590,42 @@ describe("privileged external-event spool", () => {
       writeSpoolFile(spoolRoot, envelope({ incidentKey: `lease-${index}`, transitionId: `lease-${index}`, nonce: "f".repeat(64) }))
     }
     const barrierDir = root("ouro-scanner-live-lease-barrier")
-    const barrier = path.join(barrierDir, "ready")
     const resultPath = path.join(barrierDir, "result.json")
-    const child = spawn(process.execPath, [path.resolve("node_modules/vitest/vitest.mjs"), "run", path.resolve(__filename), "-t", "scanner child process"], {
-      stdio: "ignore",
-      env: { ...process.env, OURO_TEST_SCANNER_CHILD: "1", OURO_TEST_SCANNER_SPOOL_ROOT: holderRoot, OURO_TEST_SCANNER_EVENT_ROOT: eventRoot, OURO_TEST_SCANNER_RESULT: resultPath, OURO_TEST_SCANNER_BARRIER: barrier, OURO_TEST_SCANNER_BARRIER_WAIT_MS: "5000" },
+    const holder = spawnScannerProcess({
+      spoolRoot: holderRoot,
+      eventRoot,
+      resultPath,
+      lockBarrier: { dir: barrierDir, inLockPrefix: "ready", releasePrefixes: ["release"], inLockReleaseCount: 0, waitMs: 10_000 },
     })
+    let earlyExit: ScannerProcessOutcome | null = null
+    void holder.completion.then((outcome) => { earlyExit = outcome })
     const readyPath = async (): Promise<string> => {
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline) {
         const found = fs.readdirSync(barrierDir).find((name) => name.startsWith("ready."))
         if (found) return path.join(barrierDir, found)
+        if (earlyExit) throw new Error(`scanner child exited before acquiring its replay lease: ${formatScannerOutcomes([earlyExit])}`)
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
       throw new Error("scanner child did not acquire its replay lease")
     }
-    await readyPath()
-    const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
-    const owner = JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8"))
-    expect(owner).toMatchObject({ token: expect.any(String), pid: expect.any(Number), processStart: expect.any(String), leaseUntil: expect.any(String) })
-    fs.utimesSync(lockPath, new Date(0), new Date(0))
-    spoofRootOwnership(contenderRoot)
-    const started = Date.now()
-    expect(scanPrivilegedEventSpool({ spoolRoot: contenderRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
-    expect(Date.now() - started).toBeLessThan(1_000)
-    expect(JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8")).token).toBe(owner.token)
-    fs.writeFileSync(`${barrier}.release`, "release")
-    await new Promise<void>((resolve, reject) => child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`scanner child exited ${code}`))))
+    try {
+      await readyPath()
+      const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+      const owner = JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8"))
+      expect(owner).toMatchObject({ token: expect.any(String), pid: holder.pid, processStart: expect.any(String), leaseUntil: expect.any(String) })
+      fs.utimesSync(lockPath, new Date(0), new Date(0))
+      spoofRootOwnership(contenderRoot)
+      const started = Date.now()
+      expect(scanPrivilegedEventSpool({ spoolRoot: contenderRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+      expect(Date.now() - started).toBeLessThan(1_000)
+      expect(JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8")).token).toBe(owner.token)
+    } finally {
+      fs.writeFileSync(path.join(barrierDir, "release"), "release")
+    }
+    const outcome = await holder.completion
+    expect(outcome.code, formatScannerOutcomes([outcome])).toBe(0)
+    expect(outcome.result, formatScannerOutcomes([outcome])).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
   }, 15_000)
 
   it.each([
@@ -611,7 +744,12 @@ describe("privileged external-event spool", () => {
     fs.chmodSync(inaccessible, 0o755)
     spoofRootOwnership(inaccessible)
     spoolMock.failReplayLockMkdir = true
-    expect(() => scanPrivilegedEventSpool({ spoolRoot: inaccessible, eventRoot: root("ouro-privileged-lock-inaccessible-events") })).toThrow("denied")
+    const inaccessibleFreshEvents = root("ouro-privileged-lock-inaccessible-events")
+    expect(() => scanPrivilegedEventSpool({ spoolRoot: inaccessible, eventRoot: inaccessibleFreshEvents })).toThrow("denied")
+    expect(fs.readdirSync(path.join(inaccessibleFreshEvents, "sanctuary"))).toEqual([])
+    const inaccessibleExistingEvents = root("ouro-privileged-lock-inaccessible-existing-events")
+    fs.mkdirSync(path.join(inaccessibleExistingEvents, "sanctuary", "sanctuary-usenet"), { recursive: true })
+    expect(() => scanPrivilegedEventSpool({ spoolRoot: inaccessible, eventRoot: inaccessibleExistingEvents })).toThrow("denied")
     spoolMock.failReplayLockMkdir = false
 
     const replacedSpool = root("ouro-privileged-lock-replaced")
@@ -622,6 +760,30 @@ describe("privileged external-event spool", () => {
     spoolMock.replaceLockOwner = true
     expect(() => scanPrivilegedEventSpool({ spoolRoot: replacedSpool, eventRoot: replacedEvents })).toThrow("ownership changed")
     spoolMock.replaceLockOwner = false
+  })
+
+  it("treats a replay lock that disappears mid-release as contention instead of throwing", () => {
+    const spoolRoot = root("ouro-privileged-lock-vanished")
+    const eventRoot = root("ouro-privileged-lock-vanished-events")
+    fs.chmodSync(spoolRoot, 0o755)
+    spoofRootOwnership(spoolRoot)
+    const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
+    fs.mkdirSync(lockPath, { recursive: true })
+    spoolMock.vanishLockOnStat = true
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+    spoolMock.vanishLockOnStat = false
+  })
+
+  it("cleans up its init staging folder and yields when a concurrent scanner initializes the source first", () => {
+    const spoolRoot = root("ouro-privileged-lock-race-init")
+    const eventRoot = root("ouro-privileged-lock-race-init-events")
+    fs.chmodSync(spoolRoot, 0o755)
+    writeSpoolFile(spoolRoot, envelope())
+    spoofRootOwnership(spoolRoot)
+    spoolMock.raceInitRename = true
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+    spoolMock.raceInitRename = false
+    expect(fs.readdirSync(path.join(eventRoot, "sanctuary"))).toEqual(["sanctuary-usenet"])
   })
 
   it("fails closed when stale replay-lock cleanup cannot remove unknown contents", () => {

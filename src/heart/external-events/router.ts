@@ -1341,51 +1341,90 @@ function isPrivilegedLockOwner(value: unknown): value is PrivilegedLockOwner {
     && typeof owner.processStart === "string" && owner.processStart.length > 0 && canonicalIso(owner.leaseUntil)
 }
 
-function acquirePrivilegedReplayLock(sourceDir: string): PrivilegedLockHandle | null {
-  fs.mkdirSync(sourceDir, { recursive: true })
+function privilegedReplayLockHandle(lockPath: string, ownerPath: string, token: string, owner: () => PrivilegedLockOwner): PrivilegedLockHandle {
+  return {
+    refresh() {
+      const current: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
+      if (!isPrivilegedLockOwner(current) || current.token !== token) throw new Error("Privileged replay lock ownership changed")
+      atomicWriteJson(ownerPath, owner(), "Privileged replay lock owner")
+    },
+    release() {
+      try {
+        const current: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
+        if (!isPrivilegedLockOwner(current) || current.token !== token) return
+        fs.unlinkSync(ownerPath)
+        fs.rmdirSync(lockPath)
+      } catch { /* a replaced owner must retain its lock */ }
+    },
+  }
+}
+
+function removeEmptyReplayInitDir(initDir: string, initLockPath: string, initOwnerPath: string): void {
+  if (fs.existsSync(initOwnerPath)) fs.unlinkSync(initOwnerPath)
+  if (fs.existsSync(initLockPath)) fs.rmdirSync(initLockPath)
+  fs.rmdirSync(initDir)
+}
+
+function acquirePrivilegedReplayLock(sourceDir: string): { lock: PrivilegedLockHandle; sourceExisted: boolean } | null {
   const lockPath = path.join(sourceDir, ".privileged-replay.lock")
   const ownerPath = path.join(lockPath, "owner.json")
   const token = randomUUID()
   const owner = (): PrivilegedLockOwner => ({ token, pid: process.pid, processStart: currentProcessStart, leaseUntil: new Date(Date.now() + 30_000).toISOString() })
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  if (!fs.existsSync(sourceDir)) {
+    const parentDir = path.dirname(sourceDir)
+    fs.mkdirSync(parentDir, { recursive: true })
+    // Stage the first lock inside a sibling init directory and rename atomically into sourceDir so a
+    // racing scanner cannot observe a newly-created sourceDir before its lock and manifest exist.
+    const initDir = path.join(parentDir, `.${path.basename(sourceDir)}.init-${token}`)
+    const initLockPath = path.join(initDir, ".privileged-replay.lock")
+    const initOwnerPath = path.join(initLockPath, "owner.json")
+    fs.mkdirSync(initDir)
+    try {
+      fs.mkdirSync(initLockPath, { mode: 0o700 })
+      atomicWriteJson(initOwnerPath, owner(), "Privileged replay lock owner")
+    } catch (error) {
+      removeEmptyReplayInitDir(initDir, initLockPath, initOwnerPath)
+      throw error
+    }
+    try {
+      fs.renameSync(initDir, sourceDir)
+      return { lock: privilegedReplayLockHandle(lockPath, ownerPath, token, owner), sourceExisted: false }
+    } catch {
+      removeEmptyReplayInitDir(initDir, initLockPath, initOwnerPath)
+    }
+  }
+  const tryCreateLock = (): { lock: PrivilegedLockHandle; sourceExisted: boolean } | null => {
     try {
       fs.mkdirSync(lockPath, { mode: 0o700 })
       atomicWriteJson(ownerPath, owner(), "Privileged replay lock owner")
-      return {
-        refresh() {
-          const current: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
-          if (!isPrivilegedLockOwner(current) || current.token !== token) throw new Error("Privileged replay lock ownership changed")
-          atomicWriteJson(ownerPath, owner(), "Privileged replay lock owner")
-        },
-        release() {
-          try {
-            const current: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
-            if (!isPrivilegedLockOwner(current) || current.token !== token) return
-            fs.unlinkSync(ownerPath)
-            fs.rmdirSync(lockPath)
-          } catch { /* a replaced owner must retain its lock */ }
-        },
-      }
+      return { lock: privilegedReplayLockHandle(lockPath, ownerPath, token, owner), sourceExisted: true }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      let existing: PrivilegedLockOwner | null = null
-      try {
-        const parsed: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
-        if (isPrivilegedLockOwner(parsed)) existing = parsed
-      } catch { /* incomplete owner is bounded by the directory lease */ }
-      if (existing && ownerProcessIsLive(existing)) return null
-      const leaseActive = existing ? Date.parse(existing.leaseUntil) > Date.now() : Date.now() - fs.statSync(lockPath).mtimeMs <= 30_000
-      if (leaseActive) return null
-      const stalePath = `${lockPath}.stale-${token}`
-      try { fs.renameSync(lockPath, stalePath) } catch { return null }
-      try {
-        const staleOwner = path.join(stalePath, "owner.json")
-        if (fs.existsSync(staleOwner)) fs.unlinkSync(staleOwner)
-        fs.rmdirSync(stalePath)
-      } catch { return null }
+      return null
     }
   }
-  return null
+  const direct = tryCreateLock()
+  if (direct) return direct
+  let existing: PrivilegedLockOwner | null = null
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(ownerPath, "utf8"))
+    if (isPrivilegedLockOwner(parsed)) existing = parsed
+  } catch { /* incomplete owner is bounded by the directory lease */ }
+  if (existing && ownerProcessIsLive(existing)) return null
+  let leaseActive: boolean
+  if (existing) leaseActive = Date.parse(existing.leaseUntil) > Date.now()
+  else {
+    try { leaseActive = Date.now() - fs.statSync(lockPath).mtimeMs <= 30_000 } catch { return null }
+  }
+  if (leaseActive) return null
+  const stalePath = `${lockPath}.stale-${token}`
+  try { fs.renameSync(lockPath, stalePath) } catch { return null }
+  try {
+    const staleOwner = path.join(stalePath, "owner.json")
+    if (fs.existsSync(staleOwner)) fs.unlinkSync(staleOwner)
+    fs.rmdirSync(stalePath)
+  } catch { return null }
+  return tryCreateLock()
 }
 
 function replayStatePath(eventRoot: string, agent: string): string {
@@ -1455,7 +1494,6 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
   const eventRoot = options.eventRoot ?? getExternalEventRoot()
   const agent = options.agent ?? "sanctuary"
   const sourceDir = path.dirname(replayStatePath(eventRoot, agent))
-  const sourceExisted = fs.existsSync(sourceDir)
   let rootSafe = false
   try {
     const root = fs.lstatSync(options.spoolRoot)
@@ -1463,8 +1501,9 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
   } catch { rootSafe = false }
   if (!rootSafe) rejected = Math.max(1, entries.length)
   else {
-    const replayLock = acquirePrivilegedReplayLock(sourceDir)
-    if (replayLock) try {
+    const acquired = acquirePrivilegedReplayLock(sourceDir)
+    if (acquired) try {
+      const { lock: replayLock, sourceExisted } = acquired
       const initialNow = options.now?.() ?? new Date().toISOString()
       let replayState: PrivilegedReplayState
       try { replayState = loadReplayState(eventRoot, agent, sourceExisted, initialNow) } catch {
@@ -1521,7 +1560,7 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
         else rejected += 1
       }
       }
-    } finally { replayLock.release() }
+    } finally { acquired.lock.release() }
   }
   emitNervesEvent({ component: "daemon", event: "daemon.privileged_event_spool_scan", message: "scanned privileged external-event spool", meta: { accepted, rejected, replayed } })
   return { accepted, rejected, replayed }
