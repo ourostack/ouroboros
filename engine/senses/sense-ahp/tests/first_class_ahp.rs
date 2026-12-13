@@ -128,18 +128,12 @@ fn host_push(host: &MockHost, id: u64, params: Value) {
     let mut value = params;
     host.stamp(&mut value, &host.meta());
     assert!(host.push_raw(method::OUTBOUND, value, Some(id)));
-    let deadline = Instant::now() + T;
-    loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .expect("the sense answered the outbound");
-        if let Some(Frame::Response { id: rid, outcome }) = host.recv(left)
-            && rid == id
-        {
-            assert!(outcome.is_ok(), "{outcome:?}");
-            return;
-        }
-    }
+    // Keeps what the sense sends before its answer: ending a turn starts the next queued one,
+    // whose `sense.inbound` can arrive ahead of the response to this push.
+    let outcome = host
+        .recv_response(id, T)
+        .expect("the sense answered the outbound");
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 fn outbound(chat: &str, key: &str, kind: &str, stream: Option<&str>, text: &str) -> Value {

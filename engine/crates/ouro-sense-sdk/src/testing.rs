@@ -7,6 +7,7 @@ use crate::protocol::{
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, duplex, lock};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,6 +20,8 @@ pub struct MockHost {
     to_plugin: Arc<Mutex<Option<FrameWriter>>>,
     seq: AtomicU64,
     frames: Mutex<Receiver<Frame>>,
+    /// Frames read past while waiting for a response, handed out first by [`MockHost::recv`].
+    held: Mutex<VecDeque<Frame>>,
     pub handshakes: Mutex<Receiver<HandshakeParams>>,
 }
 
@@ -129,6 +132,7 @@ impl MockHost {
             to_plugin,
             seq: AtomicU64::new(1),
             frames: Mutex::new(frames_rx),
+            held: Mutex::new(VecDeque::new()),
             handshakes: Mutex::new(hs_rx),
         };
         (host, MockConnector { host: inner })
@@ -173,8 +177,38 @@ impl MockHost {
         }
     }
 
+    /// The next frame the plugin sent, oldest first, including any [`MockHost::recv_response`]
+    /// read past.
     pub fn recv(&self, timeout: Duration) -> Option<Frame> {
+        if let Some(f) = lock(&self.held).pop_front() {
+            return Some(f);
+        }
         lock(&self.frames).recv_timeout(timeout).ok()
+    }
+
+    /// Waits for the plugin's response to request `id`. Every other frame that arrives first
+    /// is kept for later `recv` calls, so a request the plugin sends before answering (such as
+    /// the next queued `sense.inbound`) is not lost.
+    pub fn recv_response(&self, id: u64, timeout: Duration) -> Option<Result<Value, RpcError>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut passed = Vec::new();
+        let found = loop {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break None;
+            };
+            let held_next = lock(&self.held).pop_front();
+            let next = held_next.or_else(|| lock(&self.frames).recv_timeout(left).ok());
+            match next {
+                Some(Frame::Response { id: rid, outcome }) if rid == id => break Some(outcome),
+                Some(other) => passed.push(other),
+                None => break None,
+            }
+        };
+        let mut held = lock(&self.held);
+        for f in passed.into_iter().rev() {
+            held.push_front(f);
+        }
+        found
     }
 
     /// Waits for a frame with this method, discarding others (such as heartbeats).
