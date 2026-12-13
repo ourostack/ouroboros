@@ -4481,7 +4481,7 @@ describe("handleInboundTurn step-limit auto-continuation", () => {
     }
   })
 
-  it("auto-continues private inner turns that rested at the step ceiling even without onClearText", async () => {
+  it("auto-continues private-runtime turns that rested at the step ceiling even without onClearText", async () => {
     const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
     const callbacks = makeCallbacks()
     delete (callbacks as Partial<ChannelCallbacks>).onClearText
