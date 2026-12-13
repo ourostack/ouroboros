@@ -2,6 +2,10 @@
 //! conversations are served one turn at a time in arrival order, every outbound write is
 //! journaled as `attempted` before it happens, and recovery after a crash stops and
 //! reconciles rather than guessing.
+//!
+//! A running turn can be steered: a follow-up from the same person joins it before its next
+//! model step instead of waiting behind it, and a barge-in cancels it at once (see
+//! [`crate::steer`]).
 
 use crate::auth::Authenticator;
 use crate::compose;
@@ -13,6 +17,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::runner::{ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner};
+use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
     RecoveryDecision, SideEffectAttempt, TurnStart,
@@ -72,12 +77,192 @@ struct Job {
     sense_id: String,
     key: String,
     params: InboundParams,
+    /// The words it steers a running turn with, when it asked to and its content can.
+    steer: Option<String>,
 }
 
-#[derive(Default)]
+/// A conversation with a worker: the turn in progress and the messages waiting behind it. It
+/// exists exactly while its worker runs, so a status read never finds one without a turn.
 struct Conv {
+    turn: Turn,
     queue: VecDeque<Job>,
-    running: bool,
+}
+
+/// The turn a conversation's worker is on, from taking up its job until it is finished.
+struct Turn {
+    key: String,
+    sense_id: String,
+    transport: String,
+    conversation_id: String,
+    /// The sender the turn answers, by external id.
+    sender: String,
+    session_id: String,
+    attempt: Option<u32>,
+    started_ms: u64,
+    /// Open while the turn's model loop runs.
+    mailbox: Option<Mailbox>,
+    /// Steering messages the turn took in. They settle with it: completed when it completes,
+    /// otherwise left for replay like it.
+    absorbed: Vec<Job>,
+}
+
+/// A running turn's control handle and the guidance queued on it, oldest first. `None` is
+/// guidance a host caller sent rather than a journaled message.
+struct Mailbox {
+    token: CancelToken,
+    steers: Vec<Option<Job>>,
+}
+
+/// Guidance a turn never saw when its mailbox closed.
+#[derive(Default)]
+struct Unseen {
+    transport: String,
+    turn_key: String,
+    /// Messages put back at the front of the queue, to run next as their own turns.
+    requeued: usize,
+    /// Guidance from host callers, which has no message to run.
+    dropped: usize,
+}
+
+impl Turn {
+    fn new(job: &Job, ck: &str, now_ms: u64) -> Self {
+        let p = &job.params;
+        Self {
+            key: job.key.clone(),
+            sense_id: job.sense_id.clone(),
+            transport: p.transport.clone(),
+            conversation_id: p.conversation_id.clone(),
+            sender: p.sender_external_id.clone(),
+            session_id: session_of(ck, p),
+            attempt: None,
+            started_ms: now_ms,
+            mailbox: None,
+            absorbed: Vec::new(),
+        }
+    }
+
+    /// Whether `job` comes from the person this turn answers, through the same sense, in the
+    /// same session.
+    fn same_voice(&self, job: &Job, ck: &str) -> bool {
+        job.sense_id == self.sense_id
+            && job.params.sender_external_id == self.sender
+            && session_of(ck, &job.params) == self.session_id
+    }
+
+    /// The mailbox, while guidance can still reach the turn.
+    fn open_mailbox(&mut self) -> Option<&mut Mailbox> {
+        self.mailbox.as_mut().filter(|m| !m.token.is_cancelled())
+    }
+}
+
+impl Mailbox {
+    fn push(&mut self, job: Job) {
+        if let Some(words) = &job.steer {
+            self.token.steer(words.clone());
+        }
+        self.steers.push(Some(job));
+    }
+}
+
+impl Conv {
+    fn new(job: &Job, ck: &str, now_ms: u64) -> Self {
+        Self {
+            turn: Turn::new(job, ck, now_ms),
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Takes an arriving job: into the running turn as guidance when it asked to steer, the
+    /// turn can take it, and nothing else from the same person is waiting (their waiting
+    /// message would be the one it follows up); otherwise onto the back of the queue. Returns
+    /// whether it steered.
+    fn admit(&mut self, job: Job, ck: &str) -> bool {
+        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
+        let steers = job.steer.is_some() && !waiting && self.turn.same_voice(&job, ck);
+        match self.turn.open_mailbox().filter(|_| steers) {
+            Some(mailbox) => {
+                mailbox.push(job);
+                true
+            }
+            None => {
+                self.queue.push_back(job);
+                false
+            }
+        }
+    }
+
+    /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
+    /// in steering messages that arrived while it was starting: the person's waiting messages
+    /// up to their first one that does not steer. Returns how many it took.
+    fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
+        self.turn.session_id = session_id.to_string();
+        let mut mailbox = Mailbox {
+            token,
+            steers: Vec::new(),
+        };
+        let mut blocked = false;
+        let mut rest = VecDeque::with_capacity(self.queue.len());
+        for job in std::mem::take(&mut self.queue) {
+            if !blocked && self.turn.same_voice(&job, ck) {
+                if job.steer.is_some() {
+                    mailbox.push(job);
+                    continue;
+                }
+                blocked = true;
+            }
+            rest.push_back(job);
+        }
+        self.queue = rest;
+        let taken = mailbox.steers.len();
+        self.turn.mailbox = Some(mailbox);
+        taken
+    }
+
+    /// Closes the mailbox. Guidance the turn took stays with it; messages it never saw go back
+    /// to the front of the queue in order, to run next as their own turns.
+    fn close(&mut self) -> Unseen {
+        let mut unseen = Unseen {
+            transport: self.turn.transport.clone(),
+            turn_key: self.turn.key.clone(),
+            ..Unseen::default()
+        };
+        let Some(mailbox) = self.turn.mailbox.take() else {
+            return unseen;
+        };
+        let left = mailbox.token.take_steering().len();
+        let (seen, missed) = steer::split_unseen(mailbox.steers, left);
+        self.turn.absorbed.extend(seen.into_iter().flatten());
+        for steer in missed.into_iter().rev() {
+            match steer {
+                Some(job) => {
+                    self.queue.push_front(job);
+                    unseen.requeued += 1;
+                }
+                None => unseen.dropped += 1,
+            }
+        }
+        unseen
+    }
+
+    /// Cancels the running turn and closes its mailbox, so it can neither take more guidance
+    /// nor deliver what is queued. `None` when no model loop is running to cancel.
+    fn barge(&mut self) -> Option<Unseen> {
+        self.turn.open_mailbox()?.token.cancel();
+        Some(self.close())
+    }
+
+    fn snapshot(&self) -> ActiveTurn {
+        let t = &self.turn;
+        ActiveTurn {
+            transport: t.transport.clone(),
+            conversation_id: t.conversation_id.clone(),
+            session_id: t.session_id.clone(),
+            attempt: t.attempt,
+            started_ms: t.started_ms,
+            queued_count: self.queue.len(),
+            steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -119,7 +304,6 @@ struct Inner {
     queued: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
-    cancels: Mutex<HashMap<String, CancelToken>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -133,6 +317,15 @@ pub struct Host {
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
+}
+
+/// The session an inbound message belongs to: its conversation, or the thread it was sent in on
+/// transports that keep a session per thread.
+fn session_of(ck: &str, p: &InboundParams) -> String {
+    match &p.thread_id {
+        Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
+        _ => ck.to_string(),
+    }
 }
 
 fn digest_of(v: &Value) -> String {
@@ -162,7 +355,6 @@ impl Host {
                 queued: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
-                cancels: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
@@ -208,6 +400,60 @@ impl Host {
                 .0;
         }
         true
+    }
+
+    /// Each conversation the host is working in: its turn in progress, how many messages wait
+    /// behind it, and whether guidance reaches it now. Oldest first; empty when idle.
+    pub fn active_turns_snapshot(&self) -> Vec<ActiveTurn> {
+        let mut turns: Vec<ActiveTurn> = lock(&self.inner.convs)
+            .values()
+            .map(Conv::snapshot)
+            .collect();
+        turns.sort_by(|a, b| {
+            (a.started_ms, &a.transport, &a.conversation_id).cmp(&(
+                b.started_ms,
+                &b.transport,
+                &b.conversation_id,
+            ))
+        });
+        turns
+    }
+
+    /// Queues `message` as guidance for the turn running in a conversation: the turn sees it as
+    /// the person's words before its next model step or consequential tool call, rather than
+    /// after it ends. Guidance the turn never sees is reported as `steer_undelivered`, not run.
+    /// To steer with a message from a sense, set `transport_meta.mode` to
+    /// [`steer::STEER_MODE`] instead.
+    pub fn steer_active_turn(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        message: &str,
+    ) -> Result<SteerReceipt, SteerError> {
+        if message.trim().is_empty() {
+            return Err(SteerError::Blank);
+        }
+        let ck = conv_key(transport, conversation_id);
+        let session_id = {
+            let mut convs = lock(&self.inner.convs);
+            convs.get_mut(&ck).and_then(|conv| {
+                let mailbox = conv.turn.open_mailbox()?;
+                mailbox.token.steer(message);
+                mailbox.steers.push(None);
+                Some(conv.turn.session_id.clone())
+            })
+        }
+        .ok_or(SteerError::NotSteerable(ck))?;
+        self.emit(
+            "turn_steered",
+            Level::Info,
+            &[
+                ("transport", json!(transport)),
+                ("source", json!("host")),
+                ("count", json!(1)),
+            ],
+        );
+        Ok(SteerReceipt { session_id })
     }
 
     pub fn shutdown(&self) {
@@ -448,10 +694,12 @@ impl Host {
                 seq: None,
             }),
             InboundOutcome::Fresh { seq } => {
+                let steer = self.steer_guidance(&p);
                 self.enqueue(Job {
                     sense_id: link.sense_id.clone(),
                     key,
                     params: p,
+                    steer,
                 });
                 Ok(InboundAck {
                     accepted: true,
@@ -467,54 +715,94 @@ impl Host {
             return;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let transport = job.params.transport.clone();
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let start = {
+        let now = self.now();
+        let (start, steered) = {
             let mut convs = lock(&self.inner.convs);
-            let conv = convs.entry(ck.clone()).or_default();
-            conv.queue.push_back(job);
-            !std::mem::replace(&mut conv.running, true)
+            match convs.get_mut(&ck) {
+                Some(conv) => (None, conv.admit(job, &ck)),
+                None => {
+                    convs.insert(ck.clone(), Conv::new(&job, &ck, now));
+                    (Some(job), false)
+                }
+            }
         };
-        if start {
+        if steered {
+            self.emit_steered(&transport, 1);
+        }
+        if let Some(job) = start {
             let host = self.clone();
-            std::thread::spawn(move || host.drain(&ck));
+            std::thread::spawn(move || host.drain(&ck, job));
         }
     }
 
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
-    fn drain(&self, ck: &str) {
-        loop {
-            let job = {
-                let mut convs = lock(&self.inner.convs);
-                let Some(conv) = convs.get_mut(ck) else {
-                    return;
-                };
-                match conv.queue.pop_front() {
-                    Some(j) => j,
-                    None => {
-                        convs.remove(ck);
-                        return;
-                    }
-                }
-            };
+    /// `first` is the job its turn record was opened with.
+    fn drain(&self, ck: &str, first: Job) {
+        let mut next = Some(first);
+        while let Some(job) = next {
             let key = job.key.clone();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.process(&job, ck)));
-            if outcome.is_err() {
+            let settled = outcome.unwrap_or_else(|_| {
                 let _ = self.inner.store.fail_turn(
                     &key,
                     "turn worker panicked",
                     self.inner.config.max_turn_attempts,
                 );
                 self.alert("turn_panic", &key, "a turn worker panicked");
+                false
+            });
+            let (absorbed, following) = self.finish_turn(ck);
+            for steer in absorbed {
+                // A message the turn took in was answered with it, or is replayed with it.
+                if settled {
+                    let _ = self.inner.store.complete_turn(&steer.key);
+                }
+                self.release(&steer.key);
             }
-            lock(&self.inner.active_keys).remove(&key);
-            self.inner.queued.fetch_sub(1, Ordering::SeqCst);
-            let (m, cv) = &self.inner.idle;
-            let _g = lock(m);
-            cv.notify_all();
+            self.release(&key);
+            next = following;
         }
     }
 
-    fn process(&self, job: &Job, ck: &str) {
+    /// Ends the conversation's turn record and takes up the next waiting job in the same step,
+    /// or retires the conversation when none waits. Returns the steering messages the finished
+    /// turn took in, and the next job.
+    fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<Job>) {
+        let now = self.now();
+        let (absorbed, following, unseen) = {
+            let mut convs = lock(&self.inner.convs);
+            let Some(conv) = convs.get_mut(ck) else {
+                return (Vec::new(), None);
+            };
+            // Closed already unless the turn's runner panicked.
+            let unseen = conv.close();
+            let absorbed = std::mem::take(&mut conv.turn.absorbed);
+            let following = conv.queue.pop_front();
+            match &following {
+                Some(job) => conv.turn = Turn::new(job, ck, now),
+                None => {
+                    convs.remove(ck);
+                }
+            }
+            (absorbed, following, unseen)
+        };
+        self.report_unseen(&unseen);
+        (absorbed, following)
+    }
+
+    /// Lets go of a job the worker held: it no longer counts as queued or running.
+    fn release(&self, key: &str) {
+        lock(&self.inner.active_keys).remove(key);
+        self.inner.queued.fetch_sub(1, Ordering::SeqCst);
+        let (m, cv) = &self.inner.idle;
+        let _g = lock(m);
+        cv.notify_all();
+    }
+
+    /// Returns whether the turn was settled (completed), which the messages it took in follow.
+    fn process(&self, job: &Job, ck: &str) -> bool {
         let max = self.inner.config.max_turn_attempts;
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
@@ -524,20 +812,23 @@ impl Host {
                     &job.key,
                     &format!("gave up after {attempts} attempts"),
                 );
-                return;
+                return false;
             }
-            Ok(_) | Err(_) => return,
+            Ok(_) | Err(_) => return false,
         };
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            conv.turn.attempt = Some(attempt);
+        }
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
             let _ = self
                 .inner
                 .store
                 .fail_turn(&job.key, "sense disconnected", max + 1);
-            return;
+            return false;
         };
         let Some(binding) = self.inner.config.binding(&job.sense_id) else {
-            return;
+            return false;
         };
         let p = &job.params;
         let Ok(sender) = identity::bind_in_tenant(
@@ -547,26 +838,18 @@ impl Host {
             &p.sender_external_id,
             tenant_of(p),
         ) else {
-            let _ = self.inner.store.complete_turn(&job.key);
-            return;
-        };
-        let session_id = match &p.thread_id {
-            Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
-            _ => ck.to_string(),
+            return self.inner.store.complete_turn(&job.key).is_ok();
         };
         let mut ctx = Ctx {
             link: &link,
             job,
-            session_id,
+            session_id: session_of(ck, p),
             sender,
             attempt,
             sent: 0,
             notices: 0,
         };
-        let done = self.run_job(&mut ctx);
-        if done {
-            let _ = self.inner.store.complete_turn(&job.key);
-        }
+        self.run_job(&mut ctx) && self.inner.store.complete_turn(&job.key).is_ok()
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
@@ -672,24 +955,26 @@ impl Host {
         }
 
         let cancel = CancelToken::new();
-        lock(&self.inner.cancels).insert(ck.clone(), cancel.clone());
+        self.open_mailbox(&ck, &ctx.session_id, &cancel);
         self.typing(ctx.link, p, TypingState::Start);
         let req = TurnRequest {
             session_id: ctx.session_id.clone(),
             text,
             sender: ctx.sender.clone(),
             attempt: ctx.attempt,
-            cancel,
+            cancel: cancel.clone(),
             media: staged_media,
         };
         let mut stream = StreamState::default();
-        let reply = self
-            .inner
-            .runner
-            .run(&req, &mut |d| self.on_delta(ctx, &mut stream, d));
-        lock(&self.inner.cancels).remove(&ck);
+        let reply = self.inner.runner.run(&req, &mut |d| {
+            // Once a barge-in cancels the turn, nothing more of it is shown.
+            if !cancel.is_cancelled() {
+                self.on_delta(ctx, &mut stream, d);
+            }
+        });
+        self.close_mailbox(&ck);
         self.typing(ctx.link, p, TypingState::Stop);
-        self.finish_reply(ctx, &ck, reply, Some(stream))
+        self.finish_reply(ctx, &ck, unless_cancelled(&cancel, reply), Some(stream))
     }
 
     fn typing(&self, link: &SenseLink, p: &InboundParams, state: TypingState) {
@@ -896,7 +1181,9 @@ impl Host {
             );
         }
         lock(&self.inner.approvals).remove(ck);
+        // A resumed turn runs on like any other, so it can be steered and barged in on too.
         let cancel = CancelToken::new();
+        self.open_mailbox(ck, &pending.session_id, &cancel);
         let reply = self.inner.runner.resume(
             &pending.session_id,
             &ApprovalDecision {
@@ -907,7 +1194,98 @@ impl Host {
             },
             &cancel,
         );
-        self.finish_reply(ctx, ck, reply, None)
+        self.close_mailbox(ck);
+        self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), None)
+    }
+
+    // ---- steering ------------------------------------------------------------------------
+
+    /// The words an inbound message steers with (see [`steer::guidance`]), framed like a turn's
+    /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card.
+    fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
+        let words = steer::guidance(p)?;
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let answers_card = lock(&self.inner.approvals)
+            .get(&ck)
+            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some());
+        if answers_card {
+            return None;
+        }
+        Some(match self.reply_marker(p) {
+            Some(marker) if !words.contains(&marker) => format!("{marker}\n{words}"),
+            _ => words,
+        })
+    }
+
+    /// Opens the conversation's mailbox for a turn whose model loop is about to run with
+    /// `token`, taking in steering messages that arrived while it was starting.
+    fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
+        let (taken, transport) = {
+            let mut convs = lock(&self.inner.convs);
+            match convs.get_mut(ck) {
+                Some(conv) => (
+                    conv.open(ck, session_id, token.clone()),
+                    conv.turn.transport.clone(),
+                ),
+                None => return,
+            }
+        };
+        if taken > 0 {
+            self.emit_steered(&transport, taken);
+        }
+    }
+
+    /// Closes the conversation's mailbox once the turn's model loop has returned.
+    fn close_mailbox(&self, ck: &str) {
+        let unseen = lock(&self.inner.convs).get_mut(ck).map(Conv::close);
+        if let Some(unseen) = unseen {
+            self.report_unseen(&unseen);
+        }
+    }
+
+    fn emit_steered(&self, transport: &str, count: usize) {
+        self.emit(
+            "turn_steered",
+            Level::Info,
+            &[
+                ("transport", json!(transport)),
+                ("source", json!("message")),
+                ("count", json!(count)),
+            ],
+        );
+    }
+
+    /// Says what happened to guidance a turn never saw.
+    fn report_unseen(&self, unseen: &Unseen) {
+        if unseen.requeued > 0 {
+            self.emit(
+                "steer_requeued",
+                Level::Info,
+                &[
+                    ("transport", json!(unseen.transport)),
+                    ("count", json!(unseen.requeued)),
+                ],
+            );
+        }
+        if unseen.dropped > 0 {
+            self.emit(
+                "steer_undelivered",
+                Level::Warn,
+                &[
+                    ("transport", json!(unseen.transport)),
+                    ("count", json!(unseen.dropped)),
+                ],
+            );
+            self.alert(
+                "steer_undelivered",
+                &unseen.turn_key,
+                &format!(
+                    "{} piece(s) of guidance reached the turn after its last step and were not \
+                     delivered; send them as a message",
+                    unseen.dropped
+                ),
+            );
+        }
     }
 
     // ---- reply context -------------------------------------------------------------------
@@ -1412,10 +1790,12 @@ impl Host {
                 else {
                     continue;
                 };
+                // A replayed message runs as its own turn: the turn it steered is gone.
                 replays.push(Job {
                     sense_id: sense_id.to_string(),
                     key: t.inbound_key,
                     params,
+                    steer: None,
                 });
             }
         }
@@ -1585,24 +1965,41 @@ impl Host {
         }
     }
 
-    /// The caller talked over the agent: cancel the running turn and the in-flight speech.
+    /// The caller talked over the agent: cancel the running turn, close its mailbox so queued
+    /// guidance is not delivered to it, and stop the in-flight speech. The turn's reply is never
+    /// delivered; a message that was steering it runs next as its own turn, and the next
+    /// message starts fresh.
     fn on_barge_in(&self, link: &Arc<SenseLink>, b: &BargeIn) {
         if !self.owns_transport(&link.sense_id, &b.transport) {
             return;
         }
-        if let Some(c) = lock(&self.inner.cancels).get(&conv_key(&b.transport, &b.call_id)) {
-            c.cancel();
-        }
+        let ck = conv_key(&b.transport, &b.call_id);
+        let barged = lock(&self.inner.convs).get_mut(&ck).and_then(Conv::barge);
         let _ = self.request_action(
             &link.sense_id,
             ActionName::ResponseCancel,
             json!({"call_id": b.call_id}),
         );
         self.emit(
-            "barge_in",
+            "turn_barged_in",
             Level::Info,
-            &[("transport", json!(b.transport))],
+            &[
+                ("transport", json!(b.transport)),
+                ("cancelled", json!(barged.is_some())),
+            ],
         );
+        if let Some(unseen) = barged {
+            self.report_unseen(&unseen);
+        }
+    }
+}
+
+/// A cancelled turn's reply is dropped: the person talked over it.
+fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
+    if cancel.is_cancelled() {
+        TurnReply::Silent
+    } else {
+        reply
     }
 }
 

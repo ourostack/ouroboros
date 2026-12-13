@@ -1,0 +1,103 @@
+//! Live steering: a follow-up from the person a turn is answering reaches that turn while it
+//! runs, before its next model step and before any consequential tool call, instead of waiting
+//! behind it in the conversation's queue.
+//!
+//! A turn's [`CancelToken`](ouro_core::exec::CancelToken) is its mailbox: the host queues
+//! guidance on it with `steer`, and the turn loop delivers that guidance as the person's words
+//! (see `ouro_core::turn`). The host owns everything around it:
+//!
+//! * A sense asks for steering per message with `transport_meta.mode = "steer"` (see
+//!   [`STEER_MODE`]). The host honours it only for plain text ([`guidance`]) from the same
+//!   person, through the same sense, in the same session as the running turn, and only when
+//!   nothing else from them is still waiting: a person's messages are never reordered, so a
+//!   follow-up always steers the turn answering their latest message. Anything else waits its
+//!   turn as before.
+//! * A host caller steers with [`crate::host::Host::steer_active_turn`].
+//! * Guidance a turn never saw is not lost. A message runs next, as its own turn; guidance a
+//!   host caller sent is reported as `steer_undelivered`.
+//! * A barge-in cancels the running turn and closes its mailbox at once: the turn's reply is
+//!   never delivered, and the next message starts a fresh turn.
+//!
+//! [`crate::host::Host::active_turns_snapshot`] shows each conversation's turn in progress.
+
+use crate::control;
+use ouro_sense_sdk::{ContentBlock, InboundParams};
+use serde::Serialize;
+use serde_json::Value;
+
+/// The `transport_meta.mode` a sense sets to ask that an inbound message steer the turn already
+/// running in its conversation, rather than wait behind it.
+pub const STEER_MODE: &str = "steer";
+
+/// The words an inbound message steers with, when it asks to and its content can steer: plain
+/// text that is not blank, with no attachments, reactions or approval answers (those have their
+/// own handling and need a turn of their own) and not a control phrase. `None` means the
+/// message runs as its own turn. Whether a running turn takes it is decided when it arrives.
+pub fn guidance(p: &InboundParams) -> Option<String> {
+    if p.transport_meta.get("mode").and_then(Value::as_str) != Some(STEER_MODE)
+        || !p.attachments.is_empty()
+    {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(p.content_blocks.len());
+    for block in &p.content_blocks {
+        match block {
+            ContentBlock::Text { text } => lines.push(text.as_str()),
+            ContentBlock::Reaction { .. } | ContentBlock::ApprovalAnswer { .. } => return None,
+        }
+    }
+    let text = lines.join("\n");
+    if text.trim().is_empty() || control::classify(&text).is_some() {
+        return None;
+    }
+    Some(text)
+}
+
+/// One conversation the host is working in, as status surfaces show it. A conversation is
+/// listed from the moment its turn is taken up until the last message queued behind it is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveTurn {
+    pub transport: String,
+    pub conversation_id: String,
+    /// The session the turn in progress belongs to: the conversation, or one of its threads on
+    /// transports that keep a session per thread.
+    pub session_id: String,
+    /// The turn's attempt, counting from 1; `None` while the host is still starting it.
+    pub attempt: Option<u32>,
+    /// When the host took the turn up (host clock, milliseconds since the Unix epoch).
+    pub started_ms: u64,
+    /// Messages waiting behind the turn in progress.
+    pub queued_count: usize,
+    /// Whether guidance reaches the turn now: true while its model loop runs and it has not
+    /// been cancelled.
+    pub steerable: bool,
+}
+
+/// What [`crate::host::Host::steer_active_turn`] did with the guidance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerReceipt {
+    /// The session of the running turn the guidance joined. The turn sees it before its next
+    /// model step or consequential tool call; if it ends first, the guidance is reported as
+    /// `steer_undelivered`, not run.
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SteerError {
+    #[error("the guidance is blank")]
+    Blank,
+    #[error(
+        "no turn in `{0}` can take guidance now (none is running, or it is starting, finishing \
+         or cancelled); send it as a message instead"
+    )]
+    NotSteerable(String),
+}
+
+/// Splits guidance queued on a turn, oldest first, into what the turn took and what it never
+/// saw, given how many pieces were still queued when its mailbox closed. Guidance is taken in
+/// arrival order, so what is left is always the newest.
+pub(crate) fn split_unseen<T>(mut queued: Vec<T>, unseen: usize) -> (Vec<T>, Vec<T>) {
+    let seen = queued.len().saturating_sub(unseen);
+    let rest = queued.split_off(seen);
+    (queued, rest)
+}
