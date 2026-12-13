@@ -608,13 +608,16 @@ class Rule:
 
 # The line the sense host puts before an inline reply's own words (`reply_marker` in
 # ouro-sense-host's host.rs): `[replying to <who>: "<quoted text>"]` or `[replying to message <id>]`.
-REPLY_MARKER = re.compile(r'\[replying to (?:message [^\]\n]*|[^\n]*?: ".*?")\]\n', re.DOTALL)
+# The quoted text is always a `snippet()`, with every run of whitespace (newlines included) made
+# one space, so the marker is exactly the first line: quoted `"]` cannot end it early, and a
+# first line that is not a whole marker is the friend's own words.
+REPLY_MARKER_LINE = re.compile(r'\[replying to (?:message [^\]]+|.+?: ".*")\]')
 
 
 def own_words(text: str) -> str:
     """A user message without the reply marker, so a rule never matches the message it quotes."""
-    marker = REPLY_MARKER.match(text)
-    return text[marker.end():] if marker else text
+    first, newline, rest = text.partition("\n")
+    return rest if newline and REPLY_MARKER_LINE.fullmatch(first) else text
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
