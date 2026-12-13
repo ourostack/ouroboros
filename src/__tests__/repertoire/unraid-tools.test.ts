@@ -2,7 +2,54 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+// Hardware fsync barriers and OS boot/process probes are tested in steward-policy, atomic-file,
+// session-transaction, and habit-lifecycle durability suites. These tests write ephemeral per-test
+// temp dirs; skipping hardware flushes and memoizing this worker's immutable boot/process identity
+// preserves real file writes, atomic renames, permissions, and SQLite transactions without fsync storms.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("../../heart/sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        database.pragma("synchronous = OFF")
+        if (filename.endsWith(".turn.lock")) database.pragma("journal_mode = MEMORY")
+      }
+      return database
+    },
+  }
+})
+vi.mock("../../heart/habits/habit-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/habits/habit-lifecycle")>()
+  let cachedBootIdentity: string | undefined
+  let cachedSelfStartedAt: string | null | undefined
+  return {
+    ...actual,
+    probeHabitBootIdentity: (deps?: Parameters<typeof actual.probeHabitBootIdentity>[0]) => {
+      if (deps && Object.keys(deps).length > 0) return actual.probeHabitBootIdentity(deps)
+      cachedBootIdentity ??= actual.probeHabitBootIdentity()
+      return cachedBootIdentity
+    },
+    probeHabitProcessStartedAt: (pid: number, deps?: Parameters<typeof actual.probeHabitProcessStartedAt>[1]) => {
+      if (pid !== process.pid || (deps && Object.keys(deps).length > 0)) return actual.probeHabitProcessStartedAt(pid, deps)
+      if (cachedSelfStartedAt === undefined) cachedSelfStartedAt = actual.probeHabitProcessStartedAt(pid)
+      return cachedSelfStartedAt
+    },
+  }
+})
 
 import { createUnraidReadTools, normalizeDockerStatus, SANCTUARY_CONTAINERS_QUERY, unraidToolDefinitions } from "../../repertoire/tools-unraid"
 import { UnraidClient } from "../../repertoire/unraid-client"
@@ -512,8 +559,37 @@ describe("Unraid typed read tools", () => {
   describe("A-006 current requester routing", () => {
     const now = "2026-09-08T00:00:00.000Z"
     const temporaryRoots: string[] = []
+    const policyTemplates = new Map<Policy, string>()
     type Kind = "owner" | "household_request" | "owner_event"
     type Policy = "valid" | "missing-grant" | "off" | "observed" | "installed" | "on-demand" | "missing-state"
+
+    function ensurePolicyTemplate(policy: Policy): string {
+      const existing = policyTemplates.get(policy)
+      if (existing) return existing
+      const templateRoot = root()
+      try {
+        let version = 0
+        if (policy !== "missing-state") {
+          version = updateStewardPolicy(templateRoot, {
+            expectedVersion: version, actor: policyOwner("evt-desired"), now,
+            mutation: { kind: "set_desired_state", key: "container:jellyfin", value: policy === "off" ? "off" : policy === "on-demand" ? "on_demand" : "on", provenance: policy === "observed" ? "observed" : "stated", source: "current owner statement" },
+          }).version
+        }
+        if (policy !== "missing-grant") updateStewardPolicy(templateRoot, {
+          expectedVersion: version, actor: policyOwner("evt-grant"), now,
+          mutation: { kind: "grant_routine_action", key: "unraid.restart:jellyfin", action: "unraid.container.restart", targets: ["jellyfin"], maxCount: 2, windowMs: 1_800_000, verificationRequired: true, exclusions: [], provenance: policy === "installed" ? "installed_explicit_policy" : "stated" },
+        })
+        const policyFile = path.join(templateRoot, "state", "policy", "steward.json")
+        for (const suffix of [".turn.lock", ".turn.lock-journal", ".turn.lock-wal", ".turn.lock-shm"]) {
+          fs.rmSync(`${policyFile}${suffix}`, { force: true })
+        }
+        policyTemplates.set(policy, templateRoot)
+        return templateRoot
+      } catch (error) {
+        fs.rmSync(templateRoot, { recursive: true, force: true })
+        throw error
+      }
+    }
 
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ["Date"] })
@@ -523,21 +599,18 @@ describe("Unraid typed read tools", () => {
       vi.useRealTimers()
       for (const directory of temporaryRoots.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
     })
+    afterAll(() => {
+      for (const directory of policyTemplates.values()) fs.rmSync(directory, { recursive: true, force: true })
+      policyTemplates.clear()
+    })
 
     function fixture(kind: Kind, policy: Policy = "valid") {
       const agentRoot = root()
       temporaryRoots.push(agentRoot)
-      let version = 0
-      if (policy !== "missing-state") {
-        version = updateStewardPolicy(agentRoot, {
-          expectedVersion: version, actor: policyOwner("evt-desired"), now,
-          mutation: { kind: "set_desired_state", key: "container:jellyfin", value: policy === "off" ? "off" : policy === "on-demand" ? "on_demand" : "on", provenance: policy === "observed" ? "observed" : "stated", source: "current owner statement" },
-        }).version
-      }
-      if (policy !== "missing-grant") updateStewardPolicy(agentRoot, {
-        expectedVersion: version, actor: policyOwner("evt-grant"), now,
-        mutation: { kind: "grant_routine_action", key: "unraid.restart:jellyfin", action: "unraid.container.restart", targets: ["jellyfin"], maxCount: 2, windowMs: 1_800_000, verificationRequired: true, exclusions: [], provenance: policy === "installed" ? "installed_explicit_policy" : "stated" },
-      })
+      const templateRoot = ensurePolicyTemplate(policy)
+      fs.cpSync(templateRoot, agentRoot, { recursive: true })
+      const policyDir = path.join(agentRoot, "state", "policy")
+      if (fs.existsSync(policyDir)) fs.chmodSync(policyDir, 0o700)
       const friendId = kind === "household_request" ? "brother" : "ari"
       const profileId = kind === "owner" ? "sanctuary-owner" : kind === "household_request" ? "sanctuary-household" : "sanctuary-event"
       const profileVersion = kind === "owner" ? 7 : kind === "household_request" ? 5 : 4
