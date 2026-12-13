@@ -438,7 +438,16 @@ mod tests {
             }) {
                 return Err(ModelError::Unavailable("synthetic outage".into()));
             }
-            let user = last.map(|m| m.text()).unwrap_or_default();
+            // What the editor typed: the harness's `<turn_context>` evidence leads the turn.
+            let user = last
+                .map(|m| {
+                    let text = m.text();
+                    let evidence = ouro_mind::prompt::turn_context_of(m).unwrap_or_default();
+                    text.strip_prefix(evidence)
+                        .map(str::to_string)
+                        .unwrap_or(text)
+                })
+                .unwrap_or_default();
             if user.starts_with("fail") {
                 return Err(ModelError::Invalid("synthetic bad request".into()));
             }

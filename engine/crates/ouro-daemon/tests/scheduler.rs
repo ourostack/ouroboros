@@ -10,6 +10,7 @@ use ouro_daemon::{
     TurnRequest, build_sense_host, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 use ouro_mind::LaneName;
+use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
@@ -52,7 +53,7 @@ struct RecordingModel {
     calls: AtomicUsize,
     lanes: Mutex<Vec<String>>,
     prompts: Mutex<Vec<String>>,
-    systems: Mutex<Vec<String>>,
+    evidence: Mutex<Vec<String>>,
 }
 
 impl RecordingModel {
@@ -61,20 +62,20 @@ impl RecordingModel {
             calls: AtomicUsize::new(0),
             lanes: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
-            systems: Mutex::new(Vec::new()),
+            evidence: Mutex::new(Vec::new()),
         }
     }
 
-    /// The trust each habit turn ran with, read from its system prompt's `trust:` line.
+    /// The trust each habit turn ran with, read from the `trust:` line of its evidence.
     fn habit_trusts(&self) -> Vec<String> {
         let prompts = self.prompts();
-        let systems = self.systems.lock().unwrap().clone();
+        let evidence = self.evidence.lock().unwrap().clone();
         prompts
             .iter()
-            .zip(systems.iter())
+            .zip(evidence.iter())
             .filter(|(prompt, _)| prompt.starts_with("[Habit: "))
-            .map(|(_, system)| {
-                system
+            .map(|(_, evidence)| {
+                evidence
                     .lines()
                     .rev()
                     .find_map(|line| line.strip_prefix("trust: "))
@@ -109,12 +110,25 @@ impl ModelExecutor for RecordingModel {
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == ouro_core::Role::User)
-            .map(|m| m.text())
-            .unwrap_or_default();
-        self.prompts.lock().unwrap().push(last_user);
-        let system: Vec<&str> = request.system.iter().map(|b| b.text.as_str()).collect();
-        self.systems.lock().unwrap().push(system.join("\n"));
+            .find(|m| m.role == ouro_core::Role::User);
+        let context = last_user.and_then(turn_context_of);
+        let text = last_user.map(|m| m.text()).unwrap_or_default();
+        // What the turn asked, without the harness's evidence in front of it.
+        let prompt = text
+            .strip_prefix(context.unwrap_or_default())
+            .unwrap_or(&text)
+            .to_string();
+        self.prompts.lock().unwrap().push(prompt);
+        // The evidence rides on the user turn, or in the system prompt of a habit that
+        // `run_habit_now` starts from inside a turn.
+        let evidence = context.map_or_else(
+            || {
+                let system: Vec<&str> = request.system.iter().map(|b| b.text.as_str()).collect();
+                system.join("\n")
+            },
+            str::to_string,
+        );
+        self.evidence.lock().unwrap().push(evidence);
         SyntheticModel.complete(request, cancel)
     }
 }

@@ -14,6 +14,7 @@ use ouro_daemon::{
     Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, MemoryTools, SyntheticModel, TurnRequest,
 };
 use ouro_mind::LaneName;
+use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use serde_json::{Value, json};
@@ -710,11 +711,14 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
         assert!(matches!(reply, TurnReply::Text(_)));
         let seen = model.seen.lock().unwrap();
         let req = seen.last().unwrap();
+        assert_eq!(req.system.len(), 1);
         assert!(
             !req.system[0].text.contains("friend_context:"),
             "cached block stays stable"
         );
-        req.system[1].text.clone()
+        turn_context_of(req.messages.last().unwrap())
+            .expect("the current user turn carries its turn context")
+            .to_string()
     };
 
     let volatile = ari_turn("did you send the confirmation?");

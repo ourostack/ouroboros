@@ -8,6 +8,7 @@ use ouro_daemon::{
     Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, SyntheticModel, TurnRequest,
 };
 use ouro_mind::LaneName;
+use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
 use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use serde_json::{Value, json};
@@ -97,6 +98,21 @@ impl ModelExecutor for CapturingSynthetic {
         self.seen.lock().unwrap().push(req.clone());
         SyntheticModel.complete(req, cancel)
     }
+}
+
+/// The evidence on the request's current user turn, inside its `<turn_context>` tags.
+fn turn_context(req: &ModelRequest) -> &str {
+    let block = req
+        .messages
+        .iter()
+        .rev()
+        .find_map(turn_context_of)
+        .expect("the current user turn carries its turn context");
+    let (_, body) = block.split_once(">\n").unwrap();
+    body.strip_suffix(TURN_CONTEXT_CLOSE)
+        .unwrap()
+        .strip_suffix('\n')
+        .unwrap()
 }
 
 #[test]
@@ -233,7 +249,7 @@ fn web_search_tool_is_registered_and_trust_gated_in_daemon() {
 }
 
 #[test]
-fn friend_context_auto_surfaces_in_volatile_block_without_breaking_prompt_cache() {
+fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_with_synthetic(dir.path());
     write(
@@ -349,17 +365,17 @@ fn friend_context_auto_surfaces_in_volatile_block_without_breaking_prompt_cache(
     let seen = model.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
 
-    // Breakpoint 1 (system[0], cached) is 100% identical across both turns and NEVER contains
-    // per-friend volatile context!
+    // Breakpoint 1 (the one system block, cached) is 100% identical across both turns and NEVER
+    // contains per-friend volatile context!
+    assert_eq!(seen[0].system.len(), 1);
     assert!(seen[0].system[0].cache_control.is_some());
-    assert!(seen[1].system[0].cache_control.is_some());
-    assert_eq!(seen[0].system[0].text, seen[1].system[0].text);
+    assert_eq!(seen[0].system, seen[1].system);
     assert!(!seen[0].system[0].text.contains("friend_context:"));
     assert!(!seen[0].system[0].text.contains("no emojis"));
 
-    // Volatile block (system[1], uncached) carries the friend context for Ari, redacted & bounded!
-    assert!(seen[0].system[1].cache_control.is_none());
-    let volatile_ari = &seen[0].system[1].text;
+    // The current user turn's turn context carries the friend context for Ari, redacted &
+    // bounded!
+    let volatile_ari = turn_context(&seen[0]);
     assert!(volatile_ari.contains("friend_context:"), "{volatile_ari}");
     assert!(volatile_ari.contains("Ari Mendelow"), "{volatile_ari}");
     assert!(volatile_ari.contains("no emojis"), "{volatile_ari}");
@@ -396,6 +412,10 @@ fn friend_context_auto_surfaces_in_volatile_block_without_breaking_prompt_cache(
     );
 
     // Turn 2 (no friend_id) does NOT contain Ari's friend context.
-    assert!(!seen[1].system[1].text.contains("friend_context:"));
-    assert!(!seen[1].system[1].text.contains("no emojis"));
+    let volatile_other = turn_context(&seen[1]);
+    assert!(
+        !volatile_other.contains("friend_context:"),
+        "{volatile_other}"
+    );
+    assert!(!volatile_other.contains("no emojis"), "{volatile_other}");
 }
