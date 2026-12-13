@@ -1598,7 +1598,8 @@ def _check_habit_run(r: ScenarioResult, w: World) -> None:
         "tool_result": {k: tool.get(k) for k in ("exit_code", "stdout", "stderr", "error")
                         if k in tool},
     })
-    trust = sorted({line.strip() for p in prompts[:1] for t in p.prior_texts()
+    # The turn's evidence, trust included, leads its own user message in a <turn_context> block.
+    trust = sorted({line.strip() for p in prompts[:1] for t in p.all_texts()
                     for line in t.splitlines() if line.strip().lower().startswith("trust:")})
     r.metrics["habit_trust"] = trust
     r.check("habit_triggered", prompts, f"the habit prompt reached the model "
