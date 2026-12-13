@@ -40,6 +40,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 | [`agent-mail-recovery.md`](agent-mail-recovery.md) | Diagnosing and recovering Agent Mail local cache, keys, and delivery state |
 | [`OAUTH-SETUP.md`](OAUTH-SETUP.md) | Azure/Entra OAuth SSO configuration for Microsoft Graph, Azure DevOps, and GitHub |
 | [`known-issues-and-recovery.md`](known-issues-and-recovery.md) | Operational recovery runbook for common runtime issues and bounded doctor repairs |
+| [`state-retention.md`](state-retention.md) | Automatic daemon compaction for legacy session archives and hosted mailroom copies, live session recall retention, log pruning, and `ouro-v2 db compact` |
 | [`mcp-repair.md`](mcp-repair.md) | Troubleshooting MCP bridges connected to developer tools (Claude Code, Codex) |
 | [`testing-guide.md`](testing-guide.md) | End-to-end operator smoke checklist (`npx ouro.bot@latest` → `ouro up` → `ouro hatch` → `ouro chat`) |
 | [`deploy/unraid/INSTALL.md`](../deploy/unraid/INSTALL.md) | Installing and running Ouro Butler on Unraid 7.2+ |
