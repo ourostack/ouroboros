@@ -10,7 +10,9 @@ import {
   buildExternalEventMessage,
   claimExternalEvent,
   commitExternalEventDisposition,
+  deadLetterExternalEvent,
   failExternalEventAttempt,
+  isExternalEventUndispatchedStale,
   listExternalEventStatus,
   readExternalEventRecord,
   reconcileExternalEvent,
@@ -18,6 +20,7 @@ import {
   reviveExternalEventAfterRecovery,
   renewExternalEventClaim,
   externalEventRecordPath,
+  UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS,
 } from "../../../heart/external-events/router"
 import { useButlerProduct } from "../../test-helpers/butler-product"
 
@@ -1154,6 +1157,136 @@ describe("external event attention lifecycle", () => {
       })
       const recovered = recordExternalEvent({ ...base, eventId: "disk:1", observationRevision: "rev-2", transition: "recovered" }, { root: eventRoot })
       expect(recovered).toMatchObject({ shouldWake: true, executionState: "received", generation: 2 })
+    })
+  })
+
+  describe("stale undispatched aging and explicit dead-lettering", () => {
+    it("preserves receivedAt across unchanged duplicates and marks 30-day unattempted receipts stale", () => {
+      const eventRoot = root()
+      const openedAt = "2026-09-11T00:00:00.000Z"
+      const duplicateAt = "2026-10-10T00:00:00.000Z"
+      const first = recordExternalEvent({
+        agent: "missing-agent",
+        source: "sanctuary-health",
+        eventType: "health.observed",
+        eventId: "endpoint:https://example.test/health",
+        observationRevision: "rev-1",
+      }, { root: eventRoot, now: () => openedAt })
+      const duplicate = recordExternalEvent({
+        agent: "missing-agent",
+        source: "sanctuary-health",
+        eventType: "health.observed",
+        eventId: "endpoint:https://example.test/health",
+        observationRevision: "rev-1",
+      }, { root: eventRoot, now: () => duplicateAt })
+
+      expect(duplicate).toMatchObject({
+        receivedAt: openedAt,
+        updatedAt: duplicateAt,
+        duplicateCount: 1,
+        attemptCount: 0,
+        executionState: "received",
+      })
+      expect(isExternalEventUndispatchedStale(duplicate, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS - 1)).toBe(false)
+      expect(isExternalEventUndispatchedStale(duplicate, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS)).toBe(true)
+      expect(isExternalEventUndispatchedStale(duplicate, Date.parse(openedAt) + 1_000, 1_000)).toBe(true)
+      expect(isExternalEventUndispatchedStale({ ...duplicate, attemptCount: 1 }, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS)).toBe(false)
+      expect(isExternalEventUndispatchedStale({ ...duplicate, executionState: "queued" }, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS)).toBe(false)
+      expect(isExternalEventUndispatchedStale({ ...duplicate, receivedAt: "not-a-date", updatedAt: openedAt }, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS)).toBe(true)
+      expect(isExternalEventUndispatchedStale({ ...duplicate, receivedAt: "not-a-date", updatedAt: "also-bad" }, Date.parse(openedAt) + UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS)).toBe(false)
+      expect(first.receivedAt).toBe(openedAt)
+    })
+
+    it("dead-letters an active receipt once with a clear reason and rejects terminal or invalid calls", () => {
+      const eventRoot = root()
+      const opened = recordExternalEvent({
+        agent: "missing-agent",
+        source: "sanctuary-health",
+        eventType: "health.observed",
+        eventId: "endpoint:https://example.test/health",
+        observationRevision: "rev-1",
+      }, { root: eventRoot, now: () => "2026-09-11T00:00:00.000Z" })
+
+      expect(() => deadLetterExternalEvent(opened.recordPath, {
+        expectedVersion: opened.version,
+        expectedGeneration: opened.generation,
+        reason: "   ",
+      })).toThrow(/nonempty/u)
+
+      const dead = deadLetterExternalEvent(opened.recordPath, {
+        expectedVersion: opened.version,
+        expectedGeneration: opened.generation,
+        reason: 'agent "missing-agent" has no bundle or home on this machine',
+      })
+      expect(dead).toMatchObject({
+        executionState: "dead_letter",
+        attemptCount: 0,
+        claimOwner: null,
+        claimExpiresAt: null,
+        nextAttemptAt: null,
+        lastError: 'agent "missing-agent" has no bundle or home on this machine',
+        shouldWake: false,
+      })
+      expect(dead.failureProvenance).toBeUndefined()
+      expect(dead.recoveryGrant).toBeUndefined()
+      expect(listExternalEventStatus(eventRoot)).toEqual([expect.objectContaining({
+        eventId: "endpoint:https://example.test/health",
+        executionState: "dead_letter",
+        undispatched: false,
+        lastError: 'agent "missing-agent" has no bundle or home on this machine',
+      })])
+
+      // Unchanged duplicates leave the explicitly dead-lettered receipt terminal without waking.
+      const unchanged = recordExternalEvent({
+        agent: "missing-agent",
+        source: "sanctuary-health",
+        eventType: "health.observed",
+        eventId: "endpoint:https://example.test/health",
+        observationRevision: "rev-1",
+      }, { root: eventRoot, now: () => "2026-11-11T00:00:00.000Z" })
+      expect(unchanged).toMatchObject({ executionState: "dead_letter", shouldWake: false })
+
+      expect(() => deadLetterExternalEvent(opened.recordPath, {
+        expectedVersion: unchanged.version,
+        expectedGeneration: unchanged.generation,
+        reason: "duplicate dead-letter",
+      })).toThrow(/terminal/u)
+
+      // Handled receipts are also terminal and cannot be dead-lettered.
+      const handledSeed = recordExternalEvent({
+        agent: "sanctuary",
+        source: "guard",
+        eventType: "health.observed",
+        eventId: "already-handled",
+        observationRevision: "rev-1",
+      }, { root: eventRoot, now: () => "2026-09-11T00:00:00.000Z" })
+      const claim = claimExternalEvent(handledSeed.recordPath, {
+        owner: "worker",
+        expectedVersion: handledSeed.version,
+        expectedGeneration: handledSeed.generation,
+      })
+      const handled = commitExternalEventDisposition(handledSeed.recordPath, {
+        owner: "worker",
+        expectedVersion: claim.version,
+        expectedGeneration: claim.generation,
+        disposition: {
+          classifiedRevision: "rev-1",
+          classification: "expected",
+          stewardPolicy: { kind: "none" },
+          decision: "silent",
+          reason: "handled",
+          nextWake: { kind: "on_change" },
+          careId: null,
+          awaitId: null,
+          actionRefs: [],
+          verificationRefs: [],
+        },
+      })
+      expect(() => deadLetterExternalEvent(handled.recordPath, {
+        expectedVersion: handled.version,
+        expectedGeneration: handled.generation,
+        reason: "must reject handled",
+      })).toThrow(/terminal/u)
     })
   })
 })

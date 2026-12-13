@@ -11,6 +11,7 @@ import {
   listBundleSyncRows,
   listEnabledBundleAgents,
   listHomeBundleAgents,
+  readAgentHomeElsewhere,
   type BundleAgentRow,
   type BundleSyncRow,
 } from "./agent-discovery"
@@ -52,7 +53,7 @@ import { awaitNameFromPrivateWakeCommand, buildAwaitPrivateWakeCommand } from ".
 import { buildHabitPrivateWakeCommand, habitMessageFromPrivateWakeCommand } from "./habit-private-wake"
 import { createDegradedHabitFile, parseHabitFile, type HabitFile } from "../habits/habit-parser"
 import { applyHabitRuntimeState } from "../habits/habit-runtime-state"
-import { buildExternalEventMessage, claimExternalEvent, runningButlerAgent, externalEventRecoveryFailure, getExternalEventRoot, isExactLegacyProviderRecoveryFailure, listExternalEventStatus, ExternalEventScanCache, reconcileExternalEvent, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery, scanPrivilegedEventSpool, settleExternalEventFailureIfOwned, type ExternalEventFailureClass, type ExternalEventLeaseContext, type ExternalEventLeaseMember, type ExternalEventRecord, type ExternalEventStatus } from "../external-events/router"
+import { buildExternalEventMessage, claimExternalEvent, deadLetterExternalEvent, runningButlerAgent, externalEventRecoveryFailure, getExternalEventRoot, isExactLegacyProviderRecoveryFailure, isExternalEventUndispatchedStale, listExternalEventStatus, ExternalEventScanCache, reconcileExternalEvent, recordExternalEvent, repairExternalEventsFromManifest, reviveExternalEventAfterRecovery, scanPrivilegedEventSpool, settleExternalEventFailureIfOwned, UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS, type ExternalEventFailureClass, type ExternalEventLeaseContext, type ExternalEventLeaseMember, type ExternalEventRecord, type ExternalEventStatus } from "../external-events/router"
 import { isRsvpHabitName } from "../../rsvp/habit-policy"
 import { readContainerRuntimePolicy } from "./container-runtime"
 import type { RunNativeRsvpHabitInput, RunNativeRsvpHabitResult } from "../../rsvp/native-habit-runner"
@@ -610,6 +611,8 @@ export interface OuroDaemonOptions {
   socketAnswering?: (socketPath: string) => Promise<boolean>
   /** Source-specific credential readiness checked before external-event ownership mutation. */
   externalEventSourceReadiness?: (agent: string, source: string) => Promise<void>
+  /** Whether an agent has a bundle or home on this machine for external-event reconciliation. */
+  hasLocalAgentBundle?: (agent: string) => boolean
   /**
    * Starts one unattended `ouro self-update` pass outside the daemon when the update checker sees a newer release, and
    * says what happened. macOS runs the updater from its own launch agent, so the default is null there; elsewhere
@@ -958,6 +961,7 @@ export class OuroDaemon {
   private readonly orphanStartupDrain: (socketPath: string) => Promise<void>
   private readonly socketAnswering: (socketPath: string) => Promise<boolean>
   private readonly externalEventSourceReadiness: (agent: string, source: string) => Promise<void>
+  private readonly hasLocalAgentBundle: (agent: string) => boolean
   private readonly selfUpdateLauncher: (() => Promise<string>) | null
 
   constructor(options: OuroDaemonOptions) {
@@ -1003,6 +1007,13 @@ export class OuroDaemon {
     this.selfUpdateLauncher = options.selfUpdateLauncher !== undefined ? options.selfUpdateLauncher : defaultSelfUpdateLauncher()
     this.externalEventSourceReadiness = options.externalEventSourceReadiness ?? (async (agent, source) => {
       await productEventSource(agent, source)?.ready(agent)
+    })
+    this.hasLocalAgentBundle = options.hasLocalAgentBundle ?? ((agent) => {
+      const agentRoot = path.join(this.bundlesRoot, `${agent}.ouro`)
+      if (fs.existsSync(path.join(agentRoot, "agent.json"))) {
+        return readAgentHomeElsewhere(agentRoot) === null
+      }
+      return this.processManager.listAgentSnapshots().some((snapshot) => snapshot.name === agent)
     })
   }
 
@@ -2209,27 +2220,84 @@ export class OuroDaemon {
     return this.dispatchExternalEvents([record])
   }
 
+  private deadLetterUnreconcilableExternalEvent(record: ExternalEventRecord, reason: string, now: string): void {
+    try {
+      deadLetterExternalEvent(record.recordPath, {
+        expectedVersion: record.version,
+        expectedGeneration: record.generation,
+        reason,
+        now: () => now,
+      })
+    } catch (error) {
+      emitNervesEvent({
+        level: "warn",
+        component: "daemon",
+        event: "daemon.external_event_dead_letter_error",
+        message: "failed to dead-letter external event during reconciliation",
+        meta: {
+          agent: record.agent,
+          source: record.source,
+          eventId: record.eventId,
+          generation: record.generation,
+          reason,
+          error: error instanceof Error ? error.message : /* v8 ignore next -- router dead-letter mutations throw Error objects @preserve */ String(error),
+        },
+      })
+    }
+  }
+
   private async reconcileExternalEvents(): Promise<void> {
     /* v8 ignore next -- re-entrancy guard is exercised only by overlapping real timer callbacks @preserve */
     if (this.externalEventReconcileRunning) return
     this.externalEventReconcileRunning = true
     try {
       const now = new Date().toISOString()
+      const nowMs = Date.parse(now)
       if (fs.existsSync(this.privilegedEventSpoolRoot)) {
         // The Butler the daemon start adopted the event folders for, so envelopes are filed where it reads them.
         const butler = runningButlerAgent()
         this.privilegedEventScanner({ spoolRoot: this.privilegedEventSpoolRoot, eventRoot: this.externalEventRootPath(), ...(butler ? { agent: butler } : {}) })
       }
       const scanned = this.externalEventScanCache.scan(this.externalEventRootPath())
+      const localAgentCache = new Map<string, boolean>()
+      const isLocalAgent = (agent: string): boolean => {
+        const cached = localAgentCache.get(agent)
+        if (cached !== undefined) return cached
+        const present = this.hasLocalAgentBundle(agent)
+        localAgentCache.set(agent, present)
+        return present
+      }
+      const activeCandidates: ExternalEventRecord[] = []
       const readinessKeys = new Set<string>()
       for (const { record: candidate } of scanned) {
         if (!candidate) continue
         if (candidate.dispatchEnabled === false) continue
-        const retryDue = candidate.executionState === "retry_wait" && candidate.nextAttemptAt !== null && Date.parse(candidate.nextAttemptAt) <= Date.parse(now)
-        const leaseExpired = candidate.executionState === "running" && candidate.claimExpiresAt !== null && Date.parse(candidate.claimExpiresAt) <= Date.parse(now)
+        if (candidate.executionState === "handled") continue
         const recoverableDeadLetter = candidate.executionState === "dead_letter"
           && externalEventRecoveryFailure(candidate) !== null
           && candidate.recoveryGrant?.generation !== candidate.generation
+        if (candidate.executionState === "dead_letter" && !recoverableDeadLetter) continue
+        if (!isLocalAgent(candidate.agent)) {
+          if (candidate.executionState !== "dead_letter") {
+            this.deadLetterUnreconcilableExternalEvent(
+              candidate,
+              `agent "${candidate.agent}" has no bundle or home on this machine`,
+              now,
+            )
+          }
+          continue
+        }
+        if (isExternalEventUndispatchedStale(candidate, nowMs)) {
+          this.deadLetterUnreconcilableExternalEvent(
+            candidate,
+            `undispatched external event aged out after ${UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS} days without attempt`,
+            now,
+          )
+          continue
+        }
+        activeCandidates.push(candidate)
+        const retryDue = candidate.executionState === "retry_wait" && candidate.nextAttemptAt !== null && Date.parse(candidate.nextAttemptAt) <= nowMs
+        const leaseExpired = candidate.executionState === "running" && candidate.claimExpiresAt !== null && Date.parse(candidate.claimExpiresAt) <= nowMs
         const dispatchable = candidate.executionState === "received" || candidate.executionState === "queued" || retryDue || leaseExpired || recoverableDeadLetter
         if (dispatchable && productEventSource(candidate.agent, candidate.source)) readinessKeys.add(`${candidate.agent}\0${candidate.source}`)
       }
@@ -2253,14 +2321,11 @@ export class OuroDaemon {
       const providerEvidenceByAgent = new Map<string, { observedAt: string } | null>()
       const runtimeEvidenceByAgent = new Map<string, { observedAt: string } | null>()
       const recoveredByClass = new Map<ExternalEventFailureClass, number>()
-      for (const { record: scannedRecord } of scanned) {
-        if (!scannedRecord) continue
+      for (const scannedRecord of activeCandidates) {
         let record = scannedRecord
-        if (record.dispatchEnabled === false) continue
         if (blockedReadinessKeys.has(`${record.agent}\0${record.source}`)) continue
         if (record.executionState === "dead_letter") {
-          const failure = externalEventRecoveryFailure(record)
-          if (!failure || record.recoveryGrant?.generation === record.generation) continue
+          const failure = externalEventRecoveryFailure(record)!
           let evidence: { class: ExternalEventFailureClass; observedAt: string } | null = null
           try {
             if (failure.class === "provider_lane_unavailable") {

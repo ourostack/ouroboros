@@ -19,6 +19,7 @@ import { cacheProviderCredentialRecords, createProviderCredentialRecord, resetPr
 import { clearProviderReadinessCache, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import * as providerBindingResolver from "../../../heart/provider-binding-resolver"
 import * as sanctuaryRuntime from "../../../senses/sanctuary-runtime"
+import { getMachineIdentityPath } from "../../../heart/machine-identity"
 import { useButlerProduct } from "../../test-helpers/butler-product"
 
 function tmpSocketPath(name: string): string {
@@ -68,6 +69,7 @@ describe("daemon command plane branches", () => {
       orphanStartupDrain?: (socketPath: string) => Promise<void>
       socketAnswering?: (socketPath: string) => Promise<boolean>
       externalEventSourceReadiness?: (agent: string, source: string) => Promise<void>
+      hasLocalAgentBundle?: (agent: string) => boolean
       useDefaultExternalEventSourceReadiness?: boolean
       stateRetention?: () => Promise<unknown>
       updaterAgentWatch?: (() => Promise<unknown>) | null
@@ -138,6 +140,7 @@ describe("daemon command plane branches", () => {
       ...(!options?.useDefaultExternalEventSourceReadiness
         ? { externalEventSourceReadiness: options?.externalEventSourceReadiness ?? vi.fn(async () => undefined) }
         : {}),
+      ...(options?.hasLocalAgentBundle ? { hasLocalAgentBundle: options.hasLocalAgentBundle } : {}),
     } as any)
     return { daemon, processManager, scheduler, healthMonitor, router, senseManager }
   }
@@ -1974,9 +1977,270 @@ describe("daemon command plane branches", () => {
     }
   })
 
+  it("dead-letters external events for an agent with no bundle on this machine once without checking readiness or dispatching", async () => {
+    const socketPath = tmpSocketPath("daemon-external-event-missing-bundle")
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-missing-bundle-root-"))
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-missing-bundle-bundles-"))
+    const received = recordExternalEvent({
+      agent: "sanctuary",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "endpoint:https://example.test/health",
+      observationRevision: "rev-missing",
+    }, { root: externalEventRoot })
+    const recoverableOffMachine = deadLetter({
+      root: externalEventRoot,
+      agent: "sanctuary",
+      eventId: "endpoint:https://example.test/prior-dead-letter",
+      failureClass: "provider_lane_unavailable",
+    })
+    const externalEventSourceReadiness = vi.fn(async () => {
+      throw new Error("config.runtime_credentials_unavailable")
+    })
+    const { daemon, processManager } = make(socketPath, bundlesRoot, {
+      externalEventRoot,
+      externalEventSourceReadiness,
+    })
+    mockEmitNervesEvent.mockClear()
+
+    try {
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(processManager.startAgent).not.toHaveBeenCalled()
+      expect(processManager.sendToAgent).not.toHaveBeenCalled()
+      const dead = readExternalEventRecord(received.recordPath)
+      expect(dead).toMatchObject({
+        executionState: "dead_letter",
+        attemptCount: 0,
+        lastError: 'agent "sanctuary" has no bundle or home on this machine',
+      })
+      // Already dead-lettered receipts for an off-machine agent stay untouched without probing readiness or recovery.
+      expect(readExternalEventRecord(recoverableOffMachine.recordPath)).toEqual(recoverableOffMachine)
+      expect(mockEmitNervesEvent.mock.calls.filter(([event]) => event.event === "daemon.external_event_dead_lettered")).toHaveLength(1)
+      expect(mockEmitNervesEvent.mock.calls.filter(([event]) => event.event === "daemon.external_event_readiness_blocked")).toHaveLength(0)
+
+      // Later reconcile ticks stay completely quiet and perform zero readiness or dispatch work.
+      mockEmitNervesEvent.mockClear()
+      await (daemon as any).reconcileExternalEvents()
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(processManager.sendToAgent).not.toHaveBeenCalled()
+      expect(readExternalEventRecord(received.recordPath).version).toBe(dead.version)
+      expect(mockEmitNervesEvent.mock.calls.filter(([event]) =>
+        event.event === "daemon.external_event_dead_lettered"
+        || event.event === "daemon.external_event_readiness_blocked"
+        || event.event === "daemon.external_event_dispatch_error",
+      )).toHaveLength(0)
+      expect(listExternalEventStatus(externalEventRoot)).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          agent: "sanctuary",
+          eventId: "endpoint:https://example.test/health",
+          executionState: "dead_letter",
+          undispatched: false,
+          lastError: 'agent "sanctuary" has no bundle or home on this machine',
+        }),
+        expect.objectContaining({
+          agent: "sanctuary",
+          eventId: "endpoint:https://example.test/prior-dead-letter",
+          executionState: "dead_letter",
+        }),
+      ]))
+    } finally {
+      fs.rmSync(externalEventRoot, { recursive: true, force: true })
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("dead-letters external events for an agent whose bundle is homed on another machine without checking readiness", async () => {
+    const socketPath = tmpSocketPath("daemon-external-event-homed-elsewhere")
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-homed-elsewhere-root-"))
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-homed-elsewhere-bundles-"))
+    const machinePath = getMachineIdentityPath()
+    const previousMachine = fs.existsSync(machinePath) ? fs.readFileSync(machinePath, "utf8") : null
+    fs.mkdirSync(path.dirname(machinePath), { recursive: true })
+    fs.writeFileSync(machinePath, JSON.stringify({
+      schemaVersion: 1,
+      machineId: "machine_local_host",
+      createdAt: "2026-09-01T00:00:00.000Z",
+      updatedAt: "2026-09-01T00:00:00.000Z",
+      hostnameAliases: ["local-host"],
+    }))
+    const agentRoot = path.join(bundlesRoot, "sanctuary.ouro")
+    fs.mkdirSync(agentRoot, { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({
+      version: 2,
+      enabled: true,
+      home: { machineId: "machine_remote_host", machineName: "remote-host", since: "2026-09-01T00:00:00.000Z" },
+    }))
+    const received = recordExternalEvent({
+      agent: "sanctuary",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "endpoint:https://example.test/remote",
+      observationRevision: "rev-remote",
+    }, { root: externalEventRoot })
+    const externalEventSourceReadiness = vi.fn(async () => {
+      throw new Error("should not probe readiness for an off-machine home")
+    })
+    const { daemon, processManager } = make(socketPath, bundlesRoot, {
+      externalEventRoot,
+      externalEventSourceReadiness,
+    })
+
+    try {
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(processManager.sendToAgent).not.toHaveBeenCalled()
+      expect(readExternalEventRecord(received.recordPath)).toMatchObject({
+        executionState: "dead_letter",
+        attemptCount: 0,
+        lastError: 'agent "sanctuary" has no bundle or home on this machine',
+      })
+    } finally {
+      if (previousMachine === null) fs.rmSync(machinePath, { force: true })
+      else fs.writeFileSync(machinePath, previousMachine)
+      fs.rmSync(externalEventRoot, { recursive: true, force: true })
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("ages out a stale undispatched received event after 30 days without checking readiness while still reconciling fresh local events", async () => {
+    const socketPath = tmpSocketPath("daemon-external-event-stale-age-out")
+    const ledgerPath = path.join(os.tmpdir(), `external-event-stale-age-out-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-stale-age-out-root-"))
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-stale-age-out-bundles-"))
+    writeProviderBundle(bundlesRoot, "butler")
+    const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60_000).toISOString()
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60_000).toISOString()
+    const stale = recordExternalEvent({
+      agent: "butler",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "endpoint:https://example.test/stale",
+      observationRevision: "rev-stale",
+    }, { root: externalEventRoot, now: () => sixtyDaysAgo })
+    // Simulate repeated unchanged duplicates arriving before reconciliation: receivedAt stays at the original age.
+    const dup = recordExternalEvent({
+      agent: "butler",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "endpoint:https://example.test/stale",
+      observationRevision: "rev-stale",
+    }, { root: externalEventRoot, now: () => oneDayAgo })
+    expect(dup).toMatchObject({ receivedAt: sixtyDaysAgo, duplicateCount: 1, attemptCount: 0 })
+
+    const externalEventSourceReadiness = vi.fn(async () => undefined)
+    const { daemon, processManager } = make(socketPath, bundlesRoot, {
+      externalEventRoot,
+      externalEventSourceReadiness,
+      privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"),
+    })
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
+    mockEmitNervesEvent.mockClear()
+
+    try {
+      // With only the stale event present, readiness is never called and the record ages out once.
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(processManager.sendToAgent).not.toHaveBeenCalled()
+      const dead = readExternalEventRecord(stale.recordPath)
+      expect(dead).toMatchObject({
+        executionState: "dead_letter",
+        attemptCount: 0,
+        lastError: "undispatched external event aged out after 30 days without attempt",
+      })
+      expect(mockEmitNervesEvent.mock.calls.filter(([event]) => event.event === "daemon.external_event_dead_lettered")).toHaveLength(1)
+
+      // Status reports the aged-out record cleanly, and a second reconcile tick stays silent.
+      const status = await daemon.handleCommand({ kind: "daemon.status" } as const)
+      expect((status.data as { externalEvents?: Array<Record<string, unknown>> }).externalEvents).toEqual([
+        expect.objectContaining({
+          eventId: "endpoint:https://example.test/stale",
+          executionState: "dead_letter",
+          undispatched: false,
+          lastError: "undispatched external event aged out after 30 days without attempt",
+        }),
+      ])
+      mockEmitNervesEvent.mockClear()
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(mockEmitNervesEvent.mock.calls.filter(([event]) => event.event === "daemon.external_event_dead_lettered")).toHaveLength(0)
+
+      // A fresh event for the same local agent still checks readiness and dispatches normally.
+      const fresh = recordExternalEvent({
+        agent: "butler",
+        source: "sanctuary-health",
+        eventType: "health.observed",
+        eventId: "endpoint:https://example.test/fresh",
+        observationRevision: "rev-fresh",
+      }, { root: externalEventRoot })
+      await (daemon as any).reconcileExternalEvents()
+      expect(externalEventSourceReadiness).toHaveBeenCalledWith("butler", "sanctuary-health")
+      expect(processManager.sendToAgent).toHaveBeenCalledTimes(1)
+      expect(readExternalEventRecord(fresh.recordPath)).toMatchObject({ executionState: "running", attemptCount: 1 })
+    } finally {
+      fs.rmSync(externalEventRoot, { recursive: true, force: true })
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+      fs.rmSync(ledgerPath, { force: true })
+    }
+  })
+
+  it("caches per-pass local-agent lookups and logs a warning without dispatching if dead-lettering hits a concurrent CAS conflict", async () => {
+    const socketPath = tmpSocketPath("daemon-external-event-dead-letter-cas")
+    const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "external-event-dead-letter-cas-root-"))
+    const first = recordExternalEvent({
+      agent: "sanctuary",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "a-conflict",
+      observationRevision: "rev-1",
+    }, { root: externalEventRoot })
+    const second = recordExternalEvent({
+      agent: "sanctuary",
+      source: "sanctuary-health",
+      eventType: "health.observed",
+      eventId: "b-ok",
+      observationRevision: "rev-1",
+    }, { root: externalEventRoot })
+    const externalEventSourceReadiness = vi.fn(async () => {
+      throw new Error("readiness must not run for an off-machine agent")
+    })
+    const hasLocalAgentBundle = vi.fn(() => {
+      // Advance the first receipt concurrently after the scan read its version so deadLetterExternalEvent hits CAS mismatch.
+      claimExternalEvent(first.recordPath, { owner: "competing", expectedVersion: first.version, expectedGeneration: first.generation })
+      return false
+    })
+    const { daemon, processManager } = make(socketPath, undefined, {
+      externalEventRoot,
+      externalEventSourceReadiness,
+      hasLocalAgentBundle,
+    })
+    mockEmitNervesEvent.mockClear()
+
+    try {
+      await expect((daemon as any).reconcileExternalEvents()).resolves.toBeUndefined()
+      expect(hasLocalAgentBundle).toHaveBeenCalledTimes(1)
+      expect(externalEventSourceReadiness).not.toHaveBeenCalled()
+      expect(processManager.sendToAgent).not.toHaveBeenCalled()
+      expect(readExternalEventRecord(second.recordPath)).toMatchObject({ executionState: "dead_letter" })
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+        event: "daemon.external_event_dead_letter_error",
+        meta: expect.objectContaining({
+          agent: "sanctuary",
+          eventId: "a-conflict",
+          error: expect.stringContaining("CAS mismatch"),
+        }),
+      }))
+    } finally {
+      fs.rmSync(externalEventRoot, { recursive: true, force: true })
+    }
+  })
+
   it("records typed managed-runtime provenance when the final private wake is unavailable", async () => {
     const socketPath = tmpSocketPath("daemon-managed-runtime-provenance")
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "managed-runtime-provenance-root-"))
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "managed-runtime-provenance-bundles-"))
+    writeProviderBundle(bundlesRoot, "slugger")
     let record = recordExternalEvent({
       agent: "slugger", source: "sanctuary-health", eventType: "health.observed", eventId: "managed-runtime", observationRevision: "rev-managed",
     }, { root: externalEventRoot, now: () => "2026-08-29T17:00:00.000Z" })
@@ -1993,7 +2257,7 @@ describe("daemon command plane branches", () => {
         now: () => failedAt,
       })
     }
-    const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot })
+    const { daemon, processManager } = make(socketPath, bundlesRoot, { externalEventRoot })
 
     try {
       await (daemon as any).reconcileExternalEvents()
@@ -2005,6 +2269,7 @@ describe("daemon command plane branches", () => {
       })
     } finally {
       fs.rmSync(externalEventRoot, { recursive: true, force: true })
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
     }
   })
 
@@ -2187,6 +2452,7 @@ describe("daemon command plane branches", () => {
 
       const missingSocket = tmpSocketPath("daemon-managed-still-missing")
       const missingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "managed-still-missing-root-"))
+      writeProviderBundle(bundlesRoot, "slugger")
       const missingRecord = deadLetter({ root: missingRoot, eventId: "missing-runtime", failureClass: "managed_runtime_unavailable" })
       const missing = make(missingSocket, bundlesRoot, { externalEventRoot: missingRoot })
       await (missing.daemon as any).reconcileExternalEvents()
@@ -2305,6 +2571,7 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "resolver-failure-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "resolver-failure-bundles-"))
     const ledgerPath = path.join(os.tmpdir(), `resolver-failure-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
+    writeProviderBundle(bundlesRoot, "other")
     const firstDead = deadLetter({ root: externalEventRoot, eventId: "a-dead", failureClass: "provider_lane_unavailable" })
     const secondDead = deadLetter({ root: externalEventRoot, eventId: "b-dead", failureClass: "provider_lane_unavailable" })
     const otherDead = deadLetter({ root: externalEventRoot, agent: "other", eventId: "c-dead", failureClass: "provider_lane_unavailable" })
