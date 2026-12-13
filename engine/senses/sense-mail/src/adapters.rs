@@ -29,6 +29,8 @@ pub struct MailPollItem {
     pub plaintext: Option<PrivateMailEnvelope>,
 }
 
+/// One message to send. A reply carries the subject and RFC 5322 threading headers of the
+/// message it answers (see [`crate::threads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailOutboundRequest {
     pub idempotency_key: String,
@@ -36,7 +38,10 @@ pub struct MailOutboundRequest {
     pub to: Vec<String>,
     pub subject: String,
     pub text: String,
+    /// `In-Reply-To`: the message this answers, as `<id@host>`.
     pub in_reply_to: Option<String>,
+    /// `References`: the thread's message ids, oldest first, ending with `in_reply_to`.
+    pub references: Vec<String>,
 }
 
 pub trait MailAdapter: Send + Sync {
@@ -147,6 +152,7 @@ impl MailAdapter for WorkSubstrateAdapter {
             "subject": req.subject,
             "text": req.text,
             "inReplyTo": req.in_reply_to,
+            "references": req.references,
         });
         let resp = self
             .agent

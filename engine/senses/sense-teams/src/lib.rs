@@ -15,21 +15,25 @@
 //!   edited with throttling and a guaranteed final edit, Composed UI becomes an Adaptive Card
 //!   (with numbered plain-text options for clients that cannot show it), and HTTP 429/5xx map
 //!   to retryable errors while other 4xx are terminal. Replays of an idempotency key return
-//!   the original receipt.
+//!   the original receipt. A final edit that keeps failing is retried with backoff at most
+//!   [`MAX_STREAM_FLUSH_ATTEMPTS`] times (a terminal failure once), then given up on and
+//!   logged as `stream_flush_abandoned`, so it can never spin the upkeep thread.
 //! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
 //!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
 //!   finally gives up.
 //!
 //! # Limitations
 //!
-//! * Without `--conversations-file`, a conversation's `serviceUrl` is learned from the first
-//!   verified inbound activity and kept in memory. Passing `--conversations-file <path>` loads
-//!   pre-seeded conversation references on startup so proactive outbound Teams messages work
-//!   immediately on boot, and atomically persists newly verified inbound `serviceUrl`s back to
-//!   that file.
+//! * A conversation's `serviceUrl` is learned from verified inbound activities. The references
+//!   persist atomically to `--conversations-file`, or by default to
+//!   `<state>/senses/teams/conversations.json`, `<state>` being `--state-dir` or the bundle
+//!   state directory recognised from the daemon's canonical token or socket path (see
+//!   [`resolve_conversations_file`]), and load on startup, so proactive messages work right
+//!   after a restart. With no state location at all they stay in memory and the sense logs
+//!   `conversations_not_persisted`.
 //! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
-//!   Teams); both capabilities are declared `false`, and outbound attachments are noted in
-//!   the text instead of silently dropped.
+//!   Teams); both capabilities are declared `false`, and outbound attachments are listed by
+//!   name, type and size in a note under the text instead of silently dropped.
 //! * Teams shows an Adaptive Card's message text next to the card, so a card message carries
 //!   the numbered fallback as visible text too.
 //! * Redirects on attachment downloads are not followed, and removed reactions are ignored.
@@ -58,7 +62,7 @@ use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +72,7 @@ pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
 pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
 pub use markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_markdown_bounded, chunk_teams_markdown};
-pub use outbound::{OutboundConfig, ShutdownSignal, TeamsHandler};
+pub use outbound::{MAX_STREAM_FLUSH_ATTEMPTS, OutboundConfig, ShutdownSignal, TeamsHandler};
 pub use server::WebhookServer;
 pub use token::{ClientCredentials, StaticToken, TokenProvider};
 pub use webhook::{InboundSink, Reply, Webhook, WebhookConfig};
@@ -90,13 +94,61 @@ pub fn capabilities() -> Capabilities {
     }
 }
 
+/// The default conversations file under a state directory:
+/// `<state>/senses/teams/conversations.json`.
+pub fn conversations_file_in(state_dir: &Path) -> PathBuf {
+    state_dir
+        .join("senses")
+        .join(SENSE_ID)
+        .join("conversations.json")
+}
+
+/// The agent bundle's `state/` directory, recognised from the daemon's canonical layout: the
+/// sense token at `<state>/sense-tokens/<sense>.token`, or the host socket at
+/// `<state>/sense.sock`. `None` when neither path follows that layout.
+pub fn bundle_state_dir(token_file: Option<&Path>, socket: Option<&Path>) -> Option<PathBuf> {
+    let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
+    let state = |p: &Path| named(p, "state").then(|| p.to_path_buf());
+    let from_token = token_file
+        .and_then(Path::parent)
+        .filter(|dir| named(dir, "sense-tokens"))
+        .and_then(Path::parent)
+        .and_then(state);
+    from_token.or_else(|| {
+        socket
+            .filter(|s| named(s, "sense.sock"))
+            .and_then(Path::parent)
+            .and_then(state)
+    })
+}
+
+/// Where conversation references persist: `--conversations-file` when given, else the
+/// default under `--state-dir`, else the default under [`bundle_state_dir`]. `None` only when
+/// no state location is known; references then live in memory only.
+pub fn resolve_conversations_file(
+    explicit: Option<&Path>,
+    state_dir: Option<&Path>,
+    token_file: Option<&Path>,
+    socket: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let state = match state_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => bundle_state_dir(token_file, socket)?,
+    };
+    Some(conversations_file_in(&state))
+}
+
 pub struct TeamsConfig {
     pub app_id: String,
     pub listen: String,
     pub allowed_tenants: Vec<String>,
     pub staging_dir: PathBuf,
-    /// Optional JSON map file of known conversations loaded on startup and updated atomically
-    /// when verified inbound activities arrive.
+    /// JSON map file of known conversations, loaded on startup and updated atomically when
+    /// verified inbound activities arrive; see [`resolve_conversations_file`]. `None` keeps
+    /// them in memory only.
     pub conversations_file: Option<PathBuf>,
     /// Lets tests (and local emulators) use `http://127.0.0.1` service and file URLs.
     pub allow_loopback_http: bool,
@@ -153,6 +205,26 @@ impl TeamsSense {
             }
             None => Hub::new(),
         });
+        if hub.conversations_file().is_some() {
+            hub::emit(
+                telemetry.as_ref(),
+                "conversations_loaded",
+                ouro_sense_sdk::telemetry::Level::Info,
+                &[("count", hub.persisted_count().into())],
+            );
+        } else {
+            hub::emit(
+                telemetry.as_ref(),
+                "conversations_not_persisted",
+                ouro_sense_sdk::telemetry::Level::Warn,
+                &[(
+                    "detail",
+                    "no conversations file or state dir: proactive messages need a fresh \
+                     inbound after every restart"
+                        .into(),
+                )],
+            );
+        }
         let api = Arc::new(BotApi::with_send_health(
             Arc::clone(&tokens),
             cfg.allow_loopback_http,

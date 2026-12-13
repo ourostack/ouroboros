@@ -1,13 +1,20 @@
 //! `MailSense` & `MailHandler`: polls configured mail adapters, applies auth-failure quarantine
 //! ordering before body decryption/parsing, sends body-safe Screener notices vs Imbox inbound
 //! turns over Sense Protocol v1, and enforces outbound policy gates.
+//!
+//! A Screener notice is owner-private: it arrives in [`OWNER_PRIVATE_SCREENER`] from
+//! [`SCREENER_SENDER_ID`], never in a conversation with the unscreened sender, and a reply to
+//! it is acknowledged but never emailed. Imbox mail arrives in the sender's conversation, in
+//! the thread its headers name, and a reply carries the subject and threading headers of the
+//! message it answers (see [`crate::threads`]).
 
 use crate::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
 use crate::contract::{
     InboundMailInput, InboundMailOutcome, MailAutonomyPolicy, MailConfigError,
     MailSenderPolicyRecord, ResolvedMailAddress, evaluate_autonomy_policy, evaluate_inbound_mail,
-    reject_embedded_smtp,
+    normalize_mail_address, reject_embedded_smtp,
 };
+use crate::threads::{ReplyContext, ThreadBook, thread_root};
 use crate::{SENSE_ID, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
@@ -17,12 +24,25 @@ use ouro_sense_sdk::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// Conversations that belong to the mailbox owner, never to a mail correspondent. Nothing
+/// sent into one is emailed.
+pub const OWNER_PRIVATE_PREFIX: &str = "owner-private:";
+/// Where Screener notices arrive: one private conversation for every unscreened sender.
+pub const OWNER_PRIVATE_SCREENER: &str = "owner-private:mail-screener";
+/// Who a Screener notice comes from: the mail sense itself, not the unscreened sender.
+pub const SCREENER_SENDER_ID: &str = "mailroom";
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn event(name: &'static str, level: Level) -> TelemetryEvent {
+    TelemetryEvent::new("sense_mail", name, level, now_ms())
 }
 
 pub fn capabilities() -> Capabilities {
@@ -68,6 +88,8 @@ pub struct MailSenseConfig {
     pub poll_interval: Duration,
     /// Must always remain `false`; any `true` fails closed with `EmbeddedSmtpRemoved`.
     pub embedded_smtp_enabled: bool,
+    /// Where reply contexts are kept across restarts; `None` keeps them in memory only.
+    pub threads_file: Option<PathBuf>,
 }
 
 impl MailSenseConfig {
@@ -81,6 +103,8 @@ pub struct MailHandler {
     mailbox_address: String,
     agent_id: String,
     autonomy_policy: Option<MailAutonomyPolicy>,
+    threads: Arc<ThreadBook>,
+    telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
@@ -90,16 +114,18 @@ pub struct MailHandler {
 impl MailHandler {
     pub fn new(
         adapter: Arc<dyn MailAdapter>,
-        mailbox_address: String,
-        agent_id: String,
-        autonomy_policy: Option<MailAutonomyPolicy>,
+        cfg: &MailSenseConfig,
+        threads: Arc<ThreadBook>,
         shutdown: Arc<ShutdownSignal>,
+        telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
         Self {
             adapter,
-            mailbox_address,
-            agent_id,
-            autonomy_policy,
+            mailbox_address: cfg.resolved_mailbox.address.clone(),
+            agent_id: cfg.resolved_mailbox.agent_id.clone(),
+            autonomy_policy: cfg.autonomy_policy.clone(),
+            threads,
+            telemetry,
             shutdown,
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
@@ -113,6 +139,18 @@ impl SenseHandler for MailHandler {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
             return Ok(r);
         }
+        if p.conversation_id.starts_with(OWNER_PRIVATE_PREFIX) {
+            // Acknowledged, so the turn completes, but never emailed: a Screener notice is
+            // about an unscreened sender, and nothing said in it may reach them.
+            self.telemetry.emit(
+                event("owner_private_reply_withheld", Level::Info)
+                    .attr("conversation_id", p.conversation_id.as_str()),
+            );
+            return Ok(DeliveryReceipt {
+                external_message_id: format!("withheld:owner-private:{}", p.idempotency_key),
+                delivered_at: now_ms(),
+            });
+        }
         if self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::new(code::RETRYABLE, "mail sense is paused"));
         }
@@ -122,7 +160,16 @@ impl SenseHandler for MailHandler {
                 delivered_at: now_ms(),
             });
         }
-        let recipients = vec![p.conversation_id.clone()];
+        let Ok(recipient) = normalize_mail_address(&p.conversation_id) else {
+            return Err(RpcError::new(
+                code::TERMINAL,
+                format!(
+                    "mail conversation `{}` is not an email address, so there is no one to send to",
+                    p.conversation_id
+                ),
+            ));
+        };
+        let recipients = vec![recipient];
         let now = now_ms();
         if let Some(policy) = &self.autonomy_policy {
             let recent: Vec<u64> = lock(&self.recent_sends).iter().copied().collect();
@@ -144,18 +191,27 @@ impl SenseHandler for MailHandler {
                 ));
             }
         }
-        let subject = p
-            .thread_id
-            .as_deref()
-            .map(|t| format!("Re: {t}"))
-            .unwrap_or_else(|| "Message from agent".into());
+        let headers = self
+            .threads
+            .reply_headers(&p.conversation_id, p.thread_id.as_deref());
+        if !headers.thread_known {
+            self.telemetry
+                .emit(event("reply_context_missing", Level::Warn).attr(
+                "detail",
+                format!(
+                    "the thread this replies in is no longer remembered, so it goes out as `{}`",
+                    headers.subject
+                ),
+            ));
+        }
         let id = self.adapter.send_outbound(&MailOutboundRequest {
             idempotency_key: p.idempotency_key.clone(),
             from: self.mailbox_address.clone(),
             to: recipients,
-            subject,
+            subject: headers.subject,
             text: p.text,
-            in_reply_to: p.thread_id,
+            in_reply_to: headers.in_reply_to,
+            references: headers.references,
         })?;
         let mut recent = lock(&self.recent_sends);
         recent.push_back(now);
@@ -218,7 +274,29 @@ pub struct MailSense {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     seen: Arc<Mutex<SeenRing>>,
+    threads: Arc<ThreadBook>,
     poller: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Says at startup what the sense will and will not do, so a missing file or policy shows
+/// up before the first message does.
+fn report_startup(cfg: &MailSenseConfig, threads: &ThreadBook, telemetry: &dyn TelemetrySink) {
+    if threads.file().is_some() {
+        telemetry.emit(event("threads_loaded", Level::Info).attr("count", threads.len()));
+    } else {
+        telemetry.emit(event("threads_not_persisted", Level::Warn).attr(
+            "detail",
+            "reply threads are kept in memory only, so after a restart replies lose their \
+             subject and threading headers; pass --state-dir to keep them",
+        ));
+    }
+    if cfg.autonomy_policy.is_none() {
+        telemetry.emit(event("autonomy_gate_off", Level::Warn).attr(
+            "detail",
+            "outbound mail is sent without an autonomy policy; pass --autonomy-policy-file \
+             to limit who the agent may email and how often",
+        ));
+    }
 }
 
 impl MailSense {
@@ -230,13 +308,18 @@ impl MailSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Result<Self, MailConfigError> {
         cfg.validate()?;
+        let threads = Arc::new(match &cfg.threads_file {
+            Some(path) => ThreadBook::open(path.clone())?,
+            None => ThreadBook::in_memory(),
+        });
+        report_startup(&cfg, &threads, telemetry.as_ref());
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(MailHandler::new(
             Arc::clone(&adapter),
-            cfg.resolved_mailbox.address.clone(),
-            cfg.resolved_mailbox.agent_id.clone(),
-            cfg.autonomy_policy.clone(),
+            &cfg,
+            Arc::clone(&threads),
             Arc::clone(&shutdown),
+            Arc::clone(&telemetry),
         ));
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
@@ -252,6 +335,7 @@ impl MailSense {
             let tele_p = Arc::clone(&telemetry);
             let shut_p = Arc::clone(&shutdown);
             let seen_p = Arc::clone(&seen);
+            let threads_p = Arc::clone(&threads);
             Some(std::thread::spawn(move || {
                 while !shut_p.wait(cfg_p.poll_interval) {
                     let _ = poll_once(
@@ -260,6 +344,7 @@ impl MailSense {
                         &cfg_p,
                         tele_p.as_ref(),
                         &seen_p,
+                        &threads_p,
                     );
                 }
             }))
@@ -273,6 +358,7 @@ impl MailSense {
             telemetry,
             shutdown,
             seen,
+            threads,
             poller,
         })
     }
@@ -285,6 +371,7 @@ impl MailSense {
             &self.cfg,
             self.telemetry.as_ref(),
             &self.seen,
+            &self.threads,
         )
     }
 
@@ -319,6 +406,7 @@ fn poll_once(
     cfg: &MailSenseConfig,
     telemetry: &dyn TelemetrySink,
     seen: &Mutex<SeenRing>,
+    threads: &ThreadBook,
 ) -> Result<usize, RpcError> {
     let items = adapter.poll_inbound()?;
     let mut delivered = 0usize;
@@ -326,7 +414,7 @@ fn poll_once(
         if lock(seen).contains(&item.message_id) {
             continue;
         }
-        match process_item(client, &item, cfg, adapter.name(), telemetry) {
+        match process_item(client, &item, cfg, adapter.name(), telemetry, threads) {
             ItemDisposition::Delivered => {
                 lock(seen).insert(item.message_id);
                 delivered += 1;
@@ -346,6 +434,7 @@ fn process_item(
     cfg: &MailSenseConfig,
     adapter_name: &str,
     telemetry: &dyn TelemetrySink,
+    threads: &ThreadBook,
 ) -> ItemDisposition {
     let outcome = match evaluate_inbound_mail(&InboundMailInput {
         sender_policies: &cfg.sender_policies,
@@ -386,23 +475,30 @@ fn process_item(
             ItemDisposition::SettledWithoutDelivery
         }
         InboundMailOutcome::ScreenerCandidate { sender, .. } => {
-            // Strictly body-safe notice: NEVER includes subject/body text of unscreened mail.
+            // Body-safe: NEVER the subject or body of unscreened mail. Owner-private: never a
+            // conversation with the sender, so no reply to the notice can reach them.
             let params = InboundParams {
                 idempotency_key: format!("mail:screener:{}", item.message_id),
                 transport: TRANSPORT.into(),
-                conversation_id: sender.clone(),
+                conversation_id: OWNER_PRIVATE_SCREENER.into(),
                 thread_id: None,
-                sender_external_id: sender.clone(),
+                sender_external_id: SCREENER_SENDER_ID.into(),
                 sent_at: item.received_at_ms,
                 content_blocks: vec![ContentBlock::Text {
                     text: format!(
-                        "New unscreened email waiting in Screener from {sender} (body withheld pending Screener decision)."
+                        "New unscreened email in Screener from {sender}. Its subject and body \
+                         are withheld until the sender is screened in. This is a private \
+                         notice: replies here are not emailed to anyone."
                     ),
                 }],
                 attachments: vec![],
                 transport_meta: json!({
                     "adapter": adapter_name,
                     "placement": "screener",
+                    "owner_private": true,
+                    "audience": "owner",
+                    "reply_policy": "withheld",
+                    "screened_sender": sender,
                     "body_redacted": true,
                     "message_id": item.message_id,
                     "untrusted_external_evidence": true,
@@ -415,13 +511,26 @@ fn process_item(
             }
         }
         InboundMailOutcome::DeliveredToImbox { envelope, .. } => {
+            let sender =
+                normalize_mail_address(&item.sender).unwrap_or_else(|_| item.sender.clone());
+            let thread = thread_root(&envelope, &item.message_id);
+            // Remembered before the turn starts, so its reply finds the subject and headers.
+            let context =
+                ReplyContext::from_envelope(&sender, &thread, &envelope, item.received_at_ms);
+            if let Err(e) = threads.remember(context) {
+                telemetry.emit(
+                    event("threads_save_failed", Level::Warn)
+                        .attr("message_id", item.message_id.as_str())
+                        .attr("error", e.to_string()),
+                );
+            }
             let text = format!("Subject: {}\n\n{}", envelope.subject, envelope.text);
             let params = InboundParams {
                 idempotency_key: format!("mail:imbox:{}", item.message_id),
                 transport: TRANSPORT.into(),
-                conversation_id: item.sender.clone(),
-                thread_id: envelope.in_reply_to.clone(),
-                sender_external_id: item.sender.clone(),
+                conversation_id: sender.clone(),
+                thread_id: Some(thread),
+                sender_external_id: sender,
                 sent_at: item.received_at_ms,
                 content_blocks: vec![ContentBlock::Text { text }],
                 attachments: vec![],

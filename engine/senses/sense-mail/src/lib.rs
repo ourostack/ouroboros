@@ -5,11 +5,18 @@
 //! **Zero embedded SMTP server.** Any attempt to configure an embedded cleartext `0.0.0.0` SMTP
 //! listener fails closed with [`contract::MailConfigError::EmbeddedSmtpRemoved`] pointing to
 //! hosted `ouro-work-substrate` (`ouro connect mail`), IMAP, or HEY.
+//!
+//! **Replies thread like mail.** A reply carries the subject, `In-Reply-To` and `References`
+//! of the message it answers ([`threads`]), kept under the bundle state directory so they
+//! survive a restart. Screener notices are owner-private ([`OWNER_PRIVATE_SCREENER`]): a reply
+//! to one is acknowledged and never emailed to the unscreened sender.
 
 pub mod adapters;
 pub mod contract;
 pub mod crypto;
+pub mod policy;
 pub mod sense;
+pub mod threads;
 
 pub use adapters::{
     HeyAdapter, ImapAdapter, ImapConfig, MailAdapter, MailOutboundRequest, MailPollItem,
@@ -26,7 +33,14 @@ pub use contract::{
     normalize_mail_address, reject_embedded_smtp,
 };
 pub use crypto::{CryptoError, decrypt_mail_payload, encrypt_for_mail_key, generate_rsa_keypair};
-pub use sense::{MailHandler, MailSense, MailSenseConfig, ShutdownSignal, capabilities};
+pub use policy::{load_autonomy_policy, load_sender_policies};
+pub use sense::{
+    MailHandler, MailSense, MailSenseConfig, OWNER_PRIVATE_PREFIX, OWNER_PRIVATE_SCREENER,
+    SCREENER_SENDER_ID, ShutdownSignal, capabilities,
+};
+pub use threads::{
+    ReplyContext, ReplyHeaders, ThreadBook, bundle_state_dir, resolve_threads_file, threads_file_in,
+};
 
 pub const SENSE_ID: &str = "mail";
 pub const TRANSPORT: &str = "mail";

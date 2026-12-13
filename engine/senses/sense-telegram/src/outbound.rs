@@ -26,6 +26,17 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Failed attempts to settle a finished stream before it is given up on. Upkeep retries a
+/// retryable failure with exponential backoff until then, and gives up on a terminal one at
+/// once, so a broken edit can never spin the upkeep thread.
+pub const MAX_STREAM_FLUSH_ATTEMPTS: u32 = 6;
+const STREAM_FLUSH_BASE_BACKOFF_MS: u64 = 1_000;
+const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
+/// How long a settled stream is remembered, so a late final for it edits instead of reposting.
+const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
+/// Telegram's answer to an edit whose text is already on screen: nothing left to do.
+const NOT_MODIFIED: &str = "message is not modified";
+
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
     pub max_chars: usize,
@@ -105,8 +116,12 @@ struct Stream {
     on_screen: String,
     latest: String,
     extra_sent: usize,
+    /// Settled means nothing more will be tried: the final text landed, or it was given up on.
     settled: bool,
     touched_ms: u64,
+    retry_not_before_ms: u64,
+    /// Failed attempts to settle the finished stream; see [`MAX_STREAM_FLUSH_ATTEMPTS`].
+    flush_failures: u32,
 }
 
 struct Typing {
@@ -226,7 +241,9 @@ impl TelegramHandler {
             .stream_id
             .clone()
             .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_start needs stream_id"))?;
-        if let Some(existing) = lock(&self.streams).get(&sid).cloned() {
+        // Release the stream map before locking a stream: upkeep locks them in that order too.
+        let existing = lock(&self.streams).get(&sid).cloned();
+        if let Some(existing) = existing {
             let id = lock(&existing).message_id.clone();
             return Ok(self.record_receipt(&p.idempotency_key, &id));
         }
@@ -252,6 +269,8 @@ impl TelegramHandler {
             extra_sent: 0,
             settled: false,
             touched_ms: now,
+            retry_not_before_ms: 0,
+            flush_failures: 0,
         };
         lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
         Ok(self.record_receipt(&p.idempotency_key, &msg_id))
@@ -291,15 +310,55 @@ impl TelegramHandler {
             return self.send_message(p);
         };
         let mut s = lock(&stream);
-        s.touched_ms = now_ms();
+        let now = now_ms();
+        s.touched_ms = now;
         s.latest = p.text.clone();
         let _ = s.session.finalize(&p.text);
-        self.reconcile(&mut s)?;
-        s.settled = true;
+        // The host asked for this final, so it is always tried, even inside a backoff window
+        // or after upkeep gave up; the host keeps its own retry budget.
+        self.settle(&mut s, now)?;
         let id = s.message_id.clone();
         drop(s);
         lock(&self.streams).remove(sid);
         Ok(self.record_receipt(&p.idempotency_key, &id))
+    }
+
+    /// One attempt to make a finished stream's final text land. A failure is counted: a
+    /// retryable one backs off, a terminal one or the attempt cap gives the stream up.
+    fn settle(&self, s: &mut Stream, now: u64) -> Result<(), RpcError> {
+        match self.reconcile(s) {
+            Ok(()) => {
+                s.settled = true;
+                s.retry_not_before_ms = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.flush_failed(s, &e, now);
+                Err(e)
+            }
+        }
+    }
+
+    fn flush_failed(&self, s: &mut Stream, e: &RpcError, now: u64) {
+        s.flush_failures = s.flush_failures.saturating_add(1);
+        let attempts = s.flush_failures;
+        let event = |name: &str, level: Level| {
+            TelemetryEvent::new("sense_telegram", name, level, now)
+                .attr("code", e.code)
+                .attr("attempts", attempts)
+                .attr("error", e.message.clone())
+        };
+        if e.code != code::RETRYABLE || attempts >= MAX_STREAM_FLUSH_ATTEMPTS {
+            s.settled = true;
+            self.telemetry
+                .emit(event("stream_flush_abandoned", Level::Error));
+            return;
+        }
+        let backoff = STREAM_FLUSH_BASE_BACKOFF_MS.saturating_mul(1u64 << (attempts - 1).min(16));
+        let wait = backoff.min(MAX_STREAM_RETRY_BACKOFF_MS);
+        s.retry_not_before_ms = now.saturating_add(wait);
+        self.telemetry
+            .emit(event("stream_flush_failed", Level::Warn).attr("retry_in_ms", wait));
     }
 
     fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
@@ -308,8 +367,12 @@ impl TelegramHandler {
             return Ok(());
         };
         if !first.trim().is_empty() && *first != s.on_screen {
-            self.api
-                .edit_message_text(&s.chat_id, &s.message_id, first)?;
+            match self.api.edit_message_text(&s.chat_id, &s.message_id, first) {
+                Ok(()) => {}
+                // An earlier edit landed even though its answer was lost.
+                Err(e) if e.code == code::TERMINAL && e.message.contains(NOT_MODIFIED) => {}
+                Err(e) => return Err(e),
+            }
             s.on_screen = first.clone();
         }
         while s.extra_sent + 1 < parts.len() {
@@ -322,32 +385,34 @@ impl TelegramHandler {
         Ok(())
     }
 
+    /// Background upkeep: flushes streams the host stopped feeding, retries failed final edits
+    /// within [`MAX_STREAM_FLUSH_ATTEMPTS`], refreshes typing indicators and drops old settled
+    /// streams.
     pub fn tick(&self, now: u64) {
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let mut expired = Vec::new();
         for (sid, stream) in streams {
             let mut s = lock(&stream);
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
             }
-            if s.session.is_finalized() && !s.settled {
-                match self.reconcile(&mut s) {
-                    Ok(()) => s.settled = true,
-                    Err(e) => self.telemetry.emit(
-                        TelemetryEvent::new(
-                            "sense_telegram",
-                            "stream_flush_failed",
-                            Level::Warn,
-                            now,
-                        )
-                        .attr("error", e.message),
-                    ),
-                }
+            if s.session.is_finalized() && !s.settled && now >= s.retry_not_before_ms {
+                let _ = self.settle(&mut s, now);
             }
-            if s.settled && now.saturating_sub(s.touched_ms) > 600_000 {
-                lock(&self.streams).remove(&sid);
+            if s.settled && now.saturating_sub(s.touched_ms) > SETTLED_STREAM_RETENTION_MS {
+                expired.push((sid, Arc::clone(&stream)));
+            }
+        }
+        if !expired.is_empty() {
+            // Only after every stream lock is released: `stream_start` takes the map first.
+            let mut map = lock(&self.streams);
+            for (sid, stream) in expired {
+                if map.get(&sid).is_some_and(|live| Arc::ptr_eq(live, &stream)) {
+                    map.remove(&sid);
+                }
             }
         }
         let mut typing = lock(&self.typing);
@@ -368,8 +433,8 @@ impl TelegramHandler {
             let mut s = lock(&stream);
             let latest = s.latest.clone();
             let _ = s.session.finalize(&latest);
-            if !s.settled && self.reconcile(&mut s).is_ok() {
-                s.settled = true;
+            if !s.settled {
+                let _ = self.settle(&mut s, now_ms());
             }
         }
     }
@@ -562,4 +627,268 @@ fn render_ui_text(ui: &ComposedUi) -> String {
         lines.push(format!("- {}: {}", f.label, f.value));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::TelegramApiConfig;
+    use ouro_sense_sdk::{HostMeta, MemorySink};
+
+    type Script = Arc<Mutex<VecDeque<(u16, Value)>>>;
+
+    /// A Bot API stand-in: `editMessageText` answers from a script (then succeeds), every
+    /// other method succeeds. Records each method called, with the text it carried.
+    struct MockApi {
+        url: String,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        edit_script: Script,
+    }
+
+    impl MockApi {
+        fn start() -> Self {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let edit_script: Script = Arc::new(Mutex::new(VecDeque::new()));
+            let (log, script) = (Arc::clone(&calls), Arc::clone(&edit_script));
+            std::thread::spawn(move || {
+                for mut req in server.incoming_requests() {
+                    let method = req.url().rsplit('/').next().unwrap_or_default().to_string();
+                    let mut body = String::new();
+                    let _ = req.as_reader().read_to_string(&mut body);
+                    let sent: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let text = sent["text"].as_str().unwrap_or_default().to_string();
+                    lock(&log).push((method.clone(), text));
+                    let scripted = (method == "editMessageText")
+                        .then(|| lock(&script).pop_front())
+                        .flatten();
+                    let (status, reply) = scripted.unwrap_or_else(|| match method.as_str() {
+                        "sendMessage" => (200, json!({"ok": true, "result": {"message_id": 41}})),
+                        _ => (200, json!({"ok": true, "result": true})),
+                    });
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(reply.to_string())
+                            .with_status_code(status),
+                    );
+                }
+            });
+            Self {
+                url,
+                calls,
+                edit_script,
+            }
+        }
+
+        fn fail_edit(&self, status: u16, description: &str) {
+            lock(&self.edit_script).push_back((
+                status,
+                json!({"ok": false, "error_code": status, "description": description}),
+            ));
+        }
+
+        fn count(&self, method: &str) -> usize {
+            lock(&self.calls)
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+
+        fn last(&self, method: &str) -> Option<String> {
+            lock(&self.calls)
+                .iter()
+                .rev()
+                .find(|(m, _)| m == method)
+                .map(|(_, t)| t.clone())
+        }
+    }
+
+    fn handler(api: &MockApi) -> (TelegramHandler, Arc<MemorySink>) {
+        let api = TelegramApi::new(TelegramApiConfig {
+            api_root: api.url.clone(),
+            bot_token: "123:TEST".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let cfg = OutboundConfig {
+            // One early edit, then nothing until the final.
+            throttle: StreamThrottle {
+                min_interval_ms: 3_600_000,
+                min_delta_chars: 1,
+                stall_ms: 15_000,
+            },
+            ..OutboundConfig::default()
+        };
+        let telemetry = Arc::new(MemorySink::default());
+        let h = TelegramHandler::new(
+            Arc::new(api),
+            cfg,
+            Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
+            Arc::new(ShutdownSignal::default()),
+        );
+        (h, telemetry)
+    }
+
+    fn params(kind: OutboundKind, key: &str, sid: &str, text: &str) -> OutboundParams {
+        OutboundParams {
+            meta: HostMeta {
+                nonce: "n".into(),
+                seq: 1,
+            },
+            idempotency_key: key.into(),
+            transport: "telegram".into(),
+            conversation_id: "500".into(),
+            thread_id: None,
+            kind,
+            stream_id: Some(sid.into()),
+            text: text.into(),
+            composed_ui: None,
+            attachments: vec![],
+        }
+    }
+
+    /// Starts a stream and leaves it unfinished, as a host that stopped feeding it would.
+    fn stalled(h: &TelegramHandler, sid: &str) {
+        h.outbound(params(OutboundKind::StreamStart, "s-0", sid, "Start"))
+            .unwrap();
+        h.outbound(params(
+            OutboundKind::StreamUpdate,
+            "s-1",
+            sid,
+            "Start of a long answer",
+        ))
+        .unwrap();
+    }
+
+    fn named(t: &MemorySink, name: &str) -> Vec<TelemetryEvent> {
+        t.events().into_iter().filter(|e| e.name == name).collect()
+    }
+
+    #[test]
+    fn failing_final_edit_backs_off_and_is_given_up_after_the_attempt_cap() {
+        let api = MockApi::start();
+        let (h, telemetry) = handler(&api);
+        stalled(&h, "cap");
+        for _ in 0..MAX_STREAM_FLUSH_ATTEMPTS {
+            api.fail_edit(502, "Bad Gateway");
+        }
+        let mut t = now_ms() + 60_000;
+        h.tick(t);
+        assert_eq!(api.count("editMessageText"), 1, "stalled stream flushed");
+        h.tick(t + 999);
+        assert_eq!(
+            api.count("editMessageText"),
+            1,
+            "no retry inside the backoff"
+        );
+        let mut waits = Vec::new();
+        for attempt in 2..=MAX_STREAM_FLUSH_ATTEMPTS {
+            let wait = 1_000u64 << (attempt - 2);
+            waits.push(json!(wait));
+            t += wait;
+            h.tick(t);
+            assert_eq!(api.count("editMessageText"), attempt as usize);
+        }
+        for later in [1_000, 60_000, 120_000] {
+            h.tick(t + later);
+        }
+        assert_eq!(
+            api.count("editMessageText"),
+            MAX_STREAM_FLUSH_ATTEMPTS as usize,
+            "given up: upkeep never tries again"
+        );
+        let failed = named(&telemetry, "stream_flush_failed");
+        let backoffs: Vec<_> = failed
+            .iter()
+            .map(|e| e.attrs["retry_in_ms"].clone())
+            .collect();
+        assert_eq!(backoffs, waits);
+        let abandoned = named(&telemetry, "stream_flush_abandoned");
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].level, Level::Error);
+        assert_eq!(abandoned[0].attrs["attempts"], MAX_STREAM_FLUSH_ATTEMPTS);
+        assert_eq!(abandoned[0].attrs["code"], code::RETRYABLE);
+
+        // A final the host still sends is always tried, and lands once Telegram recovers.
+        h.outbound(params(
+            OutboundKind::StreamFinal,
+            "s-f",
+            "cap",
+            "Start of a long answer, done",
+        ))
+        .unwrap();
+        assert_eq!(
+            api.last("editMessageText").as_deref(),
+            Some("Start of a long answer, done")
+        );
+    }
+
+    #[test]
+    fn terminal_final_edit_failure_is_given_up_without_upkeep_retries() {
+        let api = MockApi::start();
+        let (h, telemetry) = handler(&api);
+        stalled(&h, "gone");
+        api.fail_edit(400, "Bad Request: message to edit not found");
+        let t = now_ms() + 60_000;
+        for later in [0, 1_000, 30_000, 120_000] {
+            h.tick(t + later);
+        }
+        assert_eq!(api.count("editMessageText"), 1);
+        let abandoned = named(&telemetry, "stream_flush_abandoned");
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].attrs["code"], code::TERMINAL);
+        assert_eq!(abandoned[0].attrs["attempts"], 1);
+
+        // A final the host sends gets the terminal answer back; upkeep leaves it alone.
+        h.outbound(params(OutboundKind::StreamStart, "h-0", "h", "Hi"))
+            .unwrap();
+        api.fail_edit(403, "Forbidden: bot was blocked by the user");
+        let err = h
+            .outbound(params(OutboundKind::StreamFinal, "h-f", "h", "Hi there"))
+            .unwrap_err();
+        assert_eq!(err.code, code::TERMINAL);
+        h.tick(now_ms() + 60_000);
+        assert_eq!(api.count("editMessageText"), 2);
+        assert_eq!(named(&telemetry, "stream_flush_abandoned").len(), 2);
+    }
+
+    #[test]
+    fn an_edit_telegram_calls_not_modified_counts_as_landed() {
+        let api = MockApi::start();
+        let (h, telemetry) = handler(&api);
+        stalled(&h, "same");
+        api.fail_edit(
+            400,
+            "Bad Request: message is not modified: specified new message content and reply \
+             markup are exactly the same",
+        );
+        let t = now_ms() + 60_000;
+        h.tick(t);
+        h.tick(t + 60_000);
+        assert_eq!(api.count("editMessageText"), 1);
+        assert!(named(&telemetry, "stream_flush_abandoned").is_empty());
+        assert!(named(&telemetry, "stream_flush_failed").is_empty());
+    }
+
+    #[test]
+    fn settled_streams_are_forgotten_after_ten_minutes() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        stalled(&h, "old");
+        let t = now_ms() + 60_000;
+        h.tick(t);
+        assert_eq!(api.count("editMessageText"), 1);
+        h.tick(t + 600_001);
+        // The stream is gone, so a very late final is posted as a fresh message.
+        h.outbound(params(
+            OutboundKind::StreamFinal,
+            "late",
+            "old",
+            "Start of a long answer",
+        ))
+        .unwrap();
+        assert_eq!(api.count("sendMessage"), 2);
+        assert_eq!(api.count("editMessageText"), 1);
+    }
 }

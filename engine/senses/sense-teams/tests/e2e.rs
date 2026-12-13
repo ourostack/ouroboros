@@ -2,15 +2,22 @@
 mod common;
 
 use common::*;
-use ouro_sense_sdk::telemetry::NullSink;
+use ouro_sense_sdk::telemetry::{Level, NullSink};
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ComposedUi, ContentBlock, Decision, HostMeta, InboundParams, Limits, OutboundKind,
+    ComposedUi, ContentBlock, Decision, HostMeta, InboundParams, Limits, MemorySink, OutboundKind,
     OutboundParams, UiAction, UiStyle,
 };
+use sense_teams::activity::Account;
+use sense_teams::connector::ConversationRef;
+use sense_teams::hub::MAX_CONVERSATIONS;
 use sense_teams::jwt::StaticKeySet;
-use sense_teams::{StaticToken, TeamsConfig, TeamsSense};
+use sense_teams::{
+    Hub, StaticToken, TeamsConfig, TeamsSense, bundle_state_dir, conversations_file_in,
+    resolve_conversations_file,
+};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +46,8 @@ fn stack() -> Stack {
         Arc::new(NullSink),
     )
     .unwrap();
+    // Stopping a sense before its host handshake finishes leaves the client waiting on it.
+    assert!(sense.client().wait_connected(T));
     let url = format!("http://{}/api/messages", sense.local_addr().unwrap());
     Stack {
         host,
@@ -201,15 +210,23 @@ fn conversations_file_enables_proactive_outbound_on_boot_and_persists_verified_i
     let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", staging.path().to_path_buf());
     cfg.allow_loopback_http = true;
     cfg.conversations_file = Some(conv_file.clone());
+    let telemetry = Arc::new(MemorySink::default());
     let sense = TeamsSense::start(
         cfg,
         "secret",
         Arc::new(connector),
         Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
         Arc::new(StaticToken("bot-token".into())),
-        Arc::new(NullSink),
+        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
     )
     .unwrap();
+    let loaded: Vec<_> = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "conversations_loaded")
+        .collect();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].attrs["count"], 1);
     assert!(sense.client().wait_connected(T));
     let url = format!("http://{}/api/messages", sense.local_addr().unwrap());
 
@@ -239,6 +256,130 @@ fn conversations_file_enables_proactive_outbound_on_boot_and_persists_verified_i
     assert!(saved.get("19:untrusted@thread.v2").is_none());
 
     sense.stop();
+}
+
+#[test]
+fn conversations_persist_by_default_under_the_bundle_state_dir() {
+    let bundle = tempfile::tempdir().unwrap();
+    let state = bundle.path().join("state");
+    let token = state.join("sense-tokens").join("teams.token");
+    let socket = state.join("sense.sock");
+    let default_file = conversations_file_in(&state);
+    assert_eq!(
+        default_file,
+        state
+            .join("senses")
+            .join("teams")
+            .join("conversations.json")
+    );
+
+    // The daemon's canonical token or socket path reveals the bundle state dir.
+    assert_eq!(bundle_state_dir(Some(&token), None), Some(state.clone()));
+    assert_eq!(bundle_state_dir(None, Some(&socket)), Some(state.clone()));
+    assert_eq!(
+        bundle_state_dir(Some(Path::new("t/teams.token")), Some(&socket)),
+        Some(state.clone()),
+        "a non-canonical token path falls back to the socket"
+    );
+    let elsewhere = bundle.path().join("tokens").join("teams.token");
+    for (token, socket) in [
+        (Some(elsewhere.as_path()), None),
+        (Some(Path::new("sense-tokens/teams.token")), None),
+        (None, Some(bundle.path().join("other.sock"))),
+        (None, Some(bundle.path().join("run").join("sense.sock"))),
+        (None, Some(PathBuf::from("sense.sock"))),
+        (None, None),
+    ] {
+        assert_eq!(bundle_state_dir(token, socket.as_deref()), None);
+    }
+
+    // Precedence: explicit file, then --state-dir, then the bundle state dir.
+    let explicit = bundle.path().join("mine.json");
+    let custom_state = bundle.path().join("custom");
+    let resolve = |e: Option<&Path>, sd: Option<&Path>, t: Option<&Path>| {
+        resolve_conversations_file(e, sd, t, Some(&socket))
+    };
+    assert_eq!(
+        resolve(Some(&explicit), Some(&custom_state), Some(&token)),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        resolve(None, Some(&custom_state), Some(&token)),
+        Some(conversations_file_in(&custom_state))
+    );
+    assert_eq!(
+        resolve(None, None, Some(&token)),
+        Some(default_file.clone())
+    );
+    assert_eq!(
+        resolve_conversations_file(None, None, Some(&elsewhere), None),
+        None
+    );
+
+    // Without any state location the sense still runs, in memory, and says so.
+    let (_host, connector) = MockHost::new("secret", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", staging.path().to_path_buf());
+    cfg.allow_loopback_http = true;
+    let telemetry = Arc::new(MemorySink::default());
+    let sense = TeamsSense::start(
+        cfg,
+        "secret",
+        Arc::new(connector),
+        Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
+        Arc::new(StaticToken("bot-token".into())),
+        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
+    )
+    .unwrap();
+    let warned: Vec<_> = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "conversations_not_persisted")
+        .collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0].level, Level::Warn);
+    assert!(sense.client().wait_connected(T));
+    sense.stop();
+}
+
+#[test]
+fn conversations_file_is_bounded_like_the_in_memory_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("conversations.json");
+    let seeded: serde_json::Map<String, Value> = (0..=MAX_CONVERSATIONS)
+        .map(|i| {
+            (
+                format!("19:c{i:05}@thread.v2"),
+                serde_json::json!({"service_url": "https://smba.trafficmanager.net/amer/"}),
+            )
+        })
+        .collect();
+    std::fs::write(&file, Value::Object(seeded).to_string()).unwrap();
+    let hub = Hub::with_conversations_file(file.clone(), false, Some("28:bot")).unwrap();
+    assert_eq!(hub.persisted_count(), MAX_CONVERSATIONS);
+    assert!(hub.conversation("19:c00000@thread.v2").is_none());
+    assert!(hub.conversation("19:c00001@thread.v2").is_some());
+
+    hub.remember_verified(
+        "19:new@thread.v2",
+        ConversationRef {
+            service_url: "https://smba.trafficmanager.net/emea/".into(),
+            bot: Account {
+                id: "28:bot".into(),
+                name: None,
+                aad_object_id: None,
+            },
+            user: Account::default(),
+        },
+        Some("tenant-1"),
+    )
+    .unwrap();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let saved = saved.as_object().unwrap();
+    assert_eq!(saved.len(), MAX_CONVERSATIONS);
+    assert!(saved.contains_key("19:new@thread.v2"));
+    assert!(!saved.contains_key("19:c00001@thread.v2"), "oldest dropped");
+    assert!(saved.contains_key("19:c00002@thread.v2"));
 }
 
 fn get_health(addr: std::net::SocketAddr) -> Result<(u16, Value), String> {

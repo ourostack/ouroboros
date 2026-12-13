@@ -3,14 +3,22 @@
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_teams::token::{BOT_FRAMEWORK_SCOPE, BOT_FRAMEWORK_TOKEN_URL};
-use sense_teams::{ClientCredentials, HttpKeySource, TeamsConfig, TeamsSense};
-use std::path::PathBuf;
+use sense_teams::{
+    ClientCredentials, HttpKeySource, TeamsConfig, TeamsSense, resolve_conversations_file,
+};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-teams (--sense-socket <path> | --stdio) --token-file <path> \\
 --listen <addr:port> --app-id <id> --app-secret-file <path> --staging-dir <path> \\
-[--conversations-file <path>] [--allowed-tenant <id>]... [--token-url <url>]";
+[--state-dir <path>] [--conversations-file <path>] [--allowed-tenant <id>]... \\
+[--token-url <url>]
+
+Conversation references persist to --conversations-file, else to
+<state>/senses/teams/conversations.json under --state-dir or under the bundle state
+directory of a daemon-canonical --token-file (<state>/sense-tokens/teams.token) or
+--sense-socket (<state>/sense.sock).";
 
 /// Telemetry as JSON lines on stderr (stdout may carry protocol frames in `--stdio` mode).
 struct StderrSink;
@@ -32,6 +40,7 @@ struct Args {
     app_id: Option<String>,
     secret_file: Option<PathBuf>,
     staging_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     conversations_file: Option<PathBuf>,
     tenants: Vec<String>,
     token_url: Option<String>,
@@ -49,6 +58,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--app-id" => a.app_id = Some(value("--app-id")?),
             "--app-secret-file" => a.secret_file = Some(value("--app-secret-file")?.into()),
             "--staging-dir" => a.staging_dir = Some(value("--staging-dir")?.into()),
+            "--state-dir" => a.state_dir = Some(value("--state-dir")?.into()),
             "--conversations-file" => {
                 a.conversations_file = Some(value("--conversations-file")?.into())
             }
@@ -103,7 +113,12 @@ fn run() -> Result<(), String> {
     let token_url = a.token_url.as_deref().unwrap_or(BOT_FRAMEWORK_TOKEN_URL);
     let mut cfg = TeamsConfig::new(&app_id, &listen, staging);
     cfg.allowed_tenants = a.tenants.clone();
-    cfg.conversations_file = a.conversations_file.clone();
+    cfg.conversations_file = resolve_conversations_file(
+        a.conversations_file.as_deref(),
+        a.state_dir.as_deref(),
+        Some(&token_file),
+        a.socket.as_deref().map(Path::new),
+    );
     cfg.redact_secrets.push(app_secret.clone());
     let sense = TeamsSense::start(
         cfg,

@@ -3,15 +3,16 @@ mod common;
 
 use common::*;
 use ouro_chat_sense::stream::StreamThrottle;
-use ouro_sense_sdk::telemetry::NullSink;
+use ouro_sense_sdk::telemetry::{Level, NullSink, TelemetryEvent};
 use ouro_sense_sdk::{
-    ComposedUi, HostMeta, OutboundKind, OutboundParams, RpcError, SenseHandler, TypingParams,
-    TypingState, UiAction, UiFact, UiStyle, code,
+    AttachmentRef, ComposedUi, HostMeta, MemorySink, OutboundKind, OutboundParams, RpcError,
+    SenseHandler, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, now_ms,
 };
 use sense_teams::activity::Account;
 use sense_teams::connector::ConversationRef;
 use sense_teams::{
-    BotApi, Hub, OutboundConfig, ShutdownSignal, StaticToken, TeamsHandler, capabilities,
+    BotApi, Hub, MAX_STREAM_FLUSH_ATTEMPTS, OutboundConfig, ShutdownSignal, StaticToken,
+    TeamsHandler, capabilities,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -23,6 +24,25 @@ struct Rig {
     fake: Fake,
     handler: TeamsHandler,
     hub: Arc<Hub>,
+    telemetry: Arc<MemorySink>,
+}
+
+impl Rig {
+    fn events(&self, name: &str) -> Vec<TelemetryEvent> {
+        self.telemetry
+            .events()
+            .into_iter()
+            .filter(|e| e.name == name)
+            .collect()
+    }
+
+    fn puts(&self) -> usize {
+        self.fake
+            .posts()
+            .iter()
+            .filter(|p| p.method == "PUT")
+            .count()
+    }
 }
 
 fn rig(max_chars: usize) -> Rig {
@@ -54,14 +74,50 @@ fn rig(max_chars: usize) -> Rig {
         },
         ..OutboundConfig::default()
     };
+    let telemetry = Arc::new(MemorySink::default());
     let handler = TeamsHandler::new(
         Arc::clone(&hub),
         Arc::new(BotApi::new(Arc::new(StaticToken("bot-token".into())), true)),
         cfg,
-        Arc::new(NullSink),
+        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
         Arc::new(ShutdownSignal::default()),
     );
-    Rig { fake, handler, hub }
+    Rig {
+        fake,
+        handler,
+        hub,
+        telemetry,
+    }
+}
+
+fn attachment(handle: &str, name: Option<&str>, mime: &str, bytes: u64) -> AttachmentRef {
+    AttachmentRef {
+        handle: handle.into(),
+        mime: mime.into(),
+        bytes,
+        name: name.map(Into::into),
+        path: None,
+    }
+}
+
+/// Starts a stream and leaves it unfinished, as a host that stopped feeding it would.
+fn stalled_stream(r: &Rig, sid: &str) {
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamStart,
+            "st-0",
+            Some(sid),
+            "Start",
+        ))
+        .unwrap();
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamUpdate,
+            "st-1",
+            Some(sid),
+            "Start of a long answer",
+        ))
+        .unwrap();
 }
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
@@ -302,20 +358,103 @@ fn unknown_conversation_empty_text_and_pause_are_refused_clearly() {
 fn outbound_attachments_are_noted_not_silently_dropped() {
     let r = rig(4000);
     let mut p = msg("k", "here you go");
-    p.attachments = vec![ouro_sense_sdk::AttachmentRef {
-        handle: "attachment:x:1".into(),
-        mime: "image/png".into(),
-        bytes: 1,
-        name: None,
-        path: None,
-    }];
+    p.attachments = vec![
+        attachment(
+            "attachment:x:1",
+            Some("Q3 `report`\nfinal.pdf"),
+            "application/pdf",
+            12_390,
+        ),
+        attachment("attachment:x:2", None, "image/png", 512),
+    ];
     r.handler.outbound(p).unwrap();
-    assert!(
-        r.fake.posts()[0].body["text"]
-            .as_str()
-            .unwrap()
-            .contains("not delivered")
+    let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
+    assert_eq!(
+        text,
+        "here you go\n\n(2 attachments not delivered: this Teams connection cannot upload \
+         files)\n- `Q3 report final.pdf` (application/pdf, 12.1 KB)\n- `attachment 2` \
+         (image/png, 512 B)"
     );
+    let noted = r.events("attachments_not_delivered");
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0].level, Level::Warn);
+    assert_eq!(noted[0].attrs["count"], 2);
+}
+
+#[test]
+fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
+    let r = rig(4000);
+    let mut p = msg("k", "  ");
+    p.attachments = (0..12)
+        .map(|i| attachment(&format!("attachment:x:{i}"), None, "", 5 * 1024 * 1024))
+        .collect();
+    p.attachments[0].name = Some("n".repeat(200));
+    r.handler.outbound(p).unwrap();
+    let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
+    assert!(
+        text.starts_with("(12 attachments not delivered:"),
+        "the note stands alone: {text}"
+    );
+    assert!(text.contains(&format!("- `{}\u{2026}` (", "n".repeat(79))));
+    assert!(text.contains("- `attachment 2` (unknown type, 5.0 MB)"));
+    assert!(text.contains("- `attachment 10` ("));
+    assert!(!text.contains("attachment 11"));
+    assert!(text.ends_with("- and 2 more"));
+
+    let mut one = msg("k2", "see attached");
+    one.attachments = vec![attachment(
+        "attachment:y:1",
+        Some("a.txt"),
+        "text/plain",
+        3 << 30,
+    )];
+    r.handler.outbound(one).unwrap();
+    let text = r.fake.posts()[1].body["text"].as_str().unwrap().to_string();
+    assert!(text.contains("(1 attachment not delivered:"), "{text}");
+    assert!(text.ends_with("- `a.txt` (text/plain, 3.0 GB)"), "{text}");
+}
+
+#[test]
+fn stream_attachments_are_listed_once_under_the_streamed_text() {
+    let r = rig(4000);
+    let sid = Some("s-att");
+    let mut start = params(OutboundKind::StreamStart, "sa-0", sid, "Partial");
+    start.attachments = vec![attachment(
+        "attachment:s:1",
+        Some("one.png"),
+        "image/png",
+        10,
+    )];
+    r.handler.outbound(start).unwrap();
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamUpdate,
+            "sa-1",
+            sid,
+            "Partial answer, streamed",
+        ))
+        .unwrap();
+    // An empty final keeps the streamed text; its attachments join the earlier one.
+    let mut fin = params(OutboundKind::StreamFinal, "sa-f", sid, "");
+    fin.attachments = vec![
+        attachment("attachment:s:1", Some("one.png"), "image/png", 10),
+        attachment("attachment:s:2", Some("two.png"), "image/png", 20),
+    ];
+    r.handler.outbound(fin).unwrap();
+    let last = r.fake.posts().last().unwrap().clone();
+    assert_eq!(last.method, "PUT");
+    let text = last.body["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Partial answer, streamed\n\n(2 attachments not delivered:"),
+        "{text}"
+    );
+    assert!(text.contains("- `one.png` (image/png, 10 B)\n- `two.png` (image/png, 20 B)"));
+    let counts: Vec<_> = r
+        .events("attachments_not_delivered")
+        .iter()
+        .map(|e| e.attrs["count"].clone())
+        .collect();
+    assert_eq!(counts, vec![json!(1), json!(1)]);
 }
 
 #[test]
@@ -408,6 +547,151 @@ fn stalled_stream_is_flushed_and_a_late_final_does_not_repeat_it() {
         ))
         .unwrap();
     assert_eq!(r.fake.posts().len(), 2, "text already on screen");
+}
+
+#[test]
+fn failing_final_edit_backs_off_and_is_given_up_after_the_attempt_cap() {
+    let r = rig(4000);
+    stalled_stream(&r, "s-cap");
+    for _ in 0..MAX_STREAM_FLUSH_ATTEMPTS {
+        r.fake.fail_next(502, None);
+    }
+    let mut t = now_ms() + 60_000;
+    r.handler.tick(t);
+    assert_eq!(r.puts(), 1, "the stalled stream is flushed once");
+    r.handler.tick(t + 999);
+    assert_eq!(r.puts(), 1, "no retry inside the backoff window");
+    let mut waits = Vec::new();
+    for attempt in 2..=MAX_STREAM_FLUSH_ATTEMPTS {
+        let wait = 1_000u64 << (attempt - 2);
+        waits.push(json!(wait));
+        t += wait;
+        r.handler.tick(t);
+        assert_eq!(
+            r.puts(),
+            attempt as usize,
+            "retry {attempt} after {wait} ms"
+        );
+    }
+    for later in [1_000, 60_000, 120_000] {
+        r.handler.tick(t + later);
+    }
+    assert_eq!(
+        r.puts(),
+        MAX_STREAM_FLUSH_ATTEMPTS as usize,
+        "given up: upkeep never tries again"
+    );
+    let failed = r.events("stream_flush_failed");
+    let backoffs: Vec<_> = failed
+        .iter()
+        .map(|e| e.attrs["retry_in_ms"].clone())
+        .collect();
+    assert_eq!(
+        backoffs, waits,
+        "exponential backoff between upkeep retries"
+    );
+    assert_eq!(failed[0].attrs["http_status"], 502);
+    let abandoned = r.events("stream_flush_abandoned");
+    assert_eq!(abandoned.len(), 1);
+    assert_eq!(abandoned[0].level, Level::Error);
+    assert_eq!(abandoned[0].attrs["attempts"], MAX_STREAM_FLUSH_ATTEMPTS);
+    assert_eq!(abandoned[0].attrs["code"], code::RETRYABLE);
+
+    // A final the host still sends is always tried, and lands once Teams recovers.
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "st-f",
+            Some("s-cap"),
+            "Start of a long answer, finished",
+        ))
+        .unwrap();
+    let last = r.fake.posts().last().unwrap().clone();
+    assert_eq!(last.method, "PUT");
+    assert_eq!(last.body["text"], "Start of a long answer, finished");
+}
+
+#[test]
+fn terminal_final_edit_failure_is_given_up_without_upkeep_retries() {
+    let r = rig(4000);
+    stalled_stream(&r, "s-gone");
+    r.fake.fail_next(404, None);
+    let t = now_ms() + 60_000;
+    r.handler.tick(t);
+    for later in [1_000, 30_000, 120_000] {
+        r.handler.tick(t + later);
+    }
+    assert_eq!(r.puts(), 1);
+    let abandoned = r.events("stream_flush_abandoned");
+    assert_eq!(abandoned.len(), 1);
+    assert_eq!(abandoned[0].attrs["code"], code::TERMINAL);
+    assert_eq!(abandoned[0].attrs["http_status"], 404);
+    assert_eq!(abandoned[0].attrs["attempts"], 1);
+    assert!(r.events("stream_flush_failed").is_empty());
+
+    // The same for a final the host sends: a terminal answer goes back to the host and upkeep
+    // leaves the stream alone.
+    let r = rig(4000);
+    r.handler
+        .outbound(params(OutboundKind::StreamStart, "h-0", Some("s-h"), "Hi"))
+        .unwrap();
+    r.fake.fail_next(403, None);
+    let fin = params(OutboundKind::StreamFinal, "h-f", Some("s-h"), "Hi there");
+    assert_eq!(err_of(r.handler.outbound(fin)).code, code::TERMINAL);
+    r.handler.tick(now_ms() + 60_000);
+    assert_eq!(r.puts(), 1);
+    assert_eq!(r.events("stream_flush_abandoned").len(), 1);
+}
+
+#[test]
+fn upkeep_flush_retry_waits_for_retry_after_capped_at_thirty_seconds() {
+    let r = rig(4000);
+    stalled_stream(&r, "s-ra");
+    r.fake.fail_next(429, Some(5));
+    let t = now_ms() + 60_000;
+    r.handler.tick(t);
+    r.handler.tick(t + 4_999);
+    assert_eq!(r.puts(), 1);
+    r.fake.fail_next(429, Some(120));
+    r.handler.tick(t + 5_000);
+    assert_eq!(r.puts(), 2);
+    r.handler.tick(t + 5_000 + 29_999);
+    assert_eq!(r.puts(), 2);
+    r.handler.tick(t + 5_000 + 30_000);
+    assert_eq!(r.puts(), 3);
+    let last = r.fake.posts().last().unwrap().clone();
+    assert_eq!(last.body["text"], "Start of a long answer");
+    let waits: Vec<_> = r
+        .events("stream_flush_failed")
+        .iter()
+        .map(|e| e.attrs["retry_in_ms"].clone())
+        .collect();
+    assert_eq!(waits, vec![json!(5_000), json!(30_000)]);
+    // Settled: nothing more to do.
+    r.handler.tick(t + 120_000);
+    assert_eq!(r.puts(), 3);
+}
+
+#[test]
+fn settled_streams_are_forgotten_after_ten_minutes() {
+    let r = rig(4000);
+    stalled_stream(&r, "s-old");
+    let t = now_ms() + 60_000;
+    r.handler.tick(t);
+    assert_eq!(r.puts(), 1);
+    r.handler.tick(t + 600_001);
+    // The stream is gone, so a very late final is posted as a fresh message.
+    r.handler
+        .outbound(params(
+            OutboundKind::StreamFinal,
+            "st-late",
+            Some("s-old"),
+            "Start of a long answer",
+        ))
+        .unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[2].method, "POST");
 }
 
 #[test]
