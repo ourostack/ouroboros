@@ -780,6 +780,7 @@ dependencies = [
 name = "ouro-mind"
 version = "0.1.0"
 dependencies = [
+ "ouro-arc",
  "ouro-core",
  "regex",
  "serde",
