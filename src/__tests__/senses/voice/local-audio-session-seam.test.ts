@@ -2,6 +2,7 @@ import * as fs from "fs/promises"
 import * as path from "path"
 import { WebSocketServer, type WebSocket } from "ws"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { registerGlobalLogSink } from "../../../nerves"
 import { disclosureTimings } from "../../../senses/voice/local-audio-disclosure"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
 import { TwilioOpenAIRealtimeMediaStreamSession, tonesOnly, type VoiceSessionSocket } from "../../../senses/voice/twilio-phone"
@@ -39,8 +40,38 @@ function respond(ws: WebSocket, behavior: ResponseBehavior, attempt: number): vo
   ws.send(JSON.stringify({ type: "response.done", response: { id, status: mode === "cancel" ? "cancelled" : "completed" } }))
 }
 
-/** Resolves when the fake Realtime server receives the session.update, not on a poll. The limit runs from arm(). */
-function sessionUpdateGate(limitMs = 1000) {
+/**
+ * Phase evidence for one localSession: fixed labels with elapsed milliseconds since the session began, never
+ * instructions, tool arguments or error text. It stops recording when the gate settles, so a failure carries a
+ * snapshot taken at rejection, not anything that arrived afterwards. It is never printed on success.
+ */
+function sessionTimeline() {
+  const began = performance.now()
+  const entries: string[] = []
+  let recording = true
+  return {
+    mark: (label: string) => { if (recording) entries.push(`${label}@${Math.round(performance.now() - began)}ms`) },
+    stop: () => { recording = false },
+    report: () => `voice session timeline (snapshot at rejection): ${entries.join(", ") || "none"}`,
+  }
+}
+
+const timelineEvents: Record<string, string> = {
+  "senses.voice_twilio_realtime_start": "start event",
+  "senses.voice_twilio_realtime_start_error": "start error event",
+  "senses.voice_twilio_realtime_openai_open": "socket open event",
+  "senses.voice_twilio_realtime_openai_error": "socket error event",
+}
+
+interface TimelineHandle { report(): string, sinkRegistered(): boolean }
+
+let localSessionCount = 0
+
+/**
+ * Resolves when the fake Realtime server receives the session.update, not on a poll. The limit runs from arm().
+ * `annotate` appends evidence to a rejection after its original message; `settled` runs once, on any outcome.
+ */
+function sessionUpdateGate(limitMs = 1000, hooks: { annotate?: () => string, settled?: () => void } = {}) {
   let settle: (error?: Error) => void = () => {}
   let timer: ReturnType<typeof setTimeout> | undefined
   let done = false
@@ -49,6 +80,8 @@ function sessionUpdateGate(limitMs = 1000) {
       if (done) return
       done = true
       clearTimeout(timer)
+      if (error && hooks.annotate) error.message = `${error.message}\n${hooks.annotate()}`
+      hooks.settled?.()
       if (error) reject(error)
       else resolve()
     }
@@ -63,8 +96,13 @@ function sessionUpdateGate(limitMs = 1000) {
   }
 }
 
-async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"]>> = {}, friendId?: string, trust?: string, behavior: ResponseBehavior = () => "complete", lifecycle?: ConstructorParameters<typeof TwilioOpenAIRealtimeMediaStreamSession>[3]) {
+async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"]>> = {}, friendId?: string, trust?: string, behavior: ResponseBehavior = () => "complete", lifecycle?: ConstructorParameters<typeof TwilioOpenAIRealtimeMediaStreamSession>[3], diagnostics: { limitMs?: number, withholdSessionUpdate?: boolean, observe?: (handle: TimelineHandle) => void } = {}) {
   let responseCount = 0
+  const timeline = sessionTimeline()
+  const callSid = `local-test-${++localSessionCount}`
+  let unregisterSink: (() => void) | null = null
+  const removeSink = () => { unregisterSink?.(); unregisterSink = null }
+  diagnostics.observe?.({ report: timeline.report, sinkRegistered: () => unregisterSink !== null })
   const f = await fixture()
   if (friendId && trust) {
     const { FileFriendStore } = await import("@ouro.bot/friends")
@@ -72,19 +110,28 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
     const now = new Date().toISOString()
     await new FileFriendStore(path.join(f.options.agentRoot!, "friends")).put(friendId, { id: friendId, name: "Ari", trustLevel: trust, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 } as never)
   }
+  timeline.mark("fixture ready")
   const fromOpenAI: Array<Record<string, unknown>> = []
   const server = new WebSocketServer({ port: 0 })
   closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
   const address = server.address()
   if (!address || typeof address === "string") throw new Error("no port")
+  timeline.mark("server listening")
   const sockets: WebSocket[] = []
-  const gate = sessionUpdateGate()
+  const gate = sessionUpdateGate(diagnostics.limitMs, {
+    // The rejection's own time shows how late its timer fired, beside the phases before it.
+    annotate: () => { timeline.mark("gate rejected"); return timeline.report() },
+    settled: () => { timeline.stop(); removeSink() },
+  })
   server.on("connection", (ws) => {
+    timeline.mark("server accepted connection")
     sockets.push(ws as WebSocket)
-    ws.on("close", () => gate.seen(new Error("the fake Realtime socket closed before a session.update arrived")))
-    ws.on("error", (error) => gate.seen(error))
+    ws.on("close", () => { timeline.mark("server socket closed"); gate.seen(new Error("the fake Realtime socket closed before a session.update arrived")) })
+    ws.on("error", (error) => { timeline.mark("server socket error"); gate.seen(error) })
     ws.on("message", (raw) => {
       const event = JSON.parse(Buffer.from(raw as Buffer).toString("utf8")) as Record<string, unknown>
+      timeline.mark(`server received ${String(event.type)}`)
+      if (event.type === "session.update" && diagnostics.withholdSessionUpdate) return
       fromOpenAI.push(event)
       if (event.type === "session.update") gate.seen()
       if (event.type === "session.update") ws.send(JSON.stringify({ type: "session.updated", session: event.session ?? {} }))
@@ -96,14 +143,39 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
   f.options.conversationEngine = "openai-realtime"
   const fake = fakeSocket()
   const identity: VoiceCallIdentity = {
-    callSid: "local-test-1", agentName: "slugger", direction: "inbound", from: "local-audio-room", to: "local-audio:slugger",
+    callSid, agentName: "slugger", direction: "inbound", from: "local-audio-room", to: "local-audio:slugger",
     engine: "openai-realtime", ...(friendId ? { friendId } : {}),
     local: { mode: "conversation", ownerAlone: false, disclosure: "spoken", ownerName: "Ari", participants: "Ari, Sam", occasion: "podcast prep", ...local },
   }
   const session = new TwilioOpenAIRealtimeMediaStreamSession(fake.socket, identity, f.options, lifecycle)
-  closers.push(async () => gate.seen(new Error("cleaned up")))
+  // Times the configuration and send steps on this instance only; each wrapper calls straight through.
+  const internals = session as unknown as {
+    configureOpenAIRealtimeSession: (realtime: unknown, instructions: Promise<unknown>, tools: Promise<unknown>) => Promise<void>
+    sendOpenAIRealtimeSessionUpdate: (realtime: unknown, instructions: string, toolContext: unknown) => void
+  }
+  const configure = internals.configureOpenAIRealtimeSession.bind(session)
+  const send = internals.sendOpenAIRealtimeSessionUpdate.bind(session)
+  let preparedTools: unknown
+  internals.configureOpenAIRealtimeSession = (realtime, instructions, tools) => {
+    instructions.then(() => timeline.mark("instructions ready"), () => {})
+    tools.then((value) => { preparedTools = value; timeline.mark(value ? "tools ready" : "tools failed") }, () => {})
+    return configure(realtime, instructions, tools)
+  }
+  internals.sendOpenAIRealtimeSessionUpdate = (realtime, instructions, toolContext) => {
+    // A bootstrap update carries the fallback tool context, not the prepared one.
+    timeline.mark(`session.update sent bootstrap=${toolContext !== preparedTools}`)
+    send(realtime, instructions, toolContext)
+  }
+  unregisterSink = registerGlobalLogSink((entry) => {
+    const label = timelineEvents[entry.event]
+    if (label && entry.component === "senses" && entry.meta.callSid === callSid) timeline.mark(label)
+  })
+  closers.push(async () => { removeSink(); gate.seen(new Error("cleaned up")) })
   session.attach()
-  fake.handlers.message!(start("local-test-1", {}) as never)
+  timeline.mark("session attached")
+  fake.handlers.message!(start(callSid, {}) as never)
+  timeline.mark("start delivered")
+  timeline.mark("gate armed")
   await gate.arm()
   await settle(120)
   return { f, fake, session, fromOpenAI, sockets }
@@ -360,5 +432,31 @@ describe("session.update gate", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it("appends the phases it reached to a withheld session.update's original error, and removes its log sink", async () => {
+    let handle: TimelineHandle | undefined
+    const failure = await localSession({}, undefined, undefined, undefined, undefined, {
+      limitMs: 200, withholdSessionUpdate: true, observe: (h) => { handle = h },
+    }).then(() => null, (error: Error) => error)
+    const [original, timeline] = failure!.message.split("\n")
+    expect(original).toBe("no session.update reached the fake Realtime server within 200ms")
+    expect(timeline).toMatch(/^voice session timeline \(snapshot at rejection\): fixture ready@\d+ms, server listening@\d+ms, session attached@\d+ms, start delivered@\d+ms, gate armed@\d+ms, .*gate rejected@\d+ms$/)
+    expect(handle!.sinkRegistered()).toBe(false)
+  })
+
+  it("stays quiet on success and stops at the receipt, with each boundary from start to receipt", async () => {
+    let handle: TimelineHandle | undefined
+    const stderr = vi.spyOn(process.stderr, "write")
+    try {
+      await localSession({}, undefined, undefined, undefined, undefined, { observe: (h) => { handle = h } })
+      expect(stderr.mock.calls.some(([text]) => String(text).includes("voice session timeline"))).toBe(false)
+    } finally { stderr.mockRestore() }
+    expect(handle!.sinkRegistered()).toBe(false)
+    const report = handle!.report()
+    for (const boundary of ["start event", "server accepted connection", "socket open event", "session.update sent bootstrap=", "server received session.update"]) {
+      expect(report).toContain(boundary)
+    }
+    expect(report.trimEnd()).toMatch(/server received session\.update@\d+ms$/)
   })
 })
