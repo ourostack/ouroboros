@@ -873,6 +873,154 @@ fn mcp_serve_resolves_agent_flag_respects_bundle_precedence_and_errors_with_ax()
     assert_eq!(json_of(&bad)["error"]["code"], "usage");
 }
 
+/// Another agent reaches this one by name, the way it would try `--to <name>` in Orca: `run-turn --agent <name>`.
+#[test]
+fn run_turn_reaches_an_agent_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("ouro-home");
+    named_bundle(&agent_home, "aria", "synthetic");
+    let run_turn = |agent: &str, more: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args([
+                "run-turn",
+                "--agent",
+                agent,
+                "--synthetic",
+                "--message",
+                "hello from another agent",
+                "--json",
+            ])
+            .args(more)
+            .env("OURO_AGENT_HOME", &agent_home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let reached = run_turn("aria", &[]);
+    assert_eq!(
+        reached.status.code(),
+        Some(EXIT_DONE),
+        "{}",
+        String::from_utf8_lossy(&reached.stderr)
+    );
+    let v: Value = serde_json::from_slice(&reached.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["target"]["id"], "cli");
+    assert!(
+        agent_home.join("aria.ouro/state/ouro.db").exists(),
+        "the turn ran in aria's bundle"
+    );
+
+    // A caller keeps its own conversation by naming it.
+    let own = run_turn("aria", &["--session", "orca-worker"]);
+    assert_eq!(own.status.code(), Some(EXIT_DONE));
+    let v: Value = serde_json::from_slice(&own.stdout).unwrap();
+    assert_eq!(v["target"]["id"], "orca-worker");
+    // Its suggested next turn goes to the same agent and conversation.
+    assert_eq!(
+        v["next"][0]["command"],
+        format!(
+            "ouro-v2 run-turn --bundle {} --session orca-worker --message <next> --json",
+            agent_home.join("aria.ouro").display()
+        )
+    );
+
+    let missing = run_turn("ghost", &[]);
+    assert_eq!(missing.status.code(), Some(EXIT_REFUSED));
+    let v: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "agent_not_found");
+    assert_eq!(v["error"]["detail"]["available"], json!(["aria"]));
+
+    let help = json_of(&call(&["help", "--json"]));
+    let declared = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "run-turn")
+        .unwrap();
+    assert!(
+        declared["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "--agent")
+    );
+    assert!(
+        declared["refusals"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("agent_not_found"))
+    );
+}
+
+/// Every `ouro-v2 run-turn` command in the README must use only flags run-turn takes, including the one it gives Orca
+/// agents and scripts for reaching an agent ("Reaching an agent from Orca or a script", which
+/// src/__tests__/docs/reaching-agents.contract.test.ts pins).
+#[test]
+fn readme_run_turn_commands_use_only_flags_run_turn_takes() {
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../README.md"))
+            .expect("the repo README must be readable");
+    // A command line starts with the binary, bare or as a path; prose that names the command has words before it.
+    let commands: Vec<&str> = readme
+        .lines()
+        .filter_map(|line| line.split_once("ouro-v2 run-turn "))
+        .filter(|(binary, _)| !binary.contains(' '))
+        .map(|(_, flags)| flags)
+        .collect();
+    assert!(
+        commands.iter().any(|flags| flags.contains("--session ")),
+        "the README gives a run-turn door with its own --session: {commands:?}"
+    );
+    let help = json_of(&call(&["help", "--json"]));
+    let run_turn = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "run-turn")
+        .unwrap();
+    let declared: Vec<&str> = run_turn["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(help["global_flags"].as_array().unwrap())
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    for flags in commands {
+        let used: Vec<&str> = flags
+            .split_whitespace()
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        assert!(used.contains(&"--message"), "{flags}");
+        for flag in used {
+            assert!(
+                declared.contains(&flag),
+                "the README's `ouro-v2 run-turn {flags}` uses {flag}, which run-turn doesn't take"
+            );
+        }
+    }
+}
+
+/// v1's `ouro msg` reads this file to learn that ouro-v2 serves a bundle (src/heart/daemon/v2-daemon.ts), so a message
+/// isn't queued where ouro-v2 never looks. Its place and its `pid` are that contract.
+#[test]
+fn daemon_descriptor_names_its_process_where_v1_looks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let descriptor: ouro_daemon::DaemonDescriptor = serde_json::from_value(json!({
+        "pid": 4242,
+        "addr": "127.0.0.1:1",
+        "token": "t",
+        "agent": "aria",
+        "started_at_ms": 1,
+    }))
+    .unwrap();
+    let path = ouro_daemon::write_descriptor(tmp.path(), &descriptor).unwrap();
+    assert_eq!(path, tmp.path().join("state").join("daemon.json"));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["pid"], 4242);
+}
+
 #[test]
 fn version_flag_reports_version_in_text_and_json_without_bundle() {
     let text = call(&["--version"]);

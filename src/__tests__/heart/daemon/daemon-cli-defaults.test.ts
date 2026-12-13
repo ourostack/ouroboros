@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { EventEmitter } from "events"
 import * as fs from "fs"
+import { createRequire } from "module"
 import * as os from "os"
 import * as path from "path"
 
@@ -45,6 +46,31 @@ function withSecretPromptTTY(): () => void {
     restoreStdout()
     restoreStdin()
   }
+}
+
+/**
+ * The real friend store syncs to disk on every write: its temp file, then its folder twice. On a busy coverage
+ * runner one sync can stall for seconds, which timed a link test out at 5 s (#1392). This counts those syncs
+ * instead of waiting on the disk, so the write, rename and read-back stay real. It undoes itself when the test ends.
+ */
+async function countFriendStoreDiskSyncs(onTestFinished: (fn: () => void) => void): Promise<{ fileHandleSync: number; fsyncSync: number }> {
+  const counts = { fileHandleSync: 0, fsyncSync: 0 }
+  const probe = await fs.promises.open(__filename, "r")
+  const fileHandlePrototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> }
+  await probe.close()
+  // The CommonJS fs object the store's own require("fs") reads; this file's ESM fs namespace can't be spied on.
+  const nodeFs = createRequire(import.meta.url)("fs") as typeof fs
+  const fileHandleSync = vi.spyOn(fileHandlePrototype, "sync").mockImplementation(async () => {
+    counts.fileHandleSync += 1
+  })
+  const fsyncSync = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(() => {
+    counts.fsyncSync += 1
+  })
+  onTestFinished(() => {
+    fileHandleSync.mockRestore()
+    fsyncSync.mockRestore()
+  })
+  return counts
 }
 
 describe("daemon CLI default dependency branches", () => {
@@ -1979,12 +2005,14 @@ describe("daemon CLI default dependency branches", () => {
     })).rejects.toThrow("mystery failure")
   })
 
-  it("default link command persists external identity on friend record", async ({ onTestFailed }) => {
+  it("default link command persists external identity on friend record", async ({ onTestFailed, onTestFinished }) => {
     const started = performance.now()
     const phaseStartsMs: Record<string, number> = { setup: 0 }
+    const diskSyncs = await countFriendStoreDiskSyncs(onTestFinished)
     onTestFailed(() => {
       process.stderr.write(`[friend-link-timing] ${JSON.stringify({
         phaseStartsMs,
+        diskSyncs,
         failedAfterMs: Math.round(performance.now() - started),
       })}\n`)
     })
@@ -2048,6 +2076,9 @@ describe("daemon CLI default dependency branches", () => {
 
     phaseStartsMs.readback = Math.round(performance.now() - started)
     expect(result).toContain("linked aad:aad-user-100 to friend-1")
+    // The store reached its disk barriers through the stubs, so no real sync could stall this test.
+    expect(diskSyncs.fileHandleSync).toBeGreaterThan(0)
+    expect(diskSyncs.fsyncSync).toBeGreaterThan(0)
     const saved = JSON.parse(fs.readFileSync(path.join(friendPath, "friend-1.json"), "utf-8")) as {
       externalIds: Array<{ provider: string; externalId: string }>
     }
@@ -2162,7 +2193,8 @@ describe("daemon CLI default dependency branches", () => {
     expect(saved.externalIds).toHaveLength(1)
   })
 
-  it("links friend identity using default friend store when no friendStore dep", async () => {
+  it("links friend identity using default friend store when no friendStore dep", async ({ onTestFinished }) => {
+    const diskSyncs = await countFriendStoreDiskSyncs(onTestFinished)
     vi.resetModules()
 
     const tmpBundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-link-fallback-linker-"))
@@ -2219,6 +2251,8 @@ describe("daemon CLI default dependency branches", () => {
     })
 
     expect(result).toContain("linked aad:aad-user-222 to friend-1")
+    expect(diskSyncs.fileHandleSync).toBeGreaterThan(0)
+    expect(diskSyncs.fsyncSync).toBeGreaterThan(0)
   })
 
   it("uses default promptInput and trims readline responses", async () => {
