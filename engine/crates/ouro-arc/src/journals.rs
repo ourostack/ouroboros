@@ -399,16 +399,21 @@ impl ArcStore {
         })
     }
 
+    /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
+    /// the turn already answered and it must not run again. Terminal turns stay as they are.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
             })?;
-            if turn.status != TurnStatus::Running {
+            if !matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
                 return Err(ArcError::Invalid {
                     what: "turn transition",
-                    detail: format!("`{inbound_key}` is `{}`, not running", turn.status.as_str()),
+                    detail: format!(
+                        "`{inbound_key}` is `{}`, not running or pending",
+                        turn.status.as_str()
+                    ),
                 });
             }
             set_turn(
@@ -447,6 +452,17 @@ impl ArcStore {
     /// Startup recovery: every `pending`/`running` turn is incomplete. Under the bound it is
     /// returned for replay (reset to `pending`); at the bound it is marked `abandoned`.
     pub fn recover_incomplete(&self, max_attempts: u32) -> Result<TurnRecovery> {
+        self.recover_incomplete_where(max_attempts, |_| true)
+    }
+
+    /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
+    /// state changes. A turn it declines (one still live, or another sense's) is left exactly
+    /// as it is, so the worker running it can still settle it.
+    pub fn recover_incomplete_where(
+        &self,
+        max_attempts: u32,
+        claim: impl Fn(&ReplayTurn) -> bool,
+    ) -> Result<TurnRecovery> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT t.inbound_key, t.attempts, i.transport, i.payload \
@@ -470,19 +486,37 @@ impl ArcStore {
                     u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
                         |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
                     )?;
+                let payload = serde_json::from_str(&payload)
+                    .map_err(|e| corrupt("inbound_journal", &key, e.to_string()))?;
+                let turn = ReplayTurn {
+                    inbound_key: key,
+                    transport,
+                    payload,
+                    attempts,
+                };
+                if !claim(&turn) {
+                    continue;
+                }
                 if attempts >= max_attempts {
-                    set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
-                    out.abandoned.push(key);
-                } else {
-                    set_turn(tx, &key, TurnStatus::Pending, attempts, None, None)?;
-                    let payload = serde_json::from_str(&payload)
-                        .map_err(|e| corrupt("inbound_journal", &key, e.to_string()))?;
-                    out.replay.push(ReplayTurn {
-                        inbound_key: key,
-                        transport,
-                        payload,
+                    set_turn(
+                        tx,
+                        &turn.inbound_key,
+                        TurnStatus::Abandoned,
                         attempts,
-                    });
+                        None,
+                        None,
+                    )?;
+                    out.abandoned.push(turn.inbound_key);
+                } else {
+                    set_turn(
+                        tx,
+                        &turn.inbound_key,
+                        TurnStatus::Pending,
+                        attempts,
+                        None,
+                        None,
+                    )?;
+                    out.replay.push(turn);
                 }
             }
             Ok(out)

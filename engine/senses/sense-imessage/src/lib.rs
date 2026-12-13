@@ -5,9 +5,10 @@
 //!   tapbacks through `ouro-chat-sense::reaction`, preserve `threadOriginatorGuid` / `replyToGuid`
 //!   threading, stage attachments under a bounded directory, and report `(transport = "imessage",
 //!   sender_external_id)` as evidence only (never claiming trust or friend identity).
-//! - Outbound messages use `ouro-chat-sense` Markdown chunking, mobile formatting, throttled
-//!   streaming edits via BlueBubbles private-API edit, typing keepalives, tapback reactions, and
-//!   idempotency-key deduplication.
+//! - Outbound replies go out once, whole, as plain messages (no streaming edits: an edit that
+//!   fails mid-reply would leave a sentence cut off on screen), with `ouro-chat-sense` Markdown
+//!   chunking, mobile formatting, typing keepalives while the agent works, tapback reactions,
+//!   and idempotency-key deduplication.
 
 pub mod api;
 pub mod event;
@@ -43,7 +44,8 @@ pub fn capabilities() -> Capabilities {
         threading: true,
         typing: true,
         reactions: true,
-        streaming_edits: true,
+        // A reply is sent once, complete: the typing indicator shows the agent is working.
+        streaming_edits: false,
         media_upload: false,
         voice_realtime: false,
         composed_ui: false,

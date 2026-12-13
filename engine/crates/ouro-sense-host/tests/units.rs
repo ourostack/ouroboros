@@ -625,3 +625,54 @@ fn media_validation_checks_handle_size_content_and_location() {
         .is_err()
     );
 }
+
+#[test]
+fn a_file_staged_under_any_configured_root_is_accepted() {
+    let bundle = tempfile::tempdir().unwrap();
+    let state = bundle.path().join("state");
+    // The primary root was never created; the sense stages under its own state folder.
+    let mut policy = MediaPolicy::new(&state.join("media"));
+    policy.extra_staging_roots.push(state.join("senses"));
+    let staging = state.join("senses").join("imessage-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+    let shot = staged(&staging, "shot.jpg", &jpeg);
+    let ok = validate(
+        &policy,
+        "imessage",
+        &att("attachment:imessage:1", "image/jpeg", shot),
+    )
+    .unwrap();
+    assert!(ok.vlm_safe);
+
+    let missing = staging.join("gone.jpg").to_string_lossy().into_owned();
+    assert!(matches!(
+        validate(
+            &policy,
+            "imessage",
+            &att("attachment:imessage:2", "image/jpeg", missing)
+        ),
+        Err(MediaError::Unreadable(_))
+    ));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let stray = staged(elsewhere.path(), "x.jpg", &jpeg);
+    assert_eq!(
+        validate(
+            &policy,
+            "imessage",
+            &att("attachment:imessage:3", "image/jpeg", stray.clone())
+        ),
+        Err(MediaError::OutsideStaging)
+    );
+    // With no configured root on disk there is nothing a file could be staged under.
+    let nowhere = MediaPolicy::new(&bundle.path().join("missing"));
+    let refused = validate(
+        &nowhere,
+        "imessage",
+        &att("attachment:imessage:4", "image/jpeg", stray),
+    );
+    assert_eq!(
+        refused,
+        Err(MediaError::Unreadable("no staging root exists".into()))
+    );
+}

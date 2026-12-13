@@ -11,6 +11,10 @@ pub const DEFAULT_MAX_VLM_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct MediaPolicy {
     pub staging_root: PathBuf,
+    /// Further directories plugins stage under (a sense's own state folder, say). A staged
+    /// file is accepted under the staging root or any of these; one that does not exist yet
+    /// holds nothing and fails no one.
+    pub extra_staging_roots: Vec<PathBuf>,
     pub max_bytes: u64,
     /// Images above this size are kept but not shown to a vision model as-is.
     pub max_vlm_bytes: u64,
@@ -21,6 +25,7 @@ impl MediaPolicy {
     pub fn new(staging_root: &Path) -> Self {
         Self {
             staging_root: staging_root.into(),
+            extra_staging_roots: Vec::new(),
             max_bytes: 25 * 1024 * 1024,
             max_vlm_bytes: DEFAULT_MAX_VLM_BYTES,
             allowed_mimes: [
@@ -118,14 +123,17 @@ pub fn validate(
         });
     }
     let path = att.path.as_ref().ok_or(MediaError::OutsideStaging)?;
-    let root = policy
-        .staging_root
-        .canonicalize()
-        .map_err(|e| MediaError::Unreadable(e.to_string()))?;
+    let roots: Vec<PathBuf> = std::iter::once(&policy.staging_root)
+        .chain(&policy.extra_staging_roots)
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if roots.is_empty() {
+        return Err(MediaError::Unreadable("no staging root exists".into()));
+    }
     let real = Path::new(path)
         .canonicalize()
         .map_err(|e| MediaError::Unreadable(e.to_string()))?;
-    if !real.starts_with(&root) {
+    if !roots.iter().any(|root| real.starts_with(root)) {
         return Err(MediaError::OutsideStaging);
     }
     let meta = std::fs::metadata(&real).map_err(|e| MediaError::Unreadable(e.to_string()))?;

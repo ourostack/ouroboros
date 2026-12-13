@@ -1,6 +1,8 @@
 //! Outbound handler: maps Sense Protocol frames onto BlueBubbles REST calls using
-//! iMessage plain-text formatting, URL-safe chunking, reply targeting, throttled streaming edits,
-//! typing keepalives, tapback reactions, and attachment delivery.
+//! iMessage plain-text formatting, URL-safe chunking, reply targeting, typing keepalives,
+//! tapback reactions, and attachment delivery. The sense does not advertise streaming edits;
+//! if a host streams anyway, edits are throttled, a failed edit is retried a bounded number of
+//! times with backoff, and then the stream is dropped rather than retried forever.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
 use crate::format::{chunk_imessage, format_for_imessage};
@@ -23,6 +25,12 @@ use std::time::Duration;
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Attempts, in all, to put a finished stream's final text on screen. Then the stream is
+/// dropped: the host's same-key retry of the final sends the whole text as a new message.
+pub const MAX_FLUSH_ATTEMPTS: u32 = 3;
+/// Backoff before the first retry of a failed final; it doubles with each failure.
+pub const FLUSH_RETRY_BASE_MS: u64 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
@@ -105,6 +113,15 @@ struct Stream {
     extra_sent: usize,
     settled: bool,
     touched_ms: u64,
+    /// A mid-stream edit failed: later updates stop editing (each failure can cost a full
+    /// request timeout) and leave the screen to the final.
+    live_edits_failed: bool,
+    /// Failed attempts to put the final text on screen.
+    flush_failures: u32,
+    /// When the upkeep loop may next retry the final, after backoff.
+    retry_at_ms: u64,
+    /// The host's final, so a settle that lands later answers the host's same-key retry.
+    final_key: Option<String>,
 }
 
 struct Typing {
@@ -300,7 +317,10 @@ impl IMessageHandler {
             .stream_id
             .clone()
             .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_start needs stream_id"))?;
-        if let Some(existing) = lock(&self.streams).get(&sid).cloned() {
+        // Never hold the map while taking a stream's lock: the upkeep loop takes them the
+        // other way round.
+        let existing = lock(&self.streams).get(&sid).cloned();
+        if let Some(existing) = existing {
             let guid = lock(&existing).message_guid.clone();
             return Ok(self.record_receipt(&p.idempotency_key, &guid));
         }
@@ -328,6 +348,10 @@ impl IMessageHandler {
             extra_sent: 0,
             settled: false,
             touched_ms: now,
+            live_edits_failed: false,
+            flush_failures: 0,
+            retry_at_ms: 0,
+            final_key: None,
         };
         lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
         Ok(self.record_receipt(&p.idempotency_key, &guid))
@@ -348,8 +372,12 @@ impl IMessageHandler {
         s.latest = p.text.clone();
         if let Some(text) = s.session.update(&p.text, now) {
             let first = self.render(&text).swap_remove(0);
-            if !first.trim().is_empty() && first != s.on_screen {
-                self.api.edit_message(&s.message_guid, &first)?;
+            if !s.live_edits_failed && !first.trim().is_empty() && first != s.on_screen {
+                if let Err(e) = self.api.edit_message(&s.message_guid, &first) {
+                    s.live_edits_failed = true;
+                    self.emit("stream_edit_failed", Level::Warn, &e.message);
+                    return Err(e);
+                }
                 s.on_screen = first;
             }
         }
@@ -363,12 +391,14 @@ impl IMessageHandler {
             return self.send_message(p);
         };
         let Some(stream) = lock(&self.streams).get(sid).cloned() else {
+            // Never opened here, or dropped after its edits kept failing: send it whole.
             return self.send_message(p);
         };
         let (_, undelivered) =
             self.send_attachments(&p.conversation_id, &p.idempotency_key, &p.attachments)?;
         let mut s = lock(&stream);
-        s.touched_ms = now_ms();
+        let now = now_ms();
+        s.touched_ms = now;
         if let Some(ui) = &p.composed_ui {
             s.latest = format_composed_ui(ui);
         } else if !p.text.trim().is_empty() {
@@ -389,13 +419,46 @@ impl IMessageHandler {
         }
         let latest = s.latest.clone();
         let _ = s.session.finalize(&latest);
-        self.reconcile(&mut s)?;
+        s.final_key = Some(p.idempotency_key.clone());
+        if let Err(e) = self.reconcile(&mut s) {
+            // The upkeep loop retries with backoff until the attempts run out.
+            let exhausted = self.flush_failed(&mut s, now, &e);
+            drop(s);
+            if exhausted {
+                self.forget_stream(sid, &stream);
+            }
+            return Err(e);
+        }
         s.settled = true;
         let guid = s.message_guid.clone();
         drop(s);
         self.stop_typing(&p.conversation_id);
-        lock(&self.streams).remove(sid);
+        self.forget_stream(sid, &stream);
         Ok(self.record_receipt(&p.idempotency_key, &guid))
+    }
+
+    /// Counts a failed attempt at a stream's final text and schedules the next one. Returns
+    /// whether the attempts are spent and the stream must be dropped.
+    fn flush_failed(&self, s: &mut Stream, now: u64, e: &RpcError) -> bool {
+        s.flush_failures += 1;
+        let backoff = FLUSH_RETRY_BASE_MS << s.flush_failures.saturating_sub(1).min(16);
+        s.retry_at_ms = now.saturating_add(backoff);
+        let exhausted = s.flush_failures >= MAX_FLUSH_ATTEMPTS;
+        let name = if exhausted {
+            "stream_abandoned"
+        } else {
+            "stream_flush_failed"
+        };
+        self.emit(name, Level::Warn, &e.message);
+        exhausted
+    }
+
+    /// Drops a stream from the map, unless a newer stream has taken its id meanwhile.
+    fn forget_stream(&self, sid: &str, stream: &Arc<Mutex<Stream>>) {
+        let mut streams = lock(&self.streams);
+        if streams.get(sid).is_some_and(|s| Arc::ptr_eq(s, stream)) {
+            streams.remove(sid);
+        }
     }
 
     fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
@@ -423,20 +486,33 @@ impl IMessageHandler {
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let mut forget = Vec::new();
         for (sid, stream) in streams {
             let mut s = lock(&stream);
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
             }
-            if s.session.is_finalized() && !s.settled {
+            let mut exhausted = false;
+            if s.session.is_finalized() && !s.settled && now >= s.retry_at_ms {
                 match self.reconcile(&mut s) {
-                    Ok(()) => s.settled = true,
-                    Err(e) => self.emit("stream_flush_failed", Level::Warn, &e.message),
+                    Ok(()) => {
+                        s.settled = true;
+                        if let Some(key) = s.final_key.clone() {
+                            self.record_receipt(&key, &s.message_guid);
+                        }
+                    }
+                    Err(e) => exhausted = self.flush_failed(&mut s, now, &e),
                 }
             }
-            if s.settled && now.saturating_sub(s.touched_ms) > 600_000 {
-                lock(&self.streams).remove(&sid);
+            let idle = s.settled && now.saturating_sub(s.touched_ms) > 600_000;
+            drop(s);
+            // Released first: the map is never taken while a stream is held.
+            if exhausted || idle {
+                forget.push((sid, stream));
             }
+        }
+        for (sid, stream) in forget {
+            self.forget_stream(&sid, &stream);
         }
         let (expired, due) = {
             let mut typing = lock(&self.typing);
