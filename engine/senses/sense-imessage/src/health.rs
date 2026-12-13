@@ -1,9 +1,10 @@
 //! Outbound send health and inbound webhook observability tracker for `sense-imessage`.
 //!
-//! Tracks consecutive BlueBubbles `send_text` / reply failures so `GET /health` stops claiming
-//! `200 OK` when outbound delivery is persistently broken (for example when macOS revokes Apple
-//! Events TCC permission with `-1743` or BlueBubbles times out repeatedly), alongside inbound
-//! webhook delivery timestamps and secret-redacted webhook rejection diagnostics.
+//! Tracks consecutive BlueBubbles `send_text` / reply / edit failures so `GET /health` stops
+//! claiming `200 OK` when outbound delivery is persistently broken (for example when macOS
+//! revokes Apple Events TCC permission with `-1743` or BlueBubbles times out repeatedly),
+//! alongside inbound webhook delivery timestamps and secret-redacted webhook rejection
+//! diagnostics.
 
 use crate::outbound::lock;
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ struct SendHealthState {
     redacted_secrets: Vec<String>,
 }
 
-/// Thread-safe tracker for BlueBubbles outbound `send_text` / reply health.
+/// Thread-safe tracker for BlueBubbles outbound `send_text` / reply / edit health.
 #[derive(Debug, Default)]
 pub struct SendHealth {
     state: Mutex<SendHealthState>,

@@ -240,8 +240,15 @@ pub fn ensure_sense_token(
 /// reuses) a 32-byte random hex token file at `<bundle>/state/sense-tokens/<sense>.token`
 /// (`0600` in a `0700` directory on Unix) and computes its SHA-256 for the `SenseBinding`.
 pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding>) -> HostConfig {
-    let media_dir = daemon.bundle().root().join("state").join("media");
-    let mut cfg = HostConfig::new(&daemon.bundle().agent.name, MediaPolicy::new(&media_dir));
+    let state = daemon.bundle().root().join("state");
+    let media_dir = state.join("media");
+    // Best effort: a missing root only means nothing is staged there yet.
+    let _ = std::fs::create_dir_all(&media_dir);
+    let mut media = MediaPolicy::new(&media_dir);
+    // Senses stage what they receive under their own state folders (for example
+    // `state/senses/imessage-staging`), so those count as staging too.
+    media.extra_staging_roots.push(state.join("senses"));
+    let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     if let Some(m) = &daemon.bundle().agent.outward.model {
         cfg.model = m.clone();

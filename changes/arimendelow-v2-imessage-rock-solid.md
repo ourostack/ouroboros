@@ -1,0 +1,7 @@
+iMessage replies on the v2 engine arrive whole. The iMessage sense sends each reply once, complete, while the typing indicator shows the agent is working, instead of editing a growing bubble, so a failed edit can no longer leave a reply cut off mid-sentence. If a host streams to it anyway, a failing edit is retried at most three times with backoff and then dropped, so it can't stall typing indicators, and failed edits now count toward the sense's send health.
+
+A reply that already reached the person is never sent twice. When the v2 engine recovers after a restart or a sense reconnect, a turn whose answer has a delivery receipt (including one confirmed by retrying the same send) is marked done instead of going through the model again. Outage and error notices no longer count as the answer, so the real answer still goes out once the model is back. A failure that can't be retried settles its turn for good. One sense reconnecting no longer resets turns that another sense, or its own live worker, is still running.
+
+An inline reply in iMessage stays in the conversation: the agent answers it in the chat's ongoing session, not a separate one per thread, and is told which message it replies to. The answer still lands in that thread.
+
+Screenshots and other images sent over iMessage reach the v2 agent again. Files the sense stages in its own state folder are accepted, and the media folder is created at startup, instead of every attachment being rejected with "os error 2".

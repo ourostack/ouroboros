@@ -1266,3 +1266,234 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
 
     sense.stop();
 }
+
+#[test]
+fn replies_go_out_whole_while_typing_shows_the_agent_is_working() {
+    let caps = sense_imessage::capabilities();
+    assert!(
+        !caps.streaming_edits,
+        "no live edits that could leave a reply cut off"
+    );
+    assert!(caps.typing && caps.threading && caps.reactions);
+}
+
+/// A BlueBubbles stand-in whose text sends succeed and whose edits answer with `edit_codes` in
+/// turn (then 200). Records the path and body of every call.
+fn start_edit_bb(edit_codes: Vec<u16>) -> std::io::Result<(std::net::SocketAddr, CallLog)> {
+    let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| std::io::Error::other("no ip"))?;
+    let calls: CallLog = Arc::default();
+    let log = Arc::clone(&calls);
+    let edits = Arc::new(Mutex::new(VecDeque::from(edit_codes)));
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let path = url.split('?').next().unwrap_or_default().to_string();
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((
+                    path.clone(),
+                    serde_json::from_str(&body).unwrap_or(Value::Null),
+                ));
+            let (status, reply) = if path.ends_with("/edit") {
+                let status = edits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
+                    .unwrap_or(200);
+                (status, json!({"status": status, "message": "edit refused"}))
+            } else {
+                (200, json!({"status": 200, "data": {"guid": "bb-stream-1"}}))
+            };
+            let _ = req.respond(
+                tiny_http::Response::from_string(reply.to_string())
+                    .with_status_code(tiny_http::StatusCode(status)),
+            );
+        }
+    });
+    Ok((addr, calls))
+}
+
+fn stream_handler(addr: std::net::SocketAddr) -> Result<sense_imessage::IMessageHandler, String> {
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig};
+    let api = BlueBubblesApi::new(BlueBubblesConfig {
+        base_url: format!("http://{addr}"),
+        password: "pass".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(5),
+    })?;
+    let mut cfg = OutboundConfig::default();
+    cfg.throttle.min_interval_ms = 0;
+    cfg.throttle.min_delta_chars = 1;
+    Ok(IMessageHandler::new(
+        Arc::new(api),
+        cfg,
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    ))
+}
+
+fn stream_frame(kind: OutboundKind, key: &str, text: &str) -> OutboundParams {
+    OutboundParams {
+        meta: ouro_sense_sdk::HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        idempotency_key: key.into(),
+        transport: "imessage".into(),
+        conversation_id: "iMessage;-;chat-stream".into(),
+        thread_id: None,
+        kind,
+        stream_id: Some("s-turn-1".into()),
+        text: text.into(),
+        composed_ui: None,
+        attachments: vec![],
+    }
+}
+
+fn count_calls(calls: &CallLog, suffix: &str) -> usize {
+    calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(path, _)| path.ends_with(suffix))
+        .count()
+}
+
+#[test]
+fn a_final_edit_that_keeps_failing_is_retried_a_bounded_number_of_times_then_dropped() {
+    use ouro_sense_sdk::SenseHandler;
+    use sense_imessage::outbound::{FLUSH_RETRY_BASE_MS, MAX_FLUSH_ATTEMPTS};
+    let (addr, calls) = start_edit_bb(vec![500; 16]).unwrap();
+    let handler = stream_handler(addr).unwrap();
+    let full = "Here is the whole answer, every sentence of it.";
+    handler
+        .outbound(stream_frame(
+            OutboundKind::StreamStart,
+            "stream:1",
+            "Here is",
+        ))
+        .unwrap();
+    // A mid-stream edit fails once; later updates stop editing instead of stalling the turn.
+    assert!(
+        handler
+            .outbound(stream_frame(
+                OutboundKind::StreamUpdate,
+                "stream:2",
+                "Here is the"
+            ))
+            .is_err()
+    );
+    handler
+        .outbound(stream_frame(
+            OutboundKind::StreamUpdate,
+            "stream:3",
+            "Here is the whole",
+        ))
+        .unwrap();
+    assert_eq!(count_calls(&calls, "/edit"), 1);
+
+    // Read the clock before the final, so the first tick falls inside its backoff however
+    // slowly the failing edit returns.
+    let t0 = ouro_sense_sdk::now_ms();
+    assert!(
+        handler
+            .outbound(stream_frame(
+                OutboundKind::StreamFinal,
+                "out:turn-1:1",
+                full
+            ))
+            .is_err()
+    );
+    handler.tick(t0);
+    assert_eq!(
+        count_calls(&calls, "/edit"),
+        2,
+        "no retry before the backoff"
+    );
+    let mut t = t0;
+    for _ in 1..MAX_FLUSH_ATTEMPTS {
+        t += FLUSH_RETRY_BASE_MS << MAX_FLUSH_ATTEMPTS;
+        handler.tick(t);
+    }
+    let edits = count_calls(&calls, "/edit");
+    assert_eq!(edits, 1 + MAX_FLUSH_ATTEMPTS as usize);
+    for step in 1..=5 {
+        handler.tick(t + step * 60_000);
+    }
+    assert_eq!(
+        count_calls(&calls, "/edit"),
+        edits,
+        "a dropped stream is never retried"
+    );
+    let health = handler.send_health().snapshot();
+    assert!(!health.ok, "failing edits count as broken delivery");
+    assert_eq!(health.consecutive_send_failures, edits as u32);
+
+    // The host's same-key retry of the final now sends the whole text as a new message.
+    let texts_before = count_calls(&calls, "/message/text");
+    handler
+        .outbound(stream_frame(
+            OutboundKind::StreamFinal,
+            "out:turn-1:1",
+            full,
+        ))
+        .unwrap();
+    assert_eq!(count_calls(&calls, "/message/text"), texts_before + 1);
+    let last = calls.lock().unwrap().last().cloned().unwrap();
+    assert!(last.0.ends_with("/message/text"));
+    assert_eq!(last.1["message"], full);
+}
+
+#[test]
+fn a_final_edit_that_lands_on_retry_answers_the_hosts_same_key_retry() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls) = start_edit_bb(vec![500]).unwrap();
+    let handler = stream_handler(addr).unwrap();
+    handler
+        .outbound(stream_frame(OutboundKind::StreamStart, "stream:1", "Part"))
+        .unwrap();
+    let full = "Partly cloudy, then the whole forecast.";
+    assert!(
+        handler
+            .outbound(stream_frame(
+                OutboundKind::StreamFinal,
+                "out:turn-1:1",
+                full
+            ))
+            .is_err()
+    );
+    assert_eq!(
+        handler.send_health().snapshot().consecutive_send_failures,
+        1
+    );
+    handler.tick(ouro_sense_sdk::now_ms() + 60_000);
+    let edits = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.ends_with("/edit"))
+        .map(|(_, body)| body["editedMessage"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(edits, vec![json!(full), json!(full)]);
+    assert!(
+        handler.send_health().snapshot().ok,
+        "a landed edit heals health"
+    );
+
+    let before = calls.lock().unwrap().len();
+    let receipt = handler
+        .outbound(stream_frame(
+            OutboundKind::StreamFinal,
+            "out:turn-1:1",
+            full,
+        ))
+        .unwrap();
+    assert_eq!(receipt.external_message_id, "bb-stream-1");
+    assert_eq!(calls.lock().unwrap().len(), before, "nothing is sent twice");
+}

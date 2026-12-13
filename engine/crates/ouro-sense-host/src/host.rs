@@ -37,6 +37,11 @@ use std::time::Duration;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
+/// Transports where an inline reply stays part of one ongoing conversation: the turn joins
+/// the conversation's session and the model is told which message it replies to, rather than
+/// starting a fresh session per thread.
+const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
+
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
@@ -540,24 +545,26 @@ impl Host {
             return;
         };
         let session_id = match &p.thread_id {
-            Some(t) => format!("{ck}#{t}"),
-            None => ck.to_string(),
+            Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
+            _ => ck.to_string(),
         };
         let mut ctx = Ctx {
             link: &link,
             job,
             session_id,
             sender,
+            attempt,
             sent: 0,
+            notices: 0,
         };
-        let done = self.run_job(&mut ctx, attempt);
+        let done = self.run_job(&mut ctx);
         if done {
             let _ = self.inner.store.complete_turn(&job.key);
         }
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
-    fn run_job(&self, ctx: &mut Ctx<'_>, attempt: u32) -> bool {
+    fn run_job(&self, ctx: &mut Ctx<'_>) -> bool {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let mut text = String::new();
@@ -643,6 +650,16 @@ impl Host {
             // A bare reaction is evidence, not a reason to wake the model.
             return true;
         }
+        // After control and approval matching, so an inline `/pause` or `1` still works.
+        if let Some(marker) = reply_marker(p)
+            && !text.contains(&marker)
+        {
+            text = if text.is_empty() {
+                marker
+            } else {
+                format!("{marker}\n{text}")
+            };
+        }
         for note in &media_notes {
             text.push('\n');
             text.push_str(note);
@@ -655,7 +672,7 @@ impl Host {
             session_id: ctx.session_id.clone(),
             text,
             sender: ctx.sender.clone(),
-            attempt,
+            attempt: ctx.attempt,
             cancel,
             media: staged_media,
         };
@@ -726,7 +743,7 @@ impl Host {
             }
             TurnReply::NeedsApproval(prompt) => {
                 let ui = approval_card(&prompt);
-                let out_key = format!("out:{}:{}", ctx.job.key, ctx.sent + 1);
+                let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 lock(&self.inner.approvals).insert(
                     ck.to_string(),
                     PendingApproval {
@@ -749,7 +766,8 @@ impl Host {
                 detail,
             } => {
                 if let Some(id) = stream_id {
-                    self.deliver(ctx, OutboundKind::StreamFinal, Some(id), "", None);
+                    // Closing the failed attempt's stream is housekeeping, not an answer.
+                    self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
                 self.on_failure(ctx, retryable, outage, &detail)
             }
@@ -760,7 +778,9 @@ impl Host {
         let max = self.inner.config.max_turn_attempts;
         let p = &ctx.job.params;
         let channel = conv_key(&p.transport, &p.conversation_id);
-        let status = self.inner.store.fail_turn(&ctx.job.key, detail, max);
+        // Only a retryable failure goes back to `pending` for another attempt. Any other is
+        // settled now: the turn stays `running` and `process` completes it.
+        let status = retryable.then(|| self.inner.store.fail_turn(&ctx.job.key, detail, max));
         self.emit(
             "turn_failed",
             Level::Warn,
@@ -785,13 +805,12 @@ impl Host {
         if let Ok(NoticeOutcome::Sent { text, .. }) =
             self.inner.notices.admit_reply(&notice, self.now())
         {
-            self.deliver(ctx, OutboundKind::Message, None, &text, None);
+            self.deliver_notice(ctx, OutboundKind::Message, None, &text);
         }
-        if retryable {
+        match status {
             // An outage keeps the turn for replay until the attempt bound abandons it.
-            matches!(status, Ok(ouro_arc::TurnStatus::Abandoned))
-        } else {
-            true
+            Some(status) => matches!(status, Ok(ouro_arc::TurnStatus::Abandoned)),
+            None => true,
         }
     }
 
@@ -925,8 +944,8 @@ impl Host {
         serde_json::from_value(v).map_err(|_| LinkError::Disconnected)
     }
 
-    /// Journals `attempted` before the write, then records the receipt. Returns whether the
-    /// outbound is settled (a failed or uncertain write leaves the turn for recovery).
+    /// Delivers the turn's answer under `out:<turn>:<n>`. A receipt on one of these keys is
+    /// what recovery reads as "this turn was answered".
     fn deliver(
         &self,
         ctx: &mut Ctx<'_>,
@@ -936,8 +955,37 @@ impl Host {
         ui: Option<ComposedUi>,
     ) -> bool {
         ctx.sent += 1;
-        let key = format!("out:{}:{}", ctx.job.key, ctx.sent);
-        let params = self.outbound_params(ctx, &key, kind, stream_id, text, ui);
+        let key = answer_key(&ctx.job.key, ctx.sent);
+        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui)
+    }
+
+    /// Delivers housekeeping (an outage or error notice, or the close of a failed attempt's
+    /// stream) under `notice:<turn>:<attempt>:<n>`. Kept apart from the answer keys, a notice
+    /// never counts as the answer and never takes the key a replay's answer needs.
+    fn deliver_notice(
+        &self,
+        ctx: &mut Ctx<'_>,
+        kind: OutboundKind,
+        stream_id: Option<String>,
+        text: &str,
+    ) -> bool {
+        ctx.notices += 1;
+        let key = format!("notice:{}:{}:{}", ctx.job.key, ctx.attempt, ctx.notices);
+        self.deliver_keyed(ctx, &key, kind, stream_id, text, None)
+    }
+
+    /// Journals `attempted` before the write, then records the receipt. Returns whether the
+    /// outbound is settled (a failed or uncertain write leaves the turn for recovery).
+    fn deliver_keyed(
+        &self,
+        ctx: &Ctx<'_>,
+        key: &str,
+        kind: OutboundKind,
+        stream_id: Option<String>,
+        text: &str,
+        ui: Option<ComposedUi>,
+    ) -> bool {
+        let params = self.outbound_params(ctx, key, kind, stream_id, text, ui);
         let payload = serde_json::to_value(&params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let supports = self
@@ -946,12 +994,12 @@ impl Host {
             .binding(&ctx.link.sense_id)
             .is_some_and(|b| b.idempotent_outbound);
         let store = &self.inner.store;
-        if store.save_side_effect_payload(&key, &payload).is_err() {
+        if store.save_side_effect_payload(key, &payload).is_err() {
             return false;
         }
         match store.begin_side_effect(
             &SideEffectAttempt {
-                idempotency_key: &key,
+                idempotency_key: key,
                 action: method::OUTBOUND,
                 digest: &digest,
                 supports_idempotency: supports,
@@ -959,7 +1007,7 @@ impl Host {
             },
             self.now(),
         ) {
-            Ok(AttemptOutcome::Started { .. }) => self.send_journaled(ctx.link, &key, &params),
+            Ok(AttemptOutcome::Started { .. }) => self.send_journaled(ctx.link, key, &params),
             Ok(AttemptOutcome::Existing(rec)) => {
                 // Replaying a turn reaches the same keys: delivered ones are skipped, uncertain
                 // ones wait for recovery instead of being sent a second time.
@@ -1178,21 +1226,21 @@ impl Host {
                 }
             }
         }
-        // Only inspect incomplete turns when no live turn is currently active for another sense,
-        // or skip any key already active so live turns are never double-enqueued.
-        if let Ok(turns) = store.recover_incomplete(self.inner.config.max_turn_attempts) {
+        // Only this sense's turns, and never one a worker holds: another sense's live turn, or
+        // one of this sense's still queued or running, is left exactly as it is. The live set
+        // stays locked across the recovery, so no turn can start between check and reset.
+        let turns = {
+            let active = lock(&self.inner.active_keys);
+            store.recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
+                !active.contains(&t.inbound_key)
+                    && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
+            })
+        };
+        if let Ok(turns) = turns {
             for key in turns.abandoned {
                 self.alert("turn_abandoned", &key, "too many failed attempts");
             }
-            let active = lock(&self.inner.active_keys).clone();
             for t in turns.replay {
-                if active.contains(&t.inbound_key) {
-                    continue;
-                }
-                let owner = t.payload.get("sense_id").and_then(Value::as_str);
-                if owner != Some(sense_id) {
-                    continue;
-                }
                 let Some(params) = t
                     .payload
                     .get("params")
@@ -1224,8 +1272,32 @@ impl Host {
             }
         }
         for job in replays {
+            // A turn whose answer already landed (perhaps through a retry just above) is done:
+            // replaying it would run the model again and send a second answer.
+            if self.answered(&job.key) {
+                let completed = store.complete_turn(&job.key).is_ok();
+                self.emit(
+                    "turn_already_answered",
+                    Level::Info,
+                    &[("key", json!(job.key)), ("completed", json!(completed))],
+                );
+                continue;
+            }
             self.enqueue(job);
         }
+    }
+
+    /// Whether some `out:<turn>:<n>` holds a receipt: the turn's answer reached the person.
+    fn answered(&self, turn_key: &str) -> bool {
+        (1u32..)
+            .map_while(|n| {
+                self.inner
+                    .store
+                    .get_side_effect(&answer_key(turn_key, n))
+                    .ok()
+                    .flatten()
+            })
+            .any(|rec| rec.receipt.is_some())
     }
 
     // ---- call control --------------------------------------------------------------------
@@ -1375,13 +1447,32 @@ struct Ctx<'a> {
     job: &'a Job,
     session_id: String,
     sender: BoundSender,
+    attempt: u32,
+    /// Answer messages delivered so far (`out:` keys).
     sent: u32,
+    /// Notices delivered so far in this attempt (`notice:` keys).
+    notices: u32,
 }
 
 #[derive(Default)]
 struct StreamState {
     id: Option<String>,
     buffer: String,
+}
+
+/// The idempotency key of a turn's `n`th answer message.
+fn answer_key(turn_key: &str, n: u32) -> String {
+    format!("out:{turn_key}:{n}")
+}
+
+fn unified_threads(transport: &str) -> bool {
+    UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+}
+
+/// On a unified-thread transport, an inline reply tells the model which message it answers.
+fn reply_marker(p: &InboundParams) -> Option<String> {
+    let tid = p.thread_id.as_deref().filter(|t| !t.trim().is_empty())?;
+    unified_threads(&p.transport).then(|| format!("[replying to message {tid}]"))
 }
 
 fn receipt_message_id(v: &Value, fallback: &str) -> String {

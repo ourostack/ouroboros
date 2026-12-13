@@ -210,7 +210,8 @@ impl BlueBubblesApi {
         }
     }
 
-    /// Edits an already-sent message via the BlueBubbles private API.
+    /// Edits an already-sent message via the BlueBubbles private API. Counts toward send
+    /// health like [`Self::send_text`]: an edit that keeps failing is broken delivery too.
     pub fn edit_message(&self, message_guid: &str, edited_text: &str) -> Result<(), RpcError> {
         let path = format!("api/v1/message/{}/edit", encode_segment(message_guid));
         let payload = json!({
@@ -218,8 +219,18 @@ impl BlueBubblesApi {
             "backwardsCompatibilityMessage": format!("Edited to: {edited_text}"),
             "partIndex": 0,
         });
-        let _ = self.post_json(&path, &payload)?;
-        Ok(())
+        let outcome = self.post_json(&path, &payload);
+        let now = now_ms();
+        match outcome {
+            Ok(_) => {
+                self.send_health.record_ok(now);
+                Ok(())
+            }
+            Err(err) => {
+                self.send_health.record_failure(now, &err.message);
+                Err(err)
+            }
+        }
     }
 
     /// Sends an iMessage tapback (`love`, `like`, `dislike`, `laugh`, `emphasize`, `question`).

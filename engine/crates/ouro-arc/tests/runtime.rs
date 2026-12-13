@@ -145,6 +145,81 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
     assert!(again.abandoned.is_empty());
 }
 
+#[test]
+fn scoped_recovery_leaves_declined_turns_exactly_as_they_were() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (i, (k, owner)) in [
+        ("mine-crashed", "a"),
+        ("mine-live", "a"),
+        ("mine-last-try-live", "a"),
+        ("theirs-live", "b"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.record_inbound(&inbound(k, &json!({"owner": owner})), i as u64)
+            .unwrap();
+    }
+    for k in ["mine-crashed", "mine-live", "theirs-live"] {
+        s.begin_turn(k, 2, 10).unwrap();
+    }
+    s.begin_turn("mine-last-try-live", 2, 10).unwrap();
+    s.fail_turn("mine-last-try-live", "x", 2).unwrap();
+    s.begin_turn("mine-last-try-live", 2, 11).unwrap();
+    let live = ["mine-live", "mine-last-try-live"];
+    let rec = s
+        .recover_incomplete_where(2, |t| {
+            t.payload["owner"] == "a" && !live.contains(&t.inbound_key.as_str())
+        })
+        .unwrap();
+    let keys: Vec<_> = rec.replay.iter().map(|r| r.inbound_key.as_str()).collect();
+    assert_eq!(keys, vec!["mine-crashed"]);
+    assert!(
+        rec.abandoned.is_empty(),
+        "a live last attempt is not abandoned"
+    );
+    for k in ["mine-live", "mine-last-try-live", "theirs-live"] {
+        assert_eq!(
+            s.turn_attempt(k).unwrap().unwrap().status,
+            TurnStatus::Running,
+            "{k} keeps running under its worker"
+        );
+        s.complete_turn(k).unwrap();
+    }
+}
+
+#[test]
+fn an_already_answered_pending_turn_can_be_settled_without_running() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for k in ["answered", "abandoned"] {
+        s.record_inbound(&inbound(k, &json!({})), 1).unwrap();
+    }
+    s.begin_turn("answered", 3, 10).unwrap();
+    s.recover_incomplete(3).unwrap();
+    assert_eq!(
+        s.turn_attempt("answered").unwrap().unwrap().status,
+        TurnStatus::Pending
+    );
+    s.complete_turn("answered").unwrap();
+    let done = s.turn_attempt("answered").unwrap().unwrap();
+    assert_eq!((done.status, done.attempts), (TurnStatus::Completed, 1));
+    assert_eq!(
+        s.begin_turn("answered", 3, 11).unwrap(),
+        TurnStart::AlreadyCompleted
+    );
+    // Terminal turns stay terminal.
+    assert!(s.complete_turn("answered").is_err());
+    s.begin_turn("abandoned", 1, 10).unwrap();
+    s.recover_incomplete(1).unwrap();
+    assert!(s.complete_turn("abandoned").is_err());
+    assert_eq!(
+        s.turn_attempt("abandoned").unwrap().unwrap().status,
+        TurnStatus::Abandoned
+    );
+}
+
 fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'a> {
     SideEffectAttempt {
         idempotency_key: key,

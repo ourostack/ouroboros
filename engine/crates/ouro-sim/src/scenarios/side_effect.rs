@@ -3,7 +3,8 @@
 //! Injects a crash AFTER the `attempted` pre-write mark is durably journaled AND the external
 //! side effect has executed on the target, BEFORE the receipt returns to the host — proving:
 //! - Idempotent targets retry with the identical idempotency key so the target deduplicates
-//!   to exactly 1 external delivery and the host persists the receipt.
+//!   to exactly 1 external delivery and the host persists the receipt; the turn that answer
+//!   belongs to is then complete and never runs the model again.
 //! - Non-idempotent targets STOP and surface `outbound_unknown` instead of blindly resending
 //!   (strictly 0 duplicate sends!).
 //! - Reconcilable targets resolve cleanly via `Found` / `NotFound` / `Inconclusive` and
@@ -17,7 +18,7 @@ use crate::scenarios::{
 use crate::{Scenario, ScenarioReport, SimFailure};
 use ouro_arc::{
     ArcError, ArcStore, AttemptOutcome, OperatorResolution, ReconcileResult, RecoveryDecision,
-    SideEffectAttempt, SideEffectStatus,
+    SideEffectAttempt, SideEffectStatus, TurnStatus,
 };
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::NullSink;
@@ -131,6 +132,10 @@ impl TurnCounter {
         self.cv.notify_all();
     }
 
+    fn count(&self) -> usize {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn wait_at_least(&self, target: usize) -> bool {
         let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
         let mut g = self.count.lock().unwrap_or_else(PoisonError::into_inner);
@@ -146,6 +151,18 @@ impl TurnCounter {
         }
         true
     }
+}
+
+fn wait_turn_completed(store: &ArcStore, key: &str) -> bool {
+    let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        let status = store.turn_attempt(key).ok().flatten().map(|t| t.status);
+        if status == Some(TurnStatus::Completed) {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
 }
 
 fn build_host(
@@ -329,13 +346,27 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         &mut checks,
     )?;
 
-    // Wait for BOTH senses' recovery threads to replay their incomplete turns and settle.
+    // Wait for BOTH senses' recovery threads to settle. The idempotent turn's answer lands
+    // through the same-key retry, so recovery completes that turn without running the model
+    // again; only the non-idempotent turn (its send parked `unknown`) is replayed.
+    let idemp_turn_key = format!("idemp-sense:idemp-chat:{k_idemp}");
     check(
         seed,
         SCENARIO,
-        idemp_target.wait_calls(2) && turn_runs.wait_at_least(4) && host2.wait_idle(WAIT_TIMEOUT),
+        idemp_target.wait_calls(2)
+            && wait_turn_completed(&store, &idemp_turn_key)
+            && turn_runs.wait_at_least(3)
+            && host2.wait_idle(WAIT_TIMEOUT),
         "idempotent recovery retried and non-idempotent recovery settled",
         || "recovery did not complete in time".into(),
+        &mut checks,
+    )?;
+    check(
+        seed,
+        SCENARIO,
+        turn_runs.count() == 3,
+        "a turn answered through the same-key retry is completed, never run again",
+        || format!("turn runs={}", turn_runs.count()),
         &mut checks,
     )?;
 

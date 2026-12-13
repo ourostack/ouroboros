@@ -937,6 +937,49 @@ fn auto_minted_sense_tokens_and_explicit_token_sha256_are_honored() {
     assert!(cfg1.binding("mail").is_none());
 }
 
+#[test]
+fn an_image_a_sense_staged_in_its_state_folder_reaches_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("shots.ouro");
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "shots",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {"imessage": {"enabled": true}}
+        })
+        .to_string(),
+    );
+    write_file(&root, "psyche/SOUL.md", "See what is sent.");
+    let daemon = Daemon::open(&root).unwrap();
+    let media_dir = root.join("state").join("media");
+    let _ = std::fs::remove_dir_all(&media_dir);
+
+    let cfg = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    assert!(media_dir.is_dir(), "the media root is created up front");
+    std::fs::remove_dir_all(&media_dir).unwrap();
+    let staging = root.join("state").join("senses").join("imessage-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let shot = staging.join("shot.jpg");
+    std::fs::write(&shot, [0xFF, 0xD8, 0xFF, 0xE0, 0, 0]).unwrap();
+    let staged = ouro_sense_host::media::validate(
+        &cfg.media,
+        "imessage",
+        &ouro_sense_sdk::AttachmentRef {
+            handle: "attachment:imessage:shot-1".into(),
+            mime: "image/jpeg".into(),
+            bytes: 6,
+            name: Some("shot.jpg".into()),
+            path: Some(shot.to_string_lossy().into_owned()),
+        },
+    )
+    .expect("a screenshot staged by the iMessage sense is accepted");
+    assert!(staged.vlm_safe);
+}
+
 #[cfg(unix)]
 #[test]
 fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {

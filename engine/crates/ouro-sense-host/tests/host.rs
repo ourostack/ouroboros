@@ -3,9 +3,10 @@
 mod common;
 
 use common::*;
-use ouro_arc::SideEffectStatus;
+use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{ModelError, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply};
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -839,5 +840,320 @@ fn inbound_vlm_safe_images_populate_turn_request_media_and_deltas_stream_live() 
     assert_eq!(outbound[0].text, "Saw ");
     assert_eq!(outbound[1].text, "Saw the image!");
     assert_eq!(outbound[2].text, "Saw the image!");
+    client.shutdown();
+}
+
+fn journal_turn(rig: &Rig, sense: &str, params: &InboundParams) -> String {
+    let key = format!("{sense}:{}:{}", params.transport, params.idempotency_key);
+    let payload = json!({"sense_id": sense, "key": key, "params": params});
+    rig.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: &params.transport,
+                idempotency_key: &key,
+                payload: &payload,
+            },
+            1,
+        )
+        .unwrap();
+    key
+}
+
+fn turn_status(rig: &Rig, key: &str) -> Option<TurnStatus> {
+    rig.store.turn_attempt(key).unwrap().map(|t| t.status)
+}
+
+fn counting_runner(
+    reply: impl Fn(usize, &str) -> TurnReply + Send + Sync + 'static,
+) -> (Arc<FnRunner>, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = runs.clone();
+    let runner = FnRunner::new(move |req, _| reply(r.fetch_add(1, Ordering::SeqCst), &req.text));
+    (runner, runs)
+}
+
+#[test]
+fn a_turn_answered_before_a_crash_is_completed_on_recovery_and_never_runs_again() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
+    let rig = rig_with(runner, |_| {});
+    let key = journal_turn(&rig, "chat", &dm("answered", "hi"));
+    // The crash came after the answer's receipt, before the turn was marked complete.
+    rig.store.begin_turn(&key, 3, 1).unwrap();
+    let out = format!("out:{key}:1");
+    seed_attempted(&rig, &out, "chat-dm", true);
+    rig.store
+        .record_receipt(&out, &json!({"external_message_id": "ext-0"}), 2)
+        .unwrap();
+
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("turn completed", || {
+        turn_status(&rig, &key) == Some(TurnStatus::Completed)
+    });
+    assert!(rig.host.wait_idle(T));
+    assert!(
+        rig.sink
+            .names()
+            .contains(&"turn_already_answered".to_string())
+    );
+    client.shutdown();
+    let (client, rec2) = connected(&rig, text_caps());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the model never runs again");
+    assert!(
+        rec.texts().is_empty() && rec2.texts().is_empty(),
+        "no second message"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn an_answer_confirmed_by_the_same_key_retry_completes_its_turn_without_a_rerun() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
+    let rig = rig_with(runner, |_| {});
+    let key = journal_turn(&rig, "chat", &dm("timed-out", "hi"));
+    rig.store.begin_turn(&key, 3, 1).unwrap();
+    // The answer's send timed out: journaled `attempted`, no receipt yet.
+    let out = format!("out:{key}:1");
+    seed_attempted(&rig, &out, "chat-dm", true);
+
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("turn completed", || {
+        turn_status(&rig, &key) == Some(TurnStatus::Completed)
+    });
+    assert!(rig.host.wait_idle(T));
+    let sent: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| (o.idempotency_key.clone(), o.text.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![(out, "half-sent reply".to_string())],
+        "only the same-key retry goes out"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the model never runs again");
+    client.shutdown();
+}
+
+#[test]
+fn an_outage_notice_never_takes_the_answer_slot_a_replay_needs() {
+    let (runner, runs) = counting_runner(|n, text| {
+        if n == 0 {
+            return TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "provider unreachable".into(),
+            };
+        }
+        TurnReply::Text(format!("answer: {text}"))
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("o1", "are you there?")).unwrap();
+    wait_for("outage notice", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    let key = "chat:chat-dm:o1";
+    assert!(rec.texts()[0].contains("can't reach my model"));
+    let notice_key = rec.outbound.lock().unwrap()[0].idempotency_key.clone();
+    assert_eq!(notice_key, format!("notice:{key}:1:1"));
+    assert_eq!(turn_status(&rig, key), Some(TurnStatus::Pending));
+    assert!(
+        rig.store
+            .get_side_effect(&format!("out:{key}:1"))
+            .unwrap()
+            .is_none(),
+        "the notice is not the answer"
+    );
+
+    // The model is back when the sense reconnects: the replay's answer goes out.
+    client.shutdown();
+    let (client, rec2) = connected(&rig, text_caps());
+    wait_for("answer", || rec2.texts() == vec!["answer: are you there?"]);
+    wait_for("turn completed", || {
+        turn_status(&rig, key) == Some(TurnStatus::Completed)
+    });
+    assert_eq!(
+        rec2.outbound.lock().unwrap()[0].idempotency_key,
+        format!("out:{key}:1")
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    client.shutdown();
+}
+
+#[test]
+fn a_failure_that_cannot_be_retried_settles_its_turn_once() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: "malformed request".into(),
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("f1", "do the thing")).unwrap();
+    wait_for("error notice", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts()[0].contains("couldn't finish"));
+    assert_eq!(
+        turn_status(&rig, "chat:chat-dm:f1"),
+        Some(TurnStatus::Completed)
+    );
+    client.shutdown();
+    let (client, rec2) = connected(&rig, text_caps());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "never replayed");
+    assert!(rec2.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn another_sense_connecting_never_resets_a_live_turn() {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let g = gate.clone();
+    let (runner, runs) = counting_runner(move |_, text| {
+        let (open, cv) = &*g;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = cv.wait(open).unwrap();
+        }
+        TurnReply::Text(format!("done: {text}"))
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("live", "think hard")).unwrap();
+    wait_for("turn running", || runs.load(Ordering::SeqCst) == 1);
+    let key = "chat:chat-dm:live";
+
+    // Recovery for the other sense is planned before its handshake is answered.
+    let (voice, _voice_rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(voice.wait_connected(T));
+    assert_eq!(turn_status(&rig, key), Some(TurnStatus::Running));
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    wait_for("answer", || rec.texts() == vec!["done: think hard"]);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn_status(&rig, key), Some(TurnStatus::Completed));
+    client.shutdown();
+    let (client, rec2) = connected(&rig, text_caps());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the live turn ran once");
+    assert!(rec2.texts().is_empty());
+    client.shutdown();
+    voice.shutdown();
+}
+
+#[test]
+fn imessage_inline_replies_stay_in_the_conversation_and_say_what_they_answer() {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let s = seen.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            s.lock()
+                .unwrap()
+                .push((req.session_id.clone(), req.text.clone()));
+            TurnReply::Text("ok".into())
+        }),
+        |cfg| {
+            cfg.senses.push(SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ));
+        },
+    );
+    let (client, rec) = connect(&rig.host, "imessage", "tok-imessage", text_caps());
+    assert!(client.wait_connected(T));
+    let chat = "iMessage;-;chat-a";
+    let msg = |key: &str, text: &str, thread: Option<&str>| {
+        let mut p = inbound("imessage", chat, "dana-ext", key, text);
+        p.thread_id = thread.map(String::from);
+        p
+    };
+    client
+        .send_inbound(&msg("m1", "what's for dinner?", None))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&msg("m2", "and dessert?", Some("guid-1")))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&msg(
+            "m3",
+            "[replying to message guid-1]\nstill that one",
+            Some("guid-1"),
+        ))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let session = format!("imessage:{chat}");
+    let expected: Vec<(String, String)> = [
+        "what's for dinner?",
+        "[replying to message guid-1]\nand dessert?",
+        "[replying to message guid-1]\nstill that one",
+    ]
+    .iter()
+    .map(|t| (session.clone(), (*t).to_string()))
+    .collect();
+    assert_eq!(*seen.lock().unwrap(), expected);
+    let threads: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.thread_id.clone())
+        .collect();
+    assert_eq!(
+        threads,
+        vec![None, Some("guid-1".into()), Some("guid-1".into())],
+        "replies still land in the thread they answer"
+    );
+
+    // A control word sent as an inline reply is still a control word.
+    client
+        .send_inbound(&msg("m4", "/pause", Some("guid-1")))
+        .unwrap();
+    wait_for("pause ack", || {
+        rec.texts().iter().any(|t| t.starts_with("Paused"))
+    });
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "control never reaches the model"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn other_transports_keep_a_session_per_thread() {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let s = seen.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            s.lock()
+                .unwrap()
+                .push((req.session_id.clone(), req.text.clone()));
+            TurnReply::Text("ok".into())
+        }),
+        |_| {},
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let mut p = dm("t1", "in a thread");
+    p.thread_id = Some("t-9".into());
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("chat-dm:c1#t-9".to_string(), "in a thread".to_string())]
+    );
     client.shutdown();
 }
