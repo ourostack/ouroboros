@@ -4,11 +4,21 @@
 use crate::message::{ContentBlock, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
+#[derive(Debug, Default)]
+struct TurnSignals {
+    cancelled: AtomicBool,
+    steering: Mutex<Vec<String>>,
+}
+
+/// The control handle a host shares with a running turn (clones share one state). `cancel`
+/// stops the turn at its next checkpoint; `steer` queues guidance that the turn loop delivers
+/// as a user message before its next model step and before any consequential tool call.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<TurnSignals>);
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -16,11 +26,37 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.cancelled.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Queues guidance for the running turn. Blank text is ignored.
+    pub fn steer(&self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.steering().push(text);
+        }
+    }
+
+    /// True while guidance is queued and not yet delivered.
+    pub fn has_steering(&self) -> bool {
+        !self.steering().is_empty()
+    }
+
+    /// Drains queued guidance in arrival order. The turn loop calls this to deliver it; a host
+    /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
+    pub fn take_steering(&self) -> Vec<String> {
+        std::mem::take(&mut *self.steering())
+    }
+
+    fn steering(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0
+            .steering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -423,6 +459,19 @@ impl ToolOutcome {
 pub trait ToolExecutor: Send + Sync {
     fn descriptors(&self) -> Vec<ToolDescriptor>;
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome;
+
+    /// Runs a call with the turn's [`CancelToken`], so long-running work can stop when the turn
+    /// is cancelled. The turn loop always calls this. Executors with nothing to interrupt keep
+    /// the default, which runs [`ToolExecutor::execute`]; wrappers forward it to their members.
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let _ = cancel;
+        self.execute(call, ctx)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -450,6 +499,8 @@ pub enum SubagentStatus {
     TimedOut,
     Cancelled,
     BlockedOnApproval,
+    /// The child stopped without reporting (its thread died, or its host restarted).
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -472,9 +523,47 @@ pub enum SpawnError {
     Unknown(String),
 }
 
+/// Where a sub-agent stands. `Finished` is terminal; `Unknown` means the id was never issued
+/// by this spawner, so waiting on it would never end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubagentState {
+    Running,
+    Finished(SubagentResult),
+    Unknown,
+}
+
 pub trait SubagentSpawner: Send + Sync {
     fn spawn(&self, spec: SubagentSpec, parent: &ToolContext)
     -> Result<SubagentHandle, SpawnError>;
     fn status(&self, handle: &SubagentHandle) -> Option<SubagentResult>;
     fn cancel(&self, handle: &SubagentHandle) -> bool;
+
+    /// Where the sub-agent stands. Spawners that track issued ids override this to report
+    /// `Unknown`; the default can only tell finished from not finished.
+    fn state(&self, handle: &SubagentHandle) -> SubagentState {
+        match self.status(handle) {
+            Some(result) => SubagentState::Finished(result),
+            None => SubagentState::Running,
+        }
+    }
+
+    /// Blocks until the sub-agent finishes or `timeout` passes, then reports its state, so a
+    /// parent waits in one call instead of polling `status`. Returns at once for finished and
+    /// unknown ids. The default polls [`SubagentSpawner::state`] with a short backoff.
+    fn wait_timeout(&self, handle: &SubagentHandle, timeout: Duration) -> SubagentState {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut pause = Duration::from_millis(5);
+        loop {
+            let state = self.state(handle);
+            if !matches!(state, SubagentState::Running) {
+                return state;
+            }
+            let left = deadline.map_or(pause, |d| d.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return state;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
+    }
 }

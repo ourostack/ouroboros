@@ -1,15 +1,21 @@
 //! The single unified turn loop used by every entry point, including resume after approval
 //! and in-process sub-agents.
+//!
+//! Each step sends history to the model and runs the tool calls it asks for. Consecutive
+//! read-only calls run at the same time; every other call runs alone. Results always land in
+//! history in the order the model asked for them. A host steers a running turn through its
+//! [`CancelToken`] and watches it through a [`TurnObserver`].
 
 use crate::breaker::{BreakReason, BreakerConfig, LoopBreaker};
 use crate::exec::{
     CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
-    StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, Trust, Usage,
-    collect_response, collect_response_streaming,
+    StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
+    Trust, Usage, collect_response, collect_response_streaming,
 };
 use crate::hooks::{HookEvent, Hooks};
 use crate::message::{
-    ContentBlock, Message, apply_conversation_cache_checkpoint, sort_tool_descriptors,
+    ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
+    sort_tool_descriptors,
 };
 use crate::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, PolicyDecision, PolicyEngine,
@@ -17,10 +23,25 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Step cap threshold at or below which a run is treated as tightly bounded and receives
 /// explicit pacing orientation in the uncached trailing system block.
 const BOUNDED_STEP_ORIENTATION_THRESHOLD: u32 = 24;
+
+/// Default for [`TurnConfig::max_parallel_reads`].
+pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
+
+/// Ends a reply that stopped at the output token limit, so a cut-off answer never reads as
+/// complete.
+pub const TRUNCATION_MARKER: &str = "[reply cut off: it reached the output token limit]";
+
+/// Sent as the user's next message when a cut-off reply is continued.
+const CONTINUE_PROMPT: &str = "Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+
+/// Result text for calls skipped because guidance arrived before a consequential call ran.
+const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -40,6 +61,11 @@ pub struct TurnConfig {
     pub token_budget: Option<u64>,
     /// Absolute `Clock` deadline in ms.
     pub deadline_ms: Option<u64>,
+    /// How many times a reply cut off by `max_tokens` (with no tool calls) is continued before
+    /// the turn completes as truncated. 0 ends the reply with [`TRUNCATION_MARKER`] instead.
+    pub max_tokens_continuations: u32,
+    /// Most consecutive read-only tool calls run at the same time; 1 runs them one by one.
+    pub max_parallel_reads: usize,
 }
 
 impl TurnConfig {
@@ -59,6 +85,8 @@ impl TurnConfig {
             subagent_depth: 0,
             token_budget: None,
             deadline_ms: None,
+            max_tokens_continuations: 0,
+            max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
         }
     }
 }
@@ -74,6 +102,28 @@ pub struct TurnDeps<'a> {
     pub clock: &'a dyn Clock,
     pub rng: &'a dyn Rng,
     pub cancel: &'a CancelToken,
+}
+
+type OnDelta<'a> = &'a mut dyn FnMut(&str);
+type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
+
+/// Optional callbacks into a running turn; both default to none.
+#[derive(Default)]
+pub struct TurnObserver<'a> {
+    /// Receives assistant text as it streams.
+    pub on_delta: Option<OnDelta<'a>>,
+    /// Receives the whole history each time the turn adds a complete step to it: tool results,
+    /// delivered guidance, a continuation request, or the final reply. It runs before the next
+    /// provider request, so a host that saves history here loses at most the step in flight.
+    pub on_step_complete: Option<OnStep<'a>>,
+}
+
+impl TurnObserver<'_> {
+    fn step_complete(&mut self, history: &[Message]) {
+        if let Some(cb) = self.on_step_complete.as_deref_mut() {
+            cb(history);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +192,7 @@ pub fn run_turn(
     history: &mut Vec<Message>,
     user: Message,
 ) -> Result<TurnOutcome, TurnError> {
-    run_turn_inner(deps, cfg, history, user, None)
+    run_turn_observed(deps, cfg, history, user, TurnObserver::default())
 }
 
 /// Runs a turn like [`run_turn`], forwarding assistant `TextDelta` chunks to `on_delta` in real
@@ -154,21 +204,27 @@ pub fn run_turn_streaming(
     user: Message,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutcome, TurnError> {
-    run_turn_inner(deps, cfg, history, user, Some(on_delta))
+    let observer = TurnObserver {
+        on_delta: Some(on_delta),
+        on_step_complete: None,
+    };
+    run_turn_observed(deps, cfg, history, user, observer)
 }
 
-fn run_turn_inner(
+/// Runs a turn like [`run_turn`], streaming text and reporting each completed step to
+/// `observer`.
+pub fn run_turn_observed(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     user: Message,
-    on_delta: Option<&mut dyn FnMut(&str)>,
+    mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info));
     history.push(user);
     let mut usage = Usage::default();
-    let outcome = drive(deps, cfg, history, &mut usage, false, on_delta)?;
+    let outcome = drive(deps, cfg, history, &mut usage, false, &mut observer)?;
     deps.telemetry
         .emit(event(deps, cfg, "turn_end", Level::Info));
     Ok(outcome)
@@ -183,7 +239,7 @@ pub fn resume_turn(
     history: &mut Vec<Message>,
     answer: &ApprovalAnswer,
 ) -> Result<TurnOutcome, TurnError> {
-    resume_turn_inner(deps, cfg, history, answer, None)
+    resume_turn_observed(deps, cfg, history, answer, TurnObserver::default())
 }
 
 /// Resumes a suspended turn like [`resume_turn`], streaming assistant `TextDelta` chunks to
@@ -195,15 +251,21 @@ pub fn resume_turn_streaming(
     answer: &ApprovalAnswer,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutcome, TurnError> {
-    resume_turn_inner(deps, cfg, history, answer, Some(on_delta))
+    let observer = TurnObserver {
+        on_delta: Some(on_delta),
+        on_step_complete: None,
+    };
+    resume_turn_observed(deps, cfg, history, answer, observer)
 }
 
-fn resume_turn_inner(
+/// Resumes a suspended turn like [`resume_turn`], streaming text and reporting each completed
+/// step to `observer`.
+pub fn resume_turn_observed(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     answer: &ApprovalAnswer,
-    on_delta: Option<&mut dyn FnMut(&str)>,
+    mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
     let checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
     if checkpoint.session_id != cfg.session_id {
@@ -237,18 +299,23 @@ fn resume_turn_inner(
         &mut breaker,
     );
     match step {
-        Step::Done(results) => history.push(Message::user(results)),
+        Step::Done(results) | Step::Steered(results) => {
+            history.push(Message::user(results));
+            observer.step_complete(history);
+        }
         Step::Suspended(cp) => return Ok(TurnOutcome::AwaitingApproval(cp)),
         Step::Broken(reason, results) => {
             history.push(Message::user(results));
+            observer.step_complete(history);
             return Ok(TurnOutcome::LoopBroken { reason, usage });
         }
         Step::Cancelled(results) => {
             history.push(Message::user(results));
+            observer.step_complete(history);
             return Ok(TurnOutcome::Cancelled);
         }
     }
-    drive(deps, cfg, history, &mut usage, true, on_delta)
+    drive(deps, cfg, history, &mut usage, true, &mut observer)
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -318,18 +385,41 @@ fn format_bound_orientation(
     ))
 }
 
+/// Moves queued guidance into history as user text, after the step it arrived during; returns
+/// whether any was delivered. Guidance that arrives too late stays queued for the host.
+fn deliver_steering(deps: &TurnDeps, cfg: &TurnConfig, history: &mut Vec<Message>) -> bool {
+    let guidance = deps.cancel.take_steering();
+    if guidance.is_empty() {
+        return false;
+    }
+    let count = guidance.len();
+    let blocks = guidance.into_iter().map(ContentBlock::text);
+    match history.last_mut() {
+        Some(last) if last.role == Role::User => last.content.extend(blocks),
+        _ => history.push(Message::user(blocks.collect())),
+    }
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
+    true
+}
+
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     usage: &mut Usage,
     prior_tool_effect: bool,
-    mut on_delta: Option<&mut dyn FnMut(&str)>,
+    observer: &mut TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::new(cfg.breaker.clone());
     let mut ran_tool = prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
+    // A reply cut off by `max_tokens`: the text so far, whether this step continues it, and
+    // how many continuations it has had.
+    let mut continued = String::new();
+    let mut continuing = false;
+    let mut continuations = 0u32;
     loop {
         if deps.cancel.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
@@ -353,6 +443,9 @@ fn drive(
                 usage: *usage,
             });
         }
+        if deliver_steering(deps, cfg, history) {
+            observer.step_complete(history);
+        }
         let mut req_messages = history.clone();
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         let mut tools = deps.tools.descriptors();
@@ -371,12 +464,14 @@ fn drive(
         request.effort = cfg.effort;
 
         let stream = deps.model.complete(&request, deps.cancel)?;
-        let response = match on_delta.as_deref_mut() {
+        // A continuation streams straight on from the cut-off text, with no step separator.
+        let joins_previous = continuing;
+        let response = match observer.on_delta.as_deref_mut() {
             Some(cb) => {
                 let mut emitted_this_step = false;
                 let resp = collect_response_streaming(stream, |chunk| {
                     if !emitted_this_step {
-                        if emitted_prior_step {
+                        if emitted_prior_step && !joins_previous {
                             cb("\n\n");
                         }
                         emitted_this_step = true;
@@ -413,6 +508,7 @@ fn drive(
                 && text.trim().is_empty()
                 && !ran_tool
                 && !empty_retried
+                && !continuing
                 && breaker.steps() < cfg.breaker.max_steps
             {
                 empty_retried = true;
@@ -422,23 +518,63 @@ fn drive(
                 );
                 continue;
             }
+            if stop == StopReason::MaxTokens
+                && continuations < cfg.max_tokens_continuations
+                && breaker.steps() < cfg.breaker.max_steps
+            {
+                continuations += 1;
+                continuing = true;
+                continued.push_str(&text);
+                history.push(message);
+                history.push(Message::user_text(CONTINUE_PROMPT));
+                deps.telemetry.emit(
+                    event(deps, cfg, "max_tokens_continuation", Level::Info)
+                        .attr("continuation", continuations),
+                );
+                observer.step_complete(history);
+                continue;
+            }
+            let truncated = stop == StopReason::MaxTokens;
+            let mut reply = std::mem::take(&mut continued);
+            reply.push_str(&text);
+            if truncated {
+                if let Some(cb) = observer.on_delta.as_deref_mut() {
+                    cb(&format!(
+                        "{}{TRUNCATION_MARKER}",
+                        if emitted_prior_step { "\n\n" } else { "" }
+                    ));
+                }
+                if !reply.trim().is_empty() {
+                    reply.push_str("\n\n");
+                }
+                reply.push_str(TRUNCATION_MARKER);
+                deps.telemetry.emit(
+                    event(deps, cfg, "reply_truncated", Level::Warn)
+                        .attr("continuations", continuations),
+                );
+            }
             history.push(message);
+            observer.step_complete(history);
             return Ok(TurnOutcome::Completed {
-                text,
+                text: reply,
                 steps: breaker.steps(),
                 usage: *usage,
-                truncated: stop == StopReason::MaxTokens,
+                truncated,
             });
         }
+        continuing = false;
+        continued.clear();
         history.push(message);
         match process_calls(deps, cfg, &calls, 0, Vec::new(), None, &mut breaker) {
-            Step::Done(results) => {
+            Step::Done(results) | Step::Steered(results) => {
                 ran_tool = true;
                 history.push(Message::user(results));
+                observer.step_complete(history);
             }
             Step::Suspended(cp) => return Ok(TurnOutcome::AwaitingApproval(cp)),
             Step::Broken(reason, results) => {
                 history.push(Message::user(results));
+                observer.step_complete(history);
                 deps.telemetry.emit(
                     event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()),
                 );
@@ -449,6 +585,7 @@ fn drive(
             }
             Step::Cancelled(results) => {
                 history.push(Message::user(results));
+                observer.step_complete(history);
                 return Ok(TurnOutcome::Cancelled);
             }
         }
@@ -457,23 +594,178 @@ fn drive(
 
 enum Step {
     Done(Vec<ContentBlock>),
+    /// Guidance arrived before a consequential call ran; that call and the ones after it were
+    /// skipped so the model can re-plan with the guidance.
+    Steered(Vec<ContentBlock>),
     Suspended(Box<ApprovalCheckpoint>),
     Broken(BreakReason, Vec<ContentBlock>),
     Cancelled(Vec<ContentBlock>),
 }
 
-fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why: &str) {
-    for call in &calls[from..] {
-        results.push(ContentBlock::tool_result(
-            &call.id,
-            format!("skipped: {why}"),
-            true,
-        ));
-    }
+fn skip(call: &ToolCall, why: &str) -> ContentBlock {
+    ContentBlock::tool_result(&call.id, format!("skipped: {why}"), true)
 }
 
-/// Executes one assistant message's tool calls. `forced` carries the approval decision for the
-/// call at `start` when resuming; every other call goes through hooks and policy as usual.
+fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why: &str) {
+    results.extend(calls.iter().skip(from).map(|call| skip(call, why)));
+}
+
+/// A call after its pre-tool hook and the policy check.
+struct Prepared {
+    call: ToolCall,
+    /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
+    action: Result<bool, String>,
+}
+
+enum Gate {
+    Ready(Prepared),
+    /// Policy wants a digest-bound approval for this (hook-adjusted) call.
+    Approval(ToolCall),
+}
+
+/// Runs the pre-tool hook and the policy check for one call, in that order.
+fn preflight(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    descriptors: &[ToolDescriptor],
+    original: &ToolCall,
+) -> Gate {
+    let mut call = original.clone();
+    let pre = deps
+        .hooks
+        .run(HookEvent::PreToolUse, &call.name, &call.input);
+    if let Some(args) = pre.args {
+        call.input = args;
+    }
+    if let Some(reason) = pre.blocked {
+        return Gate::Ready(Prepared {
+            call,
+            action: Err(format!("blocked by hook: {reason}")),
+        });
+    }
+    let desc = descriptors.iter().find(|d| d.name == call.name);
+    let action = match deps
+        .policy
+        .evaluate(desc, &call, cfg.trust, deps.clock.now_ms())
+    {
+        PolicyDecision::Allow => Ok(false),
+        PolicyDecision::Deny(why) => Err(format!("denied: {why}")),
+        PolicyDecision::RequireApproval => return Gate::Approval(call),
+    };
+    Gate::Ready(Prepared { call, action })
+}
+
+/// Runs a group's calls and returns one entry per member, in order: concurrently when more
+/// than one can run, otherwise on this thread. `None` marks a call that never started because
+/// the turn was cancelled first.
+fn execute_group(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    group: &[Prepared],
+) -> Vec<Option<ToolOutcome>> {
+    let tools = deps.tools;
+    let cancel = deps.cancel;
+    let base = ToolContext {
+        bundle_id: cfg.bundle_id.clone(),
+        session_id: cfg.session_id.clone(),
+        trust: cfg.trust,
+        approved: false,
+        subagent_depth: cfg.subagent_depth,
+    };
+    let run = |member: &Prepared| match &member.action {
+        Err(why) => Some(ToolOutcome::error(why.clone())),
+        Ok(_) if cancel.is_cancelled() => None,
+        Ok(approved) => {
+            let ctx = ToolContext {
+                approved: *approved,
+                ..base.clone()
+            };
+            Some(tools.execute_cancellable(&member.call, &ctx, cancel))
+        }
+    };
+    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
+    if runnable < 2 {
+        return group.iter().map(run).collect();
+    }
+    deps.telemetry
+        .emit(event(deps, cfg, "tool_batch", Level::Debug).attr("calls", runnable));
+    let slots: Vec<Mutex<Option<ToolOutcome>>> = group.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        loop {
+            let k = next.fetch_add(1, Ordering::SeqCst);
+            let (Some(member), Some(slot)) = (group.get(k), slots.get(k)) else {
+                break;
+            };
+            let out = run(member);
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = out;
+        }
+    };
+    std::thread::scope(|scope| {
+        // This thread works too; if a helper cannot start, the others pick up its share.
+        for _ in 1..runnable {
+            let helper = std::thread::Builder::new().name("ouro-tool".into());
+            if helper.spawn_scoped(scope, worker).is_err() {
+                break;
+            }
+        }
+        worker();
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect()
+}
+
+/// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
+/// the result. Returns the content the loop breaker judges.
+fn settle(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    call: &ToolCall,
+    out: ToolOutcome,
+    results: &mut Vec<ContentBlock>,
+) -> String {
+    let ToolOutcome {
+        content,
+        mut is_error,
+        mut media,
+    } = out;
+    let mut content = deps.redactor.redact(&content);
+    let post = deps.hooks.run(
+        HookEvent::PostToolUse,
+        &call.name,
+        &serde_json::json!({ "args": call.input, "content": content, "is_error": is_error }),
+    );
+    if let Some(reason) = post.blocked {
+        content = format!("blocked by hook: {reason}");
+        is_error = true;
+        media.clear();
+    } else if let Some(replaced) = post.content {
+        content = deps.redactor.redact(&replaced);
+    }
+    deps.telemetry.emit(
+        event(deps, cfg, "tool_call", Level::Debug)
+            .attr("tool", call.name.as_str())
+            .attr("is_error", is_error),
+    );
+    results.push(ContentBlock::tool_result_with_media(
+        &call.id,
+        content.clone(),
+        is_error,
+        media,
+    ));
+    content
+}
+
+/// Executes one assistant message's tool calls and returns their results in call order.
+///
+/// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
+/// to `max_parallel_reads` at a time; every other call runs alone. `forced` carries the
+/// approval decision for the call at `start` when resuming: that call runs (or is refused)
+/// exactly as decided, without hooks or policy. A consequential call never runs while
+/// steering guidance is queued: it and the calls after it are skipped so the model can
+/// re-plan.
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -484,110 +776,114 @@ fn process_calls(
     breaker: &mut LoopBreaker,
 ) -> Step {
     let descriptors = deps.tools.descriptors();
-    for (i, original) in calls.iter().enumerate().skip(start) {
+    // Unknown tools group with reads: policy refuses them before anything runs.
+    let is_read = |name: &str| {
+        descriptors
+            .iter()
+            .find(|d| d.name == name)
+            .is_none_or(|d| d.effect == Effect::Read)
+    };
+    let width = cfg.max_parallel_reads.max(1);
+    let mut i = start;
+    while i < calls.len() {
         if deps.cancel.is_cancelled() {
             skipped(calls, i, &mut results, "cancelled");
             return Step::Cancelled(results);
         }
-        let mut call = original.clone();
-        let mut approved = false;
-        let mut early: Option<(String, bool)> = None;
-
-        if let Some((approved_call, ok)) = forced.take().filter(|_| i == start) {
-            call = approved_call;
-            if ok {
-                approved = true;
+        let mut group: Vec<Prepared> = Vec::new();
+        let mut approval: Option<ToolCall> = None;
+        if let Some((call, approved)) = forced.take() {
+            let action = if approved {
+                Ok(true)
             } else {
-                early = Some(("denied by the approver".into(), true));
-            }
-        } else {
-            let pre = deps
-                .hooks
-                .run(HookEvent::PreToolUse, &call.name, &call.input);
-            if let Some(reason) = pre.blocked {
-                early = Some((format!("blocked by hook: {reason}"), true));
-            }
-            if let Some(args) = pre.args {
-                call.input = args;
-            }
-            if early.is_none() {
-                let desc = descriptors.iter().find(|d| d.name == call.name);
-                match deps
-                    .policy
-                    .evaluate(desc, &call, cfg.trust, deps.clock.now_ms())
-                {
-                    PolicyDecision::Allow => {}
-                    PolicyDecision::Deny(why) => early = Some((format!("denied: {why}"), true)),
-                    PolicyDecision::RequireApproval => {
-                        let cp = ApprovalCheckpoint::new(
-                            deps.rng,
-                            &cfg.bundle_id,
-                            &cfg.session_id,
-                            &call,
-                            deps.clock.now_ms(),
-                            cfg.approval_ttl_ms,
-                            i,
-                            results.clone(),
-                        );
-                        if let Err(e) = deps.approvals.put(&cp) {
-                            early = Some((format!("approval could not be recorded: {e}"), true));
-                        } else {
-                            deps.telemetry.emit(
-                                event(deps, cfg, "approval_suspended", Level::Info)
-                                    .attr("tool", call.name.as_str())
-                                    .attr("approval_id", cp.id.as_str()),
-                            );
-                            return Step::Suspended(Box::new(cp));
-                        }
+                Err("denied by the approver".to_string())
+            };
+            group.push(Prepared { call, action });
+        } else if is_read(&calls[i].name) {
+            while let Some(next) = calls.get(i + group.len()) {
+                if group.len() >= width || !is_read(&next.name) {
+                    break;
+                }
+                match preflight(deps, cfg, &descriptors, next) {
+                    Gate::Ready(prepared) => group.push(prepared),
+                    Gate::Approval(call) => {
+                        approval = Some(call);
+                        break;
                     }
                 }
             }
-        }
-
-        let (mut content, mut is_error, mut media) = match early {
-            Some((text, err)) => (text, err, Vec::new()),
-            None => {
-                let ctx = ToolContext {
-                    bundle_id: cfg.bundle_id.clone(),
-                    session_id: cfg.session_id.clone(),
-                    trust: cfg.trust,
-                    approved,
-                    subagent_depth: cfg.subagent_depth,
-                };
-                let out = deps.tools.execute(&call, &ctx);
-                (out.content, out.is_error, out.media)
+        } else {
+            let consequential = descriptors
+                .iter()
+                .any(|d| d.name == calls[i].name && d.effect == Effect::Consequential);
+            if consequential && deps.cancel.has_steering() {
+                deps.telemetry.emit(
+                    event(deps, cfg, "tool_calls_preempted", Level::Info)
+                        .attr("tool", calls[i].name.as_str())
+                        .attr("skipped", calls.len() - i),
+                );
+                skipped(calls, i, &mut results, STEERED_SKIP);
+                return Step::Steered(results);
             }
-        };
-        content = deps.redactor.redact(&content);
-
-        let post = deps.hooks.run(
-            HookEvent::PostToolUse,
-            &call.name,
-            &serde_json::json!({ "args": call.input, "content": content, "is_error": is_error }),
-        );
-        if let Some(reason) = post.blocked {
-            content = format!("blocked by hook: {reason}");
-            is_error = true;
-            media.clear();
-        } else if let Some(replaced) = post.content {
-            content = deps.redactor.redact(&replaced);
+            match preflight(deps, cfg, &descriptors, &calls[i]) {
+                Gate::Ready(prepared) => group.push(prepared),
+                Gate::Approval(call) => approval = Some(call),
+            }
         }
-        deps.telemetry.emit(
-            event(deps, cfg, "tool_call", Level::Debug)
-                .attr("tool", call.name.as_str())
-                .attr("is_error", is_error),
-        );
-        results.push(ContentBlock::tool_result_with_media(
-            &call.id,
-            content.clone(),
-            is_error,
-            media,
-        ));
 
-        if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
-            skipped(calls, i + 1, &mut results, "tool loop broken");
+        let outcomes = execute_group(deps, cfg, &group);
+        let mut broken: Option<BreakReason> = None;
+        let mut cancelled = false;
+        for (member, outcome) in group.iter().zip(outcomes) {
+            let Some(out) = outcome else {
+                cancelled = true;
+                results.push(skip(&member.call, "cancelled"));
+                continue;
+            };
+            let content = settle(deps, cfg, &member.call, out, &mut results);
+            // Calls in the same group already ran; their real results still land in history.
+            if broken.is_none() {
+                broken = breaker.record(&member.call.name, &member.call.input, &content);
+            }
+        }
+        i += group.len();
+        if let Some(reason) = broken {
+            skipped(calls, i, &mut results, "tool loop broken");
             return Step::Broken(reason, results);
         }
+        if cancelled {
+            skipped(calls, i, &mut results, "cancelled");
+            return Step::Cancelled(results);
+        }
+        let Some(call) = approval else {
+            continue;
+        };
+        let cp = ApprovalCheckpoint::new(
+            deps.rng,
+            &cfg.bundle_id,
+            &cfg.session_id,
+            &call,
+            deps.clock.now_ms(),
+            cfg.approval_ttl_ms,
+            i,
+            results.clone(),
+        );
+        if let Err(e) = deps.approvals.put(&cp) {
+            let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
+            let content = settle(deps, cfg, &call, out, &mut results);
+            i += 1;
+            if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
+                skipped(calls, i, &mut results, "tool loop broken");
+                return Step::Broken(reason, results);
+            }
+            continue;
+        }
+        deps.telemetry.emit(
+            event(deps, cfg, "approval_suspended", Level::Info)
+                .attr("tool", call.name.as_str())
+                .attr("approval_id", cp.id.as_str()),
+        );
+        return Step::Suspended(Box::new(cp));
     }
     Step::Done(results)
 }

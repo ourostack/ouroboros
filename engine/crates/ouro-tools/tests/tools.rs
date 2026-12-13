@@ -187,6 +187,7 @@ fn shell_runs_in_the_sandbox_or_refuses_typed() {
     );
     let out = run(&shell, "shell", json!({"command": "echo hello"}));
     if can_sandbox(work.path()) {
+        assert!(!out.is_error, "{}", out.content);
         let v: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(v["exit_code"], 0);
         assert!(v["stdout"].as_str().unwrap().contains("hello"));
@@ -195,6 +196,8 @@ fn shell_runs_in_the_sandbox_or_refuses_typed() {
             "shell",
             json!({"command": "echo x > /tmp/ouro-shell-leak-test"}),
         );
+        // A refused write fails the command, so the result is an error with its full body.
+        assert!(leak.is_error, "{}", leak.content);
         let v: Value = serde_json::from_str(&leak.content).unwrap();
         assert_ne!(v["exit_code"], 0);
     } else {

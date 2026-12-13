@@ -7,7 +7,7 @@ use crate::fs::FsTools;
 use crate::shell::ShellTools;
 use ouro_core::subagent::SubagentTools;
 use ouro_core::{
-    SubagentSpawner, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    CancelToken, SubagentSpawner, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
 use std::sync::Arc;
 
@@ -33,9 +33,19 @@ impl ToolExecutor for CompositeTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    /// Passes the turn's token to the member, so cancelling the turn reaches its tools.
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         for member in &self.members {
             if member.descriptors().iter().any(|d| d.name == call.name) {
-                return member.execute(call, ctx);
+                return member.execute_cancellable(call, ctx, cancel);
             }
         }
         ToolOutcome::error(format!("unknown tool `{}`", call.name))
@@ -47,7 +57,8 @@ pub fn base_tools(fs: FsTools, shell: ShellTools) -> Arc<dyn ToolExecutor> {
     Arc::new(CompositeTools::new(vec![Arc::new(fs), Arc::new(shell)]))
 }
 
-/// Adds `subagent_spawn`, `subagent_status` and `subagent_cancel` in front of `base`.
+/// Adds `subagent_spawn`, `subagent_wait`, `subagent_status` and `subagent_cancel` in front of
+/// `base`.
 pub fn with_subagents(
     base: Arc<dyn ToolExecutor>,
     spawner: Arc<dyn SubagentSpawner>,
