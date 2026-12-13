@@ -65,6 +65,10 @@ SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
+# How long a process gets to start inside a scenario.
+START_SECONDS = 30.0
+# How long each binary gets for its first start, before any scenario runs (see `warm_up`).
+FIRST_START_SECONDS = 120.0
 RESTART_WAIT_SECONDS = 3.0
 # How long a sense that just connected gets to reconcile before a held turn goes on.
 RECONCILE_SECONDS = 2.0
@@ -610,6 +614,12 @@ def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "user" and fragment in r.final_text()
 
 
+def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
+    """Matches a user turn that ends with `text`. An inline reply's turn opens with a quote of the
+    message it answers, so a rule for that earlier message must not match the reply's turn too."""
+    return lambda r: r.final_role() == "user" and r.final_text().rstrip().endswith(text)
+
+
 def when_tool_returns(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "tool" and fragment in r.final_text()
 
@@ -991,10 +1001,10 @@ class World:
         self.stop_daemon()
         self.start()
 
-    def start_daemon(self) -> None:
+    def start_daemon(self, timeout: float = START_SECONDS) -> None:
         self.daemon = self._spawn("ouro-v2", ["up", "--foreground", "--bundle", str(self.bundle),
                                                "--credential-file", str(self.credential_file)])
-        if not wait_until(self._daemon_ready, 30):
+        if not wait_until(self._daemon_ready, timeout):
             raise HarnessError(f"ouro-v2 did not become healthy:\n{self.log_tail('ouro-v2')}")
         token = self.state / "sense-tokens" / "imessage.token"
         if not wait_until(token.exists, 10):
@@ -1012,7 +1022,7 @@ class World:
             return False
         return status == 200 and isinstance(body, dict) and body.get("ok") is True
 
-    def start_sense(self) -> None:
+    def start_sense(self, timeout: float = START_SECONDS) -> None:
         self.sense = self._spawn("sense-imessage", [
             "--sense-socket", str(self.state / "sense.sock"),
             "--token-file", str(self.state / "sense-tokens" / "imessage.token"),
@@ -1024,10 +1034,10 @@ class World:
             "--allow-loopback-http",
         ])
         if not wait_until(lambda: self._alive_and_connected(self.sense, "sense-imessage",
-                                                            "imessage"), 30):
+                                                            "imessage"), timeout):
             raise HarnessError(f"sense-imessage never connected:\n{self.log_tail('sense-imessage')}")
 
-    def start_second_sense(self) -> None:
+    def start_second_sense(self, timeout: float = START_SECONDS) -> None:
         """Starts `sense-ahp` on the daemon's socket and waits until the daemon counts it
         connected: the handshake, and the reconcile that runs before it is answered, are done."""
         token = self.state / "sense-tokens" / f"{SECOND_SENSE}.token"
@@ -1039,7 +1049,7 @@ class World:
             "--listen", "127.0.0.1:0",
         ])
         if not wait_until(lambda: self._alive_and_connected(self.second, "sense-ahp",
-                                                            SECOND_SENSE), 30):
+                                                            SECOND_SENSE), timeout):
             raise HarnessError(f"sense-ahp never connected:\n{self.log_tail('sense-ahp')}")
 
     def stop_second_sense(self, wait: bool = True) -> None:
@@ -1420,7 +1430,7 @@ def scenario_c(ctx: Context) -> ScenarioResult:
     a3 = "You asked me to confirm Friday and to ask for a slot before ten."
     with World("C", ctx) as w:
         for ask, answer in ((m1, a1), (m2, a2), (m3, a3)):
-            w.model.add_rule(ask, when_user_says(ask), Reply(text=answer))
+            w.model.add_rule(ask, when_user_ends_with(ask), Reply(text=answer))
         w.start()
         w.deliver("li-c-1", m1)
         ok1 = w.wait_reply("li-c-1", a1)
@@ -1433,6 +1443,8 @@ def scenario_c(ctx: Context) -> ScenarioResult:
         continues = all(any(part in t for t in history2) for part in (m1, a1))
         sees = bool(asked3) and all(any(part in t for t in asked3[-1].prior_texts())
                                     for part in (m2, a2))
+        inline_turn = asked2[-1].final_text() if asked2 else ""
+        quotes = m1 in inline_turn
         sessions = w.session_files()
         r.metrics.update({"sessions": sessions, "model_runs_for_inline": len(asked2),
                           "model_runs_for_third": len(asked3)})
@@ -1442,6 +1454,11 @@ def scenario_c(ctx: Context) -> ScenarioResult:
                 "the inline reply's prompt holds the message it answers and the agent's reply"
                 if continues else "the inline reply's prompt is missing the message it answers "
                                   "or the agent's reply to it")
+        r.check("inline_reply_names_its_original", quotes,
+                "the inline reply's turn quotes the message it answers" if quotes
+                else "the inline reply never reached the model" if not asked2
+                else f"the inline reply's turn opens with {inline_turn.splitlines()[0][:120]!r}, "
+                     "without the message it answers")
         r.check("top_level_sees_inline_reply", sees,
                 "the third message's prompt holds the inline reply and its answer" if sees
                 else "the third message's prompt is missing the inline reply or its answer")
@@ -1814,6 +1831,14 @@ def markdown_summary(card: Dict[str, Any]) -> str:
         + ", ".join(f"`{name}` {build.get(name, {}).get('sha256_12', '?')}" for name in BINARIES)
         + (f" ({build['ouro-v2']['version']})" if build.get("ouro-v2", {}).get("version") else ""),
         "",
+    ]
+    first = build.get("first_start_seconds")
+    if first:
+        lines += ["First starts, before any scenario: "
+                  + (", ".join(f"`{name}` {value}s" for name, value in first.items()
+                               if name != "error") or "none")
+                  + (f"; failed: {first['error']}" if "error" in first else ""), ""]
+    lines += [
         "| | Scenario | Result | Seconds |",
         "| --- | --- | --- | --- |",
     ]
@@ -1859,6 +1884,34 @@ def describe_build(bin_dir: Path) -> Dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         pass
     return build
+
+
+def warm_up(ctx: Context) -> Dict[str, Any]:
+    """Starts the daemon and both senses once, before any scenario, and returns how long each
+    first start took. A fresh machine can make a first start slow: on a macOS CI runner the first
+    world once took 35s to come up, and every later one about a second. Measuring that here, with
+    time to spare, keeps it out of the first scenario's start limits. A start that fails here is
+    recorded under `error` and left for the scenarios to report."""
+    seconds: Dict[str, Any] = {}
+    starts: Tuple[Tuple[str, Callable[[World], None]], ...] = (
+        ("ouro-v2", lambda w: w.start_daemon(FIRST_START_SECONDS)),
+        ("sense-imessage", lambda w: w.start_sense(FIRST_START_SECONDS)),
+        (f"sense-{SECOND_SENSE}", lambda w: w.start_second_sense(FIRST_START_SECONDS)),
+    )
+    try:
+        with World("warm-up", ctx, extra_senses=(SECOND_SENSE,)) as w:
+            for name, start in starts:
+                began = time.monotonic()
+                start(w)
+                seconds[name] = round(time.monotonic() - began, 1)
+    except Exception as err:  # recorded; the scenarios report what it breaks
+        detail = str(err).splitlines()[0] if str(err) else type(err).__name__
+        seconds["error"] = detail if isinstance(err, HarnessError) \
+            else f"{type(err).__name__}: {detail}"
+    log("first starts: " + (", ".join(f"{name} {value}s" for name, value in seconds.items()
+                                      if name != "error") or "none")
+        + (f"; {seconds['error']}" if "error" in seconds else ""))
+    return seconds
 
 
 def run(ids: List[str], ctx: Context) -> List[ScenarioResult]:
@@ -1911,8 +1964,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"error: {err}")
         return 2
     ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
+    first_starts = warm_up(ctx)
     results = run(ids, ctx)
-    card = build_scorecard(results, args.mode, describe_build(bin_dir))
+    build = describe_build(bin_dir)
+    build["first_start_seconds"] = first_starts
+    card = build_scorecard(results, args.mode, build)
     text = json.dumps(card, indent=2)
     print(text)
     if args.output:

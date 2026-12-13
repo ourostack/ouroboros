@@ -359,6 +359,20 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual((empty.final_role(), empty.final_text(), empty.prior_texts()), ("", "", []))
         self.assertEqual(li.message_text({"content": None}), "")
 
+    def test_a_rule_for_a_message_skips_an_inline_reply_that_quotes_it(self) -> None:
+        first, reply = "Did the plumber confirm?", "Ask for a slot before ten."
+        inline = self.request([{"role": "user", "content": first},
+                               {"role": "assistant", "content": "Not yet."},
+                               {"role": "user",
+                                "content": f'[replying to their own message: "{first}"]\n{reply}\n'}])
+        self.assertTrue(li.when_user_says(first)(inline))
+        self.assertFalse(li.when_user_ends_with(first)(inline))
+        self.assertTrue(li.when_user_ends_with(reply)(inline))
+        self.assertTrue(li.when_user_ends_with(first)(self.request([{"role": "user",
+                                                                     "content": first}])))
+        self.assertFalse(li.when_user_ends_with(reply)(self.request(
+            [{"role": "user", "content": reply}, {"role": "tool", "content": reply}])))
+
 
 class HelperTests(unittest.TestCase):
     def test_synthetic_png_is_a_valid_png(self) -> None:
@@ -643,12 +657,15 @@ class ScorecardTests(unittest.TestCase):
         card = li.build_scorecard([self.result("A", True), failing, broken], "strict", {
             "bin_dir": "engine/target/release",
             "ouro-v2": {"sha256_12": "abc123abc123", "version": "ouro-v2 v2-test"},
-            "sense-imessage": {"sha256_12": "def456def456"}})
+            "sense-imessage": {"sha256_12": "def456def456"},
+            "first_start_seconds": {"ouro-v2": 31.2, "error": "sense-ahp never connected:"}})
         text = li.markdown_summary(card)
         self.assertTrue(text.startswith(
             "### Lived-in release gate: FAILED (1/3 scenarios, strict mode)\n"))
         self.assertIn("`ouro-v2` abc123abc123, `sense-imessage` def456def456, `sense-ahp` ?"
                       " (ouro-v2 v2-test)", text)
+        self.assertIn("\nFirst starts, before any scenario: `ouro-v2` 31.2s; failed: sense-ahp never"
+                      " connected:\n", text)
         self.assertIn("| A | scenario A | pass |", text)
         self.assertIn("| B | A restart never sends a reply twice | **FAIL** |", text)
         self.assertIn("- **B** `still_one_after_restart`: 2 reply message(s) 3s after restarting",
@@ -659,6 +676,7 @@ class ScorecardTests(unittest.TestCase):
         passing = li.markdown_summary(li.build_scorecard([self.result("A", True)], "audit"))
         self.assertIn("passed (1/1 scenarios, audit mode)", passing)
         self.assertNotIn("Failed checks", passing)
+        self.assertNotIn("First starts", passing)
 
     def test_main_appends_the_summary_and_makes_the_artifacts_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -675,13 +693,18 @@ class ScorecardTests(unittest.TestCase):
                 seen.append(ctx)
                 return self.result("A", True)
 
+            first = {"ouro-v2": 0.4, "sense-imessage": 0.2, "sense-ahp": 0.1}
             with mock.patch.dict(li.SCENARIOS, {"A": fine}), mock.patch.object(li, "log"), \
+                    mock.patch.object(li, "warm_up", return_value=first) as warm_up, \
                     mock.patch("sys.stdout", new_callable=io.StringIO):
                 code = li.main(["--scenario", "A", "--bin-dir", tmp, "--summary", str(summary),
                                 "--artifacts-dir", str(worlds)])
             self.assertEqual(code, 0)
+            warm_up.assert_called_once()
             self.assertTrue(summary.read_text().startswith(
                 "earlier step\n### Lived-in release gate: passed (1/1 scenarios, strict mode)"))
+            self.assertIn("First starts, before any scenario: `ouro-v2` 0.4s, `sense-imessage` 0.2s,"
+                          " `sense-ahp` 0.1s\n", summary.read_text())
             self.assertTrue(worlds.is_dir())
             self.assertEqual(seen[0].artifacts_dir, worlds.resolve())
 
@@ -693,7 +716,9 @@ class ScorecardTests(unittest.TestCase):
                 (bins / name).chmod(0o755)
             out = bins / "card.json"
             fakes = {"A": lambda ctx: self.result("A", False)}
+            first = {"ouro-v2": 0.4, "error": "sense-imessage never connected:"}
             with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"), \
+                    mock.patch.object(li, "warm_up", return_value=first), \
                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 code = li.main(["--scenario", "A", "--mode", "strict", "--bin-dir", tmp,
                                 "--output", str(out)])
@@ -702,6 +727,46 @@ class ScorecardTests(unittest.TestCase):
             self.assertEqual(json.loads(out.read_text()), card)
             self.assertEqual(card["build"]["bin_dir"], "(outside the repository)")
             self.assertEqual(card["build"]["ouro-v2"]["version"], "fake 0.0")
+            self.assertEqual(card["build"]["first_start_seconds"], first)
+
+    def test_the_warm_up_starts_each_binary_once_with_time_to_spare(self) -> None:
+        started: List[Any] = []
+
+        def recorder(name: str) -> Any:
+            return lambda world, timeout: started.append((name, timeout, world.label))
+
+        with mock.patch.object(li.World, "start_daemon", recorder("ouro-v2")), \
+                mock.patch.object(li.World, "start_sense", recorder("sense-imessage")), \
+                mock.patch.object(li.World, "start_second_sense", recorder("sense-ahp")), \
+                mock.patch.object(li, "log") as logged:
+            seconds = li.warm_up(li.Context(Path(".")))
+        self.assertEqual(started, [(name, li.FIRST_START_SECONDS, "warm-up")
+                                   for name in ("ouro-v2", "sense-imessage", "sense-ahp")])
+        self.assertEqual(list(seconds), ["ouro-v2", "sense-imessage", "sense-ahp"])
+        self.assertTrue(all(isinstance(v, float) and v >= 0 for v in seconds.values()))
+        self.assertTrue(logged.call_args[0][0].startswith("first starts: ouro-v2 "))
+        self.assertGreater(li.FIRST_START_SECONDS, li.START_SECONDS)
+
+    def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self) -> None:
+        def never_connects(world: li.World, timeout: float) -> None:
+            raise li.HarnessError("sense-imessage never connected:\nlog tail")
+
+        def cannot_run(world: li.World, timeout: float) -> None:
+            raise PermissionError("not executable")
+
+        with mock.patch.object(li.World, "start_daemon", lambda world, timeout: None), \
+                mock.patch.object(li.World, "start_sense", never_connects), \
+                mock.patch.object(li, "log") as logged:
+            seconds = li.warm_up(li.Context(Path(".")))
+        self.assertEqual(set(seconds), {"ouro-v2", "error"})
+        self.assertEqual(seconds["error"], "sense-imessage never connected:")
+        self.assertIn("; sense-imessage never connected:", logged.call_args[0][0])
+        with mock.patch.object(li.World, "start_daemon", cannot_run), \
+                mock.patch.object(li, "log") as logged:
+            seconds = li.warm_up(li.Context(Path(".")))
+        self.assertEqual(seconds, {"error": "PermissionError: not executable"})
+        self.assertEqual(logged.call_args[0][0],
+                         "first starts: none; PermissionError: not executable")
 
 
 def _swallow(fn: Any) -> None:
