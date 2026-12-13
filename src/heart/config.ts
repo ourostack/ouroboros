@@ -88,6 +88,8 @@ export interface ContextConfig {
   contextMargin: number
   /** Per-turn provider-call ceiling from agent.json `context.maxStepsPerTurn`; absent means the built-in ceiling. */
   maxStepsPerTurn?: number
+  /** Maximum automatic continuation turns after hitting the step ceiling with progress; absent means the built-in default, 0 disables. */
+  maxAutoContinuations?: number
 }
 
 export interface TeamsChannelConfig {
@@ -416,6 +418,7 @@ export function getContextConfig(model?: string): ContextConfig {
     maxTokens: override ?? (modelId ? getLearnedContextWindow(modelId) ?? getModelCapabilities(modelId).contextWindowTokens : undefined) ?? defaults.maxTokens,
     contextMargin: typeof agentContext?.contextMargin === "number" ? agentContext.contextMargin : defaults.contextMargin,
     ...(Number.isInteger(agentContext?.maxStepsPerTurn) ? { maxStepsPerTurn: agentContext!.maxStepsPerTurn } : {}),
+    ...(Number.isInteger(agentContext?.maxAutoContinuations) ? { maxAutoContinuations: agentContext!.maxAutoContinuations } : {}),
   }
 }
 

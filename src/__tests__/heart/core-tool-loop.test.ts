@@ -2510,6 +2510,98 @@ describe("runAgent tool loop guard", () => {
       const noted = mockCreate.mock.calls.map((call: any) => toolResults(call[0]).at(-1) ?? "").filter((content: string) => content.includes("[step budget]"))
       expect(noted[0]).toContain("this turn's limit")
     })
+
+    it("signals endedAtStepLimitWithProgress only when hitting the hard ceiling while making progress", async () => {
+      const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+      const blockedSettle = (answer: string) => makeStream([makeChunk(undefined, [{ index: 0, id: "call_settle", function: { name: "settle", arguments: JSON.stringify({ answer, intent: "blocked" }) } }])])
+
+      // 1. Stagnated below default ceiling (budget 8 < ceiling 24): NOT eligible for auto-continue.
+      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`stag_${i}`, "same"))
+      mockCreate.mockReturnValueOnce(settleCall("stagnated below ceiling"))
+      const stagnatedBelow = await run(vi.fn().mockResolvedValue("ok"))
+      expect(stagnatedBelow.outcome).toBe("settled")
+      expect(stagnatedBelow.endedAtStepLimitWithProgress).toBeUndefined()
+
+      // 2. Clean settle before ceiling: NOT eligible.
+      mockCreate.mockReset()
+      mockCreate.mockReturnValueOnce(probeCall("clean_1", "v1"))
+      mockCreate.mockReturnValueOnce(settleCall("done early"))
+      const cleanEarly = await run(vi.fn().mockResolvedValue("ok"))
+      expect(cleanEarly.outcome).toBe("settled")
+      expect(cleanEarly.endedAtStepLimitWithProgress).toBeUndefined()
+
+      patchRuntimeConfig({ context: { maxStepsPerTurn: MAX_PROVIDER_ITERATIONS } } as any)
+      try {
+        // 3. Hard ceiling hit WITH recent progress and settled: eligible!
+        mockCreate.mockReset()
+        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`prog_${i}`, `v${i}`))
+        mockCreate.mockReturnValueOnce(settleCall("ceiling report"))
+        const progressed = await run(vi.fn().mockResolvedValue("ok"))
+        expect(progressed.outcome).toBe("settled")
+        expect(progressed.endedAtStepLimitWithProgress).toBe(true)
+
+        // 4. Hard ceiling hit WITH recent progress on private channel (rested): eligible!
+        mockCreate.mockReset()
+        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`inner_${i}`, `v${i}`))
+        mockCreate.mockReturnValueOnce(restCall("resting at ceiling"))
+        const innerProgressed = await runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "inner", undefined, {
+          tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined },
+        })
+        expect(innerProgressed.outcome).toBe("rested")
+        expect(innerProgressed.endedAtStepLimitWithProgress).toBe(true)
+
+        // 5. Hard ceiling hit WITH recent progress, but wrap-up settle reported blocked: NOT eligible!
+        mockCreate.mockReset()
+        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`blk_${i}`, `v${i}`))
+        mockCreate.mockReturnValueOnce(blockedSettle("missing credentials"))
+        const blockedWrap = await run(vi.fn().mockResolvedValue("ok"))
+        expect(blockedWrap.outcome).toBe("blocked")
+        expect(blockedWrap.endedAtStepLimitWithProgress).toBeUndefined()
+
+        // 6. Hard ceiling hit WITHOUT recent progress (stagnated at ceiling): NOT eligible!
+        mockCreate.mockReset()
+        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`fail_${i}`, `v${i}`))
+        mockCreate.mockReturnValueOnce(settleCall("every probe failed"))
+        const stagnatedAtCeiling = await run(vi.fn().mockRejectedValue(new Error("boom")))
+        expect(stagnatedAtCeiling.outcome).toBe("settled")
+        expect(stagnatedAtCeiling.endedAtStepLimitWithProgress).toBeUndefined()
+      } finally {
+        resetConfigCache()
+      }
+
+      // 7. Hard ceiling hit AFTER loop guard fired (even though progress was still within 4 steps): NOT eligible!
+      const pollTool = {
+        type: "function",
+        function: {
+          name: "coding_status",
+          description: "check coding status",
+          parameters: { type: "object", properties: { sessionId: { type: "string" } }, required: ["sessionId"], additionalProperties: false },
+        },
+      }
+      const pollCall = (id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "coding_status", arguments: JSON.stringify({ sessionId: "s1" }) } }])])
+      await setupMinimax()
+      patchRuntimeConfig({ context: { maxStepsPerTurn: MAX_PROVIDER_ITERATIONS + 2 } } as any)
+      try {
+        mockCreate.mockReset()
+        // Steps 1..5: distinct probes; Step 6: first coding_status (progress at 6); Steps 7..8: repeat coding_status (extends 8->10);
+        // Step 9: coding_status #4 trips known_poll_no_progress loop guard (lastLoopGuardIteration = 9 > lastProgressIteration = 6);
+        // Step 10: work call hits ceiling 10 while progressedRecently() (6 >= 10-4) is still true.
+        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS - 3; i++) mockCreate.mockReturnValueOnce(probeCall(`lg_p_${i}`, `v${i}`))
+        for (let i = 1; i <= 4; i++) mockCreate.mockReturnValueOnce(pollCall(`lg_poll_${i}`))
+        mockCreate.mockReturnValueOnce(probeCall("lg_final", "after_loop_guard"))
+        mockCreate.mockReturnValueOnce(settleCall("stopped after loop guard"))
+        const loopGuarded = await runAgent([{ role: "user", content: "check status" }], makeCallbacks(), "cli", undefined, {
+          tools: [probeTool, pollTool] as any,
+          execTool: vi.fn().mockResolvedValue("still running"),
+          toolContext: { signin: async () => undefined },
+        })
+        expect(loopGuarded.outcome).toBe("settled")
+        expect(loopGuarded.endedAtStepLimitWithProgress).toBeUndefined()
+      } finally {
+        resetConfigCache()
+      }
+    })
   })
 
   describe("approval suspension boundary", () => {

@@ -4418,3 +4418,233 @@ describe("handleInboundTurn asks the reply gate before a group-chat turn", () =>
     }))
   })
 })
+
+describe("handleInboundTurn step-limit auto-continuation", () => {
+  it("automatically continues immediately when a turn ends at the step ceiling with progress and finishes on the follow-up turn", async () => {
+    const { STEP_LIMIT_AUTO_CONTINUE_PROMPT, DEFAULT_MAX_AUTO_CONTINUATIONS } = await import("../../senses/pipeline")
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    const onClearText = vi.fn()
+    const callbacks = { ...makeCallbacks(), onClearText }
+    const observedOptions: RunAgentOptions[] = []
+    const sessionMessages: ChatCompletionMessageParam[] = [{ role: "system", content: "You are helpful." }]
+    const runAgent = vi.fn(async (msgs: ChatCompletionMessageParam[], _cb: ChannelCallbacks, _ch?: Channel, _sig?: AbortSignal, opts?: RunAgentOptions) => {
+      observedOptions.push(opts!)
+      if (runAgent.mock.calls.length === 1) {
+        msgs.push({ role: "assistant", content: "progress report" })
+        return {
+          usage: usageData,
+          outcome: "settled" as const,
+          completion: { answer: "progress report", intent: "complete" as const },
+          endedAtStepLimitWithProgress: true,
+        }
+      }
+      msgs.push({ role: "assistant", content: "all done" })
+      return {
+        usage: usageData,
+        outcome: "settled" as const,
+        completion: { answer: "all done", intent: "complete" as const },
+      }
+    })
+
+    // Also test default fallback when config does not specify maxAutoContinuations.
+    patchRuntimeConfig({ context: { maxTokens: 80000, contextMargin: 20 } } as any)
+    try {
+      const result = await handleInboundTurn(makeInput({
+        channel: "telegram",
+        callbacks,
+        sessionLoader: {
+          loadOrCreate: vi.fn().mockResolvedValue({ messages: sessionMessages, sessionPath: "/tmp/test-session.json" }),
+        },
+        drainPending: vi.fn().mockReturnValue([{ from: "peer", content: "note", timestamp: Date.now() }]),
+        runAgent,
+      }))
+
+      expect(runAgent).toHaveBeenCalledTimes(2)
+      expect(onClearText).toHaveBeenCalledTimes(1)
+      expect(result.turnOutcome).toBe("settled")
+      expect(result.completion?.answer).toBe("all done")
+      expect(result.autoContinuations).toBe(1)
+      expect(observedOptions[0]?.pendingMessages).toHaveLength(1)
+      expect(observedOptions[1]?.pendingMessages).toBeUndefined()
+      expect(sessionMessages.some((m) => m.role === "user" && m.content === STEP_LIMIT_AUTO_CONTINUE_PROMPT)).toBe(true)
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+        component: "senses",
+        event: "senses.turn_step_limit_auto_continue",
+        meta: {
+          channel: "telegram",
+          continuationIndex: 1,
+          maxAutoContinuations: DEFAULT_MAX_AUTO_CONTINUATIONS,
+        },
+      }))
+    } finally {
+      resetConfigCache()
+    }
+  })
+
+  it("auto-continues private inner turns that rested at the step ceiling even without onClearText", async () => {
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    const callbacks = makeCallbacks()
+    delete (callbacks as Partial<ChannelCallbacks>).onClearText
+    const runAgent = vi.fn()
+      .mockResolvedValueOnce({ usage: usageData, outcome: "rested", endedAtStepLimitWithProgress: true })
+      .mockResolvedValueOnce({ usage: usageData, outcome: "rested" })
+
+    // Exercise the catch fallback when getContextConfig throws (no runtime override and loadAgentConfig fails).
+    resetConfigCache()
+    const loadSpy = vi.spyOn(identity, "loadAgentConfig").mockImplementation(() => {
+      throw new Error("no agent loaded")
+    })
+    try {
+      const result = await handleInboundTurn(makeInput({
+        channel: "inner",
+        callbacks,
+        runAgent,
+      }))
+
+      expect(runAgent).toHaveBeenCalledTimes(2)
+      expect(result.turnOutcome).toBe("rested")
+      expect(result.autoContinuations).toBe(1)
+    } finally {
+      loadSpy.mockRestore()
+      patchRuntimeConfig({ context: { maxTokens: 80000, contextMargin: 20 } } as any)
+      resetConfigCache()
+    }
+  })
+
+  it("stops cleanly at the configured maxAutoContinuations cap and never loops forever", async () => {
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    patchRuntimeConfig({ context: { maxAutoContinuations: 2 } } as any)
+    try {
+      const runAgent = vi.fn().mockResolvedValue({
+        usage: usageData,
+        outcome: "settled",
+        completion: { answer: "still working", intent: "complete" },
+        endedAtStepLimitWithProgress: true,
+      })
+
+      const result = await handleInboundTurn(makeInput({ channel: "teams", runAgent }))
+
+      expect(runAgent).toHaveBeenCalledTimes(3)
+      expect(result.autoContinuations).toBe(2)
+      expect(result.completion?.answer).toBe("still working")
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+        component: "senses",
+        event: "senses.turn_step_limit_auto_continue_capped",
+        meta: {
+          channel: "teams",
+          continuationCount: 2,
+          maxAutoContinuations: 2,
+        },
+      }))
+    } finally {
+      resetConfigCache()
+    }
+  })
+
+  it("disables auto-continuation when context.maxAutoContinuations is 0", async () => {
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    patchRuntimeConfig({ context: { maxAutoContinuations: 0 } } as any)
+    try {
+      const runAgent = vi.fn().mockResolvedValue({
+        usage: usageData,
+        outcome: "settled",
+        completion: { answer: "stopped at step limit", intent: "complete" },
+        endedAtStepLimitWithProgress: true,
+      })
+
+      const result = await handleInboundTurn(makeInput({ channel: "cli", runAgent }))
+
+      expect(runAgent).toHaveBeenCalledTimes(1)
+      expect(result.autoContinuations).toBeUndefined()
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+        component: "senses",
+        event: "senses.turn_step_limit_auto_continue_capped",
+        meta: {
+          channel: "cli",
+          continuationCount: 0,
+          maxAutoContinuations: 0,
+        },
+      }))
+    } finally {
+      resetConfigCache()
+    }
+  })
+
+  it("does not auto-continue on voice, blocked outcome, aborted signal, or when new pending work arrives", async () => {
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    patchRuntimeConfig({ context: { maxAutoContinuations: 2 } } as any)
+    const tmpPendingDir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-auto-continue-"))
+    try {
+      // 1. Voice channel never silently auto-continues.
+      const voiceRunAgent = vi.fn().mockResolvedValue({
+        usage: usageData, outcome: "settled", endedAtStepLimitWithProgress: true,
+      })
+      const voiceResult = await handleInboundTurn(makeInput({ channel: "voice", runAgent: voiceRunAgent }))
+      expect(voiceRunAgent).toHaveBeenCalledTimes(1)
+      expect(voiceResult.autoContinuations).toBeUndefined()
+
+      // 2. Non-settled/non-rested outcome (e.g. blocked) never auto-continues even if flag is set.
+      const blockedRunAgent = vi.fn().mockResolvedValue({
+        usage: usageData, outcome: "blocked", endedAtStepLimitWithProgress: true,
+      })
+      const blockedResult = await handleInboundTurn(makeInput({ channel: "cli", runAgent: blockedRunAgent }))
+      expect(blockedRunAgent).toHaveBeenCalledTimes(1)
+      expect(blockedResult.autoContinuations).toBeUndefined()
+
+      // 3. Aborted signal stops before starting continuation (and non-aborted signal allows it).
+      const controller = new AbortController()
+      const abortingRunAgent = vi.fn(async () => {
+        controller.abort()
+        return { usage: usageData, outcome: "settled" as const, endedAtStepLimitWithProgress: true }
+      })
+      const abortedResult = await handleInboundTurn(makeInput({
+        channel: "cli",
+        signal: controller.signal,
+        runAgent: abortingRunAgent,
+      }))
+      expect(abortingRunAgent).toHaveBeenCalledTimes(1)
+      expect(abortedResult.autoContinuations).toBeUndefined()
+
+      const liveController = new AbortController()
+      const liveSignalRunAgent = vi.fn()
+        .mockResolvedValueOnce({ usage: usageData, outcome: "settled", endedAtStepLimitWithProgress: true })
+        .mockResolvedValueOnce({ usage: usageData, outcome: "settled" })
+      const liveSignalResult = await handleInboundTurn(makeInput({
+        channel: "cli",
+        signal: liveController.signal,
+        runAgent: liveSignalRunAgent,
+      }))
+      expect(liveSignalRunAgent).toHaveBeenCalledTimes(2)
+      expect(liveSignalResult.autoContinuations).toBe(1)
+
+      // 4. Newly arrived pending message defers auto-continuation so the new message runs next.
+      const pendingArrivedRunAgent = vi.fn(async () => {
+        fs.writeFileSync(
+          path.join(tmpPendingDir, `${Date.now()}-new.json`),
+          JSON.stringify({ from: "user", content: "wait stop", timestamp: Date.now() }),
+          "utf-8",
+        )
+        return { usage: usageData, outcome: "settled" as const, endedAtStepLimitWithProgress: true }
+      })
+      const deferredResult = await handleInboundTurn(makeInput({
+        channel: "telegram",
+        pendingDir: tmpPendingDir,
+        runAgent: pendingArrivedRunAgent,
+      }))
+      expect(pendingArrivedRunAgent).toHaveBeenCalledTimes(1)
+      expect(deferredResult.autoContinuations).toBeUndefined()
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+        component: "senses",
+        event: "senses.turn_step_limit_auto_continue_deferred",
+        meta: {
+          channel: "telegram",
+          continuationCount: 0,
+          maxAutoContinuations: 2,
+        },
+      }))
+    } finally {
+      fs.rmSync(tmpPendingDir, { recursive: true, force: true })
+      resetConfigCache()
+    }
+  })
+})

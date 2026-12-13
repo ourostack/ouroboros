@@ -735,4 +735,77 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       })
     }
   })
+
+  describe("step-limit auto-continuation end-to-end with real runAgent", () => {
+    it("continues immediately after runAgent hits the hard step ceiling with progress and settles on the next turn", async () => {
+      const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const { STEP_LIMIT_AUTO_CONTINUE_PROMPT } = await import("../../senses/pipeline")
+      const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+
+      const probeTool = {
+        type: "function" as const,
+        function: {
+          name: "probe",
+          description: "test probe",
+          parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false },
+        },
+      }
+      const scriptedCalls = [
+        ...Array.from({ length: MAX_PROVIDER_ITERATIONS }, (_, index) => ({
+          id: `t1_call_${index + 1}`,
+          name: "probe",
+          arguments: JSON.stringify({ value: `step_${index + 1}` }),
+        })),
+        { id: "t1_settle", name: "settle", arguments: JSON.stringify({ answer: "part 1 complete; continuing", intent: "complete" }) },
+        { id: "t2_call_1", name: "probe", arguments: JSON.stringify({ value: "final_step" }) },
+        { id: "t2_settle", name: "settle", arguments: JSON.stringify({ answer: "all steps finished", intent: "complete" }) },
+      ]
+      let cursor = 0
+      const runtime = {
+        id: "minimax" as const,
+        model: "minimax-text-01",
+        client: {},
+        capabilities: new Set<string>(),
+        streamTurn: vi.fn(async () => ({
+          content: "",
+          toolCalls: [scriptedCalls[cursor++]!],
+          outputItems: [],
+          usage: usageData,
+        })),
+        appendToolOutput: vi.fn(),
+        resetTurnState: vi.fn(),
+        ping: vi.fn(async () => undefined),
+        classifyError: vi.fn(() => "unknown" as const),
+      }
+      const execTool = vi.fn(async () => "ok")
+      const sessionMessages: ChatCompletionMessageParam[] = [{ role: "system", content: "You are helpful." }]
+      const callbacks = { ...makeCallbacks(), onClearText: vi.fn() }
+
+      patchRuntimeConfig({ context: { maxStepsPerTurn: MAX_PROVIDER_ITERATIONS, maxAutoContinuations: 2 } } as any)
+      try {
+        const result = await handleInboundTurn(makeIntegrationInput({
+          channel: "cli",
+          messages: [{ role: "user", content: "finish the long hands-on task" }],
+          callbacks,
+          sessionLoader: { loadOrCreate: vi.fn().mockResolvedValue({ messages: sessionMessages, sessionPath: "/tmp/test-session.json" }) },
+          runAgent: (msgs, cb, ch, sig, opts) => runAgent(msgs, cb, ch, sig, {
+            ...opts,
+            providerRuntimeOverride: runtime as any,
+            skipKeptNotes: true,
+            tools: [probeTool],
+            execTool,
+          }),
+        }))
+
+        expect(result.turnOutcome).toBe("settled")
+        expect(result.autoContinuations).toBe(1)
+        expect(result.completion?.answer).toBe("all steps finished")
+        expect(execTool).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS)
+        expect(callbacks.onClearText).toHaveBeenCalled()
+        expect(sessionMessages.some((m) => m.role === "user" && m.content === STEP_LIMIT_AUTO_CONTINUE_PROMPT)).toBe(true)
+      } finally {
+        resetConfigCache()
+      }
+    })
+  })
 })
