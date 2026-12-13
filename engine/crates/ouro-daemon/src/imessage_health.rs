@@ -1,25 +1,80 @@
-//! Non-destructive live `/health` self-check for `sense-imessage` surfaced by `ouro-v2 doctor`.
+//! Non-destructive live self-checks surfaced by `ouro-v2 doctor` and `ouro-v2 status`.
 //!
-//! When `senses.imessage.enabled` (or `senses.bluebubbles.enabled`) is true, or an `imessage`
-//! sense is attached to the daemon's `ouro-sense-host`, `doctor` probes `sense-imessage`'s
-//! loopback `GET /health` endpoint with a tight timeout and converts inbound webhook rejections
-//! (`rejected_webhooks > 0`) or outbound send failures (`consecutive_send_failures > 0`) into
-//! secret-redacted `Warning` diagnostics with concrete repair instructions.
+//! - **sense-imessage `/health`.** When `senses.imessage.enabled` (or `senses.bluebubbles.enabled`)
+//!   is true, or an `imessage` sense is attached to the daemon's `ouro-sense-host`, `doctor`
+//!   probes `sense-imessage`'s loopback `GET /health` endpoint with a tight timeout and converts
+//!   inbound webhook rejections (`rejected_webhooks > 0`) or outbound send failures
+//!   (`consecutive_send_failures > 0`) into secret-redacted `Warning` diagnostics with concrete
+//!   repair instructions.
+//! - **sense-ahp `/health`.** When `senses.ahp.enabled` is true, `doctor` probes the Copilot app
+//!   sense's loopback `GET /health` at the address `senses.ahp.listen` names (the one sense-ahp
+//!   was started with, `--listen`) and warns when nothing answers there, when the sense is not
+//!   connected to the daemon, when it reports a problem, or when it refused frames
+//!   (`failed_frames > 0`).
+//! - **Runtime self-healing scorecard.** Counts read from `state/ouro.db` through a read-only
+//!   SQLite connection: sense turns still incomplete, outbound sends with no receipt, and active
+//!   habits whose last runs all failed, beside the live senses' rejected webhooks and send
+//!   failures. A counter past its [`SelfHealingThresholds`] becomes a `Warning` an agent can
+//!   repair. The scorecard's JSON holds numbers only: no message text, error text or payload.
 
+use crate::Daemon;
+use crate::sense_bridge::{default_sense_socket_path, sense_token_path};
+use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
 use ouro_core::redact::SecretRedactor;
-use ouro_mind::diagnostics::codes;
 use ouro_mind::{Bundle, Diagnostic, RepairActor, SenseConfig, Severity};
 use ouro_sense_host::host::Host;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io::Read as _;
+use std::path::Path;
 use std::time::Duration;
+
+/// The diagnostic codes these checks raise. The iMessage codes belong to `ouro_mind` and are
+/// re-exported so every code `doctor` adds from here is named in one place.
+pub mod codes {
+    pub use ouro_mind::diagnostics::codes::{IMESSAGE_SEND_FAILING, IMESSAGE_WEBHOOK_REJECTED};
+
+    /// Nothing answered sense-ahp's `/health` at the address `senses.ahp` names.
+    pub const AHP_SENSE_UNREACHABLE: &str = "ahp_sense_unreachable";
+    /// sense-ahp answered, but its link to the daemon is down.
+    pub const AHP_SENSE_DISCONNECTED: &str = "ahp_sense_disconnected";
+    /// sense-ahp answered not ok for another reason: it is shutting down, or its state file does
+    /// not save.
+    pub const AHP_SENSE_UNHEALTHY: &str = "ahp_sense_unhealthy";
+    /// sense-ahp refused frames it could not parse or route.
+    pub const AHP_FRAMES_FAILING: &str = "ahp_frames_failing";
+    /// `senses.ahp` is enabled but names no fixed loopback address, so `/health` cannot be found.
+    pub const AHP_HEALTH_UNCONFIGURED: &str = "ahp_health_unconfigured";
+    /// Sense turns stayed incomplete past the stuck-turn threshold.
+    pub const TURN_STUCK: &str = "turn_stuck";
+    /// Outbound sends stayed without a receipt past the stuck-send threshold.
+    pub const OUTBOUND_SEND_UNRESOLVED: &str = "outbound_send_unresolved";
+    /// Active habits failed their last runs, as many in a row as the streak threshold or more.
+    pub const HABIT_FAILING_REPEATEDLY: &str = "habit_failing_repeatedly";
+    /// `state/ouro.db` exists but could not be read.
+    pub const RUNTIME_STATE_UNREADABLE: &str = "runtime_state_unreadable";
+}
 
 pub const DEFAULT_IMESSAGE_HEALTH_URL: &str = "http://127.0.0.1:18790/health";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// The Copilot app sense's id: its key under `senses` and the id it registers with the host.
+pub const AHP_SENSE_ID: &str = "ahp";
+/// The `schema` of [`SelfHealingScorecard::to_json`].
+pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
 
 const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 256;
+/// Habits the repeated-failure warning names one by one before it counts the rest.
+const MAX_NAMED_HABITS: usize = 5;
+/// Habit receipt outcomes that count as a failed run. Any other outcome ends a failure streak.
+const FAILED_RUN_OUTCOMES: [&str; 6] = [
+    "failed",
+    "timed_out",
+    "loop_broken",
+    "budget_exceeded",
+    "abandoned",
+    "undelivered",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IMessageWebhookRejection {
@@ -102,12 +157,24 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 
+/// The `host:port` part of a URL [`is_loopback_http_url`] accepted.
+fn url_authority(url: &str) -> &str {
+    let rest = url.get(7..).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
 fn normalize_health_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let with_scheme = if trimmed.contains("://") {
+    let with_scheme = if let Some(rest) = trimmed
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("ws://"))
+        .and_then(|_| trimmed.get(5..))
+    {
+        format!("http://{rest}")
+    } else if trimmed.contains("://") {
         trimmed.to_string()
     } else if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
         format!("http://127.0.0.1:{port}")
@@ -118,6 +185,11 @@ fn normalize_health_url(raw: &str) -> Option<String> {
     };
 
     if !is_loopback_http_url(&with_scheme) {
+        return None;
+    }
+    // Port 0 asks the sense to pick a free port, so it names no address anything could probe.
+    let port = url_authority(&with_scheme).rsplit_once(':').map(|(_, p)| p);
+    if port.is_some_and(|p| p.parse::<u16>() == Ok(0)) {
         return None;
     }
 
@@ -139,23 +211,31 @@ fn port_from_value(v: &Value) -> Option<u16> {
         .filter(|&p| p > 0)
 }
 
-fn url_from_sense_settings(sc: &SenseConfig) -> Option<String> {
-    for key in ["health_url", "healthUrl"] {
+/// The `/health` URL a sense's settings name, from the first of `health_url`, the `listen`
+/// address, or `port` that is set. `None` when they name none; `Some(None)` when the one they
+/// name is not a fixed loopback address.
+fn configured_health_url(sc: &SenseConfig) -> Option<Option<String>> {
+    for key in [
+        "health_url",
+        "healthUrl",
+        "listen",
+        "listen_addr",
+        "listenAddr",
+    ] {
         if let Some(raw) = sc.settings.get(key).and_then(Value::as_str) {
-            return normalize_health_url(raw);
-        }
-    }
-    for key in ["listen", "listen_addr", "listenAddr"] {
-        if let Some(raw) = sc.settings.get(key).and_then(Value::as_str) {
-            return normalize_health_url(raw);
+            return Some(normalize_health_url(raw));
         }
     }
     for key in ["port", "webhook_port", "webhookPort"] {
         if let Some(val) = sc.settings.get(key) {
-            return port_from_value(val).map(|p| format!("http://127.0.0.1:{p}/health"));
+            return Some(port_from_value(val).map(|p| format!("http://127.0.0.1:{p}/health")));
         }
     }
-    Some(DEFAULT_IMESSAGE_HEALTH_URL.to_string())
+    None
+}
+
+fn url_from_sense_settings(sc: &SenseConfig) -> Option<String> {
+    configured_health_url(sc).unwrap_or_else(|| Some(DEFAULT_IMESSAGE_HEALTH_URL.to_string()))
 }
 
 /// Resolves the loopback `sense-imessage` `/health` URL to probe, or `None` when the bundle
@@ -190,15 +270,12 @@ pub fn resolve_imessage_health_url(bundle: &Bundle, sense_host: Option<&Host>) -
     None
 }
 
-/// Probes a loopback `sense-imessage` `GET /health` endpoint non-destructively.
-///
-/// Parses both `200 OK` and `503 Service Unavailable` JSON bodies (since `sense-imessage` returns
-/// `503` with the `SendHealthSnapshot` JSON payload once consecutive outbound send failures reach
-/// its unhealthy threshold). Returns `None` if the URL is non-loopback, unreachable, timed out, or
-/// does not return a `sense-imessage` health object.
-pub fn probe_imessage_health(url: &str, timeout: Duration) -> Option<IMessageHealthSnapshot> {
+/// GETs a loopback `/health` URL within `timeout` and returns its JSON body whatever the status,
+/// since senses answer `503` with the same report when they are unhealthy. `Err` says in a few
+/// words why no JSON came back.
+fn fetch_loopback_health_json(url: &str, timeout: Duration) -> Result<Value, String> {
     if !is_loopback_http_url(url) {
-        return None;
+        return Err("not a loopback http:// address".into());
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(timeout)
@@ -206,10 +283,17 @@ pub fn probe_imessage_health(url: &str, timeout: Duration) -> Option<IMessageHea
         .timeout(timeout)
         .redirects(0)
         .build();
+    let no_answer = || format!("no complete answer within {} ms", timeout.as_millis());
     let resp = match agent.get(url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(_)) => return None,
+        Err(ureq::Error::Transport(t)) => {
+            return Err(match t.kind() {
+                ureq::ErrorKind::ConnectionFailed => "could not connect".into(),
+                ureq::ErrorKind::Io => no_answer(),
+                other => format!("the request failed: {other}"),
+            });
+        }
     };
 
     let mut body = Vec::new();
@@ -220,13 +304,22 @@ pub fn probe_imessage_health(url: &str, timeout: Duration) -> Option<IMessageHea
         .read_to_end(&mut body)
         .is_err()
     {
-        return None;
+        return Err(no_answer());
     }
     if body.len() > MAX_HEALTH_BODY_BYTES {
-        return None;
+        return Err("the answer was too large to be a health report".into());
     }
+    serde_json::from_slice(&body).map_err(|_| "the answer was not JSON".into())
+}
 
-    let raw_val: Value = serde_json::from_slice(&body).ok()?;
+/// Probes a loopback `sense-imessage` `GET /health` endpoint non-destructively.
+///
+/// Parses both `200 OK` and `503 Service Unavailable` JSON bodies (since `sense-imessage` returns
+/// `503` with the `SendHealthSnapshot` JSON payload once consecutive outbound send failures reach
+/// its unhealthy threshold). Returns `None` if the URL is non-loopback, unreachable, timed out, or
+/// does not return a `sense-imessage` health object.
+pub fn probe_imessage_health(url: &str, timeout: Duration) -> Option<IMessageHealthSnapshot> {
+    let raw_val = fetch_loopback_health_json(url, timeout).ok()?;
     let obj = raw_val.as_object()?;
     if !obj.get("ok").is_some_and(Value::is_boolean) {
         return None;
@@ -333,6 +426,1016 @@ fn diagnostics_from_imessage_health(snap: &IMessageHealthSnapshot) -> Vec<Diagno
         ));
     }
     diagnostics
+}
+
+// ---- sense-ahp /health ------------------------------------------------------------------------
+
+/// sense-ahp's `GET /health` report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AhpHealthSnapshot {
+    pub ok: bool,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub clients: u64,
+    pub host_connected: bool,
+    #[serde(default)]
+    pub active_sessions: u64,
+    #[serde(default)]
+    pub last_turn_ms: Option<u64>,
+    pub failed_frames: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// What probing sense-ahp's `/health` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AhpProbe {
+    /// `senses.ahp` names no fixed loopback address, so there was nothing to probe.
+    Unconfigured,
+    /// Nothing answered at `url` with sense-ahp's report; `reason` says what happened.
+    Unreachable { url: String, reason: String },
+    /// sense-ahp answered at `url`.
+    Reachable {
+        url: String,
+        snapshot: AhpHealthSnapshot,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AhpHealthReport {
+    pub probe: AhpProbe,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl AhpHealthReport {
+    /// Whether `senses.ahp` named an address to probe.
+    pub fn probed(&self) -> bool {
+        !matches!(self.probe, AhpProbe::Unconfigured)
+    }
+
+    /// Whether the probe found nothing at `Warning` or worse.
+    pub fn healthy(&self) -> bool {
+        !self.diagnostics.iter().any(is_finding)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match &self.probe {
+            AhpProbe::Unconfigured => json!({"probed": false}),
+            AhpProbe::Unreachable { url, reason } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": false,
+                "reason": reason,
+            }),
+            AhpProbe::Reachable { url, snapshot: s } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": true,
+                "ok": s.ok,
+                "connected": s.connected,
+                "clients": s.clients,
+                "host_connected": s.host_connected,
+                "active_sessions": s.active_sessions,
+                "last_turn_ms": s.last_turn_ms,
+                "failed_frames": s.failed_frames,
+                "paused": s.paused,
+                "problem": s.problem,
+            }),
+        }
+    }
+}
+
+/// The loopback `/health` URL `senses.ahp` names: its `health_url`, the `listen` address
+/// sense-ahp was started with (`ws://127.0.0.1:<port>` or `127.0.0.1:<port>`), or its `port`.
+/// `None` when it names none, or none that is a fixed loopback address. sense-ahp picks a free
+/// port unless started with `--listen`, so there is no default to fall back on.
+pub fn resolve_ahp_health_url(bundle: &Bundle) -> Option<String> {
+    bundle
+        .agent
+        .senses
+        .get(AHP_SENSE_ID)
+        .and_then(configured_health_url)
+        .flatten()
+}
+
+/// Probes sense-ahp's loopback `GET /health`, which answers `200` when ok and `503` with the
+/// same report when not. `Err` says why there is no report: nothing listening, no answer in
+/// time, or an answer that is not sense-ahp's.
+pub fn probe_ahp_health(url: &str, timeout: Duration) -> Result<AhpHealthSnapshot, String> {
+    let raw = fetch_loopback_health_json(url, timeout)?;
+    let not_ahp = || "something answered, but not with sense-ahp's health report".to_string();
+    let shaped = raw.get("ok").is_some_and(Value::is_boolean)
+        && raw.get("host_connected").is_some_and(Value::is_boolean)
+        && raw.get("failed_frames").is_some_and(Value::is_u64);
+    if !shaped {
+        return Err(not_ahp());
+    }
+    serde_json::from_value(raw).map_err(|_| not_ahp())
+}
+
+/// Checks sense-ahp's `/health` when `senses.ahp.enabled` is true; `None` otherwise.
+pub fn check_bundle_ahp_health(
+    bundle: &Bundle,
+    redactor: &SecretRedactor,
+) -> Option<AhpHealthReport> {
+    bundle
+        .agent
+        .senses
+        .get(AHP_SENSE_ID)
+        .filter(|sc| sc.enabled)?;
+    let probe = match resolve_ahp_health_url(bundle) {
+        None => AhpProbe::Unconfigured,
+        Some(url) => match probe_ahp_health(&url, DEFAULT_PROBE_TIMEOUT) {
+            Ok(snapshot) => AhpProbe::Reachable { url, snapshot },
+            Err(reason) => AhpProbe::Unreachable { url, reason },
+        },
+    };
+    Some(build_ahp_report(bundle.root(), probe, redactor))
+}
+
+/// Redacts the probe's `problem` text and turns the probe into diagnostics whose repairs name
+/// this bundle's sense socket, token and state file.
+pub fn build_ahp_report(
+    bundle_root: &Path,
+    probe: AhpProbe,
+    redactor: &SecretRedactor,
+) -> AhpHealthReport {
+    let probe = match probe {
+        AhpProbe::Reachable { url, mut snapshot } => {
+            snapshot.problem = snapshot
+                .problem
+                .as_deref()
+                .map(|p| sanitize_diagnostic(p, redactor, "no reason given"));
+            AhpProbe::Reachable { url, snapshot }
+        }
+        other => other,
+    };
+    let diagnostics = ahp_diagnostics(bundle_root, &probe);
+    AhpHealthReport { probe, diagnostics }
+}
+
+fn ahp_diagnostics(bundle_root: &Path, probe: &AhpProbe) -> Vec<Diagnostic> {
+    let root = bundle_root.display();
+    let socket = default_sense_socket_path(bundle_root);
+    let token = sense_token_path(bundle_root, AHP_SENSE_ID).map_or_else(
+        |_| "<bundle>/state/sense-tokens/ahp.token".to_string(),
+        |p| p.display().to_string(),
+    );
+    let state_file = bundle_root
+        .join("state")
+        .join("senses")
+        .join(AHP_SENSE_ID)
+        .join("state.json");
+    let start = |url: &str| {
+        format!(
+            "`sense-ahp --sense-socket {} --token-file {token} --listen {} --state-file {}`",
+            socket.display(),
+            url_authority(url),
+            state_file.display()
+        )
+    };
+    let mut out = Vec::new();
+    match probe {
+        AhpProbe::Unconfigured => out.push(Diagnostic::new(
+            Severity::Info,
+            codes::AHP_HEALTH_UNCONFIGURED,
+            "`senses.ahp` is enabled but names no fixed loopback address, so doctor cannot find sense-ahp's /health (without `--listen`, sense-ahp picks a free port)",
+            RepairActor::AgentRunnable,
+            "start sense-ahp with `--listen 127.0.0.1:<port>` and set `senses.ahp.listen` in agent.json to the same address",
+        )),
+        AhpProbe::Unreachable { url, reason } => out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::AHP_SENSE_UNREACHABLE,
+            format!(
+                "sense-ahp did not answer at {url}: {reason}, so the Copilot app cannot reach the agent"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "start the daemon (`ouro-v2 up --bundle {root}`), then sense-ahp: {}; if sense-ahp runs on another port, set `senses.ahp.listen` to the address it printed",
+                start(url)
+            ),
+        )),
+        AhpProbe::Reachable { url, snapshot } => {
+            if !snapshot.host_connected {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::AHP_SENSE_DISCONNECTED,
+                    format!(
+                        "sense-ahp at {url} is running but not connected to the daemon, so prompts from the Copilot app cannot reach the agent"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "start the daemon (`ouro-v2 up --bundle {root}`) and run doctor again; if sense-ahp is still not connected, restart it: {}",
+                        start(url)
+                    ),
+                ));
+            } else if !snapshot.ok {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::AHP_SENSE_UNHEALTHY,
+                    format!(
+                        "sense-ahp at {url} reports a problem: {}",
+                        snapshot.problem.as_deref().unwrap_or("no reason given")
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "restart sense-ahp: {}; if the problem names its state file, make sure that file's folder exists and is writable",
+                        start(url)
+                    ),
+                ));
+            }
+            if snapshot.failed_frames > 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::AHP_FRAMES_FAILING,
+                    format!(
+                        "sense-ahp at {url} refused {} message(s) from the Copilot app that it could not parse or route",
+                        snapshot.failed_frames
+                    ),
+                    RepairActor::AgentRunnable,
+                    "check that the Copilot app is up to date (sense-ahp speaks AHP 1.0) and reconnect it; the count resets only when sense-ahp restarts, so a count that keeps rising points at the client",
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ---- runtime self-healing counters -------------------------------------------------------------
+
+/// When the runtime counters become `Warning`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfHealingThresholds {
+    /// A sense turn still incomplete this long after it arrived counts as stuck.
+    pub stuck_turn_after_ms: u64,
+    /// An outbound send attempted this long ago with no receipt counts as stuck.
+    pub stuck_send_after_ms: u64,
+    /// An active habit whose last this-many runs all failed is failing repeatedly.
+    pub habit_failure_streak: u32,
+}
+
+impl Default for SelfHealingThresholds {
+    fn default() -> Self {
+        Self {
+            stuck_turn_after_ms: 15 * 60 * 1_000,
+            stuck_send_after_ms: 5 * 60 * 1_000,
+            habit_failure_streak: 3,
+        }
+    }
+}
+
+/// Whether `state/ouro.db` could be read for the runtime counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StateDb {
+    /// No database yet: nothing has run, so every counter is zero.
+    #[default]
+    Absent,
+    Present,
+    /// The file exists but could not be read.
+    Unreadable,
+}
+
+impl StateDb {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StateDb::Absent => "absent",
+            StateDb::Present => "present",
+            StateDb::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Turns in `turn_attempts` that have not completed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnCounters {
+    /// Turns not yet settled (`pending` or `running`), from any transport.
+    pub incomplete: u64,
+    /// Of those, turns that came from a sense: the ones a sense's reconnect replays.
+    pub from_senses: u64,
+    /// Sense turns incomplete for longer than the stuck threshold.
+    pub stuck: u64,
+    /// Turns given up on at the attempt bound.
+    pub abandoned: u64,
+    /// When the oldest incomplete turn arrived, in milliseconds since 1970 (UTC).
+    pub oldest_received_ms: Option<u64>,
+    /// When the oldest incomplete sense turn arrived.
+    pub oldest_sense_received_ms: Option<u64>,
+}
+
+/// Outbound sends in `side_effect_journal` that have no receipt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendCounters {
+    /// Sends journaled `attempted` that never got a receipt.
+    pub unresolved: u64,
+    /// Of those, sends attempted longer ago than the stuck threshold.
+    pub stuck: u64,
+    /// When the oldest unresolved send was attempted.
+    pub oldest_attempted_ms: Option<u64>,
+    /// Sends recovery parked as `unknown`: nobody can tell whether they arrived.
+    pub unconfirmed: u64,
+}
+
+/// An active habit whose latest runs all failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HabitStreak {
+    pub habit: String,
+    pub consecutive_failures: u64,
+    pub last_failure_ms: u64,
+    /// The latest run's outcome, one of the failed-run outcomes.
+    pub last_outcome: &'static str,
+}
+
+/// What `state/ouro.db` says about work that did not finish.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeCounters {
+    pub state_db: StateDb,
+    pub turns: TurnCounters,
+    pub sends: SendCounters,
+    /// Active habits at or past the failure-streak threshold, longest streak first.
+    pub failing_habits: Vec<HabitStreak>,
+    /// Why the database could not be read, when `state_db` is `Unreadable`.
+    pub error: Option<String>,
+}
+
+/// Reads the runtime counters from `db_path` through a read-only connection. A missing database
+/// reads as all zeros; a table this engine has not created yet counts as empty.
+pub fn read_runtime_counters(
+    db_path: &Path,
+    now_ms: u64,
+    thresholds: &SelfHealingThresholds,
+) -> RuntimeCounters {
+    if !db_path.is_file() {
+        return RuntimeCounters::default();
+    }
+    read_counters(db_path, now_ms, thresholds).unwrap_or_else(|e| RuntimeCounters {
+        state_db: StateDb::Unreadable,
+        error: Some(e.to_string()),
+        ..RuntimeCounters::default()
+    })
+}
+
+fn read_counters(
+    db: &Path,
+    now_ms: u64,
+    thresholds: &SelfHealingThresholds,
+) -> ouro_arc::Result<RuntimeCounters> {
+    let tables = run_query(
+        db,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('turn_attempts', 'inbound_journal', 'side_effect_journal', 'habits', 'habit_receipts')",
+    )?;
+    let has = |table: &str| {
+        tables
+            .iter()
+            .any(|row| row.get("name").and_then(Value::as_str) == Some(table))
+    };
+    let mut out = RuntimeCounters {
+        state_db: StateDb::Present,
+        ..RuntimeCounters::default()
+    };
+
+    if has("turn_attempts") && has("inbound_journal") {
+        let cutoff = now_ms.saturating_sub(thresholds.stuck_turn_after_ms);
+        if let Some(row) = run_query(db, &turn_counts_sql(cutoff))?.first() {
+            out.turns = TurnCounters {
+                incomplete: count(row, "incomplete"),
+                from_senses: count(row, "from_senses"),
+                stuck: count(row, "stuck"),
+                abandoned: count(row, "abandoned"),
+                oldest_received_ms: millis(row, "oldest_ms"),
+                oldest_sense_received_ms: millis(row, "oldest_sense_ms"),
+            };
+        }
+    }
+
+    if has("side_effect_journal") {
+        let cutoff = now_ms.saturating_sub(thresholds.stuck_send_after_ms);
+        if let Some(row) = run_query(db, &send_counts_sql(cutoff))?.first() {
+            out.sends = SendCounters {
+                unresolved: count(row, "unresolved"),
+                stuck: count(row, "stuck"),
+                oldest_attempted_ms: millis(row, "oldest_ms"),
+                unconfirmed: count(row, "unconfirmed"),
+            };
+        }
+    }
+
+    if has("habits") && has("habit_receipts") {
+        out.failing_habits = run_query(db, &habit_streaks_sql(thresholds.habit_failure_streak))?
+            .iter()
+            .filter_map(|row| {
+                let habit = row.get("habit").and_then(Value::as_str)?.to_string();
+                let outcome = row
+                    .get("last_outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some(HabitStreak {
+                    habit,
+                    consecutive_failures: count(row, "streak"),
+                    last_failure_ms: millis(row, "last_failure_ms").unwrap_or(0),
+                    last_outcome: FAILED_RUN_OUTCOMES
+                        .iter()
+                        .copied()
+                        .find(|o| *o == outcome)
+                        .unwrap_or("failed"),
+                })
+            })
+            .collect();
+    }
+    Ok(out)
+}
+
+fn run_query(db: &Path, sql: &str) -> ouro_arc::Result<Vec<Value>> {
+    let opts = QueryOptions {
+        max_rows: 200,
+        max_bytes: 128 * 1024,
+    };
+    query_readonly_sql(db, sql, opts).map(|result| result.rows)
+}
+
+fn count(row: &Value, key: &str) -> u64 {
+    millis(row, key).unwrap_or(0)
+}
+
+fn millis(row: &Value, key: &str) -> Option<u64> {
+    row.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
+}
+
+/// Counts of turns that have not completed. A turn's age runs from when it arrived; only turns
+/// that came from a sense (their payload names a `sense_id`) can be stuck, because those are the
+/// ones a sense's reconnect replays.
+fn turn_counts_sql(stuck_cutoff_ms: u64) -> String {
+    format!(
+        "WITH unsettled AS ( \
+           SELECT t.status AS status, \
+                  COALESCE(i.received_at_ms, t.last_started_ms) AS since_ms, \
+                  json_extract(i.payload, '$.sense_id') IS NOT NULL AS from_sense \
+           FROM turn_attempts t \
+           LEFT JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+           WHERE t.status IN ('pending', 'running', 'abandoned') \
+         ) \
+         SELECT \
+           COALESCE(SUM(CASE WHEN status <> 'abandoned' THEN 1 ELSE 0 END), 0) AS incomplete, \
+           COALESCE(SUM(CASE WHEN status = 'abandoned' THEN 1 ELSE 0 END), 0) AS abandoned, \
+           MIN(CASE WHEN status <> 'abandoned' THEN since_ms END) AS oldest_ms, \
+           COALESCE(SUM(CASE WHEN status <> 'abandoned' AND from_sense THEN 1 ELSE 0 END), 0) \
+             AS from_senses, \
+           COALESCE(SUM(CASE WHEN status <> 'abandoned' AND from_sense \
+             AND since_ms <= {stuck_cutoff_ms} THEN 1 ELSE 0 END), 0) AS stuck, \
+           MIN(CASE WHEN status <> 'abandoned' AND from_sense THEN since_ms END) \
+             AS oldest_sense_ms \
+         FROM unsettled"
+    )
+}
+
+/// Counts of outbound sends with no receipt: `attempted` ones, and `unknown` ones recovery parked.
+fn send_counts_sql(stuck_cutoff_ms: u64) -> String {
+    format!(
+        "SELECT \
+           COALESCE(SUM(CASE WHEN status = 'attempted' AND receipt IS NULL THEN 1 ELSE 0 END), 0) \
+             AS unresolved, \
+           COALESCE(SUM(CASE WHEN status = 'attempted' AND receipt IS NULL \
+             AND attempted_at_ms <= {stuck_cutoff_ms} THEN 1 ELSE 0 END), 0) AS stuck, \
+           MIN(CASE WHEN status = 'attempted' AND receipt IS NULL THEN attempted_at_ms END) \
+             AS oldest_ms, \
+           COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0) AS unconfirmed \
+         FROM side_effect_journal WHERE status IN ('attempted', 'unknown')"
+    )
+}
+
+/// Active habits (status `active`, or none, as the scheduler reads it) whose runs since their
+/// last run that did not fail number at least `threshold`. Reminder receipts
+/// (`kind = 'scheduled_task'`) are not habits and are left out.
+fn habit_streaks_sql(threshold: u32) -> String {
+    let failed = FAILED_RUN_OUTCOMES
+        .iter()
+        .map(|o| format!("'{o}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "WITH active AS ( \
+           SELECT id FROM habits \
+           WHERE lower(trim(COALESCE(json_extract(body, '$.status'), \
+             json_extract(body, '$.frontmatter.status'), ''))) IN ('', 'active') \
+         ), runs AS ( \
+           SELECT json_extract(body, '$.habit_id') AS habit, \
+                  json_extract(body, '$.ran_at_ms') AS ran_at_ms, \
+                  lower(COALESCE(json_extract(body, '$.outcome'), '')) AS outcome \
+           FROM habit_receipts \
+           WHERE COALESCE(json_extract(body, '$.kind'), 'habit') = 'habit' \
+             AND json_extract(body, '$.habit_id') IN (SELECT id FROM active) \
+         ), last_ok AS ( \
+           SELECT habit, MAX(ran_at_ms) AS ok_ms FROM runs \
+           WHERE outcome NOT IN ({failed}) GROUP BY habit \
+         ), streaks AS ( \
+           SELECT r.habit AS habit, COUNT(*) AS streak, MAX(r.ran_at_ms) AS last_failure_ms \
+           FROM runs r LEFT JOIN last_ok o ON o.habit = r.habit \
+           WHERE r.outcome IN ({failed}) AND (o.ok_ms IS NULL OR r.ran_at_ms > o.ok_ms) \
+           GROUP BY r.habit \
+         ) \
+         SELECT s.habit AS habit, s.streak AS streak, s.last_failure_ms AS last_failure_ms, \
+           (SELECT r.outcome FROM runs r WHERE r.habit = s.habit \
+            ORDER BY r.ran_at_ms DESC LIMIT 1) AS last_outcome \
+         FROM streaks s WHERE s.streak >= {threshold} \
+         ORDER BY s.streak DESC, s.habit ASC"
+    )
+}
+
+/// A duration in its largest whole unit: `45 s`, `12 min`, `3 h`, `2 d`.
+fn age_text(ms: u64) -> String {
+    let secs = ms / 1_000;
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7_199 => format!("{} min", secs / 60),
+        7_200..=172_799 => format!("{} h", secs / 3_600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
+/// The runtime counters' `Warning`s, one per counter past its threshold. Repairs name this
+/// bundle's commands.
+pub fn runtime_diagnostics(
+    counters: &RuntimeCounters,
+    bundle_root: &Path,
+    now_ms: u64,
+    thresholds: &SelfHealingThresholds,
+    redactor: &SecretRedactor,
+) -> Vec<Diagnostic> {
+    let root = bundle_root.display();
+    let mut out = Vec::new();
+    if counters.state_db == StateDb::Unreadable {
+        let detail = sanitize_diagnostic(
+            counters.error.as_deref().unwrap_or(""),
+            redactor,
+            "no reason given",
+        );
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::RUNTIME_STATE_UNREADABLE,
+            format!("could not read state/ouro.db for the runtime counters: {detail}"),
+            RepairActor::AgentRunnable,
+            format!(
+                "check whether another process holds state/ouro.db, the disk is full, or the file is damaged; `ouro-v2 status --bundle {root}` reports the store's own error"
+            ),
+        ));
+        return out;
+    }
+
+    let restart = format!("`ouro-v2 down --bundle {root}`, then `ouro-v2 up --bundle {root}`");
+    let oldest = |since: Option<u64>| {
+        since
+            .map(|ms| format!(" (the oldest for {})", age_text(now_ms.saturating_sub(ms))))
+            .unwrap_or_default()
+    };
+    let turns = &counters.turns;
+    if turns.stuck > 0 {
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::TURN_STUCK,
+            format!(
+                "{} turn(s) from senses have been incomplete for more than {}{}",
+                turns.stuck,
+                age_text(thresholds.stuck_turn_after_ms),
+                oldest(turns.oldest_sense_received_ms)
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "restart the daemon ({restart}); each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
+            ),
+        ));
+    }
+    let sends = &counters.sends;
+    if sends.stuck > 0 {
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::OUTBOUND_SEND_UNRESOLVED,
+            format!(
+                "{} outbound send(s) were attempted more than {} ago and never got a receipt{}",
+                sends.stuck,
+                age_text(thresholds.stuck_send_after_ms),
+                oldest(sends.oldest_attempted_ms)
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "restart the daemon ({restart}) so each sense reconnects; on reconnect the host resends the sends that are safe to repeat and marks the rest unconfirmed instead of risking a duplicate"
+            ),
+        ));
+    }
+    let habits = &counters.failing_habits;
+    if !habits.is_empty() {
+        let named: Vec<String> = habits
+            .iter()
+            .take(MAX_NAMED_HABITS)
+            .map(|h| {
+                format!(
+                    "`{}` ({} in a row, latest {} {} ago)",
+                    sanitize_diagnostic(&h.habit, redactor, "habit"),
+                    h.consecutive_failures,
+                    h.last_outcome,
+                    age_text(now_ms.saturating_sub(h.last_failure_ms))
+                )
+            })
+            .collect();
+        let more = habits.len().saturating_sub(MAX_NAMED_HABITS);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::HABIT_FAILING_REPEATEDLY,
+            format!(
+                "{} active habit(s) failed their last {} or more runs: {}{tail}",
+                habits.len(),
+                thresholds.habit_failure_streak,
+                named.join(", ")
+            ),
+            RepairActor::AgentRunnable,
+            "read the failed runs with `list_scheduled_tasks` (or `arc_query` on `habit_receipts`), fix `habits/<id>.md` or the lane's provider, then check it with `run_habit_now`; set `status: paused` in the habit's frontmatter to stop it until it is fixed",
+        ));
+    }
+    out
+}
+
+// ---- the scorecard -----------------------------------------------------------------------------
+
+/// What a live sense check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenseCheck<T> {
+    /// The sense is not enabled, so it was not checked.
+    Off,
+    /// The sense is enabled, but nothing names an address to check.
+    NotProbed,
+    /// Nothing answered at its address.
+    Unreachable,
+    /// It answered with these counts.
+    Live(T),
+}
+
+impl<T> SenseCheck<T> {
+    fn to_json(&self, live: impl Fn(&T) -> Value) -> Value {
+        match self {
+            SenseCheck::Off => Value::Null,
+            SenseCheck::NotProbed => json!({"probed": false}),
+            SenseCheck::Unreachable => json!({"probed": true, "reachable": false}),
+            SenseCheck::Live(counts) => {
+                let mut out = Map::new();
+                out.insert("probed".into(), json!(true));
+                out.insert("reachable".into(), json!(true));
+                if let Value::Object(extra) = live(counts) {
+                    out.extend(extra);
+                }
+                Value::Object(out)
+            }
+        }
+    }
+
+    fn live(&self) -> Option<&T> {
+        match self {
+            SenseCheck::Live(counts) => Some(counts),
+            _ => None,
+        }
+    }
+}
+
+/// The counts sense-imessage's `/health` reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IMessageLive {
+    pub ok: bool,
+    pub rejected_webhooks: u64,
+    pub consecutive_send_failures: u32,
+}
+
+impl IMessageLive {
+    pub fn of(snapshot: &IMessageHealthSnapshot) -> Self {
+        Self {
+            ok: snapshot.ok,
+            rejected_webhooks: snapshot.rejected_webhooks,
+            consecutive_send_failures: snapshot.consecutive_send_failures,
+        }
+    }
+}
+
+/// The counts sense-ahp's `/health` reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AhpLive {
+    pub ok: bool,
+    pub host_connected: bool,
+    pub clients: u64,
+    pub active_sessions: u64,
+    pub failed_frames: u64,
+}
+
+impl SenseCheck<AhpLive> {
+    /// The check a sense-ahp report amounts to: `Off` when there is no report.
+    pub fn of_ahp(report: Option<&AhpHealthReport>) -> Self {
+        match report.map(|r| &r.probe) {
+            None => SenseCheck::Off,
+            Some(AhpProbe::Unconfigured) => SenseCheck::NotProbed,
+            Some(AhpProbe::Unreachable { .. }) => SenseCheck::Unreachable,
+            Some(AhpProbe::Reachable { snapshot: s, .. }) => SenseCheck::Live(AhpLive {
+                ok: s.ok,
+                host_connected: s.host_connected,
+                clients: s.clients,
+                active_sessions: s.active_sessions,
+                failed_frames: s.failed_frames,
+            }),
+        }
+    }
+}
+
+/// A diagnostic code at `Warning` or worse, and who repairs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breach {
+    pub code: String,
+    pub actor: RepairActor,
+}
+
+/// The runtime self-healing counters and the live senses' counts, with the codes of every
+/// counter past its threshold. Its JSON holds numbers only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfHealingScorecard {
+    pub checked_at_ms: u64,
+    pub thresholds: SelfHealingThresholds,
+    pub runtime: RuntimeCounters,
+    pub imessage: SenseCheck<IMessageLive>,
+    pub ahp: SenseCheck<AhpLive>,
+    /// One entry per code at `Warning` or worse among the diagnostics, in the order raised.
+    pub breaches: Vec<Breach>,
+}
+
+impl SelfHealingScorecard {
+    /// Builds the scorecard; `diagnostics` are the runtime and live-sense diagnostics behind it,
+    /// so a counter breaches exactly when its check raised a `Warning`.
+    pub fn new(
+        checked_at_ms: u64,
+        thresholds: SelfHealingThresholds,
+        runtime: RuntimeCounters,
+        imessage: SenseCheck<IMessageLive>,
+        ahp: SenseCheck<AhpLive>,
+        diagnostics: &[Diagnostic],
+    ) -> Self {
+        let mut breaches: Vec<Breach> = Vec::new();
+        for d in diagnostics.iter().filter(|d| is_finding(d)) {
+            if !breaches.iter().any(|b| b.code == d.code) {
+                breaches.push(Breach {
+                    code: d.code.clone(),
+                    actor: d.actor,
+                });
+            }
+        }
+        Self {
+            checked_at_ms,
+            thresholds,
+            runtime,
+            imessage,
+            ahp,
+            breaches,
+        }
+    }
+
+    /// No counter is past its threshold.
+    pub fn healthy(&self) -> bool {
+        self.breaches.is_empty()
+    }
+
+    /// `ok`, or a short phrase per breach: what `ouro-v2 status` prints.
+    pub fn summary(&self) -> String {
+        if self.healthy() {
+            return "ok".into();
+        }
+        self.breaches
+            .iter()
+            .map(|b| self.breach_phrase(&b.code))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn breach_phrase(&self, code: &str) -> String {
+        let imessage = self.imessage.live();
+        let ahp = self.ahp.live();
+        match code {
+            codes::TURN_STUCK => format!("{} stuck sense turn(s)", self.runtime.turns.stuck),
+            codes::OUTBOUND_SEND_UNRESOLVED => {
+                format!("{} send(s) without a receipt", self.runtime.sends.stuck)
+            }
+            codes::HABIT_FAILING_REPEATEDLY => format!(
+                "{} habit(s) failing repeatedly",
+                self.runtime.failing_habits.len()
+            ),
+            codes::RUNTIME_STATE_UNREADABLE => "state/ouro.db unreadable".into(),
+            codes::IMESSAGE_WEBHOOK_REJECTED => format!(
+                "{} rejected iMessage webhook(s)",
+                imessage.map_or(0, |c| c.rejected_webhooks)
+            ),
+            codes::IMESSAGE_SEND_FAILING => format!(
+                "{} failed iMessage send(s) in a row",
+                imessage.map_or(0, |c| c.consecutive_send_failures)
+            ),
+            codes::AHP_SENSE_UNREACHABLE => "sense-ahp unreachable".into(),
+            codes::AHP_SENSE_DISCONNECTED => "sense-ahp not connected to the daemon".into(),
+            codes::AHP_SENSE_UNHEALTHY => "sense-ahp unhealthy".into(),
+            codes::AHP_FRAMES_FAILING => format!(
+                "{} refused sense-ahp frame(s)",
+                ahp.map_or(0, |c| c.failed_frames)
+            ),
+            other => other.replace('_', " "),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
+        let runtime = &self.runtime;
+        let imessage = self.imessage.live();
+        json!({
+            "schema": SELF_HEALING_SCHEMA,
+            "healthy": self.healthy(),
+            "checked_at_ms": self.checked_at_ms,
+            "state_db": runtime.state_db.as_str(),
+            "incomplete_turns": {
+                "count": runtime.turns.incomplete,
+                "from_senses": runtime.turns.from_senses,
+                "stuck": runtime.turns.stuck,
+                "abandoned": runtime.turns.abandoned,
+                "oldest_age_ms": age(runtime.turns.oldest_received_ms),
+                "stuck_after_ms": self.thresholds.stuck_turn_after_ms,
+            },
+            "unresolved_outbound_sends": {
+                "count": runtime.sends.unresolved,
+                "stuck": runtime.sends.stuck,
+                "unconfirmed": runtime.sends.unconfirmed,
+                "oldest_age_ms": age(runtime.sends.oldest_attempted_ms),
+                "stuck_after_ms": self.thresholds.stuck_send_after_ms,
+            },
+            "repeated_habit_failures": {
+                "count": runtime.failing_habits.len(),
+                "longest_streak": runtime
+                    .failing_habits
+                    .iter()
+                    .map(|h| h.consecutive_failures)
+                    .max()
+                    .unwrap_or(0),
+                "streak_threshold": self.thresholds.habit_failure_streak,
+            },
+            "rejected_webhooks": imessage.map(|c| c.rejected_webhooks),
+            "consecutive_send_failures": imessage.map(|c| c.consecutive_send_failures),
+            "senses": {
+                "imessage": self.imessage.to_json(|c| json!({"ok": c.ok})),
+                "ahp": self.ahp.to_json(|c| json!({
+                    "ok": c.ok,
+                    "host_connected": c.host_connected,
+                    "clients": c.clients,
+                    "active_sessions": c.active_sessions,
+                    "failed_frames": c.failed_frames,
+                })),
+            },
+            "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn is_finding(d: &Diagnostic) -> bool {
+    matches!(d.severity, Severity::Warning | Severity::Error)
+}
+
+// ---- doctor and status -------------------------------------------------------------------------
+
+/// One pass of the self-healing checks over a daemon's bundle.
+struct SelfHealingRun {
+    scorecard: SelfHealingScorecard,
+    ahp: Option<AhpHealthReport>,
+    runtime_diagnostics: Vec<Diagnostic>,
+}
+
+fn run_self_healing(
+    daemon: &Daemon,
+    imessage: SenseCheck<IMessageLive>,
+    imessage_diagnostics: Vec<Diagnostic>,
+) -> SelfHealingRun {
+    let bundle = daemon.bundle();
+    let redactor = daemon.redactor();
+    let now_ms = daemon.clock().now_ms();
+    let thresholds = SelfHealingThresholds::default();
+    let ahp = check_bundle_ahp_health(bundle, &redactor);
+    let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), now_ms, &thresholds);
+    let runtime_diagnostics =
+        runtime_diagnostics(&runtime, bundle.root(), now_ms, &thresholds, &redactor);
+    let mut diagnostics = imessage_diagnostics;
+    diagnostics.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+    diagnostics.extend(runtime_diagnostics.iter().cloned());
+    let scorecard = SelfHealingScorecard::new(
+        now_ms,
+        thresholds,
+        runtime,
+        imessage,
+        SenseCheck::of_ahp(ahp.as_ref()),
+        &diagnostics,
+    );
+    SelfHealingRun {
+        scorecard,
+        ahp,
+        runtime_diagnostics,
+    }
+}
+
+/// Adds the sense-ahp `/health` check and the runtime self-healing scorecard to a report from
+/// [`Daemon::doctor`], then recomputes its `ok` and `summary`. The iMessage counts are read back
+/// from the report's own `imessage_health`, so `sense-imessage` is probed once.
+pub fn extend_doctor(daemon: &Daemon, doctor: &mut Value) {
+    let reported = doctor
+        .get("imessage_health")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<IMessageHealthSnapshot>(v).ok());
+    let (imessage, imessage_diagnostics) = match reported {
+        Some(snapshot) => (
+            SenseCheck::Live(IMessageLive::of(&snapshot)),
+            diagnostics_from_imessage_health(&snapshot),
+        ),
+        None if resolve_imessage_health_url(daemon.bundle(), daemon.sense_host().as_ref())
+            .is_some() =>
+        {
+            (SenseCheck::Unreachable, Vec::new())
+        }
+        None => (SenseCheck::Off, Vec::new()),
+    };
+    let run = run_self_healing(daemon, imessage, imessage_diagnostics);
+    merge_into_doctor(doctor, &run);
+}
+
+/// The self-healing scorecard with the live senses probed now: what `ouro-v2 status` shows.
+pub fn self_healing_scorecard(daemon: &Daemon) -> SelfHealingScorecard {
+    let mut imessage_diagnostics = Vec::new();
+    let imessage = match resolve_imessage_health_url(daemon.bundle(), daemon.sense_host().as_ref())
+    {
+        None => SenseCheck::Off,
+        Some(url) => match probe_imessage_health(&url, DEFAULT_PROBE_TIMEOUT) {
+            None => SenseCheck::Unreachable,
+            Some(raw) => {
+                let report = build_report(url, raw, &daemon.redactor());
+                imessage_diagnostics = report.diagnostics;
+                SenseCheck::Live(IMessageLive::of(&report.snapshot))
+            }
+        },
+    };
+    run_self_healing(daemon, imessage, imessage_diagnostics).scorecard
+}
+
+fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
+    let Some(obj) = doctor.as_object_mut() else {
+        return;
+    };
+    let mut checks = Vec::new();
+    let mut diagnostics = Vec::new();
+    if let Some(report) = &run.ahp {
+        if report.probed() {
+            checks.push(json!({"check": "ahp_sense_health", "ok": report.healthy()}));
+        }
+        diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
+        obj.insert("ahp_health".into(), report.to_json());
+    }
+    checks.push(json!({
+        "check": "runtime_self_healing",
+        "ok": !run.runtime_diagnostics.iter().any(is_finding),
+    }));
+    diagnostics.extend(run.runtime_diagnostics.iter().map(|d| json!(d)));
+    obj.insert("self_healing".into(), run.scorecard.to_json());
+
+    append(obj, "checks", checks);
+    append(obj, "diagnostics", diagnostics);
+    let ok = obj
+        .get("checks")
+        .and_then(Value::as_array)
+        .is_some_and(|all| all.iter().all(|c| c["ok"] == json!(true)));
+    obj.insert("ok".into(), json!(ok));
+    let summary = severity_counts(obj.get("diagnostics"));
+    obj.insert("summary".into(), summary);
+}
+
+fn append(obj: &mut Map<String, Value>, key: &str, items: Vec<Value>) {
+    match obj.get_mut(key).and_then(Value::as_array_mut) {
+        Some(list) => list.extend(items),
+        None => {
+            obj.insert(key.into(), Value::Array(items));
+        }
+    }
+}
+
+fn severity_counts(diagnostics: Option<&Value>) -> Value {
+    let list = diagnostics
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let n = |severity: &str| {
+        list.iter()
+            .filter(|d| d["severity"].as_str() == Some(severity))
+            .count()
+    };
+    json!({"error": n("error"), "warning": n("warning"), "info": n("info")})
 }
 
 fn sanitize_path(raw: &str, redactor: &SecretRedactor) -> String {
@@ -614,5 +1717,951 @@ mod tests {
             spawn_mock_health_server(200, "OK", json!({"status": "other-service"}).to_string());
         assert!(probe_imessage_health(&url, Duration::from_secs(2)).is_none());
         handle.join().unwrap();
+    }
+
+    // ---- sense-ahp /health ----------------------------------------------------------------
+
+    const ROOT: &str = "/b/me.ouro";
+
+    fn ahp_body(
+        ok: bool,
+        host_connected: bool,
+        failed_frames: u64,
+        problem: Option<&str>,
+    ) -> String {
+        json!({
+            "ok": ok,
+            "connected": true,
+            "clients": 1,
+            "host_connected": host_connected,
+            "active_sessions": 0,
+            "last_turn_ms": 1_765_584_000_000_u64,
+            "failed_frames": failed_frames,
+            "paused": false,
+            "problem": problem,
+        })
+        .to_string()
+    }
+
+    fn ahp_report_for(url: &str) -> AhpHealthReport {
+        let probe = match probe_ahp_health(url, Duration::from_secs(2)) {
+            Ok(snapshot) => AhpProbe::Reachable {
+                url: url.to_string(),
+                snapshot,
+            },
+            Err(reason) => AhpProbe::Unreachable {
+                url: url.to_string(),
+                reason,
+            },
+        };
+        build_ahp_report(Path::new(ROOT), probe, &SecretRedactor::new())
+    }
+
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn healthy_ahp_health_is_reachable_with_no_diagnostics() {
+        let (url, handle) = spawn_mock_health_server(200, "OK", ahp_body(true, true, 0, None));
+        let report = ahp_report_for(&url);
+        handle.join().unwrap();
+
+        assert!(report.probed());
+        assert!(report.healthy());
+        assert!(report.diagnostics.is_empty());
+        let v = report.to_json();
+        assert_eq!(v["reachable"], true);
+        assert_eq!(v["host_connected"], true);
+        assert_eq!(v["clients"], 1);
+        assert_eq!(v["failed_frames"], 0);
+        assert_eq!(
+            SenseCheck::of_ahp(Some(&report)),
+            SenseCheck::Live(AhpLive {
+                ok: true,
+                host_connected: true,
+                clients: 1,
+                active_sessions: 0,
+                failed_frames: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn ahp_failed_frames_warn_with_a_client_side_repair() {
+        let (url, handle) = spawn_mock_health_server(200, "OK", ahp_body(true, true, 4, None));
+        let report = ahp_report_for(&url);
+        handle.join().unwrap();
+
+        assert!(!report.healthy());
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.code, codes::AHP_FRAMES_FAILING);
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(d.actor, RepairActor::AgentRunnable);
+        assert!(d.message.contains("refused 4 message(s)"), "{}", d.message);
+        assert!(d.repair.contains("AHP 1.0"), "{}", d.repair);
+    }
+
+    #[test]
+    fn ahp_disconnected_from_the_daemon_names_the_start_commands() {
+        let body = ahp_body(false, false, 2, Some("not connected to the Ouroboros host"));
+        let (url, handle) = spawn_mock_health_server(503, "Service Unavailable", body);
+        let report = ahp_report_for(&url);
+        handle.join().unwrap();
+
+        let found: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            found,
+            [codes::AHP_SENSE_DISCONNECTED, codes::AHP_FRAMES_FAILING],
+            "a disconnected sense is not also reported as unhealthy"
+        );
+        let d = &report.diagnostics[0];
+        assert_eq!(d.actor, RepairActor::AgentRunnable);
+        assert!(
+            d.repair.contains("ouro-v2 up --bundle /b/me.ouro"),
+            "{}",
+            d.repair
+        );
+        assert!(
+            d.repair
+                .contains("--sense-socket /b/me.ouro/state/sense.sock"),
+            "{}",
+            d.repair
+        );
+        assert!(
+            d.repair
+                .contains("--token-file /b/me.ouro/state/sense-tokens/ahp.token"),
+            "{}",
+            d.repair
+        );
+        assert!(
+            d.repair
+                .contains(&format!("--listen {}", url_authority(&url))),
+            "{}",
+            d.repair
+        );
+    }
+
+    #[test]
+    fn ahp_problem_text_is_redacted_in_the_unhealthy_warning() {
+        let body = ahp_body(
+            false,
+            true,
+            0,
+            Some("could not save state: token=state-secret-77 denied"),
+        );
+        let (url, handle) = spawn_mock_health_server(503, "Service Unavailable", body);
+        let report = ahp_report_for(&url);
+        handle.join().unwrap();
+
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.code, codes::AHP_SENSE_UNHEALTHY);
+        assert!(d.message.contains("could not save state"), "{}", d.message);
+        assert!(!d.message.contains("state-secret-77"), "{}", d.message);
+        assert!(d.repair.contains("writable"), "{}", d.repair);
+        assert!(!report.to_json().to_string().contains("state-secret-77"));
+    }
+
+    #[test]
+    fn ahp_unreachable_says_why_and_how_to_start_it() {
+        let port = closed_port();
+        let url = format!("http://127.0.0.1:{port}/health");
+        let report = ahp_report_for(&url);
+
+        assert!(
+            matches!(&report.probe, AhpProbe::Unreachable { reason, .. } if reason == "could not connect"),
+            "{:?}",
+            report.probe
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.code, codes::AHP_SENSE_UNREACHABLE);
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(d.message.contains(&url), "{}", d.message);
+        assert!(
+            d.repair.contains(&format!("--listen 127.0.0.1:{port}")),
+            "{}",
+            d.repair
+        );
+        assert!(
+            d.repair
+                .contains("--state-file /b/me.ouro/state/senses/ahp/state.json"),
+            "{}",
+            d.repair
+        );
+        let v = report.to_json();
+        assert_eq!(v["probed"], true);
+        assert_eq!(v["reachable"], false);
+        assert_eq!(v["reason"], "could not connect");
+        assert_eq!(SenseCheck::of_ahp(Some(&report)), SenseCheck::Unreachable);
+    }
+
+    #[test]
+    fn unconfigured_ahp_is_an_info_that_says_how_to_pin_the_port() {
+        let report = build_ahp_report(
+            Path::new(ROOT),
+            AhpProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        assert!(!report.probed());
+        assert!(report.healthy(), "an Info is not a finding");
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.code, codes::AHP_HEALTH_UNCONFIGURED);
+        assert_eq!(d.severity, Severity::Info);
+        assert!(d.repair.contains("senses.ahp.listen"), "{}", d.repair);
+        assert_eq!(report.to_json(), json!({"probed": false}));
+        assert_eq!(SenseCheck::of_ahp(Some(&report)), SenseCheck::NotProbed);
+        assert_eq!(SenseCheck::of_ahp(None), SenseCheck::Off);
+    }
+
+    #[test]
+    fn ahp_probe_refuses_answers_that_are_not_its_health_report() {
+        let imessage_like = json!({"ok": true, "consecutive_send_failures": 0}).to_string();
+        let (url, handle) = spawn_mock_health_server(200, "OK", imessage_like);
+        let err = probe_ahp_health(&url, Duration::from_secs(2)).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("not with sense-ahp's health report"), "{err}");
+
+        let (url, handle) = spawn_mock_health_server(200, "OK", "<html></html>".to_string());
+        let err = probe_ahp_health(&url, Duration::from_secs(2)).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, "the answer was not JSON");
+
+        // Bound but never accepted: the connection opens and no answer comes.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/health", silent.local_addr().unwrap());
+        let err = probe_ahp_health(&url, Duration::from_millis(150)).unwrap_err();
+        assert!(err.starts_with("no complete answer within 150 ms"), "{err}");
+
+        let err =
+            probe_ahp_health("http://10.0.0.5:7000/health", Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err, "not a loopback http:// address");
+    }
+
+    fn sense(settings: Value) -> SenseConfig {
+        SenseConfig {
+            enabled: true,
+            settings: settings.as_object().cloned().unwrap(),
+        }
+    }
+
+    #[test]
+    fn health_urls_come_from_listen_addresses_ws_urls_and_ports() {
+        let url = |settings: Value| configured_health_url(&sense(settings));
+        assert_eq!(
+            url(json!({"listen": "ws://127.0.0.1:7810"})),
+            Some(Some("http://127.0.0.1:7810/health".into()))
+        );
+        assert_eq!(
+            url(json!({"listen": "127.0.0.1:7810"})),
+            Some(Some("http://127.0.0.1:7810/health".into()))
+        );
+        assert_eq!(
+            url(json!({"health_url": "http://localhost:7810/health"})),
+            Some(Some("http://localhost:7810/health".into()))
+        );
+        assert_eq!(
+            url(json!({"port": 7810})),
+            Some(Some("http://127.0.0.1:7810/health".into()))
+        );
+        assert_eq!(
+            url(json!({"listen": "127.0.0.1:0"})),
+            Some(None),
+            "port 0 picks a free port, so it names nothing to probe"
+        );
+        assert_eq!(url(json!({"listen": "10.0.0.5:7810"})), Some(None));
+        assert_eq!(url(json!({"enabled_by": "nothing"})), None);
+        assert_eq!(
+            url_from_sense_settings(&sense(json!({}))),
+            Some(DEFAULT_IMESSAGE_HEALTH_URL.to_string()),
+            "iMessage keeps its default port"
+        );
+    }
+
+    fn write_bundle(dir: &Path, senses: Value) -> Bundle {
+        std::fs::write(
+            dir.join("agent.json"),
+            json!({
+                "name": "probe",
+                "outward": {"provider": "synthetic", "model": "m1"},
+                "inner": {"provider": "synthetic", "model": "m1"},
+                "senses": senses,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("psyche")).unwrap();
+        std::fs::write(dir.join("psyche").join("SOUL.md"), "I keep promises.").unwrap();
+        Bundle::load(dir).unwrap()
+    }
+
+    #[test]
+    fn ahp_is_checked_only_when_enabled_and_has_no_default_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let redactor = SecretRedactor::new();
+
+        let off = write_bundle(
+            dir.path(),
+            json!({"ahp": {"enabled": false, "listen": "127.0.0.1:7810"}}),
+        );
+        assert!(check_bundle_ahp_health(&off, &redactor).is_none());
+
+        let bare = write_bundle(dir.path(), json!({"ahp": {"enabled": true}}));
+        assert_eq!(resolve_ahp_health_url(&bare), None);
+        let report = check_bundle_ahp_health(&bare, &redactor).unwrap();
+        assert_eq!(report.probe, AhpProbe::Unconfigured);
+
+        let port = closed_port();
+        let pinned = write_bundle(
+            dir.path(),
+            json!({"ahp": {"enabled": true, "listen": format!("127.0.0.1:{port}")}}),
+        );
+        let report = check_bundle_ahp_health(&pinned, &redactor).unwrap();
+        assert!(
+            matches!(report.probe, AhpProbe::Unreachable { .. }),
+            "{:?}",
+            report.probe
+        );
+        assert_eq!(report.diagnostics[0].code, codes::AHP_SENSE_UNREACHABLE);
+    }
+
+    // ---- runtime counters --------------------------------------------------------------------
+
+    const NOW: u64 = 10_000_000_000;
+    const MIN: u64 = 60_000;
+    const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
+
+    fn sense_turn(arc: &ouro_arc::ArcStore, key: &str, received_ms: u64) {
+        let payload = json!({"sense_id": "imessage", "key": key, "params": {"text": PLANTED}});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            },
+            received_ms,
+        )
+        .unwrap();
+    }
+
+    fn send(arc: &ouro_arc::ArcStore, key: &str, idempotent: bool, attempted_ms: u64) {
+        arc.begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "digest",
+                supports_idempotency: idempotent,
+                can_reconcile: false,
+            },
+            attempted_ms,
+        )
+        .unwrap();
+    }
+
+    fn habit(arc: &ouro_arc::ArcStore, id: &str, body: Value) {
+        arc.put_record(ouro_arc::KIND_HABITS, id, &body).unwrap();
+    }
+
+    fn run(arc: &ouro_arc::ArcStore, habit_id: &str, kind: &str, minutes_ago: u64, outcome: &str) {
+        let ran_at = NOW - minutes_ago * MIN;
+        arc.record_habit_receipt(&ouro_arc::HabitReceipt::new(
+            format!("rcpt-{habit_id}-{ran_at}"),
+            habit_id,
+            kind,
+            ran_at,
+            outcome,
+            0,
+            format!("{PLANTED} summary"),
+            false,
+        ))
+        .unwrap();
+    }
+
+    /// A store with every case the counters must tell apart.
+    fn seeded_store(root: &Path) -> std::path::PathBuf {
+        let db = bundle_db_path(root);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let arc = ouro_arc::ArcStore::open(&db).unwrap();
+
+        // Turns: a stuck sense turn, a fresh one, a running one past the bound, a CLI ghost,
+        // an abandoned turn and a completed one.
+        sense_turn(&arc, "imessage:imessage:stuck", NOW - 60 * MIN);
+        sense_turn(&arc, "imessage:imessage:fresh", NOW - MIN);
+        sense_turn(&arc, "imessage:imessage:running", NOW - 20 * MIN);
+        arc.begin_turn("imessage:imessage:running", 3, NOW - 20 * MIN)
+            .unwrap();
+        let cli = json!({"session": "cli", "message": PLANTED});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "cli",
+                idempotency_key: "cli:ghost",
+                payload: &cli,
+            },
+            NOW - 24 * 60 * MIN,
+        )
+        .unwrap();
+        sense_turn(&arc, "imessage:imessage:abandoned", NOW - 90 * MIN);
+        for _ in 0..3 {
+            arc.begin_turn("imessage:imessage:abandoned", 3, NOW - 90 * MIN)
+                .unwrap();
+            arc.fail_turn("imessage:imessage:abandoned", PLANTED, 3)
+                .unwrap();
+        }
+        sense_turn(&arc, "imessage:imessage:done", NOW - 120 * MIN);
+        arc.begin_turn("imessage:imessage:done", 3, NOW - 120 * MIN)
+            .unwrap();
+        arc.complete_turn("imessage:imessage:done").unwrap();
+
+        // Sends: one parked unconfirmed by recovery, then a stuck one, a fresh one, and one
+        // that got its receipt.
+        send(&arc, "out:parked:1", false, NOW - 30 * MIN);
+        arc.recover_side_effects(NOW - 25 * MIN).unwrap();
+        send(&arc, "out:stuck:1", true, NOW - 10 * MIN);
+        send(&arc, "out:fresh:1", true, NOW - MIN);
+        send(&arc, "out:landed:1", true, NOW - 40 * MIN);
+        arc.record_receipt("out:landed:1", &json!({"id": PLANTED}), NOW - 39 * MIN)
+            .unwrap();
+
+        // Habits: a 3-run failure streak after a success, a 2-run streak, a paused habit that
+        // keeps failing, one that recovered, and reminder receipts that are not habits.
+        habit(
+            &arc,
+            "morning-check",
+            json!({"title": "Morning", "status": "active"}),
+        );
+        run(&arc, "morning-check", "habit", 400, "completed");
+        run(&arc, "morning-check", "habit", 300, "failed");
+        run(&arc, "morning-check", "habit", 200, "timed_out");
+        run(&arc, "morning-check", "habit", 100, "budget_exceeded");
+        habit(
+            &arc,
+            "evening",
+            json!({"frontmatter": {"status": "Active"}}),
+        );
+        run(&arc, "evening", "habit", 200, "failed");
+        run(&arc, "evening", "habit", 100, "failed");
+        habit(&arc, "paused-one", json!({"status": "paused"}));
+        for m in [500, 400, 300, 200] {
+            run(&arc, "paused-one", "habit", m, "failed");
+        }
+        habit(&arc, "recovered", json!({}));
+        for m in [500, 400, 300] {
+            run(&arc, "recovered", "habit", m, "failed");
+        }
+        run(&arc, "recovered", "habit", 50, "completed");
+        for m in [500, 400, 300] {
+            run(&arc, "evening", "scheduled_task", m, "undelivered");
+        }
+        db
+    }
+
+    #[test]
+    fn a_missing_store_reads_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let counters = read_runtime_counters(
+            &bundle_db_path(dir.path()),
+            NOW,
+            &SelfHealingThresholds::default(),
+        );
+        assert_eq!(counters, RuntimeCounters::default());
+        assert_eq!(counters.state_db, StateDb::Absent);
+        assert!(
+            runtime_diagnostics(
+                &counters,
+                dir.path(),
+                NOW,
+                &SelfHealingThresholds::default(),
+                &SecretRedactor::new()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn runtime_counters_count_stuck_turns_unresolved_sends_and_failing_habits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seeded_store(dir.path());
+        let thresholds = SelfHealingThresholds::default();
+        let counters = read_runtime_counters(&db, NOW, &thresholds);
+
+        assert_eq!(counters.state_db, StateDb::Present);
+        assert_eq!(
+            counters.turns,
+            TurnCounters {
+                incomplete: 4,
+                from_senses: 3,
+                stuck: 2,
+                abandoned: 1,
+                oldest_received_ms: Some(NOW - 24 * 60 * MIN),
+                oldest_sense_received_ms: Some(NOW - 60 * MIN),
+            }
+        );
+        assert_eq!(
+            counters.sends,
+            SendCounters {
+                unresolved: 2,
+                stuck: 1,
+                oldest_attempted_ms: Some(NOW - 10 * MIN),
+                unconfirmed: 1,
+            }
+        );
+        assert_eq!(
+            counters.failing_habits,
+            [HabitStreak {
+                habit: "morning-check".into(),
+                consecutive_failures: 3,
+                last_failure_ms: NOW - 100 * MIN,
+                last_outcome: "budget_exceeded",
+            }]
+        );
+
+        let diagnostics = runtime_diagnostics(
+            &counters,
+            dir.path(),
+            NOW,
+            &thresholds,
+            &SecretRedactor::new(),
+        );
+        let found: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            found,
+            [
+                codes::TURN_STUCK,
+                codes::OUTBOUND_SEND_UNRESOLVED,
+                codes::HABIT_FAILING_REPEATEDLY
+            ]
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Warning && d.actor == RepairActor::AgentRunnable)
+        );
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("2 turn(s) from senses have been incomplete for more than 15 min (the oldest for 60 min)"),
+            "{}",
+            diagnostics[0].message
+        );
+        assert!(
+            diagnostics[0].repair.contains("ouro-v2 down --bundle"),
+            "{}",
+            diagnostics[0].repair
+        );
+        assert!(
+            diagnostics[1]
+                .message
+                .contains("1 outbound send(s) were attempted more than 5 min ago"),
+            "{}",
+            diagnostics[1].message
+        );
+        assert!(
+            diagnostics[2]
+                .message
+                .contains("`morning-check` (3 in a row, latest budget_exceeded 100 min ago)"),
+            "{}",
+            diagnostics[2].message
+        );
+        assert!(
+            diagnostics[2].repair.contains("run_habit_now"),
+            "{}",
+            diagnostics[2].repair
+        );
+        for d in &diagnostics {
+            assert!(!d.message.contains(PLANTED), "{}", d.message);
+        }
+    }
+
+    #[test]
+    fn the_scorecard_is_counts_only_and_breaches_follow_the_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seeded_store(dir.path());
+        let thresholds = SelfHealingThresholds::default();
+        let counters = read_runtime_counters(&db, NOW, &thresholds);
+        let mut diagnostics = runtime_diagnostics(
+            &counters,
+            dir.path(),
+            NOW,
+            &thresholds,
+            &SecretRedactor::new(),
+        );
+        let ahp = build_ahp_report(
+            dir.path(),
+            AhpProbe::Unreachable {
+                url: "http://127.0.0.1:7810/health".into(),
+                reason: "could not connect".into(),
+            },
+            &SecretRedactor::new(),
+        );
+        diagnostics.extend(ahp.diagnostics.clone());
+        // The same code twice is one breach.
+        diagnostics.push(diagnostics[0].clone());
+        let imessage = SenseCheck::Live(IMessageLive {
+            ok: true,
+            rejected_webhooks: 0,
+            consecutive_send_failures: 0,
+        });
+        let scorecard = SelfHealingScorecard::new(
+            NOW,
+            thresholds,
+            counters,
+            imessage,
+            SenseCheck::of_ahp(Some(&ahp)),
+            &diagnostics,
+        );
+
+        assert!(!scorecard.healthy());
+        let codes_found: Vec<&str> = scorecard.breaches.iter().map(|b| b.code.as_str()).collect();
+        assert_eq!(
+            codes_found,
+            [
+                codes::TURN_STUCK,
+                codes::OUTBOUND_SEND_UNRESOLVED,
+                codes::HABIT_FAILING_REPEATEDLY,
+                codes::AHP_SENSE_UNREACHABLE
+            ]
+        );
+        assert_eq!(
+            scorecard.summary(),
+            "2 stuck sense turn(s), 1 send(s) without a receipt, 1 habit(s) failing repeatedly, sense-ahp unreachable"
+        );
+
+        let v = scorecard.to_json();
+        assert_eq!(v["schema"], SELF_HEALING_SCHEMA);
+        assert_eq!(v["healthy"], false);
+        assert_eq!(v["state_db"], "present");
+        assert_eq!(v["incomplete_turns"]["count"], 4);
+        assert_eq!(v["incomplete_turns"]["stuck"], 2);
+        assert_eq!(v["incomplete_turns"]["oldest_age_ms"], 24 * 60 * MIN);
+        assert_eq!(v["unresolved_outbound_sends"]["count"], 2);
+        assert_eq!(v["unresolved_outbound_sends"]["stuck"], 1);
+        assert_eq!(v["unresolved_outbound_sends"]["unconfirmed"], 1);
+        assert_eq!(v["unresolved_outbound_sends"]["stuck_after_ms"], 5 * MIN);
+        assert_eq!(v["repeated_habit_failures"]["count"], 1);
+        assert_eq!(v["repeated_habit_failures"]["longest_streak"], 3);
+        assert_eq!(v["rejected_webhooks"], 0);
+        assert_eq!(v["consecutive_send_failures"], 0);
+        assert_eq!(
+            v["senses"]["imessage"],
+            json!({"probed": true, "reachable": true, "ok": true})
+        );
+        assert_eq!(
+            v["senses"]["ahp"],
+            json!({"probed": true, "reachable": false})
+        );
+        assert_eq!(v["breaches"][3], codes::AHP_SENSE_UNREACHABLE);
+
+        let text = v.to_string();
+        for private in [
+            PLANTED,
+            "morning-check",
+            "127.0.0.1",
+            "could not connect",
+            "digest",
+        ] {
+            assert!(
+                !text.contains(private),
+                "scorecard leaked `{private}`: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_store_is_a_warning_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bundle_db_path(dir.path());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(
+            &db,
+            "this is not a sqlite database, it is plain text padding ".repeat(64),
+        )
+        .unwrap();
+        let thresholds = SelfHealingThresholds::default();
+        let counters = read_runtime_counters(&db, NOW, &thresholds);
+        assert_eq!(counters.state_db, StateDb::Unreadable);
+        assert!(counters.error.is_some());
+
+        let diagnostics = runtime_diagnostics(
+            &counters,
+            dir.path(),
+            NOW,
+            &thresholds,
+            &SecretRedactor::new(),
+        );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, codes::RUNTIME_STATE_UNREADABLE);
+        let scorecard = SelfHealingScorecard::new(
+            NOW,
+            thresholds,
+            counters,
+            SenseCheck::Off,
+            SenseCheck::Off,
+            &diagnostics,
+        );
+        assert_eq!(scorecard.summary(), "state/ouro.db unreadable");
+        assert_eq!(scorecard.to_json()["state_db"], "unreadable");
+        assert_eq!(scorecard.to_json()["senses"]["imessage"], Value::Null);
+        assert_eq!(scorecard.to_json()["rejected_webhooks"], Value::Null);
+    }
+
+    #[test]
+    fn a_store_without_the_journal_tables_counts_them_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        // An empty database file: valid SQLite, no tables yet.
+        std::fs::write(&db, b"").unwrap();
+        let counters = read_runtime_counters(&db, NOW, &SelfHealingThresholds::default());
+        assert_eq!(counters.state_db, StateDb::Present);
+        assert_eq!(counters.turns, TurnCounters::default());
+        assert!(counters.failing_habits.is_empty());
+    }
+
+    #[test]
+    fn habit_warnings_name_five_habits_then_count_the_rest() {
+        let counters = RuntimeCounters {
+            state_db: StateDb::Present,
+            failing_habits: (0..7)
+                .map(|i| HabitStreak {
+                    habit: format!("habit-{i}"),
+                    consecutive_failures: 3,
+                    last_failure_ms: NOW - 3 * 60 * 60 * 1_000,
+                    last_outcome: "failed",
+                })
+                .collect(),
+            ..RuntimeCounters::default()
+        };
+        let diagnostics = runtime_diagnostics(
+            &counters,
+            Path::new(ROOT),
+            NOW,
+            &SelfHealingThresholds::default(),
+            &SecretRedactor::new(),
+        );
+        let message = &diagnostics[0].message;
+        assert!(
+            message.starts_with("7 active habit(s) failed their last 3 or more runs"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`habit-4` (3 in a row, latest failed 3 h ago)"),
+            "{message}"
+        );
+        assert!(!message.contains("habit-5"), "{message}");
+        assert!(message.ends_with(" and 2 more"), "{message}");
+    }
+
+    #[test]
+    fn ages_read_in_their_largest_whole_unit() {
+        assert_eq!(age_text(45_000), "45 s");
+        assert_eq!(age_text(15 * MIN), "15 min");
+        assert_eq!(age_text(3 * 60 * MIN), "3 h");
+        assert_eq!(age_text(50 * 60 * MIN), "2 d");
+    }
+
+    // ---- doctor ------------------------------------------------------------------------------
+
+    fn doctor_report() -> Value {
+        json!({
+            "ok": true,
+            "checks": [{"check": "bundle_loads", "ok": true}],
+            "diagnostics": [{
+                "severity": "info",
+                "code": "already_here",
+                "message": "m",
+                "actor": "agent-runnable",
+                "repair": "r"
+            }],
+            "summary": {"error": 0, "warning": 0, "info": 1},
+        })
+    }
+
+    fn run_with(
+        runtime_diagnostics: Vec<Diagnostic>,
+        ahp: Option<AhpHealthReport>,
+    ) -> SelfHealingRun {
+        let mut all = runtime_diagnostics.clone();
+        all.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+        let scorecard = SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            RuntimeCounters::default(),
+            SenseCheck::Off,
+            SenseCheck::of_ahp(ahp.as_ref()),
+            &all,
+        );
+        SelfHealingRun {
+            scorecard,
+            ahp,
+            runtime_diagnostics,
+        }
+    }
+
+    #[test]
+    fn a_clean_run_adds_passing_checks_and_keeps_doctor_ok() {
+        let mut doctor = doctor_report();
+        merge_into_doctor(&mut doctor, &run_with(Vec::new(), None));
+
+        assert_eq!(doctor["ok"], true);
+        assert_eq!(
+            doctor["checks"][1],
+            json!({"check": "runtime_self_healing", "ok": true})
+        );
+        assert_eq!(
+            doctor["summary"],
+            json!({"error": 0, "warning": 0, "info": 1})
+        );
+        assert_eq!(doctor["self_healing"]["healthy"], true);
+        assert!(doctor.get("ahp_health").is_none());
+    }
+
+    #[test]
+    fn runtime_and_ahp_findings_fail_doctor_and_recount_the_summary() {
+        let mut doctor = doctor_report();
+        let stuck = Diagnostic::new(
+            Severity::Warning,
+            codes::TURN_STUCK,
+            "stuck",
+            RepairActor::AgentRunnable,
+            "restart",
+        );
+        let ahp = build_ahp_report(
+            Path::new(ROOT),
+            AhpProbe::Unreachable {
+                url: "http://127.0.0.1:7810/health".into(),
+                reason: "could not connect".into(),
+            },
+            &SecretRedactor::new(),
+        );
+        merge_into_doctor(&mut doctor, &run_with(vec![stuck], Some(ahp)));
+
+        assert_eq!(doctor["ok"], false);
+        let checks: Vec<(String, bool)> = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["check"].as_str().unwrap().to_string(), c["ok"] == true))
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("bundle_loads".to_string(), true),
+                ("ahp_sense_health".to_string(), false),
+                ("runtime_self_healing".to_string(), false)
+            ]
+        );
+        assert_eq!(
+            doctor["summary"],
+            json!({"error": 0, "warning": 2, "info": 1})
+        );
+        assert_eq!(
+            doctor["diagnostics"][1]["code"],
+            codes::AHP_SENSE_UNREACHABLE
+        );
+        assert_eq!(doctor["diagnostics"][1]["actor"], "agent-runnable");
+        assert_eq!(doctor["diagnostics"][2]["code"], codes::TURN_STUCK);
+        assert_eq!(doctor["ahp_health"]["reachable"], false);
+        assert_eq!(
+            doctor["self_healing"]["breaches"],
+            json!([codes::TURN_STUCK, codes::AHP_SENSE_UNREACHABLE])
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_ahp_adds_an_info_but_no_check() {
+        let mut doctor = doctor_report();
+        let ahp = build_ahp_report(
+            Path::new(ROOT),
+            AhpProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        merge_into_doctor(&mut doctor, &run_with(Vec::new(), Some(ahp)));
+
+        assert_eq!(doctor["ok"], true);
+        assert!(
+            !doctor["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["check"] == "ahp_sense_health")
+        );
+        assert_eq!(doctor["summary"]["info"], 2);
+        assert_eq!(doctor["ahp_health"], json!({"probed": false}));
+    }
+
+    #[test]
+    fn extend_doctor_and_status_read_a_daemons_bundle_with_its_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        seeded_store(dir.path());
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+
+        let mut doctor = daemon.doctor();
+        extend_doctor(&daemon, &mut doctor);
+        assert_eq!(doctor["ok"], false);
+        assert_eq!(doctor["self_healing"]["checked_at_ms"], NOW);
+        assert_eq!(doctor["self_healing"]["senses"]["imessage"], Value::Null);
+        assert_eq!(doctor["self_healing"]["senses"]["ahp"], Value::Null);
+        assert_eq!(
+            doctor["self_healing"]["breaches"],
+            json!([
+                codes::TURN_STUCK,
+                codes::OUTBOUND_SEND_UNRESOLVED,
+                codes::HABIT_FAILING_REPEATEDLY
+            ])
+        );
+
+        let scorecard = self_healing_scorecard(&daemon);
+        assert_eq!(scorecard.to_json(), doctor["self_healing"]);
+    }
+
+    #[test]
+    fn extend_doctor_reads_imessage_counts_back_without_probing_again() {
+        let body = json!({
+            "ok": false,
+            "consecutive_send_failures": 2,
+            "rejected_webhooks": 1
+        })
+        .to_string();
+        // The mock answers once: the doctor's own probe. A second probe would find nothing.
+        let (url, handle) = spawn_mock_health_server(503, "Service Unavailable", body);
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(
+            dir.path(),
+            json!({"imessage": {"enabled": true, "health_url": url}}),
+        );
+        let daemon = Daemon::open(dir.path()).unwrap();
+
+        let mut doctor = daemon.doctor();
+        handle.join().unwrap();
+        extend_doctor(&daemon, &mut doctor);
+
+        let sh = &doctor["self_healing"];
+        assert_eq!(sh["rejected_webhooks"], 1);
+        assert_eq!(sh["consecutive_send_failures"], 2);
+        assert_eq!(sh["senses"]["imessage"]["reachable"], true);
+        assert_eq!(
+            sh["breaches"],
+            json!([
+                codes::IMESSAGE_WEBHOOK_REJECTED,
+                codes::IMESSAGE_SEND_FAILING
+            ])
+        );
+        assert_eq!(
+            doctor["summary"]["warning"], 2,
+            "iMessage warnings are not added twice"
+        );
+        assert_eq!(doctor["ok"], false);
+
+        // Status probes live; the mock is gone, so the sense reads as unreachable.
+        let scorecard = self_healing_scorecard(&daemon);
+        assert_eq!(scorecard.imessage, SenseCheck::Unreachable);
+        assert!(scorecard.healthy());
+        assert_eq!(scorecard.summary(), "ok");
     }
 }

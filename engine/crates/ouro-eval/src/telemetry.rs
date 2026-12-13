@@ -3,10 +3,20 @@
 //! Signature-only failure counting with ZERO message text, ZERO PII, and ZERO secrets by
 //! construction. Drives deterministic backoff, circuit breaking, and `ouro doctor` repair
 //! suggestions without spending any model tokens.
+//!
+//! The runtime self-healing counters `ouro-v2 doctor` and `ouro-v2 status` report (stuck sense
+//! turns, outbound sends with no receipt, habits failing repeatedly, and the live senses'
+//! rejected webhooks, send failures and refused frames) count here under fixed signatures
+//! ([`runtime_signature`]). A doctor repair suggested for one of them names the doctor code
+//! itself and the same [`RepairActor`] doctor names, so the suggestion and the diagnostic agree
+//! on what to do and who does it.
 
 use ouro_arc::{ArcError, ArcStore};
 use ouro_core::redact::SecretRedactor;
+use ouro_daemon::imessage_health::{SelfHealingScorecard, codes};
+use ouro_mind::RepairActor;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "ouro.telemetry.counts.v1";
@@ -24,6 +34,10 @@ pub enum FailureDomain {
     Tool,
     Notice,
     Subagent,
+    /// Turns that do not complete.
+    Turn,
+    /// Habit runs that fail.
+    Habit,
 }
 
 impl FailureDomain {
@@ -38,6 +52,8 @@ impl FailureDomain {
             FailureDomain::Tool => "tool",
             FailureDomain::Notice => "notice",
             FailureDomain::Subagent => "subagent",
+            FailureDomain::Turn => "turn",
+            FailureDomain::Habit => "habit",
         }
     }
 }
@@ -132,9 +148,112 @@ pub enum HealingAction {
     },
     SuggestDoctorRepair {
         signature_key: String,
+        /// The repair to make: for a runtime self-healing signature, the doctor code whose
+        /// diagnostic says how.
         repair_code: String,
-        actor: String,
+        /// Who makes it, spelled as doctor spells it (`agent-runnable`, `human-choice`, ...).
+        actor: RepairActor,
     },
+}
+
+impl HealingAction {
+    /// The counter key the action is about; `None` for `Healthy`.
+    pub fn signature_key(&self) -> Option<&str> {
+        match self {
+            HealingAction::Healthy => None,
+            HealingAction::EngageBackoff { signature_key, .. }
+            | HealingAction::OpenCircuitBreaker { signature_key, .. }
+            | HealingAction::SuggestDoctorRepair { signature_key, .. } => Some(signature_key),
+        }
+    }
+}
+
+/// The doctor codes the runtime self-healing checks raise at `Warning`, and the signature each
+/// counts under. `ahp_health_unconfigured` is left out: it is an `Info`, not a failure.
+const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 10] = [
+    (codes::TURN_STUCK, FailureDomain::Turn, None),
+    (codes::OUTBOUND_SEND_UNRESOLVED, FailureDomain::Sense, None),
+    (codes::HABIT_FAILING_REPEATEDLY, FailureDomain::Habit, None),
+    (
+        codes::RUNTIME_STATE_UNREADABLE,
+        FailureDomain::Storage,
+        None,
+    ),
+    (
+        codes::IMESSAGE_WEBHOOK_REJECTED,
+        FailureDomain::Sense,
+        Some("imessage"),
+    ),
+    (
+        codes::IMESSAGE_SEND_FAILING,
+        FailureDomain::Sense,
+        Some("imessage"),
+    ),
+    (
+        codes::AHP_SENSE_UNREACHABLE,
+        FailureDomain::Sense,
+        Some("ahp"),
+    ),
+    (
+        codes::AHP_SENSE_DISCONNECTED,
+        FailureDomain::Sense,
+        Some("ahp"),
+    ),
+    (
+        codes::AHP_SENSE_UNHEALTHY,
+        FailureDomain::Sense,
+        Some("ahp"),
+    ),
+    (codes::AHP_FRAMES_FAILING, FailureDomain::Sense, Some("ahp")),
+];
+
+/// The signature a runtime self-healing doctor code counts under: `turn_stuck` under `turn`,
+/// `habit_failing_repeatedly` under `habit`, `runtime_state_unreadable` under `storage`, and the
+/// send and live-sense codes under `sense` (with `imessage` or `ahp` as the transport class).
+/// `None` for any other code.
+pub fn runtime_signature(code: &str) -> Option<FailureSignature> {
+    RUNTIME_SIGNATURES
+        .iter()
+        .find(|(known, _, _)| *known == code)
+        .and_then(|(known, domain, transport)| {
+            FailureSignature::new(*domain, known, *transport).ok()
+        })
+}
+
+/// One doctor repair per breach on a self-healing scorecard, naming the breach's doctor code and
+/// the actor doctor named for it.
+pub fn runtime_healing_actions(scorecard: &SelfHealingScorecard) -> Vec<HealingAction> {
+    scorecard
+        .breaches
+        .iter()
+        .filter_map(|breach| {
+            let signature = runtime_signature(&breach.code)?;
+            Some(HealingAction::SuggestDoctorRepair {
+                signature_key: signature.counter_key(),
+                repair_code: breach.code.clone(),
+                actor: breach.actor,
+            })
+        })
+        .collect()
+}
+
+/// The repair a signature past the doctor threshold points at, and who makes it. A runtime
+/// self-healing code points at its own doctor diagnostic.
+fn doctor_repair(signature: &FailureSignature) -> (&str, RepairActor) {
+    if RUNTIME_SIGNATURES
+        .iter()
+        .any(|(code, _, _)| *code == signature.code)
+    {
+        return (&signature.code, RepairActor::AgentRunnable);
+    }
+    match signature.domain {
+        FailureDomain::Provider => ("check_provider_quota", RepairActor::HumanChoice),
+        FailureDomain::Sandbox => ("probe_sandbox_capabilities", RepairActor::AgentRunnable),
+        FailureDomain::Storage => ("inspect_arc_quarantine", RepairActor::AgentRunnable),
+        FailureDomain::Turn => (codes::TURN_STUCK, RepairActor::AgentRunnable),
+        FailureDomain::Habit => (codes::HABIT_FAILING_REPEATEDLY, RepairActor::AgentRunnable),
+        _ => ("run_ouro_doctor", RepairActor::AgentRunnable),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +288,10 @@ pub struct TelemetryExport {
     pub exported_at_ms: u64,
     pub buckets: Vec<SignatureBucket>,
     pub healing_actions: Vec<HealingAction>,
+    /// The runtime self-healing scorecard (`ouro.self_healing.v1`, numbers and codes only) when
+    /// exported with [`CountsOnlyLedger::export_with_runtime`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Value>,
 }
 
 /// Rolling counts-only ledger; optionally mirrors increments into `ArcStore::incr_counter`.
@@ -228,16 +351,11 @@ impl CountsOnlyLedger {
 
     fn evaluate_bucket(&self, key: &str, bucket: &SignatureBucket) -> HealingAction {
         if bucket.window_count >= self.policy.doctor_threshold {
-            let (repair_code, actor) = match bucket.signature.domain {
-                FailureDomain::Provider => ("check_provider_quota", "human_choice"),
-                FailureDomain::Sandbox => ("probe_sandbox_capabilities", "agent_runnable"),
-                FailureDomain::Storage => ("inspect_arc_quarantine", "agent_runnable"),
-                _ => ("run_ouro_doctor", "agent_runnable"),
-            };
+            let (repair_code, actor) = doctor_repair(&bucket.signature);
             HealingAction::SuggestDoctorRepair {
                 signature_key: key.to_string(),
                 repair_code: repair_code.into(),
-                actor: actor.into(),
+                actor,
             }
         } else if bucket.window_count >= self.policy.breaker_threshold {
             HealingAction::OpenCircuitBreaker {
@@ -277,6 +395,290 @@ impl CountsOnlyLedger {
             exported_at_ms: now_ms,
             buckets,
             healing_actions,
+            runtime: None,
         }
+    }
+
+    /// [`Self::export`] with a runtime self-healing scorecard: its counts under `runtime`, and a
+    /// doctor repair per breach in `healing_actions`, which takes the place of whatever the
+    /// ledger suggests for the same signature.
+    pub fn export_with_runtime(
+        &self,
+        now_ms: u64,
+        scorecard: &SelfHealingScorecard,
+    ) -> TelemetryExport {
+        let mut export = self.export(now_ms);
+        for action in runtime_healing_actions(scorecard) {
+            let key = action.signature_key();
+            export
+                .healing_actions
+                .retain(|existing| existing.signature_key() != key);
+            export.healing_actions.push(action);
+        }
+        export.runtime = Some(scorecard.to_json());
+        export
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ouro_daemon::imessage_health::{
+        IMessageLive, RuntimeCounters, SelfHealingThresholds, SendCounters, SenseCheck, StateDb,
+        TurnCounters,
+    };
+    use ouro_mind::{Diagnostic, Severity};
+    use serde_json::json;
+
+    const NOW: u64 = 1_800_000_000_000;
+    const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
+
+    fn policy() -> HealingPolicy {
+        HealingPolicy {
+            window_ms: 60_000,
+            backoff_threshold: 2,
+            breaker_threshold: 3,
+            doctor_threshold: 4,
+            base_backoff_ms: 1_000,
+            breaker_cooldown_ms: 30_000,
+        }
+    }
+
+    fn warning(code: &str, actor: RepairActor) -> Diagnostic {
+        Diagnostic::new(
+            Severity::Warning,
+            code,
+            format!("{PLANTED} message"),
+            actor,
+            format!("{PLANTED} repair"),
+        )
+    }
+
+    /// A scorecard with two stuck sense turns, one stuck send and a failing iMessage sense,
+    /// built without touching a store or the network.
+    fn breached_scorecard() -> SelfHealingScorecard {
+        let runtime = RuntimeCounters {
+            state_db: StateDb::Present,
+            turns: TurnCounters {
+                incomplete: 3,
+                from_senses: 2,
+                stuck: 2,
+                abandoned: 1,
+                oldest_received_ms: Some(NOW - 3_600_000),
+                oldest_sense_received_ms: Some(NOW - 1_800_000),
+            },
+            sends: SendCounters {
+                unresolved: 1,
+                stuck: 1,
+                oldest_attempted_ms: Some(NOW - 600_000),
+                unconfirmed: 0,
+            },
+            ..RuntimeCounters::default()
+        };
+        let diagnostics = [
+            warning(codes::IMESSAGE_SEND_FAILING, RepairActor::AgentRunnable),
+            warning(codes::TURN_STUCK, RepairActor::AgentRunnable),
+            warning(codes::OUTBOUND_SEND_UNRESOLVED, RepairActor::AgentRunnable),
+        ];
+        SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            runtime,
+            SenseCheck::Live(IMessageLive {
+                ok: false,
+                rejected_webhooks: 0,
+                consecutive_send_failures: 4,
+            }),
+            SenseCheck::Off,
+            &diagnostics,
+        )
+    }
+
+    #[test]
+    fn every_runtime_code_counts_under_a_valid_signature() {
+        let keys: Vec<String> = RUNTIME_SIGNATURES
+            .iter()
+            .map(|(code, _, _)| runtime_signature(code).unwrap().counter_key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "heal:turn:turn_stuck",
+                "heal:sense:outbound_send_unresolved",
+                "heal:habit:habit_failing_repeatedly",
+                "heal:storage:runtime_state_unreadable",
+                "heal:sense:imessage_webhook_rejected:imessage",
+                "heal:sense:imessage_send_failing:imessage",
+                "heal:sense:ahp_sense_unreachable:ahp",
+                "heal:sense:ahp_sense_disconnected:ahp",
+                "heal:sense:ahp_sense_unhealthy:ahp",
+                "heal:sense:ahp_frames_failing:ahp",
+            ]
+        );
+        assert_eq!(runtime_signature(codes::AHP_HEALTH_UNCONFIGURED), None);
+        assert_eq!(runtime_signature("http_429"), None);
+        assert_eq!(FailureDomain::Turn.as_str(), "turn");
+        assert_eq!(json!(FailureDomain::Habit), json!("habit"));
+    }
+
+    #[test]
+    fn a_runtime_signature_past_the_doctor_threshold_points_at_its_doctor_code() {
+        let mut ledger = CountsOnlyLedger::new(policy());
+        let stuck = runtime_signature(codes::TURN_STUCK).unwrap();
+        let actions: Vec<HealingAction> = (0..4)
+            .map(|i| ledger.record(&stuck, NOW + i, None).unwrap())
+            .collect();
+        assert_eq!(actions[0], HealingAction::Healthy);
+        assert!(matches!(actions[1], HealingAction::EngageBackoff { .. }));
+        assert!(matches!(
+            actions[2],
+            HealingAction::OpenCircuitBreaker { .. }
+        ));
+        assert_eq!(
+            actions[3],
+            HealingAction::SuggestDoctorRepair {
+                signature_key: "heal:turn:turn_stuck".into(),
+                repair_code: codes::TURN_STUCK.into(),
+                actor: RepairActor::AgentRunnable,
+            }
+        );
+
+        // Other turn and habit failures point at the same doctor checks.
+        let mut ledger = CountsOnlyLedger::new(policy());
+        let timeout = FailureSignature::new(FailureDomain::Habit, "run_timeout", None).unwrap();
+        for i in 0..4 {
+            ledger.record(&timeout, NOW + i, None).unwrap();
+        }
+        assert!(matches!(
+            ledger.evaluate(&timeout),
+            HealingAction::SuggestDoctorRepair { repair_code, .. }
+                if repair_code == codes::HABIT_FAILING_REPEATEDLY
+        ));
+    }
+
+    #[test]
+    fn repair_actors_are_spelled_as_doctor_spells_them() {
+        let mut ledger = CountsOnlyLedger::new(policy());
+        let quota = FailureSignature::new(FailureDomain::Provider, "http_429", None).unwrap();
+        for i in 0..4 {
+            ledger.record(&quota, NOW + i, None).unwrap();
+        }
+        let action = ledger.evaluate(&quota);
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            json!({
+                "action": "suggest_doctor_repair",
+                "signature_key": "heal:provider:http_429",
+                "repair_code": "check_provider_quota",
+                "actor": "human-choice",
+            })
+        );
+        assert_eq!(action.signature_key(), Some("heal:provider:http_429"));
+        assert_eq!(HealingAction::Healthy.signature_key(), None);
+    }
+
+    #[test]
+    fn each_breach_on_the_scorecard_becomes_one_doctor_repair() {
+        let actions = runtime_healing_actions(&breached_scorecard());
+        let repairs: Vec<(&str, &str)> = actions
+            .iter()
+            .map(|a| match a {
+                HealingAction::SuggestDoctorRepair {
+                    signature_key,
+                    repair_code,
+                    actor,
+                } => {
+                    assert_eq!(*actor, RepairActor::AgentRunnable);
+                    (signature_key.as_str(), repair_code.as_str())
+                }
+                other => panic!("expected a doctor repair, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            repairs,
+            [
+                (
+                    "heal:sense:imessage_send_failing:imessage",
+                    codes::IMESSAGE_SEND_FAILING
+                ),
+                ("heal:turn:turn_stuck", codes::TURN_STUCK),
+                (
+                    "heal:sense:outbound_send_unresolved",
+                    codes::OUTBOUND_SEND_UNRESOLVED
+                ),
+            ]
+        );
+
+        let healthy = SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            RuntimeCounters::default(),
+            SenseCheck::Off,
+            SenseCheck::Off,
+            &[],
+        );
+        assert!(runtime_healing_actions(&healthy).is_empty());
+    }
+
+    #[test]
+    fn the_export_carries_runtime_counts_and_no_text() {
+        let mut ledger = CountsOnlyLedger::new(policy());
+        // The ledger has backed off on stuck turns; the scorecard's breach supersedes that.
+        let stuck = runtime_signature(codes::TURN_STUCK).unwrap();
+        ledger.record(&stuck, NOW - 2, None).unwrap();
+        ledger.record(&stuck, NOW - 1, None).unwrap();
+        // An unrelated signature keeps its own action.
+        let sandbox = FailureSignature::new(FailureDomain::Sandbox, "exec_denied", None).unwrap();
+        ledger.record(&sandbox, NOW - 2, None).unwrap();
+        ledger.record(&sandbox, NOW - 1, None).unwrap();
+
+        let plain = ledger.export(NOW);
+        assert_eq!(plain.runtime, None);
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("runtime")
+                .is_none(),
+            "an export without a scorecard keeps its earlier shape"
+        );
+
+        let export = ledger.export_with_runtime(NOW, &breached_scorecard());
+        assert!(!export.contains_message_text && !export.contains_pii && !export.contains_secrets);
+        let keyed: Vec<(&str, &str)> = export
+            .healing_actions
+            .iter()
+            .map(|a| {
+                let kind = match a {
+                    HealingAction::Healthy => "healthy",
+                    HealingAction::EngageBackoff { .. } => "backoff",
+                    HealingAction::OpenCircuitBreaker { .. } => "breaker",
+                    HealingAction::SuggestDoctorRepair { .. } => "doctor",
+                };
+                (a.signature_key().unwrap(), kind)
+            })
+            .collect();
+        assert_eq!(
+            keyed,
+            [
+                ("heal:sandbox:exec_denied", "backoff"),
+                ("heal:sense:imessage_send_failing:imessage", "doctor"),
+                ("heal:turn:turn_stuck", "doctor"),
+                ("heal:sense:outbound_send_unresolved", "doctor"),
+            ]
+        );
+
+        let runtime = export.runtime.as_ref().unwrap();
+        assert_eq!(runtime["schema"], "ouro.self_healing.v1");
+        assert_eq!(runtime["incomplete_turns"]["count"], 3);
+        assert_eq!(runtime["incomplete_turns"]["stuck"], 2);
+        assert_eq!(runtime["incomplete_turns"]["oldest_age_ms"], 3_600_000);
+        assert_eq!(runtime["unresolved_outbound_sends"]["stuck"], 1);
+        assert_eq!(runtime["consecutive_send_failures"], 4);
+
+        let text = serde_json::to_string(&export).unwrap();
+        assert!(!text.contains(PLANTED), "{text}");
+        let back: TelemetryExport = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, export);
     }
 }
