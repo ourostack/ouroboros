@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -5,7 +6,17 @@ using System.Text.RegularExpressions;
 
 namespace OuroCompanion.Core;
 
-public sealed record OuroHealth(string Status);
+/// <summary><c>GET /v1/health</c>.</summary>
+public sealed record OuroHealth(
+    string Status,
+    string? Agent = null,
+    OuroEngineInfo? Engine = null,
+    int? Pid = null,
+    [property: JsonPropertyName("uptime_ms")] long? UptimeMs = null,
+    bool? Paused = null);
+
+/// <summary>How many problems Ouro's checks found, by severity (<c>status.diagnostics</c>).</summary>
+public sealed record OuroDiagnosticCounts(int Error = 0, int Warning = 0, int Info = 0);
 
 public sealed record OuroEngineInfo(
     [property: JsonPropertyName("name")] string Name,
@@ -21,7 +32,18 @@ public sealed record OuroLaneConfig(
     [property: JsonPropertyName("max_tokens")] int? MaxTokens = null,
     [property: JsonPropertyName("effort")] string? Effort = null,
     [property: JsonPropertyName("thinking")] bool? Thinking = null,
-    [property: JsonPropertyName("complete")] bool? Complete = null);
+    [property: JsonPropertyName("complete")] bool? Complete = null)
+{
+    /// <summary>"claude-opus-4 · high effort", in the words a person uses for it; null without a model.</summary>
+    public string? ModelAndEffort => Model is null ? null : $"{Model} · {EffortLabel}";
+
+    public string EffortLabel => Effort switch
+    {
+        null => "default effort",
+        "xhigh" => "extra-high effort",
+        var value => $"{value} effort",
+    };
+}
 
 public sealed record OuroLanes(
     [property: JsonPropertyName("outward")] OuroLaneConfig? Outward = null,
@@ -67,15 +89,8 @@ public sealed record OuroStatus(
     [property: JsonPropertyName("running_jobs")] int? RunningJobs = null,
     [property: JsonPropertyName("snapshot_dirty")] bool? SnapshotDirty = null,
     [property: JsonPropertyName("mcp_servers")] OuroMcpServersStatus? McpServers = null,
-    OuroRuntimeState? State = null);
-
-public sealed record OuroSkillInfo(string Name, string? Description = null);
-
-public sealed record OuroPluginInfo(
-    string Name,
-    string? Version = null,
-    IReadOnlyList<string>? Skills = null,
-    IReadOnlyList<string>? McpServers = null);
+    OuroRuntimeState? State = null,
+    OuroDiagnosticCounts? Diagnostics = null);
 
 public sealed record OuroContinuityItem(
     string Id,
@@ -86,15 +101,6 @@ public sealed record OuroContinuityItem(
     string? LastRun = null,
     string? Summary = null,
     DateTimeOffset? DueAt = null);
-
-public sealed record OuroBundleInfo(
-    string? Agent = null,
-    string? EngineMarker = null,
-    OuroLanes? Lanes = null,
-    IReadOnlyList<OuroSkillInfo>? Skills = null,
-    IReadOnlyList<OuroPluginInfo>? Plugins = null,
-    IReadOnlyList<OuroContinuityItem>? Habits = null,
-    IReadOnlyList<OuroContinuityItem>? ScheduledTasks = null);
 
 public sealed record OuroMediaAttachment(
     string Id,
@@ -138,14 +144,19 @@ public sealed record OuroMessage(
     string Text,
     DateTimeOffset? CreatedAt = null,
     IReadOnlyList<OuroMediaAttachment>? Attachments = null,
-    bool IsStreaming = false);
+    bool IsStreaming = false)
+{
+    /// <summary>Whether there is anything for a person to read or see. Tool calls and tool results carry neither.</summary>
+    public bool HasContent => !string.IsNullOrWhiteSpace(Text) || Attachments is { Count: > 0 };
+}
 
 public sealed record OuroConversation(
     string Id,
     string Title,
     string? Preview = null,
     bool Unread = false,
-    IReadOnlyList<OuroMessage>? Messages = null);
+    IReadOnlyList<OuroMessage>? Messages = null,
+    DateTimeOffset? UpdatedAt = null);
 
 public sealed record OuroObligation(
     string Id,
@@ -274,18 +285,210 @@ public static partial class OuroMarkdownFormatter
     private static partial Regex ItalicRegex();
 }
 
-public sealed record OuroSense(string Id, string Name, string Status, bool Paused);
+/// <summary>A sense's own report on its health (<c>health</c> in <c>GET /v1/senses</c>).</summary>
+public sealed record OuroSenseHealth(string Status, string? Detail = null);
 
+/// <summary>One sense from <c>GET /v1/senses</c>.</summary>
+/// <param name="Status">
+/// The sense's health status (<c>needs_config</c>, <c>ready</c>, <c>running</c>, <c>error</c>) when it reports one;
+/// otherwise <c>connected</c>, <c>configured</c> (on, not connected) or <c>disabled</c>.
+/// </param>
+public sealed record OuroSense(
+    string Id,
+    string Name,
+    string Status,
+    bool Paused,
+    bool Enabled = true,
+    bool Connected = false,
+    OuroSenseHealth? Health = null)
+{
+    /// <summary>What the person needs to know about this sense, from the most pressing down.</summary>
+    public OuroSenseCondition Condition
+    {
+        get
+        {
+            if (Paused) return new(OuroSenseConditionKind.Paused, "Paused");
+            return Status.ToLowerInvariant() switch
+            {
+                "error" => new(OuroSenseConditionKind.Error, "Error"),
+                "needs_config" => new(OuroSenseConditionKind.NeedsSetup, "Needs setup"),
+                "running" => new(OuroSenseConditionKind.Healthy, "Running"),
+                "ready" => new(OuroSenseConditionKind.Healthy, "Ready"),
+                "connected" => new(OuroSenseConditionKind.Healthy, "Connected"),
+                "configured" => new(OuroSenseConditionKind.NotConnected, "Not connected"),
+                "disabled" => new(OuroSenseConditionKind.Off, "Off"),
+                _ => new(OuroSenseConditionKind.Unknown, CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Status.Replace('_', ' '))),
+            };
+        }
+    }
+
+    /// <summary>The sense's own words about its health, or a plain explanation of a state that needs one.</summary>
+    public string? ConditionDetail
+    {
+        get
+        {
+            if (Health?.Detail?.Trim() is { Length: > 0 } detail) return detail;
+            return Condition.Kind switch
+            {
+                OuroSenseConditionKind.NotConnected => "Turned on in agent.json, but its sense isn't connected to Ouro.",
+                OuroSenseConditionKind.NeedsSetup => "This sense needs setup before Ouro can use it. `ouro-v2 doctor` says what's missing.",
+                OuroSenseConditionKind.Error => "This sense reported an error. Check `ouro-v2 doctor` for details.",
+                _ => null,
+            };
+        }
+    }
+}
+
+public enum OuroSenseConditionKind { Paused, Error, NeedsSetup, Healthy, NotConnected, Off, Unknown }
+
+public sealed record OuroSenseCondition(OuroSenseConditionKind Kind, string Label)
+{
+    /// <summary>An error, missing setup, or a sense that's on but not connected: the person has something to do.</summary>
+    public bool NeedsAttention => Kind is OuroSenseConditionKind.Error or OuroSenseConditionKind.NeedsSetup or OuroSenseConditionKind.NotConnected;
+}
+
+/// <summary>A checkpoint waiting for the person, from <c>GET /v1/approvals</c>.</summary>
+/// <param name="Summary">Ouro's redacted description of the request; the raw arguments are never shown.</param>
 public sealed record OuroApproval(
     string Id,
     string Title,
     string Digest,
     string? Summary = null,
     string? Tool = null,
-    [property: JsonPropertyName("session_id")] string? SessionId = null,
-    [property: JsonPropertyName("expires_at_ms")] long? ExpiresAtMs = null);
+    string? SessionId = null,
+    long? ExpiresAtMs = null,
+    string? CheckpointId = null,
+    string? MinApproverTrust = null)
+{
+    public DateTimeOffset? ExpiresAt => OuroJson.FromUnixMs(ExpiresAtMs);
+
+    public bool IsExpired(DateTimeOffset now) => ExpiresAt is { } at && at <= now;
+}
 
 public sealed record OuroApprovalDecision(string Decision, string Digest);
+
+/// <summary>The checkpoint a turn stopped at, waiting for the person (<c>TurnReport.approval</c>).</summary>
+public sealed record OuroCheckpointRequest(string CheckpointId, string Digest, string? Tool = null, long? ExpiresAtMs = null);
+
+/// <summary>What came back from one turn: a message, or a decision that resumed a turn (<c>TurnReport</c>).</summary>
+public sealed record OuroTurnResult(
+    string Status,
+    string Text,
+    string? Id = null,
+    string? Session = null,
+    OuroCheckpointRequest? Checkpoint = null,
+    IReadOnlyList<OuroMediaAttachment>? Attachments = null)
+{
+    public static OuroTurnResult Parse(JsonElement raw)
+    {
+        if (raw.ValueKind != JsonValueKind.Object) return new OuroTurnResult("", "");
+        OuroCheckpointRequest? checkpoint = null;
+        if (OuroJson.Obj(raw, "approval") is { } approval &&
+            OuroJson.Str(approval, "checkpoint_id") is { } checkpointId &&
+            OuroJson.Str(approval, "digest") is { } digest)
+        {
+            checkpoint = new OuroCheckpointRequest(checkpointId, digest, OuroJson.Str(approval, "tool"), OuroJson.Long(approval, "expires_at_ms"));
+        }
+        var id = OuroJson.Str(raw, "id") ?? OuroJson.Str(raw, "inbound_key");
+        var attachments = OuroDaemonClient.ParseAttachments(raw, id ?? "turn");
+        return new OuroTurnResult(
+            OuroJson.Str(raw, "status") ?? "",
+            OuroJson.Str(raw, "text") ?? "",
+            id,
+            OuroJson.Str(raw, "session"),
+            checkpoint,
+            attachments.Count > 0 ? attachments : null);
+    }
+
+    /// <summary>The reply to show in the conversation. A broken loop carries a reason, not a reply.</summary>
+    public string ReplyText => Status == "loop_broken" ? "" : Text;
+
+    /// <summary>What the person should know when the turn didn't simply finish; null when it did.</summary>
+    public string? Notice => Status switch
+    {
+        "completed" or "" => null,
+        "completed_truncated" => "Ouro's reply was cut short at its length limit.",
+        "awaiting_approval" => "Ouro is waiting for your approval before it continues.",
+        "loop_broken" => string.IsNullOrWhiteSpace(Text)
+            ? "Ouro stopped this turn because it was repeating itself."
+            : $"Ouro stopped this turn: {Text.Trim()}",
+        "cancelled" => "This turn was cancelled before Ouro finished.",
+        "budget_exceeded" => "Ouro stopped this turn because it reached its budget.",
+        "timed_out" => "Ouro stopped this turn because it ran out of time.",
+        "duplicate" => "Ouro already handled this message.",
+        "in_progress" => "Ouro is still working on this message. Its reply will appear here.",
+        "abandoned" => "Ouro gave up on this turn after repeated failures. Try sending it again.",
+        _ => $"Ouro finished this turn with status \u201C{Status}\u201D.",
+    };
+}
+
+/// <summary>The last webhook the iMessage sense turned away, as <c>doctor</c> reports it.</summary>
+public sealed record OuroWebhookRejection(int Status, string Path, string Reason, long? AtMs = null)
+{
+    public DateTimeOffset? At => OuroJson.FromUnixMs(AtMs);
+}
+
+/// <summary>The iMessage sense's own health, from <c>doctor</c>'s <c>imessage_health</c> (present only when Ouro could reach it).</summary>
+public sealed record OuroIMessageHealth(
+    bool Ok,
+    int ConsecutiveSendFailures = 0,
+    string? LastError = null,
+    int RejectedWebhooks = 0,
+    OuroWebhookRejection? LastWebhookRejection = null,
+    long? LastInboundMs = null)
+{
+    internal static OuroIMessageHealth Parse(JsonElement obj)
+    {
+        OuroWebhookRejection? rejection = null;
+        if (OuroJson.Obj(obj, "last_webhook_rejection") is { } last)
+        {
+            rejection = new OuroWebhookRejection(
+                OuroJson.Int(last, "status") ?? 0,
+                OuroJson.Str(last, "path") ?? "",
+                OuroJson.Str(last, "reason") ?? "",
+                OuroJson.Long(last, "at_ms"));
+        }
+        return new OuroIMessageHealth(
+            OuroJson.Bool(obj, "ok") ?? false,
+            OuroJson.Int(obj, "consecutive_send_failures") ?? 0,
+            OuroJson.Str(obj, "last_error"),
+            OuroJson.Int(obj, "rejected_webhooks") ?? 0,
+            rejection,
+            OuroJson.Long(obj, "last_inbound_ms"));
+    }
+}
+
+/// <summary>One finding from Ouro's doctor check: what's wrong, how to repair it, and who does the repair.</summary>
+/// <param name="Severity"><c>error</c>, <c>warning</c> or <c>info</c>.</param>
+/// <param name="Actor"><c>agent-runnable</c>, <c>human-required</c> or <c>human-choice</c>.</param>
+public sealed record OuroDiagnostic(string Severity, string Code, string Message, string? Actor = null, string? Repair = null)
+{
+    public string Id => $"{Code}|{Message}";
+
+    /// <summary>Who does the repair, in the words a person uses for it.</summary>
+    public string? ActorLabel => Actor switch
+    {
+        "agent-runnable" => "Ouro can fix this",
+        "human-required" => "Needs you",
+        "human-choice" => "Your call",
+        _ => null,
+    };
+
+    internal static OuroDiagnostic? Parse(JsonElement obj)
+    {
+        if (OuroJson.Str(obj, "message") is not { Length: > 0 } message) return null;
+        return new OuroDiagnostic(
+            OuroJson.Str(obj, "severity") ?? "info",
+            OuroJson.Str(obj, "code") ?? "",
+            message,
+            OuroJson.Str(obj, "actor"),
+            OuroJson.Str(obj, "repair") is { Length: > 0 } repair ? repair : null);
+    }
+}
+
+/// <summary>What <c>doctor</c> found that the companion shows (<c>POST /v1/actions/doctor</c>).</summary>
+/// <param name="Diagnostics">Every finding, most severe first.</param>
+public sealed record OuroDoctorReport(bool Ok, OuroIMessageHealth? IMessage, IReadOnlyList<OuroDiagnostic> Diagnostics);
 public sealed record OuroEvent(string Type, JsonElement Data);
 
 public enum OuroConsent { Read, Write, Consequential, PersonOnly }
@@ -310,7 +513,7 @@ public static class OuroActions
             ["set_sense_paused"] = new("set_sense_paused", OuroConsent.Write, "Change sense activity", "Pause or resume the selected sense.", "Pause or resume one sense."),
             ["decide_checkpoint"] = new("decide_checkpoint", OuroConsent.Consequential, "Decide checkpoint", "Approve or deny a checkpoint after checking its digest.", "Record a confirmed decision for the reviewed digest.", "Apply this decision to the checkpoint with the reviewed digest?"),
             ["inspect_obligations"] = new("inspect_obligations", OuroConsent.Read, "View obligations", "See the obligations Ouro is tracking.", "Read tracked obligations."),
-            ["migrate_bundle"] = new("migrate_bundle", OuroConsent.PersonOnly, "Migrate bundle", "Move this agent bundle to the selected destination.", "The person must start bundle migration.", PersonOnlyHow: "Open the Ouro companion and choose Migrate bundle."),
+            ["migrate_bundle"] = new("migrate_bundle", OuroConsent.PersonOnly, "Import v1 history", "Import this agent's Ouro v1 records into its v2 store, in place.", "The person must start the import of v1 history.", PersonOnlyHow: "Open the Ouro companion and choose Import v1 history."),
         };
 }
 

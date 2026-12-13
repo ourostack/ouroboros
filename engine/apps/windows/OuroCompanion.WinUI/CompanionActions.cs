@@ -32,10 +32,11 @@ internal static class CompanionActions
         McpToolsJson: "[]",
         Actions: Actions);
 
-    public static OuroActionRuntime CreateRuntime(OuroDaemonClient client) =>
+    /// <param name="client">The Ouro to call, asked each time: after Ouro restarts, the companion talks to it on a new address.</param>
+    public static OuroActionRuntime CreateRuntime(Func<OuroDaemonClient> client) =>
         new(Catalog, async (action, input, cancellationToken) =>
         {
-            var result = await client.InvokeActionAsync(action.Id, input, cancellationToken).ConfigureAwait(false);
+            var result = await client().InvokeActionAsync(action.Id, input, cancellationToken).ConfigureAwait(false);
             var output = JsonNode.Parse(result.GetRawText());
             return output as JsonObject ?? new JsonObject { ["result"] = output };
         });

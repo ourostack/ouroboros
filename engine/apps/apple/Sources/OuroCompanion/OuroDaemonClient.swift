@@ -25,7 +25,7 @@ public struct URLSessionOuroTransport: OuroHTTPTransport {
     public func send(_ request: URLRequest) async throws -> OuroHTTPResponse {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
-            throw OuroDaemonError.invalidResponse("The daemon returned a non-HTTP response. Check that Ouro is running locally.")
+            throw OuroDaemonError.invalidResponse("Something other than Ouro answered on this address. Check that Ouro is running locally.")
         }
         return OuroHTTPResponse(statusCode: http.statusCode, data: data)
     }
@@ -34,23 +34,102 @@ public struct URLSessionOuroTransport: OuroHTTPTransport {
 public enum OuroDaemonError: Error, Equatable, LocalizedError {
     case invalidConfiguration(String)
     case invalidResponse(String)
-    case http(status: Int, body: String)
+    /// Nothing answered at Ouro's address: it stopped, or it restarted on a new address.
+    case unreachable(address: String)
+    /// Ouro took the request but didn't answer within the companion's wait.
+    case timedOut(address: String)
+    /// Ouro answered with its error envelope, `{"ok":false,"error":{"code":…,"message":…}}`.
+    case daemon(status: Int, code: String?, message: String)
     case staleDigest
+
+    /// True when Ouro may have restarted with a new address or token, so the companion should look for it again.
+    public var suggestsRediscovery: Bool {
+        switch self {
+        case .unreachable: true
+        case .daemon(let status, _, _): status == 401
+        default: false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration(let reason), .invalidResponse(let reason):
             return reason
-        case .http(let status, let body):
-            return "Ouro returned HTTP \(status): \(body). Check daemon status and the bearer token, then retry."
+        case .unreachable(let address):
+            return "Ouro isn't answering at \(address). Start it with `ouro-v2 up`; the companion reconnects when it's back."
+        case .timedOut(let address):
+            return "Ouro at \(address) didn't answer in time. It may still be working on this, and anything it finishes appears here."
+        case .daemon(let status, let code, let message):
+            return Self.describe(status: status, code: code, message: message)
         case .staleDigest:
-            return "This checkpoint changed after review. Refresh approvals and review the new digest before deciding."
+            return "This checkpoint changed after you reviewed it. Review the new version before deciding."
+        }
+    }
+
+    static func describe(status: Int, code: String?, message: String) -> String {
+        // Ouro's own messages already name their next step ("run `ouro-v2 auth --provider …`"), so they pass
+        // through as one sentence rather than gaining a second, generic hint.
+        let said = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capitalized = said.prefix(1).uppercased() + said.dropFirst()
+        let sentence = capitalized.isEmpty ? "" : (capitalized.hasSuffix(".") ? capitalized : capitalized + ".")
+        switch (status, code) {
+        case (401, _):
+            return "Ouro didn't accept the companion's access token. Ouro makes a new token each time it starts; reconnect to pick up the current one."
+        case (_, "bundle_not_ready"?):
+            return "\(sentence) The Overview lists each problem and its fix.".trimmingCharacters(in: .whitespaces)
+        case (404, "unknown_action"?), (404, "unknown_view"?), (404, "not_found"?):
+            return "This version of Ouro doesn't offer that. \(sentence) Update Ouro, then try again.".replacingOccurrences(of: "  ", with: " ")
+        case (503, "sense_host_unavailable"?):
+            return "Ouro has no senses connected right now, so it can't send through one."
+        default:
+            return sentence.isEmpty ? "Ouro answered with HTTP \(status)." : sentence
         }
     }
 }
 
 public struct OuroHealth: Codable, Equatable, Sendable {
     public let status: String
+    public let agent: String?
+    public let engine: OuroEngineInfo?
+    public let pid: Int?
+    public let uptimeMs: Int64?
+    public let paused: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status, agent, engine, pid, paused
+        case uptimeMs = "uptime_ms"
+    }
+
+    public init(status: String, agent: String? = nil, engine: OuroEngineInfo? = nil, pid: Int? = nil, uptimeMs: Int64? = nil, paused: Bool? = nil) {
+        self.status = status
+        self.agent = agent
+        self.engine = engine
+        self.pid = pid
+        self.uptimeMs = uptimeMs
+        self.paused = paused
+    }
+}
+
+/// How many diagnostics of each severity Ouro found in its bundle (`/v1/status` `diagnostics`).
+public struct OuroDiagnosticCounts: Codable, Equatable, Sendable {
+    public let error: Int
+    public let warning: Int
+    public let info: Int
+
+    public init(error: Int = 0, warning: Int = 0, info: Int = 0) {
+        self.error = error
+        self.warning = warning
+        self.info = info
+    }
+
+    enum CodingKeys: String, CodingKey { case error, warning, info }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        error = try container.decodeIfPresent(Int.self, forKey: .error) ?? 0
+        warning = try container.decodeIfPresent(Int.self, forKey: .warning) ?? 0
+        info = try container.decodeIfPresent(Int.self, forKey: .info) ?? 0
+    }
 }
 
 public struct OuroEngineInfo: Codable, Equatable, Sendable {
@@ -247,6 +326,7 @@ public struct OuroStatus: Codable, Equatable, Sendable {
     public let snapshotDirty: Bool?
     public let mcpServers: OuroMcpServersStatus?
     public let state: OuroRuntimeState?
+    public let diagnostics: OuroDiagnosticCounts?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -264,6 +344,7 @@ public struct OuroStatus: Codable, Equatable, Sendable {
         case snapshotDirty = "snapshot_dirty"
         case mcpServers = "mcp_servers"
         case state
+        case diagnostics
     }
 
     public init(
@@ -281,7 +362,8 @@ public struct OuroStatus: Codable, Equatable, Sendable {
         runningJobs: Int? = nil,
         snapshotDirty: Bool? = nil,
         mcpServers: OuroMcpServersStatus? = nil,
-        state: OuroRuntimeState? = nil
+        state: OuroRuntimeState? = nil,
+        diagnostics: OuroDiagnosticCounts? = nil
     ) {
         self.status = status
         self.message = message
@@ -298,32 +380,7 @@ public struct OuroStatus: Codable, Equatable, Sendable {
         self.snapshotDirty = snapshotDirty
         self.mcpServers = mcpServers
         self.state = state
-    }
-}
-
-public struct OuroSkillInfo: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { name }
-    public let name: String
-    public let description: String?
-
-    public init(name: String, description: String? = nil) {
-        self.name = name
-        self.description = description
-    }
-}
-
-public struct OuroPluginInfo: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { name }
-    public let name: String
-    public let version: String?
-    public let skills: [String]
-    public let mcpServers: [String]
-
-    public init(name: String, version: String? = nil, skills: [String] = [], mcpServers: [String] = []) {
-        self.name = name
-        self.version = version
-        self.skills = skills
-        self.mcpServers = mcpServers
+        self.diagnostics = diagnostics
     }
 }
 
@@ -355,34 +412,6 @@ public struct OuroContinuityItem: Codable, Equatable, Identifiable, Sendable {
         self.lastRun = lastRun
         self.summary = summary
         self.dueAt = dueAt
-    }
-}
-
-public struct OuroBundleInfo: Equatable, Sendable {
-    public let agent: String?
-    public let engineMarker: String?
-    public let lanes: OuroLanes?
-    public let skills: [OuroSkillInfo]
-    public let plugins: [OuroPluginInfo]
-    public let habits: [OuroContinuityItem]
-    public let scheduledTasks: [OuroContinuityItem]
-
-    public init(
-        agent: String? = nil,
-        engineMarker: String? = nil,
-        lanes: OuroLanes? = nil,
-        skills: [OuroSkillInfo] = [],
-        plugins: [OuroPluginInfo] = [],
-        habits: [OuroContinuityItem] = [],
-        scheduledTasks: [OuroContinuityItem] = []
-    ) {
-        self.agent = agent
-        self.engineMarker = engineMarker
-        self.lanes = lanes
-        self.skills = skills
-        self.plugins = plugins
-        self.habits = habits
-        self.scheduledTasks = scheduledTasks
     }
 }
 
@@ -460,6 +489,11 @@ public struct OuroMessage: Codable, Equatable, Identifiable, Sendable {
         self.isStreaming = isStreaming
     }
 
+    /// Whether there is anything for a person to read or see.
+    public var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
@@ -477,13 +511,15 @@ public struct OuroConversation: Codable, Equatable, Identifiable, Sendable {
     public var preview: String?
     public var unread: Bool
     public var messages: [OuroMessage]?
+    public var updatedAt: Date?
 
-    public init(id: String, title: String, preview: String? = nil, unread: Bool = false, messages: [OuroMessage]? = nil) {
+    public init(id: String, title: String, preview: String? = nil, unread: Bool = false, messages: [OuroMessage]? = nil, updatedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.preview = preview
         self.unread = unread
         self.messages = messages
+        self.updatedAt = updatedAt
     }
 }
 
@@ -578,17 +614,101 @@ public struct OuroSearchResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// A sense's own health report, when it sends one (`/v1/senses` `health`).
+public struct OuroSenseHealth: Codable, Equatable, Sendable {
+    public let status: String
+    public let detail: String?
+
+    public init(status: String, detail: String? = nil) {
+        self.status = status
+        self.detail = detail
+    }
+}
+
 public struct OuroSense: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String
+    /// The sense's health status (`needs_config`, `ready`, `running`, `error`) when it reports one;
+    /// otherwise `connected`, `configured` (on, not connected) or `disabled`.
     public let status: String
     public var paused: Bool
+    public let enabled: Bool
+    public let connected: Bool
+    public let health: OuroSenseHealth?
 
-    public init(id: String, name: String, status: String, paused: Bool) {
+    enum CodingKeys: String, CodingKey {
+        case id, name, status, paused, enabled, connected, health
+    }
+
+    public init(id: String, name: String, status: String, paused: Bool, enabled: Bool = true, connected: Bool = false, health: OuroSenseHealth? = nil) {
         self.id = id
         self.name = name
         self.status = status
         self.paused = paused
+        self.enabled = enabled
+        self.connected = connected
+        self.health = health
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        paused = try container.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        connected = try container.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        health = try container.decodeIfPresent(OuroSenseHealth.self, forKey: .health)
+    }
+
+    /// What the person needs to know about this sense, from the most pressing down.
+    public var condition: OuroSenseCondition {
+        if paused { return .paused }
+        switch status.lowercased() {
+        case "error": return .error
+        case "needs_config": return .needsSetup
+        case "running": return .healthy("Running")
+        case "ready": return .healthy("Ready")
+        case "connected": return .healthy("Connected")
+        case "configured": return .notConnected
+        case "disabled": return .off
+        default: return .unknown(status.replacingOccurrences(of: "_", with: " ").capitalized)
+        }
+    }
+
+    /// The sense's own words about its health, or a plain explanation of a state that needs one.
+    public var conditionDetail: String? {
+        if let detail = health?.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            return detail
+        }
+        switch condition {
+        case .notConnected: return "Turned on in agent.json, but its sense isn't connected to Ouro."
+        case .needsSetup: return "This sense needs setup before Ouro can use it. `ouro-v2 doctor` says what's missing."
+        case .error: return "This sense reported an error. Check `ouro-v2 doctor` for details."
+        default: return nil
+        }
+    }
+}
+
+public enum OuroSenseCondition: Equatable, Sendable {
+    case paused
+    case error
+    case needsSetup
+    case healthy(String)
+    case notConnected
+    case off
+    case unknown(String)
+
+    public var label: String {
+        switch self {
+        case .paused: "Paused"
+        case .error: "Error"
+        case .needsSetup: "Needs setup"
+        case .healthy(let label): label
+        case .notConnected: "Not connected"
+        case .off: "Off"
+        case .unknown(let label): label
+        }
     }
 }
 
@@ -596,10 +716,14 @@ public struct OuroApproval: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let title: String
     public let digest: String
+    /// Ouro's redacted description of the request; the raw `arguments` are never shown.
     public let summary: String?
     public let tool: String?
     public let sessionID: String?
+    public let checkpointID: String?
     public let expiresAtMs: Int64?
+    public let minApproverTrust: String?
+    public let arguments: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -608,7 +732,10 @@ public struct OuroApproval: Codable, Equatable, Identifiable, Sendable {
         case summary
         case tool
         case sessionID = "session_id"
+        case checkpointID = "checkpoint_id"
         case expiresAtMs = "expires_at_ms"
+        case minApproverTrust = "min_approver_trust"
+        case arguments
     }
 
     public init(
@@ -618,7 +745,10 @@ public struct OuroApproval: Codable, Equatable, Identifiable, Sendable {
         summary: String? = nil,
         tool: String? = nil,
         sessionID: String? = nil,
-        expiresAtMs: Int64? = nil
+        checkpointID: String? = nil,
+        expiresAtMs: Int64? = nil,
+        minApproverTrust: String? = nil,
+        arguments: JSONValue? = nil
     ) {
         self.id = id
         self.title = title
@@ -626,7 +756,208 @@ public struct OuroApproval: Codable, Equatable, Identifiable, Sendable {
         self.summary = summary
         self.tool = tool
         self.sessionID = sessionID
+        self.checkpointID = checkpointID
         self.expiresAtMs = expiresAtMs
+        self.minApproverTrust = minApproverTrust
+        self.arguments = arguments
+    }
+
+    public var expiresAt: Date? {
+        expiresAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+    }
+
+    public func isExpired(at now: Date) -> Bool {
+        guard let expiresAt else { return false }
+        return expiresAt <= now
+    }
+}
+
+/// The checkpoint a turn stopped at, waiting for the person (`TurnReport.approval`).
+public struct OuroCheckpointRequest: Equatable, Sendable {
+    public let checkpointID: String
+    public let digest: String
+    public let tool: String?
+    public let expiresAtMs: Int64?
+}
+
+/// What came back from one turn: a message, or a decision that resumed a turn (`TurnReport`).
+public struct OuroTurnResult: Equatable, Sendable {
+    public let status: String
+    public let text: String
+    public let id: String?
+    public let session: String?
+    public let checkpoint: OuroCheckpointRequest?
+    public let attachments: [OuroMediaAttachment]
+
+    public init(status: String, text: String, id: String? = nil, session: String? = nil, checkpoint: OuroCheckpointRequest? = nil, attachments: [OuroMediaAttachment] = []) {
+        self.status = status
+        self.text = text
+        self.id = id
+        self.session = session
+        self.checkpoint = checkpoint
+        self.attachments = attachments
+    }
+
+    public static func parse(_ raw: JSONValue) -> OuroTurnResult {
+        guard case .object(let obj) = raw else { return OuroTurnResult(status: "", text: "") }
+        var checkpoint: OuroCheckpointRequest?
+        if case .object(let approval)? = obj["approval"],
+           let checkpointID = OuroDaemonClient.string(approval, "checkpoint_id"),
+           let digest = OuroDaemonClient.string(approval, "digest") {
+            checkpoint = OuroCheckpointRequest(
+                checkpointID: checkpointID,
+                digest: digest,
+                tool: OuroDaemonClient.string(approval, "tool"),
+                expiresAtMs: OuroDaemonClient.int64(approval, "expires_at_ms")
+            )
+        }
+        let id = OuroDaemonClient.string(obj, "id") ?? OuroDaemonClient.string(obj, "inbound_key")
+        return OuroTurnResult(
+            status: OuroDaemonClient.string(obj, "status") ?? "",
+            text: OuroDaemonClient.string(obj, "text") ?? "",
+            id: id,
+            session: OuroDaemonClient.string(obj, "session"),
+            checkpoint: checkpoint,
+            attachments: OuroDaemonClient.parseAttachments(obj, messageID: id ?? "turn")
+        )
+    }
+
+    /// The reply to show in the conversation. A broken loop carries a reason, not a reply.
+    public var replyText: String {
+        status == "loop_broken" ? "" : text
+    }
+
+    /// What the person should know when the turn didn't simply finish; nil when it did.
+    public var notice: String? {
+        switch status {
+        case "completed", "":
+            return nil
+        case "completed_truncated":
+            return "Ouro's reply was cut short at its length limit."
+        case "awaiting_approval":
+            return "Ouro is waiting for your approval before it continues."
+        case "loop_broken":
+            let reason = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return reason.isEmpty ? "Ouro stopped this turn because it was repeating itself." : "Ouro stopped this turn: \(reason)"
+        case "cancelled":
+            return "This turn was cancelled before Ouro finished."
+        case "budget_exceeded":
+            return "Ouro stopped this turn because it reached its budget."
+        case "timed_out":
+            return "Ouro stopped this turn because it ran out of time."
+        case "duplicate":
+            return "Ouro already handled this message."
+        case "in_progress":
+            return "Ouro is still working on this message. Its reply will appear here."
+        case "abandoned":
+            return "Ouro gave up on this turn after repeated failures. Try sending it again."
+        default:
+            return "Ouro finished this turn with status \u{201C}\(status)\u{201D}."
+        }
+    }
+}
+
+/// The last webhook the iMessage sense turned away, as `doctor` reports it.
+public struct OuroWebhookRejection: Equatable, Sendable {
+    public let status: Int
+    public let path: String
+    public let reason: String
+    public let atMs: Int64?
+
+    public var at: Date? { atMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
+}
+
+/// The iMessage sense's own health, from `doctor`'s `imessage_health` (present only when Ouro could reach it).
+public struct OuroIMessageHealth: Equatable, Sendable {
+    public let ok: Bool
+    public let consecutiveSendFailures: Int
+    public let lastError: String?
+    public let rejectedWebhooks: Int
+    public let lastWebhookRejection: OuroWebhookRejection?
+    public let lastInboundMs: Int64?
+
+    public init(ok: Bool, consecutiveSendFailures: Int = 0, lastError: String? = nil, rejectedWebhooks: Int = 0, lastWebhookRejection: OuroWebhookRejection? = nil, lastInboundMs: Int64? = nil) {
+        self.ok = ok
+        self.consecutiveSendFailures = consecutiveSendFailures
+        self.lastError = lastError
+        self.rejectedWebhooks = rejectedWebhooks
+        self.lastWebhookRejection = lastWebhookRejection
+        self.lastInboundMs = lastInboundMs
+    }
+
+    static func parse(_ obj: [String: JSONValue]) -> OuroIMessageHealth {
+        var rejection: OuroWebhookRejection?
+        if case .object(let last)? = obj["last_webhook_rejection"] {
+            rejection = OuroWebhookRejection(
+                status: OuroDaemonClient.int(last, "status") ?? 0,
+                path: OuroDaemonClient.string(last, "path") ?? "",
+                reason: OuroDaemonClient.string(last, "reason") ?? "",
+                atMs: OuroDaemonClient.int64(last, "at_ms")
+            )
+        }
+        return OuroIMessageHealth(
+            ok: OuroDaemonClient.bool(obj, "ok") ?? false,
+            consecutiveSendFailures: OuroDaemonClient.int(obj, "consecutive_send_failures") ?? 0,
+            lastError: OuroDaemonClient.string(obj, "last_error"),
+            rejectedWebhooks: OuroDaemonClient.int(obj, "rejected_webhooks") ?? 0,
+            lastWebhookRejection: rejection,
+            lastInboundMs: OuroDaemonClient.int64(obj, "last_inbound_ms")
+        )
+    }
+}
+
+/// One finding from Ouro's doctor check: what's wrong, how to repair it, and who does the repair.
+public struct OuroDiagnostic: Equatable, Identifiable, Sendable {
+    public var id: String { "\(code)|\(message)" }
+    /// `error`, `warning` or `info`.
+    public let severity: String
+    public let code: String
+    public let message: String
+    /// `agent-runnable`, `human-required` or `human-choice`.
+    public let actor: String?
+    public let repair: String?
+
+    public init(severity: String, code: String, message: String, actor: String? = nil, repair: String? = nil) {
+        self.severity = severity
+        self.code = code
+        self.message = message
+        self.actor = actor
+        self.repair = repair
+    }
+
+    /// Who does the repair, in the words a person uses for it.
+    public var actorLabel: String? {
+        switch actor {
+        case "agent-runnable"?: "Ouro can fix this"
+        case "human-required"?: "Needs you"
+        case "human-choice"?: "Your call"
+        default: nil
+        }
+    }
+
+    static func parse(_ obj: [String: JSONValue]) -> OuroDiagnostic? {
+        guard let message = OuroDaemonClient.string(obj, "message"), !message.isEmpty else { return nil }
+        return OuroDiagnostic(
+            severity: OuroDaemonClient.string(obj, "severity") ?? "info",
+            code: OuroDaemonClient.string(obj, "code") ?? "",
+            message: message,
+            actor: OuroDaemonClient.string(obj, "actor"),
+            repair: OuroDaemonClient.string(obj, "repair").flatMap { $0.isEmpty ? nil : $0 }
+        )
+    }
+}
+
+/// What `doctor` found that the companion shows (`POST /v1/actions/doctor`).
+public struct OuroDoctorReport: Equatable, Sendable {
+    public let ok: Bool
+    public let imessage: OuroIMessageHealth?
+    /// Every finding, most severe first.
+    public let diagnostics: [OuroDiagnostic]
+
+    public init(ok: Bool, imessage: OuroIMessageHealth? = nil, diagnostics: [OuroDiagnostic] = []) {
+        self.ok = ok
+        self.imessage = imessage
+        self.diagnostics = diagnostics
     }
 }
 
@@ -720,34 +1051,47 @@ private struct ApprovalsEnvelope: Decodable {
 }
 
 public struct OuroDaemonClient: Sendable {
-    private let baseURL: URL
+    public let baseURL: URL
     private let bearerToken: String
     private let transport: any OuroHTTPTransport
 
+    /// How long a read waits; the daemon's own client waits as long.
+    static let readTimeout: TimeInterval = 30
+    /// How long a turn, decision or action waits: Ouro answers these only when the turn ends.
+    static let turnTimeout: TimeInterval = 300
+
     public init(baseURL: URL, bearerToken: String, transport: any OuroHTTPTransport = URLSessionOuroTransport()) throws {
-        guard baseURL.scheme == "http", baseURL.host == "127.0.0.1", baseURL.port != nil,
-              baseURL.path.isEmpty || baseURL.path == "/", baseURL.query == nil, baseURL.fragment == nil else {
-            throw OuroDaemonError.invalidConfiguration("Use the daemon's loopback URL, such as http://127.0.0.1:4318.")
+        guard Self.isLoopback(baseURL) else {
+            throw OuroDaemonError.invalidConfiguration("Use Ouro's loopback address, such as http://127.0.0.1:52011. The companion never connects anywhere else.")
         }
         guard !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw OuroDaemonError.invalidConfiguration("A bearer token is required. Load it from the platform's secure credential store.")
+            throw OuroDaemonError.invalidConfiguration("An access token is required. Ouro writes it to its bundle's state/daemon.json when it starts.")
         }
         self.baseURL = baseURL
         self.bearerToken = bearerToken
         self.transport = transport
     }
 
+    /// True for `http://` on this machine's loopback with a port and nothing else.
+    public static func isLoopback(_ url: URL) -> Bool {
+        guard url.scheme == "http", let host = url.host, url.port != nil,
+              url.user == nil, url.password == nil,
+              url.path.isEmpty || url.path == "/", url.query == nil, url.fragment == nil else { return false }
+        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host.lowercased())
+    }
+
+    /// `host:port`, as people see it in errors.
+    public var address: String {
+        "\(baseURL.host ?? "127.0.0.1"):\(baseURL.port.map(String.init) ?? "")"
+    }
+
+    /// Whether `other` talks to the same running Ouro with the same token.
+    public func isSameDaemon(as other: OuroDaemonClient) -> Bool {
+        baseURL == other.baseURL && bearerToken == other.bearerToken
+    }
+
     public func health() async throws -> OuroHealth { try await get("v1/health") }
     public func status() async throws -> OuroStatus { try await get("v1/status") }
-
-    public func bundle() async throws -> OuroBundleInfo? {
-        do {
-            let raw: JSONValue = try await get("v1/bundle")
-            return try Self.parseBundle(raw)
-        } catch OuroDaemonError.http(status: 404, _) {
-            return nil
-        }
-    }
 
     public func conversations() async throws -> [OuroConversation] {
         let raw: JSONValue = try await get("v1/conversations")
@@ -757,26 +1101,36 @@ public struct OuroDaemonClient: Sendable {
         } else if case .array(let list) = raw {
             target = list
         } else {
-            throw OuroDaemonError.invalidResponse("The response for v1/conversations did not match the companion API contract. Check the daemon version and retry.")
+            throw OuroDaemonError.invalidResponse("Ouro's conversation list wasn't in the shape the companion expects. Update Ouro and the companion together.")
         }
 
         var result: [OuroConversation] = []
         for item in target {
             guard case .object(let obj) = item, let id = Self.string(obj, "id"), !id.isEmpty else {
-                throw OuroDaemonError.invalidResponse("A conversation entry in v1/conversations was missing its id.")
+                throw OuroDaemonError.invalidResponse("A conversation in Ouro's list had no id. Update Ouro and the companion together.")
             }
             let title = Self.string(obj, "title") ?? id
             let preview = Self.string(obj, "preview") ?? Self.string(obj, "last_preview")
             let unread = Self.bool(obj, "unread") ?? false
             var messages: [OuroMessage]? = nil
             if case .array(let messageValues)? = obj["messages"] {
-                messages = messageValues.enumerated().map { idx, val in
-                    Self.parseMessage(val, fallbackID: "\(id)-m-\(idx)")
-                }
+                // Tool calls and tool results carry no text; the person reads the words and the pictures.
+                messages = messageValues.enumerated()
+                    .map { idx, val in Self.parseMessage(val, fallbackID: "\(id)-m-\(idx)") }
+                    .filter(\.hasContent)
             }
-            result.append(OuroConversation(id: id, title: title, preview: preview, unread: unread, messages: messages))
+            let updatedAt = Self.int64(obj, "updated_at_ms").map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+            result.append(OuroConversation(id: id, title: title, preview: preview, unread: unread, messages: messages, updatedAt: updatedAt))
         }
-        return result
+        // Most recent first, as Messages and Mail list them; Ouro lists them by file name.
+        return result.enumerated().sorted { lhs, rhs in
+            switch (lhs.element.updatedAt, rhs.element.updatedAt) {
+            case let (l?, r?) where l != r: return l > r
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
     }
 
     public func continuity() async throws -> OuroContinuitySnapshot {
@@ -808,30 +1162,25 @@ public struct OuroDaemonClient: Sendable {
         if case .array(let array) = raw {
             return OuroContinuitySnapshot(obligations: Self.parseObligations(array, defaultLane: nil))
         }
-        throw OuroDaemonError.invalidResponse("The response for v1/obligations did not match the companion API contract. Check the daemon version and retry.")
+        throw OuroDaemonError.invalidResponse("Ouro's obligations weren't in the shape the companion expects. Update Ouro and the companion together.")
     }
 
     public func obligations() async throws -> [OuroObligation] {
         try await continuity().obligations
     }
 
+    /// Searches the diary, notes and arc records through the declared `search` action (`POST /v1/actions/search`).
     public func search(query: String) async throws -> OuroSearchResponse {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return OuroSearchResponse(query: "", matches: [], truncated: false)
         }
-        let encodedQuery = Self.queryValue(trimmed)
-        let raw: JSONValue
-        do {
-            raw = try await get("v1/search?q=\(encodedQuery)")
-        } catch OuroDaemonError.http(status: 404, _) {
-            raw = try await post("v1/actions/search", body: ["query": trimmed])
-        }
+        let raw: JSONValue = try await post("v1/actions/search", body: ["query": trimmed], timeout: Self.readTimeout)
         return Self.parseSearchResponse(raw, fallbackQuery: trimmed)
     }
 
     public func senses() async throws -> [OuroSense] {
-        let data = try await sendRaw("v1/senses", method: "GET", body: Optional<String>.none)
+        let data = try await sendRaw("v1/senses", method: "GET", body: Optional<String>.none, timeout: Self.readTimeout)
         if let wrapped = try? JSONDecoder.ouro.decode(SensesEnvelope.self, from: data) {
             return wrapped.senses
         }
@@ -839,116 +1188,69 @@ public struct OuroDaemonClient: Sendable {
     }
 
     public func approvals() async throws -> [OuroApproval] {
-        let data = try await sendRaw("v1/approvals", method: "GET", body: Optional<String>.none)
+        let data = try await sendRaw("v1/approvals", method: "GET", body: Optional<String>.none, timeout: Self.readTimeout)
         if let wrapped = try? JSONDecoder.ouro.decode(ApprovalsEnvelope.self, from: data) {
             return wrapped.approvals
         }
         return try decode(data, path: "v1/approvals")
     }
+
     public func composedView(_ view: String) async throws -> JSONValue {
         try await get("v1/composed-ui/\(try Self.segment(view))")
     }
 
-    public func sendMessage(conversationID: String, text: String) async throws -> OuroMessage {
+    /// Runs one turn in the conversation and returns when Ouro finishes it. `inboundKey` comes back as the
+    /// reply's `id`, here and on the `turn_completed` event, so the two are one message.
+    public func sendMessage(conversationID: String, text: String, inboundKey: String) async throws -> OuroTurnResult {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw OuroDaemonError.invalidConfiguration("Message text cannot be empty.")
+            throw OuroDaemonError.invalidConfiguration("Write a message before sending.")
         }
-        let raw: JSONValue = try await post("v1/conversations/\(try Self.segment(conversationID))/messages", body: ["text": text])
-        return Self.parseMessage(raw, fallbackID: "\(conversationID)-reply-\(Int(Date().timeIntervalSince1970 * 1000))")
+        let raw: JSONValue = try await post(
+            "v1/conversations/\(try Self.segment(conversationID))/messages",
+            body: ["text": text, "inbound_key": inboundKey],
+            timeout: Self.turnTimeout
+        )
+        return OuroTurnResult.parse(raw)
     }
 
-    public func decideApproval(id: String, decision: OuroDecision, digest: String) async throws -> JSONValue {
-        try await post("v1/approvals/\(try Self.segment(id))/decide", body: ["decision": decision.rawValue, "digest": digest])
+    /// Decides a checkpoint with the digest the person reviewed; Ouro resumes the turn and returns its result.
+    public func decideApproval(id: String, decision: OuroDecision, digest: String) async throws -> OuroTurnResult {
+        let raw: JSONValue = try await post(
+            "v1/approvals/\(try Self.segment(id))/decide",
+            body: ["decision": decision.rawValue, "digest": digest],
+            timeout: Self.turnTimeout
+        )
+        return OuroTurnResult.parse(raw)
+    }
+
+    /// Runs Ouro's read-only `doctor` check, which carries the iMessage sense's own health when Ouro can reach it.
+    public func doctor() async throws -> OuroDoctorReport {
+        let raw: JSONValue = try await post("v1/actions/doctor", body: [String: String](), timeout: Self.readTimeout)
+        guard case .object(let outer) = raw else {
+            throw OuroDaemonError.invalidResponse("Ouro's doctor report wasn't in the shape the companion expects. Update Ouro and the companion together.")
+        }
+        let data: [String: JSONValue]
+        if case .object(let inner)? = outer["data"] { data = inner } else { data = outer }
+        var imessage: OuroIMessageHealth?
+        if case .object(let health)? = data["imessage_health"] {
+            imessage = OuroIMessageHealth.parse(health)
+        }
+        var diagnostics: [OuroDiagnostic] = []
+        if case .array(let items)? = data["diagnostics"] {
+            for case .object(let item) in items {
+                if let diagnostic = OuroDiagnostic.parse(item) { diagnostics.append(diagnostic) }
+            }
+        }
+        let rank = ["error": 0, "warning": 1, "info": 2]
+        let ordered = diagnostics.enumerated().sorted { lhs, rhs in
+            let (l, r) = (rank[lhs.element.severity] ?? 3, rank[rhs.element.severity] ?? 3)
+            return l == r ? lhs.offset < rhs.offset : l < r
+        }.map(\.element)
+        return OuroDoctorReport(ok: Self.bool(data, "ok") ?? false, imessage: imessage, diagnostics: ordered)
     }
 
     public func invokeAction<Input: Encodable>(name: String, input: Input) async throws -> JSONValue {
-        try await post("v1/actions/\(try Self.segment(name))", body: input)
-    }
-
-    static func parseBundle(_ raw: JSONValue) throws -> OuroBundleInfo {
-        guard case .object(let outer) = raw else {
-            throw OuroDaemonError.invalidResponse("The response for v1/bundle did not match the companion API contract. Check the daemon version and retry.")
-        }
-        let root: [String: JSONValue]
-        if case .object(let data)? = outer["data"] {
-            root = data
-        } else {
-            root = outer
-        }
-
-        let lanes: OuroLanes?
-        if case .object(let lanesObj)? = root["lanes"] {
-            let outward = Self.parseLane(lanesObj["outward"])
-            let inner = Self.parseLane(lanesObj["inner"])
-            lanes = (outward != nil || inner != nil) ? OuroLanes(outward: outward, inner: inner) : nil
-        } else {
-            lanes = nil
-        }
-
-        var skills: [OuroSkillInfo] = []
-        if case .array(let skillValues)? = root["skills"] {
-            for val in skillValues {
-                switch val {
-                case .string(let name) where !name.isEmpty:
-                    skills.append(OuroSkillInfo(name: name))
-                case .object(let obj):
-                    if let name = Self.string(obj, "name"), !name.isEmpty {
-                        skills.append(OuroSkillInfo(name: name, description: Self.string(obj, "description")))
-                    }
-                default:
-                    continue
-                }
-            }
-        }
-
-        var plugins: [OuroPluginInfo] = []
-        if case .array(let pluginValues)? = root["plugins"] {
-            for val in pluginValues {
-                switch val {
-                case .string(let name) where !name.isEmpty:
-                    plugins.append(OuroPluginInfo(name: name))
-                case .object(let obj):
-                    if let name = Self.string(obj, "name"), !name.isEmpty {
-                        plugins.append(OuroPluginInfo(
-                            name: name,
-                            version: Self.string(obj, "version"),
-                            skills: Self.stringArray(obj["skills"]),
-                            mcpServers: Self.stringArray(obj["mcp_servers"] ?? obj["mcpServers"])
-                        ))
-                    }
-                default:
-                    continue
-                }
-            }
-        }
-
-        let habits = Self.parseContinuityList(root["habits"], kind: "habit")
-        let scheduled = Self.parseContinuityList(
-            root["scheduled_tasks"] ?? root["scheduledTasks"] ?? root["tasks"],
-            kind: "scheduled_task"
-        )
-
-        return OuroBundleInfo(
-            agent: Self.string(root, "agent"),
-            engineMarker: Self.string(root, "engine_marker") ?? Self.string(root, "engineMarker"),
-            lanes: lanes,
-            skills: skills,
-            plugins: plugins,
-            habits: habits,
-            scheduledTasks: scheduled
-        )
-    }
-
-    static func parseLane(_ raw: JSONValue?) -> OuroLaneConfig? {
-        guard case .object(let obj)? = raw else { return nil }
-        return OuroLaneConfig(
-            provider: Self.string(obj, "provider"),
-            model: Self.string(obj, "model"),
-            maxTokens: Self.int(obj, "max_tokens") ?? Self.int(obj, "maxTokens"),
-            effort: Self.string(obj, "effort"),
-            thinking: Self.bool(obj, "thinking"),
-            complete: Self.bool(obj, "complete")
-        )
+        try await post("v1/actions/\(try Self.segment(name))", body: input, timeout: Self.turnTimeout)
     }
 
     static func parseObligations(_ values: [JSONValue], defaultLane: String?) -> [OuroObligation] {
@@ -1165,9 +1467,9 @@ public struct OuroDaemonClient: Sendable {
         }
     }
 
-    private static func queryValue(_ value: String) -> String {
-        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#%"))
-        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    static func int64(_ obj: [String: JSONValue], _ key: String) -> Int64? {
+        guard case .number(let val)? = obj[key], val.isFinite else { return nil }
+        return Int64(val)
     }
 
     public func events() -> AsyncThrowingStream<OuroEvent, Error> {
@@ -1175,16 +1477,18 @@ public struct OuroDaemonClient: Sendable {
             let task = Task {
                 do {
                     guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-                        throw OuroDaemonError.invalidConfiguration("Could not build the daemon event URL.")
+                        throw OuroDaemonError.invalidConfiguration("Could not build Ouro's event address.")
                     }
                     components.scheme = "ws"
                     components.path = "/v1/events"
                     guard let url = components.url else {
-                        throw OuroDaemonError.invalidConfiguration("Could not build the daemon event URL.")
+                        throw OuroDaemonError.invalidConfiguration("Could not build Ouro's event address.")
                     }
                     var request = URLRequest(url: url)
                     request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
                     let socket = URLSession.shared.webSocketTask(with: request)
+                    // A finished turn's event carries its whole report; allow more than the 1 MB default.
+                    socket.maximumMessageSize = 16 * 1024 * 1024
                     socket.resume()
                     defer { socket.cancel(with: .goingAway, reason: nil) }
                     while !Task.isCancelled {
@@ -1194,7 +1498,7 @@ public struct OuroDaemonClient: Sendable {
                         case .data(let bytes): data = bytes
                         case .string(let text): data = Data(text.utf8)
                         @unknown default:
-                            throw OuroDaemonError.invalidResponse("The daemon sent an unsupported WebSocket event.")
+                            throw OuroDaemonError.invalidResponse("Ouro sent an event the companion can't read.")
                         }
                         continuation.yield(try JSONDecoder.ouro.decode(OuroEvent.self, from: data))
                     }
@@ -1208,42 +1512,62 @@ public struct OuroDaemonClient: Sendable {
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
-        try await request(path, method: "GET", body: Optional<String>.none)
-    }
-
-    private func post<T: Decodable, Body: Encodable>(_ path: String, body: Body) async throws -> T {
-        try await request(path, method: "POST", body: body)
-    }
-
-    private func request<T: Decodable, Body: Encodable>(_ path: String, method: String, body: Body?) async throws -> T {
-        let data = try await sendRaw(path, method: method, body: body)
+        let data = try await sendRaw(path, method: "GET", body: Optional<String>.none, timeout: Self.readTimeout)
         return try decode(data, path: path)
     }
 
-    private func sendRaw<Body: Encodable>(_ path: String, method: String, body: Body?) async throws -> Data {
+    private func post<T: Decodable, Body: Encodable>(_ path: String, body: Body, timeout: TimeInterval) async throws -> T {
+        let data = try await sendRaw(path, method: "POST", body: body, timeout: timeout)
+        return try decode(data, path: path)
+    }
+
+    private func sendRaw<Body: Encodable>(_ path: String, method: String, body: Body?, timeout: TimeInterval) async throws -> Data {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
-            throw OuroDaemonError.invalidConfiguration("Could not build the daemon API URL.")
+            throw OuroDaemonError.invalidConfiguration("Could not build Ouro's address for \(path).")
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.timeoutInterval = timeout
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         if let body {
             request.httpBody = try JSONEncoder.ouro.encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let response = try await transport.send(request)
+        let response: OuroHTTPResponse
+        do {
+            response = try await transport.send(request)
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled: throw CancellationError()
+            case .timedOut: throw OuroDaemonError.timedOut(address: address)
+            default: throw OuroDaemonError.unreachable(address: address)
+            }
+        }
         guard (200..<300).contains(response.statusCode) else {
-            let body = String(decoding: response.data, as: UTF8.self)
-            throw OuroDaemonError.http(status: response.statusCode, body: body)
+            throw Self.daemonError(status: response.statusCode, data: response.data)
         }
         return response.data
+    }
+
+    /// Reads Ouro's error envelope, `{"ok":false,"error":{"code":…,"message":…}}`, so people see Ouro's words, not JSON.
+    static func daemonError(status: Int, data: Data) -> OuroDaemonError {
+        if let raw = try? JSONDecoder.ouro.decode(JSONValue.self, from: data),
+           case .object(let outer) = raw,
+           case .object(let error)? = outer["error"] {
+            return .daemon(status: status, code: string(error, "code"), message: string(error, "message") ?? "")
+        }
+        let text = String(decoding: data.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = text.isEmpty || text.hasPrefix("{") || text.hasPrefix("<")
+            ? HTTPURLResponse.localizedString(forStatusCode: status).capitalized
+            : text
+        return .daemon(status: status, code: nil, message: message)
     }
 
     private func decode<T: Decodable>(_ data: Data, path: String) throws -> T {
         do {
             return try JSONDecoder.ouro.decode(T.self, from: data)
         } catch {
-            throw OuroDaemonError.invalidResponse("The response for \(path) did not match the companion API contract. Check the daemon version and retry.")
+            throw OuroDaemonError.invalidResponse("Ouro's answer for \(path) wasn't in the shape the companion expects. Update Ouro and the companion together.")
         }
     }
 
