@@ -10,13 +10,14 @@ const { listEnabledBundleAgentsMock } = vi.hoisted(() => ({
 vi.mock("../../../heart/daemon/agent-discovery", () => ({
   listHomeBundleAgents: listEnabledBundleAgentsMock,
   listAllBundleAgents: () => [],
+  listBundleSyncRows: vi.fn(() => []),
   readPrivateRuntimeConfig: vi.fn(() => ({ autoStart: true, source: "privateRuntime" })),
 }))
 
-vi.mock("../../../heart/daemon/agent-config-check", async () => {
-  const actual = await vi.importActual<typeof import("../../../heart/daemon/agent-config-check")>("../../../heart/daemon/agent-config-check")
-  return { ...actual, checkAgentConfigWithProviderHealth: vi.fn(async () => ({ ok: true })) }
-})
+vi.mock("../../../heart/daemon/agent-config-check", () => ({
+  checkAgentConfig: vi.fn(() => ({ ok: true })),
+  checkAgentConfigWithProviderHealth: vi.fn(async () => ({ ok: true })),
+}))
 
 // Startup refreshes runtime credentials per agent; keep the real vault/bw path out of this isolation test.
 const { refreshRuntimeCredentialConfigMock, refreshMachineRuntimeCredentialConfigMock } = vi.hoisted(() => {
@@ -26,14 +27,174 @@ const { refreshRuntimeCredentialConfigMock, refreshMachineRuntimeCredentialConfi
     refreshMachineRuntimeCredentialConfigMock: vi.fn(async (..._args: unknown[]) => unavailable),
   }
 })
-vi.mock("../../../heart/runtime-credentials", async () => {
-  const actual = await vi.importActual<typeof import("../../../heart/runtime-credentials")>("../../../heart/runtime-credentials")
-  return {
-    ...actual,
-    refreshRuntimeCredentialConfig: refreshRuntimeCredentialConfigMock,
-    refreshMachineRuntimeCredentialConfig: refreshMachineRuntimeCredentialConfigMock,
-  }
-})
+vi.mock("../../../heart/runtime-credentials", () => ({
+  confirmedAbsentRuntimeCredentialItems: vi.fn(() => []),
+  readMachineRuntimeCredentialConfig: vi.fn(() => ({ ok: false, reason: "missing", itemPath: "test", error: "stubbed" })),
+  readRuntimeCredentialConfig: vi.fn(() => ({ ok: false, reason: "missing", itemPath: "test", error: "stubbed" })),
+  refreshRuntimeCredentialConfig: refreshRuntimeCredentialConfigMock,
+  refreshMachineRuntimeCredentialConfig: refreshMachineRuntimeCredentialConfigMock,
+}))
+
+vi.mock("../../../heart/provider-credentials", () => ({
+  readProviderCredentialPool: vi.fn(() => ({ ok: false, reason: "missing", poolPath: "test", error: "stubbed" })),
+}))
+
+vi.mock("../../../heart/provider-ping-child", () => ({
+  pingProviderInChild: vi.fn(async () => ({ ok: true })),
+}))
+
+// Keep Sentinel receipt atomic-file writes (fsync) and real background timers out of this error-boundary test.
+vi.mock("../../../heart/context-loss-sentinel", () => ({
+  refreshContextLossSentinel: vi.fn(async () => ({ verdict: "ready", summary: "ok" })),
+}))
+
+vi.mock("../../../heart/daemon/daemon-health", () => ({
+  DaemonHealthWriter: class MockDaemonHealthWriter {
+    writeHealth = vi.fn()
+  },
+  createHealthNervesSink: vi.fn(() => () => {}),
+  getDefaultHealthPath: vi.fn(() => "/tmp/mock-daemon-health.json"),
+  startDaemonHealthHeartbeat: vi.fn(() => () => {}),
+}))
+
+vi.mock("../../../nerves/index", () => ({
+  registerGlobalLogSink: vi.fn(() => () => {}),
+}))
+
+vi.mock("../../../heart/daemon/task-scheduler", () => ({
+  TaskDrivenScheduler: class MockTaskDrivenScheduler {
+    listJobs = vi.fn(() => [])
+    triggerJob = vi.fn(async () => ({ ok: false, message: "stubbed" }))
+    start = vi.fn()
+    stop = vi.fn()
+    reconcile = vi.fn()
+    recordTaskRun = vi.fn()
+  },
+}))
+
+vi.mock("../../../heart/daemon/message-router", () => ({
+  FileMessageRouter: class MockFileMessageRouter {},
+}))
+
+vi.mock("../../../heart/daemon/owner-channel-outage", () => ({
+  OwnerChannelOutageWatcher: class MockOwnerChannelOutageWatcher {
+    check = vi.fn()
+  },
+  lazyOwnerAlertRoutes: vi.fn(() => []),
+}))
+
+vi.mock("../../../heart/daemon/pulse", () => ({
+  flushPulse: vi.fn(),
+}))
+
+vi.mock("../../../heart/daemon/mcp-canary", () => ({
+  createMcpStatusCanaryProbe: vi.fn((options: { agent: string }) => ({
+    name: `mcp-canary:${options.agent}`,
+    check: async () => ({ ok: true }),
+  })),
+}))
+
+vi.mock("../../../heart/daemon/agent-home", () => ({
+  checkAgentHomes: vi.fn(async () => ({
+    displaced: [],
+    health: { name: "agent-homes", status: "ok", message: "ok" },
+  })),
+}))
+
+vi.mock("../../../heart/daemon/portable-git", () => ({
+  activatePortableGit: vi.fn(() => ({ status: "absent" })),
+}))
+
+vi.mock("../../../heart/daemon/home-filesystem", () => ({
+  unsupportedHomeFilesystem: vi.fn(() => null),
+}))
+
+vi.mock("../../../heart/machine-identity", () => ({
+  loadOrCreateMachineIdentity: vi.fn(() => ({
+    schemaVersion: 1,
+    machineId: "machine_test",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    hostnameAliases: [],
+  })),
+}))
+
+vi.mock("../../../heart/daemon/linux-service", () => ({
+  readServiceRecord: vi.fn(() => null),
+  resolveDaemonWorkerLimits: vi.fn(() => ({})),
+}))
+
+vi.mock("../../../heart/daemon/container-credential-bootstrap", () => ({
+  loadContainerCredentialBootstrap: vi.fn(async () => []),
+}))
+
+vi.mock("../../../heart/daemon/container-runtime", () => ({
+  readContainerRuntimePolicy: vi.fn(() => null),
+}))
+
+vi.mock("../../../heart/daemon/supercronic-supervisor", () => ({
+  SupercronicSupervisor: class MockSupercronicSupervisor {},
+}))
+
+vi.mock("../../../heart/daemon/scheduler-attestation", () => ({
+  consumeSchedulerFire: vi.fn(),
+  schedulerCrontabPath: vi.fn(() => "/mock/crontab"),
+  verifySchedulerFireCommand: vi.fn(),
+}))
+
+vi.mock("../../../senses/telegram-identity-key", () => ({
+  readOrCreateTelegramIdentityKey: vi.fn(() => "mock-key"),
+}))
+
+vi.mock("../../../heart/daemon/presence-daemon", () => ({
+  PresenceTicker: class MockPresenceTicker {
+    shouldStartSchedulers = vi.fn(() => true)
+    tick = vi.fn(async () => undefined)
+  },
+}))
+
+vi.mock("../../../heart/daemon/presence", () => ({
+  leavePresence: vi.fn(async () => true),
+  readLocalPresenceSettings: vi.fn(() => ({ enabled: false })),
+}))
+
+vi.mock("../../../heart/sync", () => ({
+  abortInFlightSync: vi.fn(),
+  syncNow: vi.fn(async () => ({ ok: true })),
+}))
+
+vi.mock("../../../heart/sync-health", () => ({
+  checkBundleSyncHealth: vi.fn(() => ({ name: "bundle-sync", status: "ok", message: "ok" })),
+}))
+
+vi.mock("../../../heart/sync-lock", () => ({
+  clearOwnStaleSyncLock: vi.fn(),
+}))
+
+vi.mock("../../../heart/external-events/router", () => ({
+  getExternalEventRoot: vi.fn(() => "/mock/external-events"),
+  prepareButlerExternalEvents: vi.fn(),
+}))
+
+vi.mock("../../../heart/awaiting/a2a-await-delivery", () => ({
+  createA2AAwaitOwnerDeliverer: vi.fn(() => vi.fn(async () => ({ status: "delivered_now", detail: "ok" }))),
+}))
+
+vi.mock("../../../heart/daemon/app-sessions-record", () => ({
+  appSessionsRecord: vi.fn(() => undefined),
+}))
+
+vi.mock("../../../heart/daemon/runtime-mode", () => ({
+  detectRuntimeMode: vi.fn(() => "production"),
+}))
+
+vi.mock("../../../rsvp/habit-policy", () => ({
+  isRsvpHabitName: vi.fn(() => false),
+}))
+
+vi.mock("../../../mind/bundle-manifest", () => ({
+  getPackageVersion: vi.fn(() => "0.1.0-test"),
+}))
 
 const {
   habitSchedulerStartMock,
@@ -93,10 +254,10 @@ const { recordAwaitDispatchMock } = vi.hoisted(() => ({
   recordAwaitDispatchMock: vi.fn(),
 }))
 
-vi.mock("../../../heart/awaiting/await-runtime-state", async () => {
-  const actual = await vi.importActual<typeof import("../../../heart/awaiting/await-runtime-state")>("../../../heart/awaiting/await-runtime-state")
-  return { ...actual, recordAwaitDispatch: recordAwaitDispatchMock }
-})
+vi.mock("../../../heart/awaiting/await-runtime-state", () => ({
+  readAwaitRuntimeState: vi.fn(() => null),
+  recordAwaitDispatch: recordAwaitDispatchMock,
+}))
 
 const { daemonProcessManagerSendToAgentMock } = vi.hoisted(() => ({
   daemonProcessManagerSendToAgentMock: vi.fn(),
@@ -198,6 +359,7 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     awaitSchedulerCtorHook.mockReset()
     sendDaemonCommandMock.mockReset()
     sendTelegramAwaitFollowUpMock.mockReset()
+    recordAwaitDispatchMock.mockReset()
     daemonProcessManagerSendToAgentMock.mockReset()
     archiveAndAlertExpiredAwaitMock.mockReset()
     migrateHabitsFromTaskSystemMock.mockReset()
@@ -212,9 +374,22 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     }
   })
 
+  function waitForNervesEvent(emitNervesEvent: ReturnType<typeof vi.fn>, eventName: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const prior = emitNervesEvent.getMockImplementation()
+      emitNervesEvent.mockImplementation((entry: { event?: string }, ...rest: unknown[]) => {
+        if (entry?.event === eventName) {
+          resolve()
+        }
+        return prior?.(entry, ...rest)
+      })
+    })
+  }
+
   /**
    * Helper: set up standard mocks for daemon-entry import.
-   * Returns the emitNervesEvent spy so callers can inspect what events were emitted.
+   * Returns the emitNervesEvent spy and a startupComplete promise that resolves
+   * deterministically once daemon-entry finishes per-agent scheduler setup.
    */
   function setupDaemonMocks() {
     const start = vi.fn(async () => undefined)
@@ -222,7 +397,17 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     const emitNervesEvent = vi.fn()
     const configureDaemonRuntimeLogger = vi.fn()
 
-    vi.spyOn(process, "exit").mockImplementation(((code?: number) => code as never) as never)
+    let resolveStartup!: () => void
+    let rejectStartup!: (error: Error) => void
+    const startupComplete = new Promise<void>((resolve, reject) => {
+      resolveStartup = resolve
+      rejectStartup = reject
+    })
+
+    vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      rejectStartup(new Error(`daemon-entry called process.exit(${String(code)}) unexpectedly`))
+      return code as never
+    }) as never)
     vi.spyOn(process, "on").mockImplementation(((_event: string, _cb: () => void) => process) as never)
     vi.spyOn(process.stdout, "on").mockImplementation(((_event: string, _cb: () => void) => process.stdout) as never)
     vi.spyOn(process.stderr, "on").mockImplementation(((_event: string, _cb: () => void) => process.stderr) as never)
@@ -246,10 +431,19 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
         stopAll = vi.fn(async () => undefined)
       },
     }))
+    vi.doMock("../../../heart/daemon/health-monitor", () => ({
+      HealthMonitor: class {
+        runChecks = vi.fn(async () => [])
+        startPeriodicChecks = vi.fn(() => resolveStartup())
+        stopPeriodicChecks = vi.fn()
+      },
+      readDiskFreeBytes: vi.fn(() => null),
+      readDiskUsagePercent: vi.fn(() => null),
+    }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
 
-    return { emitNervesEvent, start, stop }
+    return { emitNervesEvent, start, stop, startupComplete }
   }
 
   it("continues setting up remaining agents when HabitScheduler constructor throws for one agent", async () => {
@@ -263,14 +457,11 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(habitSchedulerStartMock).toHaveBeenCalledTimes(2)
-      expect(habitSchedulerWatchMock).toHaveBeenCalledTimes(2)
-    })
+    await startupComplete
 
     // alpha and charlie should have had their schedulers started
     expect(habitSchedulerStartMock).toHaveBeenCalledTimes(2)
@@ -298,19 +489,16 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
 
     // Make migration throw only for alpha
     migrateHabitsFromTaskSystemMock.mockImplementation((bundleRoot: string) => {
-      if (bundleRoot.includes("alpha")) {
+      if (path.basename(bundleRoot) === "alpha.ouro") {
         throw new Error("migration failed for alpha")
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(habitSchedulerStartMock).toHaveBeenCalledTimes(1)
-      expect(habitSchedulerWatchMock).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
 
     // bravo should still have its scheduler started
     expect(habitSchedulerStartMock).toHaveBeenCalledTimes(1)
@@ -342,14 +530,11 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(habitSchedulerStartMock).toHaveBeenCalledTimes(2)
-      expect(habitSchedulerWatchMock).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
 
     // Both agents had their constructors called, both had start() called
     expect(habitSchedulerStartMock).toHaveBeenCalledTimes(2)
@@ -377,24 +562,11 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       throw new Error("scheduler kaboom")
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          level: "error",
-          component: "daemon",
-          event: "daemon.habit_setup_error",
-          message: expect.stringContaining("failbot"),
-          meta: expect.objectContaining({
-            agent: "failbot",
-            error: "scheduler kaboom",
-          }),
-        }),
-      )
-    })
+    await startupComplete
 
     expect(emitNervesEvent).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -412,13 +584,19 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
 
   it("all non-failing agents still get their habit schedulers started when multiple agents fail", async () => {
     vi.resetModules()
+    // Guard against random mkdtempSync suffixes containing "a2" matching ancestor
+    // path segments instead of the agent bundle name (issue #1647).
+    const homeWithA2Segment = path.join(testHomeRoot, "home-with-a2-segment")
+    fs.mkdirSync(homeWithA2Segment, { recursive: true })
+    process.env.HOME = homeWithA2Segment
+
     listEnabledBundleAgentsMock.mockReturnValue(["a1", "a2", "a3", "a4"])
     refreshRuntimeCredentialConfigMock.mockClear()
     refreshMachineRuntimeCredentialConfigMock.mockClear()
 
     // a2 migration fails
     migrateHabitsFromTaskSystemMock.mockImplementation((bundleRoot: string) => {
-      if (bundleRoot.includes("a2")) {
+      if (path.basename(bundleRoot) === "a2.ouro") {
         throw new Error("migration failed")
       }
     })
@@ -432,15 +610,13 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(habitSchedulerStartMock).toHaveBeenCalledTimes(3)
-      expect(habitSchedulerWatchMock).toHaveBeenCalledTimes(2)
-    }, { timeout: 5_000 })
+    await startupComplete
 
+    expect(habitSchedulerStartMock).toHaveBeenCalledTimes(3)
     // a1 and a4 should have watchForChanges called (a2 failed at migration, a3 failed at start)
     expect(habitSchedulerWatchMock).toHaveBeenCalledTimes(2)
 
@@ -456,7 +632,7 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
 
     // process.exit should NOT have been called
     expect(process.exit).not.toHaveBeenCalled()
-  }, 10_000)
+  })
 
   it("handles non-Error throws by converting to string in the error metadata", async () => {
     vi.resetModules()
@@ -467,23 +643,11 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       throw "raw string failure"  // eslint-disable-line no-throw-literal
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          level: "error",
-          component: "daemon",
-          event: "daemon.habit_setup_error",
-          meta: expect.objectContaining({
-            agent: "stringbot",
-            error: "raw string failure",
-          }),
-        }),
-      )
-    })
+    await startupComplete
 
     expect(emitNervesEvent).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -512,27 +676,28 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       awaitOptions = options
     })
 
-    setupDaemonMocks()
+    const { startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-test.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
 
     recordAwaitDispatchMock.mockClear()
+    const dispatched = new Promise<void>((resolve) => {
+      recordAwaitDispatchMock.mockImplementationOnce(() => resolve())
+    })
     awaitOptions?.onAwaitFire("hey_export")
+    await dispatched
 
     // The cadence is the scheduler's to advance. Without this the only writer of
     // last_checked is the agent calling resolve_await, so a woken turn that does
     // anything else leaves the await firing forever and recording nothing.
-    await vi.waitFor(() => {
-      expect(recordAwaitDispatchMock).toHaveBeenCalledWith(
-        expect.any(String),
-        "hey_export",
-        expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
-      )
-    })
+    expect(recordAwaitDispatchMock).toHaveBeenCalledWith(
+      expect.any(String),
+      "hey_export",
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
+    )
 
     expect(sendDaemonCommandMock).toHaveBeenCalledWith(
       "/tmp/ouro-await-test.sock",
@@ -573,17 +738,17 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     })
     sendDaemonCommandMock.mockRejectedValueOnce(new Error("socket write failed"))
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-failed-wake.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
 
     recordAwaitDispatchMock.mockClear()
+    const dispatchErrorLogged = waitForNervesEvent(emitNervesEvent, "daemon.await_private_wake_dispatch_error")
     expect(() => awaitOptions?.onAwaitFire("hey_export")).not.toThrow()
-    await Promise.resolve()
+    await dispatchErrorLogged
     // A failed wake is not a check: recording it would silence the await for a
     // whole cadence over a dispatch that never reached the runtime.
     expect(recordAwaitDispatchMock).not.toHaveBeenCalled()
@@ -599,20 +764,18 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
         ],
       }),
     )
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        level: "error",
-        component: "daemon",
-        event: "daemon.await_private_wake_dispatch_error",
-        meta: {
-          agent: "alpha",
-          awaitName: "hey_export",
-          triggerSource: "await-scheduler",
-          socketPath: "/tmp/ouro-await-failed-wake.sock",
-          error: "socket write failed",
-        },
-      }))
-    })
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      level: "error",
+      component: "daemon",
+      event: "daemon.await_private_wake_dispatch_error",
+      meta: {
+        agent: "alpha",
+        awaitName: "hey_export",
+        triggerSource: "await-scheduler",
+        socketPath: "/tmp/ouro-await-failed-wake.sock",
+        error: "socket write failed",
+      },
+    }))
     expect(daemonProcessManagerSendToAgentMock).not.toHaveBeenCalledWith("alpha", expect.objectContaining({
       type: "await",
       awaitName: "hey_export",
@@ -634,29 +797,28 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     })
     sendDaemonCommandMock.mockRejectedValueOnce("raw socket failure")
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-raw-failed-wake.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
 
+    const dispatchErrorLogged = waitForNervesEvent(emitNervesEvent, "daemon.await_private_wake_dispatch_error")
     expect(() => awaitOptions?.onAwaitFire("hey_export")).not.toThrow()
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        level: "error",
-        component: "daemon",
-        event: "daemon.await_private_wake_dispatch_error",
-        meta: {
-          agent: "alpha",
-          awaitName: "hey_export",
-          triggerSource: "await-scheduler",
-          socketPath: "/tmp/ouro-await-raw-failed-wake.sock",
-          error: "raw socket failure",
-        },
-      }))
-    })
+    await dispatchErrorLogged
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      level: "error",
+      component: "daemon",
+      event: "daemon.await_private_wake_dispatch_error",
+      meta: {
+        agent: "alpha",
+        awaitName: "hey_export",
+        triggerSource: "await-scheduler",
+        socketPath: "/tmp/ouro-await-raw-failed-wake.sock",
+        error: "raw socket failure",
+      },
+    }))
   })
 
   it("records failed await-expiry private wake dispatch and continues", async () => {
@@ -680,43 +842,40 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     })
     sendDaemonCommandMock.mockRejectedValueOnce(new Error("expiry socket write failed"))
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-expire-failed-wake.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
 
+    const dispatchErrorLogged = waitForNervesEvent(emitNervesEvent, "daemon.await_private_wake_dispatch_error")
     expect(() => awaitOptions?.onAwaitExpire("hey_export")).not.toThrow()
-    await vi.waitFor(() => {
-      expect(sendDaemonCommandMock).toHaveBeenCalledWith(
-        "/tmp/ouro-await-expire-failed-wake.sock",
-        expect.objectContaining({
-          kind: "private.wake",
-          agent: "alpha",
-          triggerSource: "await-expiry",
-          originRefs: [
-            { kind: "await", id: "hey_export" },
-            { kind: "await-alert", id: "expired" },
-          ],
-        }),
-      )
-    })
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        level: "error",
-        component: "daemon",
-        event: "daemon.await_private_wake_dispatch_error",
-        meta: {
-          agent: "alpha",
-          awaitName: "hey_export",
-          triggerSource: "await-expiry",
-          socketPath: "/tmp/ouro-await-expire-failed-wake.sock",
-          error: "expiry socket write failed",
-        },
-      }))
-    })
+    await dispatchErrorLogged
+    expect(sendDaemonCommandMock).toHaveBeenCalledWith(
+      "/tmp/ouro-await-expire-failed-wake.sock",
+      expect.objectContaining({
+        kind: "private.wake",
+        agent: "alpha",
+        triggerSource: "await-expiry",
+        originRefs: [
+          { kind: "await", id: "hey_export" },
+          { kind: "await-alert", id: "expired" },
+        ],
+      }),
+    )
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      level: "error",
+      component: "daemon",
+      event: "daemon.await_private_wake_dispatch_error",
+      meta: {
+        agent: "alpha",
+        awaitName: "hey_export",
+        triggerSource: "await-expiry",
+        socketPath: "/tmp/ouro-await-expire-failed-wake.sock",
+        error: "expiry socket write failed",
+      },
+    }))
     expect(daemonProcessManagerSendToAgentMock).not.toHaveBeenCalledWith("alpha", expect.objectContaining({
       type: "await",
       awaitName: "hey_export",
@@ -743,19 +902,22 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       return { archived: true, alerted: true }
     })
 
-    setupDaemonMocks()
+    const { startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-expire-test.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
-    })
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
 
+    const wakeDispatched = new Promise<void>((resolve) => {
+      sendDaemonCommandMock.mockImplementationOnce(async () => {
+        resolve()
+        return { ok: true }
+      })
+    })
     awaitOptions?.onAwaitExpire("hey_export")
+    await wakeDispatched
 
-    await vi.waitFor(() => {
-      expect(sendDaemonCommandMock).toHaveBeenCalled()
-    })
     expect(archiveAndAlertExpiredAwaitMock).toHaveBeenCalledWith(expect.objectContaining({
       agentName: "alpha",
       awaitName: "hey_export",
@@ -807,22 +969,28 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     ].join("\n"))
     let awaitOptions: { onAwaitExpire: (awaitName: string) => void } | null = null
     awaitSchedulerCtorHook.mockImplementation((options: { onAwaitExpire: (awaitName: string) => void }) => { awaitOptions = options })
-    archiveAndAlertExpiredAwaitMock.mockImplementationOnce(async (options) => {
-      const actual = await vi.importActual<typeof import("../../../heart/awaiting/await-expiry")>("../../../heart/awaiting/await-expiry")
-      return actual.archiveAndAlertExpiredAwait(options as never)
+    let expiryPromise: Promise<unknown> | null = null
+    archiveAndAlertExpiredAwaitMock.mockImplementationOnce((options) => {
+      expiryPromise = vi
+        .importActual<typeof import("../../../heart/awaiting/await-expiry")>("../../../heart/awaiting/await-expiry")
+        .then((actual) => actual.archiveAndAlertExpiredAwait(options as never))
+      return expiryPromise as Promise<{ archived: boolean; alerted: boolean }>
     })
-    setupDaemonMocks()
+    const { startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/ouro-await-expire-live.sock"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1))
+    await startupComplete
+    expect(awaitSchedulerCtorHook).toHaveBeenCalledTimes(1)
     awaitOptions?.onAwaitExpire("movie")
+    expect(expiryPromise).not.toBeNull()
+    await expiryPromise
 
-    await vi.waitFor(() => expect(sendTelegramAwaitFollowUpMock).toHaveBeenCalledWith("alpha", expect.objectContaining({
+    expect(sendTelegramAwaitFollowUpMock).toHaveBeenCalledWith("alpha", expect.objectContaining({
       requestId: "request-1",
       deliveryId: "await:movie:expired",
-    })))
-    await vi.waitFor(() => expect(fs.readFileSync(path.join(awaitRoot, ".done", "movie.md"), "utf8")).toContain("status: expired"))
+    }))
+    expect(fs.readFileSync(path.join(awaitRoot, ".done", "movie.md"), "utf8")).toContain("status: expired")
     expect(fs.existsSync(path.join(awaitRoot, "movie.md"))).toBe(false)
     expect(sendDaemonCommandMock).not.toHaveBeenCalled()
   })
@@ -836,16 +1004,16 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        event: "daemon.await_setup_error",
-        meta: expect.objectContaining({ agent: "alpha", error: "await ctor boom" }),
-      }))
-    })
+    await startupComplete
+
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      event: "daemon.await_setup_error",
+      meta: expect.objectContaining({ agent: "alpha", error: "await ctor boom" }),
+    }))
   })
 
   it("emits daemon.await_setup_error from non-Error throws", async () => {
@@ -857,16 +1025,16 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
       }
     })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        event: "daemon.await_setup_error",
-        meta: expect.objectContaining({ agent: "bravo", error: "raw await failure" }),
-      }))
-    })
+    await startupComplete
+
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      event: "daemon.await_setup_error",
+      meta: expect.objectContaining({ agent: "bravo", error: "raw await failure" }),
+    }))
   })
 
   it("emits daemon.await_setup_error when AwaitScheduler.start() throws", async () => {
@@ -874,16 +1042,16 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     listEnabledBundleAgentsMock.mockReturnValue(["alpha"])
     awaitSchedulerStartMock.mockImplementation(() => { throw new Error("await start boom") })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        event: "daemon.await_setup_error",
-        meta: expect.objectContaining({ agent: "alpha", error: "await start boom" }),
-      }))
-    })
+    await startupComplete
+
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      event: "daemon.await_setup_error",
+      meta: expect.objectContaining({ agent: "alpha", error: "await start boom" }),
+    }))
   })
 
   it("emits daemon.await_setup_error when start() throws a non-Error (string)", async () => {
@@ -891,15 +1059,15 @@ describe("daemon entry error boundary — per-agent habit setup isolation", () =
     listEnabledBundleAgentsMock.mockReturnValue(["alpha"])
     awaitSchedulerStartMock.mockImplementation(() => { throw "start raw string" })
 
-    const { emitNervesEvent } = setupDaemonMocks()
+    const { emitNervesEvent, startupComplete } = setupDaemonMocks()
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     await import("../../../heart/daemon/daemon-entry")
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        event: "daemon.await_setup_error",
-        meta: expect.objectContaining({ agent: "alpha", error: "start raw string" }),
-      }))
-    })
+    await startupComplete
+
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      event: "daemon.await_setup_error",
+      meta: expect.objectContaining({ agent: "alpha", error: "start raw string" }),
+    }))
   })
 })
