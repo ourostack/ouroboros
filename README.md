@@ -154,6 +154,25 @@ curl -fsSLo /tmp/ouro-butler-install.sh https://github.com/ourostack/ouroboros/r
 bash /tmp/ouro-butler-install.sh
 ```
 
+## Daemon Lifecycle & Platform Support
+
+| Platform | Shipping v1 (`ouro`) | Rust v2 preview (`ouro-v2`) | Auto-start, scheduling & supervision |
+|---|---|---|---|
+| **macOS** | Full support | Preview (`arm64` / `x86_64`, SwiftUI companion) | **v1:** `ouro up` installs a `launchd` LaunchAgent (`bot.ouro.daemon`) for login auto-start and crash restart, schedules habits via `launchd`, and installs an hourly updater (`bot.ouro.updater`). `ouro dev` temporarily disables `launchd` auto-restart while running from a checkout; `ouro up` restores it. **v2:** `ouro-v2 up` detaches by default or runs with `--foreground` under your own `launchd` plist (no built-in `ouro-v2` service installer yet). |
+| **Linux** | Full support | Preview (`x86_64` / `aarch64`, `engine/Dockerfile.v2`) | **v1:** Install a supervised service with `ouro service install --init systemd` (system unit as root, user unit otherwise) or `--init sysv` (BusyBox/SysV respawn script with backoff and a 5-crash circuit breaker). Scheduled habits fire from the daemon's in-process timers (or `supercronic` in containers); enable unattended updates with `ouro self-update enable`. `~/.ouro-cli` requires a POSIX filesystem such as ext4. **v2:** `ouro-v2 up` detaches by default or runs with `--foreground` under your own `systemd` unit or container supervisor. |
+| **Windows (WSL2)** | Supported | Supported (runs Linux binary in WSL2) | Runs the Linux runtime inside WSL2 (install Node 22+ in WSL2 and keep `~/.ouro-cli` on the WSL Linux filesystem). `ouro setup --tool claude-code` bridges Windows-side Claude Code through `wsl`. Use `ouro service install --init systemd` when systemd is enabled in WSL2 (`/etc/wsl.conf`), or `--init sysv` otherwise. |
+| **Windows (native)** | Not supported (use WSL2) | Partial preview (`x86_64`, WinUI 3 companion) | **v1:** Requires WSL2. **v2:** Publishes native `ouro-v2.exe` with `ouro-v2 up` (detached or `--foreground`), loopback HTTP/WS Control API, in-process habit scheduler, and a Windows 11 WinUI 3 companion. Current native Windows gaps in v2: no built-in Windows Service installer yet (supervise `ouro-v2 up --foreground` via Task Scheduler or a service wrapper), `SenseSocketServer` for out-of-process sense plugins is Unix sockets only today, CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend. |
+
+To run the shipping v1 daemon as a supervised Linux background service:
+
+```bash
+ouro service install --init systemd   # system unit as root, user unit otherwise (or --init sysv)
+ouro up                               # starts the daemon through the installed service
+ouro self-update enable               # optional: turn on unattended updates on Linux
+```
+
+See [`docs/cross-machine-setup.md#keeping-the-daemon-running-on-linux`](docs/cross-machine-setup.md#keeping-the-daemon-running-on-linux) for small-host memory flags, log rotation, SysV options, and WSL2 setup.
+
 ## Repository Shape
 
 - **`engine/`** — Rust v2 multi-crate workspace (22 crates: 15 core/SDK/CLI/verification crates under `engine/crates/`, 7 isolated sense plugins under `engine/senses/`), native Ouro HX companions (`engine/apps/apple/`, `engine/apps/windows/`), `engine/actions/`, `engine/Dockerfile.v2`, and `engine/tools/`. See [`engine/README.md`](engine/README.md).
@@ -208,6 +227,8 @@ This registers `ouro mcp-serve --agent <name>` (`send_message`, `ask`, `check_re
 ```bash
 ouro                                                   # interactive home deck (TTY)
 ouro up | ouro up --latest | ouro rollback <version>   # daemon lifecycle & version pinning
+ouro service install --init <systemd|sysv>             # install supervised Linux service (uninstall removes it)
+ouro self-update [enable | disable | status]           # update CLI; enable or disable unattended updates on Linux
 ouro dev [--repo-path /path]                           # build & run daemon from local checkout
 ouro status | ouro logs | ouro stop | ouro versions
 ouro hatch | ouro clone <remote> [--agent <name>]
