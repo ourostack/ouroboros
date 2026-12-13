@@ -1,6 +1,6 @@
 [package]
 name = "sense-a2a"
-description = "Signed Ed25519/X25519 A2A sense plugin compatible with ouro-friends envelopes, durable replay seen-ledger, and OS keychain/vault key custody (zero plaintext keys on disk)"
+description = "Signed Ed25519/X25519 A2A sense plugin compatible with ouro-friends envelopes, durable replay seen-ledger, and OS keychain/vault key custody (a plaintext key file only by explicit choice on a machine with no keychain)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -31,6 +31,9 @@ ureq = { workspace = true }
 url = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

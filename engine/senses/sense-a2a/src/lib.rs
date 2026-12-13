@@ -5,8 +5,10 @@
 //!   XChaCha20-Poly1305 sealing, signed `binding: { to, kind, id }` freshness checks, and
 //!   dual-key rotation proofs.
 //! - Durable restart-safe replay seen-ledger (`seen::FileSeenLedger`).
-//! - OS keychain / agent vault key custody abstraction (`keystore::A2AKeyStore`) closing `#1692`:
-//!   zero plaintext signing keys on disk, plus narrowed `DelegatedCommandScope` grants.
+//! - Signing-key custody (`keystore`, `#1692`): keys live in the OS keychain or an agent vault;
+//!   a plaintext key file only by explicit choice on a machine with no keychain, flagged
+//!   wherever its custody is reported. Old key files are moved in once, and expiring,
+//!   action-scoped `DelegatedCommandScope` grants replace unbounded ones.
 //! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
 //!   at edge) + offline `friends-relay` client.
 //! - A peer directory (`peers::load_peers_file`) naming who can be messaged and how, and

@@ -1,14 +1,24 @@
-//! `sense-a2a`: Signed Ed25519/X25519 A2A sense binary. Loads identity seeds strictly from OS
-//! keychain or agent vault (NEVER from plaintext key files on disk, closing `#1692`).
+//! `sense-a2a`: the signed Ed25519/X25519 A2A sense, plus `send` (one message to a peer) and
+//! `identity` (which key an identity signs with, and where that key is kept).
+//!
+//! Signing keys are kept in the OS keychain. A plaintext key file is used only with
+//! `--plaintext-key-dir` on a machine that has no keychain, and an old key file, such as v1's
+//! `~/.ouro-cli/a2a/client-identity.json`, is moved into the keychain with
+//! `sense-a2a identity --move-key-file <path>` (`#1692`).
 
-use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
-use sense_a2a::keystore::{OsKeychainKeyStore, load_or_mint_seed, reject_plaintext_key_path};
+use sense_a2a::keystore::{
+    A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
+    OsKeychainKeyStore, choose_store, move_key_file, open_identity, reject_plaintext_key_path,
+    v1_client_identity_file,
+};
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
     A2AConfig, A2ASense, DirectSendOptions, load_peers_file, resolve_peers_file, send_direct,
 };
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,16 +26,26 @@ use std::sync::Arc;
 const USAGE: &str = "usage:
   sense-a2a (--sense-socket <path> | --stdio) --token-file <path> \\
     --agent-name <name> --listen <addr:port> --public-url <url> --seen-dir <path> \\
-    [--keychain-service <svc>] [--identity-id <id>] [--peers-file <path>] [--state-dir <path>]
+    [--keychain-service <svc>] [--identity-id <id>] [--plaintext-key-dir <dir>] \\
+    [--peers-file <path>] [--state-dir <path>]
   sense-a2a send --to <url> --text <msg> [--agent-name <name>] \\
-    [--keychain-service <svc>] [--identity-id <id>] [--to-did <did>] \\
-    [--conversation-id <id>] [--ephemeral]
+    [--keychain-service <svc>] [--identity-id <id>] [--plaintext-key-dir <dir>] \\
+    [--to-did <did>] [--conversation-id <id>] [--ephemeral]
+  sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
+    [--plaintext-key-dir <dir>] [--move-key-file <path>] [--json]
 
   --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
                 \"url\": \"https://...\"}]}, with optional relayHandle and relaySendCredential;
                 defaults to <state>/senses/a2a/peers.json when that file exists
   --state-dir   the bundle state directory; defaults to the one the token file or socket
-                sits in";
+                sits in
+  --plaintext-key-dir <dir>
+                keep signing keys in files only this OS user can read; allowed only on a
+                machine with no OS keychain
+  --move-key-file <path>
+                move the key in a plaintext key file, such as v1's
+                ~/.ouro-cli/a2a/client-identity.json, into the key store; the file is left
+                holding only where the key went";
 
 struct StderrSink;
 
@@ -48,6 +68,7 @@ struct Args {
     seen_dir: Option<PathBuf>,
     keychain_service: Option<String>,
     identity_id: Option<String>,
+    plaintext_key_dir: Option<PathBuf>,
     peers_file: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     plaintext_key_file: Option<PathBuf>,
@@ -67,6 +88,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--seen-dir" => a.seen_dir = Some(val("--seen-dir")?.into()),
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--peers-file" => a.peers_file = Some(val("--peers-file")?.into()),
             "--state-dir" => a.state_dir = Some(val("--state-dir")?.into()),
             "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
@@ -104,6 +126,58 @@ fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
     }
 }
 
+/// The key store for `identity_id`: this machine's OS keychain, or the `--plaintext-key-dir`
+/// files where there is no keychain.
+fn key_store(
+    keychain_service: Option<String>,
+    plaintext_key_dir: Option<&Path>,
+    identity_id: &str,
+) -> Result<Box<dyn A2AKeyStore>, String> {
+    let service = keychain_service.unwrap_or_else(|| DEFAULT_KEYCHAIN_SERVICE.into());
+    choose_store(
+        OsKeychainKeyStore::new(&service),
+        plaintext_key_dir,
+        identity_id,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// `--identity-id`, else `--agent-name`, else this machine's default client identity.
+fn client_identity_id(identity_id: Option<String>, agent_name: Option<&String>) -> String {
+    identity_id
+        .or_else(|| agent_name.cloned())
+        .unwrap_or_else(|| DEFAULT_IDENTITY_ID.into())
+}
+
+/// v1's CLI key file, which may still hold the default identity's key.
+fn v1_key_file(identity_id: &str) -> Option<PathBuf> {
+    if identity_id != DEFAULT_IDENTITY_ID {
+        return None;
+    }
+    std::env::home_dir().map(|home| v1_client_identity_file(&home))
+}
+
+/// What the operator should know about the key an identity was opened with.
+fn custody_lines(identity_id: &str, opened: &OpenedIdentity) -> Vec<String> {
+    let custody = &opened.custody;
+    let mut lines = Vec::new();
+    if opened.created {
+        lines.push(format!(
+            "made a new A2A identity `{identity_id}` ({}), kept in {}",
+            opened.identity.did,
+            custody.describe()
+        ));
+    }
+    if let Some(why) = custody.why.as_deref().filter(|_| custody.plaintext) {
+        lines.push(format!(
+            "warning: the key for `{identity_id}` is a plaintext file ({}): {why}",
+            custody.location
+        ));
+    }
+    lines.extend(opened.notices.iter().map(|n| format!("note: {n}")));
+    lines
+}
+
 #[derive(Default)]
 struct SendArgs {
     to: Option<String>,
@@ -111,6 +185,7 @@ struct SendArgs {
     agent_name: Option<String>,
     keychain_service: Option<String>,
     identity_id: Option<String>,
+    plaintext_key_dir: Option<PathBuf>,
     to_did: Option<String>,
     conversation_id: Option<String>,
     ephemeral: bool,
@@ -127,6 +202,7 @@ fn parse_send(mut it: impl Iterator<Item = String>) -> Result<SendArgs, String> 
             "--agent-name" => a.agent_name = Some(val("--agent-name")?),
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--to-did" => a.to_did = Some(val("--to-did")?),
             "--conversation-id" => a.conversation_id = Some(val("--conversation-id")?),
             "--ephemeral" => a.ephemeral = true,
@@ -149,14 +225,14 @@ fn run_send(args: Vec<String>) -> Result<(), String> {
     let identity = if a.ephemeral {
         A2AIdentity::generate()?
     } else {
-        let svc = a.keychain_service.unwrap_or_else(|| "bot.ouro.a2a".into());
-        let id_key = a
-            .identity_id
-            .or_else(|| a.agent_name.clone())
-            .unwrap_or_else(|| "default".into());
-        let store = OsKeychainKeyStore::new(&svc);
-        let seed = load_or_mint_seed(&store, &id_key).map_err(|e| e.to_string())?;
-        A2AIdentity::from_seed(seed)
+        let id = client_identity_id(a.identity_id, a.agent_name.as_ref());
+        let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?;
+        let opened = open_identity(store.as_ref(), &id, v1_key_file(&id).as_deref())
+            .map_err(|e| e.to_string())?;
+        for line in custody_lines(&id, &opened) {
+            eprintln!("sense-a2a: {line}");
+        }
+        opened.identity
     };
     let mut opts = DirectSendOptions::new(to_url, text);
     opts.agent_name = a.agent_name;
@@ -167,10 +243,147 @@ fn run_send(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct IdentityArgs {
+    agent_name: Option<String>,
+    identity_id: Option<String>,
+    keychain_service: Option<String>,
+    plaintext_key_dir: Option<PathBuf>,
+    move_key_file: Option<PathBuf>,
+    json: bool,
+    plaintext_key_file: Option<PathBuf>,
+}
+
+fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, String> {
+    let mut a = IdentityArgs::default();
+    while let Some(flag) = it.next() {
+        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match flag.as_str() {
+            "--agent-name" => a.agent_name = Some(val("--agent-name")?),
+            "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
+            "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
+            "--move-key-file" => a.move_key_file = Some(val("--move-key-file")?.into()),
+            "--json" => a.json = true,
+            "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
+                a.plaintext_key_file = Some(val(&flag)?.into());
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn run_identity(args: Vec<String>) -> Result<(), String> {
+    let a = parse_identity(args.into_iter())?;
+    if let Some(p) = &a.plaintext_key_file {
+        reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
+    }
+    let id = client_identity_id(a.identity_id, a.agent_name.as_ref());
+    let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?;
+    let report = identity_report(
+        store.as_ref(),
+        &id,
+        a.move_key_file.as_deref(),
+        v1_key_file(&id).as_deref(),
+        a.json,
+    )?;
+    print!("{report}");
+    Ok(())
+}
+
+/// What `sense-a2a identity` prints: the identity's DID and where its key is kept, after moving
+/// the key in `move_from` into `store` when one is given. Makes a key when the identity has
+/// none, as `send` and the sense would.
+fn identity_report(
+    store: &dyn A2AKeyStore,
+    id: &str,
+    move_from: Option<&Path>,
+    legacy_key_file: Option<&Path>,
+    as_json: bool,
+) -> Result<String, String> {
+    let moved = match move_from {
+        Some(path) => Some((
+            path,
+            move_key_file(path, store, id).map_err(|e| e.to_string())?,
+        )),
+        None => None,
+    };
+    let opened = open_identity(store, id, legacy_key_file).map_err(|e| e.to_string())?;
+    if as_json {
+        let moved = moved.map(|(path, outcome)| {
+            json!({
+                "from": path.display().to_string(),
+                "outcome": match outcome {
+                    KeyMove::Moved { .. } => "moved",
+                    KeyMove::AlreadyStored { .. } => "alreadyStored",
+                },
+            })
+        });
+        let out = json!({
+            "identityId": id,
+            "did": opened.identity.did,
+            "created": opened.created,
+            "custody": opened.custody,
+            "move": moved,
+            "notices": opened.notices,
+        });
+        return Ok(format!("{out}\n"));
+    }
+    let mut lines = Vec::new();
+    if let Some((path, outcome)) = moved {
+        let path = path.display();
+        lines.push(match outcome {
+            KeyMove::Moved { .. } => format!(
+                "moved the key in {path} into the key store; the file now holds only where it went"
+            ),
+            KeyMove::AlreadyStored { .. } => format!(
+                "the key in {path} was already in the key store; the file now holds only where it is"
+            ),
+        });
+    }
+    lines.push(format!("identity:    {id}"));
+    lines.push(format!("did:         {}", opened.identity.did));
+    lines.push(format!("kept in:     {}", opened.custody.describe()));
+    lines.push(format!("readable by: {}", opened.custody.readable_by));
+    lines.extend(custody_lines(id, &opened));
+    Ok(lines.join("\n") + "\n")
+}
+
+/// Records where the sense's key is kept: a warning when it is a plaintext file.
+fn report_custody(sink: &dyn TelemetrySink, identity_id: &str, opened: &OpenedIdentity) {
+    let custody = &opened.custody;
+    let level = if custody.plaintext {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    let mut event = TelemetryEvent::new(
+        "sense_a2a",
+        "identity_custody",
+        level,
+        ouro_sense_sdk::now_ms(),
+    )
+    .attr("identity_id", identity_id)
+    .attr("did", opened.identity.did.as_str())
+    .attr("store", custody.store)
+    .attr("location", custody.location.as_str())
+    .attr("plaintext", custody.plaintext)
+    .attr("readable_by", custody.readable_by)
+    .attr("created", opened.created)
+    .attr("notices", opened.notices.clone());
+    if let Some(why) = &custody.why {
+        event = event.attr("why", why.as_str());
+    }
+    sink.emit(event);
+}
+
 fn run() -> Result<(), String> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.first().map(String::as_str) == Some("send") {
-        return run_send(raw.into_iter().skip(1).collect());
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    match raw.first().map(String::as_str) {
+        Some("send") => return run_send(raw.split_off(1)),
+        Some("identity") => return run_identity(raw.split_off(1)),
+        _ => {}
     }
     let a = parse(raw.into_iter())?;
     if let Some(p) = &a.plaintext_key_file {
@@ -199,21 +412,21 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("cannot open seen ledger: {e}"))?,
     );
 
-    let svc = a.keychain_service.unwrap_or_else(|| "bot.ouro.a2a".into());
     let id_key = a.identity_id.unwrap_or_else(|| agent_name.clone());
-    let store = OsKeychainKeyStore::new(&svc);
-    let seed = load_or_mint_seed(&store, &id_key).map_err(|e| e.to_string())?;
-    let identity = A2AIdentity::from_seed(seed);
+    let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id_key)?;
+    let opened = open_identity(store.as_ref(), &id_key, None).map_err(|e| e.to_string())?;
+    let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
+    report_custody(telemetry.as_ref(), &id_key, &opened);
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
     cfg.peers = peers;
     let sense = A2ASense::start(
         cfg,
         &sense_token,
-        identity,
+        opened.identity,
         seen,
         None,
         connector,
-        Arc::new(StderrSink),
+        telemetry,
     )
     .map_err(|e| format!("cannot start: {e}"))?;
     sense.wait_for_shutdown();
@@ -228,5 +441,201 @@ fn main() -> ExitCode {
             eprintln!("sense-a2a: {e}\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sense_a2a::keystore::{KeyCustody, MemoryKeyStore};
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn every_command_takes_the_key_store_flags() {
+        let run = parse(args(&[
+            "--plaintext-key-dir",
+            "/keys",
+            "--identity-id",
+            "a",
+        ]))
+        .unwrap();
+        assert_eq!(run.plaintext_key_dir, Some(PathBuf::from("/keys")));
+        let send = parse_send(args(&["--plaintext-key-dir", "/keys"])).unwrap();
+        assert_eq!(send.plaintext_key_dir, Some(PathBuf::from("/keys")));
+        let identity = parse_identity(args(&[
+            "--plaintext-key-dir",
+            "/keys",
+            "--move-key-file",
+            "/old.json",
+            "--keychain-service",
+            "svc",
+            "--agent-name",
+            "slugger",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(identity.plaintext_key_dir, Some(PathBuf::from("/keys")));
+        assert_eq!(identity.move_key_file, Some(PathBuf::from("/old.json")));
+        assert_eq!(identity.keychain_service.as_deref(), Some("svc"));
+        assert!(identity.json);
+        assert_eq!(
+            parse_identity(args(&["--move-key-file"])).err().as_deref(),
+            Some("--move-key-file needs a value")
+        );
+        assert_eq!(
+            parse_identity(args(&["--bogus"])).err().as_deref(),
+            Some("unknown argument --bogus")
+        );
+        let named = parse_identity(args(&["--client-identity-file", "/k.json"])).unwrap();
+        assert_eq!(named.plaintext_key_file, Some(PathBuf::from("/k.json")));
+    }
+
+    #[test]
+    fn an_unnamed_identity_is_this_machines_client_identity_and_only_it_checks_v1s_file() {
+        assert_eq!(client_identity_id(None, None), DEFAULT_IDENTITY_ID);
+        let agent = "slugger".to_string();
+        assert_eq!(client_identity_id(None, Some(&agent)), "slugger");
+        assert_eq!(client_identity_id(Some("x".into()), Some(&agent)), "x");
+        assert_eq!(v1_key_file("slugger"), None);
+        if let Some(path) = v1_key_file(DEFAULT_IDENTITY_ID) {
+            assert!(path.ends_with(".ouro-cli/a2a/client-identity.json"));
+        }
+    }
+
+    #[test]
+    fn the_identity_report_makes_a_key_once_and_says_where_it_is() {
+        let store = MemoryKeyStore::new();
+        let first = identity_report(&store, "alice", None, None, false).unwrap();
+        assert!(first.contains("identity:    alice\n"), "{first}");
+        assert!(first.contains("kept in:     memory (this process, identity alice)"));
+        assert!(first.contains("made a new A2A identity `alice`"), "{first}");
+        let again = identity_report(&store, "alice", None, None, false).unwrap();
+        assert!(!again.contains("made a new"), "{again}");
+
+        let json: Value =
+            serde_json::from_str(&identity_report(&store, "alice", None, None, true).unwrap())
+                .unwrap();
+        assert_eq!(json["identityId"], "alice");
+        assert_eq!(json["created"], false);
+        assert_eq!(json["custody"]["store"], "memory");
+        assert_eq!(json["custody"]["plaintext"], false);
+        assert!(json["move"].is_null());
+        assert_eq!(json["notices"], serde_json::json!([]));
+        assert!(first.contains(json["did"].as_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_identity_report_moves_a_key_file_in_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, identity: &A2AIdentity| {
+            let path = dir.path().join(name);
+            let body = serde_json::json!({
+                "version": 1,
+                "did": identity.did,
+                "seed": URL_SAFE_NO_PAD.encode(identity.ed25519_seed()),
+            });
+            std::fs::write(&path, body.to_string()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let old = A2AIdentity::generate().unwrap();
+        let first = write("first.json", &old);
+        let store = MemoryKeyStore::new();
+        let report = identity_report(&store, "default", Some(&first), Some(&first), false).unwrap();
+        assert!(report.starts_with(&format!("moved the key in {}", first.display())));
+        assert!(
+            report.contains(&format!("did:         {}\n", old.did)),
+            "{report}"
+        );
+        assert!(!report.contains("made a new"), "{report}");
+
+        let copy = write("copy.json", &old);
+        let json: Value = serde_json::from_str(
+            &identity_report(&store, "default", Some(&copy), None, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["move"]["outcome"], "alreadyStored");
+        assert_eq!(json["move"]["from"], copy.display().to_string());
+        assert_eq!(json["did"], old.did);
+
+        // A file that cannot be moved stops the report before anything is shown or made.
+        let err = identity_report(&store, "other", Some(&copy), None, false).unwrap_err();
+        assert!(err.contains("already moved"), "{err}");
+        assert!(store.load_seed("other").unwrap().is_none());
+    }
+
+    fn opened(plaintext: bool, notices: Vec<String>) -> OpenedIdentity {
+        OpenedIdentity {
+            identity: A2AIdentity::generate().unwrap(),
+            custody: KeyCustody {
+                store: if plaintext {
+                    "plaintext-file"
+                } else {
+                    "macos-keychain"
+                },
+                location: "/keys/alice.json".into(),
+                plaintext,
+                readable_by: "test readers",
+                why: plaintext.then(|| "this test machine has no keychain".to_string()),
+            },
+            created: false,
+            notices,
+        }
+    }
+
+    #[test]
+    fn a_plaintext_key_is_flagged_and_notices_are_passed_on() {
+        let plain = opened(true, vec!["an old file is still there".into()]);
+        assert_eq!(
+            custody_lines("alice", &plain),
+            [
+                "warning: the key for `alice` is a plaintext file (/keys/alice.json): this test machine has no keychain",
+                "note: an old file is still there",
+            ]
+        );
+        assert!(custody_lines("alice", &opened(false, Vec::new())).is_empty());
+    }
+
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<TelemetryEvent>>);
+
+    impl TelemetrySink for Recorded {
+        fn emit(&self, event: TelemetryEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn the_sense_reports_its_key_custody_and_warns_only_for_a_plaintext_key() {
+        let sink = Recorded::default();
+        let plain = opened(true, vec!["note".into()]);
+        report_custody(&sink, "alice", &plain);
+        report_custody(&sink, "alice", &opened(false, Vec::new()));
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "identity_custody");
+        assert_eq!(events[0].level, Level::Warn);
+        assert_eq!(events[0].attrs["plaintext"], true);
+        assert_eq!(events[0].attrs["store"], "plaintext-file");
+        assert_eq!(events[0].attrs["did"], plain.identity.did);
+        assert_eq!(events[0].attrs["why"], "this test machine has no keychain");
+        assert_eq!(events[0].attrs["notices"], serde_json::json!(["note"]));
+        assert_eq!(events[1].level, Level::Info);
+        assert!(!events[1].attrs.contains_key("why"));
+        let seed = URL_SAFE_NO_PAD.encode(plain.identity.ed25519_seed());
+        let line = serde_json::to_string(&events[0]).unwrap();
+        assert!(!line.contains(&seed));
     }
 }
