@@ -37,13 +37,15 @@ Each scenario gets a fresh world, torn down afterwards:
 - **Isolation**: the processes get their own `HOME`, no proxy, credential or `OURO*` variables,
   and loopback-only endpoints, so a run cannot touch this machine's real agents.
 
+Before the first scenario, a warm-up starts the daemon and both senses once in a throwaway world, giving each 120s, and records how long each first start took. A fresh machine can make a first start slow: on a macOS CI runner the first world once took 35s to come up, and every later one about a second. The warm-up keeps that cost out of the first scenario's 30-second start limits and still shows it in the scorecard and on the summary page. A start that fails in the warm-up is recorded, and the scenarios report what it breaks.
+
 ## Scenarios
 
 | | Life event | Passes when |
 | --- | --- | --- |
 | A | The model streams a reply whose first piece ends in `(`, and every message edit stalls 20s, then fails with 504. | The friend gets one message holding the whole reply, no message is left cut off mid-sentence, and the sense makes no edit calls unless it is streaming edits. |
 | B | A message is answered; `ouro-v2` and `sense-imessage` restart; BlueBubbles redelivers the same webhook. | Still exactly one reply 3s after the restart and after the redelivery, the model ran once for that message, and a new message after the restart is answered. |
-| C | Message 1, then an inline reply to it (`threadOriginatorGuid`), then a new top-level message. | All three are answered, the third message's prompt holds the inline reply in its history, and no `#<guid>` thread session forks off. |
+| C | Message 1, then an inline reply to it (`threadOriginatorGuid`), then a new top-level message. | All three are answered, the inline reply's turn quotes message 1, the third message's prompt holds the inline reply in its history, and no `#<guid>` thread session forks off. |
 | D | A message arrives with a PNG attachment. | The sense downloads and stages it under `state/senses/imessage-staging/`, the model receives the photo as an image, and it is never told `[attachment rejected: …]`. |
 | E | The owner asks at the CLI, with Family trust, for the agent to text the friend, and it does with its `send_message` tool; then a reminder goes out through the control API; then the friend replies. | Each proactive message reaches the friend once, `send_message` reports `session_record: recorded`, the reply is answered, and its prompt holds each proactive message exactly once. |
 | F | A habit in `habits/` asks for a tiny shell command; only the daemon runs. | The habit runs at startup with `trust: Family`, the sandboxed `shell` exits 0 with the expected output, and a `completed` receipt lands in `habit_receipts`. |
@@ -69,10 +71,7 @@ An audit of a build from before the v2 iMessage fixes, trimmed:
 }
 ```
 
-A scenario passes when every check passes. Each check's `detail` says what was seen; `metrics`
-carry the numbers behind it. `error` appears only when the harness itself could not drive the
-world, for example when a binary would not start, and counts as a failure. The `build` block
-names binaries by hash and version, never by an absolute path.
+A scenario passes when every check passes. Each check's `detail` says what was seen; `metrics` carry the numbers behind it. `error` appears only when the harness itself could not drive the world, for example when a binary would not start, and counts as a failure. The `build` block names binaries by hash and version, never by an absolute path, and its `first_start_seconds` holds the warm-up's timings for each binary (and an `error` if a first start failed).
 
 ## Self-tests
 
@@ -84,7 +83,7 @@ They cover the fake BlueBubbles server (recording, the recipient's view, faults,
 
 ## Adding a scenario
 
-Write `scenario_x(ctx) -> ScenarioResult` with a `World`: script the model with `add_rule` (`Reply(hold=event)` keeps a turn mid-flight until you set the event; `bb.hold_sends = event` does the same for text sends), `start()` the processes (or `start_daemon()` alone, and `start_second_sense()` for `sense-ahp`), `deliver()` messages, then `check()` what the friend sees (`bb.agent_bubbles_after`), what the model was shown (`model.asked`) and what the journals say (`turn`, `answer_sends`). When a scenario depends on timing, also check that the moment it tests really happened, so it cannot pass without having tested anything. Name checks after what must hold, and put the evidence in `detail`. Register it in `SCENARIOS`, `TITLES` and `SCENARIO_IDS`, and add its row above.
+Write `scenario_x(ctx) -> ScenarioResult` with a `World`: script the model with `add_rule` (`Reply(hold=event)` keeps a turn mid-flight until you set the event; `bb.hold_sends = event` does the same for text sends), `start()` the processes (or `start_daemon()` alone, and `start_second_sense()` for `sense-ahp`), `deliver()` messages, then `check()` what the friend sees (`bb.agent_bubbles_after`), what the model was shown (`model.asked`) and what the journals say (`turn`, `answer_sends`). An inline reply's turn opens with a quote of the message it answers, so script a message the friend later replies to with `when_user_ends_with` instead of `when_user_says`. When a scenario depends on timing, also check that the moment it tests really happened, so it cannot pass without having tested anything. Name checks after what must hold, and put the evidence in `detail`. Register it in `SCENARIOS`, `TITLES` and `SCENARIO_IDS`, and add its row above.
 
 ## In CI
 
