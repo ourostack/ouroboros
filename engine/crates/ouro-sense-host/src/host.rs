@@ -10,21 +10,21 @@ use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::FriendDirectory;
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
-use crate::media;
+use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::runner::{ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, InboundEvent, InboundOutcome, RecoveryDecision, SideEffectAttempt,
-    TurnStart,
+    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
+    RecoveryDecision, SideEffectAttempt, TurnStart,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, BargeIn, ComposedUi,
-    ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport,
-    InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams, RpcError, TypingParams,
-    TypingState, UiAction, UiFact, UiStyle, code, method,
+    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
+    ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
+    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams, RpcError,
+    TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,12 @@ const ACTION_ACTION_TTL_MS: u64 = 60_000;
 /// the conversation's session and the model is told which message it replies to, rather than
 /// starting a fresh session per thread.
 const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
+
+/// Most characters of a replied-to message the turn text quotes.
+pub const QUOTE_SNIPPET_CHARS: usize = 240;
+
+/// Longest message id the host looks up when quoting a reply; longer ones are not ids.
+const MAX_QUOTED_ID_CHARS: usize = 512;
 
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -651,7 +657,7 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
-        if let Some(marker) = reply_marker(p)
+        if let Some(marker) = self.reply_marker(p)
             && !text.contains(&marker)
         {
             text = if text.is_empty() {
@@ -904,6 +910,111 @@ impl Host {
         self.finish_reply(ctx, ck, reply, None)
     }
 
+    // ---- reply context -------------------------------------------------------------------
+
+    /// What the turn text says about the message an inline reply answers: who wrote it and
+    /// what it said when the sense or this host's own journals know, else only its id.
+    fn reply_marker(&self, p: &InboundParams) -> Option<String> {
+        let id = reply_target(p)?;
+        let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+        Some(match quote {
+            Some(q) => format!(
+                "[replying to {}: \"{}\"]",
+                self.quote_author(p, &q.author),
+                q.text
+            ),
+            None => format!("[replying to message {id}]"),
+        })
+    }
+
+    /// Finds a replied-to message among what this host handled in the same conversation:
+    /// first the agent's own sends (by the id on their receipt), then inbound messages.
+    fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
+        let fits = |v: &str| !v.contains('\0') && v.chars().count() <= MAX_QUOTED_ID_CHARS;
+        if !fits(id) || !fits(&p.conversation_id) || !fits(&p.transport) {
+            return None;
+        }
+        let (transport, conversation, id) = (
+            sql_text(&p.transport),
+            sql_text(&p.conversation_id),
+            sql_text(id),
+        );
+        let sent = format!(
+            "SELECT p.payload AS payload FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             AND json_extract(j.receipt, '$.external_message_id') = {id} \
+             AND json_extract(p.payload, '$.transport') = {transport} \
+             AND json_extract(p.payload, '$.conversation_id') = {conversation} \
+             ORDER BY j.rowid DESC LIMIT 1",
+            action = sql_text(method::OUTBOUND),
+        );
+        let own = self
+            .recall_payload(&sent)
+            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
+            .and_then(|out| describe_sent(&out));
+        if let Some(text) = own {
+            return Some(Quote {
+                author: QuoteAuthor::Agent,
+                text,
+            });
+        }
+        let heard = format!(
+            "SELECT payload FROM inbound_journal WHERE transport = {transport} \
+             AND json_extract(payload, '$.params.conversation_id') = {conversation} \
+             AND (json_extract(payload, '$.params.transport_meta.message_guid') = {id} \
+             OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = {id}) \
+             ORDER BY seq DESC LIMIT 1"
+        );
+        let payload = self.recall_payload(&heard)?;
+        let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
+        let text = describe_heard(&inbound)?;
+        Some(Quote {
+            author: QuoteAuthor::Sender(inbound.sender_external_id),
+            text,
+        })
+    }
+
+    /// The `payload` column of a one-row read-only lookup in the journals.
+    fn recall_payload(&self, sql: &str) -> Option<Value> {
+        let found = self.inner.store.query_readonly(
+            sql,
+            QueryOptions {
+                max_rows: 1,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            },
+        );
+        let rows = match found {
+            Ok(r) => r.rows,
+            Err(e) => {
+                self.emit(
+                    "reply_context_unavailable",
+                    Level::Warn,
+                    &[("error", json!(e.to_string()))],
+                );
+                return None;
+            }
+        };
+        let raw = rows.first()?.get("payload")?.as_str()?;
+        serde_json::from_str(raw).ok()
+    }
+
+    /// Who wrote a quoted message, as the turn text names them.
+    fn quote_author(&self, p: &InboundParams, author: &QuoteAuthor) -> String {
+        match author {
+            QuoteAuthor::Agent => "you".into(),
+            QuoteAuthor::Sender(id) if *id == p.sender_external_id => "their own message".into(),
+            QuoteAuthor::Sender(id) => self
+                .inner
+                .friends
+                .lookup_in_tenant(&p.transport, id, tenant_of(p))
+                .map(|f| f.name.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "someone else".into()),
+            QuoteAuthor::Unknown => "a message".into(),
+        }
+    }
+
     // ---- outbound ------------------------------------------------------------------------
 
     fn outbound_params(
@@ -1057,14 +1168,54 @@ impl Host {
         text: &str,
         idempotency_key: &str,
     ) -> Result<String, String> {
+        self.send_proactive_with_attachments(sense_id, conversation_id, text, &[], idempotency_key)
+    }
+
+    /// Checks the local files a proactive message attaches, reading only inside `scope`, and
+    /// stages a copy of each (see [`media::prepare_outbound`]). The error names the file and
+    /// says what is wrong with it.
+    pub fn prepare_attachments(
+        &self,
+        files: &[OutboundFile],
+        scope: &ReadScope,
+    ) -> Result<Vec<OutboundMedia>, AttachmentError> {
+        files
+            .iter()
+            .map(|f| {
+                media::prepare_outbound(&self.inner.config.media, scope, f).map_err(|error| {
+                    self.emit(
+                        "outbound_attachment_refused",
+                        Level::Warn,
+                        &[("path", json!(f.path)), ("error", json!(error.to_string()))],
+                    );
+                    AttachmentError {
+                        path: f.path.clone(),
+                        error,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
+    /// sends them before the text, and the text may be empty when there is at least one. The
+    /// journal keeps the staged copies' paths, never their bytes.
+    pub fn send_proactive_with_attachments(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<String, String> {
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
         if conversation_id.trim().is_empty() {
             return Err("conversation_id must not be empty".into());
         }
-        if text.trim().is_empty() {
-            return Err("text must not be empty".into());
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("text must not be empty unless the message has an attachment".into());
         }
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
@@ -1077,6 +1228,15 @@ impl Host {
             return Err(format!("sense `{sense_id}` is paused"));
         }
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        if !attachments.is_empty() && !link.capabilities.media_upload {
+            return Err(format!(
+                "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
+            ));
+        }
+        for m in attachments {
+            media::check_staged(&self.inner.config.media, m)
+                .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
+        }
         let binding = self.inner.config.binding(sense_id);
         let transport = binding
             .and_then(|b| b.transports.first().map(|t| t.transport.clone()))
@@ -1092,7 +1252,10 @@ impl Host {
             stream_id: None,
             text: text.into(),
             composed_ui: None,
-            attachments: Vec::new(),
+            attachments: attachments
+                .iter()
+                .map(OutboundMedia::attachment_ref)
+                .collect(),
         };
         let payload = serde_json::to_value(&params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
@@ -1130,6 +1293,7 @@ impl Host {
                 ("sense_id", json!(sense_id)),
                 ("conversation_id", json!(conversation_id)),
                 ("key", json!(idempotency_key)),
+                ("attachments", json!(attachments.len())),
             ],
         );
         match link.request(method::OUTBOUND, &params, SEND_TIMEOUT) {
@@ -1469,10 +1633,105 @@ fn unified_threads(transport: &str) -> bool {
     UNIFIED_THREAD_TRANSPORTS.contains(&transport)
 }
 
-/// On a unified-thread transport, an inline reply tells the model which message it answers.
-fn reply_marker(p: &InboundParams) -> Option<String> {
-    let tid = p.thread_id.as_deref().filter(|t| !t.trim().is_empty())?;
-    unified_threads(&p.transport).then(|| format!("[replying to message {tid}]"))
+/// The message an inline reply answers, as the sense reported it or the host recalled it.
+struct Quote {
+    author: QuoteAuthor,
+    /// One line of what it said (see [`snippet`]), never blank.
+    text: String,
+}
+
+enum QuoteAuthor {
+    /// The agent's own message.
+    Agent,
+    /// A message from someone on the transport, by their external id.
+    Sender(String),
+    /// The sense knows what it said but not who said it.
+    Unknown,
+}
+
+/// The id of the message an inbound replies to: the sense's `transport_meta.reply_to`, else,
+/// on a unified-thread transport, the thread it was sent in.
+fn reply_target(p: &InboundParams) -> Option<String> {
+    let named = p
+        .transport_meta
+        .get("reply_to")
+        .and_then(|r| r.get("message_id"))
+        .and_then(id_text);
+    named.or_else(|| {
+        let tid = p
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?;
+        unified_threads(&p.transport).then(|| tid.to_string())
+    })
+}
+
+/// What the sense itself reported about the replied-to message (`transport_meta.reply_to`
+/// with `text`, and `from_me` or `sender_external_id` when it knows who wrote it).
+fn sense_quote(p: &InboundParams) -> Option<Quote> {
+    let r = p.transport_meta.get("reply_to")?;
+    let text = snippet(r.get("text").and_then(Value::as_str)?)?;
+    let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
+        QuoteAuthor::Agent
+    } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
+        QuoteAuthor::Sender(id)
+    } else {
+        QuoteAuthor::Unknown
+    };
+    Some(Quote { author, text })
+}
+
+/// A message id as text: senses report them as strings or numbers.
+fn id_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// What an agent's send said, attachments named.
+fn describe_sent(out: &OutboundParams) -> Option<String> {
+    let parts =
+        std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
+    snippet(&parts.collect::<Vec<_>>().join(" "))
+}
+
+/// What an inbound message said, attachments named.
+fn describe_heard(p: &InboundParams) -> Option<String> {
+    let words = p.content_blocks.iter().filter_map(|b| match b {
+        ContentBlock::Text { text } => Some(text.clone()),
+        _ => None,
+    });
+    let parts = words.chain(p.attachments.iter().map(attachment_label));
+    snippet(&parts.collect::<Vec<_>>().join(" "))
+}
+
+fn attachment_label(a: &AttachmentRef) -> String {
+    match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => format!("[attachment: {name}]"),
+        None => "[attachment]".into(),
+    }
+}
+
+/// One line of at most [`QUOTE_SNIPPET_CHARS`] characters, cut with an ellipsis; `None` when
+/// there is nothing to quote.
+pub fn snippet(raw: &str) -> Option<String> {
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= QUOTE_SNIPPET_CHARS {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(QUOTE_SNIPPET_CHARS).collect();
+    Some(format!("{}\u{2026}", cut.trim_end()))
+}
+
+/// A SQL string literal: quotes doubled, so any value reads as data.
+fn sql_text(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
 }
 
 fn receipt_message_id(v: &Value, fallback: &str) -> String {

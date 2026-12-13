@@ -233,33 +233,58 @@ impl IMessageHandler {
         r
     }
 
+    /// Uploads a message's attachments, in order, before any of its text. One with no file
+    /// behind it is returned by name for the text to mention. One whose file can't be read,
+    /// or whose staged name is now a link, refuses the whole send before anything goes out, so
+    /// the agent hears the message failed instead of its caption arriving alone. Each upload
+    /// is remembered under the message's key, so a retry of the same message after a later
+    /// failure skips what already went out.
     fn send_attachments(
         &self,
         chat_guid: &str,
         idempotency_key: &str,
         attachments: &[AttachmentRef],
     ) -> Result<(Option<String>, Vec<String>), RpcError> {
+        for (idx, att) in attachments.iter().enumerate() {
+            let Some(path) = attachment_path(att) else {
+                continue;
+            };
+            let readable = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+                && std::fs::File::open(path).is_ok();
+            if !readable {
+                let label = attachment_label(att, idx);
+                self.emit("attachment_unreadable", Level::Warn, &label);
+                return Err(RpcError::new(
+                    code::TERMINAL,
+                    format!(
+                        "attachment `{label}` can't be read where it was staged; nothing was sent"
+                    ),
+                ));
+            }
+        }
         let mut first_guid = None;
         let mut undelivered = Vec::new();
         for (idx, att) in attachments.iter().enumerate() {
-            let label = att
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| format!("attachment-{}", idx + 1));
-            let Some(path_str) = att.path.as_deref().filter(|s| !s.trim().is_empty()) else {
+            let label = attachment_label(att, idx);
+            let Some(path) = attachment_path(att) else {
                 undelivered.push(label);
                 continue;
             };
-            let path = Path::new(path_str);
-            if !path.is_file() {
-                undelivered.push(label);
-                continue;
-            }
-            let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
-            let guid = self
-                .api
-                .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)?;
+            let progress_key = format!("{idempotency_key}:att:{idx}");
+            let sent = lock(&self.receipts)
+                .get(&progress_key)
+                .map(|r| r.external_message_id.clone());
+            let guid = match sent {
+                Some(guid) => guid,
+                None => {
+                    let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
+                    let guid = self
+                        .api
+                        .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)?;
+                    self.record_receipt(&progress_key, &guid);
+                    guid
+                }
+            };
             if first_guid.is_none() {
                 first_guid = Some(guid);
             }
@@ -683,6 +708,22 @@ impl SenseHandler for IMessageHandler {
         self.flush_all();
         self.shutdown.trigger();
     }
+}
+
+/// The name an attachment goes out under: its own, else its place in the message.
+fn attachment_label(att: &AttachmentRef, idx: usize) -> String {
+    att.name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("attachment-{}", idx + 1))
+}
+
+/// The file behind an attachment, when it names one.
+fn attachment_path(att: &AttachmentRef) -> Option<&Path> {
+    att.path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(Path::new)
 }
 
 fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {

@@ -1,9 +1,35 @@
 //! The sandbox contract: what a profile asks for, what a backend can guarantee, and the typed
 //! refusal when the two do not match.
 
+use ouro_core::policy::OwnerExecution;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// The `PATH` every sandboxed child gets, after any of the owner's tool directories.
+pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The owner's tool directories that exist on this host, in lookup order: Homebrew's, the
+/// user's own installs under `home`, then `/usr/local/bin`.
+pub fn owner_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/opt/homebrew/bin")];
+    if let Some(home) = home {
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+/// The child's `PATH`: `tool_dirs` first, then [`SYSTEM_PATH`].
+pub fn child_path(tool_dirs: &[PathBuf]) -> String {
+    tool_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .chain([SYSTEM_PATH.to_string()])
+        .collect::<Vec<_>>()
+        .join(":")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +133,11 @@ pub struct SandboxSpec {
     pub network: NetworkScope,
     pub limits: Limits,
     pub container: ContainerPolicy,
+    /// What the owner's own commands may also reach (process list, their `PATH`, reads
+    /// anywhere). Granted only through [`OwnerExecution::for_trust`]; the strict sandbox by
+    /// default. The macOS Seatbelt backend applies it; the other backends keep the strict profile.
+    #[serde(default)]
+    pub owner: OwnerExecution,
 }
 
 impl SandboxSpec {
@@ -120,6 +151,7 @@ impl SandboxSpec {
             network: NetworkScope::Deny,
             limits: Limits::default(),
             container: ContainerPolicy::Never,
+            owner: OwnerExecution::SANDBOXED,
         }
     }
 
@@ -145,6 +177,11 @@ impl SandboxSpec {
 
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.limits.timeout_ms = ms;
+        self
+    }
+
+    pub fn owner_execution(mut self, owner: OwnerExecution) -> Self {
+        self.owner = owner;
         self
     }
 

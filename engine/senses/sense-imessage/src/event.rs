@@ -2,6 +2,12 @@
 //!
 //! Filters `isFromMe` echoes, decodes iMessage tapbacks into `ContentBlock::Reaction`, preserves
 //! threading metadata, and emits `(transport = "imessage", sender_external_id)` as evidence only.
+//!
+//! An inline reply names the message it answers in `transport_meta.reply_to.message_id`, the
+//! cross-transport shape the sense host reads to tell the model what is being replied to. Only
+//! `threadOriginatorGuid` marks an inline reply (as v1 did): BlueBubbles' `replyToGuid` is not
+//! read, so an ordinary message is never taken for a reply. A sticker or other non-tapback
+//! message attached to an earlier one (`associatedMessageGuid`) names that message the same way.
 
 use crate::TRANSPORT;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
@@ -62,9 +68,8 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
     let thread_id = data
         .get("threadOriginatorGuid")
         .and_then(Value::as_str)
-        .or_else(|| data.get("replyToGuid").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != guid)
         .map(str::to_string);
 
     let is_group = is_group_chat(data, &chat_guid);
@@ -136,6 +141,23 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         })
         .collect();
 
+    let mut transport_meta = json!({
+        "event_type": event_type,
+        "message_guid": guid,
+        "is_group": is_group,
+        "participants": participants,
+    });
+    let replied_to = thread_id.clone().or_else(|| {
+        data.get("associatedMessageGuid")
+            .and_then(Value::as_str)
+            .map(strip_part_prefix)
+            .filter(|s| !s.is_empty() && *s != guid)
+            .map(str::to_string)
+    });
+    if let (Some(id), Some(meta)) = (replied_to, transport_meta.as_object_mut()) {
+        meta.insert("reply_to".into(), json!({ "message_id": id }));
+    }
+
     Ok(ParsedEvent::Inbound {
         params: Box::new(InboundParams {
             idempotency_key: format!("bb:{event_type}:{guid}"),
@@ -146,12 +168,7 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
             sent_at,
             content_blocks,
             attachments,
-            transport_meta: json!({
-                "event_type": event_type,
-                "message_guid": guid,
-                "is_group": is_group,
-                "participants": participants,
-            }),
+            transport_meta,
         }),
         pending_attachments,
     })

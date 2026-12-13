@@ -5,7 +5,8 @@
 //! conversation's history, the next turn there has no idea the agent said anything, and a reply to
 //! the agent's own message arrives with no context. So a delivered send is appended to the
 //! `{transport}:{conversation_id}` session, the one the sense host runs that conversation's inbound
-//! turns in, as the agent's message `[you sent this via <how>] <text>`.
+//! turns in, as the agent's message `[you sent this via <how>] <text>`. A send with files names
+//! each one first, `[sent attachment: <name>]`; the record never holds a file's bytes.
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
 //! [`drain_pending`] under that session's lock, oldest first, so history keeps the order things
@@ -27,6 +28,7 @@ use crate::{
 };
 use ouro_core::{Clock, Message, Role};
 use ouro_sense_host::host::Host;
+use ouro_sense_host::media::OutboundMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -102,6 +104,20 @@ pub fn recorded_text(via: &str, text: &str) -> String {
     format!("[you sent this via {via}] {text}")
 }
 
+/// What a send said, files named ahead of the text: `[sent attachment: <name>]`, one line each.
+pub fn sent_text(text: &str, attachments: &[OutboundMedia]) -> String {
+    attachments
+        .iter()
+        .map(|m| format!("[sent attachment: {}]", m.name))
+        .chain(
+            Some(text.trim())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Sends proactive messages and records each in the conversation it went to.
 #[derive(Clone)]
 pub struct OutboundRecorder {
@@ -140,10 +156,40 @@ impl OutboundRecorder {
         idempotency_key: &str,
         current_session: Option<&str>,
     ) -> Result<ProactiveSend, String> {
+        self.send_with_attachments(
+            host,
+            sense,
+            conversation_id,
+            text,
+            &[],
+            idempotency_key,
+            current_session,
+        )
+    }
+
+    /// [`Self::send`] with files the host checked and staged ([`Host::prepare_attachments`]).
+    /// The text may be empty when there is at least one file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_attachments(
+        &self,
+        host: &Host,
+        sense: &str,
+        conversation_id: &str,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+        current_session: Option<&str>,
+    ) -> Result<ProactiveSend, String> {
         // A key already in the journal is a retry: the sense host answers with the first
         // delivery's receipt instead of sending again, and that delivery was recorded.
         let replayed = matches!(host.store().get_side_effect(idempotency_key), Ok(Some(_)));
-        let message_id = host.send_proactive(sense, conversation_id, text, idempotency_key)?;
+        let message_id = host.send_proactive_with_attachments(
+            sense,
+            conversation_id,
+            text,
+            attachments,
+            idempotency_key,
+        )?;
         let session = delivered_session(host, idempotency_key);
         let record = match session.as_deref() {
             None => SessionRecord::Failed(format!(
@@ -151,7 +197,7 @@ impl OutboundRecorder {
             )),
             Some(target) if current_session == Some(target) => SessionRecord::SkippedCurrentSession,
             Some(_) if replayed => SessionRecord::AlreadyRecorded,
-            Some(target) => self.record(target, idempotency_key, text),
+            Some(target) => self.record(target, idempotency_key, &sent_text(text, attachments)),
         };
         Ok(ProactiveSend {
             message_id,

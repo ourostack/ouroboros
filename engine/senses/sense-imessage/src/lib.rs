@@ -2,13 +2,14 @@
 //! strictly on `ouro-sense-sdk` and `ouro-chat-sense` with zero internal core imports.
 //!
 //! - Inbound webhooks verify a shared secret in constant time, ignore `isFromMe` echoes, map
-//!   tapbacks through `ouro-chat-sense::reaction`, preserve `threadOriginatorGuid` / `replyToGuid`
-//!   threading, stage attachments under a bounded directory, and report `(transport = "imessage",
-//!   sender_external_id)` as evidence only (never claiming trust or friend identity).
+//!   tapbacks through `ouro-chat-sense::reaction`, preserve `threadOriginatorGuid` threading and
+//!   name the replied-to message in `transport_meta.reply_to`, stage attachments under a bounded
+//!   directory, and report `(transport = "imessage", sender_external_id)` as evidence only (never
+//!   claiming trust or friend identity).
 //! - Outbound replies go out once, whole, as plain messages (no streaming edits: an edit that
 //!   fails mid-reply would leave a sentence cut off on screen), with `ouro-chat-sense` Markdown
 //!   chunking, mobile formatting, typing keepalives while the agent works, tapback reactions,
-//!   and idempotency-key deduplication.
+//!   attachments (images, with or without a caption) and idempotency-key deduplication.
 
 pub mod api;
 pub mod event;
@@ -46,7 +47,8 @@ pub fn capabilities() -> Capabilities {
         reactions: true,
         // A reply is sent once, complete: the typing indicator shows the agent is working.
         streaming_edits: false,
-        media_upload: false,
+        // Attachments go out through BlueBubbles' attachment upload, before any caption.
+        media_upload: true,
         voice_realtime: false,
         composed_ui: false,
         actions: vec!["channel.react".into(), "channel.edit".into()],
