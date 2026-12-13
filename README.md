@@ -196,6 +196,8 @@ Every agent lives outside this repo in a portable bundle at `~/AgentBundles/<age
 - `habits/` — autonomous rhythms (heartbeat, reflections, check-ins)
 - `friends/`, `state/`, `tasks/`, `skills/`, `senses/`
 
+For how the daemon automatically compacts legacy `state/sessions/**/*.archive.ndjson` archives and leftover hosted `state/mailroom/` copies while preserving live session recall (`<session>.json` in v1, `state/ouro.db` and `ouro-v2 db compact` in v2) and log rotation (`ouro logs prune --agent <name>`), see [`docs/state-retention.md`](docs/state-retention.md).
+
 Task docs live inside the owning bundle at `~/AgentBundles/<agent>.ouro/tasks/one-shots/`, not in this repo.
 
 ## Credentials, Auth & Runtime Truths

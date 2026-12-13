@@ -35,7 +35,7 @@ The work substrate account is agent-owned. Mail, vault, and enabled senses belon
 
 - **Agent native mailbox:** `<agent>@ouro.bot`, for mail sent directly to the agent. This is a sense, like iMessage or Teams.
 - **Vault coupling:** private mail keys and Mailroom coordinates live in the owning agent vault item `runtime/config`. If the agent cannot unlock the vault, it cannot read mail.
-- **Bundle state:** the non-secret registry and encrypted mail cache live under the owning agent bundle, typically `~/AgentBundles/<agent>.ouro/state/mailroom/`.
+- **Bundle state:** the non-secret registry and encrypted mail cache live under the owning agent bundle, typically `~/AgentBundles/<agent>.ouro/state/mailroom/`. Once an agent's mail is hosted (`mailroom.azureAccountUrl`), daemon state retention gzips leftover local files in `state/mailroom/messages/` and `state/mailroom/raw/` unmodified for at least 30 days and deletes gzipped copies only after Azure Blob is proven to hold the same mail (see [`docs/state-retention.md`](state-retention.md)).
 - **One trust model:** family/friend/stranger remains the trust model. Mail records add only what the mail itself says: sender, recipient, placement, sender policy, and the access log.
 
 ## Agent-Guided Signup

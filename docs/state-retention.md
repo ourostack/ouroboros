@@ -1,0 +1,47 @@
+# Bundle State Retention
+
+The Ouroboros daemon automatically compacts inactive legacy session archives and leftover local mail copies inside `~/AgentBundles/<agent>.ouro/state/` while keeping live session history intact for recall.
+
+## Daemon Schedule & Telemetry
+
+The v1 daemon schedules `runAgentStateRetention` (`src/heart/daemon/state-retention.ts`) for home-bundle agents returned by `listHomeBundleAgents`: enabled, manageable agents homed on this machine, plus unclaimed agents when the machine holds no home.
+
+- **Schedule:** The first pass runs 10 minutes after daemon start (`STATE_RETENTION_FIRST_DELAY_MS`) so restarts stay fast, and subsequent passes run every 24 hours (`STATE_RETENTION_INTERVAL_MS`) after the prior pass finishes. The timer is unref'd and cleared when the daemon stops.
+- **Fault isolation:** Retention runs one agent at a time. A failure on one agent logs an error event and lets the remaining agents run.
+- **Counts-only telemetry:** Retention never logs file paths or raw error messages. Each pass emits structured nerves events:
+  - `daemon.state_retention_session_archives` (`agent`, `compacted`, `skippedRecent`, `failed`, `bytesBefore`, `bytesAfter`)
+  - `daemon.state_retention_mailroom` (`agent`, `store`, `compacted`, `skippedRecent`, `failed`, `bytesBefore`, `bytesAfter`)
+  - `daemon.state_retention_mailroom_proven_copies` (`agent`, `checked`, `deleted`, `bytesFreed`, `notInBlob`, `mismatched`, `unconfirmed`, `localInvalid`, `changed`, `deferred`) — emitted only when the agent's mail is hosted and its Blob container opens
+  - `daemon.state_retention_error` (`level: "warn"`, `agent`, `errorCode`) — logs only an errno code or `"unknown"`
+
+## Legacy Session Archives (`state/sessions/**/*.archive.ndjson`)
+
+Session events inside `<session>.json` replaced `.archive.ndjson` history files; nothing in the harness writes or reads `*.archive.ndjson`.
+
+`compactLegacySessionArchives` recursively scans `state/sessions/` for regular files ending in `.archive.ndjson`:
+
+- **Idle threshold:** Files modified within the last 7 days stay untouched (`skippedRecent`).
+- **Verified compression:** Older archives stream through gzip (level 6) to `<file>.gz.tmp-<pid>` while computing the uncompressed input SHA-256 digest. Before removing the original `.archive.ndjson`, retention gunzips the new file to verify an exact SHA-256 round-trip match, confirms the source file's size and modification time are unchanged, and renames the temp file into `<file>.archive.ndjson.gz`.
+- **Interrupted passes and failures:** If a previous pass already wrote `<file>.archive.ndjson.gz`, the next pass unlinks the uncompressed original only when the existing gzip decompresses to the exact SHA-256 of the unchanged source. Unreadable files, mismatched gzips, or files modified mid-compression remain untouched and increment `failed`.
+- **Scope:** Compressed `.archive.ndjson.gz` files stay on disk and remain readable with `gunzip`. Live `<session>.json` files and symlinks are skipped.
+
+## Hosted Mailroom Local File Store (`state/mailroom/`)
+
+Retention checks the daemon's in-memory runtime config (`mailroomStoreFromRuntimeConfig`, without calling the vault per pass) to classify each agent's mail store: `"hosted"` when `mailroom.azureAccountUrl` is set, `"local"` when runtime config is loaded without an Azure account URL, and `"unknown"` when runtime config cannot be read.
+
+When the store is `"local"` or `"unknown"`, retention leaves `state/mailroom/` untouched. When the store is `"hosted"`, each daily pass runs two steps:
+
+1. **Compress idle local copies (`compactUnusedMailroomFileStore`):** Regular files directly inside `state/mailroom/messages/` and `state/mailroom/raw/` (excluding `.gz` and `.gz.tmp-*`) unmodified for at least 30 days are streaming-gzipped with the same SHA-256 gunzip round-trip and unchanged-source verification before removing the uncompressed original. `registry.json`, other files under `state/mailroom/`, and `state/mail-search/` stay untouched. To read the local file store again, `gunzip` those files first.
+2. **Prune Blob-proven copies (`pruneProvenMailroomCopies`):** After compression, retention opens the agent's Azure Blob container read-only (`openHostedMailCopies`, using `mailroom.azureContainer` or `"mailroom"`) and checks up to 5,000 `.json.gz` files in `state/mailroom/messages/` per pass (`deferred` counts the rest for subsequent daily passes). Retention deletes a local pair (`raw/<id>.eml.gz` first, then `messages/<id>.json.gz`) only when all four checks hold:
+   - the local `.json.gz` record and its referenced file inside `state/mailroom/raw/` decompress cleanly and the raw bytes match the record's `rawSha256` and `rawSize`;
+   - Azure Blob contains `messages/<key>.json` under the hosted storage key (`hostedMessageStorageId`) or the local `id` with the same `rawSha256` and `rawSize`;
+   - that Blob record's `rawObject` exists in Azure Blob with a size greater than 0 bytes;
+   - neither local file's size nor modification time changed while the check ran.
+
+If a copy fails any check (`notInBlob`, `mismatched`, `unconfirmed` on Blob errors, `localInvalid`, or `changed`), or if the Blob container cannot be opened, the local files stay on disk. Retention performs read-only lookups against Azure Blob and never writes to it.
+
+## Live Session Recall, Daemon Logs & Rust v2 Storage
+
+- **Live v1 sessions (`state/sessions/.../<session>.json`, including `state/sessions/self/inner/dialog.json`):** Each turn trims the active provider projection (`projection.eventIds`) to the context token budget (`maxTokens * (1 - contextMargin / 100)`) and keeps at most 20 idle rest-only heartbeat turns in the projection (`IDLE_REST_ONLY_KEEP_TURNS`). On save, individual event string content is capped at 256 KiB characters (`EVENT_CONTENT_MAX_CHARS`), and superseded text `system` prompts no longer referenced by the projection, event relations, or approval checkpoints are dropped (`dropSupersededSystemPrompts`). Non-system conversation events remain in `envelope.events` outside the projection without an age or count cap so session-tail recall (`summarizeSessionTail`) keeps conversation history available.
+- **Daemon logs (`state/daemon/logs/`):** Run `ouro logs prune --agent <name>` to rotate active `.ndjson` and `.log` streams in a validated `<name>.ouro` bundle (default 25 MB threshold, 5 gzipped historical generations).
+- **Rust v2 continuity store (`state/ouro.db`):** In Rust v2 (`ouro-v2`), operational audit rows accrue in `flight_events` inside git-ignored SQLite WAL `state/ouro.db`. Run `ouro-v2 db compact --bundle ~/AgentBundles/<agent>.ouro --retain-days 30 --json` (optionally with `--max-rows <n>`) to prune old rows, run `VACUUM`, and truncate the WAL file.

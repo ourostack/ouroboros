@@ -75,6 +75,12 @@ Do not send a synthetic iMessage just to make the diagnostic green. A real new i
 
 Run only the exact command doctor prints, such as `ouro logs prune --agent <name>`. A prune candidate must be a canonical direct `<name>.ouro` directory with present `agent.json`; directories without `agent.json` are task/work directories, not agents. The command rejects unsafe names, unknown bundles, symlinked bundle/log paths, and symlinked or non-regular active/generation entries before rotation. There is no aggregate or path-shaped prune command.
 
+## Agent `state/` grows from legacy session archives or local mail copies
+
+The v1 daemon runs automatic state retention (`runAgentStateRetention`) for home-bundle agents 10 minutes after start and every 24 hours thereafter. Legacy `state/sessions/**/*.archive.ndjson` files unmodified for at least 7 days are streaming-gzipped to `.archive.ndjson.gz` after a verified SHA-256 gunzip round-trip; compressed files remain readable with `gunzip`, and live `<session>.json` files and symlinks are skipped. Once an agent's mail is hosted (`mailroom.azureAccountUrl`), files in `state/mailroom/messages/` and `state/mailroom/raw/` unmodified for at least 30 days are gzipped with the same SHA-256 check, and gzipped copies are deleted (up to 5,000 per pass) only after Azure Blob is proven to hold the matching mail (`rawSha256`, `rawSize`, and a non-empty `rawObject`). Local-only mail stores and any unconfirmed copies stay on disk.
+
+Check daemon logs for the counts-only events `daemon.state_retention_session_archives`, `daemon.state_retention_mailroom`, `daemon.state_retention_mailroom_proven_copies`, and `daemon.state_retention_error`. For live session recall retention (`state/sessions/.../<session>.json` in v1; `state/ouro.db` and `ouro-v2 db compact` in v2) and full rules, see [`docs/state-retention.md`](state-retention.md).
+
 ## A rollback unexpectedly advances on restart
 
 Exact rollback intent is persistent. The standard Ouro bootstrap installs/verifies the stable recovery launcher before version intent is first committed. `ouro rollback <version>` installs and validates the selected runtime, then atomically pins and activates it. Ordinary `ouro up` preserves that pin. Use `ouro versions` to inspect `pinned` versus `latest` intent and its target. To leave the pin, run `ouro up --latest`; Ouro changes the intent only after the latest version passes preflight. If an update is interrupted, rerun `ouro up` and the installed recovery launcher reconciles the installed link to the last committed intent.
