@@ -9,11 +9,45 @@ import type {
   ShepherdMaintenanceRequest, ShepherdRecoveryRequest, ShepherdRetirementProof,
 } from "../../../heart/shepherd/custody-types"
 
+// Hardware fsync barriers and SQLite crash-durability modes are exercised in checkin-store and
+// atomic-file suites. This suite writes ephemeral per-test temp dirs removed in afterAll; skipping
+// hardware flushes and keeping the rollback journal in memory preserves real SQLite schemas,
+// transactions, integrity checks, backups, permissions, symlinks, and atomic renames while
+// eliminating 600+ synchronous disk flush barriers (including 410 in the 205-record exact-lookup case).
+const fsState = vi.hoisted(() => ({
+  actual: null as typeof import("node:fs") | null,
+  noopFsyncSync: () => undefined,
+}))
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>()
+  fsState.actual = actual
+  const overrides = {
+    renameSync: vi.fn(actual.renameSync), unlinkSync: vi.fn(actual.unlinkSync),
+    writeFileSync: vi.fn(actual.writeFileSync), fsyncSync: vi.fn(fsState.noopFsyncSync),
+  }
+  return { ...actual, ...overrides, default: { ...actual, ...overrides } }
+})
+vi.mock("../../../heart/sqlite", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../../heart/sqlite")>()
   return {
-    ...actual, renameSync: vi.fn(actual.renameSync), unlinkSync: vi.fn(actual.unlinkSync),
-    writeFileSync: vi.fn(actual.writeFileSync), fsyncSync: vi.fn(actual.fsyncSync),
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        const prototypePragma = () => Object.getPrototypeOf(database).pragma as typeof database.pragma
+        database.pragma = ((source: string, pragmaOptions?: Parameters<typeof database.pragma>[1]) => {
+          const rewritten = /^\s*synchronous\s*=/i.test(source)
+            ? "synchronous = OFF"
+            : /^\s*journal_mode\s*=/i.test(source)
+              ? "journal_mode = MEMORY"
+              : source
+          return prototypePragma().call(database, rewritten, pragmaOptions)
+        }) as typeof database.pragma
+        prototypePragma().call(database, "journal_mode = MEMORY")
+        prototypePragma().call(database, "synchronous = OFF")
+      }
+      return database
+    },
   }
 })
 
@@ -34,8 +68,14 @@ function seed(state: "claimed" | "sent" | "not_sent" | "unknown" = "unknown", ov
     return claim
   } finally { store.close() }
 }
+function openEphemeralWritableDatabase(target: string) {
+  const database = new Database(target)
+  database.pragma("journal_mode = MEMORY")
+  database.pragma("synchronous = OFF")
+  return database
+}
 function mutate(work: (database: Database.Database) => void) {
-  const database = new Database(file)
+  const database = openEphemeralWritableDatabase(file)
   try { work(database) } finally { database.close() }
 }
 const revision = () => readCheckInSnapshot(file, { limit: 10 }).revision!
@@ -56,7 +96,7 @@ async function interrupted(stage: "copying" | "prepared" | "swapped") {
   const claim = seed()
   await reconcileShepherdDispatch(root, retire(claim.id))
   const request = maintenance()
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+  const actual = fsState.actual!
   if (stage === "copying") {
     vi.mocked(fs.writeFileSync).mockImplementation((candidate, data, options) => {
       if (String(candidate).includes("/archives/custody-") && data === "") throw new Error("interrupted fixture")
@@ -82,13 +122,13 @@ async function interrupted(stage: "copying" | "prepared" | "swapped") {
   return { request, marker, intent }
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.restoreAllMocks()
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+  const actual = fsState.actual!
   vi.mocked(fs.renameSync).mockReset().mockImplementation(actual.renameSync)
   vi.mocked(fs.unlinkSync).mockReset().mockImplementation(actual.unlinkSync)
   vi.mocked(fs.writeFileSync).mockReset().mockImplementation(actual.writeFileSync)
-  vi.mocked(fs.fsyncSync).mockReset().mockImplementation(actual.fsyncSync)
+  vi.mocked(fs.fsyncSync).mockReset().mockImplementation(fsState.noopFsyncSync)
   vi.spyOn(Date, "now").mockReturnValue(NOW)
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-recovery-")))
   file = checkInStorePath(root)
@@ -168,7 +208,7 @@ describe("bounded readonly custody inspection", () => {
 
   it("reads v1 without migration and preserves old claims/sends/unknowns exactly when opening for writes", () => {
     const legacy = [seed("claimed"), seed("sent", { session: "sent" }), seed("unknown", { session: "unknown" })]
-    const db = new Database(file)
+    const db = openEphemeralWritableDatabase(file)
     let before: unknown[]
     try {
       before = db.prepare("SELECT * FROM dispatches ORDER BY id").all()
@@ -194,7 +234,7 @@ describe("bounded readonly custody inspection", () => {
     fs.chmodSync(file, 0o644)
     expect(() => readCheckInSnapshot(file, { limit: 10 })).toThrow(/file/)
     fs.chmodSync(file, 0o600)
-    const db = new Database(file)
+    const db = openEphemeralWritableDatabase(file)
     try { db.prepare("UPDATE dispatches SET data=?").run("{") } finally { db.close() }
     expect(() => readCheckInSnapshot(file, { limit: 10 })).toThrow()
   })
@@ -428,7 +468,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let fail = true
     vi.mocked(fs.renameSync).mockImplementation((from, to) => {
       if (fail && String(from).includes(".replacement-") && String(to) === file) {
@@ -458,7 +498,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let fail = true
     vi.mocked(fs.unlinkSync).mockImplementation(candidate => {
       if (fail && String(candidate) === `${file}.maintenance.json`) {
@@ -479,7 +519,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let fail = true
     vi.mocked(fs.writeFileSync).mockImplementation((candidate, data, options) => {
       if (fail && String(candidate).includes("/archives/custody-") && String(candidate).endsWith(".tmp") && data === "") {
@@ -497,7 +537,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let fail = true
     vi.mocked(fs.renameSync).mockImplementation((from, to) => {
       if (fail && String(to) === `${file}.maintenance.json` && JSON.parse(actual.readFileSync(from, "utf8")).stage === "prepared") {
@@ -517,7 +557,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let advance = true
     vi.mocked(fs.renameSync).mockImplementation((from, to) => {
       if (advance && String(to) === `${file}.maintenance.json` && JSON.parse(actual.readFileSync(from, "utf8")).stage === "prepared") {
@@ -590,7 +630,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     vi.mocked(fs.renameSync).mockImplementation((from, to) => {
       if (String(to) === `${file}.maintenance.json` && JSON.parse(actual.readFileSync(from, "utf8")).stage === "prepared") {
         mutate(db => db.prepare("INSERT INTO notices(signature,data) VALUES(?,?)").run("late-write", JSON.stringify({ signature: "late-write", at: at() })))
@@ -611,7 +651,7 @@ describe("offline custody archive", () => {
     const claim = seed()
     await reconcileShepherdDispatch(root, retire(claim.id))
     const request = maintenance()
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const actual = fsState.actual!
     let fail = true
     vi.mocked(fs.writeFileSync).mockImplementation((candidate, data, options) => {
       if (fail && String(candidate).includes("/archives/custody-") && String(candidate).includes(".sqlite.json.")) {
@@ -669,7 +709,7 @@ describe("offline custody archive", () => {
     const backup = Database.prototype.backup
     vi.spyOn(Database.prototype, "backup").mockImplementationOnce(async function (this: Database.Database, destination, options) {
       const result = await backup.call(this, destination, options)
-      const copy = new Database(destination)
+      const copy = openEphemeralWritableDatabase(destination)
       try { copy.prepare("DELETE FROM dispatches").run() } finally { copy.close() }
       return result
     })
