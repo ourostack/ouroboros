@@ -2,13 +2,16 @@ name: rust-v2-release
 
 # Cross-platform release packaging for Ouroboros v2 (ouro-v2):
 # - Tag pushes (`v2-*`): builds stripped binaries across macOS (arm64 + x86_64),
-#   Linux (x86_64 + native arm64), and Windows (x86_64), verifies engine/Dockerfile.v2
-#   on native linux/amd64 and linux/arm64, emits deterministic archives + SHA256SUMS.txt,
-#   attests SLSA build provenance, and publishes a GitHub Release.
+#   Linux (x86_64 + native arm64), and Windows (x86_64), runs the lived-in release gate
+#   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
+#   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
+#   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
+#   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
 # - Manual `workflow_dispatch` (optional `version` input): runs the full cross-platform
-#   build + packaging + checksum verification without publishing a GitHub Release.
-# - Pull requests touching release packaging or Dockerfile.v2: runs a lightweight Linux
-#   packaging + Dockerfile.v2 dry-run without publishing.
+#   build + lived-in gate + packaging + checksum verification without publishing a
+#   GitHub Release.
+# - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: runs a
+#   lightweight Linux packaging + lived-in gate + Dockerfile.v2 dry-run without publishing.
 
 on:
   push:
@@ -27,6 +30,7 @@ on:
       - "engine/Dockerfile.v2"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/lived-in/**"
 
 permissions:
   contents: read
@@ -75,6 +79,9 @@ jobs:
       - name: Check packager syntax
         run: python3 -m py_compile engine/tools/package-release.py
 
+      - name: Lived-in gate self-tests
+        run: python3 -m unittest discover -s engine/tools/lived-in
+
       - name: Verify Cargo.lock has only public crates.io sources
         run: |
           BAD=$(grep -E '^source =' engine/Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)
@@ -100,6 +107,26 @@ jobs:
           ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
           grep -qx 'ouro-v2 v2-dryrun' "$RUNNER_TEMP/version.txt"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+
+      # A synthetic week in an agent's life against the release binaries just built;
+      # exits 1 when any scenario fails. The scorecard lands on the job's summary page.
+      - name: Lived-in release gate (strict)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 engine/tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir engine/target/release \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-pr-dry-run
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Run deterministic packaging self-test and dry-run archive flow
         run: |
@@ -204,26 +231,31 @@ jobs:
             format: tar.gz
             ext: ""
             smoke: true
+            lived_in: true
           - runner: macos-15
             target: x86_64-apple-darwin
             format: tar.gz
             ext: ""
             smoke: false
+            lived_in: false
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             format: tar.gz
             ext: ""
             smoke: true
+            lived_in: true
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             format: tar.gz
             ext: ""
             smoke: true
+            lived_in: false
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             format: zip
             ext: ".exe"
             smoke: true
+            lived_in: false
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -284,6 +316,27 @@ jobs:
               file "$F" | grep -q 'x86_64'
             done
           fi
+
+      # The release gate: a synthetic week in an agent's life against the exact binaries
+      # about to be packaged. A failure fails this build, so `release` never publishes.
+      - name: Lived-in release gate (strict)
+        if: matrix.lived_in
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 engine/tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir "engine/target/${{ matrix.target }}/release" \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: ${{ !cancelled() && matrix.lived_in }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-${{ matrix.target }}
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Package deterministic archive
         run: |

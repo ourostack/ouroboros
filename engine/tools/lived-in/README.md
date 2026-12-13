@@ -1,13 +1,9 @@
 # Lived-in release gate
 
-A synthetic week in an agent's life, run against the real binaries. Unit tests prove the parts;
-this proves what a person on the other end of iMessage would actually see, and what the model
-was actually shown, when the compiled `ouro-v2` daemon and `sense-imessage` run together through
-the things that happen in a real week: a flaky edit, a restart, an inline reply, a photo, a
-proactive reminder, and a habit, run once on its own and once while a sense connects.
+A synthetic week in an agent's life, run against the real binaries. Unit tests prove the parts; this proves what a person on the other end of iMessage would actually see, and what the model was actually shown, when the compiled `ouro-v2` daemon and `sense-imessage` run together through the things that happen in a real week: a flaky edit, a restart, an inline reply, a photo, a proactive text and reminder, a habit run once on its own and once while a sense connects, and a second sense (`sense-ahp`) dropping and reconnecting while an iMessage reply is in flight.
 
 ```sh
-cargo build --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage
+cargo build --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage --bin sense-ahp
 
 python3 engine/tools/lived-in/run_lived_in.py                  # the gate: exit 1 on any failure
 python3 engine/tools/lived-in/run_lived_in.py --mode audit     # measure a build: exit 0, scorecard
@@ -16,28 +12,24 @@ python3 engine/tools/lived-in/run_lived_in.py --scenario A,C --keep-artifacts
 
 | Flag | Meaning |
 | --- | --- |
-| `--scenario` | `A`–`G`, a comma list, or `all` (default); repeatable. |
+| `--scenario` | `A`–`H`, a comma list, or `all` (default); repeatable. |
 | `--mode` | `strict` (default) exits 1 when any scenario fails; `audit` always exits 0, to measure a build such as `main` before a fix lands. Exit 2 means the harness itself could not run. |
-| `--bin-dir` | Where `ouro-v2` and `sense-imessage` live (default `engine/target/debug`, then `engine/target/release`). |
+| `--bin-dir` | Where `ouro-v2`, `sense-imessage` and `sense-ahp` live (default `engine/target/debug`, then `engine/target/release`). |
 | `--output` | Also write the scorecard JSON to a file. stdout carries only the scorecard; progress goes to stderr. |
+| `--summary` | Also append the scorecard as Markdown (verdict, one row per scenario, each failed check) to a file, such as a CI job's `$GITHUB_STEP_SUMMARY`. |
 | `--keep-artifacts` | Keep each scenario's temp bundle, process logs and recorded traffic (`artifacts.json`); the path is printed to stderr. |
+| `--artifacts-dir` | Copy each scenario's bundle, logs and recorded traffic to `DIR/<scenario>/` (sockets left out), for a CI job to upload. |
 | `--edit-stall-seconds` | How long scenario A holds each edit before answering 504 (default 20, past the sense's 15-second client timeout; `0` answers 504 at once). |
 
 ## What runs
 
 Each scenario gets a fresh world, torn down afterwards:
 
-- **The real binaries**, launched the way an install launches them: `ouro-v2 up --foreground`
-  with a credential file, and `sense-imessage` on the daemon's sense socket with the token the
-  daemon minted, a webhook listener, and its staging directory under
-  `<bundle>/state/senses/imessage-staging/`.
+- **The real binaries**, launched the way an install launches them: `ouro-v2 up --foreground` with a credential file, and `sense-imessage` on the daemon's sense socket with the token the daemon minted, a webhook listener, and its staging directory under `<bundle>/state/senses/imessage-staging/`. Scenario H also enables `ahp` in `agent.json` and runs `sense-ahp` beside them as the second sense.
 - **`synthetic-slugger.ouro`**, a complete bundle with an authentic `agent.json` (both lanes,
   iMessage enabled), psyche files, one family-trust friend whose handle is a 555-01xx number
   reserved for fiction, and a real SQLite WAL store under `state/`. Every byte is invented.
-- **A fake BlueBubbles server** that records every call the sense makes (text sends, edits,
-  attachments, typing, downloads) and keeps the friend's view of the chat: a send adds a
-  message, a successful edit changes it, a failed edit leaves it as it was. Scenario A makes
-  edits stall, then answer 504.
+- **A fake BlueBubbles server** that records every call the sense makes (text sends, edits, attachments, typing, downloads) and keeps the friend's view of the chat: a send adds a message, a successful edit changes it, a failed edit leaves it as it was. Scenario A makes edits stall, then answer 504; scenario H holds a text send open (never past 10s, inside the sense's 15-second client timeout) so the reply is mid-flight while the world changes.
 - **A fake model** speaking OpenAI-compatible chat completions with streamed SSE. The Copilot
   provider reaches it through a loopback `base_url` in the credential file. It replies from a
   per-scenario script and records every prompt it is sent. A scripted reply can be held, so a
@@ -53,9 +45,10 @@ Each scenario gets a fresh world, torn down afterwards:
 | B | A message is answered; `ouro-v2` and `sense-imessage` restart; BlueBubbles redelivers the same webhook. | Still exactly one reply 3s after the restart and after the redelivery, the model ran once for that message, and a new message after the restart is answered. |
 | C | Message 1, then an inline reply to it (`threadOriginatorGuid`), then a new top-level message. | All three are answered, the third message's prompt holds the inline reply in its history, and no `#<guid>` thread session forks off. |
 | D | A message arrives with a PNG attachment. | The sense downloads and stages it under `state/senses/imessage-staging/`, the model receives the photo as an image, and it is never told `[attachment rejected: …]`. |
-| E | The agent sends a proactive message through the control API, then the friend replies. | The proactive message reaches the friend once, the reply is answered, and its prompt holds the proactive message. |
-| F | A habit in `habits/` asks for a tiny shell command; only the daemon runs. | The habit runs at startup, the sandboxed `shell` exits 0 with the expected output, and a `completed` receipt lands in `habit_receipts`. |
-| G | The same habit, with its first model reply held until `sense-imessage` has connected and reconciled. | Everything F requires, and the habit's turn ends `completed` in the turn journal rather than reset to `pending` under it. |
+| E | The owner asks at the CLI, with Family trust, for the agent to text the friend, and it does with its `send_message` tool; then a reminder goes out through the control API; then the friend replies. | Each proactive message reaches the friend once, `send_message` reports `session_record: recorded`, the reply is answered, and its prompt holds each proactive message exactly once. |
+| F | A habit in `habits/` asks for a tiny shell command; only the daemon runs. | The habit runs at startup with `trust: Family`, the sandboxed `shell` exits 0 with the expected output, and a `completed` receipt lands in `habit_receipts`. |
+| G | The same habit, with its first model reply held until `sense-imessage` has connected and reconciled. | The habit's turn was `running` when the sense connected and is still `running` after, everything F requires holds, and the turn ends `completed` in the turn journal rather than reset to `pending` under it. |
+| H | A message's model reply is held while `sense-ahp` connects and drops; the reply is then held mid-send to BlueBubbles while `sense-ahp` reconnects. | The iMessage turn stays `running` and its send stays `attempted` once through both, the friend gets one whole reply from exactly one text send, the model ran once, the journal ends with the turn `completed` once and one `receipt`, and `sense-imessage` stays connected. |
 
 ## Reading the scorecard
 
@@ -87,15 +80,15 @@ names binaries by hash and version, never by an absolute path.
 python3 -m unittest discover -s engine/tools/lived-in
 ```
 
-They cover the fake BlueBubbles server (recording, the recipient's view, faults, attachments),
-the fake model (catalog, streamed and tool-call replies, recording), the synthetic bundle, and
-the scorecard and exit-code logic, in about two seconds, without the binaries.
+They cover the fake BlueBubbles server (recording, the recipient's view, faults, held sends, attachments), the fake model (catalog, streamed, held and tool-call replies, recording), the synthetic bundle, the journal readers, the artifact copies, and the scorecard, Markdown summary and exit-code logic, in a few seconds, without the binaries. They also fail when a scenario is missing from the table above or the build command above lacks a binary the gate runs.
 
 ## Adding a scenario
 
-Write `scenario_x(ctx) -> ScenarioResult` with a `World`: script the model with `add_rule`
-(`Reply(hold=event)` keeps a turn mid-flight until you set the event), `start()` the processes
-(or `start_daemon()` alone), `deliver()` messages, then `check()` what the friend sees
-(`bb.agent_bubbles_after`) and what the model was shown (`model.asked`). Name checks after what
-must hold, and put the evidence in `detail`. Register it in `SCENARIOS`, `TITLES` and
-`SCENARIO_IDS`, and add its row above.
+Write `scenario_x(ctx) -> ScenarioResult` with a `World`: script the model with `add_rule` (`Reply(hold=event)` keeps a turn mid-flight until you set the event; `bb.hold_sends = event` does the same for text sends), `start()` the processes (or `start_daemon()` alone, and `start_second_sense()` for `sense-ahp`), `deliver()` messages, then `check()` what the friend sees (`bb.agent_bubbles_after`), what the model was shown (`model.asked`) and what the journals say (`turn`, `answer_sends`). When a scenario depends on timing, also check that the moment it tests really happened, so it cannot pass without having tested anything. Name checks after what must hold, and put the evidence in `detail`. Register it in `SCENARIOS`, `TITLES` and `SCENARIO_IDS`, and add its row above.
+
+## In CI
+
+- **Release** (`.github/workflows/rust-v2-release.yml`): for a release (a `v2-*` tag, or a manual run, which publishes nothing), `build-binaries` runs the strict gate on the release binaries for `aarch64-apple-darwin` (macos-15) and `x86_64-unknown-linux-gnu` (ubuntu-latest) before they are packaged. `release` needs every build, so a failing gate stops the GitHub Release. Pull requests that touch release packaging, `Dockerfile.v2` or this gate run the self-tests and the strict gate in `pr-dry-run`, on the Linux release binaries it builds.
+- **Simulator** (`.github/workflows/rust-v2-sim.yml`): the `lived-in` job runs the self-tests and the strict gate on Linux debug builds for every pull request that touches `engine/`, the merge queue and `main`.
+
+Each run writes the scorecard to the job's summary page. The release jobs upload it, with each scenario's bundle, logs and recorded traffic, as a `lived-in-…` artifact; the simulator job uploads them only when the gate fails.
