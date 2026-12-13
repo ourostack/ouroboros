@@ -9,15 +9,23 @@
 //! Queries are sanitized against FTS5 syntax hazards (unbalanced quotes, hyphens, colons,
 //! operators, punctuation) with graceful fallback from exact AND -> prefix AND -> prefix OR,
 //! ranked by BM25 relevance combined with a smooth recency boost.
+//!
+//! Every hit carries provenance read from the canonical record at query time, never from the
+//! index: lifecycle status, whether a promise-like record is still open, when it is due, and
+//! the friends and people it names. A hit whose canonical record no longer exists is dropped, so
+//! recall never cites a memory that is gone. [`ArcStore::recall_memory`] filters candidates on
+//! that provenance *before* ranking and truncation, so narrow questions ("what did I promise
+//! Jordan?") never lose matches that rank below the limit.
 
 use crate::error::{ArcError, Result};
+use crate::schedule::format_iso8601_utc;
 use crate::store::{
     ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, Tx,
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
 use rusqlite::types::Value as Sql;
-use rusqlite::{params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +71,136 @@ const MAX_SNIPPET_CHARS: usize = 320;
 const MAX_TITLE_CHARS: usize = 180;
 const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
 
+/// Upper bound on BM25 candidates ranked per query before provenance filtering.
+const MAX_RANKED_CANDIDATES: i64 = 5_000;
+/// Upper bound on friend/person references kept per hit, and on each reference's length.
+const MAX_LINK_VALUES: usize = 16;
+const MAX_LINK_VALUE_CHARS: usize = 120;
+const MAX_DUE_CHARS: usize = 64;
+
+/// Kinds with a lifecycle: a promise or concern that stays open until it is closed.
+const LIFECYCLE_KINDS: &[&str] = &[
+    KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER,
+    KIND_COMMITMENTS,
+    KIND_CARES,
+    KIND_INTENTIONS,
+    KIND_PACKETS,
+];
+
+/// Statuses that close a lifecycle record (compared after lowercasing, with spaces and hyphens
+/// read as underscores). Covers v1 obligations (`fulfilled`), return obligations (`returned`,
+/// `deferred`), cares (`resolved`, `dormant`) and intentions (`done`, `dismissed`).
+const CLOSED_STATUSES: &[&str] = &[
+    "done",
+    "completed",
+    "complete",
+    "closed",
+    "resolved",
+    "cancelled",
+    "canceled",
+    "fulfilled",
+    "kept",
+    "finished",
+    "archived",
+    "dropped",
+    "dismissed",
+    "expired",
+    "returned",
+    "deferred",
+    "released",
+    "let_go",
+    "abandoned",
+    "superseded",
+    "withdrawn",
+    "declined",
+    "rejected",
+    "dormant",
+];
+
+/// A non-empty value under any of these keys closes a lifecycle record whatever its status says.
+const CLOSED_AT_KEYS: &[&str] = &[
+    "fulfilledAt",
+    "fulfilled_at",
+    "completedAt",
+    "completed_at",
+    "closedAt",
+    "closed_at",
+    "resolvedAt",
+    "resolved_at",
+    "cancelledAt",
+    "cancelled_at",
+    "canceledAt",
+    "canceled_at",
+    "dismissedAt",
+    "dismissed_at",
+    "doneAt",
+    "done_at",
+    "returnedAt",
+    "returned_at",
+];
+
+/// Boolean flags that close a lifecycle record when `true`.
+const CLOSED_FLAG_KEYS: &[&str] = &[
+    "done",
+    "completed",
+    "closed",
+    "fulfilled",
+    "resolved",
+    "cancelled",
+    "canceled",
+    "archived",
+];
+
+/// When a record next needs attention, in priority order.
+const DUE_KEYS: &[&str] = &[
+    "dueAt",
+    "due_at",
+    "due",
+    "dueBy",
+    "due_by",
+    "dueDate",
+    "due_date",
+    "deadline",
+    "nextCheckAt",
+    "next_check_at",
+    "nudgeAfter",
+    "nudge_after",
+    "remindAt",
+    "remind_at",
+];
+
+/// Explicit friend-id link fields (strings or arrays of strings).
+const FRIEND_ID_KEYS: &[&str] = &[
+    "friendId",
+    "friend_id",
+    "friendIds",
+    "friend_ids",
+    "relatedFriendId",
+    "related_friend_id",
+    "relatedFriendIds",
+    "related_friend_ids",
+];
+
+/// Objects whose `friendId` names the friend a record belongs to (v1 obligations).
+const FRIEND_REF_OBJECT_KEYS: &[&str] = &["origin", "owedTo", "owed_to"];
+
+/// Person fields whose values are names, ids or handles, kept verbatim.
+const PEOPLE_KEYS: &[&str] = &[
+    "person",
+    "people",
+    "who",
+    "with",
+    "for",
+    "counterparty",
+    "friend",
+    "friendName",
+    "friend_name",
+    "participants",
+    "relatedEntities",
+    "related_entities",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MemorySyncReceipt {
     pub inserted: usize,
@@ -71,14 +209,37 @@ pub struct MemorySyncReceipt {
     pub removed: usize,
 }
 
+/// One recalled memory with provenance the agent can cite and verify.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MemoryHit {
     pub kind: String,
     pub id: String,
     pub title: String,
     pub snippet: String,
+    /// The record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), else when the index
+    /// first saw it; `0` when neither is known.
     pub updated_at_ms: u64,
+    /// BM25 relevance with recency boost; `0.0` when listed by recency without a query.
     pub score: f64,
+    /// Lifecycle status exactly as the canonical record states it (`pending`, `fulfilled`, ...);
+    /// `None` for diary, notes and friend profiles and for records without a `status`.
+    pub status: Option<String>,
+    /// For promise-like kinds (obligations, commitments, cares, intentions, packets): whether the
+    /// record is still open. A closed status, a closure time (`fulfilledAt`, `resolvedAt`, ...)
+    /// or a closed flag (`done: true`, `open: false`) closes it. `None` for every other kind.
+    pub open: Option<bool>,
+    /// When the record next needs attention (`dueAt`, `nextCheckAt`, `nudgeAfter`, ...), as
+    /// written.
+    pub due: Option<String>,
+    /// `due` as Unix epoch milliseconds when it is an ISO date, date-time or epoch number.
+    pub due_at_ms: Option<u64>,
+    /// Friend ids named in explicit friend-link fields (`friendId`, `origin.friendId`,
+    /// `owedTo.friendId`, `relatedFriendIds`, `meaning.waitingOn`); a friend profile lists its
+    /// own id.
+    pub friend_ids: Vec<String>,
+    /// Names, ids or handles listed in person fields (`person`, `who`, `for`, `participants`,
+    /// `relatedEntities`, ...), verbatim; a `friend-<x>.md` note lists `<x>`.
+    pub people: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +472,8 @@ fn extract_json_title(body: &Value, fallback_id: &str) -> String {
             "subject",
             "label",
             "description",
+            "content",
+            "text",
         ] {
             if let Some(s) = obj
                 .get(key)
@@ -759,6 +922,503 @@ fn clean_snippet(raw: &str, fallback_body: &str, fallback_title: &str) -> String
     truncate_chars(&collapsed, MAX_SNIPPET_CHARS)
 }
 
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Lowercases a status and reads spaces and hyphens as underscores, so `Let go` and `let-go`
+/// compare equal to `let_go`.
+fn normalize_status(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c == ' ' || c == '-' { '_' } else { c })
+        .collect()
+}
+
+fn is_closed_status(raw: &str) -> bool {
+    CLOSED_STATUSES.contains(&normalize_status(raw).as_str())
+}
+
+fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// A closure time counts when it holds anything but `null`, `false` or an empty string.
+fn is_present(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// Whether a lifecycle record is still open: `None` for kinds without a lifecycle.
+fn lifecycle_open(kind: &str, body: &Value) -> Option<bool> {
+    if !LIFECYCLE_KINDS.contains(&kind) {
+        return None;
+    }
+    let Some(obj) = body.as_object() else {
+        return Some(true);
+    };
+    let closed = non_empty_str(obj, "status").is_some_and(is_closed_status)
+        || CLOSED_AT_KEYS
+            .iter()
+            .any(|key| obj.get(*key).is_some_and(is_present))
+        || CLOSED_FLAG_KEYS
+            .iter()
+            .any(|key| obj.get(*key) == Some(&Value::Bool(true)))
+        || obj.get("open") == Some(&Value::Bool(false))
+        || obj.get("active") == Some(&Value::Bool(false));
+    Some(!closed)
+}
+
+/// The record's status as written, bounded for display.
+fn extract_status(body: &Value) -> Option<String> {
+    body.as_object()
+        .and_then(|obj| non_empty_str(obj, "status"))
+        .map(|s| truncate_chars(&collapse_ws(s), MAX_LINK_VALUE_CHARS))
+}
+
+/// When a record next needs attention: the first non-empty due field, as written (numbers as
+/// ISO-8601 UTC), with its epoch milliseconds when it parses.
+fn extract_due(body: &Value) -> (Option<String>, Option<u64>) {
+    let Some(obj) = body.as_object() else {
+        return (None, None);
+    };
+    for key in DUE_KEYS {
+        match obj.get(*key) {
+            Some(value @ Value::String(s)) if !s.trim().is_empty() => {
+                return (
+                    Some(truncate_chars(&collapse_ws(s), MAX_DUE_CHARS)),
+                    extract_timestamp_value(value),
+                );
+            }
+            Some(value @ Value::Number(_)) => {
+                if let Some(ms) = extract_timestamp_value(value) {
+                    return (Some(format_iso8601_utc(ms)), Some(ms));
+                }
+            }
+            _ => {}
+        }
+    }
+    (None, None)
+}
+
+fn push_link(out: &mut Vec<String>, raw: &str) {
+    let clean = collapse_ws(raw);
+    if clean.is_empty() || out.len() >= MAX_LINK_VALUES {
+        return;
+    }
+    let bounded = truncate_chars(&clean, MAX_LINK_VALUE_CHARS);
+    if !out.contains(&bounded) {
+        out.push(bounded);
+    }
+}
+
+/// Collects string link values: a string, an array of strings, or reference objects carrying
+/// `friendId`, `id`, `name` or `handle`.
+fn collect_link_values(value: &Value, out: &mut Vec<String>, depth: usize) {
+    match value {
+        Value::String(s) => push_link(out, s),
+        Value::Array(items) if depth == 0 => {
+            for item in items {
+                collect_link_values(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["friendId", "friend_id", "id", "name", "handle"] {
+                if let Some(s) = non_empty_str(map, key) {
+                    push_link(out, s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Friend ids from explicit link fields, and names, ids or handles from person fields.
+fn extract_links(body: &Value) -> (Vec<String>, Vec<String>) {
+    let mut friend_ids = Vec::new();
+    let mut people = Vec::new();
+    let Some(obj) = body.as_object() else {
+        return (friend_ids, people);
+    };
+    for key in FRIEND_ID_KEYS {
+        if let Some(value) = obj.get(*key) {
+            match value {
+                Value::String(_) | Value::Array(_) => {
+                    collect_link_values(value, &mut friend_ids, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+    for key in FRIEND_REF_OBJECT_KEYS {
+        if let Some(reference) = obj.get(*key).and_then(Value::as_object) {
+            for id_key in ["friendId", "friend_id"] {
+                if let Some(s) = non_empty_str(reference, id_key) {
+                    push_link(&mut friend_ids, s);
+                }
+            }
+        }
+    }
+    // v1 obligations: `meaning.waitingOn = { kind: "friend", target: <friend id> }`.
+    if let Some(waiting) = obj
+        .get("meaning")
+        .and_then(|m| m.get("waitingOn"))
+        .and_then(Value::as_object)
+        && non_empty_str(waiting, "kind") == Some("friend")
+        && let Some(target) = non_empty_str(waiting, "target")
+    {
+        push_link(&mut friend_ids, target);
+    }
+    for key in PEOPLE_KEYS {
+        if let Some(value) = obj.get(*key) {
+            collect_link_values(value, &mut people, 0);
+        }
+    }
+    (friend_ids, people)
+}
+
+/// `<x>` for a `friend-<x>.md` note, at any depth under `desk/_record/notes/`.
+fn note_person(rel_path: &str) -> Option<String> {
+    let stem = Path::new(rel_path).file_stem()?.to_str()?;
+    let person = stem.strip_prefix("friend-")?.trim();
+    (!person.is_empty()).then(|| person.to_string())
+}
+
+/// A hit for a continuity record, with provenance read from its canonical body.
+fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit {
+    let title = truncate_chars(&collapse_ws(&extract_json_title(body, id)), MAX_TITLE_CHARS);
+    let (due, due_at_ms) = extract_due(body);
+    let (friend_ids, people) = extract_links(body);
+    MemoryHit {
+        kind: kind.to_string(),
+        id: id.to_string(),
+        title,
+        snippet: String::new(),
+        updated_at_ms: extract_timestamp_ms(body).unwrap_or(fallback_ms),
+        score: 0.0,
+        status: extract_status(body),
+        open: lifecycle_open(kind, body),
+        due,
+        due_at_ms,
+        friend_ids,
+        people,
+    }
+}
+
+/// A hit for a diary entry, note or friend profile, whose canonical copy is a bundle file.
+fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHit {
+    let (friend_ids, people) = match kind {
+        KIND_FRIENDS => {
+            let mut people = Vec::new();
+            if title != id {
+                push_link(&mut people, title);
+            }
+            (vec![id.to_string()], people)
+        }
+        KIND_NOTES => (Vec::new(), note_person(id).into_iter().collect()),
+        _ => (Vec::new(), Vec::new()),
+    };
+    MemoryHit {
+        kind: kind.to_string(),
+        id: id.to_string(),
+        title: title.to_string(),
+        snippet: String::new(),
+        updated_at_ms,
+        score: 0.0,
+        status: None,
+        open: None,
+        due: None,
+        due_at_ms: None,
+        friend_ids,
+        people,
+    }
+}
+
+fn normalize_kinds(kinds: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw_kind in kinds {
+        let trimmed = raw_kind.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !MEMORY_KINDS.contains(&trimmed) {
+            return Err(ArcError::Invalid {
+                what: "kinds",
+                detail: format!(
+                    "unknown memory kind `{trimmed}`; valid kinds: {}",
+                    MEMORY_KINDS.join(", ")
+                ),
+            });
+        }
+        if !normalized.iter().any(|k| k == trimmed) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+fn effective_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_MEMORY_LIMIT
+    } else {
+        limit.min(MAX_MEMORY_LIMIT)
+    }
+}
+
+fn doc_local_id<'a>(doc_id: &'a str, kind: &str) -> &'a str {
+    doc_id
+        .strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(doc_id)
+}
+
+/// Loads a continuity record's canonical body; a missing or unparseable row is no hit.
+fn canonical_body(tx: &Tx<'_>, kind: &str, id: &str) -> Result<Option<Value>> {
+    match tx.get_record(kind, id) {
+        Ok(found) => Ok(found.map(|rec| rec.body)),
+        Err(ArcError::CorruptRow { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+struct RankedRow {
+    rowid: i64,
+    kind: String,
+    id: String,
+    title: String,
+    indexed_ms: u64,
+    score: f64,
+}
+
+/// Every row matching one FTS query, scored and sorted. `None` when SQLite rejects the query.
+fn ranked_rows(
+    conn: &Connection,
+    fts_query: &str,
+    kinds: &[String],
+    now_ms: u64,
+) -> Option<Vec<RankedRow>> {
+    let mut sql = String::from(
+        "SELECT rowid, doc_id, kind, title, updated_at_ms, \
+         bm25(memory_fts, 0.0, 0.0, 2.0, 1.0, 0.0) AS rank \
+         FROM memory_fts WHERE memory_fts MATCH ?1",
+    );
+    let mut bind_args: Vec<Sql> = vec![Sql::Text(fts_query.to_string())];
+    if !kinds.is_empty() {
+        let placeholders: Vec<String> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                bind_args.push(Sql::Text(k.clone()));
+                format!("?{}", i + 2)
+            })
+            .collect();
+        sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+    }
+    let limit_idx = bind_args.len() + 1;
+    sql.push_str(&format!(" ORDER BY rank ASC LIMIT ?{limit_idx}"));
+    bind_args.push(Sql::Integer(MAX_RANKED_CANDIDATES));
+
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Sql>(4)?,
+                r.get::<_, f64>(5)?,
+            ))
+        })
+        .ok()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    let mut ranked: Vec<RankedRow> = rows
+        .into_iter()
+        .map(|(rowid, doc_id, kind, title, raw_ts, bm25_val)| {
+            let indexed_ms = sql_value_to_u64(raw_ts);
+            RankedRow {
+                rowid,
+                id: doc_local_id(&doc_id, &kind).to_string(),
+                kind,
+                title,
+                indexed_ms,
+                score: score_bm25_with_recency(bm25_val, indexed_ms, now_ms),
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.indexed_ms.cmp(&a.indexed_ms))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Some(ranked)
+}
+
+/// The FTS snippet around the match in one row, falling back to the start of its body.
+fn ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, title: &str) -> String {
+    let row = conn
+        .query_row(
+            "SELECT snippet(memory_fts, -1, '', '', '...', 32), body \
+             FROM memory_fts WHERE memory_fts MATCH ?1 AND rowid = ?2",
+            params![fts_query, rowid],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match row {
+        Some((snip, body)) => clean_snippet(snip.as_deref().unwrap_or(""), &body, title),
+        None => clean_snippet("", "", title),
+    }
+}
+
+fn ranked_recall(
+    tx: &Tx<'_>,
+    query: &str,
+    kinds: &[String],
+    limit: usize,
+    now_ms: u64,
+    keep: &dyn Fn(&MemoryHit) -> bool,
+) -> Result<Vec<MemoryHit>> {
+    let conn = tx.conn();
+    for fts_query in build_fts_query_candidates(query) {
+        let Some(rows) = ranked_rows(conn, &fts_query, kinds, now_ms) else {
+            continue;
+        };
+        let mut hits: Vec<MemoryHit> = Vec::new();
+        for row in rows {
+            let mut hit = if is_bundle_kind(&row.kind) {
+                bundle_hit(&row.kind, &row.id, &row.title, row.indexed_ms)
+            } else {
+                match canonical_body(tx, &row.kind, &row.id)? {
+                    Some(body) => record_hit(&row.kind, &row.id, &body, row.indexed_ms),
+                    // The index is ahead of a deletion; never cite a record that is gone.
+                    None => continue,
+                }
+            };
+            hit.score = row.score;
+            if !keep(&hit) {
+                continue;
+            }
+            hit.snippet = ranked_snippet(conn, &fts_query, row.rowid, &hit.title);
+            hits.push(hit);
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    Ok(Vec::new())
+}
+
+enum ListedSource {
+    Indexed(i64),
+    Record(Value),
+}
+
+fn listed_recall(
+    tx: &Tx<'_>,
+    kinds: &[String],
+    limit: usize,
+    keep: &dyn Fn(&MemoryHit) -> bool,
+) -> Result<Vec<MemoryHit>> {
+    let conn = tx.conn();
+    let wanted: Vec<&str> = if kinds.is_empty() {
+        MEMORY_KINDS.to_vec()
+    } else {
+        kinds.iter().map(String::as_str).collect()
+    };
+
+    // When the index first saw each document: the time of a record that carries none.
+    let mut first_seen: HashMap<String, u64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT doc_id, updated_at_ms FROM memory_fts_meta")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (doc_id, ts) in rows {
+            first_seen.insert(doc_id, u64::try_from(ts).unwrap_or(0));
+        }
+    }
+
+    let mut listed: Vec<(MemoryHit, ListedSource)> = Vec::new();
+    for kind in wanted {
+        if is_bundle_kind(kind) {
+            let mut stmt = conn.prepare(
+                "SELECT m.doc_id, f.title, m.updated_at_ms, f.rowid \
+                 FROM memory_fts_meta m JOIN memory_fts f ON f.rowid = m.fts_rowid \
+                 WHERE m.kind = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![kind], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (doc_id, title, ts, rowid) in rows {
+                let id = doc_local_id(&doc_id, kind);
+                let hit = bundle_hit(kind, id, &title, u64::try_from(ts).unwrap_or(0));
+                if keep(&hit) {
+                    listed.push((hit, ListedSource::Indexed(rowid)));
+                }
+            }
+        } else {
+            for rec in tx.list_records(kind)? {
+                let seen = first_seen
+                    .get(&format!("{kind}:{}", rec.id))
+                    .copied()
+                    .unwrap_or(0);
+                let hit = record_hit(kind, &rec.id, &rec.body, seen);
+                if keep(&hit) {
+                    listed.push((hit, ListedSource::Record(rec.body)));
+                }
+            }
+        }
+    }
+
+    listed.sort_by(|(a, _), (b, _)| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    listed.truncate(limit);
+
+    let mut hits = Vec::with_capacity(listed.len());
+    for (mut hit, source) in listed {
+        let body = match source {
+            ListedSource::Indexed(rowid) => conn
+                .query_row(
+                    "SELECT body FROM memory_fts WHERE rowid = ?1",
+                    params![rowid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_default(),
+            ListedSource::Record(body) => flatten_json_text(&body),
+        };
+        hit.snippet = clean_snippet("", &body, &hit.title);
+        hits.push(hit);
+    }
+    Ok(hits)
+}
+
 impl ArcStore {
     /// Returns `true` when bundled SQLite has FTS5 enabled and `memory_fts` is present.
     pub fn fts5_available(&self) -> Result<bool> {
@@ -903,125 +1563,41 @@ impl ArcStore {
     }
 
     /// Searches `memory_fts` using safe sanitized FTS5 queries with BM25 relevance + recency boost.
+    /// A query with no searchable words finds nothing.
     pub fn search_memory(
         &self,
         query: &str,
         options: &MemorySearchOptions,
     ) -> Result<Vec<MemoryHit>> {
-        let mut normalized_kinds: Vec<String> = Vec::new();
-        for raw_kind in &options.kinds {
-            let trimmed = raw_kind.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !MEMORY_KINDS.contains(&trimmed) {
-                return Err(ArcError::Invalid {
-                    what: "kinds",
-                    detail: format!(
-                        "unknown memory kind `{trimmed}`; valid kinds: {}",
-                        MEMORY_KINDS.join(", ")
-                    ),
-                });
-            }
-            if !normalized_kinds.iter().any(|k| k == trimmed) {
-                normalized_kinds.push(trimmed.to_string());
-            }
-        }
-
-        let candidates = build_fts_query_candidates(query);
-        if candidates.is_empty() {
+        normalize_kinds(&options.kinds)?;
+        if build_fts_query_candidates(query).is_empty() {
             return Ok(Vec::new());
         }
+        self.recall_memory(Some(query), options, &|_| true)
+    }
 
-        let limit = if options.limit == 0 {
-            DEFAULT_MEMORY_LIMIT
-        } else {
-            options.limit.min(MAX_MEMORY_LIMIT)
-        };
-        let fetch_limit = i64::try_from((limit * 4).clamp(40, 200)).unwrap_or(100);
-
-        let conn = self.lock_conn();
-        for fts_query in &candidates {
-            let mut sql = String::from(
-                "SELECT doc_id, kind, title, body, updated_at_ms, \
-                 snippet(memory_fts, -1, '', '', '...', 32) AS snip, \
-                 bm25(memory_fts, 0.0, 0.0, 2.0, 1.0, 0.0) AS rank \
-                 FROM memory_fts WHERE memory_fts MATCH ?1",
-            );
-            let mut bind_args: Vec<Sql> = vec![Sql::Text(fts_query.clone())];
-            if !normalized_kinds.is_empty() {
-                let placeholders: Vec<String> = normalized_kinds
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| {
-                        bind_args.push(Sql::Text(k.clone()));
-                        format!("?{}", i + 2)
-                    })
-                    .collect();
-                sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
-            }
-            let limit_idx = bind_args.len() + 1;
-            sql.push_str(&format!(" ORDER BY rank ASC LIMIT ?{limit_idx}"));
-            bind_args.push(Sql::Integer(fetch_limit));
-
-            let mut stmt = match conn.prepare(&sql) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let rows_res = stmt.query_map(params_from_iter(bind_args), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Sql>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, f64>(6)?,
-                ))
-            });
-            let Ok(mapped) = rows_res else {
-                continue;
-            };
-            let Ok(rows) = mapped.collect::<std::result::Result<Vec<_>, _>>() else {
-                continue;
-            };
-            if rows.is_empty() {
-                continue;
-            }
-
-            let mut scored: Vec<MemoryHit> = rows
-                .into_iter()
-                .map(|(doc_id, kind, title, body, raw_ts, snip, bm25_val)| {
-                    let updated_at_ms = sql_value_to_u64(raw_ts);
-                    let score = score_bm25_with_recency(bm25_val, updated_at_ms, options.now_ms);
-                    let id = doc_id
-                        .strip_prefix(&format!("{kind}:"))
-                        .unwrap_or(&doc_id)
-                        .to_string();
-                    let snippet = clean_snippet(snip.as_deref().unwrap_or(""), &body, &title);
-                    MemoryHit {
-                        kind,
-                        id,
-                        title,
-                        snippet,
-                        updated_at_ms,
-                        score,
-                    }
-                })
-                .collect();
-
-            scored.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                    .then_with(|| a.kind.cmp(&b.kind))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            scored.truncate(limit);
-            return Ok(scored);
-        }
-
-        Ok(Vec::new())
+    /// Recalls memories with provenance, keeping only hits `keep` accepts.
+    ///
+    /// With a query, ranks `memory_fts` matches by BM25 relevance with a recency boost, trying
+    /// exact AND, then prefix AND, then prefix OR until one keeps a hit. Without a query (`None`
+    /// or blank), lists records newest first: continuity records straight from their tables,
+    /// diary, notes and friend profiles from the index. `keep` sees each hit's provenance before
+    /// truncation to `options.limit` (its snippet is filled afterwards), and a hit whose
+    /// canonical record is gone or unreadable is dropped. Call [`ArcStore::sync_memory_index`]
+    /// first when ranked recall should see the latest writes.
+    pub fn recall_memory(
+        &self,
+        query: Option<&str>,
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Vec<MemoryHit>> {
+        let kinds = normalize_kinds(&options.kinds)?;
+        let limit = effective_limit(options.limit);
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        self.transaction(|tx| match query {
+            Some(q) => ranked_recall(tx, q, &kinds, limit, options.now_ms, keep),
+            None => listed_recall(tx, &kinds, limit, keep),
+        })
     }
 }
 
@@ -1077,6 +1653,265 @@ mod tests {
         assert!(
             s_strong_old > s_weak_recent,
             "{s_strong_old} vs {s_weak_recent}"
+        );
+    }
+
+    use serde_json::json;
+
+    const NOW: u64 = 1_796_860_800_000; // 2026-12-10T00:00:00Z
+
+    fn temp_store() -> (tempfile::TempDir, ArcStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        (dir, store)
+    }
+
+    fn options(kinds: &[&str], limit: usize) -> MemorySearchOptions {
+        MemorySearchOptions {
+            kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
+            limit,
+            now_ms: NOW,
+        }
+    }
+
+    #[test]
+    fn lifecycle_reads_closed_statuses_closure_times_and_flags() {
+        let open = |kind: &str, body: Value| lifecycle_open(kind, &body);
+        assert_eq!(
+            open(KIND_OBLIGATIONS, json!({"status": "pending"})),
+            Some(true)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS, json!({"status": "investigating"})),
+            Some(true)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS, json!({"status": "fulfilled"})),
+            Some(false)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS, json!({"status": "Let go"})),
+            Some(false)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS_INNER, json!({"status": "returned"})),
+            Some(false)
+        );
+        assert_eq!(
+            open(
+                KIND_OBLIGATIONS,
+                json!({"status": "pending", "fulfilledAt": "2026-12-01T00:00:00Z"})
+            ),
+            Some(false),
+            "a closure time closes the record whatever its status says"
+        );
+        assert_eq!(open(KIND_COMMITMENTS, json!({"done": true})), Some(false));
+        assert_eq!(open(KIND_COMMITMENTS, json!({"open": false})), Some(false));
+        assert_eq!(open(KIND_CARES, json!({"status": "watching"})), Some(true));
+        assert_eq!(open(KIND_CARES, json!({"status": "dormant"})), Some(false));
+        assert_eq!(
+            open(KIND_INTENTIONS, json!({"status": "dismissed"})),
+            Some(false)
+        );
+        assert_eq!(
+            open(KIND_CARES, json!({"summary": "no status"})),
+            Some(true)
+        );
+        assert_eq!(open(KIND_CARES, json!({"resolvedAt": ""})), Some(true));
+        assert_eq!(open(KIND_EPISODES, json!({"status": "pending"})), None);
+        assert_eq!(open(KIND_HABITS, json!({"status": "active"})), None);
+    }
+
+    #[test]
+    fn provenance_extracts_due_times_and_explicit_links() {
+        let (due, due_ms) = extract_due(&json!({"dueAt": "2026-12-12", "nextCheckAt": "x"}));
+        assert_eq!(due.as_deref(), Some("2026-12-12"));
+        assert_eq!(due_ms, Some(1_797_033_600_000));
+        let (due, due_ms) = extract_due(&json!({"nudgeAfter": 1_797_033_600_000u64}));
+        assert_eq!(due.as_deref(), Some("2026-12-12T00:00:00Z"));
+        assert_eq!(due_ms, Some(1_797_033_600_000));
+        let (due, due_ms) = extract_due(&json!({"due": "next week"}));
+        assert_eq!(due.as_deref(), Some("next week"));
+        assert_eq!(due_ms, None);
+
+        let (friend_ids, people) = extract_links(&json!({
+            "friendId": "friend-jordan",
+            "relatedFriendIds": ["friend-sam", "friend-jordan"],
+            "origin": {"friendId": "friend-lee", "channel": "imessage", "key": "chat"},
+            "owedTo": {"friendId": "friend-kim"},
+            "meaning": {"waitingOn": {"kind": "friend", "target": "friend-max"}},
+            "person": "Jordan Rivera",
+            "relatedEntities": ["Sam", "  Sam  "],
+            "participants": [{"name": "Lee Park", "id": "friend-lee"}],
+            "status": "pending"
+        }));
+        assert_eq!(
+            friend_ids,
+            vec![
+                "friend-jordan",
+                "friend-sam",
+                "friend-lee",
+                "friend-kim",
+                "friend-max"
+            ]
+        );
+        assert_eq!(
+            people,
+            vec!["Jordan Rivera", "friend-lee", "Lee Park", "Sam"]
+        );
+        assert_eq!(note_person("friend-jordan.md").as_deref(), Some("jordan"));
+        assert_eq!(
+            note_person("people/friend-sam-lee.md").as_deref(),
+            Some("sam-lee")
+        );
+        assert_eq!(note_person("rust.md"), None);
+    }
+
+    #[test]
+    fn filtered_recall_keeps_matches_that_rank_below_the_limit() {
+        let (_dir, store) = temp_store();
+        for i in 0..30 {
+            store
+                .put_record(
+                    KIND_OBLIGATIONS,
+                    &format!("bob-{i:02}"),
+                    &json!({
+                        "content": format!("Bring coffee coffee coffee beans to Bob, round {i}"),
+                        "origin": {"friendId": "friend-bob"},
+                        "status": "pending"
+                    }),
+                )
+                .unwrap();
+        }
+        store
+            .put_record(
+                KIND_OBLIGATIONS,
+                "jordan-1",
+                &json!({
+                    "content": "Send Jordan the coffee shop list",
+                    "origin": {"friendId": "friend-jordan"},
+                    "status": "pending",
+                    "dueAt": "2026-12-12"
+                }),
+            )
+            .unwrap();
+        store.sync_memory_index(None, NOW).unwrap();
+
+        let for_jordan = |h: &MemoryHit| h.friend_ids.iter().any(|f| f == "friend-jordan");
+        let hits = store
+            .recall_memory(Some("coffee"), &options(&[], 5), &for_jordan)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let hit = &hits[0];
+        assert_eq!(
+            (hit.kind.as_str(), hit.id.as_str()),
+            (KIND_OBLIGATIONS, "jordan-1")
+        );
+        assert_eq!(hit.title, "Send Jordan the coffee shop list");
+        assert_eq!(hit.status.as_deref(), Some("pending"));
+        assert_eq!(hit.open, Some(true));
+        assert_eq!(hit.due.as_deref(), Some("2026-12-12"));
+        assert!(hit.score > 0.0);
+        assert!(hit.snippet.contains("coffee"), "{hit:?}");
+
+        // Status comes from the canonical record at query time, not from the index.
+        let current = store
+            .get_record(KIND_OBLIGATIONS, "jordan-1")
+            .unwrap()
+            .unwrap();
+        let mut body = current.body.clone();
+        body["status"] = json!("fulfilled");
+        store
+            .cas_update(KIND_OBLIGATIONS, "jordan-1", current.generation, &body)
+            .unwrap();
+        let open_for_jordan = |h: &MemoryHit| for_jordan(h) && h.open == Some(true);
+        assert!(
+            store
+                .recall_memory(Some("coffee"), &options(&[], 5), &open_for_jordan)
+                .unwrap()
+                .is_empty()
+        );
+        let closed = store
+            .recall_memory(Some("coffee"), &options(&[], 5), &for_jordan)
+            .unwrap();
+        assert_eq!(closed[0].status.as_deref(), Some("fulfilled"));
+        assert_eq!(closed[0].open, Some(false));
+    }
+
+    #[test]
+    fn recall_never_cites_a_deleted_record() {
+        let (_dir, store) = temp_store();
+        store
+            .put_record(
+                KIND_EPISODES,
+                "ep-gone",
+                &json!({"summary": "Kayak trip planning"}),
+            )
+            .unwrap();
+        store.sync_memory_index(None, NOW).unwrap();
+        assert_eq!(
+            store
+                .search_memory("kayak", &options(&[], 5))
+                .unwrap()
+                .len(),
+            1
+        );
+        store.delete_record(KIND_EPISODES, "ep-gone", 1).unwrap();
+        assert!(
+            store
+                .search_memory("kayak", &options(&[], 5))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn listing_without_a_query_goes_newest_first_with_snippets() {
+        let (_dir, store) = temp_store();
+        for (id, ts, summary) in [
+            ("ep-old", "2026-11-01T10:00:00Z", "Old walk"),
+            ("ep-new", "2026-12-09T10:00:00Z", "New walk"),
+            ("ep-mid", "2026-12-01T10:00:00Z", "Mid walk"),
+        ] {
+            store
+                .put_record(
+                    KIND_EPISODES,
+                    id,
+                    &json!({"timestamp": ts, "summary": summary, "whyItMattered": "fresh air"}),
+                )
+                .unwrap();
+        }
+        let hits = store
+            .recall_memory(None, &options(&[KIND_EPISODES], 2), &|_| true)
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["ep-new", "ep-mid"]);
+        assert_eq!(
+            hits[0].updated_at_ms,
+            parse_iso_timestamp_ms("2026-12-09T10:00:00Z").unwrap()
+        );
+        assert_eq!(hits[0].score, 0.0);
+        assert_eq!(hits[0].open, None);
+        assert!(hits[0].snippet.contains("fresh air"), "{:?}", hits[0]);
+
+        // Blank queries list; punctuation-only searches find nothing; unknown kinds fail.
+        assert_eq!(
+            store
+                .recall_memory(Some("   "), &options(&[KIND_EPISODES], 5), &|_| true)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            store
+                .search_memory("???", &options(&[KIND_EPISODES], 5))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .recall_memory(None, &options(&["gossip"], 5), &|_| true)
+                .is_err()
         );
     }
 }
