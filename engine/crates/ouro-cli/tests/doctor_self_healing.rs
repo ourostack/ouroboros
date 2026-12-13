@@ -252,8 +252,10 @@ fn doctor_warns_when_sense_ahp_loses_the_daemon_and_refuses_frames() {
         repair.contains(&format!("--listen 127.0.0.1:{port}")),
         "{repair}"
     );
+    // Built with `join` so the expected path carries the platform's separator.
+    let socket = root.join("state").join("sense.sock");
     assert!(
-        repair.contains(&format!("--sense-socket {b}/state/sense.sock")),
+        repair.contains(&format!("--sense-socket {}", socket.display())),
         "{repair}"
     );
 
@@ -304,11 +306,16 @@ fn doctor_warns_when_nothing_answers_at_the_ahp_address() {
             .contains("could not connect"),
         "{unreachable}"
     );
+    let state_file = root
+        .join("state")
+        .join("senses")
+        .join("ahp")
+        .join("state.json");
     assert!(
         unreachable["repair"]
             .as_str()
             .unwrap()
-            .contains(&format!("--state-file {b}/state/senses/ahp/state.json")),
+            .contains(&format!("--state-file {}", state_file.display())),
         "{unreachable}"
     );
     assert_eq!(v["data"]["ahp_health"]["reachable"], false);

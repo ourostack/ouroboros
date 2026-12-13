@@ -1824,15 +1824,19 @@ mod tests {
             "{}",
             d.repair
         );
+        // Built with `join` so the expected paths carry the platform's separator.
+        let root = Path::new(ROOT);
+        let socket = root.join("state").join("sense.sock");
+        let token = root.join("state").join("sense-tokens").join("ahp.token");
         assert!(
             d.repair
-                .contains("--sense-socket /b/me.ouro/state/sense.sock"),
+                .contains(&format!("--sense-socket {}", socket.display())),
             "{}",
             d.repair
         );
         assert!(
             d.repair
-                .contains("--token-file /b/me.ouro/state/sense-tokens/ahp.token"),
+                .contains(&format!("--token-file {}", token.display())),
             "{}",
             d.repair
         );
@@ -1886,9 +1890,14 @@ mod tests {
             "{}",
             d.repair
         );
+        let state_file = Path::new(ROOT)
+            .join("state")
+            .join("senses")
+            .join("ahp")
+            .join("state.json");
         assert!(
             d.repair
-                .contains("--state-file /b/me.ouro/state/senses/ahp/state.json"),
+                .contains(&format!("--state-file {}", state_file.display())),
             "{}",
             d.repair
         );
