@@ -97,6 +97,9 @@ export async function startFakeRelay(): Promise<FakeRelay> {
     failNext(route, status, error = "injected") {
       failures.set(route, { status, error })
     },
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () => new Promise<void>((resolve) => {
+      server.closeAllConnections()
+      server.close(() => resolve())
+    }),
   }
 }

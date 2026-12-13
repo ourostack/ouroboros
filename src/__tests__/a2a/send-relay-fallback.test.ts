@@ -1,8 +1,21 @@
+import * as fs from "node:fs"
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
+import * as path from "node:path"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+
+const noopFsyncSync = vi.hoisted(() => () => undefined)
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>()
+  return { ...actual, default: { ...actual, fsyncSync: noopFsyncSync }, fsyncSync: noopFsyncSync }
+})
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  return { ...actual, default: { ...actual, fsyncSync: noopFsyncSync }, fsyncSync: noopFsyncSync }
+})
+
 import { ready, didKeyIdentityFromEd25519, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
-import { FileFriendStore, recordMission, upsertAgentPeer, type FriendRecord, type SenseType } from "@ouro.bot/friends"
+import { recordMission, upsertAgentPeer, type FriendRecord, type FriendStore, type SenseType } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { startFakeRelay, type FakeRelay } from "../test-helpers/fake-relay"
 import { startA2AServer, type A2AServerHandle } from "../../a2a/server"
@@ -50,6 +63,35 @@ function seedSelfIdentity(agentName: string): DidKeyIdentity {
   return didKeyIdentityFromEd25519({ sodium, ed25519Pub: kp.publicKey, ed25519Priv: kp.privateKey })
 }
 
+function inMemoryFriendStore(): FriendStore {
+  const records = new Map<string, FriendRecord>()
+  return {
+    async get(id) {
+      return records.get(id) ?? null
+    },
+    async put(id, record) {
+      records.set(id, record)
+    },
+    async delete(id) {
+      records.delete(id)
+    },
+    async findByExternalId(provider, externalId, tenantId) {
+      for (const record of records.values()) {
+        if (record.externalIds.some((ext) => ext.provider === provider && ext.externalId === externalId && (tenantId === undefined || ext.tenantId === tenantId))) {
+          return record
+        }
+      }
+      return null
+    },
+    async hasAnyFriends() {
+      return records.size > 0
+    },
+    async listAll() {
+      return Array.from(records.values())
+    },
+  }
+}
+
 function localCtx(agentRoot: string, store: NonNullable<ToolContext["friendStore"]>): ToolContext {
   const now = new Date().toISOString()
   const requester: FriendRecord = {
@@ -83,7 +125,10 @@ async function closedPortUrl(): Promise<string> {
 async function droppingEndpoint(): Promise<string> {
   const server = http.createServer((req) => req.socket.destroy())
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
-  closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+  closers.push(() => new Promise<void>((resolve) => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  }))
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}/a2a`
 }
 
@@ -93,7 +138,7 @@ async function registerAtRelay(fake: FakeRelay, did: string): Promise<{ url: str
   return { url: fake.url, handle: "peer-inbox", sendCredential: body.sendCredential }
 }
 
-async function peerRecord(store: FileFriendStore, peer: DidKeyIdentity, endpointUrl: string): Promise<FriendRecord> {
+async function peerRecord(store: FriendStore, peer: DidKeyIdentity, endpointUrl: string): Promise<FriendRecord> {
   await upsertAgentPeer(store, { name: "Peer", agentId: peer.did, trustLevel: "family", a2a: { did: peer.did, agentId: peer.did, endpointUrl } })
   return (await store.findByExternalId("a2a-agent", peer.did))!
 }
@@ -104,7 +149,7 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     seedSelfIdentity(tmp.agentName)
     relay = await startFakeRelay()
     const peer = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     const record = await peerRecord(store, peer, await closedPortUrl())
     writeRelayContact(tmp.agentRoot, { did: peer.did, fetchedAt: new Date().toISOString(), contact: await registerAtRelay(relay, peer.did) })
 
@@ -118,7 +163,7 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     seedSelfIdentity(tmp.agentName)
     relay = await startFakeRelay()
     const peer = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     const record = await peerRecord(store, peer, await droppingEndpoint())
     writeRelayContact(tmp.agentRoot, { did: peer.did, fetchedAt: new Date().toISOString(), contact: await registerAtRelay(relay, peer.did) })
 
@@ -130,7 +175,7 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     tmp = createTmpBundle({ agentName: "relay-fallback-none" })
     seedSelfIdentity(tmp.agentName)
     const peer = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     const record = await peerRecord(store, peer, await closedPortUrl())
 
     const out = await sendMessage()({ friend_id: record.id, message: "hi" }, localCtx(tmp.agentRoot, store))
@@ -142,7 +187,7 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     seedSelfIdentity(tmp.agentName)
     relay = await startFakeRelay()
     const peer = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     const record = await peerRecord(store, peer, await closedPortUrl())
     const contact = await registerAtRelay(relay, peer.did)
     writeRelayContact(tmp.agentRoot, { did: peer.did, fetchedAt: new Date().toISOString(), contact: { ...contact, sendCredential: "revoked" } })
@@ -157,19 +202,24 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     const sender = seedSelfIdentity(tmp.agentName)
     const peer = mintIdentity()
     const peerIdentity: A2AIdentity = { ...peer, seed: Buffer.from(sodium.randombytes_buf(32)).toString("base64url") }
-    const server: A2AServerHandle = await startA2AServer({ agentName: "peer", agentRoot: tmp.agentRoot, port: 0, identity: peerIdentity, turnRunner: async () => ({ response: "ok" }) })
-    closers.push(() => server.close())
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     await upsertAgentPeer(store, { name: "Sender", agentId: sender.did, trustLevel: "family", a2a: { did: sender.did, agentId: sender.did, endpointUrl: "https://sender.example/a2a" } })
     // An active friend, so the peer answers relay/contact (a refused call would also cache "no relay").
     const senderOnPeer = (await store.findByExternalId("a2a-agent", sender.did))!
-    await store.put(senderOnPeer.id, { ...senderOnPeer, admissionState: "active" })
+    const friendsDir = path.join(tmp.agentRoot, "friends")
+    fs.mkdirSync(friendsDir, { recursive: true })
+    fs.writeFileSync(path.join(friendsDir, `${senderOnPeer.id}.json`), `${JSON.stringify({ ...senderOnPeer, admissionState: "active" }, null, 2)}\n`)
+    const server: A2AServerHandle = await startA2AServer({ agentName: "peer", agentRoot: tmp.agentRoot, port: 0, identity: peerIdentity, turnRunner: async () => ({ response: "ok" }) })
+    closers.push(() => {
+      server.server.closeAllConnections()
+      return server.close()
+    })
     const record = await peerRecord(store, peer, server.endpointUrl)
 
     const out = await sendMessage()({ friend_id: record.id, message: "hello" }, localCtx(tmp.agentRoot, store))
     expect(out).toBe(`sealed message delivered to Peer (${peer.did}) over the direct rung.`)
     // The peer runs no relay, so the answer is cached as "no relay" (asked again tomorrow).
-    await vi.waitFor(() => expect(readRelayContact(tmp!.agentRoot, peer.did)).toMatchObject({ did: peer.did }), { timeout: 5000 })
+    await vi.waitFor(() => expect(readRelayContact(tmp!.agentRoot, peer.did)).toMatchObject({ did: peer.did }), { timeout: 5000, interval: 10 })
     expect(readRelayContact(tmp.agentRoot, peer.did)?.contact).toBeUndefined()
   })
 })
@@ -180,7 +230,7 @@ describe("coordinate and send_result fall back to the peer's relay", () => {
     seedSelfIdentity(tmp.agentName)
     relay = await startFakeRelay()
     const peer = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     const record = await peerRecord(store, peer, await closedPortUrl())
     writeRelayContact(tmp.agentRoot, { did: peer.did, fetchedAt: new Date().toISOString(), contact: await registerAtRelay(relay, peer.did) })
 
@@ -195,7 +245,7 @@ describe("coordinate and send_result fall back to the peer's relay", () => {
     seedSelfIdentity(tmp.agentName)
     relay = await startFakeRelay()
     const delegator = mintIdentity()
-    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const store = inMemoryFriendStore()
     await peerRecord(store, delegator, await closedPortUrl())
     writeRelayContact(tmp.agentRoot, { did: delegator.did, fetchedAt: new Date().toISOString(), contact: await registerAtRelay(relay, delegator.did) })
     const { missionStore } = delegationStoresFor(tmp.agentRoot)
