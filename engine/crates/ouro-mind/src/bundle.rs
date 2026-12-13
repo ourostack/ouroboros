@@ -3,6 +3,7 @@
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::agent_json_diagnostics;
+use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -152,6 +153,9 @@ pub struct ShellConfig {
     pub family_network: ShellNetworkMode,
     pub extra_read_roots: Vec<String>,
     pub extra_write_roots: Vec<String>,
+    /// `shell.ownerExecution`: what the owner's own commands may also reach on this machine
+    /// (process list, their `PATH`, reads anywhere). The strict sandbox unless opted in.
+    pub owner_execution: OwnerExecution,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -632,7 +636,7 @@ fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellC
             codes::SHELL_CONFIG_INVALID,
             "`shell` in agent.json must be an object; defaulting to fail-closed deny",
             RepairActor::AgentRunnable,
-            "Set `shell` in agent.json to an object with optional `familyNetwork`, `extraReadRoots`, and `extraWriteRoots`.",
+            "Set `shell` in agent.json to an object with optional `familyNetwork`, `extraReadRoots`, `extraWriteRoots`, and `ownerExecution`.",
         ));
         return ShellConfig::default();
     };
@@ -685,6 +689,86 @@ fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellC
         family_network,
         extra_read_roots,
         extra_write_roots,
+        owner_execution: parse_owner_execution(obj, diags),
+    }
+}
+
+const OWNER_EXECUTION_FIX: &str = "Set `shell.ownerExecution` in agent.json to `\"sandboxed\"`, `\"full\"`, `\"unrestricted_read\"`, or an object such as {\"allowProcessList\": true, \"inheritPath\": true}.";
+
+/// `shell.ownerExecution`: a preset name or explicit flags. Anything unrecognized keeps the
+/// strict sandbox and says how to fix it.
+fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> OwnerExecution {
+    let mut warn = |message: String| {
+        diags.push(Diagnostic::new(
+            Severity::Warning,
+            codes::SHELL_CONFIG_INVALID,
+            message,
+            RepairActor::AgentRunnable,
+            OWNER_EXECUTION_FIX,
+        ));
+    };
+    match first_key(obj, &["ownerExecution", "owner_execution"]) {
+        None | Some(Value::Null) => OwnerExecution::SANDBOXED,
+        Some(Value::String(name)) => {
+            let key: String = name
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, '_' | '-'))
+                .collect::<String>()
+                .to_ascii_lowercase();
+            match key.as_str() {
+                "sandboxed" | "" => OwnerExecution::SANDBOXED,
+                "full" => OwnerExecution::FULL,
+                "unrestrictedread" => OwnerExecution {
+                    unrestricted_read: true,
+                    ..OwnerExecution::SANDBOXED
+                },
+                _ => {
+                    warn(format!(
+                        "`shell.ownerExecution` value `{name}` is unrecognized; keeping the strict sandbox"
+                    ));
+                    OwnerExecution::SANDBOXED
+                }
+            }
+        }
+        Some(Value::Object(flags)) => {
+            const KNOWN: [&str; 6] = [
+                "allowProcessList",
+                "allow_process_list",
+                "inheritPath",
+                "inherit_path",
+                "unrestrictedRead",
+                "unrestricted_read",
+            ];
+            for key in flags.keys().filter(|k| !KNOWN.contains(&k.as_str())) {
+                warn(format!(
+                    "`shell.ownerExecution.{key}` is not a known setting and was ignored"
+                ));
+            }
+            let mut flag = |keys: [&str; 2]| match first_key(flags, &keys) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(on)) => *on,
+                Some(_) => {
+                    warn(format!(
+                        "`shell.ownerExecution.{}` must be true or false; keeping it off",
+                        keys[0]
+                    ));
+                    false
+                }
+            };
+            OwnerExecution {
+                process_list: flag(["allowProcessList", "allow_process_list"]),
+                inherit_path: flag(["inheritPath", "inherit_path"]),
+                unrestricted_read: flag(["unrestrictedRead", "unrestricted_read"]),
+            }
+        }
+        Some(_) => {
+            warn(
+                "`shell.ownerExecution` must be a preset name or an object of flags; keeping the strict sandbox"
+                    .to_string(),
+            );
+            OwnerExecution::SANDBOXED
+        }
     }
 }
 

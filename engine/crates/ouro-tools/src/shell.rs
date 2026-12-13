@@ -4,6 +4,7 @@
 
 use crate::fs::contain;
 use crate::jobs::JobManager;
+use ouro_core::policy::OwnerExecution;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
@@ -42,12 +43,14 @@ fn expand_tilde_cwd(raw: &str, home: Option<&std::path::Path>) -> Result<PathBuf
 }
 
 /// Opt-in shell elevation applied ONLY when `ctx.trust == Trust::Family`.
-/// Defaults to fail-closed (`NetworkScope::Deny`, no extra filesystem roots).
+/// Defaults to fail-closed (`NetworkScope::Deny`, no extra filesystem roots, the strict sandbox).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyShellProfile {
     pub network: NetworkScope,
     pub extra_read_roots: Vec<PathBuf>,
     pub extra_write_roots: Vec<PathBuf>,
+    /// The bundle's owner-machine execution grant, gated by [`OwnerExecution::for_trust`].
+    pub owner_execution: OwnerExecution,
 }
 
 impl Default for FamilyShellProfile {
@@ -56,6 +59,7 @@ impl Default for FamilyShellProfile {
             network: NetworkScope::Deny,
             extra_read_roots: Vec::new(),
             extra_write_roots: Vec::new(),
+            owner_execution: OwnerExecution::SANDBOXED,
         }
     }
 }
@@ -138,7 +142,40 @@ impl ShellTools {
                 }
             }
         }
+        if let Some(profile) = &self.family_profile {
+            // A capability the bundle grants, separate from the trust ladder: only the owner's
+            // turns receive it.
+            spec.owner = profile.owner_execution.for_trust(trust);
+        }
         spec
+    }
+
+    /// The sentence telling the agent what this bundle's owner grant adds, if anything. Only the
+    /// macOS sandbox applies the grant today, so other hosts say nothing.
+    fn owner_execution_note(&self) -> Option<String> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let owner = self.family_profile.as_ref()?.owner_execution;
+        let mut grants = Vec::new();
+        if owner.process_list {
+            grants.push("see other processes (ps, pgrep, top)");
+        }
+        if owner.inherit_path {
+            grants.push("run tools from Homebrew and ~/.local/bin by name");
+        }
+        if owner.unrestricted_read {
+            grants.push("read any file");
+        }
+        let list = match grants.as_slice() {
+            [] => return None,
+            [one] => one.to_string(),
+            [first, second] => format!("{first} and {second}"),
+            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        };
+        Some(format!(
+            " On this machine the owner's commands (Family trust) can also {list}; writes and network keep their scope."
+        ))
     }
 
     fn resolve_cwd(&self, requested: &str, trust: Trust) -> Result<PathBuf, String> {
@@ -280,10 +317,16 @@ impl ToolExecutor for ShellTools {
                 "job_id": {"type": "string", "description": "Job identifier returned by `shell` when started with `background: true`."}
             }
         });
+        let mut shell_description = String::from(
+            "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+        );
+        if let Some(note) = self.owner_execution_note() {
+            shell_description.push_str(&note);
+        }
         vec![
             ToolDescriptor::new(
                 "shell",
-                "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+                shell_description,
                 json!({
                     "type": "object",
                     "required": ["command"],
@@ -416,6 +459,7 @@ mod tests {
             network: NetworkScope::Unrestricted,
             extra_read_roots: vec![extra_read.path().to_path_buf()],
             extra_write_roots: vec![extra_write.path().to_path_buf()],
+            owner_execution: OwnerExecution::SANDBOXED,
         };
         let shell = make_shell(
             work.path(),
@@ -508,6 +552,7 @@ mod tests {
             network: NetworkScope::Loopback,
             extra_read_roots: Vec::new(),
             extra_write_roots: Vec::new(),
+            owner_execution: OwnerExecution::SANDBOXED,
         };
         let shell = make_shell(
             work.path(),
@@ -542,6 +587,7 @@ mod tests {
             network: NetworkScope::Deny,
             extra_read_roots: vec![extra_read.clone()],
             extra_write_roots: vec![extra_write.clone()],
+            owner_execution: OwnerExecution::SANDBOXED,
         };
         let shell = make_shell(
             &work,
@@ -594,6 +640,7 @@ mod tests {
                 network: NetworkScope::Deny,
                 extra_read_roots: vec![fake_home.path().to_path_buf()],
                 extra_write_roots: Vec::new(),
+                owner_execution: OwnerExecution::SANDBOXED,
             }),
             Arc::new(SecretRedactor::new()),
         );

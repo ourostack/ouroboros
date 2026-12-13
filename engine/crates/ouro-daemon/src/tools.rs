@@ -36,6 +36,7 @@ use ouro_core::{
 use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
+use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{
@@ -80,7 +81,29 @@ pub struct DaemonTools {
     session_locks: SessionLocks,
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
+    attachment_reads: AttachmentReads,
 }
+
+/// Where `send_message` may read the files it attaches: where the owner's shell may read, so an
+/// attachment never reaches a file the sandboxed shell could not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachmentReads {
+    roots: Vec<PathBuf>,
+    anywhere: bool,
+}
+
+impl AttachmentReads {
+    fn scope(&self) -> ReadScope {
+        if self.anywhere {
+            ReadScope::Anywhere
+        } else {
+            ReadScope::Within(self.roots.clone())
+        }
+    }
+}
+
+/// Most files one `send_message` call attaches.
+const MAX_ATTACHMENTS: usize = 10;
 
 fn trust_label(trust: Trust) -> &'static str {
     match trust {
@@ -160,6 +183,10 @@ fn canonical_friction_fingerprint(
 
 impl DaemonTools {
     pub fn new(bundle_root: PathBuf, clock: Arc<dyn Clock>) -> Self {
+        let attachment_reads = AttachmentReads {
+            roots: vec![bundle_root.clone()],
+            anywhere: false,
+        };
         Self {
             desk: DeskRecord::new(&bundle_root),
             bundle_root,
@@ -171,7 +198,26 @@ impl DaemonTools {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
+            attachment_reads,
         }
+    }
+
+    /// Lets `send_message` attach files from where a Family shell on `workspace_root` may read
+    /// under `shell`: the workspace, the configured extra roots, or anywhere when the owner
+    /// grants reads anywhere (`shell.ownerExecution.unrestrictedRead`).
+    pub fn with_attachment_reads(mut self, workspace_root: &Path, shell: &ShellConfig) -> Self {
+        let roots = std::iter::once(workspace_root.to_path_buf())
+            .chain(shell.extra_read_roots.iter().map(PathBuf::from))
+            .chain(shell.extra_write_roots.iter().map(PathBuf::from))
+            .collect();
+        self.attachment_reads = AttachmentReads {
+            roots,
+            anywhere: shell
+                .owner_execution
+                .for_trust(Trust::Family)
+                .unrestricted_read,
+        };
+        self
     }
 
     pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
@@ -233,39 +279,71 @@ impl DaemonTools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
-        let text = input["text"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "`text` (non-empty string) is required".to_string())?;
+        let text = match &input["text"] {
+            Value::Null => "",
+            Value::String(text) => text.as_str(),
+            _ => return Err("`text` must be a string".into()),
+        };
+        let files = outbound_files(&input["attachments"])?;
+        if text.trim().is_empty() && files.is_empty() {
+            return Err(
+                "`text` (non-empty string) is required unless `attachments` names a file".into(),
+            );
+        }
+        if !files.is_empty() && ctx.trust < Trust::Family {
+            return Err(format!(
+                "`send_message` attachments read files on this machine, which needs Family trust; \
+                 effective trust is {:?}. Send the text alone.",
+                ctx.trust
+            ));
+        }
         let host = self
             .sense_host
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))?;
-        let idempotency_key =
-            self.send_message_key(&ctx.session_id, call_id, sense, conversation_id, text);
+        let attachments = host
+            .prepare_attachments(&files, &self.attachment_reads.scope())
+            .map_err(|e| attachment_refusal(&e))?;
+        let idempotency_key = self.send_message_key(
+            &ctx.session_id,
+            call_id,
+            sense,
+            conversation_id,
+            text,
+            &attachments,
+        );
         let recorder = OutboundRecorder::new(
             &self.bundle_root,
             Arc::clone(&self.session_locks),
             Arc::clone(&self.clock),
             "send_message",
         );
-        let sent = recorder.send(
+        let sent = recorder.send_with_attachments(
             &host,
             sense,
             conversation_id,
             text,
+            &attachments,
             &idempotency_key,
             Some(&ctx.session_id),
         )?;
-        Ok(sent.receipt(sense, conversation_id).to_string())
+        let mut receipt = sent.receipt(sense, conversation_id);
+        if !attachments.is_empty() {
+            receipt["attachments"] = attachments
+                .iter()
+                .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
+                .collect();
+        }
+        Ok(receipt.to_string())
     }
 
     /// The idempotency key of one `send_message` call. With a call id it is the same on every
-    /// retry of that call, so a retry never sends twice; the digest of what is sent keeps two
-    /// different messages apart when a provider reuses fallback call ids (`call_0`) from turn to
-    /// turn. Without a call id there is nothing to retry against, so the key is unique.
+    /// retry of that call, so a retry never sends twice; the digest of what is sent (each file
+    /// by content and name) keeps two different messages apart when a provider reuses fallback
+    /// call ids (`call_0`) from turn to turn. Without a call id there is nothing to retry
+    /// against, so the key is unique.
     fn send_message_key(
         &self,
         session_id: &str,
@@ -273,6 +351,7 @@ impl DaemonTools {
         sense: &str,
         conversation_id: &str,
         text: &str,
+        attachments: &[OutboundMedia],
     ) -> String {
         let call_id = call_id.trim();
         if call_id.is_empty() {
@@ -282,7 +361,11 @@ impl DaemonTools {
                 random_hex(&OsRng, 8)
             );
         }
-        let digest = Sha256::digest(format!("{sense}\0{conversation_id}\0{text}").as_bytes());
+        let mut sent = format!("{sense}\0{conversation_id}\0{text}");
+        for m in attachments {
+            sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
+        }
+        let digest = Sha256::digest(sent.as_bytes());
         let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("tool:send_message:{session_id}:{call_id}:{short}")
     }
@@ -857,14 +940,28 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense, conversation_id, and text strings, returning a delivery receipt with the assigned message_id plus `session_record`, which says how the text was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this only for cross-channel or proactive outreach to another conversation; reply directly in your normal assistant response when answering the current conversation.",
+                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense and conversation_id strings plus text, attachments, or both, returning a delivery receipt with the assigned message_id, each file sent (`attachments`: name, mime, bytes, sha256), plus `session_record`, which says how the message was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Attachments are local files by absolute path, sent before the text: images (JPEG, PNG, GIF, WebP, HEIC), PDF, plain text, audio or MP4 video up to 25 MiB each, at most 10, read only from where your shell may read (the workspace, media you received, and folders the owner added in agent.json). They need Family trust and a sense that can send files (iMessage can). Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this only for cross-channel or proactive outreach to another conversation; reply directly in your normal assistant response when answering the current conversation.",
                 json!({
                     "type": "object",
-                    "required": ["sense", "conversation_id", "text"],
+                    "required": ["sense", "conversation_id"],
                     "properties": {
                         "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier."},
-                        "text": {"type": "string", "description": "Outbound message text to deliver."}
+                        "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
+                        "attachments": {
+                            "type": "array",
+                            "maxItems": MAX_ATTACHMENTS,
+                            "description": "Files to send before the text, each by absolute path (Family trust).",
+                            "items": {
+                                "type": "object",
+                                "required": ["path"],
+                                "properties": {
+                                    "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
+                                    "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
+                                    "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
+                                }
+                            }
+                        }
                     }
                 }),
             )
@@ -990,6 +1087,69 @@ impl BundleExtensions {
     }
 }
 
+/// The files a `send_message` call attaches: `[{path, name?, mime?}]`, or bare path strings.
+fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
+    let items = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items,
+        _ => {
+            return Err(
+                "`attachments` must be a list of files, like [{\"path\": \"/full/path/photo.jpg\"}]"
+                    .into(),
+            );
+        }
+    };
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "`attachments` lists {} files; send at most {MAX_ATTACHMENTS} per message",
+            items.len()
+        ));
+    }
+    let optional = |item: &Value, key: &str| -> Result<Option<String>, String> {
+        match &item[key] {
+            Value::Null => Ok(None),
+            Value::String(s) if s.trim().is_empty() => Ok(None),
+            Value::String(s) => Ok(Some(s.trim().to_string())),
+            _ => Err(format!("attachment `{key}` must be a string")),
+        }
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let path = match item {
+                Value::String(path) => Some(path.trim().to_string()),
+                Value::Object(_) => optional(item, "path")?,
+                _ => None,
+            }
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "attachment {} needs a `path` (absolute path string)",
+                    idx + 1
+                )
+            })?;
+            Ok(OutboundFile {
+                path,
+                name: optional(item, "name")?,
+                mime: optional(item, "mime")?,
+            })
+        })
+        .collect()
+}
+
+/// The tool error for a file `send_message` can't attach, with the way forward when the file
+/// is outside what the shell may read.
+fn attachment_refusal(e: &AttachmentError) -> String {
+    match e.error {
+        MediaError::OutsideScope(_) => format!(
+            "{e}. Save the file inside the workspace and send that path, or ask the owner to add \
+             its folder to `shell.extraReadRoots` in agent.json."
+        ),
+        _ => e.to_string(),
+    }
+}
+
 pub struct BaseToolsSpec<'a> {
     pub bundle_root: &'a Path,
     pub workspace_root: &'a Path,
@@ -1063,6 +1223,7 @@ pub fn family_shell_profile(cfg: &ShellConfig) -> FamilyShellProfile {
         network,
         extra_read_roots: cfg.extra_read_roots.iter().map(PathBuf::from).collect(),
         extra_write_roots: cfg.extra_write_roots.iter().map(PathBuf::from).collect(),
+        owner_execution: cfg.owner_execution,
     }
 }
 
@@ -1098,7 +1259,8 @@ pub fn build_base_tools_with_credentials(
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
-            .with_runtime_info(spec.runtime_info);
+            .with_runtime_info(spec.runtime_info)
+            .with_attachment_reads(spec.workspace_root, &spec.shell_config);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
