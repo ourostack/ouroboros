@@ -140,15 +140,33 @@ function describeNpmFailure(result) {
   return `${body} (${how})`;
 }
 
+// npm writes its trusted-publishing token exchange ("oidc") and its requests ("http fetch") only to its debug log, and
+// an E404 on the upload reads the same whether the exchange failed or the registry refused a valid token (#1555).
+function debugLogExcerpt(logsDir) {
+  const heading = "From npm's debug log, its trusted-publishing token exchange and upload:";
+  try {
+    const lines = fs
+      .readdirSync(logsDir)
+      .filter((file) => /-debug-\d+\.log$/.test(file))
+      .sort()
+      .flatMap((file) => fs.readFileSync(path.join(logsDir, file), "utf8").split("\n"))
+      .filter((line) => /^\d+ (?:\w+ oidc |http fetch (?:PUT|POST) )/.test(line));
+    return `${heading}\n${lines.length > 0 ? boundedStream(lines.join("\n")) : "(no such lines)"}`;
+  } catch (error) {
+    return `${heading}\n(could not read it: ${error.message})`;
+  }
+}
+
 function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
   const { attempts = 40, intervalMs = 15000, sleep = sleepSync } = wait;
   const { name, version } = readPackageIdentity(cwd);
   const spec = `${name}@${version}`;
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "npm-publish-"));
+  const logsDir = path.join(workspace, "npm-logs");
   try {
     const local = packLocal(cwd, workspace, npm);
     if (lookupPublishedVersion(spec, npm) === null) {
-      const published = npm(["publish", "--access", "public", "--tag", tag], cwd);
+      const published = npm(["publish", "--access", "public", "--tag", tag, "--logs-dir", logsDir], cwd);
       if (published.status === 0) {
         // npm's own words, bounded, so a version that never becomes readable can be compared with what npm said it did.
         console.error(`npm publish ${spec} exited 0; its output (each stream: first 5 and last 15 lines, 300 characters each):\n${boundedOutput(published)}`);
@@ -161,7 +179,8 @@ function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
         if (!staged || !waitForStagedVersion(spec, npm, { attempts, intervalMs, sleep })) {
           throw new Error(
             `npm publish ${spec} failed: ${describeNpmFailure(published)}` +
-              (staged ? ` (published or staged by another publish but still unreadable after ${attempts} polls)` : ""),
+              (staged ? ` (published or staged by another publish but still unreadable after ${attempts} polls)` : "") +
+              `\n${debugLogExcerpt(logsDir)}`,
           );
         }
       }
