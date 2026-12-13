@@ -168,6 +168,8 @@ const MAX_EVENT_EVIDENCE = 32
 const MAX_EVENT_RECORD_BYTES = 64 * 1_024
 const MAX_EVENT_RECORDS_PER_SOURCE = 512
 const MAX_EVENT_SOURCES_PER_AGENT = 64
+export const UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS = 30
+export const UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS = UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_DAYS * 24 * 60 * 60_000
 const PRIVILEGED_EVENT_SOURCE = "sanctuary-usenet"
 const PRIVILEGED_SPOOL_MAX_BYTES = 32 * 1024
 const PRIVILEGED_REPLAY_BITS = 65_536
@@ -1204,7 +1206,7 @@ function recordExternalEventInternal(given: ExternalEventInput, options: RecordE
     evidence: input.evidence ?? [],
     payloadPath: input.payloadPath ?? null,
     priority: input.priority ?? "high",
-    receivedAt: input.receivedAt ?? now,
+    receivedAt: shouldWake || settles ? (input.receivedAt ?? now) : existing!.receivedAt,
     recordPath,
     duplicateCount: existing ? existing.duplicateCount + 1 : existingResult.corruptDuplicateCount,
     updatedAt: now,
@@ -1837,6 +1839,58 @@ export function reviveExternalEventAfterRecovery(recordPath: string, input: CasI
       })
     }
     return { revived: true, record: revived }
+  })
+}
+
+export function isExternalEventUndispatchedStale(
+  record: Pick<ExternalEventRecord, "executionState" | "attemptCount" | "receivedAt" | "updatedAt">,
+  nowMs: number,
+  maxAgeMs = UNDISPATCHED_EXTERNAL_EVENT_MAX_AGE_MS,
+): boolean {
+  if (record.executionState !== "received" || record.attemptCount !== 0) return false
+  const receivedMs = Date.parse(record.receivedAt)
+  const baselineMs = Number.isFinite(receivedMs) ? receivedMs : Date.parse(record.updatedAt)
+  return Number.isFinite(baselineMs) && nowMs - baselineMs >= maxAgeMs
+}
+
+export function deadLetterExternalEvent(
+  recordPath: string,
+  input: CasInput & { reason: string },
+): ExternalEventRecord {
+  return withRecordLock(recordPath, () => {
+    const record = readExternalEventRecord(recordPath)
+    assertCas(record, input)
+    if (record.executionState === "handled" || record.executionState === "dead_letter") {
+      throw new Error("External event is already in a terminal state")
+    }
+    const reason = input.reason.trim()
+    if (!reason) throw new Error("External event dead-letter reason must be nonempty")
+    const now = input.now?.() ?? new Date().toISOString()
+    const updated = commitMutation(recordPath, {
+      ...record,
+      executionState: "dead_letter",
+      claimOwner: null,
+      claimExpiresAt: null,
+      nextAttemptAt: null,
+      lastError: reason.slice(0, 1_000),
+      failureProvenance: undefined,
+      recoveryGrant: undefined,
+      shouldWake: false,
+    }, now)
+    emitNervesEvent({
+      level: "warn",
+      component: "daemon",
+      event: "daemon.external_event_dead_lettered",
+      message: "dead-lettered external event",
+      meta: {
+        agent: updated.agent,
+        source: updated.source,
+        eventId: updated.eventId,
+        generation: updated.generation,
+        reason: updated.lastError,
+      },
+    })
+    return updated
   })
 }
 
