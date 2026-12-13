@@ -1,0 +1,1 @@
+- Prevent concurrent privileged event spool scanners from failing with `ENOENT` if a lock disappears mid-release or falsely rejecting events when two scanners initialize a new source directory at the same time.
