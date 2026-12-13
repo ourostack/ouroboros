@@ -114,6 +114,7 @@ jobs:
             runner: ubuntu-24.04-arm
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
       - name: Checkout the commit with main's history
@@ -171,6 +172,48 @@ jobs:
           node scripts/changelog-gate.cjs
           npm run build
 
+      # BuildKit's type=gha backend uploads content-addressed buildkit-blob-* entries that cache-prune.yml never
+      # deletes, and every release rewrites package.json's version so layers after COPY package.json miss on the next
+      # build. Scope the cache to deploy/unraid/Dockerfile, export with mode=min (never mode=max), and only export when
+      # this scope has no active index and blobs, so repeated releases reuse the cached base layers without pushing the
+      # repository's Actions cache over GitHub's 10 GB limit (#1425).
+      - name: Plan build cache export
+        if: steps.release-gate.outputs.publish == 'true'
+        id: build-cache
+        env:
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const hash = crypto.createHash("sha256").update(fs.readFileSync("deploy/unraid/Dockerfile")).digest("hex").slice(0, 12);
+            const scope = `butler-${process.env.ARCH}-${hash}`;
+            const write = (exportCache) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `scope=${scope}\nexport=${exportCache}\n`);
+            const query = async (key) => {
+              const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(key)}&per_page=1`;
+              const response = await fetch(url, {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+                signal: AbortSignal.timeout(15000),
+              });
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              const body = await response.json();
+              if (!Number.isInteger(body.total_count) || body.total_count < 0) throw new Error("unexpected total_count");
+              return body.total_count;
+            };
+            (async () => {
+              const [indexes, blobs] = await Promise.all([query(`index-${scope}-`), query("buildkit-blob-")]);
+              write(indexes > 0 && blobs > 0 ? "false" : "true");
+            })().catch((error) => {
+              console.log(`::warning::Could not query Actions caches for index-${scope}- (${error.message}); skipping build cache export.`);
+              write("false");
+            });
+          '
+
       # Pushed by digest, with no tag: the join job below tags both architectures together, so nothing
       # carries a version or commit tag until both exist. GHCR sometimes denies a valid token with a bare
       # "denied: denied" that passes a moment later, so the push gets up to three attempts; any other
@@ -187,8 +230,8 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=butler-${{ matrix.arch }}
-          cache-to: type=gha,scope=butler-${{ matrix.arch }},mode=max,ignore-error=true
+          cache-from: type=gha,scope=${{ steps.build-cache.outputs.scope }}
+          cache-to: ${{ steps.build-cache.outputs.export == 'true' && format('type=gha,scope={0},mode=min,ignore-error=true', steps.build-cache.outputs.scope) || '' }}
 
       - name: Retry only a GHCR authorization denial (attempt 2 of 3)
         if: steps.release-gate.outputs.publish == 'true' && steps.build-1.outcome == 'failure'
@@ -231,7 +274,7 @@ jobs:
       # answer "internal"); a failed push, attestation or solve still fails the build above. Say so when the
       # cache export failed. This runs only after a successful build, so it never hides a failure.
       - name: Warn if the build cache export failed
-        if: steps.release-gate.outputs.publish == 'true'
+        if: steps.release-gate.outputs.publish == 'true' && steps.build-cache.outputs.export == 'true'
         run: |
           if docker buildx history logs --progress plain >"$RUNNER_TEMP/build-log.txt" 2>&1; then
             scripts/container-cache-export-warning.sh "$RUNNER_TEMP/build-log.txt"
