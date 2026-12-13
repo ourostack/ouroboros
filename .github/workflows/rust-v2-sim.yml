@@ -2,7 +2,9 @@ name: rust-v2-sim
 
 # Deterministic seeded fault-injection simulation (ouro-sim) + behavioral evals &
 # resource-budget telemetry (ouro-eval). Runs 16 seeds on PRs / merge_group and
-# the full 400-seed matrix on pushes to main.
+# the full 400-seed matrix on pushes to main. Beside it, the lived-in gate
+# (engine/tools/lived-in) runs a synthetic week in an agent's life against the real
+# ouro-v2, sense-imessage and sense-ahp binaries, strict, on every run.
 
 on:
   pull_request:
@@ -90,3 +92,52 @@ jobs:
             cat "$RUNNER_TEMP/budget.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  lived-in:
+    name: lived-in gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-lived-in-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-lived-in-${{ runner.os }}-
+
+      - name: Gate self-tests
+        run: python3 -m unittest discover -s tools/lived-in
+
+      - name: Build the binaries the gate runs
+        run: cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp
+
+      # Exits 1 when any scenario fails; the scorecard lands on the job's summary page.
+      - name: Lived-in gate (strict)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir target/debug \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-sim
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 7

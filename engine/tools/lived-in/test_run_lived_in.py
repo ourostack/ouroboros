@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import struct
 import sys
@@ -186,6 +187,48 @@ class BlueBubblesMockTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             li.BlueBubblesMock("pw", edit_fault="flaky")
 
+    def send_in_background(self, bb: li.BlueBubblesMock, text: str) -> threading.Thread:
+        worker = threading.Thread(target=lambda: _swallow(lambda: self.send(bb, text)))
+        worker.start()
+        self.addCleanup(worker.join, 10)
+        return worker
+
+    def test_a_held_send_is_recorded_at_once_and_lands_only_on_release(self) -> None:
+        bb = self.start()
+        bb.hold_sends = threading.Event()
+        worker = self.send_in_background(bb, "On its way.")
+        self.assertTrue(li.wait_until(lambda: bb.text_sends_of("On its way."), 5))
+        time.sleep(0.2)
+        [call] = bb.text_sends_of("  On its   way. ")
+        self.assertEqual((call["outcome"], call["status"]), ("holding", None))
+        self.assertEqual(bb.bubbles, [])
+        bb.hold_sends.set()
+        worker.join(5)
+        self.assertEqual([b.text for b in bb.bubbles], ["On its way."])
+        self.assertEqual((call["outcome"], call["status"]), ("held, then sent", 200))
+        self.assertEqual(bb.text_sends_of("something else"), [])
+
+    def test_a_held_send_goes_out_at_the_limit_so_the_sense_never_times_out(self) -> None:
+        bb = self.start()
+        bb.hold_sends = threading.Event()
+        with mock.patch.object(li, "SEND_HOLD_LIMIT_SECONDS", 0.3):
+            started = time.monotonic()
+            self.send(bb, "Late but whole.")
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertEqual(bb.calls[-1]["outcome"], "held past the limit, then sent")
+        self.assertLess(li.SEND_HOLD_LIMIT_SECONDS, 15)  # the sense's and daemon's send timeout
+
+    def test_stopping_releases_a_held_send(self) -> None:
+        bb = li.BlueBubblesMock("pw-123").start()
+        bb.hold_sends = threading.Event()
+        worker = self.send_in_background(bb, "x")
+        self.assertTrue(li.wait_until(lambda: bb.calls and bb.calls[-1]["outcome"] == "holding", 5))
+        started = time.monotonic()
+        bb.stop()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+
 
 class ModelMockTests(unittest.TestCase):
     def start(self) -> li.ModelMock:
@@ -246,12 +289,14 @@ class ModelMockTests(unittest.TestCase):
         self.assertTrue(li.wait_until(lambda: model.asked("[Habit:"), 5))
         time.sleep(0.2)
         self.assertEqual(answered, [])
+        self.assertFalse(model.requests[0].answered)
         held.set()
         asking.join(5)
         [(events, done, seconds)] = answered
         self.assertEqual(events[0]["choices"][0]["delta"]["content"], "done")
         self.assertTrue(done)
         self.assertGreaterEqual(seconds, 0.2)
+        self.assertTrue(model.requests[0].answered)
 
     def test_unmatched_requests_get_the_default_reply_and_are_recorded(self) -> None:
         model = self.start()
@@ -351,9 +396,34 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(None), list(li.SCENARIO_IDS))
         self.assertEqual(li.parse_scenarios(["all"]), list(li.SCENARIO_IDS))
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
-        self.assertEqual(li.parse_scenarios(["g", " b "]), ["B", "G"])
+        self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
+
+    def test_every_scenario_is_registered_titled_and_documented(self) -> None:
+        self.assertEqual(list(li.SCENARIOS), list(li.SCENARIO_IDS))
+        self.assertEqual(list(li.TITLES), list(li.SCENARIO_IDS))
+        readme = (Path(li.__file__).parent / "README.md").read_text()
+        for sid in li.SCENARIO_IDS:
+            self.assertRegex(readme, rf"\n\| {sid} \| ", f"README has no row for scenario {sid}")
+        self.assertIn(li.BUILD_COMMAND, readme)
+
+    def test_the_build_command_builds_every_binary_the_gate_runs(self) -> None:
+        for name in li.BINARIES:
+            self.assertIn(f"--bin {name}", li.BUILD_COMMAND)
+
+    def test_imessage_turn_keys_follow_the_hosts_scheme(self) -> None:
+        self.assertEqual(li.imessage_turn_key("li-b-1"), "imessage:imessage:bb:new-message:li-b-1")
+
+    def test_extra_senses_are_enabled_only_when_asked(self) -> None:
+        self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
+        senses = li.agent_json(1, (li.SECOND_SENSE,))["senses"]
+        self.assertEqual(senses[li.SECOND_SENSE], {"enabled": True})
+        self.assertEqual(senses["imessage"], {"enabled": True, "port": 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = li.write_synthetic_bundle(Path(tmp), 7, extra_senses=(li.SECOND_SENSE,))
+            agent = json.loads((root / "agent.json").read_text())
+            self.assertTrue(agent["senses"][li.SECOND_SENSE]["enabled"])
 
     def test_wait_until(self) -> None:
         self.assertTrue(li.wait_until(lambda: True, 0))
@@ -408,6 +478,38 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(world.habit_turn_status("never-ran"))
         self.assertIsNone(self.world_with_db("").habit_turn_status(li.HABIT_ID))
 
+    JOURNAL = (
+        "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT, attempts INTEGER);"
+        "CREATE TABLE side_effect_journal (idempotency_key TEXT, status TEXT, attempts INTEGER);"
+        "INSERT INTO turn_attempts VALUES ('imessage:imessage:bb:new-message:li-x-1', 'completed', 1),"
+        " ('imessage:imessage:bb:new-message:li-x-10', 'running', 2);"
+        "INSERT INTO side_effect_journal VALUES"
+        " ('out:imessage:imessage:bb:new-message:li-x-1:2', 'attempted', 1),"
+        " ('out:imessage:imessage:bb:new-message:li-x-1:1', 'receipt', 1),"
+        " ('out:imessage:imessage:bb:new-message:li-x-10:1', 'unknown', 3),"
+        " ('notice:imessage:imessage:bb:new-message:li-x-1:1:1', 'receipt', 1);")
+
+    def test_a_turns_row_and_its_answer_sends_come_from_the_journal(self) -> None:
+        world = self.world_with_db(self.JOURNAL)
+        key = li.imessage_turn_key("li-x-1")
+        self.assertEqual(world.turn(key), {"status": "completed", "attempts": 1})
+        self.assertEqual(world.turn_status(li.imessage_turn_key("li-x-10")), "running")
+        self.assertIsNone(world.turn(li.imessage_turn_key("never")))
+        self.assertIsNone(world.turn_status(li.imessage_turn_key("never")))
+        # Only this turn's answers (not li-x-10's, not notices), in key order.
+        self.assertEqual([(s["key"][-2:], s["status"], s["attempts"]) for s in world.answer_sends(key)],
+                         [(":1", "receipt", 1), (":2", "attempted", 1)])
+        empty = self.world_with_db("")
+        self.assertIsNone(empty.turn(key))
+        self.assertEqual(empty.answer_sends(key), [])
+
+    def test_a_turn_is_settled_once_the_journal_completes_it(self) -> None:
+        world = self.world_with_db(self.JOURNAL)
+        self.assertTrue(world.wait_turn_settled(li.imessage_turn_key("li-x-1"), 0))
+        started = time.monotonic()
+        self.assertFalse(world.wait_turn_settled(li.imessage_turn_key("li-x-10"), 0.2))
+        self.assertGreaterEqual(time.monotonic() - started, 0.2)
+
     def test_habit_receipts_are_this_habits_in_run_order(self) -> None:
         receipts = [{"habit_id": li.HABIT_ID, "ran_at_ms": 2, "outcome": "failed"},
                     {"habit_id": "other", "ran_at_ms": 1, "outcome": "completed"},
@@ -437,6 +539,40 @@ class HelperTests(unittest.TestCase):
             self.assertLessEqual(len(str(sock).encode()), li.MAX_SOCKET_PATH_BYTES)
         finally:
             os.rmdir(root)
+
+    def test_the_artifacts_dir_gets_a_copy_of_each_world_without_sockets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "worlds"
+            out.mkdir()
+            world = li.World("Q", li.Context(Path("."), artifacts_dir=out)).__enter__()
+            world.state.mkdir(parents=True, exist_ok=True)
+            (world.logs / "ouro-v2.log").write_text("daemon synthetic-slugger stopped\n")
+            sock = world.state / "s.sock"
+            listener = socket.socket(socket.AF_UNIX)
+            try:
+                listener.bind(str(sock))
+                with mock.patch.object(li, "log") as logged:
+                    world.__exit__(None, None, None)
+            finally:
+                listener.close()
+            self.assertFalse(world.root.exists())
+            kept = out / "Q"
+            logged.assert_called_once_with(f"scenario Q: artifacts copied to {kept}")
+            self.assertEqual((kept / "logs" / "ouro-v2.log").read_text(),
+                             "daemon synthetic-slugger stopped\n")
+            self.assertTrue((kept / "synthetic-slugger.ouro" / "agent.json").is_file())
+            self.assertFalse((kept / "synthetic-slugger.ouro" / "state" / "s.sock").exists())
+            recorded = json.loads((kept / "artifacts.json").read_text())
+            self.assertEqual(set(recorded), {"bluebubbles", "model_requests"})
+
+    def test_a_missing_binary_is_named_with_the_build_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "ouro-v2").write_text("")
+            with self.assertRaises(li.HarnessError) as caught:
+                li.resolve_bin_dir(tmp)
+        message = str(caught.exception)
+        self.assertIn("lacks sense-imessage, sense-ahp", message)
+        self.assertIn(li.BUILD_COMMAND, message)
 
     def test_tool_results_parse_from_json_or_embedded_json(self) -> None:
         self.assertEqual(li._tool_result('{"exit_code": 0}'), {"exit_code": 0})
@@ -498,6 +634,56 @@ class ScorecardTests(unittest.TestCase):
             self.assertEqual(li.main(["--scenario", "Z", "--bin-dir", "."]), 2)
             with tempfile.TemporaryDirectory() as tmp:
                 self.assertEqual(li.main(["--bin-dir", tmp]), 2)
+
+    def test_the_markdown_summary_names_each_scenario_and_every_failed_check(self) -> None:
+        failing = li.ScenarioResult("B", "A restart never sends a reply twice")
+        failing.check("replied_once", True, "1 reply")
+        failing.check("still_one_after_restart", False, "2 reply message(s) 3s after restarting")
+        broken = li.ScenarioResult("H", "Another sense reconnecting", error="harness: boom\nlog tail")
+        card = li.build_scorecard([self.result("A", True), failing, broken], "strict", {
+            "bin_dir": "engine/target/release",
+            "ouro-v2": {"sha256_12": "abc123abc123", "version": "ouro-v2 v2-test"},
+            "sense-imessage": {"sha256_12": "def456def456"}})
+        text = li.markdown_summary(card)
+        self.assertTrue(text.startswith(
+            "### Lived-in release gate: FAILED (1/3 scenarios, strict mode)\n"))
+        self.assertIn("`ouro-v2` abc123abc123, `sense-imessage` def456def456, `sense-ahp` ?"
+                      " (ouro-v2 v2-test)", text)
+        self.assertIn("| A | scenario A | pass |", text)
+        self.assertIn("| B | A restart never sends a reply twice | **FAIL** |", text)
+        self.assertIn("- **B** `still_one_after_restart`: 2 reply message(s) 3s after restarting",
+                      text)
+        self.assertNotIn("replied_once", text)
+        self.assertIn("- **H** could not run: harness: boom\n", text)
+        self.assertNotIn("log tail", text)
+        passing = li.markdown_summary(li.build_scorecard([self.result("A", True)], "audit"))
+        self.assertIn("passed (1/1 scenarios, audit mode)", passing)
+        self.assertNotIn("Failed checks", passing)
+
+    def test_main_appends_the_summary_and_makes_the_artifacts_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bins = Path(tmp)
+            for name in li.BINARIES:
+                (bins / name).write_text("#!/bin/sh\necho fake 0.0\n")
+                (bins / name).chmod(0o755)
+            summary = bins / "summary.md"
+            summary.write_text("earlier step\n")
+            worlds = bins / "out" / "worlds"
+            seen: List[li.Context] = []
+
+            def fine(ctx: li.Context) -> li.ScenarioResult:
+                seen.append(ctx)
+                return self.result("A", True)
+
+            with mock.patch.dict(li.SCENARIOS, {"A": fine}), mock.patch.object(li, "log"), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                code = li.main(["--scenario", "A", "--bin-dir", tmp, "--summary", str(summary),
+                                "--artifacts-dir", str(worlds)])
+            self.assertEqual(code, 0)
+            self.assertTrue(summary.read_text().startswith(
+                "earlier step\n### Lived-in release gate: passed (1/1 scenarios, strict mode)"))
+            self.assertTrue(worlds.is_dir())
+            self.assertEqual(seen[0].artifacts_dir, worlds.resolve())
 
     def test_main_prints_and_writes_the_scorecard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

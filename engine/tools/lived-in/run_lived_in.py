@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Lived-in release gate: a synthetic week in an agent's life, run against the real binaries.
 
-Launches the compiled `ouro-v2` daemon and `sense-imessage` against a throwaway synthetic bundle
-(`synthetic-slugger.ouro`, zero real data) with its real SQLite WAL store, a loopback BlueBubbles
-server that records every call the sense makes and can inject faults, and a loopback
-OpenAI-compatible model server that streams scripted replies and records every prompt. Each
-scenario checks what the recipient would actually see and what the model was actually shown.
+Launches the compiled `ouro-v2` daemon, `sense-imessage` and (for the cross-sense scenario)
+`sense-ahp` against a throwaway synthetic bundle (`synthetic-slugger.ouro`, zero real data) with
+its real SQLite WAL store, a loopback BlueBubbles server that records every call the sense makes
+and can inject faults, and a loopback OpenAI-compatible model server that streams scripted
+replies and records every prompt. Each scenario checks what the recipient would actually see and
+what the model was actually shown.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G[,...]] [--mode audit|strict] [--bin-dir DIR]
-                  [--output PATH] [--keep-artifacts] [--edit-stall-seconds N]
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H[,...]] [--mode audit|strict] [--bin-dir DIR]
+                  [--output PATH] [--summary PATH] [--keep-artifacts] [--artifacts-dir DIR]
+                  [--edit-stall-seconds N]
 
 Modes: `audit` prints the JSON scorecard and exits 0 whatever the scenarios found (use it to
 measure a build, including main before a fix); `strict` prints the same scorecard and exits 1
@@ -29,6 +31,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -45,7 +48,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
-BINARIES = ("ouro-v2", "sense-imessage")
+BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp")
+BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
+                 + " ".join(f"--bin {name}" for name in BINARIES))
 
 AGENT_NAME = "synthetic-slugger"
 MODEL_ID = "lived-in-model"
@@ -54,7 +59,9 @@ FRIEND_NAME = "Alex Synthetic"
 # 555-0100..555-0199 numbers are reserved for fiction, so this handle reaches nobody.
 FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G")
+# The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
+SECOND_SENSE = "ahp"
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -63,6 +70,11 @@ RESTART_WAIT_SECONDS = 3.0
 RECONCILE_SECONDS = 2.0
 # The longest a held model reply waits for its release, so a stuck scenario cannot hang the run.
 HOLD_LIMIT_SECONDS = 30.0
+# The longest BlueBubbles holds a text send. Both the sense's request and the daemon's wait for
+# the sense time out at 15s, so a held send is released well inside that and is never retried.
+SEND_HOLD_LIMIT_SECONDS = 10.0
+# How long a turn gets to settle in the turn journal after its reply is on screen.
+SETTLE_SECONDS = 15.0
 MAX_SOCKET_PATH_BYTES = 100
 STREAM_TEMP_PREFIX = "ouro:stream:"
 REJECTION_NOTE = "[attachment rejected"
@@ -305,7 +317,9 @@ class BlueBubblesMock:
     Every request is recorded (the password is checked, never stored). Sends create bubbles,
     successful edits change a bubble's text, failed edits leave it as it was, so `bubbles` is
     exactly what the friend's phone would show. `edit_fault` is None, "stall" (hold the edit for
-    `edit_stall_s` seconds, then answer 504) or "504" (answer 504 at once).
+    `edit_stall_s` seconds, then answer 504) or "504" (answer 504 at once). While `hold_sends` is
+    set to an event, a text send is recorded at once but delivered and answered only once the
+    event is set (at most `SEND_HOLD_LIMIT_SECONDS` later), keeping it in flight.
     """
 
     def __init__(self, password: str, edit_fault: Optional[str] = None,
@@ -315,6 +329,7 @@ class BlueBubblesMock:
         self.password = password
         self.edit_fault = edit_fault
         self.edit_stall_s = edit_stall_s
+        self.hold_sends: Optional[threading.Event] = None
         self.lock = threading.Lock()
         self.calls: List[Dict[str, Any]] = []
         self.bubbles: List[Bubble] = []
@@ -464,9 +479,22 @@ class BlueBubblesMock:
     def _send_text(self, h: _Handler, call: Dict[str, Any], payload: Dict[str, Any]) -> None:
         text = str(payload.get("message", ""))
         temp = str(payload.get("tempGuid", ""))
+        outcome = "sent"
+        hold = self.hold_sends
+        if hold is not None:
+            call["outcome"] = "holding"
+            deadline = time.monotonic() + SEND_HOLD_LIMIT_SECONDS
+            while not (hold.is_set() or self.stopping.is_set()) and time.monotonic() < deadline:
+                hold.wait(0.05)
+            outcome = "held, then sent" if hold.is_set() else "held past the limit, then sent"
         guid = self._add_agent_bubble(text, "text", temp, payload.get("selectedMessageGuid"))
         self._answer(h, call, 200, {"status": 200, "message": "Message sent!", "data": {
-            "guid": guid, "tempGuid": temp, "text": text, "isFromMe": True}}, "sent")
+            "guid": guid, "tempGuid": temp, "text": text, "isFromMe": True}}, outcome)
+
+    def text_sends_of(self, text: str) -> List[Dict[str, Any]]:
+        """Every text send whose message is `text`, answered or still in flight."""
+        return [c for c in self.calls_where("POST", r"/api/v1/message/text")
+                if isinstance(c["body"], dict) and norm(str(c["body"].get("message", ""))) == norm(text)]
 
     def _edit(self, h: _Handler, call: Dict[str, Any], guid: str, payload: Dict[str, Any]) -> None:
         if self.edit_fault == "stall":
@@ -536,6 +564,9 @@ class ModelRequest:
     body: Dict[str, Any]
     headers: Dict[str, str]
     rule: str = "default"
+    # Set once the model starts answering (after any hold), so a scenario can tell a turn whose
+    # model call is still held from one that has moved on.
+    answered: bool = False
 
     @property
     def messages(self) -> List[Dict[str, Any]]:
@@ -701,6 +732,7 @@ class ModelMock:
         reply = self._pick(request)
         if reply.hold is not None:
             reply.hold.wait(HOLD_LIMIT_SECONDS)
+        request.answered = True
         request_id = f"li{request.seq}"
         if body.get("stream") is False:
             return h.send_json(200, self._completion(reply, request_id))
@@ -740,7 +772,13 @@ class ModelMock:
 # --------------------------------------------------------------------------------------------
 
 
-def agent_json(webhook_port: int) -> Dict[str, Any]:
+def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = ()) -> Dict[str, Any]:
+    senses: Dict[str, Any] = {
+        "cli": {"enabled": True},
+        "imessage": {"enabled": True, "port": webhook_port},
+    }
+    for sense in extra_senses:
+        senses[sense] = {"enabled": True}
     return {
         "name": AGENT_NAME,
         "outward": {"provider": "github-copilot", "model": MODEL_ID},
@@ -750,16 +788,14 @@ def agent_json(webhook_port: int) -> Dict[str, Any]:
             "thinking": ["looking into it..."],
             "followup": ["circling back on this"],
         },
-        "senses": {
-            "cli": {"enabled": True},
-            "imessage": {"enabled": True, "port": webhook_port},
-        },
+        "senses": senses,
         "vault": {"serverUrl": "https://vault.example.test", "email": "synthetic-slugger@example.test"},
     }
 
 
 def write_synthetic_bundle(parent: Path, webhook_port: int,
-                           habits: Optional[Dict[str, str]] = None) -> Path:
+                           habits: Optional[Dict[str, str]] = None,
+                           extra_senses: Tuple[str, ...] = ()) -> Path:
     """Writes `synthetic-slugger.ouro`: an authentic bundle layout holding only invented data."""
     root = parent / f"{AGENT_NAME}.ouro"
     friend = {
@@ -770,7 +806,7 @@ def write_synthetic_bundle(parent: Path, webhook_port: int,
     }
     files = {
         ".gitignore": "state/\n",
-        "agent.json": json.dumps(agent_json(webhook_port), indent=2) + "\n",
+        "agent.json": json.dumps(agent_json(webhook_port, extra_senses), indent=2) + "\n",
         "bundle-meta.json": json.dumps({"engine": "rust-v2", "schemaRevision": 1}) + "\n",
         "psyche/SOUL.md": "# Soul\nKeep promises, verify before relaying, and protect continuity.\n",
         "psyche/IDENTITY.md": "# Identity\nSynthetic Slugger, an invented assistant used only by the "
@@ -810,6 +846,26 @@ class Context:
     bin_dir: Path
     keep_artifacts: bool = False
     edit_stall_s: float = EDIT_STALL_SECONDS
+    # When set, each scenario's world (bundle, logs, recorded traffic) is copied to
+    # `<artifacts_dir>/<scenario>/` at teardown, for a CI job to upload.
+    artifacts_dir: Optional[Path] = None
+
+
+def imessage_turn_key(guid: str) -> str:
+    """The turn journal's key for an inbound iMessage: `<sense>:<transport>:<sense's key>`."""
+    return f"imessage:imessage:bb:new-message:{guid}"
+
+
+def _ignore_sockets(directory: str, names: List[str]) -> List[str]:
+    """`shutil.copytree` filter: a Unix socket cannot be copied or uploaded."""
+    skipped = []
+    for name in names:
+        try:
+            if stat.S_ISSOCK(os.lstat(os.path.join(directory, name)).st_mode):
+                skipped.append(name)
+        except OSError:
+            skipped.append(name)
+    return skipped
 
 
 def make_temp_root(label: str) -> Path:
@@ -841,7 +897,8 @@ def isolated_env(home: Path) -> Dict[str, str]:
 
 class World:
     def __init__(self, label: str, ctx: Context, edit_fault: Optional[str] = None,
-                 habits: Optional[Dict[str, str]] = None) -> None:
+                 habits: Optional[Dict[str, str]] = None,
+                 extra_senses: Tuple[str, ...] = ()) -> None:
         self.ctx = ctx
         self.label = label
         self.root = make_temp_root(label.lower())
@@ -860,10 +917,11 @@ class World:
         self.bb = BlueBubblesMock(password, edit_fault, ctx.edit_stall_s)
         self.model = ModelMock()
         self.webhook_port = free_port()
-        self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits)
+        self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits, extra_senses)
         self.credential_file = secrets / "copilot-credential.json"
         self.daemon: Optional[subprocess.Popen] = None
         self.sense: Optional[subprocess.Popen] = None
+        self.second: Optional[subprocess.Popen] = None
         self.env = isolated_env(self.home)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
@@ -877,16 +935,23 @@ class World:
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        self.stop_second_sense(wait=False)
         self.stop_sense()
         self.stop_daemon()
         self.bb.stop()
         self.model.stop()
-        if self.ctx.keep_artifacts:
+        if self.ctx.keep_artifacts or self.ctx.artifacts_dir:
             (self.root / "artifacts.json").write_text(json.dumps({
                 "bluebubbles": self.bb.snapshot(),
                 "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
                                     "body": r.body} for r in self.model.requests],
             }, indent=2))
+        if self.ctx.artifacts_dir:
+            dest = self.ctx.artifacts_dir / self.label
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(self.root, dest, ignore=_ignore_sockets)
+            log(f"scenario {self.label}: artifacts copied to {dest}")
+        if self.ctx.keep_artifacts:
             log(f"scenario {self.label}: artifacts kept in {self.root}")
         else:
             shutil.rmtree(self.root, ignore_errors=True)
@@ -958,18 +1023,50 @@ class World:
             "--staging-dir", str(self.staging_dir),
             "--allow-loopback-http",
         ])
-        if not wait_until(self._sense_connected, 30):
+        if not wait_until(lambda: self._alive_and_connected(self.sense, "sense-imessage",
+                                                            "imessage"), 30):
             raise HarnessError(f"sense-imessage never connected:\n{self.log_tail('sense-imessage')}")
 
-    def _sense_connected(self) -> bool:
-        if self.sense is None or self.sense.poll() is not None:
-            raise HarnessError(f"sense-imessage exited:\n{self.log_tail('sense-imessage')}")
+    def start_second_sense(self) -> None:
+        """Starts `sense-ahp` on the daemon's socket and waits until the daemon counts it
+        connected: the handshake, and the reconcile that runs before it is answered, are done."""
+        token = self.state / "sense-tokens" / f"{SECOND_SENSE}.token"
+        if not token.exists():
+            raise HarnessError(f"ouro-v2 did not mint the {SECOND_SENSE} sense token")
+        self.second = self._spawn("sense-ahp", [
+            "--sense-socket", str(self.state / "sense.sock"),
+            "--token-file", str(token),
+            "--listen", "127.0.0.1:0",
+        ])
+        if not wait_until(lambda: self._alive_and_connected(self.second, "sense-ahp",
+                                                            SECOND_SENSE), 30):
+            raise HarnessError(f"sense-ahp never connected:\n{self.log_tail('sense-ahp')}")
+
+    def stop_second_sense(self, wait: bool = True) -> None:
+        """Stops `sense-ahp`; with `wait`, also waits until the running daemon counts it gone."""
+        if self.second is None:
+            return
+        _terminate(self.second, 5)
+        self.second = None
+        if wait and self.daemon is not None and self.daemon.poll() is None:
+            if not wait_until(lambda: self.sense_connected(SECOND_SENSE) is False, 15):
+                raise HarnessError("ouro-v2 still counts sense-ahp connected after it exited")
+
+    def _alive_and_connected(self, proc: Optional[subprocess.Popen], name: str,
+                             sense_id: str) -> bool:
+        if proc is None or proc.poll() is not None:
+            raise HarnessError(f"{name} exited:\n{self.log_tail(name)}")
+        return self.sense_connected(sense_id) is True
+
+    def sense_connected(self, sense_id: str) -> Optional[bool]:
+        """Whether the daemon counts `sense_id` connected; None if it could not be asked."""
         try:
             status, body = self.control("GET", "/v1/senses", timeout=2)
         except OSError:
-            return False
-        senses = body.get("senses", []) if isinstance(body, dict) else []
-        return status == 200 and any(s.get("id") == "imessage" and s.get("connected") for s in senses)
+            return None
+        if status != 200 or not isinstance(body, dict):
+            return None
+        return any(s.get("id") == sense_id and s.get("connected") for s in body.get("senses", []))
 
     def stop_sense(self) -> None:
         if self.sense is not None:
@@ -1050,6 +1147,36 @@ class World:
             return con.execute(sql, params).fetchall()
         finally:
             con.close()
+
+    def turn(self, key: str) -> Optional[Dict[str, Any]]:
+        """The turn journal's row for `key` (`status`, `attempts`), or None if it has none."""
+        try:
+            rows = self.db_rows("SELECT status, attempts FROM turn_attempts WHERE inbound_key = ?",
+                                (key,))
+        except sqlite3.Error:
+            return None
+        return {"status": str(rows[0][0]), "attempts": int(rows[0][1])} if rows else None
+
+    def turn_status(self, key: str) -> Optional[str]:
+        row = self.turn(key)
+        return row["status"] if row else None
+
+    def answer_sends(self, key: str) -> List[Dict[str, Any]]:
+        """The side-effect journal's records of the turn's answer (`out:<turn>:<n>`), in order:
+        each is one send the daemon attempted, with its `status` (`receipt` once delivered)."""
+        try:
+            rows = self.db_rows(
+                "SELECT idempotency_key, status, attempts FROM side_effect_journal "
+                "WHERE substr(idempotency_key, 1, ?) = ? ORDER BY idempotency_key",
+                (len(f"out:{key}:"), f"out:{key}:"))
+        except sqlite3.Error:
+            return []
+        return [{"key": str(k), "status": str(s), "attempts": int(a)} for k, s, a in rows]
+
+    def wait_turn_settled(self, key: str, timeout: float = SETTLE_SECONDS) -> bool:
+        """Waits until the turn is `completed`, which the host records only after the answer's
+        receipt, so a restart from here on finds nothing left to recover."""
+        return wait_until(lambda: self.turn_status(key) == "completed", timeout, 0.1)
 
     def habit_turn_status(self, habit_id: str) -> Optional[str]:
         """The turn journal's status for the habit's latest run (`habit:<id>:<due>`), if any."""
@@ -1228,13 +1355,16 @@ def scenario_b(ctx: Context) -> ScenarioResult:
     answer = "Confirmed: the dentist is on Thursday at 9:30, and it is on your calendar."
     follow = "And is the car service still on Friday?"
     follow_answer = "Yes, the car service is still on Friday at 8am."
+    key = imessage_turn_key("li-b-1")
     with World("B", ctx) as w:
         w.model.add_rule("dentist", when_user_says(ask), Reply(text=answer))
         w.model.add_rule("car", when_user_says(follow), Reply(text=follow_answer))
         w.start()
         w.deliver("li-b-1", ask)
         first = w.wait_reply("li-b-1", answer, 30)
-        time.sleep(1.0)  # the journal records the delivery receipt after the send returns
+        # The receipt is journaled after the send returns, then the turn completes: restart only
+        # once it has, so the restart tests recovery of a finished turn, not a race with it.
+        settled = w.wait_turn_settled(key)
         before = len(w.bb.agent_bubbles_after("li-b-1"))
         w.restart()
         time.sleep(RESTART_WAIT_SECONDS)
@@ -1245,14 +1375,22 @@ def scenario_b(ctx: Context) -> ScenarioResult:
         runs = len(w.model.asked(ask))
         w.deliver("li-b-2", follow)
         alive = w.wait_reply("li-b-2", follow_answer, 30)
+        turn = w.turn(key)
+        sends = w.answer_sends(key)
         r.metrics.update({
             "replies_before_restart": before,
             "replies_after_restart": after,
             "replies_after_redelivery": after_redelivery,
             "redelivery_status": redelivered,
             "model_runs_for_message": runs,
+            "turn": turn,
+            "answer_sends": sends,
             "journal_mode": w.journal_mode(),
         })
+        r.check("settled_before_restart", settled,
+                "the turn was completed in the journal before the restart" if settled
+                else f"the turn was still {w.turn_status(key)!r} {SETTLE_SECONDS:g}s after the "
+                     "reply landed, so the restart could not be clean")
         r.check("replied_once", first and before == 1,
                 f"{before} reply message(s) before the restart")
         r.check("still_one_after_restart", after == 1,
@@ -1263,6 +1401,11 @@ def scenario_b(ctx: Context) -> ScenarioResult:
                 f"(HTTP {redelivered})")
         r.check("model_asked_once", runs == 1,
                 f"the model ran {runs} time(s) for the one message")
+        r.check("journal_one_attempt_one_send",
+                turn == {"status": "completed", "attempts": 1}
+                and [(s["status"], s["attempts"]) for s in sends] == [("receipt", 1)],
+                f"turn {turn}, answer sends "
+                f"{[(s['key'], s['status'], s['attempts']) for s in sends]}")
         r.check("answers_after_restart", alive,
                 "a new message after the restart was answered" if alive
                 else "a new message after the restart went unanswered")
@@ -1285,18 +1428,26 @@ def scenario_c(ctx: Context) -> ScenarioResult:
         ok2 = w.wait_reply("li-c-2", a2)
         w.deliver("li-c-3", m3)
         ok3 = w.wait_reply("li-c-3", a3)
-        asked3 = w.model.asked(m3)
-        sees = bool(asked3) and any(m2 in t for t in asked3[-1].prior_texts())
+        asked2, asked3 = w.model.asked(m2), w.model.asked(m3)
+        history2 = asked2[-1].prior_texts() if asked2 else []
+        continues = all(any(part in t for t in history2) for part in (m1, a1))
+        sees = bool(asked3) and all(any(part in t for t in asked3[-1].prior_texts())
+                                    for part in (m2, a2))
         sessions = w.session_files()
-        forked = [s for s in sessions if "li-c-1" in s]
-        r.metrics.update({"sessions": sessions, "model_runs_for_third": len(asked3)})
+        r.metrics.update({"sessions": sessions, "model_runs_for_inline": len(asked2),
+                          "model_runs_for_third": len(asked3)})
         r.check("every_message_answered", ok1 and ok2 and ok3,
                 f"answered: first={ok1} inline={ok2} top-level={ok3}")
+        r.check("inline_reply_continues_conversation", continues,
+                "the inline reply's prompt holds the message it answers and the agent's reply"
+                if continues else "the inline reply's prompt is missing the message it answers "
+                                  "or the agent's reply to it")
         r.check("top_level_sees_inline_reply", sees,
-                "the third message's prompt holds the inline reply" if sees
-                else "the third message's prompt is missing the inline reply")
-        r.check("no_forked_thread_session", not forked,
-                "one conversation" if not forked else f"inline reply forked into {forked}")
+                "the third message's prompt holds the inline reply and its answer" if sees
+                else "the third message's prompt is missing the inline reply or its answer")
+        r.check("no_forked_thread_session", len(sessions) == 1,
+                "one conversation" if len(sessions) == 1
+                else f"{len(sessions)} conversation sessions: {sessions}")
     return r
 
 
@@ -1345,29 +1496,60 @@ def scenario_d(ctx: Context) -> ScenarioResult:
 
 def scenario_e(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("E", TITLES["E"])
+    # The owner asks at the CLI; the agent texts the friend itself with its `send_message` tool.
+    owner_ask = "Please text Alex that the car service is booked for 8am tomorrow."
+    tool_text = "Hi Alex, the car service is booked for 8am tomorrow."
+    owner_done = "Done: I texted Alex about the car service."
+    # Then a reminder goes out through the control API, as a scheduler or another agent sends it.
     proactive = "Reminder: the car service is booked for 8am tomorrow."
     follow = "Thanks. Can you move it to 9?"
     answer = "I will ask the garage to move it to 9am."
     with World("E", ctx) as w:
+        w.model.add_rule("text-alex", when_user_says(owner_ask), Reply(
+            tool_name="send_message",
+            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": tool_text}))
+        w.model.add_rule("texted", when_tool_returns("session_record"), Reply(text=owner_done))
         w.model.add_rule("move", when_user_says(follow), Reply(text=answer))
         w.start()
-        status, body = w.control("POST", "/v1/senses/imessage/send", {
+        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
+            "message": owner_ask, "trust": "family"}, timeout=60)
+        tool_landed = wait_until(lambda: w.bb.agent_bubbles_with(tool_text), 10)
+        results = w.model.requests_where(when_tool_returns("session_record"))
+        receipt = _tool_result(results[-1].final_text()) if results else {}
+        status, _ = w.control("POST", "/v1/senses/imessage/send", {
             "conversation_id": CHAT_GUID, "text": proactive,
             "idempotency_key": "li-e-proactive-1"})
         landed = wait_until(lambda: w.bb.agent_bubbles_with(proactive), 10)
+        tool_copies = len(w.bb.agent_bubbles_with(tool_text))
         copies = len(w.bb.agent_bubbles_with(proactive))
         w.deliver("li-e-1", follow)
         replied = w.wait_reply("li-e-1", answer)
         asked = w.model.asked(follow)
-        sees = bool(asked) and any(proactive in t for t in asked[-1].all_texts())
-        r.metrics.update({"send_status": status, "proactive_copies": copies})
+        prompt = asked[-1].all_texts() if asked else []
+        seen = {text: sum(t.count(text) for t in prompt) for text in (tool_text, proactive)}
+        r.metrics.update({
+            "owner_turn_status": owner_status,
+            "send_message_receipt": {k: receipt.get(k) for k in ("session_record", "error")
+                                     if k in receipt},
+            "send_message_copies": tool_copies,
+            "send_status": status,
+            "proactive_copies": copies,
+            "times_in_followup_prompt": seen,
+        })
+        r.check("send_message_delivered", owner_status == 200 and tool_landed and tool_copies == 1,
+                f"the owner's turn answered {owner_status}; the friend got {tool_copies} copy(ies) "
+                "of the agent's send_message text")
+        r.check("send_message_recorded", receipt.get("session_record") == "recorded",
+                f"send_message reported session_record {receipt.get('session_record')!r}")
         r.check("proactive_delivered", status == 200 and landed and copies == 1,
                 f"control API answered {status}; the recipient got {copies} copy(ies)")
         r.check("followup_answered", replied, "the follow-up was answered" if replied
                 else "the follow-up went unanswered")
-        r.check("model_sees_proactive_text", sees,
-                "the follow-up's prompt holds the proactive message" if sees
-                else "the follow-up's prompt is missing the proactive message")
+        r.check("model_sees_send_message_text", seen[tool_text] == 1,
+                f"the follow-up's prompt holds the agent's send_message text {seen[tool_text]} "
+                "time(s)")
+        r.check("model_sees_proactive_text", seen[proactive] == 1,
+                f"the follow-up's prompt holds the proactive message {seen[proactive]} time(s)")
     return r
 
 
@@ -1399,8 +1581,13 @@ def _check_habit_run(r: ScenarioResult, w: World) -> None:
         "tool_result": {k: tool.get(k) for k in ("exit_code", "stdout", "stderr", "error")
                         if k in tool},
     })
+    trust = sorted({line.strip() for p in prompts[:1] for t in p.prior_texts()
+                    for line in t.splitlines() if line.strip().lower().startswith("trust:")})
+    r.metrics["habit_trust"] = trust
     r.check("habit_triggered", prompts, f"the habit prompt reached the model "
             f"{len(prompts)} time(s)")
+    r.check("ran_with_family_trust", trust == ["trust: Family"],
+            f"the habit's turn was told {trust or 'no trust level'}")
     r.check("shell_ran_cleanly", clean,
             f"exit code {tool.get('exit_code')!r}, stdout {str(tool.get('stdout', ''))[:80]!r}"
             if tool else "no shell result came back")
@@ -1430,19 +1617,116 @@ def scenario_g(ctx: Context) -> ScenarioResult:
         try:
             w.start_daemon()
             # The habit is due at startup; its first model call is held, so its turn is running.
-            wait_until(lambda: w.model.asked(HABIT_PROMPT), 30)
-            r.metrics["turn_before_connect"] = w.habit_turn_status(HABIT_ID)
+            asked = wait_until(lambda: w.model.asked(HABIT_PROMPT), 30)
+            before = w.habit_turn_status(HABIT_ID)
             w.start_sense()
             wait_until(lambda: w.habit_turn_status(HABIT_ID) != "running", RECONCILE_SECONDS)
-            r.metrics["turn_after_connect"] = w.habit_turn_status(HABIT_ID)
+            after = w.habit_turn_status(HABIT_ID)
+            prompts = w.model.asked(HABIT_PROMPT)
+            still_held = len(prompts) == 1 and not prompts[0].answered
         finally:
             held.set()
+        r.metrics.update({"turn_before_connect": before, "turn_after_connect": after})
+        # Without these the scenario would pass without having tested anything.
+        r.check("sense_connected_mid_habit", asked and before == "running" and still_held,
+                "sense-imessage connected while the habit's turn was running, its model call held"
+                if asked and before == "running" and still_held
+                else f"the habit's turn was {before!r} when sense-imessage connected "
+                     f"(model asked: {asked}, still held: {still_held})")
+        r.check("turn_kept_running", after == "running",
+                f"the habit's turn was {after!r} {RECONCILE_SECONDS:g}s after the sense connected")
         _check_habit_run(r, w)
         end = w.habit_turn_status(HABIT_ID)
         r.metrics["turn_at_end"] = end
         r.check("turn_closed", end == "completed",
-                f"the habit's turn ended {end!r}; it was {r.metrics['turn_before_connect']!r} "
-                f"before the sense connected and {r.metrics['turn_after_connect']!r} after")
+                f"the habit's turn ended {end!r}; it was {before!r} "
+                f"before the sense connected and {after!r} after")
+    return r
+
+
+def scenario_h(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("H", TITLES["H"])
+    ask = "Can you check whether the venue still has the 6pm table for Saturday?"
+    answer = "The venue still has the 6pm table for Saturday, and I asked them to hold it."
+    key = imessage_turn_key("li-h-1")
+    model_hold, send_hold = threading.Event(), threading.Event()
+    with World("H", ctx, extra_senses=(SECOND_SENSE,)) as w:
+        w.model.add_rule("venue", when_user_says(ask), Reply(text=answer, hold=model_hold))
+        try:
+            w.start()
+            w.bb.hold_sends = send_hold
+            w.deliver("li-h-1", ask)
+            # 1. Mid-turn, the model call held: the second sense connects, reconciles, drops.
+            asked = wait_until(lambda: w.model.asked(ask), 30)
+            at_connect = w.turn_status(key)
+            w.start_second_sense()
+            time.sleep(RECONCILE_SECONDS)
+            after_connect = w.turn_status(key)
+            requests = w.model.asked(ask)
+            model_held = len(requests) == 1 and not requests[0].answered
+            w.stop_second_sense()
+            model_hold.set()
+            # 2. Mid-send, the answer in flight to BlueBubbles: the second sense reconnects.
+            sending = wait_until(lambda: w.bb.text_sends_of(answer), 30)
+            at_reconnect = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
+            w.start_second_sense()
+            time.sleep(RECONCILE_SECONDS)
+            after_reconnect = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
+            in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
+        finally:
+            model_hold.set()
+            send_hold.set()
+        replied = w.wait_reply("li-h-1", answer, 30)
+        settled = w.wait_turn_settled(key)
+        time.sleep(GRACE_SECONDS)
+        bubbles = w.bb.agent_bubbles_after("li-h-1")
+        text_sends = w.bb.calls_where("POST", r"/api/v1/message/text")
+        runs = len(w.model.asked(ask))
+        turn = w.turn(key)
+        sends = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
+        imessage_up = w.sense is not None and w.sense.poll() is None \
+            and w.sense_connected("imessage") is True
+        r.metrics.update({
+            "turn_at_connect": at_connect,
+            "turn_after_connect": after_connect,
+            "answer_send_at_reconnect": at_reconnect,
+            "answer_send_after_reconnect": after_reconnect,
+            "bluebubbles_send_at_reconnect": in_flight,
+            "turn": turn,
+            "answer_sends": sends,
+            "text_sends": len(text_sends),
+            "model_runs": runs,
+            "recipient_sees": [b.text for b in bubbles],
+        })
+        # Without the first two the scenario would pass without having tested anything.
+        r.check("connected_mid_model_call", asked and at_connect == "running" and model_held,
+                "sense-ahp connected while the turn was running, its model call held"
+                if asked and at_connect == "running" and model_held
+                else f"the turn was {at_connect!r} when sense-ahp connected "
+                     f"(model asked: {asked}, still held: {model_held})")
+        mid_send = sending and at_reconnect == [("attempted", 1)] and in_flight == ["holding"]
+        r.check("reconnected_mid_send", mid_send,
+                "sense-ahp reconnected while the answer was in flight to BlueBubbles" if mid_send
+                else f"when sense-ahp reconnected the answer's journal said {at_reconnect} "
+                     f"(status, attempts) and BlueBubbles said {in_flight}")
+        r.check("turn_kept_running", after_connect == "running",
+                f"the turn was {after_connect!r} {RECONCILE_SECONDS:g}s after sense-ahp connected")
+        r.check("send_kept_in_flight", after_reconnect == [("attempted", 1)],
+                f"the answer's send was {after_reconnect} (status, attempts) "
+                f"{RECONCILE_SECONDS:g}s after sense-ahp reconnected")
+        r.check("one_whole_reply", replied and len(bubbles) == 1,
+                f"the friend got {len(bubbles)} message(s)" + ("" if replied
+                                                                else ", never the whole reply"))
+        r.check("no_duplicate_sends", len(text_sends) == 1,
+                f"{len(text_sends)} text send(s) reached BlueBubbles")
+        r.check("model_ran_once", runs == 1, f"the model ran {runs} time(s) for the message")
+        r.check("turn_completed_once",
+                settled and turn == {"status": "completed", "attempts": 1}
+                and sends == [("receipt", 1)],
+                f"turn {turn}, answer sends {sends} (status, attempts)")
+        r.check("imessage_stayed_connected", imessage_up,
+                "sense-imessage stayed up and connected" if imessage_up
+                else "sense-imessage is no longer connected")
     return r
 
 
@@ -1468,15 +1752,17 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "E": scenario_e,
     "F": scenario_f,
     "G": scenario_g,
+    "H": scenario_h,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
     "B": "A restart never sends a reply twice",
     "C": "An inline reply stays in the conversation the next message sees",
     "D": "A photo reaches the model as a validated image",
-    "E": "A proactive message is part of the conversation the reply sees",
-    "F": "A habit runs a shell command cleanly and records a receipt",
+    "E": "Proactive messages are part of the conversation the reply sees",
+    "F": "A Family-trust habit runs a shell command cleanly and records a receipt",
     "G": "A sense connecting mid-habit never fails the habit",
+    "H": "Another sense reconnecting mid-turn never repeats an iMessage reply",
 }
 
 
@@ -1508,11 +1794,41 @@ def resolve_bin_dir(raw: Optional[str]) -> Path:
     for candidate in candidates:
         if all((candidate / name).is_file() for name in BINARIES):
             return candidate.resolve()
-    looked = ", ".join(str(c) for c in candidates)
-    raise HarnessError(
-        f"no ouro-v2 and sense-imessage binaries in {looked}; build them with "
-        "`cargo build --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage` "
-        "or pass --bin-dir")
+    looked = "; ".join(
+        f"{c} lacks {', '.join(n for n in BINARIES if not (c / n).is_file())}" for c in candidates)
+    raise HarnessError(f"the gate needs {', '.join(BINARIES)}: {looked}. Build them with "
+                       f"`{BUILD_COMMAND}` (add --release for target/release) or pass --bin-dir")
+
+
+def markdown_summary(card: Dict[str, Any]) -> str:
+    """The scorecard as Markdown for a CI run's summary page: a verdict, one row per scenario,
+    and each failed check with what was seen."""
+    summary = card.get("summary", {})
+    verdict = "passed" if card.get("passed") else "FAILED"
+    build = card.get("build", {})
+    lines = [
+        f"### Lived-in release gate: {verdict} ({summary.get('passed', 0)}/"
+        f"{summary.get('total', 0)} scenarios, {card.get('mode')} mode)",
+        "",
+        f"Binaries from `{build.get('bin_dir', '?')}`: "
+        + ", ".join(f"`{name}` {build.get(name, {}).get('sha256_12', '?')}" for name in BINARIES)
+        + (f" ({build['ouro-v2']['version']})" if build.get("ouro-v2", {}).get("version") else ""),
+        "",
+        "| | Scenario | Result | Seconds |",
+        "| --- | --- | --- | --- |",
+    ]
+    failures: List[str] = []
+    for s in card.get("scenarios", []):
+        lines.append(f"| {s['id']} | {s['title']} | {'pass' if s['passed'] else '**FAIL**'} "
+                     f"| {s['seconds']} |")
+        if s.get("error"):
+            failures.append(f"- **{s['id']}** could not run: {s['error'].splitlines()[0]}")
+        for c in s.get("checks", []):
+            if not c["passed"]:
+                failures.append(f"- **{s['id']}** `{c['name']}`: {c['detail']}")
+    if failures:
+        lines += ["", "Failed checks:", ""] + failures
+    return "\n".join(lines) + "\n"
 
 
 def display_path(path: Path) -> str:
@@ -1568,30 +1884,42 @@ def run(ids: List[str], ctx: Context) -> List[ScenarioResult]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scenario", action="append", default=None,
-                        help="A-F, a comma list, or all (default all); repeatable")
+                        help=f"{SCENARIO_IDS[0]}-{SCENARIO_IDS[-1]}, a comma list, or all "
+                             "(default all); repeatable")
     parser.add_argument("--mode", choices=("audit", "strict"), default="strict",
                         help="audit: report and exit 0; strict: exit 1 on any failure")
-    parser.add_argument("--bin-dir", help="directory holding ouro-v2 and sense-imessage "
+    parser.add_argument("--bin-dir", help=f"directory holding {', '.join(BINARIES)} "
                                           "(default engine/target/debug, then release)")
     parser.add_argument("--output", help="also write the scorecard JSON to this file")
+    parser.add_argument("--summary", help="also append the scorecard as Markdown to this file "
+                                          "(for example a CI job's step summary)")
     parser.add_argument("--keep-artifacts", action="store_true",
                         help="keep each scenario's temp bundle, logs, and recorded traffic")
+    parser.add_argument("--artifacts-dir",
+                        help="copy each scenario's bundle, logs and recorded traffic to "
+                             "DIR/<scenario>/ (for a CI job to upload)")
     parser.add_argument("--edit-stall-seconds", type=float, default=EDIT_STALL_SECONDS,
                         help="how long scenario A holds each edit before answering 504")
     args = parser.parse_args(argv)
     try:
         ids = parse_scenarios(args.scenario)
         bin_dir = resolve_bin_dir(args.bin_dir)
-    except (ValueError, HarnessError) as err:
+        artifacts_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
+        if artifacts_dir is not None:
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+    except (ValueError, HarnessError, OSError) as err:
         log(f"error: {err}")
         return 2
-    ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds)
+    ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
     results = run(ids, ctx)
     card = build_scorecard(results, args.mode, describe_build(bin_dir))
     text = json.dumps(card, indent=2)
     print(text)
     if args.output:
         Path(args.output).write_text(text + "\n")
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as handle:
+            handle.write(markdown_summary(card))
     summary = card["summary"]
     log(f"{summary['passed']}/{summary['total']} scenarios passed ({args.mode} mode)")
     return exit_code(card, args.mode)
