@@ -1,3 +1,5 @@
+import * as os from "node:os"
+import * as path from "node:path"
 import { describe, it, expect, beforeEach, afterEach } from "vitest"
 
 import { emitNervesEvent } from "../../nerves/runtime"
@@ -87,5 +89,18 @@ describe("per-test event capture", () => {
     expect(events.length).toBeGreaterThanOrEqual(2)
     expect(events.some((e) => e.event === "multi_a")).toBe(true)
     expect(events.some((e) => e.event === "multi_b")).toBe(true)
+  })
+
+  it("watches the per-file isolated temp HOME for AgentBundles leaks instead of the real shared home", () => {
+    const scope = globalThis as Record<PropertyKey, unknown>
+    const watchedRoot = scope[Symbol.for("ouroboros.prod-path-leak-guard-root")]
+    const runnerTmpdir = scope[Symbol.for("ouroboros.test-runner-tmpdir")]
+    const isolatedRoot = process.env.OURO_TEST_ISOLATED_ROOT
+    expect(isolatedRoot).toBeTruthy()
+    expect(runnerTmpdir).toBeTruthy()
+    expect(runnerTmpdir).not.toBe(isolatedRoot)
+    const expectedHome = path.join(isolatedRoot!, "home")
+    expect(os.homedir()).toBe(expectedHome)
+    expect(watchedRoot).toBe(path.join(expectedHome, "AgentBundles"))
   })
 })

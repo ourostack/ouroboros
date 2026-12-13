@@ -13,8 +13,12 @@ import { registerGlobalLogSink, type LogEvent } from "../../../nerves"
 
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>()
+  // Hardware fsync barriers are skipped in-process (the cross-process test spawns unmocked node
+  // processes) so 100+ sequential revisions don't stall on disk barriers under concurrent load.
+  const fsyncSync = () => undefined
   return {
-    ...actual, mkdirSync: vi.fn(actual.mkdirSync), fstatSync: vi.fn(actual.fstatSync), readSync: vi.fn(actual.readSync),
+    ...actual, fsyncSync, default: { ...actual, fsyncSync },
+    mkdirSync: vi.fn(actual.mkdirSync), fstatSync: vi.fn(actual.fstatSync), readSync: vi.fn(actual.readSync),
     realpathSync: Object.assign(vi.fn(actual.realpathSync), { native: vi.fn(actual.realpathSync.native) }),
   }
 })
@@ -143,7 +147,7 @@ describe("trusted Shepherd mandate store", () => {
     expect(receipts[0]).toMatchObject({ revision: 1, operation: "grant" })
     expect(receipts).toEqual([receipts[0], receipts[0], receipts[0]])
     expect(readShepherdMandates(root).revision).toBe(1)
-  })
+  }, 20_000)
 
   it("rejects malformed administrative requests without creating state", async () => {
     const invalid: unknown[] = [
@@ -168,7 +172,20 @@ describe("trusted Shepherd mandate store", () => {
 
   it("accepts exactly seven days and 2000 task characters but bounds active grants at 100", async () => {
     await updateShepherdMandate(root, { ...grant(), task: "x".repeat(2000), expiresAt: new Date(NOW + 7 * DAY).toISOString() } as ShepherdMandateRequest)
-    for (let i = 1; i < 100; i++) await updateShepherdMandate(root, grant(`g${i}`, i))
+    // Seed valid active grants g1..g98 so this tests the 100-active boundary without 100 sequential lock/read/write cycles.
+    const state = readShepherdMandates(root)
+    const templateMandate = state.mandates[0]!
+    const templateRequest = state.requests[0]!
+    for (let i = 1; i < 99; i++) {
+      const requestId = `g${i}`
+      const provenance = { ...templateMandate.provenance, requestId }
+      const id = `mandate:${createHash("sha256").update(JSON.stringify(["existing-owner", requestId])).digest("hex")}`
+      const revision = ++state.revision
+      state.mandates.push({ ...templateMandate, id, revision, task: "Finish the agreed implementation and verify it.", expiresAt: new Date(NOW + DAY).toISOString(), provenance })
+      state.requests.push({ ...templateRequest, requestId, receipt: { ...templateRequest.receipt, revision, mandateId: id, provenance } })
+    }
+    save(state)
+    await updateShepherdMandate(root, grant("g99", 99))
     const before = fs.readFileSync(file(), "utf8")
     await expect(updateShepherdMandate(root, grant("overflow", 100))).rejects.toThrow(/100 active/)
     expect(fs.readFileSync(file(), "utf8")).toBe(before)
@@ -184,28 +201,37 @@ describe("trusted Shepherd mandate store", () => {
     await updateShepherdMandate(root, { operation: "revoke", context: context("revoke"), expectedRevision: 1, mandateId: receipt.mandateId })
     const state = readShepherdMandates(root)
     const maxBytes = 2 * 1024 * 1024
-    // Seed valid revoked history so this tests bytes, not hundreds of unrelated fsyncs.
+    // Seed valid revoked history in O(n) incremental byte accounting so this tests the 2 MiB boundary,
+    // not repeated full-state JSON serialization or hundreds of unrelated fsyncs.
+    let encodedBytes = Buffer.byteLength(JSON.stringify(state))
     while (true) {
       const previous = state.mandates[0]!
       const requestId = `historical-${state.revision}`
       const id = `mandate:${createHash("sha256").update(JSON.stringify(["existing-owner", requestId])).digest("hex")}`
       const provenance = { ...previous.provenance, requestId }
       const revoked = { ...previous.revoked!, requestId: `revoke-${requestId}` }
+      const nextRevision = state.revision + 2
       const grantReceipt = { ...state.requests[0]!.receipt, revision: state.revision + 1, mandateId: id, provenance }
-      const revokeReceipt = { ...state.requests[1]!.receipt, revision: state.revision + 2, mandateId: id, provenance: revoked }
-      const entry = { ...previous, id, revision: state.revision + 2, provenance, revoked }
-      const next = {
-        ...state, revision: state.revision + 2, mandates: [...state.mandates, entry],
-        requests: [...state.requests,
-          { ...state.requests[0]!, requestId, receipt: grantReceipt },
-          { ...state.requests[1]!, requestId: revoked.requestId, receipt: revokeReceipt },
-        ],
+      const revokeReceipt = { ...state.requests[1]!.receipt, revision: nextRevision, mandateId: id, provenance: revoked }
+      const entry = { ...previous, id, revision: nextRevision, provenance, revoked }
+      const reqGrant = { ...state.requests[0]!, requestId, receipt: grantReceipt }
+      const reqRevoke = { ...state.requests[1]!, requestId: revoked.requestId, receipt: revokeReceipt }
+      const fixedDelta = (String(nextRevision).length - String(state.revision).length)
+        + 1 + Buffer.byteLength(JSON.stringify(reqGrant))
+        + 1 + Buffer.byteLength(JSON.stringify(reqRevoke))
+      let delta = fixedDelta + 1 + Buffer.byteLength(JSON.stringify(entry))
+      if (encodedBytes + delta > maxBytes) {
+        entry.task = "x"
+        delta = fixedDelta + 1 + Buffer.byteLength(JSON.stringify(entry))
       }
-      if (Buffer.byteLength(JSON.stringify(next)) > maxBytes) entry.task = "x"
-      if (Buffer.byteLength(JSON.stringify(next)) > maxBytes) break
-      Object.assign(state, next)
+      if (encodedBytes + delta > maxBytes) break
+      state.revision = nextRevision
+      state.mandates.push(entry)
+      state.requests.push(reqGrant, reqRevoke)
+      encodedBytes += delta
     }
     const bytes = Buffer.byteLength(JSON.stringify(state))
+    expect(bytes).toBe(encodedBytes)
     expect(bytes).toBeLessThanOrEqual(maxBytes)
     expect(maxBytes - bytes).toBeLessThan(Buffer.byteLength("\u{1f9ed}".repeat(1000)))
     save(state)

@@ -10,9 +10,11 @@ import { LIFECYCLE_PAIRED_STARTS } from "../../nerves/coverage/audit-rules"
 import { __getLiveTmpBundleHandles } from "../test-helpers/tmpdir-bundle"
 
 const REPO_SLUG = "ouroboros-agent-harness"
-// The coverage runner publishes its run directory under the real temp root; tests then
-// get a private TMPDIR per file (isolated-tmpdir.ts), so capture the real one first.
-const RUNNER_TMPDIR = tmpdir()
+const RUNNER_TMPDIR_KEY = Symbol.for("ouroboros.test-runner-tmpdir")
+const LEAK_GUARD_ROOT_KEY = Symbol.for("ouroboros.prod-path-leak-guard-root")
+// The coverage runner publishes its run directory under the real temp root; isolated-tmpdir.ts
+// runs first to isolate TMPDIR/HOME and stashes the runner temp root on globalThis.
+const RUNNER_TMPDIR = ((globalThis as Record<PropertyKey, unknown>)[RUNNER_TMPDIR_KEY] as string | undefined) ?? tmpdir()
 
 function coverageRunOwner(cwd: string = process.cwd()): string {
   const hash = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 12)
@@ -196,7 +198,12 @@ afterEach((ctx) => {
 // agent bundle, the guard fails the test run. That is intentional: failing
 // is noisy and reversible; deleting an operator bundle is not.
 
+// Watch the active test HOME's AgentBundles directory (set to a per-file isolated
+// temp HOME by isolated-tmpdir.ts before this setup file runs). That way concurrent
+// sessions or processes writing to the shared real ~/AgentBundles cannot trip this
+// guard, while any test or production fallback writing via os.homedir() still trips it.
 const AGENT_BUNDLES_ROOT = join(homedir(), "AgentBundles")
+scope[LEAK_GUARD_ROOT_KEY] = AGENT_BUNDLES_ROOT
 
 function snapshotBundleRoot(): Set<string> {
   try {
@@ -225,7 +232,7 @@ afterAll(() => {
   if (leaked.length > 0) {
     const message =
       `[prod-path-leak-guard] test run leaked ${leaked.length} new entries under ` +
-      `~/AgentBundles/: ${leaked.join(", ")}. Preserved on disk for inspection. ` +
+      `${AGENT_BUNDLES_ROOT}: ${leaked.join(", ")}. Preserved on disk for inspection. ` +
       `Find the production code path that routed a write to ~/AgentBundles without ` +
       `a bundlesRoot override or a mocked fs — it's almost always a silent ` +
       `agentName fallback to "default" or an un-mocked singleton (see PR #372 for ` +
