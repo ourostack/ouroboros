@@ -55,7 +55,7 @@ impl PeerTools {
 
     /// The tools active clients currently advertise on `session` (primary when `None`).
     pub fn advertised(&self, session: Option<&str>) -> Result<Vec<AdvertisedTool>, PeerToolError> {
-        let st = lock(&self.hub.state);
+        let st = self.hub.lock();
         let s = st.find_session(session)?;
         Ok(s.active_clients
             .iter()
@@ -72,15 +72,14 @@ impl PeerTools {
     /// Invokes a client tool and returns the client's typed result. Fails with
     /// `unsupported_by_peer` when no active client advertises the tool.
     pub fn call(&self, call: PeerToolCall) -> Result<ToolCallResult, PeerToolError> {
-        let (chat, call_id, rx) = lock(&self.hub.state).start_tool_call(
-            call.session.as_deref(),
-            &call.tool,
-            &call.input,
-        )?;
+        let (chat, call_id, rx) =
+            self.hub
+                .lock()
+                .start_tool_call(call.session.as_deref(), &call.tool, &call.input)?;
         match rx.recv_timeout(call.timeout) {
             Ok(result) => result,
             Err(_) => {
-                let mut st = lock(&self.hub.state);
+                let mut st = self.hub.lock();
                 // The result may have landed between the timeout and taking the lock.
                 if let Ok(result) = rx.try_recv() {
                     return result;

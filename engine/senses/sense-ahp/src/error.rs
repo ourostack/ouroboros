@@ -80,6 +80,9 @@ pub enum ServerError {
     TlsUnsupported,
     #[error("could not listen: {0}")]
     Io(#[from] std::io::Error),
+    /// The state file could not be read, parsed or written; the message names the file.
+    #[error("{0}")]
+    State(String),
 }
 
 /// Why an outbound call to a peer's client tool did not produce a result.

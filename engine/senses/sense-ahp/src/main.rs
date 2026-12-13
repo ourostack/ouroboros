@@ -16,10 +16,12 @@ struct Args {
     working_dirs: Vec<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    state_file: Option<PathBuf>,
 }
 
 const USAGE: &str = "usage: sense-ahp (--sense-socket <path> | --stdio) --token-file <path> \
-[--listen 127.0.0.1:<port>] [--working-dir <path>]... [--tls-cert <pem> --tls-key <pem>]";
+[--listen 127.0.0.1:<port>] [--working-dir <path>]... [--tls-cert <pem> --tls-key <pem>] \
+[--state-file <path>]\n  --state-file keeps sessions and chats across restarts";
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
@@ -30,6 +32,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         working_dirs: Vec::new(),
         tls_cert: None,
         tls_key: None,
+        state_file: None,
     };
     let mut have_token = false;
     let mut it = args;
@@ -50,6 +53,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--working-dir" => a.working_dirs.push(value("--working-dir")?),
             "--tls-cert" => a.tls_cert = Some(value("--tls-cert")?.into()),
             "--tls-key" => a.tls_key = Some(value("--tls-key")?.into()),
+            "--state-file" => a.state_file = Some(value("--state-file")?.into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -96,6 +100,7 @@ fn run() -> Result<(), String> {
             .map(|(cert, key)| TlsConfig { cert, key }),
     };
     cfg.hub.working_directories = a.working_dirs.clone();
+    cfg.hub.state_file = a.state_file.clone();
     let sense =
         AhpSense::start(cfg, connector(&a)?, Arc::new(NullSink)).map_err(|e| e.to_string())?;
     eprintln!("sense-ahp listening on ws://{}", sense.local_addr());
@@ -139,11 +144,16 @@ mod tests {
             "/a",
             "--working-dir",
             "/b",
+            "--state-file",
+            "/state/ahp.json",
         ]))
         .unwrap();
         assert!(a.stdio && a.socket.is_none());
         assert_eq!(a.listen.port(), 9);
         assert_eq!(a.working_dirs, ["/a", "/b"]);
+        assert_eq!(a.state_file, Some(PathBuf::from("/state/ahp.json")));
+        let a = parse(args(&["--stdio", "--token-file", "t"])).unwrap();
+        assert!(a.state_file.is_none(), "without the flag nothing is saved");
     }
 
     #[test]
@@ -156,6 +166,7 @@ mod tests {
             &["--stdio", "--token-file", "t", "--bogus"],
             &["--stdio", "--token-file"],
             &["--stdio", "--token-file", "t", "--listen", "nope"],
+            &["--stdio", "--token-file", "t", "--state-file"],
         ] {
             assert!(parse(args(bad)).is_err(), "{bad:?}");
         }
