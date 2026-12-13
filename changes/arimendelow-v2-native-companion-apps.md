@@ -1,0 +1,5 @@
+- The Mac and Windows companions find the Ouro running on this machine by themselves. They read the address and access token Ouro writes to its bundle's `state/daemon.json` when it starts, so there's no token to paste, and they reconnect after Ouro restarts. With several agents running you choose one; with none, they show the command that starts each.
+- The companions show the model and reasoning effort Ouro's replies use, read from the agent's `agent.json`, and say when that file changed after Ouro started.
+- Each sense has a health badge, including a voice sense that still needs setup. The iMessage sense also shows the webhooks it rejected and what to do about them.
+- Approvals are cards with one-press Approve and Deny, bound to the digest you saw. While Ouro works on a reply, Stop waiting stops the companion waiting; Ouro's API can't cancel a turn yet.
+- The companions no longer call routes Ouro doesn't have (`/v1/bundle`, `/v1/search`), show no number Ouro didn't report, and have keyboard shortcuts and screen reader names throughout.

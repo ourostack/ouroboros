@@ -20,7 +20,10 @@ public static class OuroActionGuard
 
     public static void EnsureDigest(OuroApproval approval, string reviewedDigest)
     {
-        if (!StringComparer.Ordinal.Equals(approval.Digest, reviewedDigest))
-            throw new InvalidOperationException("The checkpoint changed after review. Refresh approvals and review the new digest before deciding.");
+        if (!StringComparer.Ordinal.Equals(approval.Digest, reviewedDigest)) throw StaleDigest();
     }
+
+    /// <summary>The checkpoint the person reviewed is gone or changed, so their decision can't apply to it.</summary>
+    public static InvalidOperationException StaleDigest() =>
+        new("This checkpoint changed after you reviewed it. Review the new version before deciding.");
 }

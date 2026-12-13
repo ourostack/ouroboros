@@ -4,194 +4,346 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ouro="using:Ouro.UI.Windows">
     <Grid x:Name="RootGrid">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="240" />
-            <ColumnDefinition Width="*" />
-        </Grid.ColumnDefinitions>
-        <ouro:OuroSidebar x:Name="Navigation" Grid.Column="0" Label="Main navigation" />
-        <ScrollViewer x:Name="MainScroller" Grid.Column="1" VerticalScrollBarVisibility="Auto">
-            <StackPanel Padding="24" Spacing="16">
+
+        <!-- Looking for Ouro on this PC, and choosing which agent to connect to -->
+        <ScrollViewer x:Name="ConnectView" VerticalScrollBarVisibility="Auto">
+            <StackPanel Padding="32" Spacing="18" MaxWidth="720" HorizontalAlignment="Left">
+                <TextBlock x:Name="ConnectTitle" Text="Ouro" Style="{StaticResource TitleTextBlockStyle}" />
+                <ouro:OuroCard x:Name="ConnectErrorCard" Title="Couldn't connect" Visibility="Collapsed">
+                    <TextBlock x:Name="ConnectErrorText" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Assertive" />
+                </ouro:OuroCard>
+                <StackPanel x:Name="LookingPanel" Orientation="Horizontal" Spacing="10">
+                    <ProgressRing IsActive="True" Width="16" Height="16" />
+                    <TextBlock x:Name="LookingText" Text="Looking for Ouro on this PC" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+                <StackPanel x:Name="NotRunningPanel" Spacing="12" Visibility="Collapsed">
+                    <TextBlock Text="Ouro isn't running" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock x:Name="NotRunningText" TextWrapping="Wrap" Opacity="0.75" />
+                    <StackPanel x:Name="StartCommands" Spacing="8" />
+                </StackPanel>
+                <StackPanel x:Name="ChooserPanel" Spacing="10" Visibility="Collapsed">
+                    <TextBlock x:Name="RunningAgentsText" TextWrapping="Wrap" Opacity="0.75" />
+                    <ouro:OuroItemGroup x:Name="RunningAgentsGroup" Label="Running agents" Variant="Outline" />
+                </StackPanel>
                 <Grid ColumnSpacing="12">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <TextBlock x:Name="HeaderTitle" Text="Ouro companion" Style="{StaticResource TitleTextBlockStyle}" />
-                        <ouro:OuroBadge x:Name="DaemonStatus" Text="Not connected" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="StreamStatusBadge" Text="Offline" Tone="Secondary" Variant="Outline" />
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <TextBlock x:Name="LastRefreshedText" VerticalAlignment="Center" Opacity="0.7" />
-                        <ouro:OuroButton x:Name="RefreshButton" Label="Refresh" Tone="Secondary" Variant="Outline" Size="Small" />
-                    </StackPanel>
+                    <ouro:OuroButton x:Name="OpenBundleButton" Label="Open a bundle…" Tone="Secondary" Variant="Outline" Size="Small" ToolTipService.ToolTip="Connect to an agent whose bundle isn't in your AgentBundles folder" />
+                    <TextBlock x:Name="ConnectFooterText" Grid.Column="1" Text="Looking again every few seconds." HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="12" Opacity="0.7" />
                 </Grid>
-
-                <TextBlock x:Name="ErrorText" Visibility="Collapsed" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive" />
-
-                <StackPanel x:Name="CredentialPanel" Spacing="8">
-                    <ouro:OuroCard Title="Connect to Ouro" Description="Enter the local daemon bearer token. It is stored in Windows Credential Locker.">
-                        <StackPanel Spacing="12">
-                            <ouro:OuroField x:Name="TokenField" Label="Daemon bearer token" Description="The local Control API token.">
-                                <PasswordBox x:Name="TokenInput" />
-                            </ouro:OuroField>
-                            <ouro:OuroButton x:Name="ConnectButton" Label="Connect" Tone="Primary" Variant="Solid" AutomationProperties.Name="Connect to the local Ouro daemon" />
-                        </StackPanel>
-                    </ouro:OuroCard>
-                </StackPanel>
-
-                <!-- Overview: Runtime & Extensions Inspector -->
-                <StackPanel x:Name="OverviewSection" Spacing="16" Visibility="Visible">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <ouro:OuroBadge x:Name="EngineVersionBadge" Text="Engine —" Tone="Primary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="McpSummaryBadge" Text="MCP: 0/0" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="SkillsSummaryBadge" Text="Skills: 0" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="PendingApprovalsBadge" Text="Approvals: 0" Tone="Secondary" Variant="Soft" />
-                    </StackPanel>
-
-                    <ouro:OuroCard x:Name="RuntimeCard" Title="Runtime &amp; lanes" Description="Engine health and configured model lanes.">
-                        <StackPanel Spacing="12">
-                            <TextBlock x:Name="StatusSummaryText" Text="Status updates come from the local Ouro daemon." TextWrapping="Wrap" />
-                            <ouro:OuroDescriptionList x:Name="RuntimeFactsList" />
-                            <TextBlock x:Name="LanesAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                        </StackPanel>
-                    </ouro:OuroCard>
-
-                    <ouro:OuroCard x:Name="McpCard" Title="MCP servers" Description="Configured external tool servers and live connection diagnostics.">
-                        <StackPanel Spacing="12">
-                            <ouro:OuroTable x:Name="McpServersTable" Caption="MCP servers" Columns="Server, Transport, Status, Tools" Rows="" Empty="No MCP servers configured." Dense="True" />
-                            <ouro:OuroItemGroup x:Name="McpDiagnosticsGroup" Label="MCP diagnostics" Empty="" Variant="Outline" Visibility="Collapsed" />
-                        </StackPanel>
-                    </ouro:OuroCard>
-
-                    <ouro:OuroCard x:Name="ExtensionsCard" Title="Skills &amp; plugins" Description="Installed bundle skills and extensions.">
-                        <StackPanel Spacing="12">
-                            <TextBlock x:Name="SkillsAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                            <ouro:OuroItemGroup x:Name="SkillsGroup" Label="Skills" Empty="No skills installed." Variant="Divided" />
-                            <ouro:OuroItemGroup x:Name="PluginsGroup" Label="Plugins" Empty="No plugins installed." Variant="Divided" Visibility="Collapsed" />
-                        </StackPanel>
-                    </ouro:OuroCard>
-                </StackPanel>
-
-                <!-- Conversations -->
-                <StackPanel x:Name="ConversationSection" Spacing="12" Visibility="Collapsed">
-                    <TextBlock Text="Conversations" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <ouro:OuroTabs x:Name="ConversationTabs" Label="Conversation filter" />
-                    <ouro:OuroTextField x:Name="ConversationFilter" Label="Filter conversations" Placeholder="Filter by title" Type="Search" IsClearable="True" />
-                    <ouro:OuroConversationList x:Name="ConversationList" Label="Conversations" Empty="No conversations yet" />
-                    <ouro:OuroCard x:Name="ThreadCard" Title="Conversation" Description="Select a conversation to read and send messages.">
-                        <Grid RowSpacing="8">
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <Grid Grid.Row="0" Height="340">
-                                <ScrollViewer x:Name="MessageScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
-                                    <StackPanel x:Name="MessageStack" Spacing="10" Padding="4" />
-                                </ScrollViewer>
-                                <ouro:OuroButton x:Name="JumpToLatestButton" Label="Jump to latest" Tone="Primary" Variant="Solid" Size="Small" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="8" Visibility="Collapsed" />
-                            </Grid>
-                            <ouro:OuroComposer x:Name="Composer" Grid.Row="1" Label="Message" Placeholder="Write a message" />
-                        </Grid>
-                    </ouro:OuroCard>
-                </StackPanel>
-
-                <!-- Continuity: Obligations, Habits, Scheduled Tasks, Episodes & Cares -->
-                <StackPanel x:Name="ContinuitySection" Spacing="12" Visibility="Collapsed">
-                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <TextBlock Text="Personal continuity" Style="{StaticResource SubtitleTextBlockStyle}" />
-                        <ProgressRing x:Name="ContinuityLoadingRing" IsActive="False" Visibility="Collapsed" Width="18" Height="18" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <ouro:OuroBadge x:Name="ObligationsCountBadge" Text="Obligations: 0" Tone="Primary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="HabitsCountBadge" Text="Habits: 0" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="ScheduledCountBadge" Text="Scheduled: 0" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="EpisodesCountBadge" Text="Episodes: 0" Tone="Secondary" Variant="Soft" />
-                        <ouro:OuroBadge x:Name="CaresCountBadge" Text="Cares: 0" Tone="Secondary" Variant="Soft" />
-                    </StackPanel>
-                    <ouro:OuroTabs x:Name="ContinuityTabs" Label="Continuity sections" />
-
-                    <StackPanel x:Name="ObligationsTabPanel" Spacing="8" Visibility="Visible">
-                        <ouro:OuroTable x:Name="ObligationsTable" Caption="Tracked obligations" Columns="Obligation, Lane, Status, Due" Rows="" Empty="No open obligations." />
-                    </StackPanel>
-
-                    <StackPanel x:Name="HabitsTabPanel" Spacing="12" Visibility="Collapsed">
-                        <ouro:OuroCard Title="Habits" Description="Recurring personal routines tracked by Ouro.">
-                            <StackPanel Spacing="8">
-                                <TextBlock x:Name="HabitsAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                                <ouro:OuroItemGroup x:Name="HabitsGroup" Label="Habits" Empty="No habits configured." Variant="Divided" />
-                            </StackPanel>
-                        </ouro:OuroCard>
-                        <ouro:OuroCard Title="Scheduled tasks" Description="Upcoming timed tasks and reminders.">
-                            <StackPanel Spacing="8">
-                                <TextBlock x:Name="ScheduledAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                                <ouro:OuroItemGroup x:Name="ScheduledTasksGroup" Label="Scheduled tasks" Empty="No scheduled tasks." Variant="Divided" />
-                            </StackPanel>
-                        </ouro:OuroCard>
-                    </StackPanel>
-
-                    <StackPanel x:Name="CaresEpisodesTabPanel" Spacing="12" Visibility="Collapsed">
-                        <ouro:OuroCard Title="Cares" Description="People, projects, and active priorities.">
-                            <StackPanel Spacing="8">
-                                <TextBlock x:Name="CaresAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                                <ouro:OuroItemGroup x:Name="CaresGroup" Label="Cares" Empty="No cares recorded." Variant="Divided" />
-                            </StackPanel>
-                        </ouro:OuroCard>
-                        <ouro:OuroCard Title="Episodes" Description="Recent lived moments and milestones.">
-                            <StackPanel Spacing="8">
-                                <TextBlock x:Name="EpisodesAvailabilityNote" Visibility="Collapsed" TextWrapping="Wrap" Opacity="0.75" />
-                                <ouro:OuroItemGroup x:Name="EpisodesGroup" Label="Episodes" Empty="No episodes recorded." Variant="Divided" />
-                            </StackPanel>
-                        </ouro:OuroCard>
-                    </StackPanel>
-                </StackPanel>
-
-                <!-- Search: Memory & Diary Search -->
-                <StackPanel x:Name="SearchSection" Spacing="12" Visibility="Collapsed">
-                    <TextBlock Text="Memory &amp; diary search" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <ouro:OuroTextField x:Name="MemorySearchInput" Label="Search memory" Placeholder="Search diary, notes, obligations, and episodes..." Description="Results update automatically as you type." Type="Search" IsClearable="True" />
-                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <ProgressRing x:Name="SearchLoadingRing" IsActive="False" Visibility="Collapsed" Width="18" Height="18" />
-                        <TextBlock x:Name="SearchSummaryText" Text="Enter a query to search Ouro's diary, notes, obligations, and episodes." Opacity="0.75" TextWrapping="Wrap" />
-                    </StackPanel>
-                    <TextBlock x:Name="SearchErrorText" Visibility="Collapsed" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive" />
-                    <StackPanel x:Name="SearchResultsList" Spacing="8" />
-                </StackPanel>
-
-                <!-- Senses -->
-                <StackPanel x:Name="SensesSection" Spacing="12" Visibility="Collapsed">
-                    <TextBlock Text="Senses" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="Pause or resume local integrations without calling a model." TextWrapping="Wrap" Opacity="0.75" />
-                    <StackPanel x:Name="SenseControls" Spacing="10" />
-                </StackPanel>
-
-                <!-- Approvals -->
-                <StackPanel x:Name="ApprovalsSection" Spacing="12" Visibility="Collapsed">
-                    <TextBlock Text="Approvals" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="Select a checkpoint card and verify its digest before approving (Ctrl+Enter) or denying (Ctrl+Backspace)." TextWrapping="Wrap" Opacity="0.75" />
-                    <StackPanel x:Name="ApprovalControls" Spacing="12" />
-                </StackPanel>
-
-                <!-- Bundle migration -->
-                <StackPanel x:Name="BundleSection" Spacing="12" Visibility="Collapsed">
-                    <ouro:OuroCard Title="Bundle migration" Description="Choose where this agent bundle will move. Migration is always started by you.">
-                        <StackPanel Spacing="12">
-                            <ouro:OuroField x:Name="DestinationField" Label="Migration destination" Description="Where this agent bundle will be moved.">
-                                <TextBox x:Name="MigrationDestination" />
-                            </ouro:OuroField>
-                            <ouro:OuroButton x:Name="MigrateButton" Label="Migrate bundle" Tone="Destructive" Variant="Solid" />
-                        </StackPanel>
-                    </ouro:OuroCard>
-                </StackPanel>
-
-                <!-- Composed view -->
-                <StackPanel x:Name="ComposedSection" Spacing="12" Visibility="Collapsed">
-                    <TextBlock Text="Composed view" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <ouro:OuroTabs x:Name="ComposedViewTabs" Label="Daemon composed view" />
-                    <ouro:OuroButton x:Name="LoadComposedButton" Label="Load composed view" Tone="Primary" Variant="Outline" />
-                    <ouro:OuroComposedSurface x:Name="ComposedSurface" />
-                </StackPanel>
             </StackPanel>
         </ScrollViewer>
+
+        <!-- Connected to one agent's Ouro -->
+        <Grid x:Name="CompanionView" Visibility="Collapsed">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <ouro:OuroSidebar x:Name="Navigation" Label="Main navigation" />
+            <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <ouro:OuroCard x:Name="Banner" Margin="24,24,24,0" Density="Small" Visibility="Collapsed">
+                    <TextBlock x:Name="BannerText" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Assertive" />
+                </ouro:OuroCard>
+                <Grid Grid.Row="1">
+
+                    <!-- Overview -->
+                    <ScrollViewer x:Name="OverviewSection" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Padding="24" Spacing="16">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4">
+                                    <TextBlock x:Name="OverviewTitle" Text="Ouro" Style="{StaticResource TitleTextBlockStyle}" />
+                                    <TextBlock x:Name="OverviewDescription" Text="Connecting to Ouro…" TextWrapping="Wrap" Opacity="0.75" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                                    <TextBlock x:Name="LastRefreshedText" VerticalAlignment="Center" FontSize="12" Opacity="0.7" />
+                                    <ouro:OuroButton x:Name="RefreshButton" Label="Refresh" Tone="Secondary" Variant="Outline" Size="Small" ToolTipService.ToolTip="Refresh (F5)" />
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel x:Name="OverviewLoading" Orientation="Horizontal" Spacing="10">
+                                <ProgressRing IsActive="True" Width="16" Height="16" />
+                                <TextBlock Text="Loading Ouro's status" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel x:Name="OverviewBody" Spacing="16" Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <ouro:OuroBadge x:Name="RuntimeStateBadge" Text="Unknown" Tone="Secondary" Variant="Soft" />
+                                    <ouro:OuroBadge x:Name="ModelBadge" Text="" Tone="Primary" Variant="Soft" Visibility="Collapsed" />
+                                    <ouro:OuroButton x:Name="ReviewApprovalsButton" Label="Review approvals" Tone="Warning" Variant="Soft" Size="Small" Visibility="Collapsed" />
+                                    <ouro:OuroButton x:Name="SensesAttentionButton" Label="Senses need attention" Tone="Warning" Variant="Soft" Size="Small" Visibility="Collapsed" />
+                                </StackPanel>
+                                <ouro:OuroCard x:Name="FindingsCard" Description="From Ouro's doctor check of this agent's bundle." Visibility="Collapsed">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="FindingsFallbackText" TextWrapping="Wrap" IsTextSelectionEnabled="True" Opacity="0.75" />
+                                        <ouro:OuroItemGroup x:Name="FindingsGroup" Label="Doctor findings" Variant="Divided" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                                <ouro:OuroCard Title="Model &amp; effort" Description="Ouro answers people on its outward lane and thinks on its inner lane.">
+                                    <StackPanel Spacing="10">
+                                        <ouro:OuroDescriptionList x:Name="LanesList" />
+                                        <TextBlock x:Name="LaneSourceText" TextWrapping="Wrap" FontSize="12" Opacity="0.7" />
+                                        <ouro:OuroCard x:Name="LanesChangedCard" Title="agent.json changed after Ouro started" Variant="Outline" Density="Small" Visibility="Collapsed">
+                                            <TextBlock x:Name="LanesChangedText" TextWrapping="Wrap" />
+                                        </ouro:OuroCard>
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                                <ouro:OuroCard Title="Runtime" Description="What's running and what's loaded.">
+                                    <ouro:OuroDescriptionList x:Name="RuntimeFactsList" />
+                                </ouro:OuroCard>
+                                <ouro:OuroCard Title="MCP servers" Description="Tool servers this agent's bundle configures.">
+                                    <StackPanel Spacing="12">
+                                        <ouro:OuroTable x:Name="McpServersTable" Caption="MCP servers" Columns="Server, Transport, Status, Tools" Rows="" Dense="True" />
+                                        <ouro:OuroCard x:Name="McpDiagnosticsCard" Title="MCP diagnostics" Variant="Outline" Density="Small" Visibility="Collapsed">
+                                            <TextBlock x:Name="McpDiagnosticsText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        </ouro:OuroCard>
+                                        <TextBlock x:Name="McpEmptyText" Text="This agent's bundle doesn't configure any tool servers." TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Conversations -->
+                    <Grid x:Name="ConversationSection" Padding="24" RowSpacing="14" Visibility="Collapsed">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Spacing="4">
+                            <TextBlock x:Name="ConversationsTitle" Text="Conversations" Style="{StaticResource TitleTextBlockStyle}" />
+                            <TextBlock x:Name="ConversationsDescription" Text="Read Ouro's conversations and reply." TextWrapping="Wrap" Opacity="0.75" />
+                        </StackPanel>
+                        <StackPanel x:Name="ConversationsLoading" Grid.Row="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Top">
+                            <ProgressRing IsActive="True" Width="16" Height="16" />
+                            <TextBlock Text="Loading conversations" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel x:Name="ConversationsEmpty" Grid.Row="1" Spacing="8" VerticalAlignment="Top" Visibility="Collapsed">
+                            <TextBlock Text="No conversations yet" Style="{StaticResource SubtitleTextBlockStyle}" />
+                            <TextBlock Text="Conversations Ouro has had appear here. Start one to talk to Ouro from this PC." TextWrapping="Wrap" Opacity="0.75" />
+                            <ouro:OuroButton x:Name="StartConversationButton" Label="Start a conversation" Tone="Primary" Variant="Solid" Size="Small" HorizontalAlignment="Left" />
+                        </StackPanel>
+                        <Grid x:Name="ConversationsBody" Grid.Row="1" ColumnSpacing="16" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="300" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid RowSpacing="8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+                                <ouro:OuroTabs x:Name="ConversationTabs" Label="Conversation filter" />
+                                <ouro:OuroTextField x:Name="ConversationFilter" Grid.Row="1" Label="Filter conversations" HideLabel="True" Placeholder="Filter by conversation" Type="Search" IsClearable="True" />
+                                <ouro:OuroConversationList x:Name="ConversationList" Grid.Row="2" Label="Conversations" />
+                            </Grid>
+                            <Grid Grid.Column="1" RowSpacing="8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBlock x:Name="ThreadTitle" Text="Choose a conversation" Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                                <Grid Grid.Row="1">
+                                    <ScrollViewer x:Name="MessageScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+                                        <StackPanel Spacing="10" Padding="4">
+                                            <StackPanel x:Name="MessageStack" Spacing="10" />
+                                            <StackPanel x:Name="ThreadApprovals" Spacing="10" />
+                                        </StackPanel>
+                                    </ScrollViewer>
+                                    <TextBlock x:Name="ThreadEmptyText" Text="No messages yet. Write to Ouro below." HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Opacity="0.7" Visibility="Collapsed" />
+                                    <ouro:OuroButton x:Name="JumpToLatestButton" Label="Jump to latest" Tone="Primary" Variant="Solid" Size="Small" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="8" Visibility="Collapsed" />
+                                </Grid>
+                                <StackPanel x:Name="ReplyingRow" Grid.Row="2" Orientation="Horizontal" Spacing="10" Visibility="Collapsed">
+                                    <ProgressRing IsActive="True" Width="16" Height="16" />
+                                    <TextBlock x:Name="ReplyingText" Text="Ouro is replying…" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                                    <ouro:OuroButton x:Name="StopWaitingButton" Label="Stop waiting" Tone="Secondary" Variant="Outline" Size="Small" ToolTipService.ToolTip="Stop waiting (Esc)" Visibility="Collapsed" />
+                                </StackPanel>
+                                <ouro:OuroComposer x:Name="Composer" Grid.Row="3" Label="Message Ouro" Placeholder="Message Ouro" />
+                            </Grid>
+                        </Grid>
+                    </Grid>
+
+                    <!-- Approvals -->
+                    <ScrollViewer x:Name="ApprovalsSection" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                        <StackPanel Padding="24" Spacing="16">
+                            <StackPanel Spacing="4">
+                                <TextBlock x:Name="ApprovalsTitle" Text="Approvals" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock Text="Ouro asks before steps that need your go-ahead, such as tools that change things. Approve or Deny decides at once; Ctrl+Enter and Ctrl+Backspace decide the selected card." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <StackPanel x:Name="ApprovalsLoading" Orientation="Horizontal" Spacing="10">
+                                <ProgressRing IsActive="True" Width="16" Height="16" />
+                                <TextBlock Text="Loading approvals" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel x:Name="ApprovalsEmpty" Spacing="6" Visibility="Collapsed">
+                                <TextBlock Text="Nothing waiting for you" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock Text="When Ouro needs your go-ahead, the request appears here with exactly what it wants to do." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <StackPanel x:Name="ApprovalCards" Spacing="12" />
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Senses -->
+                    <ScrollViewer x:Name="SensesSection" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                        <StackPanel Padding="24" Spacing="16">
+                            <StackPanel Spacing="4">
+                                <TextBlock x:Name="SensesTitle" Text="Senses" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock Text="How Ouro hears and speaks: each sense's health, and a switch to pause it." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <StackPanel x:Name="SensesLoading" Orientation="Horizontal" Spacing="10">
+                                <ProgressRing IsActive="True" Width="16" Height="16" />
+                                <TextBlock Text="Loading senses" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel x:Name="SensesEmpty" Spacing="6" Visibility="Collapsed">
+                                <TextBlock Text="No senses set up" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock Text="Senses turned on in this agent's agent.json appear here." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <StackPanel x:Name="SenseCards" Spacing="12" />
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Continuity -->
+                    <ScrollViewer x:Name="ContinuitySection" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                        <StackPanel Padding="24" Spacing="16">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4">
+                                    <TextBlock x:Name="ContinuityTitle" Text="Continuity" Style="{StaticResource TitleTextBlockStyle}" />
+                                    <TextBlock Text="What Ouro is keeping track of: obligations, habits, scheduled tasks, cares and recent episodes." TextWrapping="Wrap" Opacity="0.75" />
+                                </StackPanel>
+                                <StackPanel x:Name="ContinuityLoading" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top" Visibility="Collapsed">
+                                    <ProgressRing IsActive="True" Width="16" Height="16" />
+                                    <TextBlock Text="Loading continuity" VerticalAlignment="Center" FontSize="12" Opacity="0.7" />
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <ouro:OuroBadge x:Name="ObligationsCountBadge" Text="Obligations 0" Tone="Primary" Variant="Soft" />
+                                <ouro:OuroBadge x:Name="HabitsCountBadge" Text="Habits 0" Tone="Secondary" Variant="Soft" />
+                                <ouro:OuroBadge x:Name="ScheduledCountBadge" Text="Scheduled 0" Tone="Secondary" Variant="Soft" />
+                                <ouro:OuroBadge x:Name="EpisodesCountBadge" Text="Episodes 0" Tone="Secondary" Variant="Soft" />
+                                <ouro:OuroBadge x:Name="CaresCountBadge" Text="Cares 0" Tone="Secondary" Variant="Soft" />
+                            </StackPanel>
+                            <ouro:OuroTabs x:Name="ContinuityTabs" Label="Continuity sections" />
+                            <StackPanel x:Name="ObligationsTabPanel" Spacing="8">
+                                <StackPanel x:Name="ObligationsEmpty" Spacing="6" Visibility="Collapsed">
+                                    <TextBlock Text="No open obligations" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                    <TextBlock Text="Promises Ouro makes, to people and to itself, appear here." TextWrapping="Wrap" Opacity="0.75" />
+                                </StackPanel>
+                                <ouro:OuroTable x:Name="ObligationsTable" Caption="Tracked obligations" Columns="Obligation, Lane, Status, Due" Rows="" />
+                            </StackPanel>
+                            <StackPanel x:Name="HabitsTabPanel" Spacing="14" Visibility="Collapsed">
+                                <ouro:OuroCard Title="Habits" Description="Routines Ouro keeps.">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="HabitsNote" TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
+                                        <ouro:OuroItemGroup x:Name="HabitsGroup" Label="Habits" Empty="No habits" Variant="Divided" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                                <ouro:OuroCard Title="Scheduled tasks" Description="Timed tasks and reminders.">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="ScheduledNote" TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
+                                        <ouro:OuroItemGroup x:Name="ScheduledTasksGroup" Label="Scheduled tasks" Empty="No scheduled tasks" Variant="Divided" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                            </StackPanel>
+                            <StackPanel x:Name="CaresTabPanel" Spacing="14" Visibility="Collapsed">
+                                <ouro:OuroCard Title="Cares" Description="People, projects and priorities Ouro is minding.">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="CaresNote" TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
+                                        <ouro:OuroItemGroup x:Name="CaresGroup" Label="Cares" Empty="No cares recorded" Variant="Divided" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                                <ouro:OuroCard Title="Episodes" Description="Recent moments Ouro remembers.">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="EpisodesNote" TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
+                                        <ouro:OuroItemGroup x:Name="EpisodesGroup" Label="Episodes" Empty="No episodes recorded" Variant="Divided" />
+                                    </StackPanel>
+                                </ouro:OuroCard>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Search -->
+                    <Grid x:Name="SearchSection" Padding="24" RowSpacing="14" Visibility="Collapsed">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Spacing="4">
+                            <TextBlock x:Name="SearchTitle" Text="Search" Style="{StaticResource TitleTextBlockStyle}" />
+                            <TextBlock Text="Search Ouro's diary, notes, obligations and episodes." TextWrapping="Wrap" Opacity="0.75" />
+                        </StackPanel>
+                        <ouro:OuroTextField x:Name="SearchInput" Grid.Row="1" Label="Search Ouro's memory" Placeholder="Search the diary, notes, obligations, episodes…" Description="Results update as you type." Type="Search" IsClearable="True" />
+                        <StackPanel Grid.Row="2" Spacing="8">
+                            <ouro:OuroCard x:Name="SearchErrorCard" Title="Search didn't work" Density="Small" Visibility="Collapsed">
+                                <TextBlock x:Name="SearchErrorText" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Assertive" />
+                            </ouro:OuroCard>
+                            <StackPanel x:Name="SearchingRow" Orientation="Horizontal" Spacing="10" Visibility="Collapsed">
+                                <ProgressRing IsActive="True" Width="16" Height="16" />
+                                <TextBlock x:Name="SearchingText" VerticalAlignment="Center" Opacity="0.75" />
+                            </StackPanel>
+                            <StackPanel x:Name="SearchEmpty" Spacing="6">
+                                <TextBlock x:Name="SearchEmptyTitle" Text="Search what Ouro remembers" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock x:Name="SearchEmptyText" Text="Type a word or phrase to search the diary, notes, obligations and episodes." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <TextBlock x:Name="SearchSummaryText" FontSize="12" Opacity="0.7" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+                            <StackPanel x:Name="SearchResults" Spacing="10" />
+                        </ScrollViewer>
+                    </Grid>
+
+                    <!-- Import v1 history -->
+                    <ScrollViewer x:Name="BundleSection" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                        <StackPanel Padding="24" Spacing="16">
+                            <StackPanel Spacing="4">
+                                <TextBlock x:Name="BundleTitle" Text="Import v1 history" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock Text="Bring this agent's Ouro v1 records into Ouro v2, in place." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <ouro:OuroCard Title="Import from Ouro v1" Description="Ouro copies the obligations, habits, cares, episodes and other records it kept as v1 into this bundle's v2 store, then saves fresh snapshots. Records already imported are skipped, and any it can't read are set aside, not deleted.">
+                                <StackPanel Spacing="12">
+                                    <ouro:OuroDescriptionList x:Name="BundleFacts" />
+                                    <ouro:OuroButton x:Name="ImportButton" Label="Import v1 history…" Tone="Primary" Variant="Solid" HorizontalAlignment="Left" />
+                                    <ouro:OuroCard x:Name="ImportFinishedCard" Title="Import finished" Variant="Outline" Density="Small" Visibility="Collapsed">
+                                        <TextBlock x:Name="ImportSummaryText" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
+                                    </ouro:OuroCard>
+                                </StackPanel>
+                            </ouro:OuroCard>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Composed view -->
+                    <ScrollViewer x:Name="ComposedSection" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                        <StackPanel Padding="24" Spacing="16">
+                            <StackPanel Spacing="4">
+                                <TextBlock x:Name="ComposedTitle" Text="Composed view" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock Text="Views Ouro composes itself, drawn from its structured UI tree." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <ouro:OuroTabs x:Name="ComposedViewTabs" Label="Ouro's composed view" />
+                            <ouro:OuroButton x:Name="LoadComposedButton" Label="Load the status view" Tone="Primary" Variant="Outline" HorizontalAlignment="Left" />
+                            <StackPanel x:Name="ComposedEmpty" Spacing="6">
+                                <TextBlock Text="No view loaded" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock Text="Choose one of Ouro's views above and load it." TextWrapping="Wrap" Opacity="0.75" />
+                            </StackPanel>
+                            <ouro:OuroComposedSurface x:Name="ComposedSurface" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Grid>
+        </Grid>
     </Grid>
 </Window>
