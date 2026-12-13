@@ -103,7 +103,8 @@ fn run() -> Result<(), String> {
     cfg.hub.state_file = a.state_file.clone();
     let sense =
         AhpSense::start(cfg, connector(&a)?, Arc::new(NullSink)).map_err(|e| e.to_string())?;
-    eprintln!("sense-ahp listening on ws://{}", sense.local_addr());
+    let addr = sense.local_addr();
+    eprintln!("sense-ahp listening on ws://{addr} (health: http://{addr}/health)");
     loop {
         if let Some(reason) = sense.wait_for_shutdown_request(Duration::from_secs(1)) {
             eprintln!("sense-ahp stopping: {reason}");

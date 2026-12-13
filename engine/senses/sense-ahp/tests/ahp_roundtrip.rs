@@ -375,11 +375,9 @@ fn live_loopback_round_trip() {
         outbound(&chat, "o3", "stream_update", Some("s1"), "Howdy"),
     );
     let replace = a.action("chat/responsePart");
+    assert_eq!(replace["action"]["part"]["kind"], "markdown");
     assert_eq!(replace["action"]["part"]["content"], "Howdy");
-    assert_eq!(
-        replace["action"]["part"]["_meta"]["ouro.replaces"],
-        json!(part_id)
-    );
+    assert_eq!(replace["action"]["_meta"]["ouro.replaces"], json!(part_id));
     host_push(
         &host,
         104,
@@ -390,9 +388,16 @@ fn live_loopback_round_trip() {
     assert_eq!(done["action"]["turnId"], "t1");
     assert!(done["serverSeq"].as_i64().unwrap() > echoed["serverSeq"].as_i64().unwrap());
 
-    // The host asks for approval; accept round-trips the digest.
+    // The host asks for approval: a tool call awaiting confirmation whose options keep the
+    // host's digests. Approving round-trips the approve option's digest.
     let approval = |key: &str| {
-        let mut v = outbound(&chat, key, "message", None, "");
+        let mut v = outbound(
+            &chat,
+            key,
+            "message",
+            None,
+            "Run the deploy? (plain-text copy)",
+        );
         v["composed_ui"] = json!({
             "title": "Run the deploy?", "body": "synthetic",
             "actions": [
@@ -403,30 +408,63 @@ fn live_loopback_round_trip() {
         v
     };
     host_push(&host, 105, approval("ap1"));
-    let req = a.action("chat/inputRequested");
-    let request_id = req["action"]["request"]["id"].as_str().unwrap().to_string();
-    a.notify("dispatchAction", json!({"channel": chat, "clientSeq": 5, "action": {
-        "type": "chat/inputAnswerChanged", "requestId": request_id, "questionId": "q", "answer": {"type": "skipped"}}}));
+    let ready = a.action("chat/toolCallReady");
+    let call_id = ready["action"]["toolCallId"].as_str().unwrap().to_string();
+    let turn_id = ready["action"]["turnId"].as_str().unwrap().to_string();
+    assert_eq!(ready["action"]["confirmationTitle"], "Run the deploy?");
     assert_eq!(
-        a.err_code("dispatchAction", json!({"channel": chat, "clientSeq": 6, "action": {"type": "chat/inputCompleted", "requestId": "unknown", "response": "accept"}})),
-        -32008
+        ready["action"]["options"],
+        json!([{"id": "ok", "label": "Approve", "kind": "approve"},
+               {"id": "no", "label": "Deny", "kind": "deny"}])
     );
-    a.ok("dispatchAction", json!({"channel": chat, "clientSeq": 7, "action": {"type": "chat/inputCompleted", "requestId": request_id, "response": "accept"}}));
+    let confirm = |approved: bool, option: Option<&str>| {
+        let mut a = json!({"type": "chat/toolCallConfirmed", "turnId": turn_id,
+            "toolCallId": call_id, "approved": approved});
+        if let Some(o) = option {
+            a["selectedOptionId"] = json!(o);
+        }
+        a
+    };
+    assert_eq!(
+        a.err_code("dispatchAction", json!({"channel": chat, "clientSeq": 6, "action": {
+            "type": "chat/toolCallConfirmed", "turnId": turn_id, "toolCallId": "unknown", "approved": true}})),
+        -32602
+    );
+    assert_eq!(
+        a.err_code(
+            "dispatchAction",
+            json!({"channel": chat, "clientSeq": 6, "action": confirm(true, Some("no"))})
+        ),
+        -32602,
+        "approving with the deny option is refused"
+    );
+    a.ok(
+        "dispatchAction",
+        json!({"channel": chat, "clientSeq": 7, "action": confirm(true, Some("ok"))}),
+    );
     let answer = next_inbound(&host);
     assert_eq!(
         answer.content_blocks,
         vec![ContentBlock::ApprovalAnswer {
-            request_id: request_id.clone(),
+            request_id: call_id.clone(),
             digest: "digest-grant".into(),
             decision: Decision::Granted
         }]
     );
     assert_eq!(answer.sender_external_id, "client-a");
+    assert_eq!(
+        a.action("chat/toolCallComplete")["action"]["result"]["success"],
+        true
+    );
     a.action("chat/turnComplete");
     host_push(&host, 106, approval("ap2"));
-    let req = a.action("chat/inputRequested");
-    let request_id = req["action"]["request"]["id"].as_str().unwrap().to_string();
-    a.ok("dispatchAction", json!({"channel": chat, "clientSeq": 8, "action": {"type": "chat/inputCompleted", "requestId": request_id, "response": "decline"}}));
+    let ready = a.action("chat/toolCallReady");
+    let (turn_id, call_id) = (
+        ready["action"]["turnId"].as_str().unwrap().to_string(),
+        ready["action"]["toolCallId"].as_str().unwrap().to_string(),
+    );
+    a.ok("dispatchAction", json!({"channel": chat, "clientSeq": 8, "action": {
+        "type": "chat/toolCallConfirmed", "turnId": turn_id, "toolCallId": call_id, "approved": false}}));
     let answer = next_inbound(&host);
     assert!(matches!(
         &answer.content_blocks[0],

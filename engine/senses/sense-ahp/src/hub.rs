@@ -1,13 +1,14 @@
 //! The AHP server state machine: sessions, chats, subscriptions, turn lifecycle and the bridge
-//! to Sense Protocol inbound/outbound. All state lives behind one lock; connection threads
-//! only push text frames into per-connection queues, so nothing here blocks on a socket.
+//! to Sense Protocol inbound/outbound. All state lives behind one lock; frames for clients go
+//! into each connection's bounded [`Outbox`], so nothing here blocks on a socket.
 //! With a state file configured, every change to sessions, chats or finished turns is saved
 //! before the lock is released (see `store`).
 
 use crate::envelope::{PromptSource, inbound_for};
 use crate::error::{AhpError, PeerToolError, ServerError, error_response};
+use crate::outbox::{Delta, Frame, Outbox};
 use crate::util::{CHAT_PREFIX, ROOT, SESSION_PREFIX, iso_timestamp, lock, path_to_uri};
-use ahp_types::actions::{ActionEnvelope, ActionOrigin, StateAction};
+use ahp_types::actions::{ActionEnvelope, ActionOrigin, ChatToolCallConfirmedAction, StateAction};
 use ahp_types::commands::{
     DispatchActionParams, Implementation, InitializeParams, InitializeResult, ListSessionsParams,
     ListSessionsResult, ReconnectParams, ReconnectResult, ReconnectSnapshotResult, SubscribeParams,
@@ -15,13 +16,13 @@ use ahp_types::commands::{
 };
 use ahp_types::notifications::{SessionAddedParams, SessionRemovedParams};
 use ahp_types::state::{
-    ChatInputResponseKind, ChatState, Message, PendingMessageKind, RootState, SessionActiveClient,
+    ChatState, Message, PendingMessageKind, ResponsePart, RootState, SessionActiveClient,
     SessionState, SessionSummary, Snapshot, SnapshotState, ToolCallResult,
 };
 use ahp_types::version::{SUPPORTED_PROTOCOL_VERSIONS, negotiate_protocol_version};
 use ouro_sense_sdk::{
-    ContentBlock, Decision, DeliveryReceipt, InboundParams, OutboundKind, OutboundParams, RpcError,
-    UiAction, UiStyle, code as sense_code, now_ms,
+    ComposedUi, ContentBlock, Decision, DeliveryReceipt, InboundParams, OutboundKind,
+    OutboundParams, RpcError, UiStyle, code as sense_code, now_ms,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 mod peer_tools;
 mod store;
@@ -41,6 +42,12 @@ const LIST_LIMIT_DEFAULT: usize = 100;
 const RECEIPT_CAP: usize = 1024;
 /// Finished turns a chat keeps (in memory and in the state file); older ones are dropped.
 const TURN_HISTORY_CAP: usize = 200;
+/// Finished turns a chat snapshot carries; a client pages older ones in with `fetchTurns`.
+const SNAPSHOT_TURNS: usize = 50;
+/// Turns one `fetchTurns` loads.
+const FETCH_PAGE: usize = 50;
+/// The internal tool name of the tool call that carries an approval card.
+pub const APPROVAL_TOOL: &str = "ouroboros_approval";
 
 pub const STATUS_IDLE: u32 = 1;
 pub const STATUS_IN_PROGRESS: u32 = 8;
@@ -98,13 +105,8 @@ pub enum Delivery {
     Health(Option<String>),
 }
 
-pub(crate) enum Out {
-    Text(String),
-    Close,
-}
-
 struct ConnState {
-    tx: Sender<Out>,
+    outbox: Arc<Outbox>,
     client_id: Option<String>,
     subs: BTreeSet<String>,
 }
@@ -135,10 +137,20 @@ struct ActiveTurn {
     finishing: bool,
 }
 
-struct PendingInput {
+/// One choice on an approval card, with the digest the host issued for it.
+struct ApprovalOption {
+    id: String,
+    label: String,
+    approve: bool,
+    digest: String,
+}
+
+/// An approval card shown as a tool call awaiting confirmation.
+struct PendingApproval {
+    /// The tool call id, which is also the request id the host accepts in the answer.
     request_id: String,
-    grant_digest: String,
-    deny_digest: String,
+    turn_id: String,
+    options: Vec<ApprovalOption>,
 }
 
 pub(crate) struct Waiter {
@@ -169,7 +181,10 @@ pub(crate) struct Chat {
     active: Option<ActiveTurn>,
     queued: VecDeque<QueuedItem>,
     seen: HashSet<String>,
-    inputs: Vec<PendingInput>,
+    /// Index in `turns` of the oldest turn clients have loaded; older ones arrive through
+    /// `fetchTurns`.
+    loaded_from: usize,
+    approvals: Vec<PendingApproval>,
     streams: HashMap<String, StreamState>,
     /// Streams of turns a client cancelled (stream id to the part it was shown in): the
     /// host's later frames for them are acknowledged without being shown.
@@ -187,7 +202,8 @@ impl Chat {
             active: None,
             queued: VecDeque::new(),
             seen: HashSet::new(),
-            inputs: Vec::new(),
+            loaded_from: 0,
+            approvals: Vec::new(),
             streams: HashMap::new(),
             dropped: HashMap::new(),
             waiters: HashMap::new(),
@@ -219,11 +235,19 @@ pub(crate) struct State {
     dirty: bool,
     /// Why the last write of the state file failed, until one succeeds.
     save_error: Option<String>,
+    /// Client frames answered with an error or rejected, since start.
+    failed_frames: u64,
+    /// When the last turn ended (Unix ms), since start.
+    last_turn_ms: Option<u64>,
 }
+
+/// Reports whether the sense's link to the Ouroboros host is up.
+pub type HostProbe = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Shared AHP server state. Cheap to clone as `Arc<Hub>`.
 pub struct Hub {
     pub(crate) state: Mutex<State>,
+    host_probe: OnceLock<HostProbe>,
 }
 
 /// The locked hub state. Releasing it saves the state file first when anything the file
@@ -263,7 +287,7 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
 }
 
 fn markdown_part(id: &str, content: &str) -> Value {
-    json!({"type": "markdown", "id": id, "content": content})
+    json!({"kind": "markdown", "id": id, "content": content})
 }
 
 fn agent_message(text: &str) -> Value {
@@ -331,26 +355,31 @@ impl State {
         });
     }
 
+    /// Queues `line` for one connection. A connection whose queue is full or closing drops
+    /// it; its own thread then hangs up and cleans up through `disconnect`.
     fn send(&mut self, conn_id: u64, line: String) {
-        let dead = self
-            .conns
-            .get(&conn_id)
-            .is_some_and(|c| c.tx.send(Out::Text(line)).is_err());
-        if dead {
-            self.conns.remove(&conn_id);
+        if let Some(c) = self.conns.get(&conn_id) {
+            c.outbox.push(Frame::Text(line));
         }
     }
 
     fn fanout(&mut self, channel: &str, line: &str) {
-        let dead: Vec<u64> = self
-            .conns
-            .iter()
-            .filter(|(_, c)| c.subs.contains(channel))
-            .filter(|(_, c)| c.tx.send(Out::Text(line.to_string())).is_err())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in dead {
-            self.conns.remove(&id);
+        for c in self.conns.values().filter(|c| c.subs.contains(channel)) {
+            c.outbox.push(Frame::Text(line.to_string()));
+        }
+    }
+
+    /// Queues a `chat/delta` for every subscriber; deltas still waiting for the same part
+    /// merge, so a slow client never holds up the hub or anyone else.
+    fn fanout_delta(&mut self, channel: &str, turn_id: &str, part_id: &str, content: &str) {
+        for c in self.conns.values().filter(|c| c.subs.contains(channel)) {
+            c.outbox.push(Frame::Delta(Delta {
+                channel: channel.into(),
+                turn_id: turn_id.into(),
+                part_id: part_id.into(),
+                content: content.into(),
+                seq: self.seq,
+            }));
         }
     }
 
@@ -378,10 +407,20 @@ impl State {
         origin: Option<ActionOrigin>,
     ) -> Option<u64> {
         let action: StateAction = serde_json::from_value(action).ok()?;
-        if matches!(action, StateAction::Unknown(_)) {
-            return None;
+        match &action {
+            StateAction::Unknown(_) => return None,
+            // A part clients cannot recognise would be skipped, and every delta aimed at it lost.
+            StateAction::ChatResponsePart(a) if matches!(a.part, ResponsePart::Unknown(_)) => {
+                return None;
+            }
+            _ => {}
         }
         self.seq += 1;
+        if let (StateAction::ChatDelta(d), None) = (&action, &origin) {
+            let (turn, part, content) = (d.turn_id.clone(), d.part_id.clone(), d.content.clone());
+            self.fanout_delta(channel, &turn, &part, &content);
+            return Some(self.seq);
+        }
         let line = notification_line("action", &self.envelope(channel, action, origin));
         self.fanout(channel, &line);
         Some(self.seq)
@@ -407,7 +446,7 @@ impl State {
     }
 
     fn status_of(&self, chat: &Chat) -> u32 {
-        match (&chat.active, chat.inputs.is_empty()) {
+        match (&chat.active, chat.approvals.is_empty()) {
             (None, _) => STATUS_IDLE,
             (Some(_), true) => STATUS_IN_PROGRESS,
             (Some(_), false) => STATUS_INPUT_NEEDED,
@@ -493,7 +532,11 @@ impl State {
                     .ok_or_else(|| AhpError::NotFound(channel.into()))?;
                 let mut v = self.chat_summary_json(c);
                 if let Some(obj) = v.as_object_mut() {
-                    obj.insert("turns".into(), Value::Array(c.turns.clone()));
+                    let window = c.turns.get(c.loaded_from..).unwrap_or_default();
+                    obj.insert("turns".into(), Value::Array(window.to_vec()));
+                    if let Some(cursor) = turns_cursor(c) {
+                        obj.insert("turnsNextCursor".into(), json!(cursor));
+                    }
                     if let Some(a) = &c.active {
                         obj.insert(
                             "activeTurn".into(),
@@ -644,7 +687,7 @@ impl State {
             ),
             End::Error(message) => {
                 let error = json!({"errorType": "ouroboros", "message": message});
-                parts.push(json!({"type": "error", "error": error}));
+                parts.push(json!({"kind": "error", "error": error}));
                 (
                     "error",
                     json!({"type": "chat/error", "turnId": turn.id, "duration": duration, "part": {"error": error}}),
@@ -661,8 +704,10 @@ impl State {
         }));
         let excess = chat.turns.len().saturating_sub(TURN_HISTORY_CAP);
         chat.turns.drain(..excess);
+        chat.loaded_from = chat.loaded_from.saturating_sub(excess);
         chat.modified_at = iso_timestamp(now_ms());
-        chat.inputs.clear();
+        chat.approvals.clear();
+        self.last_turn_ms = Some(now_ms());
         for (_, w) in chat.waiters.drain() {
             let _ = w.tx.send(Err(waiter_err.clone()));
         }
@@ -726,14 +771,19 @@ impl State {
     }
 
     fn push_part(&mut self, chat_uri: &str, turn_id: &str, part: Value) {
+        self.push_part_with(chat_uri, turn_id, part, None);
+    }
+
+    /// Appends `part` to the open turn; `meta` rides on the action as AHP `_meta`.
+    fn push_part_with(&mut self, chat_uri: &str, turn_id: &str, part: Value, meta: Option<Value>) {
         if let Some(a) = self.chats.get_mut(chat_uri).and_then(|c| c.active.as_mut()) {
             a.parts.push(part.clone());
         }
-        self.publish(
-            chat_uri,
-            json!({"type": "chat/responsePart", "turnId": turn_id, "part": part}),
-            None,
-        );
+        let mut action = json!({"type": "chat/responsePart", "turnId": turn_id, "part": part});
+        if let Some(meta) = meta {
+            merge(&mut action, json!({"_meta": meta}));
+        }
+        self.publish(chat_uri, action, None);
     }
 
     fn append_text(&mut self, chat_uri: &str, part_id: &str, delta: &str) {
@@ -757,7 +807,9 @@ impl State {
     }
 
     /// Streams `text` (the full text so far) for `stream_id`: new part, appended suffix, or a
-    /// replacement part when the text is not an extension.
+    /// replacement part when the text is not an extension. A final text that is already the
+    /// end of what was streamed (the reply after the narration around its tool calls) adds
+    /// nothing.
     fn stream_text(&mut self, chat_uri: &str, stream_id: &str, text: &str) -> Option<String> {
         let turn_id = self.ensure_turn(chat_uri)?;
         let existing = self
@@ -776,14 +828,18 @@ impl State {
             Some((part_id, old, replaced)) if text.starts_with(&old) => {
                 (part_id, Some(text[old.len()..].to_string()), replaced)
             }
+            Some((part_id, old, _))
+                if !text.trim().is_empty() && old.trim_end().ends_with(text.trim_end()) =>
+            {
+                // The stream keeps the text the client shows, for comparing later frames.
+                return Some(part_id);
+            }
             Some((old_part, _, replaced)) => {
                 let replaced = replaced + 1;
                 let part_id = format!("{stream_id}-p{replaced}");
-                let mut part = markdown_part(&part_id, text);
-                if let Some(obj) = part.as_object_mut() {
-                    obj.insert("_meta".into(), json!({"ouro.replaces": old_part}));
-                }
-                self.push_part(chat_uri, &turn_id, part);
+                let part = markdown_part(&part_id, text);
+                let meta = json!({"ouro.replaces": old_part});
+                self.push_part_with(chat_uri, &turn_id, part, Some(meta));
                 (part_id, None, replaced)
             }
         };
@@ -807,7 +863,7 @@ impl State {
         let waiting = self
             .chats
             .get(chat_uri)
-            .is_some_and(|c| !c.inputs.is_empty());
+            .is_some_and(|c| !c.approvals.is_empty());
         if waiting {
             if let Some(a) = self.chats.get_mut(chat_uri).and_then(|c| c.active.as_mut()) {
                 a.finishing = true;
@@ -817,33 +873,97 @@ impl State {
         }
     }
 
-    fn request_approval(&mut self, chat_uri: &str, key: &str, card: &str, actions: &[UiAction]) {
-        let Some(grant) = actions
+    /// Shows an approval card as a tool call awaiting confirmation. Each card action that
+    /// carries a digest becomes a confirmation option and keeps that exact digest, so the
+    /// client's choice goes back to the host unchanged. False when the card has no approval.
+    fn request_approval(&mut self, chat_uri: &str, key: &str, ui: &ComposedUi) -> bool {
+        let options: Vec<ApprovalOption> = ui
+            .actions
             .iter()
-            .find(|a| a.approval_digest.is_some() && a.style != UiStyle::Destructive)
-            .or_else(|| actions.iter().find(|a| a.approval_digest.is_some()))
-            .and_then(|a| a.approval_digest.clone())
-        else {
-            return;
-        };
-        let deny = actions
-            .iter()
-            .find(|a| a.style == UiStyle::Destructive)
-            .and_then(|a| a.approval_digest.clone())
-            .unwrap_or_else(|| grant.clone());
-        let request_id = format!("approval-{key}");
-        if let Some(chat) = self.chats.get_mut(chat_uri) {
-            chat.inputs.push(PendingInput {
-                request_id: request_id.clone(),
-                grant_digest: grant,
-                deny_digest: deny,
-            });
+            .filter_map(|a| {
+                let digest = a.approval_digest.clone().filter(|d| !d.is_empty())?;
+                Some(ApprovalOption {
+                    id: a.id.clone(),
+                    label: a.label.clone(),
+                    approve: a.style != UiStyle::Destructive,
+                    digest,
+                })
+            })
+            .collect();
+        if options.is_empty() {
+            return false;
         }
+        let Some(turn_id) = self.ensure_turn(chat_uri) else {
+            return false;
+        };
+        let request_id = format!("approval-{key}");
+        let mut message = ui.body.trim().to_string();
+        for f in &ui.facts {
+            message.push_str(&format!("\n- {}: {}", f.label, f.value));
+        }
+        let message = match message.trim() {
+            "" => ui.title.clone(),
+            m => m.to_string(),
+        };
+        let choices: Vec<Value> = options.iter().map(ApprovalOption::to_json).collect();
+        let base = json!({"toolCallId": request_id, "toolName": APPROVAL_TOOL,
+            "displayName": ui.title, "invocationMessage": message});
         self.publish(
             chat_uri,
-            json!({"type": "chat/inputRequested", "request": {"id": request_id, "message": card}}),
+            json!({"type": "chat/toolCallStart", "turnId": turn_id, "toolCallId": request_id,
+                "toolName": APPROVAL_TOOL, "displayName": ui.title}),
             None,
         );
+        self.publish(
+            chat_uri,
+            json!({"type": "chat/toolCallReady", "turnId": turn_id, "toolCallId": request_id,
+                "invocationMessage": message, "confirmationTitle": ui.title, "options": choices}),
+            None,
+        );
+        let mut part = base;
+        merge(
+            &mut part,
+            json!({"status": "pending-confirmation", "confirmationTitle": ui.title, "options": choices}),
+        );
+        self.set_tool_part(chat_uri, &request_id, part);
+        if let Some(chat) = self.chats.get_mut(chat_uri) {
+            chat.approvals.push(PendingApproval {
+                request_id,
+                turn_id,
+                options,
+            });
+        }
+        true
+    }
+
+    /// Records a tool call's latest state in the open turn, so snapshots and the saved turn
+    /// show it as clients see it.
+    fn set_tool_part(&mut self, chat_uri: &str, tool_call_id: &str, tool_call: Value) {
+        let Some(active) = self.chats.get_mut(chat_uri).and_then(|c| c.active.as_mut()) else {
+            return;
+        };
+        let part = json!({"kind": "toolCall", "toolCall": tool_call});
+        match active
+            .parts
+            .iter_mut()
+            .find(|p| p["toolCall"]["toolCallId"] == tool_call_id)
+        {
+            Some(existing) => *existing = part,
+            None => active.parts.push(part),
+        }
+        self.dirty = true;
+    }
+
+    /// The tool call part recorded for `tool_call_id` in the open turn.
+    fn tool_part(&self, chat_uri: &str, tool_call_id: &str) -> Option<Value> {
+        self.chats
+            .get(chat_uri)?
+            .active
+            .as_ref()?
+            .parts
+            .iter()
+            .find(|p| p["toolCall"]["toolCallId"] == tool_call_id)
+            .map(|p| p["toolCall"].clone())
     }
 
     fn outbound(&mut self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -860,29 +980,18 @@ impl State {
                 delivered_at: now_ms(),
             });
         }
-        let card = p.composed_ui.as_ref().map(|ui| {
-            let mut s = format!("**{}**", ui.title);
-            if !ui.body.is_empty() {
-                s.push_str(&format!("\n\n{}", ui.body));
-            }
-            for f in &ui.facts {
-                s.push_str(&format!("\n- {}: {}", f.label, f.value));
-            }
-            s
+        let approval = p.composed_ui.as_ref().filter(|ui| {
+            ui.actions
+                .iter()
+                .any(|a| a.approval_digest.as_deref().is_some_and(|d| !d.is_empty()))
         });
-        let approvals = p
-            .composed_ui
-            .as_ref()
-            .map(|ui| ui.actions.clone())
-            .unwrap_or_default();
-        let has_approval = approvals.iter().any(|a| a.approval_digest.is_some());
         let streamed = !matches!(p.kind, OutboundKind::Message);
         let sid = p
             .stream_id
             .clone()
             .unwrap_or_else(|| p.idempotency_key.clone());
         let dropped = match self.chats.get_mut(&chat_uri) {
-            Some(c) if streamed && has_approval => {
+            Some(c) if streamed && approval.is_some() => {
                 // An approval request is never hidden: something still waits on the answer.
                 c.dropped.remove(&sid);
                 None
@@ -903,30 +1012,34 @@ impl State {
                 delivered_at: now_ms(),
             });
         }
-        let body = if p.text.is_empty() && !has_approval {
-            card.clone().unwrap_or_default()
+        let external = if let Some(ui) = approval {
+            // The card is shown as a tool call awaiting confirmation. The outbound text is the
+            // host's plain-text copy of the card for transports without cards, so it is not
+            // shown, and a stream keeps the text it already showed.
+            self.request_approval(&chat_uri, &p.idempotency_key, ui);
+            format!("approval-{}", p.idempotency_key)
         } else {
-            p.text.clone()
-        };
-        let external = match p.kind {
-            OutboundKind::Message => {
-                let turn = self.ensure_turn(&chat_uri).ok_or_else(internal_rpc)?;
-                let part_id = format!("msg-{}", self.ids + 1);
-                self.ids += 1;
-                if !body.is_empty() {
-                    self.push_part(&chat_uri, &turn, markdown_part(&part_id, &body));
+            let body = match (p.text.is_empty(), p.composed_ui.as_ref()) {
+                (true, Some(ui)) => card_markdown(ui),
+                _ => p.text.clone(),
+            };
+            match p.kind {
+                OutboundKind::Message => {
+                    let turn = self.ensure_turn(&chat_uri).ok_or_else(internal_rpc)?;
+                    let part_id = format!("msg-{}", self.ids + 1);
+                    self.ids += 1;
+                    if !body.is_empty() {
+                        self.push_part(&chat_uri, &turn, markdown_part(&part_id, &body));
+                    }
+                    part_id
                 }
-                part_id
-            }
-            OutboundKind::StreamStart | OutboundKind::StreamUpdate | OutboundKind::StreamFinal => {
-                self.stream_text(&chat_uri, &sid, &body)
-                    .ok_or_else(internal_rpc)?
+                OutboundKind::StreamStart
+                | OutboundKind::StreamUpdate
+                | OutboundKind::StreamFinal => self
+                    .stream_text(&chat_uri, &sid, &body)
+                    .ok_or_else(internal_rpc)?,
             }
         };
-        if has_approval {
-            let message = card.unwrap_or_default();
-            self.request_approval(&chat_uri, &p.idempotency_key, &message, &approvals);
-        }
         match p.kind {
             OutboundKind::StreamStart | OutboundKind::StreamUpdate => {}
             OutboundKind::Message => self.finish_or_wait(&chat_uri),
@@ -960,6 +1073,43 @@ fn internal_rpc() -> RpcError {
     RpcError::new(sense_code::TERMINAL, "chat is gone")
 }
 
+/// A card without approval actions, as markdown.
+fn card_markdown(ui: &ComposedUi) -> String {
+    let mut s = format!("**{}**", ui.title);
+    if !ui.body.is_empty() {
+        s.push_str(&format!("\n\n{}", ui.body));
+    }
+    for f in &ui.facts {
+        s.push_str(&format!("\n- {}: {}", f.label, f.value));
+    }
+    s
+}
+
+/// Copies `extra`'s fields into `target` (both JSON objects).
+fn merge(target: &mut Value, extra: Value) {
+    if let (Some(t), Value::Object(e)) = (target.as_object_mut(), extra) {
+        t.extend(e);
+    }
+}
+
+/// The cursor naming the oldest turn clients have loaded, when older ones remain.
+fn turns_cursor(chat: &Chat) -> Option<String> {
+    if chat.loaded_from == 0 {
+        return None;
+    }
+    chat.turns
+        .get(chat.loaded_from)
+        .and_then(|t| t["id"].as_str())
+        .map(|id| format!("before:{id}"))
+}
+
+impl ApprovalOption {
+    fn to_json(&self) -> Value {
+        let kind = if self.approve { "approve" } else { "deny" };
+        json!({"id": self.id, "label": self.label, "kind": kind})
+    }
+}
+
 fn notification_line(method: &str, params: &impl serde::Serialize) -> String {
     json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
 }
@@ -990,6 +1140,8 @@ impl Hub {
             store: None,
             dirty: false,
             save_error: None,
+            failed_frames: 0,
+            last_turn_ms: None,
         };
         state.add_session(
             PRIMARY_SESSION.into(),
@@ -1010,6 +1162,7 @@ impl Hub {
         state.dirty = false;
         Ok(Arc::new(Hub {
             state: Mutex::new(state),
+            host_probe: OnceLock::new(),
         }))
     }
 
@@ -1034,17 +1187,17 @@ impl Hub {
         PRIMARY_CHAT
     }
 
-    pub(crate) fn register_conn(&self, tx: Sender<Out>) -> u64 {
+    pub(crate) fn register_conn(&self, outbox: Arc<Outbox>) -> u64 {
         let mut st = self.lock();
         let id = st.next_conn;
         st.next_conn += 1;
         if st.closed {
-            let _ = tx.send(Out::Close);
+            outbox.close();
         }
         st.conns.insert(
             id,
             ConnState {
-                tx,
+                outbox,
                 client_id: None,
                 subs: BTreeSet::new(),
             },
@@ -1052,8 +1205,45 @@ impl Hub {
         id
     }
 
+    /// Sets how health checks learn whether the link to the Ouroboros host is up. Without
+    /// one, the link counts as down.
+    pub fn set_host_probe(&self, probe: HostProbe) {
+        let _ = self.host_probe.set(probe);
+    }
+
+    /// The health report served at `GET /health`, and whether it is healthy: the link to the
+    /// host is up, the state file saves and the sense is not shutting down. No client being
+    /// connected is not a problem.
+    pub fn health(&self) -> (bool, Value) {
+        let host_connected = self.host_probe.get().is_some_and(|probe| probe());
+        let st = self.lock();
+        let problem = if st.closed {
+            Some("the AHP sense is shutting down".to_string())
+        } else if !host_connected {
+            Some("not connected to the Ouroboros host".to_string())
+        } else {
+            st.save_error.clone()
+        };
+        let clients = st.conns.values().filter(|c| c.client_id.is_some()).count();
+        let active = st.chats.values().filter(|c| c.active.is_some()).count();
+        let ok = problem.is_none();
+        let report = json!({
+            "ok": ok,
+            "connected": clients > 0,
+            "clients": clients,
+            "host_connected": host_connected,
+            "active_sessions": active,
+            "last_turn_ms": st.last_turn_ms,
+            "failed_frames": st.failed_frames,
+            "paused": st.paused,
+            "problem": problem,
+        });
+        (ok, report)
+    }
+
     /// Cleans up after a closed connection: its client tools disappear, tool calls it owned
-    /// fail, and turns only it was watching are cancelled so none is left unterminated.
+    /// fail, and turns only it was watching are cancelled so none is left unterminated, unless
+    /// the turn waits on an approval a returning client can still answer.
     pub(crate) fn disconnect(&self, conn_id: u64) {
         let mut st = self.lock();
         let Some(conn) = st.conns.remove(&conn_id) else {
@@ -1106,7 +1296,11 @@ impl Hub {
                 }
                 if let Some(a) = &chat.active {
                     let orphan_tool_turn = a.ephemeral && chat.waiters.is_empty();
-                    let orphan_prompt = a.owner.as_deref() == Some(client_id.as_str()) && !watched;
+                    // A turn waiting on an approval stays: a client that reconnects can still
+                    // answer it, and nothing runs meanwhile.
+                    let orphan_prompt = a.owner.as_deref() == Some(client_id.as_str())
+                        && !watched
+                        && chat.approvals.is_empty();
                     cancel = orphan_tool_turn || orphan_prompt;
                 }
             }
@@ -1140,7 +1334,7 @@ impl Hub {
             st.end_turn(&uri, End::Cancelled, None, PeerToolError::ShuttingDown);
         }
         for conn in st.conns.values() {
-            let _ = conn.tx.send(Out::Close);
+            conn.outbox.close();
         }
         st.to_host = None;
     }
@@ -1175,12 +1369,14 @@ impl Hub {
                     conn_id,
                     error_response(&Value::Null, &AhpError::Parse(e.to_string())),
                 );
+                self.lock().failed_frames += 1;
                 return;
             }
         };
         let Some(obj) = value.as_object() else {
             let err = AhpError::InvalidRequest("a frame must be a JSON object".into());
             self.reply_raw(conn_id, error_response(&Value::Null, &err));
+            self.lock().failed_frames += 1;
             return;
         };
         let id = obj.get("id").filter(|v| !v.is_null()).cloned();
@@ -1188,11 +1384,15 @@ impl Hub {
             if id.is_some() && !obj.contains_key("result") && !obj.contains_key("error") {
                 let err = AhpError::InvalidRequest("missing method".into());
                 self.reply_raw(conn_id, error_response(&id.unwrap_or(Value::Null), &err));
+                self.lock().failed_frames += 1;
             }
             return;
         };
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
         let outcome = self.route(conn_id, method, params, id.is_some());
+        if outcome.is_err() {
+            self.lock().failed_frames += 1;
+        }
         if let Some(id) = id {
             let line = match &outcome {
                 Ok(v) => result_line(&id, v),
@@ -1241,18 +1441,7 @@ impl Hub {
             }
             "dispatchAction" => self.dispatch_action(conn_id, params, is_request),
             "disposeSession" => self.dispose_session(params),
-            "fetchTurns" => {
-                let channel = channel_param(&params)?;
-                match channel_kind(&channel) {
-                    ChannelKind::Chat if self.lock().chats.contains_key(&channel) => Ok(json!({})),
-                    ChannelKind::Chat | ChannelKind::Session | ChannelKind::Other => {
-                        Err(AhpError::NotFound(channel))
-                    }
-                    ChannelKind::Root => {
-                        Err(AhpError::InvalidParams("fetchTurns targets a chat".into()))
-                    }
-                }
-            }
+            "fetchTurns" => self.fetch_turns(params),
             "createSession" | "createChat" => Err(AhpError::PermissionDenied(
                 "sessions are created by Ouroboros, not by clients".into(),
             )),
@@ -1350,6 +1539,51 @@ impl Hub {
         Ok(to_json(&ReconnectResult::Snapshot(
             ReconnectSnapshotResult { snapshots },
         )))
+    }
+
+    /// Loads the page of turns older than the cursor into the chat with `chat/turnsLoaded`
+    /// before answering, as AHP requires. A cursor for turns already loaded is a no-op.
+    fn fetch_turns(&self, params: Value) -> Result<Value, AhpError> {
+        let channel = channel_param(&params)?;
+        match channel_kind(&channel) {
+            ChannelKind::Chat => {}
+            ChannelKind::Root => {
+                return Err(AhpError::InvalidParams("fetchTurns targets a chat".into()));
+            }
+            ChannelKind::Session | ChannelKind::Other => return Err(AhpError::NotFound(channel)),
+        }
+        let mut st = self.lock();
+        let chat = st
+            .chats
+            .get_mut(&channel)
+            .ok_or_else(|| AhpError::NotFound(channel.clone()))?;
+        let unknown = || AhpError::InvalidParams("cursor is not one this server issued".into());
+        let from = match params.get("cursor") {
+            None | Some(Value::Null) => chat.loaded_from,
+            Some(c) => {
+                let id = c
+                    .as_str()
+                    .and_then(|c| c.strip_prefix("before:"))
+                    .ok_or_else(unknown)?;
+                chat.turns
+                    .iter()
+                    .position(|t| t["id"] == id)
+                    .filter(|i| *i >= chat.loaded_from)
+                    .ok_or_else(unknown)?
+            }
+        };
+        if from > chat.loaded_from || chat.loaded_from == 0 {
+            return Ok(json!({}));
+        }
+        let start = from.saturating_sub(FETCH_PAGE);
+        let turns = chat.turns.get(start..from).unwrap_or_default().to_vec();
+        chat.loaded_from = start;
+        let mut action = json!({"type": "chat/turnsLoaded", "turns": turns});
+        if let Some(next) = turns_cursor(chat) {
+            merge(&mut action, json!({"turnsNextCursor": next}));
+        }
+        st.publish(&channel, action, None);
+        Ok(json!({}))
     }
 
     fn list_sessions(&self, params: Value) -> Result<Value, AhpError> {
@@ -1522,8 +1756,7 @@ fn is_handled_type(t: &str) -> bool {
             | "chat/toolCallComplete"
             | "chat/toolCallConfirmed"
             | "chat/toolCallResultConfirmed"
-            | "chat/inputAnswerChanged"
-            | "chat/inputCompleted"
+            | "chat/queuedMessagesReordered"
             | "session/activeClientSet"
             | "session/activeClientRemoved"
     )
@@ -1745,79 +1978,158 @@ impl State {
                 }
                 Ok(())
             }
-            StateAction::ChatToolCallConfirmed(_) | StateAction::ChatToolCallResultConfirmed(_) => {
-                Err(AhpError::InvalidParams(
-                    "no tool call is awaiting confirmation".into(),
-                ))
+            StateAction::ChatToolCallConfirmed(a) => {
+                self.confirm_approval(chat_uri, client_id, origin, a)
             }
-            StateAction::ChatInputAnswerChanged(a) => {
-                let known = self
-                    .chats
-                    .get(chat_uri)
-                    .is_some_and(|c| c.inputs.iter().any(|i| i.request_id == a.request_id));
-                if !known {
-                    return Err(AhpError::NotFound(format!(
-                        "input request {}",
-                        a.request_id
-                    )));
-                }
-                self.publish(
-                    chat_uri,
-                    to_json(&StateAction::ChatInputAnswerChanged(a)),
-                    Some(origin.clone()),
-                );
-                Ok(())
-            }
-            StateAction::ChatInputCompleted(a) => {
+            StateAction::ChatToolCallResultConfirmed(_) => Err(AhpError::InvalidParams(
+                "no tool call is awaiting result confirmation".into(),
+            )),
+            StateAction::ChatQueuedMessagesReordered(a) => {
                 let chat = self
                     .chats
                     .get_mut(chat_uri)
                     .ok_or_else(|| AhpError::NotFound(chat_uri.into()))?;
-                let pos = chat
-                    .inputs
-                    .iter()
-                    .position(|i| i.request_id == a.request_id)
-                    .ok_or_else(|| AhpError::NotFound(format!("input request {}", a.request_id)))?;
-                let input = chat.inputs.remove(pos);
-                let finish =
-                    chat.inputs.is_empty() && chat.active.as_ref().is_some_and(|t| t.finishing);
-                let (decision, digest) = match a.response {
-                    ChatInputResponseKind::Accept => (Decision::Granted, input.grant_digest),
-                    ChatInputResponseKind::Decline | ChatInputResponseKind::Cancel => {
-                        (Decision::Denied, input.deny_digest)
+                // AHP: unknown ids are ignored and unlisted messages keep their order at the end.
+                let mut rest: Vec<QueuedItem> = chat.queued.drain(..).collect();
+                let mut ordered = VecDeque::new();
+                for id in &a.order {
+                    if let Some(i) = rest.iter().position(|q| &q.id == id) {
+                        ordered.push_back(rest.remove(i));
                     }
-                };
+                }
+                ordered.extend(rest);
+                chat.queued = ordered;
                 self.publish(
                     chat_uri,
-                    to_json(&StateAction::ChatInputCompleted(a.clone())),
+                    to_json(&StateAction::ChatQueuedMessagesReordered(a)),
                     Some(origin.clone()),
                 );
-                self.deliver(InboundJob {
-                    params: InboundParams {
-                        idempotency_key: format!("ahp:{chat_uri}:input:{}", a.request_id),
-                        transport: crate::TRANSPORT.into(),
-                        conversation_id: chat_uri.into(),
-                        thread_id: None,
-                        sender_external_id: client_id.into(),
-                        sent_at: now_ms(),
-                        content_blocks: vec![ContentBlock::ApprovalAnswer {
-                            request_id: input.request_id,
-                            digest,
-                            decision,
-                        }],
-                        attachments: vec![],
-                        transport_meta: json!({"ahp": {"channel": chat_uri, "client_id": client_id}}),
-                    },
-                    chat: chat_uri.into(),
-                    turn_id: None,
-                });
-                if finish {
-                    self.end_turn(chat_uri, End::Complete, None, PeerToolError::ShuttingDown);
-                }
                 Ok(())
             }
             other => Err(AhpError::InvalidParams(action_name(&other))),
         }
+    }
+
+    /// A client approved or denied an approval card. The choice is checked against the card
+    /// (its turn, its options, and that `approved` agrees with the option picked) and the
+    /// host gets an `ApprovalAnswer` with the digest it issued for that option.
+    fn confirm_approval(
+        &mut self,
+        chat_uri: &str,
+        client_id: &str,
+        origin: &ActionOrigin,
+        a: ChatToolCallConfirmedAction,
+    ) -> Result<(), AhpError> {
+        let chat = self
+            .chats
+            .get_mut(chat_uri)
+            .ok_or_else(|| AhpError::NotFound(chat_uri.into()))?;
+        let pos = chat
+            .approvals
+            .iter()
+            .position(|p| p.request_id == a.tool_call_id)
+            .ok_or_else(|| {
+                AhpError::InvalidParams("no tool call is awaiting confirmation".into())
+            })?;
+        let pending = &chat.approvals[pos];
+        if pending.turn_id != a.turn_id {
+            return Err(AhpError::InvalidParams(format!(
+                "tool call {} belongs to turn {}",
+                a.tool_call_id, pending.turn_id
+            )));
+        }
+        let chosen = match a.selected_option_id.as_deref() {
+            Some(id) => Some(pending.options.iter().find(|o| o.id == id).ok_or_else(|| {
+                AhpError::InvalidParams(format!("`{id}` is not an option of this approval"))
+            })?),
+            None => pending.options.iter().find(|o| o.approve == a.approved),
+        };
+        if chosen.is_some_and(|o| o.approve != a.approved) {
+            let verb = if a.approved { "approve" } else { "deny" };
+            return Err(AhpError::InvalidParams(format!(
+                "the option picked does not {verb} this approval"
+            )));
+        }
+        // Without a deny option, a denial carries the card's digest: the host issues one per
+        // approval and checks the decision separately.
+        let Some(digest) = chosen
+            .or_else(|| pending.options.first())
+            .map(|o| o.digest.clone())
+        else {
+            return Err(AhpError::Internal("approval has no options".into()));
+        };
+        let selected = chosen.map(ApprovalOption::to_json);
+        let label = chosen.map(|o| o.label.clone());
+        let pending = chat.approvals.remove(pos);
+        let finish = chat.approvals.is_empty() && chat.active.as_ref().is_some_and(|t| t.finishing);
+        let approved = a.approved;
+        let tool_call_id = a.tool_call_id.clone();
+        self.publish(
+            chat_uri,
+            to_json(&StateAction::ChatToolCallConfirmed(a)),
+            Some(origin.clone()),
+        );
+        let mut part = self.tool_part(chat_uri, &tool_call_id).unwrap_or_default();
+        for key in ["status", "confirmationTitle", "options"] {
+            if let Some(o) = part.as_object_mut() {
+                o.remove(key);
+            }
+        }
+        if let Some(option) = selected {
+            merge(&mut part, json!({"selectedOption": option}));
+        }
+        if approved {
+            let done = match label {
+                Some(l) => format!("Approved: {l}"),
+                None => "Approved".to_string(),
+            };
+            self.publish(
+                chat_uri,
+                json!({"type": "chat/toolCallComplete", "turnId": pending.turn_id,
+                    "toolCallId": tool_call_id,
+                    "result": {"success": true, "pastTenseMessage": done}}),
+                None,
+            );
+            merge(
+                &mut part,
+                json!({"status": "completed", "confirmed": "user-action", "success": true,
+                    "pastTenseMessage": done}),
+            );
+        } else {
+            merge(
+                &mut part,
+                json!({"status": "cancelled", "reason": "denied"}),
+            );
+        }
+        self.set_tool_part(chat_uri, &tool_call_id, part);
+        let decision = if approved {
+            Decision::Granted
+        } else {
+            Decision::Denied
+        };
+        self.deliver(InboundJob {
+            params: InboundParams {
+                idempotency_key: format!("ahp:{chat_uri}:input:{}", pending.request_id),
+                transport: crate::TRANSPORT.into(),
+                conversation_id: chat_uri.into(),
+                thread_id: None,
+                sender_external_id: client_id.into(),
+                sent_at: now_ms(),
+                content_blocks: vec![ContentBlock::ApprovalAnswer {
+                    request_id: pending.request_id,
+                    digest,
+                    decision,
+                }],
+                attachments: vec![],
+                transport_meta: json!({"ahp": {"channel": chat_uri, "client_id": client_id}}),
+            },
+            chat: chat_uri.into(),
+            turn_id: None,
+        });
+        if finish {
+            self.end_turn(chat_uri, End::Complete, None, PeerToolError::ShuttingDown);
+        }
+        Ok(())
     }
 
     fn guard_prompt(&self, chat_uri: &str, message: &Message) -> Result<(), AhpError> {

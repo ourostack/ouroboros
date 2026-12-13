@@ -49,6 +49,21 @@ struct SavedChat {
     seen: Vec<String>,
 }
 
+/// Earlier versions saved response parts tagged `type` instead of AHP's `kind`, which clients
+/// skip as unknown parts. Restoring renames the tag so those turns show again.
+fn retag_parts(mut turn: Value) -> Value {
+    if let Some(Value::Array(parts)) = turn.get_mut("responseParts") {
+        for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+            if !part.contains_key("kind")
+                && let Some(tag) = part.remove("type")
+            {
+                part.insert("kind".into(), tag);
+            }
+        }
+    }
+    turn
+}
+
 /// Reads the state file; `Ok(None)` when there is none yet.
 pub(super) fn load(path: &Path) -> Result<Option<StateFile>, String> {
     let raw = match std::fs::read_to_string(path) {
@@ -170,7 +185,8 @@ impl State {
             for c in s.chats {
                 let mut chat = Chat::new(c.uri.clone(), c.title, c.modified_at);
                 let excess = c.turns.len().saturating_sub(TURN_HISTORY_CAP);
-                chat.turns = c.turns.into_iter().skip(excess).collect();
+                chat.turns = c.turns.into_iter().skip(excess).map(retag_parts).collect();
+                chat.loaded_from = chat.turns.len().saturating_sub(super::SNAPSHOT_TURNS);
                 chat.seen = c.seen.into_iter().collect();
                 self.chats.insert(c.uri, chat);
             }

@@ -9,6 +9,7 @@
 //! - Talks to a live `ouro-daemon` over its bearer-authenticated loopback Control API when
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
+mod acp;
 pub mod ax;
 pub mod chat;
 mod serve;
@@ -3422,8 +3423,8 @@ fn execute(
                     return Ok(ExecResult::Outcome { outcome: o, text });
                 }
             };
-            let driver = serve::make_driver(daemon, model, lane, trust);
-            match serve::serve_acp_stdio(&driver, stdin, writer) {
+            let driver = acp::AcpDriver::new(Arc::new(daemon), model, lane, trust);
+            match acp::serve(&driver, stdin, writer) {
                 Ok(()) => ExecResult::ProtocolDone,
                 Err(e) => {
                     let o = OutcomeBuilder::failed(

@@ -1,13 +1,10 @@
-//! `mcp-serve` and `acp-serve`: wires `ouro-daemon`'s unified [`DaemonMcpDriver`] (or a live
-//! [`LiveMcpDriver`] proxying to a running daemon over loopback `ControlClient`) behind MCP
-//! (stdio and bearer-authenticated loopback Streamable HTTP with `ui://ouro/*` App Views) and
-//! ACP stdio servers.
+//! `mcp-serve`: wires `ouro-daemon`'s unified [`DaemonMcpDriver`] (or a live [`LiveMcpDriver`]
+//! proxying to a running daemon over loopback `ControlClient`) behind MCP (stdio and
+//! bearer-authenticated loopback Streamable HTTP with `ui://ouro/*` App Views). `acp-serve`'s
+//! agent is in `acp.rs`.
 
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
-use ouro_daemon::{
-    ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor,
-    serve_acp_stdio as daemon_serve_acp_stdio,
-};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
 use ouro_mcp::{
     DEFAULT_MAX_BODY, HttpServer, McpError, McpServer, OuroBackend, TurnDriver, TurnResult,
     serve_stdio,
@@ -318,14 +315,6 @@ pub fn serve_mcp_http(
 ) -> Result<HttpServer, McpError> {
     let server = McpServer::new(Arc::new(OuroBackend::new(driver)));
     HttpServer::bind_with_auth(addr, server, token, DEFAULT_MAX_BODY)
-}
-
-pub fn serve_acp_stdio(
-    driver: &DaemonMcpDriver,
-    reader: &mut dyn Read,
-    writer: Box<dyn Write + Send>,
-) -> std::io::Result<()> {
-    daemon_serve_acp_stdio(driver, reader, writer)
 }
 
 #[cfg(test)]

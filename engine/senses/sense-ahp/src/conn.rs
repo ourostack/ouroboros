@@ -1,19 +1,26 @@
 //! One WebSocket connection: reads frames into the hub and writes the hub's queued output.
+//! One thread does both without ever blocking on a write: a client that stops reading only
+//! slows its own output, and its cancels and other frames are still read and acted on.
 
-use crate::hub::{Hub, Out};
+use crate::hub::Hub;
+use crate::outbox::Outbox;
 use std::net::TcpStream;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
 use std::time::Duration;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tungstenite::http::StatusCode;
+use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error, Message};
 
 const POLL: Duration = Duration::from_millis(10);
+/// The longest one write waits for a client that is not reading.
+const WRITE_SLICE: Duration = Duration::from_millis(10);
+/// Bytes handed to the socket per pass before reading again.
+const BATCH_BYTES: usize = 256 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim();
     if bare.is_empty()
         || bare.contains('@')
@@ -46,7 +53,7 @@ fn is_loopback_host(host: &str) -> bool {
                 .is_ok_and(|ip| ip.is_loopback()))
 }
 
-fn origin_is_loopback(origin: &str) -> bool {
+pub(crate) fn origin_is_loopback(origin: &str) -> bool {
     let origin = origin.trim();
     if origin.contains('@') || origin.contains('?') || origin.contains('#') {
         return false;
@@ -75,25 +82,16 @@ fn forbidden() -> ErrorResponse {
 pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    if crate::health::is_health_request(&stream) {
+        crate::health::respond(stream, hub);
+        return;
+    }
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
     let check_headers = |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-        if let Some(host) = req.headers().get("host") {
-            let Ok(h) = host.to_str() else {
-                return Err(forbidden());
-            };
-            if !is_loopback_host(h) {
-                return Err(forbidden());
-            }
-        }
-        if let Some(origin) = req.headers().get("origin") {
-            let Ok(o) = origin.to_str() else {
-                return Err(forbidden());
-            };
-            if !origin_is_loopback(o) {
-                return Err(forbidden());
-            }
+        if !loopback_headers(req.headers().get("host"), req.headers().get("origin")) {
+            return Err(forbidden());
         }
         Ok(response)
     };
@@ -101,39 +99,65 @@ pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
         return;
     };
     let _ = ws.get_ref().set_read_timeout(Some(POLL));
-    let (tx, rx) = mpsc::channel();
-    let conn_id = hub.register_conn(tx);
+    let _ = ws.get_ref().set_write_timeout(Some(WRITE_SLICE));
+    let outbox = Outbox::new();
+    let conn_id = hub.register_conn(Arc::clone(&outbox));
+    // Frames the socket has not taken yet stay in tungstenite's buffer; new ones wait in the
+    // outbox (where deltas merge) until it drains, so reading never waits on a slow client.
+    let mut blocked = false;
     'run: loop {
-        loop {
-            match rx.try_recv() {
-                Ok(Out::Text(line)) => {
-                    if ws.send(Message::text(line)).is_err() {
-                        break 'run;
-                    }
-                }
-                Ok(Out::Close) => {
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
-                    break 'run;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break 'run,
+        if blocked {
+            match ws.flush() {
+                Ok(()) => blocked = false,
+                Err(e) if would_block(&e) => {}
+                Err(_) => break 'run,
+            }
+        }
+        let mut batch = 0;
+        while !blocked && batch < BATCH_BYTES {
+            let Some(frame) = outbox.pop() else { break };
+            let Some(text) = frame.into_text() else {
+                let _ = ws.close(None);
+                let _ = ws.flush();
+                break 'run;
+            };
+            batch += text.len();
+            match ws.write(Message::text(text)) {
+                Ok(()) => {}
+                Err(e) if would_block(&e) => blocked = true,
+                Err(_) => break 'run,
+            }
+        }
+        if batch > 0 && !blocked {
+            match ws.flush() {
+                Ok(()) => {}
+                Err(e) if would_block(&e) => blocked = true,
+                Err(_) => break 'run,
             }
         }
         match ws.read() {
             Ok(Message::Text(text)) => hub.handle_text(conn_id, text.as_str()),
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
-            Err(Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                let _ = ws.flush();
-            }
+            Err(e) if would_block(&e) => {}
             Err(_) => break,
         }
     }
     hub.disconnect(conn_id);
+}
+
+/// The socket could not take or give data within its timeout; try again on the next pass.
+fn would_block(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if matches!(
+        io.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ))
+}
+
+/// A request is accepted only when its Host (if any) and Origin (if any) are loopback, so a
+/// web page cannot reach the sense through DNS rebinding or a cross-site request.
+pub(crate) fn loopback_headers(host: Option<&HeaderValue>, origin: Option<&HeaderValue>) -> bool {
+    let host_ok = host.is_none_or(|h| h.to_str().is_ok_and(is_loopback_host));
+    let origin_ok = origin.is_none_or(|o| o.to_str().is_ok_and(origin_is_loopback));
+    host_ok && origin_ok
 }
