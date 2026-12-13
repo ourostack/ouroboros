@@ -76,7 +76,22 @@ impl<T> Bounded<T> {
     pub fn contains(&self, key: &str) -> bool {
         self.items.contains_key(key)
     }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Entries oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.order
+            .iter()
+            .filter_map(|k| self.items.get(k).map(|v| (k, v)))
+    }
 }
+
+/// Most conversations remembered, in memory and on disk; the oldest learned is dropped past
+/// this, so a busy tenant cannot grow either forever.
+pub const MAX_CONVERSATIONS: usize = 4096;
 
 /// On-disk JSON entry for `--conversations-file`: enables proactive outbound sends on boot for
 /// known conversations and persists newly verified inbound `serviceUrl`s across restarts.
@@ -101,7 +116,7 @@ pub struct Hub {
     options: Mutex<Bounded<Vec<Option<ApprovalChoice>>>>,
     paused: AtomicBool,
     conversations_file: Option<PathBuf>,
-    persisted: Mutex<BTreeMap<String, StoredConversationRef>>,
+    persisted: Mutex<Bounded<StoredConversationRef>>,
     file_lock: Mutex<()>,
 }
 
@@ -114,12 +129,12 @@ impl Default for Hub {
 impl Hub {
     pub fn new() -> Self {
         Self {
-            conversations: Mutex::new(Bounded::new(4096)),
+            conversations: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
             replies: Mutex::new(ReplyMap::new(4096)),
             options: Mutex::new(Bounded::new(1024)),
             paused: AtomicBool::new(false),
             conversations_file: None,
-            persisted: Mutex::new(BTreeMap::new()),
+            persisted: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
             file_lock: Mutex::new(()),
         }
     }
@@ -180,7 +195,7 @@ impl Hub {
                             },
                         },
                     );
-                    persisted.insert(conv_id, entry);
+                    persisted.insert(&conv_id, entry);
                 }
             }
         }
@@ -190,6 +205,11 @@ impl Hub {
 
     pub fn conversations_file(&self) -> Option<&Path> {
         self.conversations_file.as_deref()
+    }
+
+    /// Conversation references kept in the conversations file (loaded or learned since).
+    pub fn persisted_count(&self) -> usize {
+        lock(&self.persisted).len()
     }
 
     pub fn remember(&self, conv_id: &str, r: ConversationRef) {
@@ -244,8 +264,11 @@ impl Hub {
                     return Ok(());
                 }
             }
-            persisted.insert(conv_id.to_string(), merged);
-            persisted.clone()
+            persisted.insert(conv_id, merged);
+            persisted
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>()
         };
         write_conversations_atomic(path, &snapshot)
     }

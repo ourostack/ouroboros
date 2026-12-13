@@ -6,18 +6,26 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{OsKeychainKeyStore, load_or_mint_seed, reject_plaintext_key_path};
 use sense_a2a::seen::FileSeenLedger;
-use sense_a2a::{A2AConfig, A2ASense, DirectSendOptions, send_direct};
-use std::path::PathBuf;
+use sense_a2a::{
+    A2AConfig, A2ASense, DirectSendOptions, load_peers_file, resolve_peers_file, send_direct,
+};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage:
   sense-a2a (--sense-socket <path> | --stdio) --token-file <path> \\
     --agent-name <name> --listen <addr:port> --public-url <url> --seen-dir <path> \\
-    [--keychain-service <svc>] [--identity-id <id>]
+    [--keychain-service <svc>] [--identity-id <id>] [--peers-file <path>] [--state-dir <path>]
   sense-a2a send --to <url> --text <msg> [--agent-name <name>] \\
     [--keychain-service <svc>] [--identity-id <id>] [--to-did <did>] \\
-    [--conversation-id <id>] [--ephemeral]";
+    [--conversation-id <id>] [--ephemeral]
+
+  --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
+                \"url\": \"https://...\"}]}, with optional relayHandle and relaySendCredential;
+                defaults to <state>/senses/a2a/peers.json when that file exists
+  --state-dir   the bundle state directory; defaults to the one the token file or socket
+                sits in";
 
 struct StderrSink;
 
@@ -40,6 +48,8 @@ struct Args {
     seen_dir: Option<PathBuf>,
     keychain_service: Option<String>,
     identity_id: Option<String>,
+    peers_file: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     plaintext_key_file: Option<PathBuf>,
 }
 
@@ -57,6 +67,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--seen-dir" => a.seen_dir = Some(val("--seen-dir")?.into()),
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--identity-id" => a.identity_id = Some(val("--identity-id")?),
+            "--peers-file" => a.peers_file = Some(val("--peers-file")?.into()),
+            "--state-dir" => a.state_dir = Some(val("--state-dir")?.into()),
             "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
                 a.plaintext_key_file = Some(val(&flag)?.into());
             }
@@ -165,22 +177,35 @@ fn run() -> Result<(), String> {
         reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
     }
     let connector = host_connector(&a)?;
-    let sense_token = read_secret(&a.token_file.ok_or("--token-file is required")?, "token")?;
+    let token_file = a.token_file.ok_or("--token-file is required")?;
+    let sense_token = read_secret(&token_file, "token")?;
     let agent_name = a.agent_name.ok_or("--agent-name is required")?;
     let listen = a.listen.ok_or("--listen is required")?;
     let public_url = a.public_url.ok_or("--public-url is required")?;
     let seen_dir = a.seen_dir.ok_or("--seen-dir is required")?;
+    let peers_file = resolve_peers_file(
+        a.peers_file.as_deref(),
+        a.state_dir.as_deref(),
+        Some(&token_file),
+        a.socket.as_deref().map(Path::new),
+    );
+    let peers = match &peers_file {
+        Some(path) => load_peers_file(path)?,
+        None => Default::default(),
+    };
+    // Every local check runs before the keychain is opened, so a bad flag never reaches it.
+    let seen = Arc::new(
+        FileSeenLedger::open(&seen_dir, ouro_sense_sdk::now_ms())
+            .map_err(|e| format!("cannot open seen ledger: {e}"))?,
+    );
 
     let svc = a.keychain_service.unwrap_or_else(|| "bot.ouro.a2a".into());
     let id_key = a.identity_id.unwrap_or_else(|| agent_name.clone());
     let store = OsKeychainKeyStore::new(&svc);
     let seed = load_or_mint_seed(&store, &id_key).map_err(|e| e.to_string())?;
     let identity = A2AIdentity::from_seed(seed);
-    let seen = Arc::new(
-        FileSeenLedger::open(&seen_dir, ouro_sense_sdk::now_ms())
-            .map_err(|e| format!("cannot open seen ledger: {e}"))?,
-    );
-    let cfg = A2AConfig::new(&agent_name, &listen, &public_url);
+    let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
+    cfg.peers = peers;
     let sense = A2ASense::start(
         cfg,
         &sense_token,

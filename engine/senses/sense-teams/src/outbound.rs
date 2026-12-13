@@ -9,14 +9,24 @@ use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
-    ComposedUi, DeliveryReceipt, OutboundKind, OutboundParams, RpcError, SenseHandler,
-    TypingParams, TypingState, code, now_ms,
+    AttachmentRef, ComposedUi, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
+    SenseHandler, TypingParams, TypingState, code, now_ms,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// Failed attempts to settle a finished stream before it is given up on. Upkeep retries a
+/// retryable failure with exponential backoff (or Teams' `Retry-After`) until then, and gives
+/// up on a terminal one at once, so a broken edit can never spin the upkeep thread.
+pub const MAX_STREAM_FLUSH_ATTEMPTS: u32 = 6;
+const STREAM_FLUSH_BASE_BACKOFF_MS: u64 = 1_000;
 const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
+/// How long a settled stream is remembered, so a late final for it edits instead of reposting.
+const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
+/// Attachments named one by one in a "not delivered" note; the rest are counted.
+const MAX_LISTED_ATTACHMENTS: usize = 10;
+const MAX_ATTACHMENT_LABEL_CHARS: usize = 80;
 
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
@@ -86,9 +96,14 @@ struct Stream {
     composed_ui: Option<ComposedUi>,
     card_sent: bool,
     extra_sent: usize,
+    /// Settled means nothing more will be tried: the final text landed, or it was given up on.
     settled: bool,
     touched_ms: u64,
     retry_not_before_ms: u64,
+    /// Failed attempts to settle the finished stream; see [`MAX_STREAM_FLUSH_ATTEMPTS`].
+    flush_failures: u32,
+    /// Attachments sent with this stream, listed in a note under the final text.
+    undelivered: Vec<AttachmentRef>,
 }
 
 struct Typing {
@@ -187,16 +202,12 @@ impl TeamsHandler {
         p: &OutboundParams,
         conv: &ConversationRef,
     ) -> Result<DeliveryReceipt, RpcError> {
-        let mut text = match &p.composed_ui {
+        let body = match &p.composed_ui {
             Some(ui) => fallback_text(ui),
             None => p.text.clone(),
         };
-        if !p.attachments.is_empty() {
-            text.push_str(&format!(
-                "\n\n({} attachment(s) not delivered: this sense cannot upload media)",
-                p.attachments.len()
-            ));
-        }
+        self.report_undelivered(p.attachments.len());
+        let text = with_attachment_note(&body, &p.attachments);
         let parts = self.render(&text);
         let card = p.composed_ui.as_ref().map(adaptive_card);
         if card.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
@@ -248,7 +259,9 @@ impl TeamsHandler {
             .stream_id
             .clone()
             .ok_or_else(|| RpcError::new(code::TERMINAL, "stream_start needs a stream_id"))?;
-        if let Some(existing) = lock(&self.streams).get(&sid).cloned() {
+        // Release the stream map before locking a stream: upkeep locks them in that order too.
+        let existing = lock(&self.streams).get(&sid).cloned();
+        if let Some(existing) = existing {
             let id = lock(&existing).message_id.clone();
             return Ok(self.done(&p.idempotency_key, &id));
         }
@@ -274,7 +287,7 @@ impl TeamsHandler {
             .api
             .send(&p.conversation_id, conv, reply_to.as_deref(), &activity)?;
         self.stop_typing(&p.conversation_id);
-        let stream = Stream {
+        let mut stream = Stream {
             conv_id: p.conversation_id.clone(),
             conv: conv.clone(),
             reply_to,
@@ -288,7 +301,10 @@ impl TeamsHandler {
             settled: false,
             touched_ms: now,
             retry_not_before_ms: 0,
+            flush_failures: 0,
+            undelivered: Vec::new(),
         };
+        self.keep_undelivered(&mut stream, &p.attachments);
         lock(&self.streams).insert(sid, Arc::new(Mutex::new(stream)));
         Ok(self.done(&p.idempotency_key, &id))
     }
@@ -301,6 +317,7 @@ impl TeamsHandler {
         let now = now_ms();
         s.touched_ms = now;
         s.latest = p.text.clone();
+        self.keep_undelivered(&mut s, &p.attachments);
         if now >= s.retry_not_before_ms
             && let Some(text) = s.session.update(&p.text, now)
         {
@@ -339,31 +356,20 @@ impl TeamsHandler {
             return self.send_message(p, conv);
         };
         let mut s = lock(&stream);
-        s.touched_ms = now_ms();
+        let now = now_ms();
+        s.touched_ms = now;
+        self.keep_undelivered(&mut s, &p.attachments);
         if let Some(ui) = &p.composed_ui {
-            let mut text = fallback_text(ui);
-            if !p.attachments.is_empty() {
-                text.push_str(&format!(
-                    "\n\n({} attachment(s) not delivered: this sense cannot upload media)",
-                    p.attachments.len()
-                ));
-            }
-            s.latest = text;
+            s.latest = fallback_text(ui);
             s.composed_ui = Some(ui.clone());
-        } else if !p.text.trim().is_empty() || !p.attachments.is_empty() {
-            let mut text = p.text.clone();
-            if !p.attachments.is_empty() {
-                text.push_str(&format!(
-                    "\n\n({} attachment(s) not delivered: this sense cannot upload media)",
-                    p.attachments.len()
-                ));
-            }
-            s.latest = text;
+        } else if !p.text.trim().is_empty() {
+            s.latest = p.text.clone();
         }
         let latest = s.latest.clone();
         let _ = s.session.finalize(&latest);
-        self.reconcile(&mut s)?;
-        s.settled = true;
+        // The host asked for this final, so it is always tried, even inside a backoff window
+        // or after upkeep gave up; the host keeps its own retry budget.
+        self.settle(&mut s, now)?;
         let id = s.message_id.clone();
         let ui = s.composed_ui.clone();
         drop(s);
@@ -385,10 +391,91 @@ impl TeamsHandler {
         lock(&self.streams).get(sid).cloned()
     }
 
+    /// Records attachments that arrived with a stream frame; they are listed under the final
+    /// text, since this sense cannot upload them.
+    fn keep_undelivered(&self, s: &mut Stream, attachments: &[AttachmentRef]) {
+        let before = s.undelivered.len();
+        for a in attachments {
+            if !s.undelivered.iter().any(|known| known.handle == a.handle) {
+                s.undelivered.push(a.clone());
+            }
+        }
+        self.report_undelivered(s.undelivered.len() - before);
+    }
+
+    fn report_undelivered(&self, count: usize) {
+        if count > 0 {
+            emit(
+                self.telemetry.as_ref(),
+                "attachments_not_delivered",
+                Level::Warn,
+                &[("count", count.into())],
+            );
+        }
+    }
+
+    /// One attempt to make a finished stream's final text land. A failure is counted: a
+    /// retryable one backs off, a terminal one or the attempt cap gives the stream up.
+    fn settle(&self, s: &mut Stream, now: u64) -> Result<(), RpcError> {
+        match self.reconcile(s) {
+            Ok(()) => {
+                s.settled = true;
+                s.retry_not_before_ms = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.flush_failed(s, &e, now);
+                Err(e)
+            }
+        }
+    }
+
+    fn flush_failed(&self, s: &mut Stream, e: &RpcError, now: u64) {
+        s.flush_failures = s.flush_failures.saturating_add(1);
+        let attempts = s.flush_failures;
+        let http_status = e
+            .data
+            .as_ref()
+            .and_then(|d| d.get("http_status"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if e.code != code::RETRYABLE || attempts >= MAX_STREAM_FLUSH_ATTEMPTS {
+            s.settled = true;
+            emit(
+                self.telemetry.as_ref(),
+                "stream_flush_abandoned",
+                Level::Error,
+                &[
+                    ("code", e.code.into()),
+                    ("http_status", http_status),
+                    ("attempts", attempts.into()),
+                ],
+            );
+            return;
+        }
+        let backoff = retry_after_ms(e).unwrap_or_else(|| {
+            STREAM_FLUSH_BASE_BACKOFF_MS.saturating_mul(1u64 << (attempts - 1).min(16))
+        });
+        let wait = backoff.min(MAX_STREAM_RETRY_BACKOFF_MS);
+        s.retry_not_before_ms = now.saturating_add(wait);
+        emit(
+            self.telemetry.as_ref(),
+            "stream_flush_failed",
+            Level::Warn,
+            &[
+                ("code", e.code.into()),
+                ("http_status", http_status),
+                ("attempt", attempts.into()),
+                ("retry_in_ms", wait.into()),
+            ],
+        );
+    }
+
     /// Makes the screen match the stream's latest text: the first chunk is an edit of the
-    /// streamed message, any overflow follows as new messages.
+    /// streamed message, any overflow follows as new messages. Only for finished streams, so
+    /// the attachments note goes under the text here.
     fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
-        let parts = self.render(&s.latest);
+        let parts = self.render(&with_attachment_note(&s.latest, &s.undelivered));
         let Some(first) = parts.first() else {
             return Ok(());
         };
@@ -438,40 +525,34 @@ impl TeamsHandler {
         Ok(())
     }
 
-    /// Background upkeep: flushes streams the host stopped feeding, refreshes typing
-    /// indicators and drops old settled streams. Safe to call as often as every second.
+    /// Background upkeep: flushes streams the host stopped feeding, retries failed final edits
+    /// within [`MAX_STREAM_FLUSH_ATTEMPTS`], refreshes typing indicators and drops old settled
+    /// streams. Safe to call as often as every second.
     pub fn tick(&self, now: u64) {
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let mut expired = Vec::new();
         for (sid, stream) in streams {
             let mut s = lock(&stream);
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
             }
             if s.session.is_finalized() && !s.settled && now >= s.retry_not_before_ms {
-                match self.reconcile(&mut s) {
-                    Ok(()) => {
-                        s.settled = true;
-                        s.retry_not_before_ms = 0;
-                    }
-                    Err(e) => {
-                        if let Some(ms) = retry_after_ms(&e) {
-                            s.retry_not_before_ms =
-                                now.saturating_add(ms.min(MAX_STREAM_RETRY_BACKOFF_MS));
-                        }
-                        emit(
-                            self.telemetry.as_ref(),
-                            "stream_flush_failed",
-                            Level::Warn,
-                            &[("code", e.code.into())],
-                        );
-                    }
-                }
+                let _ = self.settle(&mut s, now);
             }
-            if s.settled && now.saturating_sub(s.touched_ms) > 600_000 {
-                lock(&self.streams).remove(&sid);
+            if s.settled && now.saturating_sub(s.touched_ms) > SETTLED_STREAM_RETENTION_MS {
+                expired.push((sid, Arc::clone(&stream)));
+            }
+        }
+        if !expired.is_empty() {
+            // Only after every stream lock is released: `stream_start` takes the map first.
+            let mut map = lock(&self.streams);
+            for (sid, stream) in expired {
+                if map.get(&sid).is_some_and(|live| Arc::ptr_eq(live, &stream)) {
+                    map.remove(&sid);
+                }
             }
         }
         let mut typing = lock(&self.typing);
@@ -507,11 +588,79 @@ impl TeamsHandler {
             let mut s = lock(&stream);
             let latest = s.latest.clone();
             let _ = s.session.finalize(&latest);
-            if !s.settled && self.reconcile(&mut s).is_ok() {
-                s.settled = true;
+            if !s.settled {
+                let _ = self.settle(&mut s, now_ms());
             }
         }
     }
+}
+
+/// `text` with the note for attachments Teams cannot receive from this sense under it.
+fn with_attachment_note(text: &str, attachments: &[AttachmentRef]) -> String {
+    match attachment_note(attachments) {
+        None => text.to_string(),
+        Some(note) if text.trim().is_empty() => note,
+        Some(note) => format!("{text}\n\n{note}"),
+    }
+}
+
+/// Stands in for attachments this sense cannot upload: how many, why, then one line per file
+/// with its name, type and size, so the reader knows exactly what is missing.
+fn attachment_note(attachments: &[AttachmentRef]) -> Option<String> {
+    let count = attachments.len();
+    if count == 0 {
+        return None;
+    }
+    let plural = if count == 1 { "" } else { "s" };
+    let mut note = format!(
+        "({count} attachment{plural} not delivered: this Teams connection cannot upload files)"
+    );
+    for (i, a) in attachments.iter().take(MAX_LISTED_ATTACHMENTS).enumerate() {
+        let name = one_line(a.name.as_deref().unwrap_or_default())
+            .unwrap_or_else(|| format!("attachment {}", i + 1));
+        let mime = one_line(&a.mime).unwrap_or_else(|| "unknown type".into());
+        note.push_str(&format!("\n- `{name}` ({mime}, {})", human_size(a.bytes)));
+    }
+    if count > MAX_LISTED_ATTACHMENTS {
+        note.push_str(&format!("\n- and {} more", count - MAX_LISTED_ATTACHMENTS));
+    }
+    Some(note)
+}
+
+/// A label safe for one Markdown list line inside a code span: no control characters or
+/// backticks, whitespace collapsed, long labels cut.
+fn one_line(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() <= MAX_ATTACHMENT_LABEL_CHARS {
+        return Some(cleaned);
+    }
+    let mut cut: String = cleaned
+        .chars()
+        .take(MAX_ATTACHMENT_LABEL_CHARS - 1)
+        .collect();
+    cut.push('\u{2026}');
+    Some(cut)
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 impl SenseHandler for TeamsHandler {

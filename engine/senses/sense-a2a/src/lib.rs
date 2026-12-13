@@ -9,9 +9,13 @@
 //!   zero plaintext signing keys on disk, plus narrowed `DelegatedCommandScope` grants.
 //! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
 //!   at edge) + offline `friends-relay` client.
+//! - A peer directory (`peers::load_peers_file`) naming who can be messaged and how, and
+//!   outbound delivery judged by the peer's own JSON-RPC answer: a refusal is an error, never
+//!   a receipt, and only an unreached peer falls back to its relay.
 
 pub mod crypto;
 pub mod keystore;
+pub mod peers;
 pub mod relay;
 pub mod seen;
 pub mod sense;
@@ -27,6 +31,7 @@ pub use keystore::{
     A2AKeyStore, DelegatedCommandScope, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore,
     VaultBackend, VaultKeyStore, reject_plaintext_key_path,
 };
+pub use peers::{bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file};
 pub use relay::{RelayClient, RelayConfig, RelayMessage};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};

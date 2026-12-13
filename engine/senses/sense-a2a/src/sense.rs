@@ -1,28 +1,122 @@
 //! `A2ASense` and `A2AHandler`: wires Sense Protocol v1, sealed direct-first outbound delivery
 //! with optional `friends-relay` fallback, and clean shutdown.
+//!
+//! A direct send is judged by the peer's JSON-RPC answer, on any HTTP status. A `result` means
+//! the peer took the message (unless its task was rejected, failed or canceled); an `error`
+//! means it refused, and a refusal is never relayed. Anything else (no connection, a timeout,
+//! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to its
+//! relay inbox when it has one, so a copy that did arrive is dropped by the peer's seen ledger.
 
 use crate::SENSE_ID;
 use crate::crypto::{
-    A2AIdentity, FriendsKind, decode_did_key, seal_envelope, x25519_public_from_ed25519,
+    A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, seal_envelope,
+    x25519_public_from_ed25519,
 };
 use crate::relay::RelayClient;
 use crate::seen::SeenLedger;
-use crate::server::{A2AHttpServer, RateLimitConfig, ServerStartParams};
-use ouro_sense_sdk::telemetry::TelemetrySink;
+use crate::server::{A2AHttpServer, RateLimitConfig, ServerStartParams, valid_conversation_id};
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
     SenseClient, SenseHandler, code, now_ms,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// Gateway answers that can come after the request reached the peer: a bad gateway after the
+/// peer failed mid-turn, a gateway timeout, and Cloudflare's origin errors and timeouts.
+const MAY_HAVE_ARRIVED_STATUSES: [u16; 7] = [502, 504, 520, 521, 522, 523, 524];
+/// JSON-RPC "method not found": the peer speaks the A2A 1.0 name, `SendMessage`.
+const METHOD_NOT_FOUND: i64 = -32601;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn event(name: &'static str, level: Level) -> TelemetryEvent {
+    TelemetryEvent::new("sense_a2a", name, level, now_ms())
+}
+
+/// What a direct send came to.
+enum Direct {
+    /// The peer took the message; `state` is the task state it reported.
+    Accepted { state: String },
+    /// The peer answered and did not take it: `code` and `reason` are its own.
+    Refused { code: i64, reason: String },
+    /// No answer from the peer itself.
+    NotReached {
+        detail: String,
+        may_have_arrived: bool,
+    },
+}
+
+/// Failures that prove the request never left this machine.
+fn never_sent(kind: ureq::ErrorKind) -> bool {
+    use ureq::ErrorKind as K;
+    matches!(
+        kind,
+        K::InvalidUrl
+            | K::UnknownScheme
+            | K::Dns
+            | K::InsecureRequestHttpsOnly
+            | K::ConnectionFailed
+            | K::InvalidProxyUrl
+            | K::ProxyConnect
+            | K::ProxyUnauthorized
+    )
+}
+
+/// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
+/// request; an error status may carry a `null` id, from a peer that could not read the request.
+fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Result<Value, (i64, String)>> {
+    let answer: Value = serde_json::from_str(body).ok()?;
+    if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let answered = answer.get("id");
+    let ours = answered.and_then(Value::as_str) == Some(id);
+    let anonymous = answered.is_none_or(Value::is_null);
+    if !ours && !(status >= 300 && anonymous) {
+        return None;
+    }
+    if let Some(error) = answer.get("error") {
+        let code = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .unwrap_or(code::INTERNAL_ERROR);
+        let reason = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given");
+        return Some(Err((code, reason.to_string())));
+    }
+    answer.get("result").cloned().map(Ok)
+}
+
+/// A JSON-RPC `result`: the message was taken unless the task it started was turned down.
+fn judge_result(result: &Value) -> Direct {
+    let task = result.get("task").unwrap_or(result);
+    let state = match task.pointer("/status/state").and_then(Value::as_str) {
+        Some(state) => state.to_string(),
+        None if task.get("kind").and_then(Value::as_str) == Some("message") => "message".into(),
+        None => "unknown".into(),
+    };
+    let plain = state.trim_start_matches("TASK_STATE_").to_ascii_lowercase();
+    let reason = match plain.as_str() {
+        "rejected" => "rejected the message",
+        "failed" => "could not process the message",
+        "canceled" | "cancelled" => "canceled the message",
+        _ => return Direct::Accepted { state },
+    };
+    Direct::Refused {
+        code: code::TERMINAL,
+        reason: format!("{reason} (task state `{state}`)"),
+    }
 }
 
 pub fn capabilities() -> Capabilities {
@@ -96,6 +190,7 @@ pub struct A2AHandler {
     relay: Option<Arc<RelayClient>>,
     agent: ureq::Agent,
     shutdown: Arc<ShutdownSignal>,
+    telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
 }
@@ -106,6 +201,7 @@ impl A2AHandler {
         peers: HashMap<String, PeerEndpoint>,
         relay: Option<Arc<RelayClient>>,
         shutdown: Arc<ShutdownSignal>,
+        telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -119,6 +215,7 @@ impl A2AHandler {
             relay,
             agent,
             shutdown,
+            telemetry,
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
         }
@@ -126,6 +223,65 @@ impl A2AHandler {
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
         lock(&self.peers).insert(peer.peer_did.clone(), peer);
+    }
+
+    /// Posts the sealed message as `message/send`, and once more as `SendMessage` when the
+    /// peer does not know the first name.
+    fn post_direct(&self, url: &str, id: &str, sealed: &SealedEnvelope) -> Direct {
+        let mut method = "message/send";
+        loop {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {
+                    "message": {
+                        "kind": "message",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"kind": "data", "data": sealed}]
+                    }
+                }
+            });
+            let sent = self
+                .agent
+                .post(url)
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string());
+            let (status, text) = match sent {
+                Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+                Err(ureq::Error::Status(status, r)) => {
+                    (status, r.into_string().unwrap_or_default())
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    return Direct::NotReached {
+                        detail: t.to_string(),
+                        may_have_arrived: !never_sent(t.kind()),
+                    };
+                }
+            };
+            match json_rpc_answer(status, &text, id) {
+                Some(Err((METHOD_NOT_FOUND, _))) if method == "message/send" => {
+                    method = "SendMessage";
+                }
+                Some(Err((code, reason))) => return Direct::Refused { code, reason },
+                Some(Ok(result)) => return judge_result(&result),
+                None => {
+                    return Direct::NotReached {
+                        detail: format!("HTTP {status} that is not a JSON-RPC answer"),
+                        may_have_arrived: MAY_HAVE_ARRIVED_STATUSES.contains(&status),
+                    };
+                }
+            }
+        }
+    }
+
+    fn settle(&self, key: String, external_message_id: String, now: u64) -> DeliveryReceipt {
+        let receipt = DeliveryReceipt {
+            external_message_id,
+            delivered_at: now,
+        };
+        lock(&self.receipts).insert(key, receipt.clone());
+        receipt
     }
 }
 
@@ -149,7 +305,11 @@ impl SenseHandler for A2AHandler {
             .ok_or_else(|| {
                 RpcError::new(
                     code::TERMINAL,
-                    format!("unknown A2A peer `{}`", p.conversation_id),
+                    format!(
+                        "unknown A2A peer `{}`: add it to the peers file (--peers-file, or \
+                         <state>/senses/a2a/peers.json) with its url or relay contact",
+                        p.conversation_id
+                    ),
                 )
             })?;
         let ed_pub = decode_did_key(&peer.peer_did).ok_or_else(|| {
@@ -158,12 +318,19 @@ impl SenseHandler for A2AHandler {
         let x_pub = x25519_public_from_ed25519(&ed_pub)
             .ok_or_else(|| RpcError::new(code::TERMINAL, "cannot derive peer X25519 key"))?;
         let now = now_ms();
-        let plain = json!({
+        let mut plain = json!({
             "fromAgentId": self.identity.did,
             "text": p.text,
-            "conversationId": p.conversation_id,
             "issuedAtMs": now,
         });
+        // The thread is the peer's own conversation id: sending it back keeps the reply in
+        // that conversation. The conversation is the peer, which it knows already.
+        if let (Some(thread), Some(fields)) = (
+            p.thread_id.as_deref().filter(|t| valid_conversation_id(t)),
+            plain.as_object_mut(),
+        ) {
+            fields.insert("conversationId".into(), json!(thread));
+        }
         let sealed = seal_envelope(
             &plain,
             FriendsKind::Message,
@@ -173,56 +340,91 @@ impl SenseHandler for A2AHandler {
         )
         .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
 
-        let rpc_body = json!({
-            "jsonrpc": "2.0",
-            "id": p.idempotency_key,
-            "method": "message/send",
-            "params": {
-                "message": {
-                    "kind": "message",
-                    "role": "ROLE_AGENT",
-                    "parts": [{
-                        "kind": "data",
-                        "data": sealed,
-                    }]
-                }
-            }
-        });
+        let did = peer.peer_did.as_str();
+        let key = p.idempotency_key;
 
-        let mut delivered_via = None;
+        let mut unreached = None;
         if let Some(url) = &peer.direct_url {
-            let resp = self
-                .agent
-                .post(url)
-                .set("Content-Type", "application/json")
-                .send_string(&rpc_body.to_string());
-            if resp.is_ok() {
-                delivered_via = Some(format!("direct:{}", p.idempotency_key));
+            match self.post_direct(url, &key, &sealed) {
+                Direct::Accepted { state } => {
+                    self.telemetry.emit(
+                        event("a2a_delivered", Level::Info)
+                            .attr("rung", "direct")
+                            .attr("state", state.as_str()),
+                    );
+                    return Ok(self.settle(key.clone(), format!("direct:{key}"), now));
+                }
+                Direct::Refused {
+                    code: peer_code,
+                    reason,
+                } => {
+                    // The peer answered, so it was reached: relaying would only ask again.
+                    let busy = matches!(peer_code, code::BACKPRESSURE | code::RETRYABLE);
+                    self.telemetry.emit(
+                        event("a2a_refused", Level::Warn)
+                            .attr("peer_code", peer_code)
+                            .attr("reason", reason.as_str()),
+                    );
+                    let mut err = if busy {
+                        RpcError::new(
+                            code::RETRYABLE,
+                            format!("peer `{did}` is busy and did not take the message: {reason}"),
+                        )
+                    } else {
+                        RpcError::new(
+                            code::TERMINAL,
+                            format!("peer `{did}` refused the message: {reason}"),
+                        )
+                    };
+                    err.data = Some(json!({"verdict": "refused", "peer_code": peer_code}));
+                    return Err(err);
+                }
+                Direct::NotReached {
+                    detail,
+                    may_have_arrived,
+                } => unreached = Some((detail, may_have_arrived)),
             }
         }
-        if delivered_via.is_none()
-            && let (Some(relay), Some(handle), Some(cred)) = (
-                &self.relay,
-                peer.relay_handle.as_deref(),
-                peer.relay_send_credential.as_deref(),
-            )
-        {
-            relay.enqueue_for_peer(handle, cred, &peer.peer_did, &sealed)?;
-            delivered_via = Some(format!("relay:{}", p.idempotency_key));
-        }
-
-        let ext_id = delivered_via.ok_or_else(|| {
-            RpcError::new(
-                code::RETRYABLE,
-                "peer unreachable directly and no relay configured",
-            )
-        })?;
-        let receipt = DeliveryReceipt {
-            external_message_id: ext_id,
-            delivered_at: now,
+        let (detail, may_have_arrived) =
+            unreached.unwrap_or_else(|| ("it has no url".into(), false));
+        let fate = if may_have_arrived {
+            "it may have been delivered"
+        } else {
+            "it was not delivered"
         };
-        lock(&self.receipts).insert(p.idempotency_key, receipt.clone());
-        Ok(receipt)
+
+        let contact = peer
+            .relay_handle
+            .as_deref()
+            .zip(peer.relay_send_credential.as_deref());
+        let (Some(relay), Some((handle, credential))) = (&self.relay, contact) else {
+            let why = if contact.is_some() {
+                "this sense has no relay configured to queue it at the peer's relay inbox"
+            } else {
+                "the peer has shared no relay contact to queue it for later"
+            };
+            let mut err = RpcError::new(
+                code::RETRYABLE,
+                format!("peer `{did}` not reachable directly ({detail}); {fate}, and {why}"),
+            );
+            err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
+            return Err(err);
+        };
+        // The same sealed bytes: if the direct copy did arrive, the peer drops this one.
+        if let Err(mut err) = relay.enqueue_for_peer(handle, credential, did, &sealed) {
+            err.message = format!(
+                "peer `{did}` not reachable directly ({detail}) or through its relay ({}); {fate}",
+                err.message
+            );
+            err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
+            return Err(err);
+        }
+        self.telemetry.emit(
+            event("a2a_delivered", Level::Info)
+                .attr("rung", "relay")
+                .attr("direct_may_have_arrived", may_have_arrived),
+        );
+        Ok(self.settle(key.clone(), format!("relay:{key}"), now))
     }
 
     fn pause(&self, paused: bool) {
@@ -231,6 +433,41 @@ impl SenseHandler for A2AHandler {
 
     fn shutdown(&self, _reason: &str) {
         self.shutdown.trigger();
+    }
+}
+
+/// Says at startup who can be messaged, so a missing peer directory shows up before the
+/// first reply fails.
+fn report_peers(
+    peers: &HashMap<String, PeerEndpoint>,
+    has_relay: bool,
+    telemetry: &dyn TelemetrySink,
+) {
+    let direct = peers.values().filter(|p| p.direct_url.is_some()).count();
+    let relayed = peers.values().filter(|p| p.relay_handle.is_some()).count();
+    telemetry.emit(
+        event("peers_loaded", Level::Info)
+            .attr("count", peers.len())
+            .attr("direct", direct)
+            .attr("relay", relayed),
+    );
+    if peers.is_empty() {
+        telemetry.emit(event("no_peers", Level::Warn).attr(
+            "detail",
+            "no peers are configured, so replies to other agents cannot be sent; pass \
+             --peers-file or add <state>/senses/a2a/peers.json",
+        ));
+    }
+    if relayed > 0 && !has_relay {
+        telemetry.emit(
+            event("relay_not_configured", Level::Warn)
+                .attr("peers", relayed)
+                .attr(
+                    "detail",
+                    "some peers have a relay contact, but this sense has no relay configured, \
+                     so they are reached directly or not at all",
+                ),
+        );
     }
 }
 
@@ -252,12 +489,14 @@ impl A2ASense {
         host: Arc<dyn Connector>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
+        report_peers(&cfg.peers, relay.is_some(), telemetry.as_ref());
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(A2AHandler::new(
             identity.clone(),
             cfg.peers.clone(),
             relay,
             Arc::clone(&shutdown),
+            Arc::clone(&telemetry),
         ));
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),

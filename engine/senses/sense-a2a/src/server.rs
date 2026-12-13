@@ -160,8 +160,18 @@ impl A2AHttpServer {
     }
 }
 
+/// Friends' limit on a conversation id, in UTF-16 code units as JavaScript counts them.
+pub const MAX_CONVERSATION_ID_CHARS: usize = 256;
+
+/// A conversation id friends accepts: not blank, and at most 256 UTF-16 code units.
+pub fn valid_conversation_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.encode_utf16().count() <= MAX_CONVERSATION_ID_CHARS
+}
+
 /// Verifies a sealed envelope and converts it into Sense Protocol `InboundParams`.
-/// Shared by both the HTTP endpoint and the offline relay inbox.
+/// Shared by both the HTTP endpoint and the offline relay inbox. The conversation is the
+/// signer, so a reply reaches it through the peer directory; the envelope's conversation id
+/// becomes the thread.
 pub fn verify_and_build_inbound(
     sealed: &SealedEnvelope,
     identity: &A2AIdentity,
@@ -189,13 +199,15 @@ pub fn verify_and_build_inbound(
             BindingOutcome::Rejected(_) => return Err((401, "binding_or_freshness_rejected")),
         };
 
-    let conversation_id = opened
+    // Replies go to the peer, so the peer is the conversation. Its signed conversation id
+    // (friends' A2A `contextId`) names the thread, and the reply carries it back.
+    let thread_id = opened
         .envelope
         .get("conversationId")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&opened.signer_did)
-        .to_string();
+        .filter(|id| valid_conversation_id(id))
+        .filter(|id| *id != opened.signer_did && *id != identity.did)
+        .map(str::to_string);
 
     let content_blocks = if let Some(ans) = opened
         .envelope
@@ -238,8 +250,8 @@ pub fn verify_and_build_inbound(
     let params = InboundParams {
         idempotency_key: format!("a2a:{seen_key}"),
         transport: TRANSPORT.into(),
-        conversation_id,
-        thread_id: None,
+        conversation_id: opened.signer_did.clone(),
+        thread_id,
         sender_external_id: opened.signer_did.clone(),
         sent_at: now,
         content_blocks,

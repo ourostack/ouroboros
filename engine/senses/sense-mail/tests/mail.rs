@@ -389,6 +389,7 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
         autonomy_policy: None,
         poll_interval: Duration::ZERO,
         embedded_smtp_enabled: false,
+        threads_file: None,
     };
     let adapter = Arc::new(
         WorkSubstrateAdapter::new(WorkSubstrateConfig {
@@ -458,6 +459,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
         autonomy_policy: None,
         poll_interval: Duration::ZERO,
         embedded_smtp_enabled: true,
+        threads_file: None,
     };
     assert_eq!(
         bad_cfg.validate(),
@@ -487,6 +489,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
         }),
         poll_interval: Duration::ZERO,
         embedded_smtp_enabled: false,
+        threads_file: None,
     };
     let sense = MailSense::start(
         cfg,
