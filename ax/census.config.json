@@ -28,7 +28,8 @@
       "handlers": ["src/repertoire/tools.ts"],
       "passthrough": ["src/repertoire/mcp-tools.ts#mcpToolSchema"],
       "approvals": ["src/repertoire/tools.ts#classifyApprovalForInvocation"],
-      "reshape": ["src/heart/streaming.ts#toResponsesTools", "src/senses/voice/realtime-tool-schema.ts#realtimeToolsFromDefinitions"]
+      "reshape": ["src/heart/streaming.ts#toResponsesTools", "src/senses/voice/realtime-tool-schema.ts#realtimeToolsFromDefinitions"],
+      "skip": ["src/ouro-ax"]
     },
     {"walker": "declared-tools", "module": "dist/heart/letters/doors.js", "source": "actions/generated/mailbox-tools/tools.json", "server": "mailbox"}
   ],
