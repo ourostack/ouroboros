@@ -249,7 +249,7 @@ Plan a 1 GB Linux appliance around the resident memory each Node process takes p
 
 Use `--max-old-space-size 160` to bound V8 heap growth in both the daemon and its workers, `--worker-idle-minutes 10` to return the private-runtime worker's memory between turns, `--min-mem-available-mb 250` (adjust upward if your device reserves larger CMA buffers) to hold starts under low memory, and `--oom-score-adj 900` so the kernel reclaims Ouro before appliance services. For hosts where the Node v1 footprint remains too tight, the Rust v2 preview (`ouro-v2`) measures 9.9 MB wired idle daemon RSS with 3 connected senses and 1 bundle (`cargo run --release --locked -p ouro-eval -- bench`).
 
-The SysV script keeps the daemon's stdout log (`~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log`) under about 5 MB: it checks before each start and every 5 minutes, and past 5 MB copies the log to `ouro-daemon-stdout.log.1` and empties it in place, so at most about 10 MB is kept. Re-run `ouro service install` to pick this up on an installed service.
+The daemon rotates its own `~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log` and `ouro-daemon-stderr.log` at start and every 5 minutes by copying to a backup and truncating in place, covering launchd, systemd, SysV, and manual runs. Normal disks cap each file at 20 MiB with 2 backups; volumes smaller than 2 GiB drop to 5 MiB with 1 backup (at most about 10 MiB per stream). The SysV script also keeps `ouro-daemon-stdout.log` under about 5 MiB before each start and every 5 minutes.
 
 `ouro doctor` has a Memory section on Linux: it reports `MemAvailable` from `/proc/meminfo` and warns below the installed SysV service's `--min-mem-available-mb` floor, or 250 MB when no floor is set.
 

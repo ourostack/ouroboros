@@ -1,0 +1,2 @@
+- The daemon now rotates `~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log` and `ouro-daemon-stderr.log` on every platform (launchd, systemd, SysV, and manual runs) using copy-and-truncate at startup and every 5 minutes, capping files at 20 MiB (2 backups) normally and 5 MiB (1 backup) on volumes smaller than 2 GiB.
+- Update checks now read the lightweight npm dist-tags endpoint over HTTP instead of downloading the full multi-megabyte package metadata, and skip spawning `npm view` unless both HTTP sources fail on a host with a custom npm registry, proxy, or CA configured.

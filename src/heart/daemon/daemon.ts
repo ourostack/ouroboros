@@ -5,6 +5,7 @@ import * as path from "path"
 import { randomUUID } from "node:crypto"
 import { StringDecoder } from "node:string_decoder"
 import { getAgentBundlesRoot, getAgentRoot, getRepoRoot, setAgentName } from "../identity"
+import { DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS, rotateDaemonStdioLogs } from "./daemon-log-rotation"
 import { runAgentStateRetention } from "./state-retention"
 import {
   listAllBundleAgents,
@@ -23,7 +24,7 @@ import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-ho
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
-import { CLI_UPDATE_DIST_TAG, startUpdateChecker, stopUpdateChecker } from "../versioning/update-checker"
+import { CLI_UPDATE_DIST_TAG, fetchNpmDistTagsRegistryJson, startUpdateChecker, stopUpdateChecker } from "../versioning/update-checker"
 import { execSync } from "child_process"
 import { drainPending, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import {
@@ -606,6 +607,8 @@ export interface OuroDaemonOptions {
   orphanStartupDrain?: (socketPath: string) => Promise<void>
   /** Retention over every agent's `state/`; runs 10 minutes after start, then daily. */
   stateRetention?: () => Promise<unknown>
+  /** Rotates `~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log` and `ouro-daemon-stderr.log` on start and every 5 minutes. Null turns it off. */
+  stdioLogRotation?: (() => unknown) | null
   /** Reloads the unattended updater if launchd has lost it; 5 minutes after start, then hourly. Null turns it off. */
   updaterAgentWatch?: (() => Promise<unknown>) | null
   /** Whether another daemon already answers on the socket. Defaults to a real status probe. */
@@ -896,6 +899,12 @@ function defaultUpdaterAgentWatch(): (() => Promise<unknown>) | null {
   if (process.platform !== "darwin" || process.env.VITEST) return null
   return async () => (await import("../versioning/self-update-defaults")).restoreDefaultUpdaterAgentIfMissing()
 }
+
+// Never under a test runner: a test daemon must not rotate the host's real ~/.ouro-cli/daemon/logs.
+function defaultStdioLogRotation(): (() => unknown) | null {
+  if (process.env.VITEST) return null
+  return () => rotateDaemonStdioLogs()
+}
 /* v8 ignore stop */
 
 const STATE_RETENTION_FIRST_DELAY_MS = 10 * 60_000
@@ -941,6 +950,8 @@ export class OuroDaemon {
   private letterExpiryTimer: ReturnType<typeof setInterval> | null = null
   private stateRetentionTimer: ReturnType<typeof setTimeout> | null = null
   private readonly stateRetention: () => Promise<unknown>
+  private stdioLogRotationTimer: ReturnType<typeof setInterval> | null = null
+  private readonly stdioLogRotation: (() => unknown) | null
   private updaterAgentWatchTimer: ReturnType<typeof setTimeout> | null = null
   private readonly updaterAgentWatch: (() => Promise<unknown>) | null
   private externalEventReconcileRunning = false
@@ -1005,6 +1016,7 @@ export class OuroDaemon {
       // Only agents homed here: another machine's daemon looks after its own agents' state.
       agents: listHomeBundleAgents({ bundlesRoot: this.bundlesRoot }),
     }))
+    this.stdioLogRotation = options.stdioLogRotation !== undefined ? options.stdioLogRotation : defaultStdioLogRotation()
     this.updaterAgentWatch = options.updaterAgentWatch !== undefined ? options.updaterAgentWatch : defaultUpdaterAgentWatch()
     this.socketAnswering = options.socketAnswering ?? checkDaemonSocketAlive
     this.selfUpdateLauncher = options.selfUpdateLauncher !== undefined ? options.selfUpdateLauncher : defaultSelfUpdateLauncher()
@@ -1155,11 +1167,8 @@ export class OuroDaemon {
         } : {}),
         deps: {
           distTag: CLI_UPDATE_DIST_TAG,
-          /* v8 ignore start -- integration: real HTTP fetch @preserve */
-          fetchRegistryJson: async () => {
-            const res = await fetch("https://registry.npmjs.org/@ouro.bot/cli")
-            return res.json()
-          },
+          /* v8 ignore start -- integration: real HTTP fetch wired to unit-tested fetchNpmDistTagsRegistryJson @preserve */
+          fetchRegistryJson: () => fetchNpmDistTagsRegistryJson(),
           /* v8 ignore stop */
         },
       })
@@ -1195,6 +1204,7 @@ export class OuroDaemon {
     }, LETTER_EXPIRY_TICK_MS)
     this.letterExpiryTimer.unref?.()
     this.scheduleStateRetention(STATE_RETENTION_FIRST_DELAY_MS)
+    this.startStdioLogRotation()
     this.scheduleUpdaterAgentWatch(UPDATER_AGENT_WATCH_FIRST_DELAY_MS)
 
     // Write all managed PIDs to disk so the next daemon can clean up
@@ -1244,6 +1254,21 @@ export class OuroDaemon {
       })
     }, delayMs)
     this.stateRetentionTimer.unref?.()
+  }
+
+  private startStdioLogRotation(): void {
+    const rotate = this.stdioLogRotation
+    if (!rotate) return
+    const runPass = () => {
+      try {
+        rotate()
+      } catch {
+        // Rotation logs its own errors and must never interrupt the daemon.
+      }
+    }
+    runPass()
+    this.stdioLogRotationTimer = setInterval(runPass, DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS)
+    this.stdioLogRotationTimer.unref?.()
   }
 
   private triggerAutoStartAgents(): void {
@@ -1589,6 +1614,10 @@ export class OuroDaemon {
     if (this.stateRetentionTimer) {
       clearTimeout(this.stateRetentionTimer)
       this.stateRetentionTimer = null
+    }
+    if (this.stdioLogRotationTimer) {
+      clearInterval(this.stdioLogRotationTimer)
+      this.stdioLogRotationTimer = null
     }
     if (this.updaterAgentWatchTimer) {
       clearTimeout(this.updaterAgentWatchTimer)
