@@ -198,7 +198,8 @@ pub enum MediaFrameOutcome {
 }
 
 /// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `stop`).
-/// Enforces single-use `OuroToken` admission on `start` and calibrated barge-in on `media`.
+/// Enforces single-use `OuroToken` admission on `start` (refused outright without a live media
+/// actuator) and, on `media`, calibrated barge-in and forwarding of the caller's audio.
 pub fn handle_media_stream_frame(
     frame: &Value,
     cfg: &VoiceConfig,
@@ -211,6 +212,9 @@ pub fn handle_media_stream_frame(
     let event = frame.get("event").and_then(Value::as_str).unwrap_or("");
     match event {
         "start" => {
+            if !handler.is_media_live() {
+                return MediaFrameOutcome::Rejected("no_live_media_actuator");
+            }
             let start = frame.get("start").and_then(Value::as_object);
             let call_sid = start
                 .and_then(|s| s.get("callSid"))

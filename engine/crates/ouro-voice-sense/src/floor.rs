@@ -340,6 +340,12 @@ impl VoiceFloorController {
         self.barge_in_count
     }
 
+    /// The Twilio Media Streams `clear` frame that flushes audio already queued for the caller,
+    /// or `None` when the call has no media stream (OpenAI SIP plays its own audio).
+    pub fn clear_frame(&self) -> Option<Value> {
+        self.stream_sid.as_deref().map(twilio_clear_frame)
+    }
+
     pub fn on_call_connected(&mut self) {
         if !self.is_terminal() {
             self.phase = VoiceFloorPhase::Listening;
@@ -467,22 +473,30 @@ impl VoiceFloorController {
         }
     }
 
-    /// Handles a host-directed `response.cancel` frame cleanly regardless of VAD state.
+    /// Handles a host-directed `response.cancel` (by id, or the reply holding the floor when
+    /// `None`) regardless of VAD state. Cancelling the playing or pending reply releases the
+    /// floor; cancelling some other response leaves that reply playing; and a caller who barged
+    /// in keeps the floor until their turn is transcribed, because the host answers every
+    /// `sense.barge_in` with exactly this cancel.
     pub fn cancel_active_response(&mut self, response_id: Option<&str>) -> Value {
         let target = response_id
             .map(str::to_string)
-            .or_else(|| self.active_response_id.take())
-            .or_else(|| self.pending_response_id.take());
-        if target.as_deref() == self.active_response_id.as_deref() {
-            self.active_response_id = None;
-        }
-        if target.as_deref() == self.pending_response_id.as_deref() {
-            self.pending_response_id = None;
+            .or_else(|| self.active_response_id.clone())
+            .or_else(|| self.pending_response_id.clone());
+        if let Some(target) = target.as_deref() {
+            if self.active_response_id.as_deref() == Some(target) {
+                self.active_response_id = None;
+            }
+            if self.pending_response_id.as_deref() == Some(target) {
+                self.pending_response_id = None;
+            }
         }
         self.queued_response_id = None;
-        if !self.is_terminal() {
+        let reply_holds_floor =
+            self.active_response_id.is_some() || self.pending_response_id.is_some();
+        if !self.is_terminal() && self.owner != VoiceFloorOwner::Caller && !reply_holds_floor {
             self.owner = VoiceFloorOwner::None;
-            self.phase = VoiceFloorPhase::Listening;
+            self.phase = self.phase_after_speech();
         }
         realtime_response_cancel_frame(target.as_deref())
     }
