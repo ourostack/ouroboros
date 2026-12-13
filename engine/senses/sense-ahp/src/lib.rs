@@ -5,9 +5,17 @@
 //! sessions created through a client's `create_session` tool. Prompts arrive as
 //! `dispatchAction` (`chat/turnStarted`, `chat/pendingMessageSet`) and are handed to the host
 //! as Sense Protocol `sense.inbound` frames through [`ouro_sense_sdk::SenseClient`]; the host's
-//! replies come back as `chat/responsePart`, `chat/delta` and `chat/turnComplete`. Approval
-//! cards become `chat/inputRequested`, and the client's answer returns as an
-//! `ApprovalAnswer` carrying the host's digest unchanged.
+//! replies come back as `chat/responsePart`, `chat/delta` and `chat/turnComplete`. An approval
+//! card becomes a tool call awaiting confirmation (`chat/toolCallStart` and
+//! `chat/toolCallReady` with one option per card action), and the client's
+//! `chat/toolCallConfirmed` returns as an `ApprovalAnswer` carrying the digest the host issued
+//! for the option picked. The answered card ends its turn; Ouroboros's continued reply arrives
+//! as its own turn, so a resume that says nothing never leaves a turn open.
+//!
+//! Output to each client goes through a bounded queue that never blocks the hub: deltas still
+//! waiting for the same part merge, and a client too far behind is disconnected and catches
+//! up from a fresh snapshot when it reconnects. `GET /health` on the same port answers with a
+//! JSON health report (see [`Hub::health`]).
 //!
 //! The sense is a plain plugin: a sender is identified only by `transport = "ahp"` and the AHP
 //! `clientId`. Peer envelopes (`copilot.modelText` with a `<cross_session_message>` wrapper)
@@ -27,10 +35,11 @@
 //! - `ws://` on loopback only. Non-loopback binds are refused with
 //!   [`ServerError::NonLoopbackWithoutTls`]; configuring TLS returns
 //!   [`ServerError::TlsUnsupported`] because `wss://` is not implemented.
-//! - No action replay log: `reconnect` always answers with fresh snapshots.
+//! - No action replay log: `reconnect` always answers with fresh snapshots. A snapshot carries
+//!   a chat's latest 50 finished turns after a restart; `fetchTurns` pages in older ones.
 //! - A reply the host begins after a client cancels but before the barge-in reaches it can
 //!   still arrive, as a separate agent turn. A client that disconnects does not stop the host.
-//! - `chat/toolCallConfirmed` is rejected.
+//! - `chat/toolCallConfirmed` answers approval cards only; `chat/inputRequested` is not used.
 //! - `chat/pendingMessageSet` of kind steering starts a turn when the chat is idle.
 //! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
 //!   queued messages are not kept. Each chat keeps its last 200 finished turns. Without a
@@ -39,7 +48,9 @@
 mod conn;
 mod envelope;
 mod error;
+mod health;
 mod hub;
+mod outbox;
 mod server;
 mod util;
 
@@ -49,9 +60,9 @@ pub use envelope::{
 };
 pub use error::{AhpError, PeerToolError, ServerError};
 pub use hub::{
-    AdvertisedTool, Delivery, Hub, HubConfig, InboundJob, PeerToolCall, PeerTools, STATUS_IDLE,
-    STATUS_IN_PROGRESS, STATUS_INPUT_NEEDED, TOOL_CREATE_SESSION, TOOL_GET_SESSIONS_STATUS,
-    TOOL_LIST_SESSIONS, TOOL_SEND_SESSION_MESSAGE,
+    APPROVAL_TOOL, AdvertisedTool, Delivery, HostProbe, Hub, HubConfig, InboundJob, PeerToolCall,
+    PeerTools, STATUS_IDLE, STATUS_IN_PROGRESS, STATUS_INPUT_NEEDED, TOOL_CREATE_SESSION,
+    TOOL_GET_SESSIONS_STATUS, TOOL_LIST_SESSIONS, TOOL_SEND_SESSION_MESSAGE,
 };
 pub use server::{Server, ServerConfig, TlsConfig, check_bind};
 
@@ -175,6 +186,11 @@ impl AhpSense {
             shutdown_tx: Mutex::new(shutdown_tx),
         });
         let client = Arc::new(SenseClient::start(client_cfg, connector, bridge, telemetry));
+        let link = Arc::downgrade(&client);
+        hub.set_host_probe(Box::new(move || {
+            link.upgrade()
+                .is_some_and(|c| c.wait_connected(Duration::ZERO))
+        }));
         let server = Server::start(&cfg.server, Arc::clone(&hub))?;
         client.set_health(HealthStatus::Running, None);
         let worker = {
@@ -305,8 +321,8 @@ mod tests {
     fn hub_with_client(cfg: HubConfig) -> (Arc<Hub>, Receiver<Delivery>, impl Fn(Value)) {
         let (to_host, work) = mpsc::channel();
         let hub = Hub::open(cfg, to_host).unwrap();
-        let (out, frames) = mpsc::channel();
-        let conn = hub.register_conn(out);
+        let frames = outbox::Outbox::new();
+        let conn = hub.register_conn(Arc::clone(&frames));
         let chat = hub.primary_chat_uri();
         let send = {
             let hub = Arc::clone(&hub);
@@ -319,7 +335,7 @@ mod tests {
                 let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
                 hub.handle_text(conn, &frame.to_string());
                 // Keep the connection's queue drained; replies are not under test here.
-                while frames.try_recv().is_ok() {}
+                while frames.pop().is_some() {}
             }
         };
         hub.handle_text(
