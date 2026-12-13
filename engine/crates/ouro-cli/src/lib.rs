@@ -26,7 +26,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host, default_sense_socket_path,
-    read_descriptor, remove_descriptor,
+    imessage_health, read_descriptor, remove_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -230,7 +230,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "doctor",
         aliases: &[],
-        summary: "Check the bundle, lanes, plugins, and sandbox and name who repairs each finding",
+        summary: "Check the bundle, lanes, plugins, sandbox, live senses, and stuck runtime work and name who repairs each finding",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -2397,8 +2397,10 @@ fn execute(
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
+                    let healing = imessage_health::self_healing_scorecard(&daemon);
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("daemon_running".into(), json!(daemon_running));
+                        obj.insert("self_healing".into(), healing.to_json());
                         obj.insert(
                             "lanes".into(),
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
@@ -2443,6 +2445,13 @@ fn execute(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
+                    // Quiet while healthy: the line appears only when there is work to repair.
+                    if !healing.healthy() {
+                        lines.push(format!(
+                            "  self-healing: {}; `{TOOL_NAME} doctor` says how to repair it",
+                            healing.summary()
+                        ));
+                    }
                     let text = lines.join("\n");
                     let mut out = OutcomeBuilder::done("status", &headline);
                     out.target = Some(AxRef {
@@ -2451,17 +2460,24 @@ fn execute(
                         name: None,
                     });
                     out.data = Some(data);
-                    out.next = if ready {
-                        vec![next_step(
-                            format!("{TOOL_NAME} run-turn --message <text> --json"),
-                            "run a turn",
-                        )]
-                    } else {
-                        vec![next_step(
+                    out.next = Vec::new();
+                    if !ready {
+                        out.next.push(next_step(
                             format!("{TOOL_NAME} doctor --json"),
                             "see what blocks the bundle",
-                        )]
-                    };
+                        ));
+                    } else if !healing.healthy() {
+                        out.next.push(next_step(
+                            format!("{TOOL_NAME} doctor --json"),
+                            "see how to repair the stuck work the self-healing counters found",
+                        ));
+                    }
+                    if ready {
+                        out.next.push(next_step(
+                            format!("{TOOL_NAME} run-turn --message <text> --json"),
+                            "run a turn",
+                        ));
+                    }
                     ExecResult::Outcome {
                         outcome: Box::new(out),
                         text,
@@ -2498,7 +2514,8 @@ fn execute(
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
         "doctor" => {
-            let data = daemon.doctor();
+            let mut data = daemon.doctor();
+            imessage_health::extend_doctor(&daemon, &mut data);
             let ok = data["ok"] == json!(true);
             let summary = if ok {
                 "no problems found".to_string()
@@ -2534,7 +2551,7 @@ fn execute(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "completed bundle manifest, provider lane, plugin, sense health, and sandbox checks"
+                how: "completed bundle manifest, provider lane, plugin, sense health (sense-imessage and sense-ahp /health), sandbox, and runtime self-healing (stuck turns, unresolved sends, failing habits) checks"
                     .into(),
             };
             out.data = Some(data);
