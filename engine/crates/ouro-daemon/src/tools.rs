@@ -5,7 +5,11 @@
 //! persistent `ouro-arc` background jobs (`ouro_tools::ShellTools`), confined filesystem tools
 //! (`ouro_tools::FsTools`), SSRF-hardened web reading (`ouro_tools::WebTools`), configured
 //! `agent.json` MCP client tools (`McpClientTools`), verified Agent Plugins 1.0 + embedded
-//! `skill-management`, and real in-process sub-agent spawning (`DaemonSubagentSpawner`).
+//! `skill-management`, and real in-process sub-agent spawning (`DaemonSubagentSpawner`), whose
+//! children every turn of the bundle shares through one registry (`child_registry`).
+
+#[path = "child_registry.rs"]
+mod child_registry;
 
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
@@ -16,6 +20,7 @@ use crate::memory_tools::MemoryTools;
 use crate::outbound_record::OutboundRecorder;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::scheduler::resolve_habit_trust;
+use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
     KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -26,12 +31,12 @@ use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
-use ouro_core::telemetry::TelemetrySink;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelExecutor, OsRng, Rng, SpawnError,
-    SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
+    SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus,
+    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
 };
 use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
@@ -48,7 +53,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub const SUBAGENT_ARC_KIND: &str = "subagents";
 const MAX_SEARCH_MATCHES: usize = 50;
@@ -1313,11 +1318,12 @@ pub fn build_base_tools_with_credentials(
     (Arc::new(CompositeTools::new(members)), jobs)
 }
 
-/// Real in-process sub-agent runtime backed by `ouro-arc`:
+/// What one turn's sub-agents run with: its model, tools, policy and config. Each turn builds
+/// a spawner from its own runtime, and every spawner of a bundle shares the bundle's children:
 /// - restart-safe unique IDs (`sub-<ts>-<hex>`),
 /// - fail-closed `sandbox_profile` validation,
-/// - automatic persistence to `ouro-arc` on completion without requiring polling,
-/// - startup reconciliation of interrupted sub-agents from prior runs.
+/// - each child's record saved to `ouro-arc` when it starts and when it reports, with no polling,
+/// - children a stopped daemon left `running` marked `interrupted` when the next daemon starts.
 pub struct DaemonSubagentRuntime {
     pub model: Arc<dyn ModelExecutor>,
     pub tools: Arc<dyn ToolExecutor>,
@@ -1332,74 +1338,71 @@ pub struct DaemonSubagentRuntime {
     pub max_depth: u32,
 }
 
+/// Starts a turn's sub-agents in the bundle's shared [`ChildRegistry`], so a later turn of the
+/// same conversation can check on, wait for or cancel them; another conversation's children
+/// stay out of reach. A child keeps running when the turn that started it ends.
 pub struct DaemonSubagentSpawner {
     rt: Arc<DaemonSubagentRuntime>,
-    running: Mutex<HashMap<String, JoinHandle<SubagentResult>>>,
-    done: Arc<Mutex<HashMap<String, SubagentResult>>>,
-    cancels: Mutex<HashMap<String, CancelToken>>,
+    children: Arc<ChildRegistry>,
 }
 
 impl DaemonSubagentSpawner {
     pub fn new(rt: DaemonSubagentRuntime) -> Self {
+        let children = ChildRegistry::for_store(&rt.store);
         Self {
             rt: Arc::new(rt),
-            running: Mutex::default(),
-            done: Arc::new(Mutex::default()),
-            cancels: Mutex::default(),
+            children,
         }
     }
 
-    /// Marks any sub-agents left in `"running"` state by a previous daemon process as `"interrupted"`.
+    /// Marks `interrupted` every sub-agent a stopped daemon process left `running`, and leaves
+    /// alone the ones this process still runs. Returns the ids it marked.
     pub fn reconcile_interrupted(store: &ArcStore) -> Vec<String> {
-        let mut reconciled = Vec::new();
-        let Ok(records) = store.list(SUBAGENT_ARC_KIND) else {
-            return reconciled;
-        };
-        for rec in records {
-            if rec.body.get("state").and_then(Value::as_str) == Some("running") {
-                let mut updated = rec.body.clone();
-                if let Some(obj) = updated.as_object_mut() {
-                    obj.insert("state".into(), json!("interrupted"));
-                }
-                if store
-                    .cas_update(SUBAGENT_ARC_KIND, &rec.id, rec.generation, &updated)
-                    .is_ok()
-                {
-                    reconciled.push(rec.id);
-                }
-            }
-        }
-        reconciled
+        ChildRegistry::for_store(store).reconcile()
     }
 
-    /// Blocks until the sub-agent finishes and returns its result.
+    /// Blocks until the sub-agent finishes and returns its result; `None` for an id that names
+    /// no child of this spawner's conversation.
     pub fn wait(&self, handle: &SubagentHandle) -> Option<SubagentResult> {
-        let join = self
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&handle.id);
-        if let Some(join) = join {
-            let _ = join.join();
+        match self.children.wait(&handle.id, self.conversation(), None) {
+            SubagentState::Finished(result) => Some(result),
+            SubagentState::Running | SubagentState::Unknown => None,
         }
-        self.done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&handle.id)
-            .cloned()
+    }
+
+    /// The conversation whose turn this spawner serves: the one whose children it reaches.
+    fn conversation(&self) -> &str {
+        &self.rt.base.session_id
     }
 }
 
-fn persist_subagent(store: &ArcStore, id: &str, body: &Value) {
-    match store.get_record(SUBAGENT_ARC_KIND, id) {
-        Ok(Some(existing)) => {
-            let _ = store.cas_update(SUBAGENT_ARC_KIND, id, existing.generation, body);
-        }
-        Ok(None) => {
-            let _ = store.put_record(SUBAGENT_ARC_KIND, id, body);
-        }
-        Err(_) => {}
+/// Reports `Interrupted` for a child whose thread ends without reporting, such as when its turn
+/// panics. After a normal report it changes nothing, since the first result is final.
+struct ReportOnExit {
+    children: Arc<ChildRegistry>,
+    id: String,
+    clock: Arc<dyn Clock>,
+}
+
+impl Drop for ReportOnExit {
+    fn drop(&mut self) {
+        self.children.finish(
+            &self.id,
+            ended(
+                SubagentStatus::Interrupted,
+                "the sub-agent stopped before reporting a result",
+            ),
+            self.clock.now_ms(),
+        );
     }
+}
+
+/// A status as records and tools spell it (`completed`, `interrupted`, ...).
+fn status_label(status: &SubagentStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn successful_tool_ids(history: &[Message]) -> Vec<String> {
@@ -1473,6 +1476,12 @@ fn run_child(
             "cancelled".into(),
             Usage::default(),
         ),
+        // A provider call cut short by this child's own cancel is a cancellation, not a fault.
+        Err(_) if cancel.is_cancelled() => (
+            SubagentStatus::Cancelled,
+            "cancelled".into(),
+            Usage::default(),
+        ),
         Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
     };
     SubagentResult {
@@ -1512,20 +1521,16 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
         let cancel = CancelToken::new();
-        self.cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), cancel.clone());
-
-        persist_subagent(
-            &self.rt.store,
+        // Held under the id every lookup of this spawner uses, so it reaches what it starts.
+        self.children.start(
             &id,
-            &json!({
+            self.conversation(),
+            cancel.clone(),
+            json!({
                 "id": id,
-                "parent_session": parent.session_id,
                 "task": spec.task,
+                "tools": spec.allowed_tools,
                 "sandbox_profile": spec.sandbox_profile,
-                "state": "running",
                 "started_at_ms": now,
             }),
         );
@@ -1540,84 +1545,59 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.deadline_ms = Some(now.saturating_add(spec.timeout_ms));
 
         let rt = Arc::clone(&self.rt);
-        let done_map = Arc::clone(&self.done);
+        let children = Arc::clone(&self.children);
         let child_id = id.clone();
-        let parent_session = parent.session_id.clone();
-        let task = spec.task.clone();
-        let sandbox_profile = spec.sandbox_profile.clone();
-        let join = std::thread::spawn(move || {
-            let result = run_child(&rt, &spec, cfg, &cancel);
-            let finished_at = rt.clock.now_ms();
-            persist_subagent(
-                &rt.store,
-                &child_id,
-                &json!({
-                    "id": child_id,
-                    "parent_session": parent_session,
-                    "task": task,
-                    "sandbox_profile": sandbox_profile,
-                    "state": "finished",
-                    "finished_at_ms": finished_at,
-                    "result": result,
-                }),
+        let started = std::thread::Builder::new()
+            .name(format!("ouro-{id}"))
+            .spawn(move || {
+                // Made on the child's thread, so a thread that never starts reports `Failed`.
+                let report = ReportOnExit {
+                    children,
+                    id: child_id,
+                    clock: Arc::clone(&rt.clock),
+                };
+                let result = run_child(&rt, &spec, cfg, &cancel);
+                let finished_at = rt.clock.now_ms();
+                rt.telemetry.emit(
+                    TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
+                        .attr("subagent_id", report.id.as_str())
+                        .attr("status", status_label(&result.status))
+                        .attr("elapsed_ms", finished_at.saturating_sub(now)),
+                );
+                report.children.finish(&report.id, result, finished_at);
+            });
+        if let Err(e) = started {
+            self.children.finish(
+                &id,
+                ended(
+                    SubagentStatus::Failed,
+                    format!("the sub-agent could not start: {e}"),
+                ),
+                now,
             );
-            done_map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(child_id, result.clone());
-            result
-        });
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), join);
+        }
         Ok(SubagentHandle { id })
     }
 
     fn status(&self, handle: &SubagentHandle) -> Option<SubagentResult> {
-        let finished_join = {
-            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-            if running.get(&handle.id).is_some_and(|j| j.is_finished()) {
-                running.remove(&handle.id)
-            } else {
-                None
-            }
-        };
-        if let Some(join) = finished_join {
-            let _ = join.join();
+        match self.state(handle) {
+            SubagentState::Finished(result) => Some(result),
+            SubagentState::Running | SubagentState::Unknown => None,
         }
-        if let Some(r) = self
-            .done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&handle.id)
-            .cloned()
-        {
-            return Some(r);
-        }
-        // Check persisted store for sub-agents completed across daemon restarts.
-        self.rt
-            .store
-            .get_record(SUBAGENT_ARC_KIND, &handle.id)
-            .ok()
-            .flatten()
-            .and_then(|rec| rec.body.get("result").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
     }
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
-        match self
-            .cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&handle.id)
-            .cloned()
-        {
-            Some(token) => {
-                token.cancel();
-                true
-            }
-            None => false,
-        }
+        self.children.cancel(&handle.id, self.conversation())
+    }
+
+    fn state(&self, handle: &SubagentHandle) -> SubagentState {
+        self.children.state(&handle.id, self.conversation())
+    }
+
+    /// Sleeps until the child reports or `timeout` passes, woken by the report itself rather
+    /// than by polling, so `subagent_wait` answers the moment the child is done.
+    fn wait_timeout(&self, handle: &SubagentHandle, timeout: Duration) -> SubagentState {
+        self.children
+            .wait(&handle.id, self.conversation(), Some(timeout))
     }
 }
