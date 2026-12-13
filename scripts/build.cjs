@@ -19,6 +19,11 @@ function buildSteps(repoRoot, deps = defaultDeps()) {
       args: [deps.resolveTypeScriptTsc()],
     },
     {
+      label: "build Ouro AX kit programs",
+      command: deps.execPath,
+      args: [deps.join(repoRoot, "scripts", "build-ouro-ax.cjs"), repoRoot],
+    },
+    {
       label: "copy the generated action doors into dist",
       command: deps.execPath,
       args: [deps.join(repoRoot, "scripts", "copy-action-doors.cjs"), repoRoot],

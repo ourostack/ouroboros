@@ -58,6 +58,11 @@ describe("build script", () => {
       },
       {
         command: "/node",
+        args: ["/repo/scripts/build-ouro-ax.cjs", "/repo"],
+        options: { cwd: "/repo", stdio: "inherit" },
+      },
+      {
+        command: "/node",
         args: ["/repo/scripts/copy-action-doors.cjs", "/repo"],
         options: { cwd: "/repo", stdio: "inherit" },
       },
@@ -71,16 +76,16 @@ describe("build script", () => {
   })
 
   it("stops at the first failing step instead of running the rest", () => {
-    const { calls, deps, stderr } = makeDeps([0, 0, 0, 0, 5])
+    const { calls, deps, stderr } = makeDeps([0, 0, 0, 0, 0, 5])
 
     expect(runBuildCli([], deps)).toBe(5)
 
-    expect(calls).toHaveLength(5)
+    expect(calls).toHaveLength(6)
     expect(stderr.join("")).toContain("build failed during smoke Sanctuary health acceptance probe entry with exit code 5")
   })
 
   it("stops when TypeScript compilation fails", () => {
-    const { calls, deps, stderr } = makeDeps([0, 0, 2, 0, 0])
+    const { calls, deps, stderr } = makeDeps([0, 0, 2, 0, 0, 0])
 
     expect(runBuildCli([], deps)).toBe(2)
 
@@ -94,16 +99,24 @@ describe("build script", () => {
     expect(parseArgs(["/elsewhere"])).toEqual({ repoRoot: "/elsewhere" })
     expect(runBuildCli(["/elsewhere"], deps)).toBe(0)
 
-    expect(calls.map((call) => call.options.cwd)).toEqual(["/elsewhere", "/elsewhere", "/elsewhere", "/elsewhere", "/elsewhere"])
+    expect(calls.map((call) => call.options.cwd)).toEqual([
+      "/elsewhere",
+      "/elsewhere",
+      "/elsewhere",
+      "/elsewhere",
+      "/elsewhere",
+      "/elsewhere",
+    ])
   })
 
-  it("defines only the Desk, clean, compile, door copy and smoke steps", () => {
+  it("defines only the Desk, clean, compile, Ouro AX, door copy and smoke steps", () => {
     const { deps } = makeDeps()
 
     expect(buildSteps("/repo", deps).map((step: { label: string }) => step.label)).toEqual([
       "vendor the pinned Desk release",
       "clean dist",
       "compile TypeScript",
+      "build Ouro AX kit programs",
       "copy the generated action doors into dist",
       "smoke Sanctuary health acceptance probe entry",
     ])

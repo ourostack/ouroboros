@@ -1,0 +1,1 @@
+Build and ship the Ouro AX kit programs (`dist/ouro-ax/flows.js`, `dist/ouro-ax/surfaces.js`, and `dist/ouro-ax/xray.js`) listed by `ouro help --json` so they run directly from both a checkout and an installed npm package.
