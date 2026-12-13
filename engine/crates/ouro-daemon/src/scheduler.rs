@@ -13,11 +13,13 @@
 //!    telemetry event while never silently dropping user one-shot reminders.
 //! 4. Per-session lock checks avoid colliding with active interactive turns.
 
+use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
-    Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SyntheticModel,
-    TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601, sanitize,
+    Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
+    SyntheticModel, TurnReport, TurnRequest, append_volatile_block, format_trust,
+    format_utc_iso8601, persist_session_history, sanitize,
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask,
@@ -27,8 +29,8 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
+use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
@@ -45,6 +47,10 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
+/// Runs a reminder with a delivery target gets before it is reported as undelivered.
+pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
+/// How long an undelivered reminder waits before its second and third runs.
+const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
 
 /// Configuration for [`BackgroundScheduler`].
 #[derive(Debug, Clone)]
@@ -202,8 +208,62 @@ pub(crate) fn build_habit_prompt(
     )
 }
 
-fn build_scheduled_task_prompt(task: &ScheduledTask, now_ms: u64) -> String {
+/// The conversation a one-shot reminder must reach (`target_sense` and
+/// `target_conversation_id` both set). Such a reminder is done only once a `send_message`
+/// receipt shows it was delivered there.
+fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
+    if !task.one_shot {
+        return None;
+    }
+    let sense = task.target_sense.as_deref().map(str::trim)?;
+    let conversation = task.target_conversation_id.as_deref().map(str::trim)?;
+    (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
+}
+
+/// Which run of a reminder this is: one more than the runs its receipts record. A store that
+/// can't be read counts as the last attempt, so retries stay bounded.
+fn reminder_attempt(arc: &ArcStore, task_id: &str) -> std::result::Result<u32, String> {
+    let earlier = arc
+        .list_habit_receipts(Some(task_id))
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|r| r.kind == "scheduled_task")
+        .count();
+    Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
+}
+
+/// How a run of a reminder with a delivery target settles.
+enum ReminderVerdict {
+    /// Delivered to its target.
+    Delivered,
+    /// Cancelled (or taken over) while it ran: an explicit skip, so it is not run again.
+    Skipped(String),
+    /// Not delivered; it runs again at `at_ms`.
+    Retry { at_ms: u64, why: String },
+    /// Not delivered, and it won't run again; the diagnostic says why and what to do.
+    Undelivered { why: String, diagnostic: String },
+}
+
+fn build_scheduled_task_prompt(task: &ScheduledTask, now_ms: u64, attempt: u32) -> String {
     let target_line = match (&task.target_sense, &task.target_conversation_id) {
+        (Some(sense), Some(conv)) if reminder_target(task).is_some() => {
+            let retry_line = if attempt > 1 {
+                format!(
+                    "This is attempt {attempt} of {MAX_REMINDER_ATTEMPTS}: the earlier attempt did \
+                     not deliver it.\n"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "Delivery target: sense=`{sense}`, conversation_id=`{conv}`. Your reply here \
+                 reaches no one: deliver this reminder with the `send_message` tool. It counts as \
+                 done only once that send succeeds; otherwise it runs again. To skip it, call \
+                 `cancel_scheduled_task` with id `{}`. To send it later, schedule a new reminder \
+                 with `schedule_task`, then cancel this one.\n{retry_line}",
+                task.id
+            )
+        }
         (Some(sense), Some(conv)) => format!(
             "Delivery target: sense=`{sense}`, conversation_id=`{conv}` — use the `send_message` \
              tool to deliver this reminder proactively to that conversation.\n"
@@ -295,9 +355,11 @@ pub fn run_habit_now_on_daemon(
 }
 
 /// Deterministic scheduler driving due `scheduled_tasks` and synced `habits` in `ouro.db`.
+/// Each run goes to the executor for its own lane (habits and tasks run on the inner lane when
+/// it is configured).
 pub struct BackgroundScheduler {
     daemon: Arc<Daemon>,
-    model: Arc<dyn ModelExecutor>,
+    lanes: LaneExecutorRegistry,
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
@@ -306,14 +368,26 @@ pub struct BackgroundScheduler {
 }
 
 impl BackgroundScheduler {
+    /// A scheduler handed `model` as the outward lane's executor; the inner lane gets its own,
+    /// as [`Daemon::lane_executors_for`] describes.
     pub fn new(
         daemon: Arc<Daemon>,
         model: Arc<dyn ModelExecutor>,
         config: SchedulerConfig,
     ) -> Self {
+        let lanes = daemon.lane_executors_for(LaneName::Outward, model);
+        Self::with_lanes(daemon, lanes, config)
+    }
+
+    /// A scheduler that runs each habit and task on the executor for its lane.
+    pub fn with_lanes(
+        daemon: Arc<Daemon>,
+        lanes: LaneExecutorRegistry,
+        config: SchedulerConfig,
+    ) -> Self {
         Self {
             daemon,
-            model,
+            lanes,
             config,
             events: None,
             reconciled: AtomicBool::new(false),
@@ -547,23 +621,37 @@ impl BackgroundScheduler {
             }
 
             let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
-            let mut req = TurnRequest::new(
-                &run_session,
-                &build_scheduled_task_prompt(&claimed.task, now_ms),
-            );
+            let target = reminder_target(&claimed.task)
+                .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
+            let attempt = if target.is_some() {
+                reminder_attempt(&arc, &claimed.task.id).unwrap_or_else(|e| {
+                    report.errors.push(e);
+                    MAX_REMINDER_ATTEMPTS
+                })
+            } else {
+                1
+            };
+            let prompt = build_scheduled_task_prompt(&claimed.task, now_ms, attempt);
+            let mut req = TurnRequest::new(&run_session, &prompt);
             req.lane = scheduler_lane(&self.daemon);
             req.trust = resolve_task_trust(&claimed.task);
             req.transport = Some("scheduler".into());
             req.inbound_key = Some(format!("scheduled:{}:{occurrence_ms}", claimed.task.id));
 
-            let (outcome_str, steps, summary, paid_turn) = match self
+            let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
                 .daemon
-                .try_run_scheduled_turn_arc(&req, Arc::clone(&self.model))
+                .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
             {
                 Ok(Some(r)) => {
                     let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                     let paid = report_is_paid_turn(&r);
-                    (r.status, r.steps, summary, paid)
+                    let waiting_on = r
+                        .approval
+                        .as_ref()
+                        .and_then(|a| a.get("tool"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (r.status, r.steps, summary, paid, r.delivered, waiting_on)
                 }
                 Ok(None) => {
                     let _ = arc.release_scheduled_task_claim(&claimed);
@@ -574,11 +662,100 @@ impl BackgroundScheduler {
                 Err(e) => {
                     let err_msg = self.daemon.redactor().redact(&e.to_string());
                     report.errors.push(err_msg.clone());
-                    ("failed".to_string(), 0, truncate_summary(&err_msg), false)
+                    // A turn that failed keeps the steps it finished, a delivery among them.
+                    let delivered = if target.is_some() {
+                        self.daemon.saved_turn_deliveries(&run_session, &prompt)
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        "failed".to_string(),
+                        0,
+                        truncate_summary(&err_msg),
+                        false,
+                        delivered,
+                        None,
+                    )
                 }
             };
 
             let finished_ms = self.daemon.clock().now_ms();
+            let verdict = target.as_ref().map(|(sense, conv)| {
+                if delivered.iter().any(|d| d.is_to(sense, conv)) {
+                    return ReminderVerdict::Delivered;
+                }
+                let current = arc
+                    .get_scheduled_task(&claimed.task.id)
+                    .ok()
+                    .flatten()
+                    .map(|rec| rec.body);
+                let still_claimed = current.as_ref().is_some_and(|t| {
+                    t.status == "running"
+                        && t.claim_token.as_deref() == Some(claimed.claim_token.as_str())
+                });
+                if !still_claimed {
+                    let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
+                    return ReminderVerdict::Skipped(status);
+                }
+                let why = match (&waiting_on, outcome_str.as_str()) {
+                    (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
+                    (None, "failed") => format!("the turn failed: {summary}"),
+                    (None, "completed" | "completed_truncated") => {
+                        "the turn ended without a successful `send_message`".to_string()
+                    }
+                    (None, other) => {
+                        format!("the turn ended `{other}` without a successful `send_message`")
+                    }
+                };
+                let backoff = usize::try_from(attempt.saturating_sub(1))
+                    .ok()
+                    .and_then(|i| REMINDER_RETRY_BACKOFF_MS.get(i));
+                match backoff {
+                    Some(wait_ms) if waiting_on.is_none() && attempt < MAX_REMINDER_ATTEMPTS => {
+                        ReminderVerdict::Retry {
+                            at_ms: finished_ms.saturating_add(*wait_ms),
+                            why,
+                        }
+                    }
+                    _ => {
+                        let title = &claimed.task.title;
+                        let id = &claimed.task.id;
+                        // A turn held for approval isn't run again: approving it may still send.
+                        let diagnostic = if waiting_on.is_some() {
+                            format!(
+                                "Reminder `{title}` ({id}) was not delivered to {sense} \
+                                 conversation `{conv}`: {why}. Decide it with `ouro-v2 \
+                                 approvals`; the reminder will not run again on its own."
+                            )
+                        } else {
+                            format!(
+                                "Reminder `{title}` ({id}) was not delivered to {sense} \
+                                 conversation `{conv}` after {attempt} attempt(s): {why}. Check \
+                                 the `{sense}` sense with `ouro-v2 senses`, then schedule the \
+                                 reminder again with `schedule_task`."
+                            )
+                        };
+                        ReminderVerdict::Undelivered { why, diagnostic }
+                    }
+                }
+            });
+
+            // A reminder's state follows its delivery, not just how the turn ended.
+            let task_outcome = if matches!(verdict, Some(ReminderVerdict::Delivered)) {
+                "completed".to_string()
+            } else {
+                outcome_str.clone()
+            };
+            if let Some(
+                ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. },
+            ) = &verdict
+            {
+                if matches!(outcome_str.as_str(), "completed" | "completed_truncated") {
+                    outcome_str = "undelivered".into();
+                }
+                summary = truncate_summary(&format!("Not delivered: {why}."));
+            }
+
             let receipt = HabitReceipt::new(
                 format!(
                     "rcpt-{}-{finished_ms}-{}",
@@ -596,22 +773,104 @@ impl BackgroundScheduler {
             if let Err(e) = arc.record_habit_receipt(&receipt) {
                 report.errors.push(e.to_string());
             }
-            if let Err(e) =
-                arc.complete_scheduled_task(&claimed.task.id, &claimed.claim_token, &outcome_str)
-            {
-                report.errors.push(e.to_string());
+            let (target_sense, target_conv) = target.clone().unwrap_or_default();
+            let mut retry_at_ms = None;
+            let mut diagnostic = None;
+            match &verdict {
+                Some(ReminderVerdict::Skipped(status)) => {
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "reminder_skipped",
+                            Level::Info,
+                            finished_ms,
+                        )
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("attempt", attempt)
+                        .attr("status", status.as_str()),
+                    );
+                }
+                Some(ReminderVerdict::Retry { at_ms, why }) => {
+                    match arc.retry_scheduled_task(&claimed.task.id, &claimed.claim_token, *at_ms) {
+                        Ok(true) => {
+                            retry_at_ms = Some(*at_ms);
+                            self.emit(
+                                TelemetryEvent::new(
+                                    "scheduler",
+                                    "reminder_delivery_unverified",
+                                    Level::Warn,
+                                    finished_ms,
+                                )
+                                .attr("task_id", claimed.task.id.as_str())
+                                .attr("attempt", attempt)
+                                .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
+                                .attr("outcome", outcome_str.as_str())
+                                .attr("target_sense", target_sense.as_str())
+                                .attr("conversation_id", target_conv.as_str())
+                                .attr("reason", why.as_str())
+                                .attr("retry_at_ms", *at_ms),
+                            );
+                        }
+                        // Cancelled between the check and the retry: nothing left to run.
+                        Ok(false) => {}
+                        Err(e) => report.errors.push(e.to_string()),
+                    }
+                }
+                Some(ReminderVerdict::Undelivered {
+                    diagnostic: text, ..
+                }) => {
+                    if let Err(e) = arc.complete_scheduled_task(
+                        &claimed.task.id,
+                        &claimed.claim_token,
+                        "undelivered",
+                    ) {
+                        report.errors.push(e.to_string());
+                    }
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "reminder_delivery_failed",
+                            Level::Error,
+                            finished_ms,
+                        )
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("attempt", attempt)
+                        .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
+                        .attr("outcome", outcome_str.as_str())
+                        .attr("target_sense", target_sense.as_str())
+                        .attr("conversation_id", target_conv.as_str())
+                        .attr("diagnostic", text.as_str()),
+                    );
+                    report.errors.push(text.clone());
+                    diagnostic = Some(text.clone());
+                }
+                None | Some(ReminderVerdict::Delivered) => {
+                    if let Err(e) = arc.complete_scheduled_task(
+                        &claimed.task.id,
+                        &claimed.claim_token,
+                        &task_outcome,
+                    ) {
+                        report.errors.push(e.to_string());
+                    }
+                }
             }
             self.daemon.mark_snapshots_dirty();
             if paid_turn {
                 used_today = used_today.saturating_add(1);
             }
-            self.emit(
+            let delivered_to_target = verdict
+                .as_ref()
+                .map(|v| matches!(v, ReminderVerdict::Delivered));
+            let mut ran =
                 TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)
                     .attr("task_id", claimed.task.id.as_str())
                     .attr("one_shot", claimed.task.one_shot)
                     .attr("outcome", outcome_str.as_str())
-                    .attr("steps", steps),
-            );
+                    .attr("steps", steps);
+            if let Some(delivered) = delivered_to_target {
+                ran = ran.attr("delivered", delivered).attr("attempt", attempt);
+            }
+            self.emit(ran);
             self.publish_event(
                 "scheduler_task_ran",
                 json!({
@@ -620,6 +879,10 @@ impl BackgroundScheduler {
                     "outcome": outcome_str,
                     "steps": steps,
                     "one_shot": claimed.task.one_shot,
+                    "delivered": delivered_to_target,
+                    "attempt": target.as_ref().map(|_| attempt),
+                    "retry_at_ms": retry_at_ms,
+                    "diagnostic": diagnostic,
                 }),
                 finished_ms,
             );
@@ -746,7 +1009,7 @@ impl BackgroundScheduler {
 
             let (outcome_str, steps, summary, paid_turn) = match self
                 .daemon
-                .try_run_scheduled_turn_arc(&req, Arc::clone(&self.model))
+                .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
             {
                 Ok(Some(r)) => {
                     let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
@@ -895,7 +1158,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) sink: Arc<MemorySink>,
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    pub(crate) model_slot: Arc<Mutex<Option<Arc<dyn ModelExecutor>>>>,
+    pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     pub(crate) base_tools: Weak<dyn ToolExecutor>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
 }
@@ -942,10 +1205,11 @@ impl HabitRunner for LiveHabitRunner {
             .clone()
             .ok_or_else(|| format!("lane `{}` has no configured model", lane.as_str()))?;
         let model = self
-            .model_slot
+            .lanes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|lanes| lanes.executor(lane))
             .or_else(|| {
                 (lane_cfg.provider.as_deref() == Some(SYNTHETIC_PROVIDER))
                     .then(|| Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>)
@@ -1042,8 +1306,14 @@ impl HabitRunner for LiveHabitRunner {
 
         let rng = OsRng;
         let cancel = CancelToken::new();
+        let model = SessionMediaExecutor::new(
+            model.as_ref(),
+            self.bundle.root(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
         let deps = TurnDeps {
-            model: model.as_ref(),
+            model: &model,
             tools: tools.as_ref(),
             hooks: &hooks,
             policy: &self.policy,
@@ -1058,18 +1328,41 @@ impl HabitRunner for LiveHabitRunner {
         if !injected.is_empty() {
             append_volatile_block(&mut cfg.system, &injected.join("\n"));
         }
-        let outcome = run_turn(&deps, &cfg, &mut history, Message::user_text(prompt))
-            .map_err(|e| e.to_string())?;
-
-        if let Some(dir) = hist_path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string(&history) {
-            let tmp = hist_path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &hist_path);
+        // Saved after every finished step, so a run that fails keeps what it did.
+        let mut checkpoint = |history: &[Message]| {
+            if let Err(error) = persist_session_history(
+                self.bundle.root(),
+                &hist_path,
+                history,
+                &session,
+                self.sink.as_ref(),
+                self.clock.as_ref(),
+            ) {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "scheduler",
+                        "history_checkpoint_failed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", session.as_str())
+                    .attr("error", error),
+                );
             }
-        }
+        };
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut checkpoint),
+        };
+        let outcome = run_turn_observed(
+            &deps,
+            &cfg,
+            &mut history,
+            Message::user_text(prompt),
+            observer,
+        )
+        .map_err(|e| e.to_string())?;
+        checkpoint(&history);
 
         let (status, raw_text, steps, paid_turn) = match outcome {
             TurnOutcome::Completed {

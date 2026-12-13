@@ -1147,6 +1147,47 @@ impl ArcStore {
         })
     }
 
+    /// Puts a claimed one-shot task back in the queue to run again at `retry_at_ms` (a reminder
+    /// whose run ended without delivering it). Returns `false`, changing nothing, when the task
+    /// is gone, recurring, or no longer running under `claim_token` (cancelled or taken over
+    /// while it ran).
+    pub fn retry_scheduled_task(
+        &self,
+        id: &str,
+        claim_token: &str,
+        retry_at_ms: u64,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+                return Ok(false);
+            };
+            let mut task: ScheduledTask =
+                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+                    table: KIND_SCHEDULED_TASKS.into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })?;
+            if !task.one_shot
+                || task.status != "running"
+                || task.claim_token.as_deref() != Some(claim_token)
+            {
+                return Ok(false);
+            }
+            task.status = "active".into();
+            task.enabled = true;
+            task.next_run_ms = Some(retry_at_ms);
+            task.claim_token = None;
+            task.claimed_at_ms = None;
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                id,
+                rec.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Defers an active recurring scheduled task until at least `until_ms` (e.g. next UTC day
     /// when `habitPaidTurnsPerDay` is reached).
     pub fn defer_scheduled_task(&self, id: &str, until_ms: u64) -> Result<Option<ScheduledTask>> {
@@ -1522,6 +1563,111 @@ mod tests {
         let cancelled = store.cancel_scheduled_task("rec-1").unwrap();
         assert!(!cancelled.enabled);
         assert_eq!(cancelled.status, "cancelled");
+    }
+
+    #[test]
+    fn a_claimed_one_shot_retries_only_while_its_claim_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+        let task = |id: &str, one_shot: bool| ScheduledTask {
+            id: id.into(),
+            title: "Stretch".into(),
+            prompt: "Remind me to stretch".into(),
+            schedule: if one_shot {
+                format_iso8601_utc(t0)
+            } else {
+                "1h".into()
+            },
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot,
+            target_sense: Some("teams".into()),
+            target_conversation_id: Some("conv-1".into()),
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: None,
+        };
+        store.create_scheduled_task(&task("rem-1", true)).unwrap();
+
+        // Unknown task or a claim it doesn't hold: nothing changes.
+        assert!(
+            !store
+                .retry_scheduled_task("missing", "claim-a", t0)
+                .unwrap()
+        );
+        let claimed = store
+            .claim_due_scheduled_task(t0, "claim-a", false, &[])
+            .unwrap()
+            .unwrap();
+        assert!(!store.retry_scheduled_task("rem-1", "claim-x", t0).unwrap());
+        assert_eq!(
+            store
+                .get_scheduled_task("rem-1")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "running"
+        );
+
+        // Its own claim puts it back in the queue for the retry time, and only then.
+        let retry_at = t0 + 60_000;
+        assert!(
+            store
+                .retry_scheduled_task("rem-1", &claimed.claim_token, retry_at)
+                .unwrap()
+        );
+        let queued = store.get_scheduled_task("rem-1").unwrap().unwrap().body;
+        assert_eq!(queued.status, "active");
+        assert!(queued.enabled);
+        assert_eq!(queued.next_run_ms, Some(retry_at));
+        assert_eq!(queued.claim_token, None);
+        assert!(
+            store
+                .claim_due_scheduled_task(retry_at - 1, "claim-b", false, &[])
+                .unwrap()
+                .is_none()
+        );
+        let again = store
+            .claim_due_scheduled_task(retry_at, "claim-b", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.task.id, "rem-1");
+
+        // Cancelled while it ran: an explicit skip, never put back.
+        store.cancel_scheduled_task("rem-1").unwrap();
+        assert!(
+            !store
+                .retry_scheduled_task("rem-1", &again.claim_token, retry_at + 60_000)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_scheduled_task("rem-1")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "cancelled"
+        );
+
+        // A recurring task keeps its own cadence instead.
+        store.create_scheduled_task(&task("rec-1", false)).unwrap();
+        let recurring = store
+            .claim_due_scheduled_task(t0, "claim-c", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(recurring.task.id, "rec-1");
+        assert!(
+            !store
+                .retry_scheduled_task("rec-1", "claim-c", t0 + 60_000)
+                .unwrap()
+        );
     }
 
     #[test]

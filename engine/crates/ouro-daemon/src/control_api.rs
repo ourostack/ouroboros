@@ -4,7 +4,7 @@
 
 use crate::outbound_record::SessionRecord;
 use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
-use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, TurnRequest};
+use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_core::policy::ApprovalAnswer;
@@ -177,7 +177,7 @@ impl Default for ControlConfig {
 
 struct ServerState {
     daemon: Arc<Daemon>,
-    model: Arc<dyn ModelExecutor>,
+    lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
     sense_socket: Option<String>,
     token: String,
@@ -225,11 +225,24 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Starts the bearer-token-authenticated loopback HTTP/WebSocket Control API server.
-    /// Refuses any non-loopback bind address.
+    /// Starts the bearer-token-authenticated loopback HTTP/WebSocket Control API server with
+    /// `model` as the executor for `config.default_lane`; the other lane gets its own, as
+    /// [`Daemon::lane_executors_for`] describes. Refuses any non-loopback bind address.
     pub fn start(
         daemon: Arc<Daemon>,
         model: Arc<dyn ModelExecutor>,
+        sense_host: Option<Host>,
+        config: ControlConfig,
+    ) -> std::result::Result<Self, DaemonError> {
+        let lanes = daemon.lane_executors_for(config.default_lane, model);
+        Self::start_with_lanes(daemon, lanes, sense_host, config)
+    }
+
+    /// Starts the Control API server, running every turn, approval, action and scheduled run on
+    /// the executor for its own lane. Refuses any non-loopback bind address.
+    pub fn start_with_lanes(
+        daemon: Arc<Daemon>,
+        lanes: LaneExecutorRegistry,
         sense_host: Option<Host>,
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
@@ -262,14 +275,14 @@ impl ControlServer {
         if let Some(ref host) = sense_host {
             daemon.attach_sense_host(host.clone());
         }
-        daemon.set_model(Arc::clone(&model));
+        daemon.set_lane_executors(lanes.clone());
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
-            model: Arc::clone(&model),
+            lanes: lanes.clone(),
             sense_host,
             sense_socket: sense_socket.clone(),
             token: token.clone(),
@@ -298,7 +311,7 @@ impl ControlServer {
         }
 
         let sched_handle =
-            BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default())
+            BackgroundScheduler::with_lanes(Arc::clone(&daemon), lanes, SchedulerConfig::default())
                 .with_events(events)
                 .spawn();
         *state
@@ -844,7 +857,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             );
             match state
                 .daemon
-                .run_turn_arc(&turn_req, Arc::clone(&state.model))
+                .run_turn_arc(&turn_req, state.lanes.executor(lane))
             {
                 Ok(report) => {
                     let event_name = if report.approval.is_some() {
@@ -1052,7 +1065,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 &answer,
                 session_override.as_deref(),
                 lane,
-                Arc::clone(&state.model),
+                state.lanes.executor(lane),
             ) {
                 Ok(report) => {
                     let payload = report.to_json();
@@ -1099,11 +1112,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     }),
                 );
             }
-            match state.daemon.execute_action_arc(
+            match state.daemon.execute_action_with_lanes(
                 &action,
                 &body,
                 state.sense_host.as_ref(),
-                Arc::clone(&state.model),
+                &state.lanes,
                 state.default_lane,
             ) {
                 Ok(res) => {
