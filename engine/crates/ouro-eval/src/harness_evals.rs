@@ -1,5 +1,6 @@
 //! Deterministic personal-agent & coding-harness quality benchmarks (`ouro-eval`):
-//! (g) Prompt cache prefix stability across multi-turn + tool-use + volatile-context turns
+//! (g) Prompt cache prefix stability across multi-turn + tool-use + volatile-context turns, and
+//!     prompt-prefix reuse measured on two real turns' serialized provider payloads
 //! (h) Trust-tier isolation & anti-spoofing matrix (Family/Friend/Acquaintance/Stranger)
 //! (i) Sub-agent budget pacing & loop-breaker resilience
 //! (j) Secret redaction under adversarial tool outputs (nested JSON + multi-line + hooks + tools)
@@ -24,19 +25,24 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{LoopSubagentSpawner, SubagentRuntime};
 use ouro_core::telemetry::{Level, MemorySink, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
-use ouro_daemon::{Daemon, DaemonTools, TurnRequest};
+use ouro_daemon::credentials::CredentialLookup;
+use ouro_daemon::{CredentialSource, Daemon, DaemonTools, TurnRequest};
 use ouro_mind::{
     Bundle, CompactionConfig, CompactionContext, CompactionError, Compactor, ContextBudget,
-    DeskKind, DeskRecord, FallbackReason, FlushOutcome, MemoryTranscriptSink, PromptInput,
-    TranscriptError, TranscriptSink, assemble,
+    DeskKind, DeskRecord, FallbackReason, FlushOutcome, LaneName, MemoryTranscriptSink,
+    PromptInput, TranscriptError, TranscriptSink, assemble,
 };
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
 use ouro_sense_host::identity;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 fn pass(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
     EvalCaseReport {
@@ -466,14 +472,474 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     }
     assertions += 2;
 
+    // 3. What a cache written by one turn can actually serve the next, measured on the bytes the
+    // real provider client put on the wire.
+    let wire = match measure_prompt_prefix_reuse() {
+        Ok(r) => r,
+        Err(e) => return fail(id, assertions, format!("wire prefix capture failed: {e}")),
+    };
+    assertions += 1;
+    if let Err(e) = wire.check(HISTORY_PREFIX_REUSE_REQUIRED) {
+        return fail(
+            id,
+            assertions,
+            format!("wire prefix reuse regressed: {e} ({})", wire.summary()),
+        );
+    }
+    assertions += 2;
+
     pass(
         id,
         assertions,
         format!(
-            "Breakpoint 1 & {}-tool catalog digest stayed 100% invariant across 3 multi-turn/tool-use turns while uncached volatile_context tracked date/sense/sender/trust and BP3 advanced without mutating disk history",
-            base_tool_names.len()
+            "Breakpoint 1 & {}-tool catalog digest stayed 100% invariant across 3 multi-turn/tool-use turns while uncached volatile_context tracked date/sense/sender/trust and BP3 advanced without mutating disk history; wire: {}",
+            base_tool_names.len(),
+            wire.summary()
         ),
     )
+}
+
+// -------------------------------------------------------------------------
+// (g, wire) Prompt-prefix reuse between two turns' real provider payloads
+// -------------------------------------------------------------------------
+
+/// Whether a turn must be able to reuse the previous turn's whole payload, conversation history
+/// included. Volatile turn metadata (`time_utc`, `sense`, `sender`, `trust`) still rides in an
+/// uncached system block ahead of the history, so the next turn reuses only the tools and the
+/// stable system block, and every message breakpoint is written for nothing. Flip this to `true`
+/// in the change that moves volatile metadata behind the history; from then on losing history
+/// reuse fails the eval.
+pub const HISTORY_PREFIX_REUSE_REQUIRED: bool = false;
+
+const WIRE_MODEL: &str = "eval-wire-model";
+const WIRE_FAMILY: &str = "anthropic-messages";
+const VOLATILE_MARKER: &str = "time_utc: ";
+
+/// How much of one turn's serialized provider payload the next turn can reuse from cache.
+///
+/// Both payloads are laid out in the provider's cache order: each tool, then each system block,
+/// then each message content block tagged with its role, as compact JSON with `cache_control`
+/// markers removed. Key order inside the JSON body does not affect prompt caching and neither
+/// does where a breakpoint marker sits; segment order and content do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefixReuseReport {
+    /// Wire family the payloads came from.
+    pub wire: String,
+    /// Turn 1's payload bytes in cache order.
+    pub turn1_bytes: usize,
+    /// Turn 2's payload bytes in cache order.
+    pub turn2_bytes: usize,
+    /// Leading bytes both payloads share: the most a cache written by turn 1 can serve turn 2.
+    pub common_prefix_bytes: usize,
+    /// `common_prefix_bytes / turn2_bytes`.
+    pub reuse_ratio: f64,
+    /// Where the tools and system blocks marked for caching (the stable prefix) end in turn 2.
+    pub stable_prefix_bytes: usize,
+    /// Offset of the first volatile metadata byte (`time_utc: `) in turn 2, when present.
+    pub volatile_offset: Option<usize>,
+    /// Bytes of turn 1's conversation messages.
+    pub history_bytes: usize,
+    /// How many of those bytes turn 2 shares.
+    pub history_reused_bytes: usize,
+    /// Whether everything ahead of the conversation history is identical in both turns, so the
+    /// history can be served from cache once a turn marks it.
+    pub history_reusable: bool,
+    /// Cache-order segment of turn 2 holding the first differing byte (`system[1]`, `tools[3]`,
+    /// `messages[2].content[0]`), or `none` when turn 1's payload is a prefix of turn 2's.
+    pub diverges_in: String,
+}
+
+impl PrefixReuseReport {
+    /// Fails when volatile metadata sits ahead of the stable blocks, when turn 2 cannot reuse the
+    /// whole stable prefix (a stable block was reordered or drifted), or, once `history_required`,
+    /// when something ahead of the conversation history changes between turns.
+    pub fn check(&self, history_required: bool) -> Result<(), String> {
+        if self.stable_prefix_bytes == 0 {
+            return Err("no cached tools or system block in the payload".into());
+        }
+        if let Some(offset) = self.volatile_offset
+            && offset < self.stable_prefix_bytes
+        {
+            return Err(format!(
+                "volatile metadata at byte {offset} sits ahead of the stable blocks that end at byte {}",
+                self.stable_prefix_bytes
+            ));
+        }
+        if self.common_prefix_bytes < self.stable_prefix_bytes {
+            return Err(format!(
+                "turn 2 reuses only {} of the {}-byte stable prefix; first difference in {}",
+                self.common_prefix_bytes, self.stable_prefix_bytes, self.diverges_in
+            ));
+        }
+        if history_required && !self.history_reusable {
+            return Err(format!(
+                "{} changes ahead of the conversation history, so turn 2 reuses {} of turn 1's {} history bytes",
+                self.diverges_in, self.history_reused_bytes, self.history_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// One line with every measured number.
+    pub fn summary(&self) -> String {
+        let volatile = self
+            .volatile_offset
+            .map_or_else(|| "absent".to_string(), |v| v.to_string());
+        format!(
+            "{} prefix reuse {}/{} bytes ({:.1}%), stable prefix {} bytes, volatile at {volatile}, history reused {}/{} bytes ({}), diverges in {}",
+            self.wire,
+            self.common_prefix_bytes,
+            self.turn2_bytes,
+            self.reuse_ratio * 100.0,
+            self.stable_prefix_bytes,
+            self.history_reused_bytes,
+            self.history_bytes,
+            if self.history_reusable {
+                "reusable"
+            } else {
+                "not reusable"
+            },
+            self.diverges_in
+        )
+    }
+}
+
+struct Segment {
+    label: String,
+    start: usize,
+    end: usize,
+    cached: bool,
+}
+
+fn without_cache_control(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| k.as_str() != "cache_control")
+                .map(|(k, v)| (k.clone(), without_cache_control(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_cache_control).collect()),
+        other => other.clone(),
+    }
+}
+
+fn marked_for_cache(value: &Value) -> bool {
+    value.get("cache_control").is_some_and(|c| !c.is_null())
+}
+
+/// Lays an Anthropic Messages payload out in cache order and returns the bytes with each
+/// segment's span.
+fn cache_order(body: &Value) -> (String, Vec<Segment>) {
+    let mut text = String::new();
+    let mut segments = Vec::new();
+    let mut push = |label: String, value: Value, cached: bool| {
+        let start = text.len();
+        text.push_str(&value.to_string());
+        segments.push(Segment {
+            label,
+            start,
+            end: text.len(),
+            cached,
+        });
+    };
+    let list = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for key in ["tools", "system"] {
+        for (i, item) in list(key).iter().enumerate() {
+            push(
+                format!("{key}[{i}]"),
+                without_cache_control(item),
+                marked_for_cache(item),
+            );
+        }
+    }
+    for (i, message) in list("messages").iter().enumerate() {
+        let role = message.get("role").cloned().unwrap_or(Value::Null);
+        let blocks = match message.get("content") {
+            Some(Value::Array(blocks)) => blocks.clone(),
+            Some(other) => vec![other.clone()],
+            None => Vec::new(),
+        };
+        for (j, block) in blocks.iter().enumerate() {
+            push(
+                format!("messages[{i}].content[{j}]"),
+                json!({"role": role, "block": without_cache_control(block)}),
+                false,
+            );
+        }
+    }
+    (text, segments)
+}
+
+/// Measures how much of `turn1`'s Anthropic Messages payload `turn2` shares in cache order.
+pub fn prefix_reuse(turn1: &Value, turn2: &Value) -> PrefixReuseReport {
+    let (t1, segs1) = cache_order(turn1);
+    let (t2, segs2) = cache_order(turn2);
+    let common = t1
+        .bytes()
+        .zip(t2.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let stable = segs2
+        .iter()
+        .filter(|s| s.cached)
+        .map(|s| s.end)
+        .max()
+        .unwrap_or(0);
+    let history_start = segs1
+        .iter()
+        .find(|s| s.label.starts_with("messages["))
+        .map_or(t1.len(), |s| s.start);
+    let history_bytes = t1.len() - history_start;
+    let diverges_in = if common >= t1.len() {
+        "none".to_string()
+    } else {
+        segs2
+            .iter()
+            .find(|s| s.start <= common && common < s.end)
+            .map_or_else(|| "end of turn 2".to_string(), |s| s.label.clone())
+    };
+    PrefixReuseReport {
+        wire: WIRE_FAMILY.into(),
+        turn1_bytes: t1.len(),
+        turn2_bytes: t2.len(),
+        common_prefix_bytes: common,
+        reuse_ratio: if t2.is_empty() {
+            0.0
+        } else {
+            common as f64 / t2.len() as f64
+        },
+        stable_prefix_bytes: stable,
+        volatile_offset: t2.find(VOLATILE_MARKER),
+        history_bytes,
+        history_reused_bytes: common.saturating_sub(history_start).min(history_bytes),
+        history_reusable: history_bytes > 0
+            && (diverges_in == "none" || diverges_in.starts_with("messages[")),
+        diverges_in,
+    }
+}
+
+/// Loopback stand-in for a Copilot endpoint serving one Anthropic Messages model: it records every
+/// `/v1/messages` body byte-for-byte as the real provider client serialized it and streams a short
+/// reply.
+struct WireCapture {
+    addr: SocketAddr,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WireCapture {
+    fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopping) = (Arc::clone(&bodies), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = conn {
+                    serve_wire_request(stream, &seen);
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            bodies,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn payloads(&self) -> Vec<Vec<u8>> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for WireCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn anthropic_sse_reply(text: &str) -> String {
+    [
+        json!({"type": "message_start", "message": {"id": "msg_eval", "type": "message", "role": "assistant", "content": [], "model": WIRE_MODEL, "usage": {"input_tokens": 0, "output_tokens": 0}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ]
+    .iter()
+    .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap_or("")))
+    .collect()
+}
+
+fn serve_wire_request(stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_half);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (status, content_type, payload) = match (method, path) {
+        ("GET", "/models") => (
+            "200 OK",
+            "application/json",
+            json!({"data": [{
+                "id": WIRE_MODEL,
+                "supported_endpoints": ["/v1/messages"],
+                "capabilities": {
+                    "supports": {"tool_calls": true, "vision": false},
+                    "limits": {"max_context_window_tokens": 200_000, "max_output_tokens": 8_192}
+                }
+            }]})
+            .to_string(),
+        ),
+        ("POST", "/v1/messages") => {
+            bodies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(body);
+            (
+                "200 OK",
+                "text/event-stream",
+                anthropic_sse_reply("Acknowledged."),
+            )
+        }
+        _ => (
+            "404 Not Found",
+            "application/json",
+            json!({"error": {"message": format!("no route for {method} {path}")}}).to_string(),
+        ),
+    };
+    let mut stream = stream;
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.flush();
+}
+
+/// Runs two consecutive turns of one conversation (same sender and sense, four minutes apart)
+/// through the real daemon and Copilot provider against a loopback endpoint, then measures how
+/// much of turn 1's serialized payload turn 2 can reuse.
+pub fn measure_prompt_prefix_reuse() -> Result<PrefixReuseReport, String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let bundle_path = create_synthetic_bundle(dir.path(), "eval-wire", &FixtureOptions::default())
+        .map_err(|e| format!("synthetic bundle: {e}"))?;
+    let agent_path = bundle_path.join("agent.json");
+    let mut agent: Value = std::fs::read_to_string(&agent_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or("synthetic agent.json unreadable")?;
+    for lane in ["outward", "inner"] {
+        agent[lane] = json!({"provider": "github-copilot", "model": WIRE_MODEL});
+    }
+    std::fs::write(&agent_path, agent.to_string()).map_err(|e| format!("agent.json: {e}"))?;
+
+    let capture = WireCapture::start().map_err(|e| format!("loopback endpoint: {e}"))?;
+    let clock = Arc::new(ManualClock::new(1_796_119_200_000));
+    let daemon = Daemon::open(&bundle_path)
+        .map_err(|e| format!("Daemon::open: {e}"))?
+        .with_clock(clock.clone());
+    let lookup = CredentialLookup {
+        inline: Some((
+            json!({"token": "eval-wire-token", "base_url": capture.base_url()}).to_string(),
+            CredentialSource::File,
+        )),
+        allow_env_fallback: false,
+        env_override: None,
+    };
+    let model = daemon
+        .build_lane_executor(LaneName::Outward, &lookup)
+        .map_err(|e| format!("lane executor: {e}"))?
+        .as_arc();
+
+    let turn = |key: &str, text: &str| {
+        let mut req = TurnRequest::new("wire-sess", text);
+        req.trust = Trust::Family;
+        req.transport = Some("imessage".into());
+        req.sender_name = Some("Alex Synthetic".into());
+        req.friend_id = Some("friend-alex".into());
+        req.inbound_key = Some(key.into());
+        req
+    };
+    daemon
+        .run_turn(
+            &turn(
+                "wire-k1",
+                "Good morning. What is on the plan for project alpha?",
+            ),
+            model.as_ref(),
+        )
+        .map_err(|e| format!("turn 1: {e}"))?;
+    clock.advance(4 * 60_000);
+    daemon
+        .run_turn(
+            &turn("wire-k2", "Thanks. Is anything blocking it?"),
+            model.as_ref(),
+        )
+        .map_err(|e| format!("turn 2: {e}"))?;
+
+    let payloads = capture.payloads();
+    let [first, second] = payloads.as_slice() else {
+        return Err(format!(
+            "expected 2 /v1/messages payloads, captured {}",
+            payloads.len()
+        ));
+    };
+    let parse = |raw: &[u8]| -> Result<Value, String> {
+        serde_json::from_slice(raw).map_err(|e| format!("payload is not JSON: {e}"))
+    };
+    Ok(prefix_reuse(&parse(first)?, &parse(second)?))
 }
 
 // =========================================================================

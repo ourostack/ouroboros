@@ -1,0 +1,1601 @@
+#!/usr/bin/env python3
+"""Lived-in release gate: a synthetic week in an agent's life, run against the real binaries.
+
+Launches the compiled `ouro-v2` daemon and `sense-imessage` against a throwaway synthetic bundle
+(`synthetic-slugger.ouro`, zero real data) with its real SQLite WAL store, a loopback BlueBubbles
+server that records every call the sense makes and can inject faults, and a loopback
+OpenAI-compatible model server that streams scripted replies and records every prompt. Each
+scenario checks what the recipient would actually see and what the model was actually shown.
+
+Usage:
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G[,...]] [--mode audit|strict] [--bin-dir DIR]
+                  [--output PATH] [--keep-artifacts] [--edit-stall-seconds N]
+
+Modes: `audit` prints the JSON scorecard and exits 0 whatever the scenarios found (use it to
+measure a build, including main before a fix); `strict` prints the same scorecard and exits 1
+when any scenario fails (use it as the release gate). Exit 2 means the harness could not run.
+Progress goes to stderr; stdout carries only the scorecard. Python 3 standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+ENGINE_DIR = Path(__file__).resolve().parents[2]
+REPO_DIR = ENGINE_DIR.parent
+BINARIES = ("ouro-v2", "sense-imessage")
+
+AGENT_NAME = "synthetic-slugger"
+MODEL_ID = "lived-in-model"
+FRIEND_ID = "friend-alex"
+FRIEND_NAME = "Alex Synthetic"
+# 555-0100..555-0199 numbers are reserved for fiction, so this handle reaches nobody.
+FRIEND_HANDLE = "+12025550143"
+CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G")
+
+EDIT_STALL_SECONDS = 20.0
+GRACE_SECONDS = 3.0
+RESTART_WAIT_SECONDS = 3.0
+# How long a sense that just connected gets to reconcile before a held turn goes on.
+RECONCILE_SECONDS = 2.0
+# The longest a held model reply waits for its release, so a stuck scenario cannot hang the run.
+HOLD_LIMIT_SECONDS = 30.0
+MAX_SOCKET_PATH_BYTES = 100
+STREAM_TEMP_PREFIX = "ouro:stream:"
+REJECTION_NOTE = "[attachment rejected"
+HABIT_ID = "lived-in-check"
+HABIT_PROMPT = "[Habit: Lived-in check"
+HABIT_TOKEN = "lived-in-habit-ok"
+HABIT_COMMAND = f"echo {HABIT_TOKEN}"
+
+
+class HarnessError(Exception):
+    """The harness itself could not set up or drive the world (not a scenario finding)."""
+
+
+def log(message: str) -> None:
+    print(f"[lived-in] {message}", file=sys.stderr, flush=True)
+
+
+def norm(text: str) -> str:
+    return " ".join(text.split())
+
+
+def wait_until(predicate: Callable[[], Any], timeout: float, interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def synthetic_png(width: int = 4, height: int = 4, rgb: Tuple[int, int, int] = (46, 139, 87)) -> bytes:
+    """A valid, tiny RGB PNG (signature, IHDR, IDAT, IEND with correct CRCs)."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# Loopback HTTP plumbing
+# --------------------------------------------------------------------------------------------
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_request(
+    method: str,
+    url: str,
+    body: Optional[Any] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 10.0,
+) -> Tuple[int, Any]:
+    """Loopback JSON request that never goes through a proxy; returns (status, parsed body)."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        status, raw = err.code, err.read()
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        return status, json.loads(text) if text else None
+    except ValueError:
+        return status, text
+
+
+def read_request_body(handler: http.server.BaseHTTPRequestHandler) -> bytes:
+    if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
+        out = bytearray()
+        while True:
+            line = handler.rfile.readline()
+            size = int(line.split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                while handler.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                return bytes(out)
+            out += handler.rfile.read(size)
+            handler.rfile.readline()
+    length = int(handler.headers.get("Content-Length") or 0)
+    return handler.rfile.read(length) if length > 0 else b""
+
+
+def parse_multipart(body: bytes, content_type: str) -> Dict[str, Any]:
+    """Summarizes a multipart/form-data body: text fields verbatim, files by name/size/digest."""
+    match = re.search(r'boundary="?([^";]+)"?', content_type or "")
+    if not match:
+        return {"fields": {}, "files": []}
+    boundary = b"--" + match.group(1).encode()
+    fields: Dict[str, str] = {}
+    files: List[Dict[str, Any]] = []
+    for part in body.split(boundary)[1:]:
+        if part.startswith(b"--"):
+            break
+        head, _, data = part.lstrip(b"\r\n").partition(b"\r\n\r\n")
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        headers = head.decode("utf-8", errors="replace")
+        name = re.search(r'name="([^"]*)"', headers)
+        filename = re.search(r'filename="([^"]*)"', headers)
+        if filename:
+            files.append(
+                {
+                    "field": name.group(1) if name else "",
+                    "filename": filename.group(1),
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+        elif name:
+            fields[name.group(1)] = data.decode("utf-8", errors="replace")
+    return {"fields": fields, "files": files}
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    owner: Any = None
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        return
+
+    def _dispatch(self) -> None:
+        try:
+            self.server.owner.handle(self, self.command)  # type: ignore[attr-defined]
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    do_GET = do_POST = do_PUT = do_DELETE = _dispatch
+
+    def send_body(self, status: int, data: bytes, content_type: str) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def send_json(self, status: int, payload: Any) -> None:
+        self.send_body(status, json.dumps(payload).encode(), "application/json")
+
+
+class LoopbackServer:
+    """A threaded HTTP server on 127.0.0.1:<free port>, dispatching to `owner.handle`."""
+
+    def __init__(self, owner: Any) -> None:
+        self.httpd = _Server(("127.0.0.1", 0), _Handler)
+        self.httpd.owner = owner
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+# --------------------------------------------------------------------------------------------
+# Fake BlueBubbles server: records every call, models what the recipient sees, injects faults
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Bubble:
+    """One message on the recipient's screen; `text` is what it shows now."""
+
+    seq: int
+    sender: str  # "them" (the friend) or "agent"
+    guid: str
+    text: str
+    kind: str = "text"  # "text" or "attachment"
+    temp_guid: str = ""
+    reply_to: Optional[str] = None
+    thread_originator: Optional[str] = None
+    edits_applied: int = 0
+    edits_failed: int = 0
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "sender": self.sender,
+            "guid": self.guid,
+            "text": self.text,
+            "kind": self.kind,
+            "temp_guid": self.temp_guid,
+            "reply_to": self.reply_to,
+            "thread_originator": self.thread_originator,
+            "edits_applied": self.edits_applied,
+            "edits_failed": self.edits_failed,
+        }
+
+
+class BlueBubblesMock:
+    """Loopback BlueBubbles REST API as `sense-imessage` calls it.
+
+    Every request is recorded (the password is checked, never stored). Sends create bubbles,
+    successful edits change a bubble's text, failed edits leave it as it was, so `bubbles` is
+    exactly what the friend's phone would show. `edit_fault` is None, "stall" (hold the edit for
+    `edit_stall_s` seconds, then answer 504) or "504" (answer 504 at once).
+    """
+
+    def __init__(self, password: str, edit_fault: Optional[str] = None,
+                 edit_stall_s: float = EDIT_STALL_SECONDS) -> None:
+        if edit_fault not in (None, "stall", "504"):
+            raise ValueError(f"unknown edit fault {edit_fault!r}")
+        self.password = password
+        self.edit_fault = edit_fault
+        self.edit_stall_s = edit_stall_s
+        self.lock = threading.Lock()
+        self.calls: List[Dict[str, Any]] = []
+        self.bubbles: List[Bubble] = []
+        self.attachments: Dict[str, Tuple[bytes, str]] = {}
+        self.stopping = threading.Event()
+        self._seq = 0
+        self._started = time.monotonic()
+        self.server = LoopbackServer(self)
+
+    @property
+    def url(self) -> str:
+        return self.server.url
+
+    def start(self) -> "BlueBubblesMock":
+        self.server.start()
+        return self
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.server.stop()
+
+    def serve_attachment(self, guid: str, data: bytes, mime: str) -> None:
+        with self.lock:
+            self.attachments[guid] = (data, mime)
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def add_inbound(self, guid: str, text: str, thread_originator: Optional[str] = None) -> None:
+        with self.lock:
+            self.bubbles.append(
+                Bubble(self._next_seq(), "them", guid, text, thread_originator=thread_originator)
+            )
+
+    def _add_agent_bubble(self, text: str, kind: str, temp_guid: str, reply_to: Optional[str]) -> str:
+        with self.lock:
+            seq = self._next_seq()
+            guid = f"bb-out-{seq}"
+            self.bubbles.append(Bubble(seq, "agent", guid, text, kind, temp_guid, reply_to))
+            return guid
+
+    def _bubble(self, guid: str) -> Optional[Bubble]:
+        for bubble in self.bubbles:
+            if bubble.guid == guid:
+                return bubble
+        return None
+
+    def agent_bubbles_after(self, inbound_guid: str) -> List[Bubble]:
+        """The agent's bubbles after `inbound_guid`, up to the friend's next message."""
+        with self.lock:
+            out: List[Bubble] = []
+            seen = False
+            for bubble in self.bubbles:
+                if bubble.sender == "them":
+                    if seen:
+                        break
+                    seen = bubble.guid == inbound_guid
+                elif seen:
+                    out.append(bubble)
+            return out
+
+    def agent_bubbles_with(self, text: str) -> List[Bubble]:
+        with self.lock:
+            return [b for b in self.bubbles if b.sender == "agent" and norm(b.text) == norm(text)]
+
+    def calls_where(self, method: str, pattern: str) -> List[Dict[str, Any]]:
+        regex = re.compile(pattern)
+        with self.lock:
+            return [c for c in self.calls if c["method"] == method and regex.fullmatch(c["path"])]
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "calls": [dict(c) for c in self.calls],
+                "bubbles": [b.to_json() for b in self.bubbles],
+            }
+
+    def handle(self, h: _Handler, method: str) -> None:
+        parts = urllib.parse.urlsplit(h.path)
+        path = parts.path
+        query = urllib.parse.parse_qs(parts.query)
+        body = read_request_body(h)
+        authorized = query.get("password", [None])[0] == self.password
+        content_type = h.headers.get("Content-Type") or ""
+        if "multipart/form-data" in content_type:
+            summary: Any = parse_multipart(body, content_type)
+        else:
+            try:
+                summary = json.loads(body.decode("utf-8")) if body else None
+            except ValueError:
+                summary = {"raw_bytes": len(body)}
+        call = {
+            "seq": 0,
+            "at_s": round(time.monotonic() - self._started, 3),
+            "method": method,
+            "path": path,
+            "query": {k: v[0] for k, v in query.items() if k != "password"},
+            "authorized": authorized,
+            "body": summary,
+            "status": None,
+            "outcome": None,
+        }
+        with self.lock:
+            call["seq"] = len(self.calls) + 1
+            self.calls.append(call)
+        if not authorized:
+            return self._answer(h, call, 401, {"status": 401, "message": "Unauthorized"})
+        segs = [urllib.parse.unquote(s) for s in path.strip("/").split("/")]
+        if segs[:2] != ["api", "v1"]:
+            return self._answer(h, call, 404, {"status": 404, "message": "Not found"})
+        rest = segs[2:]
+        if method == "GET" and rest == ["server", "info"]:
+            return self._answer(h, call, 200, {"status": 200, "message": "Success", "data": {
+                "private_api": True, "helper_connected": True, "server_version": "synthetic"}})
+        if method == "POST" and rest == ["message", "text"]:
+            return self._send_text(h, call, summary if isinstance(summary, dict) else {})
+        if method == "POST" and len(rest) == 3 and rest[0] == "message" and rest[2] == "edit":
+            return self._edit(h, call, rest[1], summary if isinstance(summary, dict) else {})
+        if method == "POST" and rest == ["message", "attachment"]:
+            fields = summary.get("fields", {}) if isinstance(summary, dict) else {}
+            name = fields.get("name") or "attachment"
+            guid = self._add_agent_bubble(f"[attachment {name}]", "attachment",
+                                          fields.get("tempGuid", ""), None)
+            return self._answer(h, call, 200, {"status": 200, "data": {"guid": guid}}, "sent")
+        if method == "POST" and rest == ["message", "react"]:
+            return self._answer(h, call, 200, {"status": 200, "data": {"guid": f"bb-react-{call['seq']}"}})
+        if method in ("POST", "DELETE") and len(rest) == 3 and rest[0] == "chat" and rest[2] == "typing":
+            return self._answer(h, call, 200, {"status": 200, "message": "Success"})
+        if method == "GET" and len(rest) == 3 and rest[0] == "attachment" and rest[2] == "download":
+            with self.lock:
+                found = self.attachments.get(rest[1])
+            if found is None:
+                return self._answer(h, call, 404, {"status": 404, "message": "No attachment"})
+            data, mime = found
+            call["status"], call["outcome"] = 200, f"served {len(data)} bytes"
+            return h.send_body(200, data, mime)
+        return self._answer(h, call, 404, {"status": 404, "message": "Not found"})
+
+    def _answer(self, h: _Handler, call: Dict[str, Any], status: int, payload: Any,
+                outcome: Optional[str] = None) -> None:
+        call["status"] = status
+        if outcome is not None:
+            call["outcome"] = outcome
+        h.send_json(status, payload)
+
+    def _send_text(self, h: _Handler, call: Dict[str, Any], payload: Dict[str, Any]) -> None:
+        text = str(payload.get("message", ""))
+        temp = str(payload.get("tempGuid", ""))
+        guid = self._add_agent_bubble(text, "text", temp, payload.get("selectedMessageGuid"))
+        self._answer(h, call, 200, {"status": 200, "message": "Message sent!", "data": {
+            "guid": guid, "tempGuid": temp, "text": text, "isFromMe": True}}, "sent")
+
+    def _edit(self, h: _Handler, call: Dict[str, Any], guid: str, payload: Dict[str, Any]) -> None:
+        if self.edit_fault == "stall":
+            call["outcome"] = "stalling"
+            self.stopping.wait(self.edit_stall_s)
+            status, outcome = 504, "stalled, then 504"
+        elif self.edit_fault == "504":
+            status, outcome = 504, "504"
+        else:
+            status, outcome = 200, "applied"
+        with self.lock:
+            bubble = self._bubble(guid)
+            if bubble is None:
+                status, outcome = 404, "unknown message"
+            elif status == 200:
+                bubble.text = str(payload.get("editedMessage", ""))
+                bubble.edits_applied += 1
+            else:
+                bubble.edits_failed += 1
+        body = {"status": status, "data": {"guid": guid}} if status == 200 else {
+            "status": status, "message": "Gateway Timeout" if status == 504 else "Not found"}
+        self._answer(h, call, status, body, outcome)
+
+
+# --------------------------------------------------------------------------------------------
+# Fake model server: OpenAI-compatible chat completions with scripted, streamed replies
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Reply:
+    """A scripted model turn: streamed text (`chunks`, `chunk_delay_s` apart) or one tool call.
+    With `hold`, the model records the request at once but answers only once `hold` is set (at
+    most `HOLD_LIMIT_SECONDS` later), keeping the turn mid-flight while the world changes."""
+
+    text: str = ""
+    chunks: Optional[List[str]] = None
+    chunk_delay_s: float = 0.0
+    tool_name: Optional[str] = None
+    tool_args: Optional[Dict[str, Any]] = None
+    hold: Optional[threading.Event] = None
+
+    def pieces(self) -> List[str]:
+        return list(self.chunks) if self.chunks else [self.text]
+
+    def full_text(self) -> str:
+        return "".join(self.pieces())
+
+
+def message_text(message: Dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text")
+        )
+    return ""
+
+
+@dataclass
+class ModelRequest:
+    seq: int
+    path: str
+    body: Dict[str, Any]
+    headers: Dict[str, str]
+    rule: str = "default"
+
+    @property
+    def messages(self) -> List[Dict[str, Any]]:
+        msgs = self.body.get("messages")
+        return [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+
+    def final_role(self) -> str:
+        return str(self.messages[-1].get("role", "")) if self.messages else ""
+
+    def final_text(self) -> str:
+        return message_text(self.messages[-1]) if self.messages else ""
+
+    def prior_texts(self) -> List[str]:
+        """Text of everything the model saw before the final message (system and history)."""
+        return [message_text(m) for m in self.messages[:-1]]
+
+    def all_texts(self) -> List[str]:
+        return [message_text(m) for m in self.messages]
+
+    def image_urls(self) -> List[str]:
+        urls = []
+        for m in self.messages:
+            content = m.get("content")
+            if isinstance(content, list):
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") == "image_url":
+                        url = (p.get("image_url") or {}).get("url")
+                        if isinstance(url, str):
+                            urls.append(url)
+        return urls
+
+
+@dataclass
+class Rule:
+    name: str
+    matches: Callable[[ModelRequest], bool]
+    reply: Reply
+
+
+def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
+    return lambda r: r.final_role() == "user" and fragment in r.final_text()
+
+
+def when_tool_returns(fragment: str) -> Callable[[ModelRequest], bool]:
+    return lambda r: r.final_role() == "tool" and fragment in r.final_text()
+
+
+def when_tool_returned() -> Callable[[ModelRequest], bool]:
+    return lambda r: r.final_role() == "tool"
+
+
+def model_catalog() -> Dict[str, Any]:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": MODEL_ID,
+                "object": "model",
+                "name": "Lived-in scripted model",
+                "version": MODEL_ID,
+                "supported_endpoints": ["/chat/completions"],
+                "capabilities": {
+                    "family": "lived-in",
+                    "type": "chat",
+                    "supports": {"streaming": True, "tool_calls": True, "vision": True},
+                    "limits": {"max_context_window_tokens": 128000, "max_output_tokens": 4096},
+                },
+            }
+        ],
+    }
+
+
+def completion_events(reply: Reply, request_id: str) -> List[Dict[str, Any]]:
+    """The `chat.completion.chunk` events for a reply, ending with usage (before `[DONE]`)."""
+    base = {"id": request_id, "object": "chat.completion.chunk", "model": MODEL_ID}
+    events: List[Dict[str, Any]] = []
+    if reply.tool_name:
+        call = {
+            "index": 0,
+            "id": f"call_{request_id}",
+            "type": "function",
+            "function": {"name": reply.tool_name, "arguments": json.dumps(reply.tool_args or {})},
+        }
+        events.append({**base, "choices": [{"index": 0, "delta": {
+            "role": "assistant", "tool_calls": [call]}, "finish_reason": None}]})
+        finish = "tool_calls"
+    else:
+        for i, piece in enumerate(reply.pieces()):
+            delta = {"content": piece}
+            if i == 0:
+                delta["role"] = "assistant"
+            events.append({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+        finish = "stop"
+    events.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+    events.append({**base, "choices": [], "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}})
+    return events
+
+
+class ModelMock:
+    """Loopback OpenAI-compatible model (`/models`, `/chat/completions`) the Copilot provider
+    reaches through a loopback `base_url`. Records every request; replies by the first matching
+    rule, else `default`."""
+
+    def __init__(self, default: Optional[Reply] = None) -> None:
+        self.default = default or Reply(text="Noted.")
+        self.rules: List[Rule] = []
+        self.requests: List[ModelRequest] = []
+        self.lock = threading.Lock()
+        self.server = LoopbackServer(self)
+
+    @property
+    def url(self) -> str:
+        return self.server.url
+
+    def start(self) -> "ModelMock":
+        self.server.start()
+        return self
+
+    def stop(self) -> None:
+        self.server.stop()
+
+    def add_rule(self, name: str, matches: Callable[[ModelRequest], bool], reply: Reply) -> None:
+        with self.lock:
+            self.rules.append(Rule(name, matches, reply))
+
+    def requests_where(self, predicate: Callable[[ModelRequest], bool]) -> List[ModelRequest]:
+        with self.lock:
+            return [r for r in self.requests if predicate(r)]
+
+    def asked(self, fragment: str) -> List[ModelRequest]:
+        """Requests whose final message is the user's `fragment` (one per model run of a turn)."""
+        return self.requests_where(when_user_says(fragment))
+
+    def _pick(self, request: ModelRequest) -> Reply:
+        with self.lock:
+            rules = list(self.rules)
+        for rule in rules:
+            try:
+                hit = rule.matches(request)
+            except Exception:  # a matcher bug must not take the model down
+                hit = False
+            if hit:
+                request.rule = rule.name
+                return rule.reply
+        return self.default
+
+    def handle(self, h: _Handler, method: str) -> None:
+        path = urllib.parse.urlsplit(h.path).path
+        if method == "GET" and path.endswith("/models"):
+            return h.send_json(200, model_catalog())
+        if method != "POST" or not path.endswith("/chat/completions"):
+            return h.send_json(404, {"error": {"message": f"no route {method} {path}"}})
+        raw = read_request_body(h)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return h.send_json(400, {"error": {"message": "body is not JSON"}})
+        headers = {k.lower(): v for k, v in h.headers.items() if k.lower() != "authorization"}
+        with self.lock:
+            request = ModelRequest(len(self.requests) + 1, path, body, headers)
+            self.requests.append(request)
+        reply = self._pick(request)
+        if reply.hold is not None:
+            reply.hold.wait(HOLD_LIMIT_SECONDS)
+        request_id = f"li{request.seq}"
+        if body.get("stream") is False:
+            return h.send_json(200, self._completion(reply, request_id))
+        try:
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Cache-Control", "no-cache")
+            h.send_header("Connection", "close")
+            h.end_headers()
+            events = completion_events(reply, request_id)
+            for i, event in enumerate(events):
+                if i > 0 and reply.chunk_delay_s and i < len(reply.pieces()):
+                    time.sleep(reply.chunk_delay_s)
+                h.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                h.wfile.flush()
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    @staticmethod
+    def _completion(reply: Reply, request_id: str) -> Dict[str, Any]:
+        message: Dict[str, Any] = {"role": "assistant", "content": reply.full_text()}
+        finish = "stop"
+        if reply.tool_name:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call_{request_id}", "type": "function",
+                "function": {"name": reply.tool_name, "arguments": json.dumps(reply.tool_args or {})}}]}
+            finish = "tool_calls"
+        return {"id": request_id, "object": "chat.completion", "model": MODEL_ID,
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}}
+
+
+# --------------------------------------------------------------------------------------------
+# Synthetic bundle
+# --------------------------------------------------------------------------------------------
+
+
+def agent_json(webhook_port: int) -> Dict[str, Any]:
+    return {
+        "name": AGENT_NAME,
+        "outward": {"provider": "github-copilot", "model": MODEL_ID},
+        "inner": {"provider": "github-copilot", "model": MODEL_ID},
+        "context": {"soft_compaction_ratio": 0.72, "hard": 0.92},
+        "phrases": {
+            "thinking": ["looking into it..."],
+            "followup": ["circling back on this"],
+        },
+        "senses": {
+            "cli": {"enabled": True},
+            "imessage": {"enabled": True, "port": webhook_port},
+        },
+        "vault": {"serverUrl": "https://vault.example.test", "email": "synthetic-slugger@example.test"},
+    }
+
+
+def write_synthetic_bundle(parent: Path, webhook_port: int,
+                           habits: Optional[Dict[str, str]] = None) -> Path:
+    """Writes `synthetic-slugger.ouro`: an authentic bundle layout holding only invented data."""
+    root = parent / f"{AGENT_NAME}.ouro"
+    friend = {
+        "id": FRIEND_ID,
+        "name": FRIEND_NAME,
+        "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": FRIEND_HANDLE}],
+    }
+    files = {
+        ".gitignore": "state/\n",
+        "agent.json": json.dumps(agent_json(webhook_port), indent=2) + "\n",
+        "bundle-meta.json": json.dumps({"engine": "rust-v2", "schemaRevision": 1}) + "\n",
+        "psyche/SOUL.md": "# Soul\nKeep promises, verify before relaying, and protect continuity.\n",
+        "psyche/IDENTITY.md": "# Identity\nSynthetic Slugger, an invented assistant used only by the "
+                              "lived-in release gate.\n",
+        "psyche/LORE.md": "# Lore\nBorn in a clean-room harness; has never met a real person.\n",
+        "psyche/TACIT.md": "# Tacit\nShort, complete replies. Never leave a sentence unfinished.\n",
+        "psyche/ASPIRATIONS.md": "# Aspirations\nEvery message reaches its recipient exactly once.\n",
+        f"friends/{FRIEND_ID}.json": json.dumps(friend, indent=2) + "\n",
+        "desk/_record/notes/week.md": "# This week\nAlpha report due Friday. Dentist Thursday.\n",
+    }
+    for name, text in (habits or {}).items():
+        files[f"habits/{name}"] = text
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+HABIT_FILE = (
+    "---\n"
+    "title: Lived-in check\n"
+    "cadence: 1h\n"
+    "status: active\n"
+    "---\n"
+    f"Run the shell command `{HABIT_COMMAND}` and report what it printed.\n"
+)
+
+
+# --------------------------------------------------------------------------------------------
+# The world: synthetic bundle, both fakes, and the real processes
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Context:
+    bin_dir: Path
+    keep_artifacts: bool = False
+    edit_stall_s: float = EDIT_STALL_SECONDS
+
+
+def make_temp_root(label: str) -> Path:
+    """A temp dir short enough that `<bundle>/state/sense.sock` fits a Unix socket path."""
+    bases = [None] + (["/tmp"] if os.path.isdir("/tmp") else [])
+    for base in bases:
+        root = Path(tempfile.mkdtemp(prefix=f"ouro-lived-in-{label}-", dir=base))
+        sock = root / f"{AGENT_NAME}.ouro" / "state" / "sense.sock"
+        if len(str(sock).encode()) <= MAX_SOCKET_PATH_BYTES:
+            return root
+        shutil.rmtree(root, ignore_errors=True)
+    raise HarnessError("no temp directory is short enough for the sense socket path")
+
+
+def isolated_env(home: Path) -> Dict[str, str]:
+    """The parent environment minus proxies, credentials and Ouro settings, with its own HOME,
+    so the run cannot touch this machine's real agent state."""
+    env = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper.endswith("_PROXY") or upper.startswith(("OURO", "GITHUB", "COPILOT", "OPENAI",
+                                                          "ANTHROPIC", "AZURE", "XDG_")):
+            continue
+        env[key] = value
+    env["HOME"] = str(home)
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    return env
+
+
+class World:
+    def __init__(self, label: str, ctx: Context, edit_fault: Optional[str] = None,
+                 habits: Optional[Dict[str, str]] = None) -> None:
+        self.ctx = ctx
+        self.label = label
+        self.root = make_temp_root(label.lower())
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.logs = self.root / "logs"
+        self.logs.mkdir()
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        password = f"bb-pass-{os.urandom(6).hex()}"
+        self.webhook_secret = f"hook-{os.urandom(6).hex()}"
+        self.password_file = secrets / "bluebubbles-password"
+        self.password_file.write_text(password + "\n")
+        self.webhook_secret_file = secrets / "webhook-secret"
+        self.webhook_secret_file.write_text(self.webhook_secret + "\n")
+        self.bb = BlueBubblesMock(password, edit_fault, ctx.edit_stall_s)
+        self.model = ModelMock()
+        self.webhook_port = free_port()
+        self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits)
+        self.credential_file = secrets / "copilot-credential.json"
+        self.daemon: Optional[subprocess.Popen] = None
+        self.sense: Optional[subprocess.Popen] = None
+        self.env = isolated_env(self.home)
+        self.webhooks: Dict[str, Dict[str, Any]] = {}
+
+    # -- lifecycle ---------------------------------------------------------------------------
+
+    def __enter__(self) -> "World":
+        self.bb.start()
+        self.model.start()
+        self.credential_file.write_text(json.dumps(
+            {"token": "lived-in-synthetic-token", "base_url": self.model.url}) + "\n")
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop_sense()
+        self.stop_daemon()
+        self.bb.stop()
+        self.model.stop()
+        if self.ctx.keep_artifacts:
+            (self.root / "artifacts.json").write_text(json.dumps({
+                "bluebubbles": self.bb.snapshot(),
+                "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
+                                    "body": r.body} for r in self.model.requests],
+            }, indent=2))
+            log(f"scenario {self.label}: artifacts kept in {self.root}")
+        else:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+    @property
+    def state(self) -> Path:
+        return self.bundle / "state"
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.state / "senses" / "imessage-staging"
+
+    def _bin(self, name: str) -> str:
+        return str(self.ctx.bin_dir / name)
+
+    def _spawn(self, name: str, args: List[str]) -> subprocess.Popen:
+        log_file = (self.logs / f"{name}.log").open("ab")
+        try:
+            return subprocess.Popen([self._bin(name)] + args, stdin=subprocess.DEVNULL,
+                                    stdout=log_file, stderr=subprocess.STDOUT, env=self.env,
+                                    start_new_session=True)
+        finally:
+            log_file.close()
+
+    def log_tail(self, name: str, lines: int = 20) -> str:
+        path = self.logs / f"{name}.log"
+        if not path.exists():
+            return "(no output)"
+        return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
+
+    def start(self) -> None:
+        self.start_daemon()
+        self.start_sense()
+
+    def restart(self) -> None:
+        self.stop_sense()
+        self.stop_daemon()
+        self.start()
+
+    def start_daemon(self) -> None:
+        self.daemon = self._spawn("ouro-v2", ["up", "--foreground", "--bundle", str(self.bundle),
+                                               "--credential-file", str(self.credential_file)])
+        if not wait_until(self._daemon_ready, 30):
+            raise HarnessError(f"ouro-v2 did not become healthy:\n{self.log_tail('ouro-v2')}")
+        token = self.state / "sense-tokens" / "imessage.token"
+        if not wait_until(token.exists, 10):
+            raise HarnessError("ouro-v2 did not mint the imessage sense token")
+
+    def _daemon_ready(self) -> bool:
+        if self.daemon is None or self.daemon.poll() is not None:
+            raise HarnessError(f"ouro-v2 exited during startup:\n{self.log_tail('ouro-v2')}")
+        desc = self.descriptor()
+        if not desc or desc.get("pid") != self.daemon.pid:
+            return False
+        try:
+            status, body = self.control("GET", "/v1/health", timeout=2)
+        except OSError:
+            return False
+        return status == 200 and isinstance(body, dict) and body.get("ok") is True
+
+    def start_sense(self) -> None:
+        self.sense = self._spawn("sense-imessage", [
+            "--sense-socket", str(self.state / "sense.sock"),
+            "--token-file", str(self.state / "sense-tokens" / "imessage.token"),
+            "--listen", f"127.0.0.1:{self.webhook_port}",
+            "--server-url", self.bb.url,
+            "--password-file", str(self.password_file),
+            "--webhook-secret-file", str(self.webhook_secret_file),
+            "--staging-dir", str(self.staging_dir),
+            "--allow-loopback-http",
+        ])
+        if not wait_until(self._sense_connected, 30):
+            raise HarnessError(f"sense-imessage never connected:\n{self.log_tail('sense-imessage')}")
+
+    def _sense_connected(self) -> bool:
+        if self.sense is None or self.sense.poll() is not None:
+            raise HarnessError(f"sense-imessage exited:\n{self.log_tail('sense-imessage')}")
+        try:
+            status, body = self.control("GET", "/v1/senses", timeout=2)
+        except OSError:
+            return False
+        senses = body.get("senses", []) if isinstance(body, dict) else []
+        return status == 200 and any(s.get("id") == "imessage" and s.get("connected") for s in senses)
+
+    def stop_sense(self) -> None:
+        if self.sense is not None:
+            _terminate(self.sense, 5)
+            self.sense = None
+
+    def stop_daemon(self) -> None:
+        if self.daemon is None:
+            return
+        if self.daemon.poll() is None:
+            try:
+                self.control("POST", "/v1/actions/shutdown", {}, timeout=5)
+            except OSError:
+                pass
+            try:
+                self.daemon.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        _terminate(self.daemon, 5)
+        self.daemon = None
+
+    # -- doors into the world ------------------------------------------------------------------
+
+    def descriptor(self) -> Optional[Dict[str, Any]]:
+        try:
+            return json.loads((self.state / "daemon.json").read_text())
+        except (OSError, ValueError):
+            return None
+
+    def control(self, method: str, path: str, body: Optional[Any] = None,
+                timeout: float = 10.0) -> Tuple[int, Any]:
+        desc = self.descriptor()
+        if not desc:
+            raise OSError("daemon descriptor missing")
+        return http_request(method, f"http://{desc['addr']}{path}", body,
+                            {"Authorization": f"Bearer {desc['token']}"}, timeout)
+
+    def deliver(self, guid: str, text: str, thread_originator: Optional[str] = None,
+                attachments: Optional[List[Dict[str, Any]]] = None) -> int:
+        """The friend sends a message: BlueBubbles shows it and posts the webhook to the sense."""
+        self.bb.add_inbound(guid, text, thread_originator)
+        data: Dict[str, Any] = {
+            "guid": guid,
+            "text": text,
+            "isFromMe": False,
+            "dateCreated": int(time.time() * 1000),
+            "handle": {"address": FRIEND_HANDLE},
+            "chats": [{"guid": CHAT_GUID, "participants": [{"address": FRIEND_HANDLE}]}],
+        }
+        if thread_originator:
+            data["threadOriginatorGuid"] = thread_originator
+        if attachments:
+            data["attachments"] = attachments
+        self.webhooks[guid] = {"type": "new-message", "data": data}
+        return self.redeliver(guid)
+
+    def redeliver(self, guid: str) -> int:
+        """BlueBubbles posts a message's webhook again, as it does when it never saw a 200."""
+        secret = urllib.parse.quote(self.webhook_secret)
+        status, _ = http_request(
+            "POST", f"http://127.0.0.1:{self.webhook_port}/bluebubbles-webhook?secret={secret}",
+            self.webhooks[guid], timeout=30)
+        return status
+
+    def visible_reply(self, inbound_guid: str) -> str:
+        return norm(" ".join(b.text for b in self.bb.agent_bubbles_after(inbound_guid)))
+
+    def wait_reply(self, inbound_guid: str, expected: str, timeout: float = 30.0) -> bool:
+        return wait_until(lambda: self.visible_reply(inbound_guid) == norm(expected), timeout)
+
+    def session_files(self) -> List[str]:
+        sessions = self.state / "sessions"
+        return sorted(p.name for p in sessions.glob("*.history.json")) if sessions.is_dir() else []
+
+    def db_rows(self, sql: str, params: Tuple[Any, ...] = ()) -> List[Tuple[Any, ...]]:
+        con = sqlite3.connect(str(self.state / "ouro.db"), timeout=5)
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+
+    def habit_turn_status(self, habit_id: str) -> Optional[str]:
+        """The turn journal's status for the habit's latest run (`habit:<id>:<due>`), if any."""
+        try:
+            rows = self.db_rows("SELECT status FROM turn_attempts WHERE inbound_key LIKE ? "
+                                "ORDER BY inbound_key DESC LIMIT 1", (f"habit:{habit_id}:%",))
+        except sqlite3.Error:
+            return None
+        return str(rows[0][0]) if rows else None
+
+    def journal_mode(self) -> str:
+        try:
+            return str(self.db_rows("PRAGMA journal_mode")[0][0])
+        except (sqlite3.Error, IndexError):
+            return "unreadable"
+
+    def habit_receipts(self, habit_id: str) -> List[Dict[str, Any]]:
+        try:
+            rows = self.db_rows("SELECT body FROM habit_receipts")
+        except sqlite3.Error:
+            return []
+        out = []
+        for (body,) in rows:
+            try:
+                receipt = json.loads(body)
+            except ValueError:
+                continue
+            if receipt.get("habit_id") == habit_id:
+                out.append(receipt)
+        return sorted(out, key=lambda r: r.get("ran_at_ms", 0))
+
+
+def _terminate(proc: subprocess.Popen, timeout: float) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=timeout)
+
+
+# --------------------------------------------------------------------------------------------
+# Scenario results and the scorecard
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Check:
+    name: str
+    passed: bool
+    detail: str
+
+
+@dataclass
+class ScenarioResult:
+    id: str
+    title: str
+    checks: List[Check] = field(default_factory=list)
+    metrics: Dict[str, Any] = field(default_factory=dict)
+    error: Optional[str] = None
+    seconds: float = 0.0
+
+    def check(self, name: str, passed: Any, detail: str) -> bool:
+        self.checks.append(Check(name, bool(passed), detail))
+        return bool(passed)
+
+    @property
+    def passed(self) -> bool:
+        return self.error is None and bool(self.checks) and all(c.passed for c in self.checks)
+
+    def to_json(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "id": self.id,
+            "title": self.title,
+            "passed": self.passed,
+            "seconds": self.seconds,
+            "checks": [{"name": c.name, "passed": c.passed, "detail": c.detail} for c in self.checks],
+            "metrics": self.metrics,
+        }
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+
+def build_scorecard(results: List[ScenarioResult], mode: str,
+                    build: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    failed = [r.id for r in results if not r.passed]
+    return {
+        "gate": "ouro lived-in release gate",
+        "schema": 1,
+        "mode": mode,
+        "build": build or {},
+        "scenarios": [r.to_json() for r in results],
+        "summary": {
+            "total": len(results),
+            "passed": len(results) - len(failed),
+            "failed": len(failed),
+            "failed_ids": failed,
+        },
+        "passed": bool(results) and not failed,
+    }
+
+
+def exit_code(scorecard: Dict[str, Any], mode: str) -> int:
+    if mode == "audit":
+        return 0
+    return 0 if scorecard.get("passed") else 1
+
+
+def truncated_bubbles(texts: List[str], full: str) -> List[str]:
+    """Bubbles left showing an unfinished piece of the reply (a strict prefix, or ending in `(`)."""
+    whole = norm(full)
+    return [
+        t for t in texts
+        if norm(t) != whole and (t.rstrip().endswith("(") or whole.startswith(norm(t)))
+    ]
+
+
+# --------------------------------------------------------------------------------------------
+# Scenarios
+# --------------------------------------------------------------------------------------------
+
+
+def scenario_a(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("A", TITLES["A"])
+    ask = "What is the plan for today?"
+    chunks = [
+        "Here is the plan for today (",
+        "three items): finish the alpha report, ",
+        "call the venue at noon, and book the train home.",
+    ]
+    full = "".join(chunks)
+    with World("A", ctx, edit_fault="stall") as w:
+        w.model.add_rule("plan", when_user_says(ask), Reply(chunks=chunks, chunk_delay_s=0.4))
+        w.start()
+        started = time.monotonic()
+        w.deliver("li-a-1", ask)
+        asked = wait_until(lambda: w.model.asked(ask), 30)
+        # Long enough for a stalled edit to time out and for any fallback to land.
+        complete = w.wait_reply("li-a-1", full, ctx.edit_stall_s + 12)
+        seconds = round(time.monotonic() - started, 1) if complete else None
+        time.sleep(GRACE_SECONDS)
+        bubbles = [b for b in w.bb.agent_bubbles_after("li-a-1") if b.kind == "text"]
+        texts = [b.text for b in bubbles]
+        edits = w.bb.calls_where("POST", r"/api/v1/message/[^/]+/edit")
+        streamed = any(b.temp_guid.startswith(STREAM_TEMP_PREFIX) for b in bubbles)
+        cut = truncated_bubbles(texts, full)
+        r.metrics.update({
+            "streaming_edits": streamed,
+            "edit_calls": len(edits),
+            "edit_calls_failed": sum(1 for c in edits if c["status"] != 200),
+            "text_sends": len(w.bb.calls_where("POST", r"/api/v1/message/text")),
+            "model_runs": len(w.model.asked(ask)),
+            "seconds_to_complete_reply": seconds,
+            "recipient_sees": texts,
+        })
+        r.check("model_answered", asked, "the model was asked once the message arrived"
+                if asked else "the model was never asked")
+        r.check("one_message", len(texts) == 1, f"the recipient got {len(texts)} message(s)")
+        r.check("complete_reply", any(norm(t) == norm(full) for t in texts),
+                "the recipient sees the whole reply" if complete
+                else f"the recipient never saw the whole reply; they see {texts!r}")
+        r.check("never_cut_mid_sentence", not cut,
+                "no message stopped mid-sentence" if not cut
+                else f"left mid-sentence: {cut!r}")
+        r.check("edits_only_while_streaming", streamed or not edits,
+                f"{len(edits)} edit call(s) with streaming edits "
+                f"{'on' if streamed else 'off'}")
+    return r
+
+
+def scenario_b(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("B", TITLES["B"])
+    ask = "Can you confirm the dentist appointment for Thursday?"
+    answer = "Confirmed: the dentist is on Thursday at 9:30, and it is on your calendar."
+    follow = "And is the car service still on Friday?"
+    follow_answer = "Yes, the car service is still on Friday at 8am."
+    with World("B", ctx) as w:
+        w.model.add_rule("dentist", when_user_says(ask), Reply(text=answer))
+        w.model.add_rule("car", when_user_says(follow), Reply(text=follow_answer))
+        w.start()
+        w.deliver("li-b-1", ask)
+        first = w.wait_reply("li-b-1", answer, 30)
+        time.sleep(1.0)  # the journal records the delivery receipt after the send returns
+        before = len(w.bb.agent_bubbles_after("li-b-1"))
+        w.restart()
+        time.sleep(RESTART_WAIT_SECONDS)
+        after = len(w.bb.agent_bubbles_after("li-b-1"))
+        redelivered = w.redeliver("li-b-1")
+        time.sleep(RESTART_WAIT_SECONDS)
+        after_redelivery = len(w.bb.agent_bubbles_after("li-b-1"))
+        runs = len(w.model.asked(ask))
+        w.deliver("li-b-2", follow)
+        alive = w.wait_reply("li-b-2", follow_answer, 30)
+        r.metrics.update({
+            "replies_before_restart": before,
+            "replies_after_restart": after,
+            "replies_after_redelivery": after_redelivery,
+            "redelivery_status": redelivered,
+            "model_runs_for_message": runs,
+            "journal_mode": w.journal_mode(),
+        })
+        r.check("replied_once", first and before == 1,
+                f"{before} reply message(s) before the restart")
+        r.check("still_one_after_restart", after == 1,
+                f"{after} reply message(s) {RESTART_WAIT_SECONDS:g}s after restarting "
+                "ouro-v2 and sense-imessage")
+        r.check("redelivered_webhook_ignored", after_redelivery == 1,
+                f"{after_redelivery} reply message(s) after BlueBubbles redelivered the webhook "
+                f"(HTTP {redelivered})")
+        r.check("model_asked_once", runs == 1,
+                f"the model ran {runs} time(s) for the one message")
+        r.check("answers_after_restart", alive,
+                "a new message after the restart was answered" if alive
+                else "a new message after the restart went unanswered")
+    return r
+
+
+def scenario_c(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("C", TITLES["C"])
+    m1, a1 = "Morning! Did the plumber confirm for Friday?", "Not yet. I will chase them this morning."
+    m2, a2 = "Also ask whether they can come before ten.", "Will do: I will ask for a slot before ten."
+    m3 = "What did I ask you to check with the plumber?"
+    a3 = "You asked me to confirm Friday and to ask for a slot before ten."
+    with World("C", ctx) as w:
+        for ask, answer in ((m1, a1), (m2, a2), (m3, a3)):
+            w.model.add_rule(ask, when_user_says(ask), Reply(text=answer))
+        w.start()
+        w.deliver("li-c-1", m1)
+        ok1 = w.wait_reply("li-c-1", a1)
+        w.deliver("li-c-2", m2, thread_originator="li-c-1")
+        ok2 = w.wait_reply("li-c-2", a2)
+        w.deliver("li-c-3", m3)
+        ok3 = w.wait_reply("li-c-3", a3)
+        asked3 = w.model.asked(m3)
+        sees = bool(asked3) and any(m2 in t for t in asked3[-1].prior_texts())
+        sessions = w.session_files()
+        forked = [s for s in sessions if "li-c-1" in s]
+        r.metrics.update({"sessions": sessions, "model_runs_for_third": len(asked3)})
+        r.check("every_message_answered", ok1 and ok2 and ok3,
+                f"answered: first={ok1} inline={ok2} top-level={ok3}")
+        r.check("top_level_sees_inline_reply", sees,
+                "the third message's prompt holds the inline reply" if sees
+                else "the third message's prompt is missing the inline reply")
+        r.check("no_forked_thread_session", not forked,
+                "one conversation" if not forked else f"inline reply forked into {forked}")
+    return r
+
+
+def scenario_d(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("D", TITLES["D"])
+    png = synthetic_png()
+    expected_url = "data:image/png;base64," + base64.b64encode(png).decode()
+    text = "Here is the whiteboard from this morning."
+    answer = "Got the whiteboard photo, thanks."
+    with World("D", ctx) as w:
+        w.model.add_rule("photo", when_user_says(text), Reply(text=answer))
+        w.bb.serve_attachment("li-d-att-1", png, "image/png")
+        w.start()
+        w.deliver("li-d-1", text, attachments=[{
+            "guid": "li-d-att-1", "mimeType": "image/png",
+            "transferName": "whiteboard.png", "totalBytes": len(png)}])
+        replied = w.wait_reply("li-d-1", answer)
+        asked = w.model.asked(text)
+        request = asked[-1] if asked else None
+        fetched = w.bb.calls_where("GET", r"/api/v1/attachment/li-d-att-1/download")
+        staged = sorted(p.name for p in w.staging_dir.glob("*")
+                        if p.is_file() and p.read_bytes() == png) if w.staging_dir.is_dir() else []
+        notes = [line for t in (request.all_texts() if request else []) for line in t.splitlines()
+                 if "[attachment" in line]
+        rejected = [n for n in notes if REJECTION_NOTE in n]
+        saw_image = bool(request) and expected_url in request.image_urls()
+        r.metrics.update({
+            "staged_files": staged,
+            "attachment_notes": notes,
+            "image_parts": len(request.image_urls()) if request else 0,
+            "vision_header": (request.headers.get("copilot-vision-request") if request else None),
+        })
+        r.check("attachment_fetched", fetched, f"{len(fetched)} download call(s)")
+        r.check("staged_under_sense_staging", staged,
+                f"{len(staged)} staged copy(ies) under state/senses/imessage-staging")
+        r.check("model_received_image", saw_image,
+                "the prompt carries the photo as an image" if saw_image
+                else "the prompt has no image of the photo")
+        r.check("no_rejection_note", request is not None and not rejected,
+                "no rejection note" if request is not None and not rejected
+                else (f"the model was told {rejected!r}" if rejected else "the model was never asked"))
+        r.check("reply_delivered", replied, "the reply reached the recipient" if replied
+                else "no reply reached the recipient")
+    return r
+
+
+def scenario_e(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("E", TITLES["E"])
+    proactive = "Reminder: the car service is booked for 8am tomorrow."
+    follow = "Thanks. Can you move it to 9?"
+    answer = "I will ask the garage to move it to 9am."
+    with World("E", ctx) as w:
+        w.model.add_rule("move", when_user_says(follow), Reply(text=answer))
+        w.start()
+        status, body = w.control("POST", "/v1/senses/imessage/send", {
+            "conversation_id": CHAT_GUID, "text": proactive,
+            "idempotency_key": "li-e-proactive-1"})
+        landed = wait_until(lambda: w.bb.agent_bubbles_with(proactive), 10)
+        copies = len(w.bb.agent_bubbles_with(proactive))
+        w.deliver("li-e-1", follow)
+        replied = w.wait_reply("li-e-1", answer)
+        asked = w.model.asked(follow)
+        sees = bool(asked) and any(proactive in t for t in asked[-1].all_texts())
+        r.metrics.update({"send_status": status, "proactive_copies": copies})
+        r.check("proactive_delivered", status == 200 and landed and copies == 1,
+                f"control API answered {status}; the recipient got {copies} copy(ies)")
+        r.check("followup_answered", replied, "the follow-up was answered" if replied
+                else "the follow-up went unanswered")
+        r.check("model_sees_proactive_text", sees,
+                "the follow-up's prompt holds the proactive message" if sees
+                else "the follow-up's prompt is missing the proactive message")
+    return r
+
+
+def _script_habit(w: World, hold: Optional[threading.Event] = None) -> None:
+    """The habit asks for the shell command, then reports what it printed."""
+    done = f"Habit check complete: the command printed {HABIT_TOKEN}."
+    w.model.add_rule("habit", when_user_says(HABIT_PROMPT),
+                     Reply(tool_name="shell", tool_args={"command": HABIT_COMMAND}, hold=hold))
+    w.model.add_rule("habit-done", when_tool_returns(HABIT_TOKEN), Reply(text=done))
+    w.model.add_rule("habit-failed", when_tool_returned(),
+                     Reply(text="Habit check failed: the command did not print the token."))
+
+
+def _check_habit_run(r: ScenarioResult, w: World) -> None:
+    """Waits for the habit's receipt, then checks that it ran, ran cleanly and says so."""
+    wait_until(lambda: w.habit_receipts(HABIT_ID), 60, 0.25)
+    receipts = w.habit_receipts(HABIT_ID)
+    prompts = w.model.asked(HABIT_PROMPT)
+    results = w.model.requests_where(when_tool_returned())
+    tool = _tool_result(results[-1].final_text()) if results else {}
+    clean = tool.get("exit_code") == 0 and HABIT_TOKEN in str(tool.get("stdout", ""))
+    receipt = receipts[-1] if receipts else {}
+    outcome = receipt.get("outcome")
+    r.metrics.update({
+        "receipt_outcome": outcome,
+        "receipt_steps": receipt.get("steps"),
+        "receipt_summary": receipt.get("summary"),
+        "sandbox": tool.get("sandbox"),
+        "tool_result": {k: tool.get(k) for k in ("exit_code", "stdout", "stderr", "error")
+                        if k in tool},
+    })
+    r.check("habit_triggered", prompts, f"the habit prompt reached the model "
+            f"{len(prompts)} time(s)")
+    r.check("shell_ran_cleanly", clean,
+            f"exit code {tool.get('exit_code')!r}, stdout {str(tool.get('stdout', ''))[:80]!r}"
+            if tool else "no shell result came back")
+    if not receipts:
+        r.check("receipt_recorded", False, "no habit receipt in ouro.db")
+    else:
+        r.check("receipt_recorded", outcome == "completed",
+                f"receipt outcome {outcome!r} after {receipt.get('steps')} step(s)"
+                + ("" if outcome == "completed" else f": {receipt.get('summary')}"))
+
+
+def scenario_f(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("F", TITLES["F"])
+    with World("F", ctx, habits={f"{HABIT_ID}.md": HABIT_FILE}) as w:
+        _script_habit(w)
+        # A habit is the daemon's alone: no sense runs, so nothing else touches the turn.
+        w.start_daemon()
+        _check_habit_run(r, w)
+    return r
+
+
+def scenario_g(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("G", TITLES["G"])
+    held = threading.Event()
+    with World("G", ctx, habits={f"{HABIT_ID}.md": HABIT_FILE}) as w:
+        _script_habit(w, hold=held)
+        try:
+            w.start_daemon()
+            # The habit is due at startup; its first model call is held, so its turn is running.
+            wait_until(lambda: w.model.asked(HABIT_PROMPT), 30)
+            r.metrics["turn_before_connect"] = w.habit_turn_status(HABIT_ID)
+            w.start_sense()
+            wait_until(lambda: w.habit_turn_status(HABIT_ID) != "running", RECONCILE_SECONDS)
+            r.metrics["turn_after_connect"] = w.habit_turn_status(HABIT_ID)
+        finally:
+            held.set()
+        _check_habit_run(r, w)
+        end = w.habit_turn_status(HABIT_ID)
+        r.metrics["turn_at_end"] = end
+        r.check("turn_closed", end == "completed",
+                f"the habit's turn ended {end!r}; it was {r.metrics['turn_before_connect']!r} "
+                f"before the sense connected and {r.metrics['turn_after_connect']!r} after")
+    return r
+
+
+def _tool_result(text: str) -> Dict[str, Any]:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            value = json.loads(text[start:end + 1]) if 0 <= start < end else None
+        except ValueError:
+            value = None
+    if isinstance(value, dict):
+        return value
+    return {"error": text[:200]}
+
+
+SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
+    "A": scenario_a,
+    "B": scenario_b,
+    "C": scenario_c,
+    "D": scenario_d,
+    "E": scenario_e,
+    "F": scenario_f,
+    "G": scenario_g,
+}
+TITLES = {
+    "A": "A stalled edit never leaves the recipient a cut-off reply",
+    "B": "A restart never sends a reply twice",
+    "C": "An inline reply stays in the conversation the next message sees",
+    "D": "A photo reaches the model as a validated image",
+    "E": "A proactive message is part of the conversation the reply sees",
+    "F": "A habit runs a shell command cleanly and records a receipt",
+    "G": "A sense connecting mid-habit never fails the habit",
+}
+
+
+# --------------------------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------------------------
+
+
+def parse_scenarios(raw: List[str]) -> List[str]:
+    wanted: List[str] = []
+    for item in raw or ["all"]:
+        for token in item.split(","):
+            token = token.strip().upper()
+            if not token:
+                continue
+            if token == "ALL":
+                wanted.extend(SCENARIO_IDS)
+            elif token in SCENARIO_IDS:
+                wanted.append(token)
+            else:
+                raise ValueError(f"unknown scenario {token!r}; choose from "
+                                 f"{', '.join(SCENARIO_IDS)} or all")
+    return [s for s in SCENARIO_IDS if s in wanted]
+
+
+def resolve_bin_dir(raw: Optional[str]) -> Path:
+    candidates = [Path(raw)] if raw else [ENGINE_DIR / "target" / "debug",
+                                          ENGINE_DIR / "target" / "release"]
+    for candidate in candidates:
+        if all((candidate / name).is_file() for name in BINARIES):
+            return candidate.resolve()
+    looked = ", ".join(str(c) for c in candidates)
+    raise HarnessError(
+        f"no ouro-v2 and sense-imessage binaries in {looked}; build them with "
+        "`cargo build --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage` "
+        "or pass --bin-dir")
+
+
+def display_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO_DIR))
+    except ValueError:
+        return "(outside the repository)"
+
+
+def describe_build(bin_dir: Path) -> Dict[str, Any]:
+    build: Dict[str, Any] = {"bin_dir": display_path(bin_dir)}
+    for name in BINARIES:
+        build[name] = {"sha256_12": sha256_file(bin_dir / name)[:12]}
+    try:
+        out = subprocess.run([str(bin_dir / "ouro-v2"), "--version"], capture_output=True,
+                             text=True, timeout=10, check=False)
+        build["ouro-v2"]["version"] = out.stdout.strip() or out.stderr.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        rev = subprocess.run(["git", "-C", str(REPO_DIR), "rev-parse", "--short=12", "HEAD"],
+                             capture_output=True, text=True, timeout=10, check=False)
+        dirty = subprocess.run(["git", "-C", str(REPO_DIR), "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=10, check=False)
+        if rev.returncode == 0:
+            # The checkout the gate ran from; the binaries are usually built from it.
+            build["checkout"] = {"commit": rev.stdout.strip(), "dirty": bool(dirty.stdout.strip())}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return build
+
+
+def run(ids: List[str], ctx: Context) -> List[ScenarioResult]:
+    results = []
+    for sid in ids:
+        log(f"scenario {sid}: {TITLES[sid]}")
+        started = time.monotonic()
+        try:
+            result = SCENARIOS[sid](ctx)
+        except HarnessError as err:
+            result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
+        except Exception as err:  # report, keep going with the other scenarios
+            result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
+        result.seconds = round(time.monotonic() - started, 1)
+        failed = [c.name for c in result.checks if not c.passed]
+        verdict = "PASS" if result.passed else "FAIL"
+        reason = result.error or (", ".join(failed) if failed else "")
+        log(f"scenario {sid}: {verdict} in {result.seconds}s" + (f" ({reason})" if reason else ""))
+        results.append(result)
+    return results
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--scenario", action="append", default=None,
+                        help="A-F, a comma list, or all (default all); repeatable")
+    parser.add_argument("--mode", choices=("audit", "strict"), default="strict",
+                        help="audit: report and exit 0; strict: exit 1 on any failure")
+    parser.add_argument("--bin-dir", help="directory holding ouro-v2 and sense-imessage "
+                                          "(default engine/target/debug, then release)")
+    parser.add_argument("--output", help="also write the scorecard JSON to this file")
+    parser.add_argument("--keep-artifacts", action="store_true",
+                        help="keep each scenario's temp bundle, logs, and recorded traffic")
+    parser.add_argument("--edit-stall-seconds", type=float, default=EDIT_STALL_SECONDS,
+                        help="how long scenario A holds each edit before answering 504")
+    args = parser.parse_args(argv)
+    try:
+        ids = parse_scenarios(args.scenario)
+        bin_dir = resolve_bin_dir(args.bin_dir)
+    except (ValueError, HarnessError) as err:
+        log(f"error: {err}")
+        return 2
+    ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds)
+    results = run(ids, ctx)
+    card = build_scorecard(results, args.mode, describe_build(bin_dir))
+    text = json.dumps(card, indent=2)
+    print(text)
+    if args.output:
+        Path(args.output).write_text(text + "\n")
+    summary = card["summary"]
+    log(f"{summary['passed']}/{summary['total']} scenarios passed ({args.mode} mode)")
+    return exit_code(card, args.mode)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

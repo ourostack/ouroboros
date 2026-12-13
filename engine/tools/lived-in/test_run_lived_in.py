@@ -1,0 +1,529 @@
+"""Self-tests for the lived-in release gate: fakes, helpers and scorecard logic, no binaries.
+
+Run: python3 -m unittest discover -s engine/tools/lived-in
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import sqlite3
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import run_lived_in as li  # noqa: E402
+
+
+def post_json(url: str, body: Any) -> Tuple[int, Any]:
+    return li.http_request("POST", url, body)
+
+
+def read_sse(url: str, body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool, float]:
+    """POSTs a streaming request; returns the decoded events, whether `[DONE]` came, seconds."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer secret-token-never-recorded")
+    started = time.monotonic()
+    with li._OPENER.open(req, timeout=10) as resp:
+        assert resp.headers.get("Content-Type") == "text/event-stream"
+        raw = resp.read().decode()
+    events, done = [], False
+    for block in raw.split("\n\n"):
+        if not block.startswith("data: "):
+            continue
+        data = block[len("data: "):]
+        if data == "[DONE]":
+            done = True
+        else:
+            events.append(json.loads(data))
+    return events, done, time.monotonic() - started
+
+
+class BlueBubblesMockTests(unittest.TestCase):
+    def start(self, **kwargs: Any) -> li.BlueBubblesMock:
+        bb = li.BlueBubblesMock("pw-123", **kwargs).start()
+        self.addCleanup(bb.stop)
+        return bb
+
+    def send(self, bb: li.BlueBubblesMock, text: str, temp: str = "ouro:k:0") -> str:
+        status, body = post_json(f"{bb.url}/api/v1/message/text?password=pw-123", {
+            "chatGuid": li.CHAT_GUID, "tempGuid": temp, "message": text, "method": "private-api"})
+        self.assertEqual(status, 200)
+        return body["data"]["guid"]
+
+    def edit(self, bb: li.BlueBubblesMock, guid: str, text: str) -> int:
+        status, _ = post_json(f"{bb.url}/api/v1/message/{guid}/edit?password=pw-123",
+                              {"editedMessage": text, "partIndex": 0})
+        return status
+
+    def test_send_creates_a_bubble_and_records_the_call_without_the_password(self) -> None:
+        bb = self.start()
+        guid = self.send(bb, "Hello there.")
+        [bubble] = bb.bubbles
+        self.assertEqual((bubble.sender, bubble.guid, bubble.text), ("agent", guid, "Hello there."))
+        [call] = bb.calls
+        self.assertEqual((call["method"], call["path"], call["status"]),
+                         ("POST", "/api/v1/message/text", 200))
+        self.assertTrue(call["authorized"])
+        self.assertEqual(call["query"], {})
+        self.assertNotIn("pw-123", json.dumps(bb.snapshot()))
+
+    def test_a_wrong_password_is_refused_and_never_stored(self) -> None:
+        bb = self.start()
+        status, _ = post_json(f"{bb.url}/api/v1/message/text?password=guess", {"message": "x"})
+        self.assertEqual(status, 401)
+        self.assertEqual(bb.bubbles, [])
+        self.assertFalse(bb.calls[0]["authorized"])
+        self.assertNotIn("guess", json.dumps(bb.snapshot()))
+
+    def test_a_successful_edit_changes_what_the_recipient_sees(self) -> None:
+        bb = self.start()
+        guid = self.send(bb, "Here is the plan (")
+        self.assertEqual(self.edit(bb, guid, "Here is the plan (two items)."), 200)
+        self.assertEqual(bb.bubbles[0].text, "Here is the plan (two items).")
+        self.assertEqual(bb.bubbles[0].edits_applied, 1)
+
+    def test_a_failed_edit_leaves_the_cut_off_text_on_screen(self) -> None:
+        bb = self.start(edit_fault="504")
+        guid = self.send(bb, "Here is the plan (")
+        self.assertEqual(self.edit(bb, guid, "Here is the plan (two items)."), 504)
+        self.assertEqual(bb.bubbles[0].text, "Here is the plan (")
+        self.assertEqual(bb.bubbles[0].edits_failed, 1)
+        [edit] = bb.calls_where("POST", r"/api/v1/message/[^/]+/edit")
+        self.assertEqual((edit["status"], edit["outcome"]), (504, "504"))
+
+    def test_a_stalled_edit_answers_504_only_after_the_stall(self) -> None:
+        bb = self.start(edit_fault="stall", edit_stall_s=0.3)
+        guid = self.send(bb, "Partial (")
+        started = time.monotonic()
+        self.assertEqual(self.edit(bb, guid, "Partial (done)."), 504)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertEqual(bb.bubbles[0].text, "Partial (")
+        self.assertEqual(bb.calls[-1]["outcome"], "stalled, then 504")
+
+    def test_stopping_wakes_a_stalled_edit(self) -> None:
+        bb = li.BlueBubblesMock("pw-123", edit_fault="stall", edit_stall_s=60).start()
+        guid = self.send(bb, "Partial (")
+        worker = threading.Thread(target=lambda: _swallow(lambda: self.edit(bb, guid, "x")))
+        worker.start()
+        self.assertTrue(li.wait_until(lambda: bb.calls[-1]["outcome"] == "stalling", 5))
+        started = time.monotonic()
+        bb.stop()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_attachments_download_and_unknown_ones_are_404(self) -> None:
+        bb = self.start()
+        png = li.synthetic_png()
+        bb.serve_attachment("att-1", png, "image/png")
+        with li._OPENER.open(f"{bb.url}/api/v1/attachment/att-1/download?password=pw-123") as r:
+            self.assertEqual(r.read(), png)
+            self.assertEqual(r.headers.get("Content-Type"), "image/png")
+        status, _ = li.http_request("GET", f"{bb.url}/api/v1/attachment/nope/download?password=pw-123")
+        self.assertEqual(status, 404)
+        self.assertEqual(len(bb.calls_where("GET", r"/api/v1/attachment/att-1/download")), 1)
+
+    def test_a_multipart_attachment_send_is_summarized(self) -> None:
+        bb = self.start()
+        boundary = "ouro-bb-boundary-1"
+        parts = []
+        for name, value in (("chatGuid", li.CHAT_GUID), ("tempGuid", "ouro:att:k:0"),
+                            ("name", "photo.png"), ("method", "private-api")):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                         f"{value}\r\n".encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; '
+                     f'filename="photo.png"\r\nContent-Type: image/png\r\n\r\n'.encode()
+                     + b"\x89PNGdata\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(f"{bb.url}/api/v1/message/attachment?password=pw-123",
+                                     data=b"".join(parts), method="POST")
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        with li._OPENER.open(req) as resp:
+            self.assertEqual(resp.status, 200)
+        body = bb.calls[-1]["body"]
+        self.assertEqual(body["fields"]["name"], "photo.png")
+        self.assertEqual(body["files"][0]["bytes"], len(b"\x89PNGdata"))
+        self.assertEqual(bb.bubbles[-1].kind, "attachment")
+
+    def test_bubbles_after_an_inbound_stop_at_the_next_inbound(self) -> None:
+        bb = self.start()
+        bb.add_inbound("in-1", "first?")
+        self.send(bb, "answer one")
+        bb.add_inbound("in-2", "second?")
+        self.send(bb, "answer two")
+        self.send(bb, "answer two, more")
+        self.assertEqual([b.text for b in bb.agent_bubbles_after("in-1")], ["answer one"])
+        self.assertEqual([b.text for b in bb.agent_bubbles_after("in-2")],
+                         ["answer two", "answer two, more"])
+        self.assertEqual(bb.agent_bubbles_after("missing"), [])
+        self.assertEqual(len(bb.agent_bubbles_with("  answer   one ")), 1)
+
+    def test_typing_server_info_and_unknown_routes(self) -> None:
+        bb = self.start()
+        chat = "iMessage%3B-%3B%2B12025550143"
+        self.assertEqual(li.http_request("POST", f"{bb.url}/api/v1/chat/{chat}/typing?password=pw-123")[0], 200)
+        self.assertEqual(li.http_request("DELETE", f"{bb.url}/api/v1/chat/{chat}/typing?password=pw-123")[0], 200)
+        self.assertEqual(li.http_request("GET", f"{bb.url}/api/v1/server/info?password=pw-123")[0], 200)
+        self.assertEqual(li.http_request("GET", f"{bb.url}/api/v2/whatever?password=pw-123")[0], 404)
+        self.assertEqual(bb.bubbles, [])
+
+    def test_unknown_edit_fault_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            li.BlueBubblesMock("pw", edit_fault="flaky")
+
+
+class ModelMockTests(unittest.TestCase):
+    def start(self) -> li.ModelMock:
+        model = li.ModelMock().start()
+        self.addCleanup(model.stop)
+        return model
+
+    def ask(self, text: str, **extra: Any) -> Dict[str, Any]:
+        return {"model": li.MODEL_ID, "stream": True,
+                "messages": [{"role": "system", "content": "be brief"},
+                             {"role": "user", "content": text}], **extra}
+
+    def test_catalog_routes_the_model_to_chat_completions_with_vision(self) -> None:
+        model = self.start()
+        status, body = li.http_request("GET", f"{model.url}/models")
+        self.assertEqual(status, 200)
+        [entry] = body["data"]
+        self.assertEqual(entry["id"], li.MODEL_ID)
+        self.assertEqual(entry["supported_endpoints"], ["/chat/completions"])
+        self.assertTrue(entry["capabilities"]["supports"]["vision"])
+        self.assertTrue(entry["capabilities"]["supports"]["tool_calls"])
+
+    def test_a_scripted_reply_streams_in_order_and_ends_with_done(self) -> None:
+        model = self.start()
+        model.add_rule("plan", li.when_user_says("plan?"),
+                       li.Reply(chunks=["Here is (", "the plan)."], chunk_delay_s=0.2))
+        events, done, seconds = read_sse(f"{model.url}/chat/completions", self.ask("The plan?"))
+        text = "".join(e["choices"][0]["delta"].get("content", "") for e in events if e["choices"])
+        self.assertEqual(text, "Here is (the plan).")
+        self.assertTrue(done)
+        self.assertGreaterEqual(seconds, 0.2)
+        finishes = [e["choices"][0]["finish_reason"] for e in events if e["choices"]]
+        self.assertEqual(finishes[-1], "stop")
+        self.assertIn("usage", events[-1])
+        [request] = model.requests
+        self.assertEqual(request.rule, "plan")
+        self.assertNotIn("authorization", request.headers)
+
+    def test_a_tool_call_reply_carries_name_and_json_arguments(self) -> None:
+        model = self.start()
+        model.add_rule("habit", li.when_user_says("[Habit:"),
+                       li.Reply(tool_name="shell", tool_args={"command": "echo ok"}))
+        events, done, _ = read_sse(f"{model.url}/chat/completions", self.ask("[Habit: x]"))
+        call = events[0]["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual(call["function"]["name"], "shell")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"command": "echo ok"})
+        self.assertEqual(events[1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertTrue(done)
+
+    def test_a_held_reply_is_recorded_at_once_and_answered_on_release(self) -> None:
+        model = self.start()
+        held = threading.Event()
+        model.add_rule("habit", li.when_user_says("[Habit:"), li.Reply(text="done", hold=held))
+        answered: List[Any] = []
+        asking = threading.Thread(target=lambda: answered.append(
+            read_sse(f"{model.url}/chat/completions", self.ask("[Habit: x]"))))
+        asking.start()
+        self.assertTrue(li.wait_until(lambda: model.asked("[Habit:"), 5))
+        time.sleep(0.2)
+        self.assertEqual(answered, [])
+        held.set()
+        asking.join(5)
+        [(events, done, seconds)] = answered
+        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "done")
+        self.assertTrue(done)
+        self.assertGreaterEqual(seconds, 0.2)
+
+    def test_unmatched_requests_get_the_default_reply_and_are_recorded(self) -> None:
+        model = self.start()
+        events, _, _ = read_sse(f"{model.url}/chat/completions", self.ask("anything"))
+        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "Noted.")
+        self.assertEqual(model.requests[0].rule, "default")
+        self.assertEqual(len(model.asked("anything")), 1)
+
+    def test_a_non_streaming_request_gets_one_completion(self) -> None:
+        model = self.start()
+        status, body = post_json(f"{model.url}/chat/completions", self.ask("hi", stream=False))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "Noted.")
+
+    def test_a_broken_matcher_falls_through_to_the_next_rule(self) -> None:
+        model = self.start()
+        model.add_rule("broken", lambda r: 1 / 0, li.Reply(text="never"))
+        model.add_rule("works", li.when_user_says("hi"), li.Reply(text="hello"))
+        events, _, _ = read_sse(f"{model.url}/chat/completions", self.ask("hi"))
+        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "hello")
+
+    def test_bad_json_and_unknown_routes(self) -> None:
+        model = self.start()
+        req = urllib.request.Request(f"{model.url}/chat/completions", data=b"{", method="POST")
+        status = None
+        try:
+            li._OPENER.open(req)
+        except urllib.error.HTTPError as err:
+            status = err.code
+        self.assertEqual(status, 400)
+        self.assertEqual(li.http_request("GET", f"{model.url}/v1/other")[0], 404)
+
+
+class ModelRequestTests(unittest.TestCase):
+    def request(self, messages: List[Dict[str, Any]]) -> li.ModelRequest:
+        return li.ModelRequest(1, "/chat/completions", {"messages": messages}, {})
+
+    def test_texts_images_and_the_final_message(self) -> None:
+        r = self.request([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "now"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+        ])
+        self.assertEqual(r.final_role(), "user")
+        self.assertEqual(r.final_text(), "now")
+        self.assertEqual(r.prior_texts(), ["sys", "earlier", "reply"])
+        self.assertEqual(r.all_texts()[-1], "now")
+        self.assertEqual(r.image_urls(), ["data:image/png;base64,AAA"])
+
+    def test_matchers_look_at_the_final_message_only(self) -> None:
+        r = self.request([{"role": "user", "content": "plan?"},
+                          {"role": "tool", "content": '{"stdout": "ok-token"}'}])
+        self.assertFalse(li.when_user_says("plan?")(r))
+        self.assertTrue(li.when_tool_returns("ok-token")(r))
+        self.assertTrue(li.when_tool_returned()(r))
+        empty = self.request([])
+        self.assertEqual((empty.final_role(), empty.final_text(), empty.prior_texts()), ("", "", []))
+        self.assertEqual(li.message_text({"content": None}), "")
+
+
+class HelperTests(unittest.TestCase):
+    def test_synthetic_png_is_a_valid_png(self) -> None:
+        png = li.synthetic_png(4, 3)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        pos, tags = 8, []
+        while pos < len(png):
+            (length,) = struct.unpack(">I", png[pos:pos + 4])
+            tag, data = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + length]
+            (crc,) = struct.unpack(">I", png[pos + 8 + length:pos + 12 + length])
+            self.assertEqual(crc, zlib.crc32(tag + data) & 0xFFFFFFFF)
+            if tag == b"IHDR":
+                self.assertEqual(struct.unpack(">II", data[:8]), (4, 3))
+            if tag == b"IDAT":
+                self.assertEqual(len(zlib.decompress(data)), 3 * (1 + 4 * 3))
+            tags.append(tag)
+            pos += 12 + length
+        self.assertEqual(tags, [b"IHDR", b"IDAT", b"IEND"])
+
+    def test_truncated_bubbles_flags_unfinished_pieces_only(self) -> None:
+        full = "Here is the plan (two items): a, and b."
+        self.assertEqual(li.truncated_bubbles(["Here is the plan ("], full), ["Here is the plan ("])
+        self.assertEqual(li.truncated_bubbles(["Here is the plan"], full), ["Here is the plan"])
+        self.assertEqual(li.truncated_bubbles([full, "  " + full + " "], full), [])
+        self.assertEqual(li.truncated_bubbles(["Something else entirely."], full), [])
+        self.assertEqual(li.truncated_bubbles(["Other text ("], full), ["Other text ("])
+
+    def test_norm_collapses_whitespace(self) -> None:
+        self.assertEqual(li.norm("  a\n b\t c "), "a b c")
+
+    def test_parse_multipart_without_a_boundary(self) -> None:
+        self.assertEqual(li.parse_multipart(b"x", "text/plain"), {"fields": {}, "files": []})
+
+    def test_parse_scenarios(self) -> None:
+        self.assertEqual(li.parse_scenarios(None), list(li.SCENARIO_IDS))
+        self.assertEqual(li.parse_scenarios(["all"]), list(li.SCENARIO_IDS))
+        self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
+        self.assertEqual(li.parse_scenarios(["g", " b "]), ["B", "G"])
+        with self.assertRaises(ValueError):
+            li.parse_scenarios(["Z"])
+
+    def test_wait_until(self) -> None:
+        self.assertTrue(li.wait_until(lambda: True, 0))
+        self.assertFalse(li.wait_until(lambda: False, 0.05, 0.01))
+
+    def test_the_synthetic_bundle_holds_only_invented_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = li.write_synthetic_bundle(Path(tmp), 45123)
+            self.assertEqual(root.name, "synthetic-slugger.ouro")
+            agent = json.loads((root / "agent.json").read_text())
+            self.assertEqual(agent["name"], li.AGENT_NAME)
+            for lane in ("outward", "inner"):
+                self.assertEqual(agent[lane], {"provider": "github-copilot", "model": li.MODEL_ID})
+            self.assertEqual(agent["senses"]["imessage"], {"enabled": True, "port": 45123})
+            meta = json.loads((root / "bundle-meta.json").read_text())
+            self.assertEqual(meta["engine"], "rust-v2")
+            friend = json.loads((root / "friends" / f"{li.FRIEND_ID}.json").read_text())
+            self.assertEqual(friend["externalIds"],
+                             [{"provider": "imessage", "externalId": li.FRIEND_HANDLE}])
+            self.assertFalse((root / "habits").exists())
+            for name in ("SOUL", "IDENTITY", "LORE", "TACIT", "ASPIRATIONS"):
+                self.assertTrue((root / "psyche" / f"{name}.md").is_file())
+            text = "".join(p.read_text() for p in root.rglob("*") if p.is_file())
+            for address in re.findall(r"[\w.+-]+@[\w.-]+", text):
+                self.assertTrue(address.endswith("example.test"), address)
+            self.assertIn("555014", li.FRIEND_HANDLE)  # a number reserved for fiction
+
+    def test_habits_are_written_only_when_asked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = li.write_synthetic_bundle(Path(tmp), 1, {"lived-in-check.md": li.HABIT_FILE})
+            habit = (root / "habits" / "lived-in-check.md").read_text()
+            self.assertTrue(habit.startswith("---\ntitle: Lived-in check\ncadence: 1h\n"))
+            self.assertIn(li.HABIT_COMMAND, habit)
+
+    def world_with_db(self, script: str) -> li.World:
+        """A world whose processes never start, with `script` run against its `ouro.db`."""
+        world = li.World("t", li.Context(Path("."))).__enter__()
+        self.addCleanup(world.__exit__, None, None, None)
+        world.state.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(world.state / "ouro.db"))
+        con.executescript(script)
+        con.close()
+        return world
+
+    def test_the_habit_turn_status_is_its_latest_run(self) -> None:
+        world = self.world_with_db(
+            "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT);"
+            "INSERT INTO turn_attempts VALUES ('habit:lived-in-check:1000', 'completed'),"
+            " ('habit:lived-in-check:2000', 'pending'), ('habit:other:3000', 'running'),"
+            " ('bb:new-message:x', 'running');")
+        self.assertEqual(world.habit_turn_status(li.HABIT_ID), "pending")
+        self.assertIsNone(world.habit_turn_status("never-ran"))
+        self.assertIsNone(self.world_with_db("").habit_turn_status(li.HABIT_ID))
+
+    def test_habit_receipts_are_this_habits_in_run_order(self) -> None:
+        receipts = [{"habit_id": li.HABIT_ID, "ran_at_ms": 2, "outcome": "failed"},
+                    {"habit_id": "other", "ran_at_ms": 1, "outcome": "completed"},
+                    {"habit_id": li.HABIT_ID, "ran_at_ms": 1, "outcome": "completed"}]
+        rows = ", ".join(f"('{json.dumps(r)}')" for r in receipts)
+        world = self.world_with_db(f"CREATE TABLE habit_receipts (body TEXT);"
+                                   f"INSERT INTO habit_receipts VALUES {rows}, ('not json');")
+        self.assertEqual([r["outcome"] for r in world.habit_receipts(li.HABIT_ID)],
+                         ["completed", "failed"])
+        self.assertEqual(self.world_with_db("").habit_receipts(li.HABIT_ID), [])
+
+    def test_isolated_env_drops_proxies_and_credentials_and_moves_home(self) -> None:
+        fake = {"PATH": "/bin", "HTTPS_PROXY": "http://proxy", "http_proxy": "x",
+                "OURO_AGENT": "real", "GITHUB_TOKEN": "t", "XDG_CONFIG_HOME": "/c", "LANG": "C"}
+        with mock.patch.dict(os.environ, fake, clear=True):
+            env = li.isolated_env(Path("/tmp/home-x"))
+        self.assertEqual(env["HOME"], "/tmp/home-x")
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["LANG"], "C")
+        for gone in ("HTTPS_PROXY", "http_proxy", "OURO_AGENT", "GITHUB_TOKEN", "XDG_CONFIG_HOME"):
+            self.assertNotIn(gone, env)
+
+    def test_temp_roots_fit_a_unix_socket_path(self) -> None:
+        root = li.make_temp_root("t")
+        try:
+            sock = root / f"{li.AGENT_NAME}.ouro" / "state" / "sense.sock"
+            self.assertLessEqual(len(str(sock).encode()), li.MAX_SOCKET_PATH_BYTES)
+        finally:
+            os.rmdir(root)
+
+    def test_tool_results_parse_from_json_or_embedded_json(self) -> None:
+        self.assertEqual(li._tool_result('{"exit_code": 0}'), {"exit_code": 0})
+        self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
+        self.assertEqual(li._tool_result("refused")["error"], "refused")
+
+
+class ScorecardTests(unittest.TestCase):
+    def result(self, sid: str, *checks: bool, error: Optional[str] = None) -> li.ScenarioResult:
+        r = li.ScenarioResult(sid, f"scenario {sid}", error=error)
+        for i, passed in enumerate(checks):
+            r.check(f"check_{i}", passed, "detail")
+        return r
+
+    def test_a_scenario_passes_only_with_checks_all_passing_and_no_error(self) -> None:
+        self.assertTrue(self.result("A", True, True).passed)
+        self.assertFalse(self.result("A", True, False).passed)
+        self.assertFalse(self.result("A").passed)
+        self.assertFalse(self.result("A", True, error="harness: boom").passed)
+
+    def test_the_scorecard_summarizes_and_serializes(self) -> None:
+        card = li.build_scorecard([self.result("A", True), self.result("B", False),
+                                   self.result("C", error="harness: no daemon")], "audit",
+                                  {"bin_dir": "engine/target/debug"})
+        self.assertEqual(card["summary"], {"total": 3, "passed": 1, "failed": 2,
+                                           "failed_ids": ["B", "C"]})
+        self.assertFalse(card["passed"])
+        self.assertEqual(card["scenarios"][2]["error"], "harness: no daemon")
+        self.assertNotIn("error", card["scenarios"][0])
+        self.assertEqual(json.loads(json.dumps(card)), card)
+        self.assertFalse(li.build_scorecard([], "strict")["passed"])
+
+    def test_audit_always_exits_zero_and_strict_fails_on_any_failure(self) -> None:
+        failing = li.build_scorecard([self.result("A", False)], "strict")
+        passing = li.build_scorecard([self.result("A", True)], "strict")
+        self.assertEqual(li.exit_code(failing, "audit"), 0)
+        self.assertEqual(li.exit_code(failing, "strict"), 1)
+        self.assertEqual(li.exit_code(passing, "strict"), 0)
+
+    def test_run_reports_harness_errors_and_crashes_and_keeps_going(self) -> None:
+        def harness_error(ctx: li.Context) -> li.ScenarioResult:
+            raise li.HarnessError("daemon never came up")
+
+        def crash(ctx: li.Context) -> li.ScenarioResult:
+            raise RuntimeError("boom")
+
+        def fine(ctx: li.Context) -> li.ScenarioResult:
+            return self.result("C", True)
+
+        fakes = {"A": harness_error, "B": crash, "C": fine}
+        with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"):
+            results = li.run(["A", "B", "C"], li.Context(Path(".")))
+        self.assertEqual([r.passed for r in results], [False, False, True])
+        self.assertEqual(results[0].error, "harness: daemon never came up")
+        self.assertEqual(results[1].error, "RuntimeError: boom")
+
+    def test_main_refuses_unknown_scenarios_and_missing_binaries(self) -> None:
+        with mock.patch.object(li, "log"):
+            self.assertEqual(li.main(["--scenario", "Z", "--bin-dir", "."]), 2)
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(li.main(["--bin-dir", tmp]), 2)
+
+    def test_main_prints_and_writes_the_scorecard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bins = Path(tmp)
+            for name in li.BINARIES:
+                (bins / name).write_text("#!/bin/sh\necho fake 0.0\n")
+                (bins / name).chmod(0o755)
+            out = bins / "card.json"
+            fakes = {"A": lambda ctx: self.result("A", False)}
+            with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                code = li.main(["--scenario", "A", "--mode", "strict", "--bin-dir", tmp,
+                                "--output", str(out)])
+            self.assertEqual(code, 1)
+            card = json.loads(stdout.getvalue())
+            self.assertEqual(json.loads(out.read_text()), card)
+            self.assertEqual(card["build"]["bin_dir"], "(outside the repository)")
+            self.assertEqual(card["build"]["ouro-v2"]["version"], "fake 0.0")
+
+
+def _swallow(fn: Any) -> None:
+    try:
+        fn()
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    unittest.main()
