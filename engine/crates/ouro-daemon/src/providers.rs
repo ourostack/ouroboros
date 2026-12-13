@@ -1,19 +1,22 @@
 //! Lane provider resolution: maps `agent.json` lane selection + opt-in `providerFallback` into
 //! a concrete [`ModelExecutor`] (with automatic Copilot GitHub OAuth token exchange and
-//! single-lane mid-stream failover). Cross-lane fallback is strictly forbidden.
+//! single-lane mid-stream failover), and keeps one executor per lane in a
+//! [`LaneExecutorRegistry`] so every request runs on its own lane's provider. Cross-lane fallback
+//! is strictly forbidden.
 
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
-use ouro_core::telemetry::TelemetrySink;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use ouro_mind::{AgentConfig, LaneName};
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, FailoverTransition,
-    HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, build_executor,
+    HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, TransportConfig,
+    UreqTransport, build_executor,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackTarget {
@@ -150,6 +153,15 @@ fn build_one(
     Ok(Arc::from(build_executor(settings, ctx)))
 }
 
+/// `lookup` without its inline secret, which belongs only to the provider it was given for.
+pub(crate) fn lookup_without_inline(lookup: &CredentialLookup) -> CredentialLookup {
+    CredentialLookup {
+        inline: None,
+        allow_env_fallback: lookup.allow_env_fallback,
+        env_override: lookup.env_override.clone(),
+    }
+}
+
 /// Builds the [`LaneExecutor`] for one lane from `agent.json` + resolved credentials,
 /// wrapping in a single-lane [`FailoverChain`] only when opt-in `providerFallback` is configured.
 pub fn build_lane_executor(
@@ -178,11 +190,7 @@ pub fn build_lane_executor(
     }
 
     // Fallback entries never use an inline primary credential meant only for the primary provider.
-    let fallback_lookup = CredentialLookup {
-        inline: None,
-        allow_env_fallback: lookup.allow_env_fallback,
-        env_override: lookup.env_override.clone(),
-    };
+    let fallback_lookup = lookup_without_inline(lookup);
     let mut entries = vec![FailoverEntry::new(
         lane.as_str(),
         primary_provider,
@@ -205,4 +213,141 @@ pub fn build_lane_executor(
     let chain = FailoverChain::new(lane.as_str(), entries, sink, clock)
         .map_err(|e| DaemonError::Turn(ouro_core::turn::TurnError::Model(e)))?;
     Ok(LaneExecutor::with_failover(Arc::new(chain)))
+}
+
+/// One model executor per lane, so each request runs on the provider its own lane names.
+///
+/// The inner lane uses the outward executor only when it has none of its own (the inner lane is
+/// not configured). A configured lane never borrows the other lane's provider.
+#[derive(Clone)]
+pub struct LaneExecutorRegistry {
+    outward: Arc<dyn ModelExecutor>,
+    inner: Option<Arc<dyn ModelExecutor>>,
+}
+
+impl LaneExecutorRegistry {
+    /// A registry whose inner lane falls back to `outward` until [`Self::with_inner`] sets one.
+    pub fn new(outward: Arc<dyn ModelExecutor>) -> Self {
+        Self {
+            outward,
+            inner: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_inner(mut self, inner: Arc<dyn ModelExecutor>) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+
+    /// The executor for `lane`.
+    pub fn executor(&self, lane: LaneName) -> Arc<dyn ModelExecutor> {
+        match lane {
+            LaneName::Outward => Arc::clone(&self.outward),
+            LaneName::Inner => Arc::clone(self.inner.as_ref().unwrap_or(&self.outward)),
+        }
+    }
+}
+
+/// Whether one executor can serve both lanes without borrowing a provider: both lanes name the
+/// same provider (adapters send each request's own model) and neither has a `providerFallback`
+/// chain, because a chain is bound to the lane it was built for.
+pub fn lanes_share_executor(agent: &AgentConfig) -> bool {
+    let outward = agent.lane(LaneName::Outward);
+    outward.provider.is_some()
+        && outward.provider == agent.lane(LaneName::Inner).provider
+        && parse_lane_fallbacks(agent, LaneName::Outward).is_empty()
+        && parse_lane_fallbacks(agent, LaneName::Inner).is_empty()
+}
+
+/// The executor for a lane the daemon was not started with. It is built from `agent.json` and
+/// the stored credentials on its first request, so starting the daemon never needs the other
+/// lane's credential, and then cached. A build that fails answers that request with the reason
+/// (`lane_executor_unavailable`) and is tried again on the next one.
+pub struct DeferredLaneExecutor {
+    lane: LaneName,
+    agent: AgentConfig,
+    creds: Arc<CredentialManager>,
+    lookup: CredentialLookup,
+    clock: Arc<dyn Clock>,
+    sink: Arc<dyn TelemetrySink>,
+    built: Mutex<Option<Arc<dyn ModelExecutor>>>,
+}
+
+impl DeferredLaneExecutor {
+    pub fn new(
+        lane: LaneName,
+        agent: AgentConfig,
+        creds: Arc<CredentialManager>,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn TelemetrySink>,
+    ) -> Self {
+        Self {
+            lane,
+            agent,
+            creds,
+            lookup: CredentialLookup::default(),
+            clock,
+            sink,
+            built: Mutex::new(None),
+        }
+    }
+
+    /// Looks this lane's credential up the way `lookup` says (`--allow-env`). Its inline secret
+    /// is never used: that belongs to the lane it was given for.
+    #[must_use]
+    pub fn with_lookup(mut self, lookup: &CredentialLookup) -> Self {
+        self.lookup = lookup_without_inline(lookup);
+        self
+    }
+
+    fn executor(&self) -> std::result::Result<Arc<dyn ModelExecutor>, ModelError> {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(exec) = built.as_ref() {
+            return Ok(Arc::clone(exec));
+        }
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(UreqTransport::new(&TransportConfig::default()));
+        match build_lane_executor(
+            &self.agent,
+            self.lane,
+            &self.creds,
+            &self.lookup,
+            transport,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.sink),
+        ) {
+            Ok(exec) => {
+                let exec = exec.as_arc();
+                *built = Some(Arc::clone(&exec));
+                Ok(exec)
+            }
+            Err(error) => {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "lane_executor_unavailable",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("lane", self.lane.as_str())
+                    .attr("error", error.to_string()),
+                );
+                Err(ModelError::Invalid(format!(
+                    "lane `{}` cannot run: {error}",
+                    self.lane.as_str()
+                )))
+            }
+        }
+    }
+}
+
+impl ModelExecutor for DeferredLaneExecutor {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        self.executor()?.complete(request, cancel)
+    }
 }

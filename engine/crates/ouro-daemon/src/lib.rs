@@ -44,11 +44,13 @@ use ouro_core::subagent::{
 };
 use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn, run_turn_streaming,
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_observed,
+    run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Message, ModelExecutor, OsRng, SubagentSpec, SystemBlock,
-    SystemClock, ToolContext, ToolExecutor, Trust, estimate_tokens, sort_tool_descriptors,
+    CancelToken, Clock, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest,
+    ModelStream, OsRng, SubagentSpec, SystemBlock, SystemClock, ToolContext, ToolExecutor, Trust,
+    estimate_tokens, random_hex, sort_tool_descriptors,
 };
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, Compactor,
@@ -81,7 +83,10 @@ pub use mcp_bridge::{
 };
 pub use mcp_client::McpClientTools;
 pub use memory_tools::MemoryTools;
-pub use providers::{build_lane_executor, parse_lane_fallbacks, provider_settings};
+pub use providers::{
+    DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
+    parse_lane_fallbacks, provider_settings,
+};
 pub use schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
     ScheduleTools,
@@ -214,6 +219,8 @@ pub struct TurnReport {
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
+    /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
+    pub delivered: Vec<Delivered>,
 }
 
 impl TurnReport {
@@ -227,8 +234,86 @@ impl TurnReport {
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
+            "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
         })
     }
+}
+
+/// One message a turn delivered with `send_message`, read from the tool's successful receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivered {
+    pub sense: String,
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+}
+
+impl Delivered {
+    /// Whether this delivery went to `sense`'s conversation `conversation_id`.
+    pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
+        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "sense": self.sense,
+            "conversation_id": self.conversation_id,
+            "message_id": self.message_id,
+        })
+    }
+}
+
+/// The deliveries in `turn` (the messages one turn added to history): every `send_message`
+/// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
+/// result, so it never counts.
+fn deliveries(turn: &[Message]) -> Vec<Delivered> {
+    let mut calls: HashMap<&str, &Value> = HashMap::new();
+    let mut delivered = Vec::new();
+    for block in turn.iter().flat_map(|m| &m.content) {
+        match block {
+            ContentBlock::ToolUse { id, name, input } if name == "send_message" => {
+                calls.insert(id.as_str(), input);
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } => {
+                let Some(input) = calls.get(tool_use_id.as_str()) else {
+                    continue;
+                };
+                let Ok(receipt) = serde_json::from_str::<Value>(content) else {
+                    continue;
+                };
+                if receipt.get("delivered").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let field = |key: &str| {
+                    receipt
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .or_else(|| input.get(key).and_then(Value::as_str))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                };
+                let (Some(sense), Some(conversation_id)) =
+                    (field("sense"), field("conversation_id"))
+                else {
+                    continue;
+                };
+                delivered.push(Delivered {
+                    sense,
+                    conversation_id,
+                    message_id: receipt
+                        .get("message_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+            _ => {}
+        }
+    }
+    delivered
 }
 
 struct SharedState {
@@ -260,8 +345,12 @@ pub struct Daemon {
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
     session_locks: SessionLocks,
-    /// Live model executor attached for manual `run_habit_now` invocations inside turns.
-    habit_model: Arc<Mutex<Option<Arc<dyn ModelExecutor>>>>,
+    /// Per-lane executors for work the daemon starts on its own (`run_habit_now` inside a
+    /// turn): installed by the control server, or adopted from the first live turn.
+    lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
+    /// looks its credential up the same way. It never keeps an inline secret.
+    lane_lookup: Mutex<CredentialLookup>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
 }
@@ -424,6 +513,330 @@ fn read_vlm_image_bytes(
     Ok(bytes)
 }
 
+/// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
+/// checked file under `state/session-media/`, so no base64 is written to `state/sessions/`.
+const SESSION_MEDIA_SCHEME: &str = "session-media:";
+/// The largest attachment a session keeps (the providers' own limit for a document).
+const MAX_SESSION_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+/// What context estimates count for one inline image; a saved handle stands in for one.
+const INLINE_MEDIA_ESTIMATE_BYTES: usize = 6_400;
+
+fn session_media_path(bundle_root: &Path, digest: &str) -> PathBuf {
+    bundle_root.join("state").join("session-media").join(digest)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn block_has_inline_media(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Media { handle, .. } => handle.starts_with("data:"),
+        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_inline_media),
+        _ => false,
+    }
+}
+
+fn block_has_session_media(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Media { handle, .. } => handle.starts_with(SESSION_MEDIA_SCHEME),
+        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_session_media),
+        _ => false,
+    }
+}
+
+/// Stores the bytes of one inline `data:` handle under `state/session-media/`, returning the
+/// handle that names them and their type. The bytes must decode, be non-empty, fit
+/// [`MAX_SESSION_MEDIA_BYTES`] and look like the type they claim.
+fn store_session_media(
+    bundle_root: &Path,
+    handle: &str,
+    mime_type: &str,
+) -> std::result::Result<(String, String), String> {
+    let (url_mime, data) = handle
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .and_then(|(meta, data)| meta.strip_suffix(";base64").map(|mime| (mime, data)))
+        .ok_or_else(|| "not a base64 data: URL".to_string())?;
+    let mime = if url_mime.is_empty() {
+        mime_type
+    } else {
+        url_mime
+    };
+    let bytes = B64
+        .decode(data.trim())
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    if bytes.is_empty() {
+        return Err("empty".into());
+    }
+    if bytes.len() as u64 > MAX_SESSION_MEDIA_BYTES {
+        return Err(format!("larger than {MAX_SESSION_MEDIA_BYTES} bytes"));
+    }
+    if !magic_matches(mime, &bytes) {
+        return Err(format!("the bytes are not {mime}"));
+    }
+    let digest = sha256_hex(&bytes);
+    let path = session_media_path(bundle_root, &digest);
+    if !path.is_file() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot store: {e}"))?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", random_hex(&OsRng, 4)));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot store: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("cannot store: {e}"))?;
+    }
+    Ok((format!("{SESSION_MEDIA_SCHEME}{digest}"), mime.to_string()))
+}
+
+/// `block` as it is saved: inline media become `session-media:` handles. Media that can't be
+/// stored are left out (a top-level image becomes a short note) and their reason is collected.
+fn compact_media_block(
+    bundle_root: &Path,
+    block: &ContentBlock,
+    top_level: bool,
+    dropped: &mut Vec<String>,
+) -> Option<ContentBlock> {
+    match block {
+        ContentBlock::Media {
+            handle,
+            mime_type,
+            alt_text,
+        } if handle.starts_with("data:") => {
+            match store_session_media(bundle_root, handle, mime_type) {
+                Ok((handle, mime_type)) => Some(ContentBlock::Media {
+                    handle,
+                    mime_type,
+                    alt_text: alt_text.clone(),
+                }),
+                Err(reason) => {
+                    let note = ContentBlock::text(format!("[image not kept: {reason}]"));
+                    dropped.push(reason);
+                    top_level.then_some(note)
+                }
+            }
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            cache_control,
+            media,
+        } if media.iter().any(block_has_inline_media) => Some(ContentBlock::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: content.clone(),
+            is_error: *is_error,
+            cache_control: cache_control.clone(),
+            media: media
+                .iter()
+                .filter_map(|m| compact_media_block(bundle_root, m, false, dropped))
+                .collect(),
+        }),
+        other => Some(other.clone()),
+    }
+}
+
+/// Writes a session's history with every inline image stored under `state/session-media/` and
+/// named by handle, reporting each image that couldn't be kept (`session_media_dropped`).
+pub(crate) fn persist_session_history(
+    bundle_root: &Path,
+    path: &Path,
+    history: &[Message],
+    session: &str,
+    sink: &dyn TelemetrySink,
+    clock: &dyn Clock,
+) -> std::result::Result<(), String> {
+    if !history
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(block_has_inline_media)
+    {
+        return write_session_history(path, history);
+    }
+    let mut dropped = Vec::new();
+    let saved: Vec<Message> = history
+        .iter()
+        .map(|m| Message {
+            role: m.role,
+            content: m
+                .content
+                .iter()
+                .filter_map(|b| compact_media_block(bundle_root, b, true, &mut dropped))
+                .collect(),
+        })
+        .collect();
+    for reason in dropped {
+        sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "session_media_dropped",
+                Level::Warn,
+                clock.now_ms(),
+            )
+            .attr("session_id", session)
+            .attr("reason", reason),
+        );
+    }
+    write_session_history(path, &saved)
+}
+
+/// The tokens context estimates miss for saved image handles: core counts an inline image as
+/// [`INLINE_MEDIA_ESTIMATE_BYTES`] but a handle as a short URL, and each is sent inline.
+fn session_media_estimate_gap(history: &[Message]) -> usize {
+    fn gap(block: &ContentBlock) -> usize {
+        match block {
+            ContentBlock::Media { handle, .. } if handle.starts_with(SESSION_MEDIA_SCHEME) => {
+                INLINE_MEDIA_ESTIMATE_BYTES
+                    .saturating_sub(handle.len().min(INLINE_MEDIA_ESTIMATE_BYTES) + 256)
+            }
+            ContentBlock::ToolResult { media, .. } => media.iter().map(gap).sum(),
+            _ => 0,
+        }
+    }
+    history
+        .iter()
+        .flat_map(|m| &m.content)
+        .map(gap)
+        .sum::<usize>()
+        .div_ceil(4)
+}
+
+/// Reads one saved image back for a request: the handle must name a stored file whose bytes
+/// still match its digest and type.
+fn load_session_media(
+    bundle_root: &Path,
+    handle: &str,
+    mime_type: &str,
+) -> std::result::Result<String, &'static str> {
+    let digest = handle
+        .strip_prefix(SESSION_MEDIA_SCHEME)
+        .filter(|d| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or("bad_handle")?;
+    let bytes = read_vlm_image_bytes(
+        &session_media_path(bundle_root, digest),
+        mime_type,
+        MAX_SESSION_MEDIA_BYTES,
+    )?;
+    if sha256_hex(&bytes) != digest {
+        return Err("digest_mismatch");
+    }
+    Ok(B64.encode(&bytes))
+}
+
+/// Sends requests whose history names saved images by handle: each `session-media:` handle
+/// goes out as a `data:` URL again, read and checked just for the request. An image that can't
+/// be read is left out (a top-level one becomes a short note) and reported once per turn
+/// (`session_media_unavailable`), so the request still goes out.
+pub(crate) struct SessionMediaExecutor<'a> {
+    inner: &'a dyn ModelExecutor,
+    bundle_root: &'a Path,
+    sink: &'a dyn TelemetrySink,
+    clock: &'a dyn Clock,
+    loaded: Mutex<HashMap<String, std::result::Result<String, &'static str>>>,
+}
+
+impl<'a> SessionMediaExecutor<'a> {
+    pub(crate) fn new(
+        inner: &'a dyn ModelExecutor,
+        bundle_root: &'a Path,
+        sink: &'a dyn TelemetrySink,
+        clock: &'a dyn Clock,
+    ) -> Self {
+        Self {
+            inner,
+            bundle_root,
+            sink,
+            clock,
+            loaded: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn load(&self, handle: &str, mime_type: &str) -> std::result::Result<String, &'static str> {
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = loaded.get(handle) {
+            return hit.clone();
+        }
+        let result = load_session_media(self.bundle_root, handle, mime_type);
+        if let Err(reason) = result {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "session_media_unavailable",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("handle", handle)
+                .attr("reason", reason),
+            );
+        }
+        loaded.insert(handle.to_string(), result.clone());
+        result
+    }
+
+    fn materialize(&self, block: ContentBlock, top_level: bool) -> Option<ContentBlock> {
+        match block {
+            ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } if handle.starts_with(SESSION_MEDIA_SCHEME) => match self.load(&handle, &mime_type) {
+                Ok(data) => Some(ContentBlock::Media {
+                    handle: format!("data:{mime_type};base64,{data}"),
+                    mime_type,
+                    alt_text,
+                }),
+                Err(reason) => {
+                    top_level.then(|| ContentBlock::text(format!("[image unavailable: {reason}]")))
+                }
+            },
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                cache_control,
+                media,
+            } => Some(ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                cache_control,
+                media: media
+                    .into_iter()
+                    .filter_map(|m| self.materialize(m, false))
+                    .collect(),
+            }),
+            other => Some(other),
+        }
+    }
+}
+
+impl ModelExecutor for SessionMediaExecutor<'_> {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        if !request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(block_has_session_media)
+        {
+            return self.inner.complete(request, cancel);
+        }
+        let mut request = request.clone();
+        for message in &mut request.messages {
+            message.content = std::mem::take(&mut message.content)
+                .into_iter()
+                .filter_map(|b| self.materialize(b, true))
+                .collect();
+        }
+        self.inner.complete(&request, cancel)
+    }
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         status: status.into(),
@@ -435,6 +848,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         approval: None,
         inbound_key: key.into(),
         events: Vec::new(),
+        delivered: Vec::new(),
     }
 }
 
@@ -470,16 +884,81 @@ impl Daemon {
             state: OnceLock::new(),
             sense_host: Arc::new(Mutex::new(None)),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            habit_model: Arc::new(Mutex::new(None)),
+            lanes: Arc::new(Mutex::new(None)),
+            lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
         })
     }
 
+    /// Attaches `model` as the outward lane's executor; the inner lane gets its own, as
+    /// [`Self::lane_executors_for`] describes.
     pub fn set_model(&self, model: Arc<dyn ModelExecutor>) {
-        *self
-            .habit_model
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(model);
+        self.set_lane_executors(self.lane_executors_for(LaneName::Outward, model));
+    }
+
+    /// Installs the per-lane executors the daemon uses for work it starts on its own.
+    pub fn set_lane_executors(&self, lanes: LaneExecutorRegistry) {
+        *self.lanes.lock().unwrap_or_else(PoisonError::into_inner) = Some(lanes);
+    }
+
+    /// The per-lane executors for a daemon handed `executor` for `lane`. The other lane:
+    /// - is left out when `agent.json` doesn't configure it, so it falls back to the outward
+    ///   executor;
+    /// - shares `executor` when both lanes name the same provider and neither has a
+    ///   `providerFallback` chain;
+    /// - otherwise gets its own executor, built from `agent.json` and the stored credentials on
+    ///   its first request, so a lane never runs on the other lane's provider.
+    pub fn lane_executors_for(
+        &self,
+        lane: LaneName,
+        executor: Arc<dyn ModelExecutor>,
+    ) -> LaneExecutorRegistry {
+        let other = match lane {
+            LaneName::Outward => LaneName::Inner,
+            LaneName::Inner => LaneName::Outward,
+        };
+        let agent = &self.bundle.agent;
+        let other_executor: Option<Arc<dyn ModelExecutor>> = if !agent.lane(other).is_complete() {
+            None
+        } else if lanes_share_executor(agent) {
+            Some(Arc::clone(&executor))
+        } else {
+            let lookup = self
+                .lane_lookup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Some(Arc::new(
+                DeferredLaneExecutor::new(
+                    other,
+                    agent.clone(),
+                    Arc::clone(&self.credentials),
+                    Arc::clone(&self.clock),
+                    self.telemetry_sink(),
+                )
+                .with_lookup(&lookup),
+            ))
+        };
+        match (lane, other_executor) {
+            (LaneName::Outward, Some(inner)) => {
+                LaneExecutorRegistry::new(executor).with_inner(inner)
+            }
+            (LaneName::Outward, None) => LaneExecutorRegistry::new(executor),
+            (LaneName::Inner, Some(outward)) => {
+                LaneExecutorRegistry::new(outward).with_inner(executor)
+            }
+            (LaneName::Inner, None) => {
+                LaneExecutorRegistry::new(Arc::clone(&executor)).with_inner(executor)
+            }
+        }
+    }
+
+    /// Lets work the daemon starts on its own use the first live turn's executor (for that
+    /// turn's lane) when no control server installed per-lane executors.
+    fn adopt_turn_executor(&self, lane: LaneName, model: &Arc<dyn ModelExecutor>) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.is_none() {
+            *lanes = Some(self.lane_executors_for(lane, Arc::clone(model)));
+        }
     }
 
     pub fn attach_sense_host(&self, host: Host) {
@@ -694,7 +1173,7 @@ impl Daemon {
             sink: Arc::clone(&self.sink),
             policy: self.policy.clone(),
             session_locks: Arc::clone(&self.session_locks),
-            model_slot: Arc::clone(&self.habit_model),
+            lanes: Arc::clone(&self.lanes),
             base_tools: Arc::downgrade(&base_tools),
             exporter: Arc::downgrade(&exporter),
         });
@@ -753,13 +1232,18 @@ impl Daemon {
             }));
         }
         let fallback_model = SyntheticModel;
-        let exec: &dyn ModelExecutor = model.unwrap_or(&fallback_model);
+        let exec = SessionMediaExecutor::new(
+            model.unwrap_or(&fallback_model),
+            self.bundle.root(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
         let tight_window = (before_tokens / 2).max(2_560);
         let budget = ContextBudget::new(tight_window, 0.25, 0.50, 256);
         let mut cfg = CompactionConfig::new(lane.as_str(), &model_name, budget);
         cfg.summary_max_tokens = 512;
         cfg.flush_max_tokens = 256;
-        let compactor = Compactor::new(exec, shared.base_tools.as_ref(), cfg);
+        let compactor = Compactor::new(&exec, shared.base_tools.as_ref(), cfg);
         let tool_ctx = ToolContext {
             bundle_id: self.bundle.agent.name.clone(),
             session_id: session.into(),
@@ -823,6 +1307,11 @@ impl Daemon {
         lane: LaneName,
         lookup: &CredentialLookup,
     ) -> Result<LaneExecutor> {
+        // A lane built later (see `lane_executors_for`) looks its credential up the same way.
+        *self
+            .lane_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
         let transport: Arc<dyn HttpTransport> =
             Arc::new(UreqTransport::new(&TransportConfig::default()));
         build_lane_executor(
@@ -1248,9 +1737,11 @@ impl Daemon {
         model: &dyn ModelExecutor,
         default_lane: LaneName,
     ) -> Result<Value> {
-        self.execute_action_inner(action, input, sense_host, model, None, default_lane)
+        self.execute_action_inner(action, input, sense_host, model, None, None, default_lane)
     }
 
+    /// Executes an action with `model` as the executor for `default_lane`; an action on the
+    /// other lane (`delegate` with `lane`) runs on that lane's own executor.
     pub fn execute_action_arc(
         &self,
         action: &str,
@@ -1259,17 +1750,32 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         default_lane: LaneName,
     ) -> Result<Value> {
-        let m_ref = Arc::clone(&model);
+        let lanes = self.lane_executors_for(default_lane, model);
+        self.execute_action_with_lanes(action, input, sense_host, &lanes, default_lane)
+    }
+
+    /// Executes an action, running each model call on the executor for its own lane.
+    pub fn execute_action_with_lanes(
+        &self,
+        action: &str,
+        input: &Value,
+        sense_host: Option<&Host>,
+        lanes: &LaneExecutorRegistry,
+        default_lane: LaneName,
+    ) -> Result<Value> {
+        let model = lanes.executor(default_lane);
         self.execute_action_inner(
             action,
             input,
             sense_host,
-            m_ref.as_ref(),
-            Some(model),
+            model.as_ref(),
+            Some(Arc::clone(&model)),
+            Some(lanes),
             default_lane,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_action_inner(
         &self,
         action: &str,
@@ -1277,6 +1783,7 @@ impl Daemon {
         sense_host: Option<&Host>,
         model: &dyn ModelExecutor,
         model_arc: Option<Arc<dyn ModelExecutor>>,
+        lanes: Option<&LaneExecutorRegistry>,
         default_lane: LaneName,
     ) -> Result<Value> {
         let agent = self.bundle.agent.name.clone();
@@ -1625,7 +2132,8 @@ impl Daemon {
                     .unwrap_or("mcp");
                 let lane = match input.get("lane").and_then(Value::as_str) {
                     Some("inner") => LaneName::Inner,
-                    Some("outward") | None | Some("") => default_lane,
+                    Some("outward") => LaneName::Outward,
+                    None | Some("") => default_lane,
                     Some(other) => {
                         return Err(DaemonError::InvalidActionInput(format!(
                             "unknown lane `{other}`; use outward or inner"
@@ -1643,9 +2151,14 @@ impl Daemon {
                         )));
                     }
                 };
-                let m = model_arc.ok_or_else(|| {
-                    DaemonError::ControlApi("delegate action requires shared model executor".into())
-                })?;
+                let m = match lanes {
+                    Some(lanes) => lanes.executor(lane),
+                    None => model_arc.ok_or_else(|| {
+                        DaemonError::ControlApi(
+                            "delegate action requires shared model executor".into(),
+                        )
+                    })?,
+                };
                 let data = self.delegate_subagent(session, task, lane, trust, m)?;
                 Ok(json!({
                     "ok": true,
@@ -1837,8 +2350,47 @@ impl Daemon {
 
     fn save_history(&self, session: &str, history: &[Message]) -> Result<()> {
         let path = self.history_path(session);
-        write_session_history(&path, history)
-            .map_err(|detail| DaemonError::History { path, detail })
+        persist_session_history(
+            self.bundle.root(),
+            &path,
+            history,
+            session,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        )
+        .map_err(|detail| DaemonError::History { path, detail })
+    }
+
+    /// Saves `history` after a completed step of a running turn, so a turn that fails later
+    /// keeps the steps it finished. A save that fails is reported (`history_checkpoint_failed`)
+    /// and the turn goes on; the save at the end of the turn tries again.
+    fn checkpoint_history(&self, session: &str, history: &[Message]) {
+        if let Err(error) = self.save_history(session, history) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "history_checkpoint_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error.to_string()),
+            );
+        }
+    }
+
+    /// The deliveries the latest run of `prompt` on `session` made, read from the saved history
+    /// (a turn that failed keeps every step it finished).
+    pub(crate) fn saved_turn_deliveries(&self, session: &str, prompt: &str) -> Vec<Delivered> {
+        let Ok(history) = self.load_history(session) else {
+            return Vec::new();
+        };
+        history
+            .iter()
+            .rposition(|m| m.role == ouro_core::Role::User && m.text() == prompt)
+            .and_then(|start| history.get(start..))
+            .map(deliveries)
+            .unwrap_or_default()
     }
 
     fn hooks(&self) -> Result<Hooks> {
@@ -2049,7 +2601,7 @@ impl Daemon {
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
-            self.set_model(Arc::clone(m));
+            self.adopt_turn_executor(req.lane, m);
         }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2082,7 +2634,7 @@ impl Daemon {
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
-            self.set_model(Arc::clone(m));
+            self.adopt_turn_executor(req.lane, m);
         }
         let arc = &shared.arc;
         let now = self.clock.now_ms();
@@ -2189,7 +2741,7 @@ impl Daemon {
         let Ok(_guard) = session_lock.try_lock() else {
             return Ok(None);
         };
-        self.set_model(Arc::clone(&model));
+        self.adopt_turn_executor(req.lane, &model);
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
@@ -2314,8 +2866,14 @@ impl Daemon {
         let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
 
         let mut cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
-        let compactor = Compactor::new(
+        let model = SessionMediaExecutor::new(
             model,
+            self.bundle.root(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
+        let compactor = Compactor::new(
+            &model,
             active_tools.as_ref(),
             CompactionConfig::new(
                 &cfg.lane,
@@ -2341,11 +2899,12 @@ impl Daemon {
                 .map(|s| s.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
-        )]) + tool_tokens;
+        )]) + tool_tokens
+            + session_media_estimate_gap(&history);
         let compaction = compactor.compact(&mut history, &ctx)?;
         let rng = OsRng;
         let deps = self.deps(
-            model,
+            &model,
             active_tools.as_ref(),
             &hooks,
             &shared.arc,
@@ -2357,13 +2916,19 @@ impl Daemon {
             append_volatile_block(&mut cfg.system, &injected.join("\n"));
         }
         let user_message = self.build_user_message(req);
-        let outcome = match on_delta {
-            Some(cb) => run_turn_streaming(&deps, &cfg, &mut history, user_message, cb)?,
-            None => run_turn(&deps, &cfg, &mut history, user_message)?,
+        let turn_start = history.len();
+        let mut checkpoint = |history: &[Message]| self.checkpoint_history(&req.session, history);
+        let observer = TurnObserver {
+            // Reborrowed so the observer's lifetime can be the local checkpoint's.
+            on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
+            on_step_complete: Some(&mut checkpoint),
         };
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer)?;
         self.save_history(&req.session, &history)?;
         self.drain_outbound_records(&req.session);
-        Ok(self.render(key, outcome, compaction.triggered))
+        let mut report = self.render(key, outcome, compaction.triggered);
+        report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        Ok(report)
     }
 
     /// Runs a journaled turn using an `Arc<dyn ModelExecutor>` so in-process sub-agents spawned
@@ -2543,20 +3108,34 @@ impl Daemon {
         let cfg_preview = self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
         let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
         let cfg = self.turn_config(req, &model_name, &history, active_tools.as_ref());
+        let model = SessionMediaExecutor::new(
+            model,
+            self.bundle.root(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
         let rng = OsRng;
         let deps = self.deps(
-            model,
+            &model,
             active_tools.as_ref(),
             &hooks,
             &shared.arc,
             &cancel,
             &rng,
         );
-        let outcome = resume_turn(&deps, &cfg, &mut history, answer)?;
+        let turn_start = history.len();
+        let mut checkpoint = |history: &[Message]| self.checkpoint_history(&req.session, history);
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut checkpoint),
+        };
+        let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer)?;
         self.save_history(&req.session, &history)?;
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
-        Ok(self.render("resume", outcome, false))
+        let mut report = self.render("resume", outcome, false);
+        report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        Ok(report)
     }
 
     /// Resolves the session from the pending approval checkpoint (unless overridden) and decides it.
