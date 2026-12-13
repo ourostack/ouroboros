@@ -2,7 +2,54 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
+
+// Hardware fsync barriers and OS boot/process probes are tested in steward-policy, atomic-file,
+// session-transaction, and habit-lifecycle durability suites. This suite writes ephemeral per-test
+// temp dirs; skipping hardware flushes and memoizing this worker's immutable boot/process identity
+// preserves real file writes, atomic renames, permissions, and SQLite transactions without fsync storms.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("../../heart/sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        database.pragma("synchronous = OFF")
+        if (filename.endsWith(".turn.lock")) database.pragma("journal_mode = MEMORY")
+      }
+      return database
+    },
+  }
+})
+vi.mock("../../heart/habits/habit-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/habits/habit-lifecycle")>()
+  let cachedBootIdentity: string | undefined
+  let cachedSelfStartedAt: string | null | undefined
+  return {
+    ...actual,
+    probeHabitBootIdentity: (deps?: Parameters<typeof actual.probeHabitBootIdentity>[0]) => {
+      if (deps && Object.keys(deps).length > 0) return actual.probeHabitBootIdentity(deps)
+      cachedBootIdentity ??= actual.probeHabitBootIdentity()
+      return cachedBootIdentity
+    },
+    probeHabitProcessStartedAt: (pid: number, deps?: Parameters<typeof actual.probeHabitProcessStartedAt>[1]) => {
+      if (pid !== process.pid || (deps && Object.keys(deps).length > 0)) return actual.probeHabitProcessStartedAt(pid, deps)
+      if (cachedSelfStartedAt === undefined) cachedSelfStartedAt = actual.probeHabitProcessStartedAt(pid)
+      return cachedSelfStartedAt
+    },
+  }
+})
 
 import { createApprovedUnraidRestartExecutor, SANCTUARY_RESTART_MUTATION, type ApprovedUnraidRestartOptions, type RoutineRestartAuthority, type UnraidRestartExecution } from "../../repertoire/unraid-restart"
 import * as policy from "../../heart/steward-policy"
@@ -174,32 +221,61 @@ describe("A006 S4 approval boundary failures", () => {
 
 describe("A-006 final routine mutation boundary", () => {
   const roots: string[] = []
+  let routinePolicyTemplate: string | null = null
+  const defaultGrant: policy.StewardPolicyMutation & { kind: "grant_routine_action" } = {
+    kind: "grant_routine_action", key: "unraid.restart:calibre-web", action: "unraid.container.restart", targets: ["calibre-web"],
+    maxCount: 2, windowMs: 1_800_000, verificationRequired: true, exclusions: [], provenance: "stated",
+  }
+
+  function applyPolicyUpdate(agentRoot: string, mutation: policy.StewardPolicyMutation) {
+    const version = policy.readStewardPolicy(agentRoot).version
+    return policy.updateStewardPolicy(agentRoot, {
+      expectedVersion: version,
+      actor: {
+        friendId: "ari", trustLevel: "family", sessionEventId: `evt-policy-${version + 1}`,
+        authorization: { profileId: "sanctuary-owner", profileVersion: 7, requestId: "request-current", sessionKey: "telegram_owner", receiptId: "relationship-1" },
+      },
+      mutation,
+    })
+  }
+
+  function ensureRoutinePolicyTemplate(): string {
+    if (routinePolicyTemplate) return routinePolicyTemplate
+    const templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "a006-final-routine-template-"))
+    try {
+      applyPolicyUpdate(templateRoot, { kind: "set_desired_state", key: "container:calibre-web", value: "on", provenance: "stated", source: "current owner" })
+      applyPolicyUpdate(templateRoot, defaultGrant)
+      const policyFile = path.join(templateRoot, "state", "policy", "steward.json")
+      for (const suffix of [".turn.lock", ".turn.lock-journal", ".turn.lock-wal", ".turn.lock-shm"]) {
+        fs.rmSync(`${policyFile}${suffix}`, { force: true })
+      }
+      routinePolicyTemplate = templateRoot
+      return templateRoot
+    } catch (error) {
+      fs.rmSync(templateRoot, { recursive: true, force: true })
+      throw error
+    }
+  }
+
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
     for (const agentRoot of roots.splice(0)) fs.rmSync(agentRoot, { recursive: true, force: true })
   })
+  afterAll(() => {
+    if (routinePolicyTemplate) {
+      fs.rmSync(routinePolicyTemplate, { recursive: true, force: true })
+      routinePolicyTemplate = null
+    }
+  })
 
   function fixture() {
     const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "a006-final-routine-"))
     roots.push(agentRoot)
-    const update = (mutation: policy.StewardPolicyMutation) => {
-      const version = policy.readStewardPolicy(agentRoot).version
-      return policy.updateStewardPolicy(agentRoot, {
-        expectedVersion: version,
-        actor: {
-          friendId: "ari", trustLevel: "family", sessionEventId: `evt-policy-${version + 1}`,
-          authorization: { profileId: "sanctuary-owner", profileVersion: 7, requestId: "request-current", sessionKey: "telegram_owner", receiptId: "relationship-1" },
-        },
-        mutation,
-      })
-    }
-    update({ kind: "set_desired_state", key: "container:calibre-web", value: "on", provenance: "stated", source: "current owner" })
-    const grant: policy.StewardPolicyMutation & { kind: "grant_routine_action" } = {
-      kind: "grant_routine_action", key: "unraid.restart:calibre-web", action: "unraid.container.restart", targets: ["calibre-web"],
-      maxCount: 2, windowMs: 1_800_000, verificationRequired: true, exclusions: [], provenance: "stated",
-    }
-    update(grant)
+    fs.cpSync(ensureRoutinePolicyTemplate(), agentRoot, { recursive: true })
+    fs.chmodSync(path.join(agentRoot, "state", "policy"), 0o700)
+    const update = (mutation: policy.StewardPolicyMutation) => applyPolicyUpdate(agentRoot, mutation)
+    const grant = defaultGrant
     const reauthorize = vi.fn<RoutineRestartAuthority["reauthorize"]>(async () => ({ allowed: true, receiptId: "relationship-1", profileVersion: 7 }))
     const listContainers = vi.fn<ApprovedUnraidRestartOptions["listContainers"]>(async () => running())
     const loadWriteApiKey = vi.fn(async () => "key")

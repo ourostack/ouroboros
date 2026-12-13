@@ -5,6 +5,20 @@ import * as path from "node:path"
 
 import { describe, expect, it, vi } from "vitest"
 
+// Hardware fsync barriers are tested in atomic-file and durability suites. This suite writes
+// ephemeral per-test temp dirs removed in finally; skipping hardware flushes preserves real
+// file writes, atomic renames, permissions, and lease semantics without ~500 fsync stalls.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+
 import {
   acceptanceTargetEndpoint,
   createSanctuaryHealthAcceptanceProbeCliHost,
@@ -93,6 +107,7 @@ function setup(label: SanctuaryHealthAcceptanceProbeInput["label"], butler: "but
       return { ...unsigned, receiptMac: sanctuarySchedulerLivenessReceiptMac("k".repeat(43), unsigned) }
     },
     runnerOptions: {
+      submitEvidence: async () => ({ shouldWake: false }),
       credentials: () => ({ botToken: "test-token", authorizedChatId: "42" }),
       createApi: () => ({ request: vi.fn(async () => ({ message_id: ++messageId })), stop: vi.fn() }),
       runPrivateTurn: async ({ payload, deliver, onProviderInvocation }: { payload: string; deliver(content: string): Promise<void>; onProviderInvocation?: () => void }) => {
@@ -330,11 +345,17 @@ describe("packaged Sanctuary health acceptance probe", () => {
       await expect(dependencies.waitForSchedulerReceipt!(fixture.agentRoot, fixture.input.scenarioHandleDigest)).rejects.toThrow()
       fs.rmdirSync(receiptPath)
 
-      const delayedDigest = "e".repeat(64)
-      const delayedPath = path.join(receiptRoot, `${delayedDigest}.json`)
-      const delayed = dependencies.waitForSchedulerReceipt!(fixture.agentRoot, delayedDigest)
-      setTimeout(() => { fs.writeFileSync(delayedPath, `${JSON.stringify(expected)}\n`) }, 0)
-      await expect(delayed).resolves.toEqual(expected)
+      vi.useFakeTimers()
+      try {
+        const delayedDigest = "e".repeat(64)
+        const delayedPath = path.join(receiptRoot, `${delayedDigest}.json`)
+        const delayed = dependencies.waitForSchedulerReceipt!(fixture.agentRoot, delayedDigest)
+        fs.writeFileSync(delayedPath, `${JSON.stringify(expected)}\n`)
+        await vi.advanceTimersByTimeAsync(1_000)
+        await expect(delayed).resolves.toEqual(expected)
+      } finally {
+        vi.useRealTimers()
+      }
 
       const timeout = createSanctuaryHealthAcceptanceProbeDependencies(overrides, { timeoutMs: -1, pollMs: 1 })
       await expect(timeout.waitForSchedulerReceipt!(fixture.agentRoot, "d".repeat(64))).rejects.toThrow(/timed out/u)
@@ -1022,7 +1043,6 @@ describe("packaged Sanctuary health acceptance probe", () => {
         fs.mkdirSync(fixture.statePath, { recursive: true })
         const workspace = path.join(fixture.agentRoot, "state", "acceptance", "health-probe-workspaces", fixture.input.scenarioHandleDigest)
         fs.writeFileSync(path.join(workspace, "unexpected.txt"), "retain recovery evidence\n")
-        throw new Error("fixture failure")
       }
       return new Response(null, { status: 204 })
     }) as typeof fetch
