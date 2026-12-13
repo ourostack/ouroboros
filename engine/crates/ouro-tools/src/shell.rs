@@ -11,10 +11,33 @@ use ouro_core::{
 };
 use ouro_sandbox::{CommandSpec, NetworkScope, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
+
+/// The lines that open stdout and stderr in a saved full output.
+const STDOUT_HEADER: &str = "--- stdout ---";
+const STDERR_HEADER: &str = "--- stderr ---";
+
+/// A saved full output after scrubbing: how many lines it has, where stderr starts, and which
+/// streams reached the sandbox's capture limit, so their ends were not kept.
+struct SavedOutput {
+    lines: usize,
+    stderr_from: Option<usize>,
+    cut_streams: Vec<&'static str>,
+}
+
+/// `4 MiB`, `64 KiB` or `100 bytes`.
+fn size(bytes: usize) -> String {
+    if bytes >= 1 << 20 && bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else if bytes >= 1024 && bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes >> 10)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
 
 fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -276,6 +299,10 @@ impl ShellTools {
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let stdout = self.redactor.redact(&out.stdout);
         let stderr = self.redactor.redact(&out.stderr);
+        let full_output_note = out
+            .overflow_artifact
+            .as_deref()
+            .and_then(|path| self.settle_overflow(path));
         let mut body = json!({
             "exit_code": out.exit_code,
             "stdout": stdout,
@@ -294,6 +321,9 @@ impl ShellTools {
         } else if out.cancelled {
             body["note"] = json!("stopped because the turn was cancelled");
         }
+        if let Some(note) = full_output_note {
+            body["full_output_note"] = json!(note);
+        }
         Ok(ToolOutcome {
             content: body.to_string(),
             is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
@@ -301,11 +331,81 @@ impl ShellTools {
         })
     }
 
+    /// Scrubs the full output the sandbox saved raw, so a secret the inline output hides is not
+    /// kept on disk or shown by a later read_file range that splits it, and returns how to page
+    /// it when the file tools can reach it.
+    fn settle_overflow(&self, path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let cap = self.spec.limits.max_capture_bytes;
+        let clean = self.redactor.redact(&text);
+        if clean != text {
+            std::fs::write(path, clean.as_bytes()).ok()?;
+        }
+        let saved = measure_saved_output(&text, &clean, cap);
+        let resolved = contain(&self.workspace, &path.to_string_lossy()).ok()?;
+        let root = self.workspace.canonicalize().ok()?;
+        let rel = resolved
+            .strip_prefix(&root)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let stderr = saved
+            .stderr_from
+            .map(|line| format!(" and stderr from line {line}"))
+            .unwrap_or_default();
+        let (all, cut) = if saved.cut_streams.is_empty() {
+            ("All ", String::new())
+        } else {
+            (
+                "",
+                format!(
+                    " Only the first {} of {} was kept.",
+                    size(cap),
+                    saved.cut_streams.join(" and ")
+                ),
+            )
+        };
+        Some(format!(
+            "{all}{} lines of output are saved in `{rel}`, stdout from line 2{stderr}.{cut} Page through them with read_file (start_line -100 shows the last 100 lines) or search them with grep, path `{rel}`, rather than running the command again.",
+            saved.lines
+        ))
+    }
+
     fn job_id(a: &Value) -> Result<&str, String> {
         a.get("job_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "`job_id` (string) is required".into())
     }
+}
+
+/// Measures a saved full output: its scrubbed lines, where stderr starts (the line after the
+/// first stderr header, which follows stdout) and, from the raw text as the sandbox wrote it,
+/// which streams filled the `cap` bytes it keeps of each.
+fn measure_saved_output(raw: &str, clean: &str, cap: usize) -> SavedOutput {
+    let mut saved = SavedOutput {
+        lines: 0,
+        stderr_from: None,
+        cut_streams: Vec::new(),
+    };
+    for (i, line) in clean.lines().enumerate() {
+        if saved.stderr_from.is_none() && i > 0 && line == STDERR_HEADER {
+            saved.stderr_from = Some(i + 2);
+        }
+        saved.lines = i + 1;
+    }
+    let body = raw
+        .strip_prefix(STDOUT_HEADER)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .unwrap_or(raw);
+    let separator = format!("\n{STDERR_HEADER}\n");
+    let (stdout, stderr) = body.split_once(&separator).unwrap_or((body, ""));
+    let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
+    for (name, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        if stream.len() >= cap {
+            saved.cut_streams.push(name);
+        }
+    }
+    saved
 }
 
 impl ToolExecutor for ShellTools {
@@ -317,8 +417,9 @@ impl ToolExecutor for ShellTools {
                 "job_id": {"type": "string", "description": "Job identifier returned by `shell` when started with `background: true`."}
             }
         });
-        let mut shell_description = String::from(
-            "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+        let mut shell_description = format!(
+            "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Output too long to return inline is cut and saved, up to {} per stream, in the file full_output names, which read_file pages and grep searches. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+            size(self.spec.limits.max_capture_bytes)
         );
         if let Some(note) = self.owner_execution_note() {
             shell_description.push_str(&note);
@@ -568,6 +669,22 @@ mod tests {
             shell.effective_spec(Trust::Friend).network,
             NetworkScope::Deny
         );
+    }
+
+    #[test]
+    fn saved_output_is_measured_and_capped_streams_are_named() {
+        let raw = "--- stdout ---\none\ntwo\n--- stderr ---\noops\n";
+        let saved = measure_saved_output(raw, raw, 100);
+        assert_eq!(saved.lines, 5);
+        assert_eq!(saved.stderr_from, Some(5));
+        assert!(saved.cut_streams.is_empty());
+        let capped = measure_saved_output(raw, raw, 4);
+        assert_eq!(capped.cut_streams, vec!["stdout", "stderr"]);
+        let quiet = "--- stdout ---\n\n--- stderr ---\n\n";
+        assert_eq!(measure_saved_output(quiet, quiet, 100).stderr_from, Some(4));
+        assert_eq!(size(4 << 20), "4 MiB");
+        assert_eq!(size(64 << 10), "64 KiB");
+        assert_eq!(size(100), "100 bytes");
     }
 
     #[test]
