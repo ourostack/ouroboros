@@ -4,6 +4,10 @@
 use ouro_core::CancelToken;
 use ouro_sandbox::*;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Homebrew's install prefixes on macOS: Apple silicon, then Intel.
+const HOMEBREW_PREFIXES: [&str; 3] = ["/opt/homebrew", "/usr/local/opt", "/usr/local/Cellar"];
 
 #[derive(Default)]
 struct MockSeatbelt {
@@ -320,6 +324,49 @@ fn seatbelt_profile_denies_tty_ioctl_and_writes() {
 }
 
 #[test]
+fn homebrew_prefixes_are_readable_system_paths_and_never_writable() {
+    let system = system_read_paths();
+    for prefix in HOMEBREW_PREFIXES {
+        let expected = cfg!(target_os = "macos") && Path::new(prefix).exists();
+        assert_eq!(
+            system.contains(&PathBuf::from(prefix)),
+            expected,
+            "{prefix} must be a system read path exactly when it exists on macOS: {system:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = net_deny().writes(dir.path());
+    let resolved = resolve_paths(&spec).unwrap();
+    let prof = seatbelt_profile(&resolved, &system, spec.network);
+    let read_rule = prof
+        .lines()
+        .find(|line| line.starts_with("(allow file-read* (subpath"))
+        .unwrap_or_else(|| panic!("no read rule in:\n{prof}"));
+    let write_rules: Vec<&str> = prof
+        .lines()
+        .filter(|line| line.contains("file-write"))
+        .collect();
+    for prefix in HOMEBREW_PREFIXES {
+        let rule = format!("(subpath \"{prefix}\")");
+        assert!(
+            resolved.write.iter().all(|w| !w.starts_with(prefix)),
+            "{prefix} must never be writable: {:?}",
+            resolved.write
+        );
+        assert!(
+            write_rules.iter().all(|line| !line.contains(prefix)),
+            "{prefix} must never appear in a write rule:\n{prof}"
+        );
+        assert_eq!(
+            read_rule.contains(&rule),
+            system.contains(&PathBuf::from(prefix)),
+            "{prefix} is readable exactly when it is a system read path:\n{prof}"
+        );
+    }
+}
+
+#[test]
 fn container_args_are_locked_down() {
     let dir = tempfile::tempdir().unwrap();
     let spec = net_deny().writes(dir.path());
@@ -421,6 +468,91 @@ fn real_host_confines_reads_and_writes() {
         .unwrap();
     assert_ne!(write.exit_code, Some(0));
     assert!(!secret.path().join("leak").exists());
+}
+
+#[test]
+fn real_host_runs_homebrew_tools_but_never_writes_the_prefix() {
+    let Some(prefix) = HOMEBREW_PREFIXES
+        .iter()
+        .map(Path::new)
+        .find(|p| cfg!(target_os = "macos") && p.is_dir())
+    else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let spec = SandboxSpec::locked_down("real")
+        .writes(work.path())
+        .network(NetworkScope::Deny);
+    let Some(sb) = real(&spec) else { return };
+    let cancel = CancelToken::default();
+    let prefix_text = prefix.to_str().unwrap();
+    let list = sb
+        .run(
+            &spec,
+            &CommandSpec::new("ls", &[prefix_text], work.path()),
+            &cancel,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        list.exit_code,
+        Some(0),
+        "reading {prefix_text} must work: {list:?}"
+    );
+
+    // A tool installed with Homebrew runs: its binary and the libraries it links are read from
+    // the prefix.
+    if let Some(tool) = installed_homebrew_tool() {
+        let version = sb
+            .run(
+                &spec,
+                &CommandSpec::new(tool.to_str().unwrap(), &["--version"], work.path()),
+                &cancel,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            version.exit_code,
+            Some(0),
+            "running {} must work: {version:?}",
+            tool.display()
+        );
+    }
+
+    let probe = prefix.join(format!(".ouro-sandbox-probe-{}", std::process::id()));
+    let write = sb
+        .run(
+            &spec,
+            &CommandSpec::new("touch", &[probe.to_str().unwrap()], work.path()),
+            &cancel,
+            None,
+        )
+        .unwrap();
+    let leaked = probe.exists();
+    let _ = std::fs::remove_file(&probe);
+    assert_ne!(
+        write.exit_code,
+        Some(0),
+        "writing into {prefix_text} must fail: {write:?}"
+    );
+    assert!(
+        !leaked,
+        "the sandbox let a write into {prefix_text} through"
+    );
+}
+
+/// A common command-line tool installed with Homebrew on this host, if there is one.
+fn installed_homebrew_tool() -> Option<PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .iter()
+        .flat_map(|dir| ["jq", "rg", "gh"].map(|tool| Path::new(dir).join(tool)))
+        .find(|path| {
+            path.canonicalize().is_ok_and(|real| {
+                HOMEBREW_PREFIXES
+                    .iter()
+                    .any(|prefix| real.starts_with(prefix))
+            })
+        })
 }
 
 #[test]

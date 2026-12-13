@@ -3,6 +3,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use crate::scheduler::resolve_habit_trust;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask, day_from_ms,
     extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
@@ -436,6 +437,24 @@ impl ScheduleTools {
                 "refusing recursive trigger of habit `{id}` from session `{}`",
                 ctx.session_id
             ));
+        }
+        // A habit runs with the trust it declares (Family by default) and its summary comes back
+        // to this turn, so a turn may only trigger one that runs with no more trust than it has.
+        if let Some(rec) = self
+            .store
+            .get_record(KIND_HABITS, id)
+            .map_err(|e| e.to_string())?
+        {
+            let habit_trust =
+                resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+            if habit_trust > ctx.trust {
+                return Err(format!(
+                    "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
+                     be triggered from here; it still runs on its own schedule",
+                    crate::format_trust(habit_trust),
+                    crate::format_trust(ctx.trust)
+                ));
+            }
         }
         let runner = self
             .runner

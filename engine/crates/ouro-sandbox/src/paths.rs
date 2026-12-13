@@ -53,7 +53,8 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedPaths, SandboxError> {
 }
 
 /// Directories every process needs to run at all (loaders, libraries, devices). Only paths
-/// that exist on this host are returned.
+/// that exist on this host are returned. Every one is read-only: backends only ever pass them to
+/// read rules, never to write rules.
 pub fn system_read_paths() -> Vec<PathBuf> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &[
@@ -66,6 +67,11 @@ pub fn system_read_paths() -> Vec<PathBuf> {
             "/private/var/db",
             "/private/var/select",
             "/dev",
+            // Homebrew's prefixes (Apple silicon, then Intel), so a sandboxed command can run
+            // the tools and libraries installed with it, but never change them.
+            "/opt/homebrew",
+            "/usr/local/opt",
+            "/usr/local/Cellar",
         ]
     } else {
         &[

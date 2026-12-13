@@ -9,15 +9,18 @@
 
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
+use crate::SessionLocks;
 use crate::credentials::CredentialManager;
 use crate::mcp_client::McpClientTools;
 use crate::memory_tools::MemoryTools;
+use crate::outbound_record::OutboundRecorder;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::scheduler::resolve_habit_trust;
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
-    KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, inspect_db_stats,
-    query_readonly_sql, query_readonly_table,
+    KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter,
+    inspect_db_stats, query_readonly_sql, query_readonly_table,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -74,6 +77,7 @@ pub struct DaemonTools {
     store: Option<Arc<ArcStore>>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     sense_host: Arc<Mutex<Option<Host>>>,
+    session_locks: SessionLocks,
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
 }
@@ -164,6 +168,7 @@ impl DaemonTools {
             store: None,
             on_arc_write: None,
             sense_host: Arc::new(Mutex::new(None)),
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
         }
@@ -186,6 +191,13 @@ impl DaemonTools {
 
     pub fn with_sense_host(mut self, sense_host: Arc<Mutex<Option<Host>>>) -> Self {
         self.sense_host = sense_host;
+        self
+    }
+
+    /// Shares the daemon's per-session turn locks, so `send_message` can record a send in the
+    /// conversation it went to without racing the turns there.
+    pub fn with_session_locks(mut self, session_locks: SessionLocks) -> Self {
+        self.session_locks = session_locks;
         self
     }
 
@@ -231,26 +243,68 @@ impl DaemonTools {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))?;
-        let key_suffix = if call_id.trim().is_empty() {
-            format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8))
-        } else {
-            format!("{call_id}-{}", self.clock.now_ms())
-        };
-        let idempotency_key = format!("tool:send_message:{}:{key_suffix}", ctx.session_id);
-        let message_id = host.send_proactive(sense, conversation_id, text, &idempotency_key)?;
-        Ok(json!({
-            "delivered": true,
-            "sense": sense,
-            "conversation_id": conversation_id,
-            "message_id": message_id,
-        })
-        .to_string())
+        let idempotency_key =
+            self.send_message_key(&ctx.session_id, call_id, sense, conversation_id, text);
+        let recorder = OutboundRecorder::new(
+            &self.bundle_root,
+            Arc::clone(&self.session_locks),
+            Arc::clone(&self.clock),
+            "send_message",
+        );
+        let sent = recorder.send(
+            &host,
+            sense,
+            conversation_id,
+            text,
+            &idempotency_key,
+            Some(&ctx.session_id),
+        )?;
+        Ok(sent.receipt(sense, conversation_id).to_string())
     }
 
-    fn arc_upsert(&self, input: &Value) -> Result<String, String> {
+    /// The idempotency key of one `send_message` call. With a call id it is the same on every
+    /// retry of that call, so a retry never sends twice; the digest of what is sent keeps two
+    /// different messages apart when a provider reuses fallback call ids (`call_0`) from turn to
+    /// turn. Without a call id there is nothing to retry against, so the key is unique.
+    fn send_message_key(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        sense: &str,
+        conversation_id: &str,
+        text: &str,
+    ) -> String {
+        let call_id = call_id.trim();
+        if call_id.is_empty() {
+            return format!(
+                "tool:send_message:{session_id}:{}-{}",
+                self.clock.now_ms(),
+                random_hex(&OsRng, 8)
+            );
+        }
+        let digest = Sha256::digest(format!("{sense}\0{conversation_id}\0{text}").as_bytes());
+        let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        format!("tool:send_message:{session_id}:{call_id}:{short}")
+    }
+
+    fn arc_upsert(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let kind = input["kind"].as_str().ok_or("`kind` is required")?;
         let id = input["id"].as_str().ok_or("`id` is required")?;
         let body = input.get("body").ok_or("`body` is required")?;
+        if kind == KIND_HABITS {
+            // A habit runs on its own later, with the trust it declares (Family by default), so a
+            // turn may only save one that runs with no more trust than the turn itself has.
+            let habit_trust = resolve_habit_trust(body)?;
+            if habit_trust > ctx.trust {
+                return Err(format!(
+                    "habit `{id}` would run with {} trust, more than this {}-trust turn has; set \
+                     the body's `trust` to `{}` or lower, or save it from a Family-trust turn",
+                    crate::format_trust(habit_trust),
+                    crate::format_trust(ctx.trust),
+                    crate::format_trust(ctx.trust).to_ascii_lowercase()
+                ));
+            }
+        }
         let opened;
         let store: &ArcStore = match &self.store {
             Some(s) => s.as_ref(),
@@ -803,7 +857,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense, conversation_id, and text strings, returning a delivery receipt with the assigned message_id. Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this only for cross-channel or proactive outreach to another conversation; reply directly in your normal assistant response when answering the current conversation.",
+                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense, conversation_id, and text strings, returning a delivery receipt with the assigned message_id plus `session_record`, which says how the text was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this only for cross-channel or proactive outreach to another conversation; reply directly in your normal assistant response when answering the current conversation.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id", "text"],
@@ -843,7 +897,7 @@ impl ToolExecutor for DaemonTools {
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
-            "arc_upsert" => self.arc_upsert(&call.input),
+            "arc_upsert" => self.arc_upsert(&call.input, ctx),
             "desk_search" => call.input["query"]
                 .as_str()
                 .ok_or_else(|| "`query` is required".to_string())
@@ -948,6 +1002,8 @@ pub struct BaseToolsSpec<'a> {
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
     pub runtime_info: RuntimeIntrospection,
+    /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
+    pub session_locks: SessionLocks,
     pub shell_config: ShellConfig,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
@@ -1040,6 +1096,7 @@ pub fn build_base_tools_with_credentials(
             .with_redactor(Arc::clone(&spec.redactor))
             .with_store(Arc::clone(&spec.store))
             .with_sense_host(spec.sense_host)
+            .with_session_locks(spec.session_locks)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))

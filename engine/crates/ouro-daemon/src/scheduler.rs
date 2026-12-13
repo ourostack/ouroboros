@@ -142,6 +142,46 @@ fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     }
 }
 
+/// The trust a habit's turn runs with. A bundle habit is the owner's own standing instruction, so
+/// it runs as Family unless it sets `trust` (in the frontmatter of `habits/<id>.md`, or at the top
+/// level of the record) to `friend`, `acquaintance` or `stranger`. When both places set it, the
+/// lower trust wins. A `trust` that names no trust level is refused rather than guessed, so a
+/// mistyped downgrade can never run with more trust than its author meant.
+pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
+    let declared = [
+        body.get("trust"),
+        body.get("frontmatter").and_then(|fm| fm.get("trust")),
+    ];
+    let mut trust = Trust::Family;
+    for value in declared.into_iter().flatten() {
+        let level = match value {
+            Value::Null => continue,
+            Value::String(text) if text.trim().is_empty() => continue,
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "family" => Trust::Family,
+                "friend" => Trust::Friend,
+                "acquaintance" => Trust::Acquaintance,
+                "stranger" => Trust::Stranger,
+                _ => {
+                    return Err(format!(
+                        "habit trust `{}` is not a trust level; use family, friend, \
+                         acquaintance or stranger",
+                        text.trim()
+                    ));
+                }
+            },
+            other => {
+                return Err(format!(
+                    "habit trust must be a string (family, friend, acquaintance or stranger), \
+                     not {other}"
+                ));
+            }
+        };
+        trust = trust.min(level);
+    }
+    Ok(trust)
+}
+
 pub(crate) fn build_habit_prompt(
     habit_id: &str,
     title: &str,
@@ -193,6 +233,8 @@ pub fn run_habit_now_on_daemon(
     let rec = arc
         .get_record(KIND_HABITS, habit_id)?
         .ok_or_else(|| DaemonError::InvalidActionInput(format!("habit `{habit_id}` not found")))?;
+    let trust = resolve_habit_trust(&rec.body)
+        .map_err(|e| DaemonError::InvalidActionInput(format!("habit `{habit_id}`: {e}")))?;
 
     let now_ms = daemon.clock().now_ms();
     let title = rec
@@ -215,7 +257,7 @@ pub fn run_habit_now_on_daemon(
         &build_habit_prompt(habit_id, &title, cadence.as_deref(), &body, now_ms),
     );
     req.lane = scheduler_lane(daemon);
-    req.trust = Trust::Friend;
+    req.trust = trust;
     req.transport = Some("habit".into());
     req.inbound_key = Some(format!(
         "habit-manual:{habit_id}:{now_ms}-{}",
@@ -637,6 +679,22 @@ impl BackgroundScheduler {
             if due_ms > now_ms {
                 continue;
             }
+            let trust = match resolve_habit_trust(&rec.body) {
+                Ok(trust) => trust,
+                Err(reason) => {
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "habit_trust_invalid",
+                            Level::Warn,
+                            now_ms,
+                        )
+                        .attr("habit_id", rec.id.as_str())
+                        .attr("reason", reason.as_str()),
+                    );
+                    continue;
+                }
+            };
 
             if let Some(cap) = daily_cap
                 && used_today >= cap
@@ -682,7 +740,7 @@ impl BackgroundScheduler {
                 &build_habit_prompt(&rec.id, &title, Some(&sched_str), &body, now_ms),
             );
             req.lane = scheduler_lane(&self.daemon);
-            req.trust = Trust::Friend;
+            req.trust = trust;
             req.transport = Some("habit".into());
             req.inbound_key = Some(format!("habit:{}:{due_ms}", rec.id));
 
@@ -870,6 +928,8 @@ impl HabitRunner for LiveHabitRunner {
             .get_record(KIND_HABITS, habit_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("habit `{habit_id}` not found in synced habits"))?;
+        let trust =
+            resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{habit_id}`: {e}"))?;
 
         let lane = if self.bundle.agent.inner.is_complete() {
             LaneName::Inner
@@ -940,7 +1000,7 @@ impl HabitRunner for LiveHabitRunner {
             lane.as_str(),
             &model_name,
         );
-        cfg.trust = Trust::Friend;
+        cfg.trust = trust;
         if let Some(mt) = lane_cfg.max_tokens {
             cfg.max_tokens = mt;
         }
@@ -960,7 +1020,7 @@ impl HabitRunner for LiveHabitRunner {
         let volatile = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),
-            format_trust(Trust::Friend)
+            format_trust(trust)
         );
         let mut prompt_input = ouro_mind::PromptInput::new(
             &self.bundle,

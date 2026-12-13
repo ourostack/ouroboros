@@ -1,0 +1,410 @@
+//! Records a proactive send in the conversation it went to.
+//!
+//! `send_message` and the Control API's `POST /v1/senses/{id}/send` deliver through the sense host
+//! outside any turn in the conversation they reach. Unless the send is written into that
+//! conversation's history, the next turn there has no idea the agent said anything, and a reply to
+//! the agent's own message arrives with no context. So a delivered send is appended to the
+//! `{transport}:{conversation_id}` session, the one the sense host runs that conversation's inbound
+//! turns in, as the agent's message `[you sent this via <how>] <text>`.
+//!
+//! Each record is first written to `state/outbound-records/<session>/`, then appended by
+//! [`drain_pending`] under that session's lock, oldest first, so history keeps the order things
+//! were sent and each delivery is appended once. A send reports how it was recorded:
+//!
+//! - `recorded`: appended now.
+//! - `deferred`: a turn holds that conversation, or its history ends in a tool call waiting for
+//!   approval. The turn boundary appends it: when the running turn (or the approval) ends, and
+//!   again before the next turn starts.
+//! - `already_recorded`: a retry of a delivery that already went out under the same idempotency
+//!   key. The sense host did not send it again, and the first delivery was recorded.
+//! - `skipped_current_session`: the send went to the conversation the current turn is in, whose
+//!   history already holds the tool call.
+//! - `failed`: the record could not be written; the delivery itself stands.
+
+use crate::{
+    SessionLocks, lock_for_session, read_session_history, sanitize, session_history_path,
+    write_session_history,
+};
+use ouro_core::{Clock, Message, Role};
+use ouro_sense_host::host::Host;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, TryLockError};
+
+/// How a delivered proactive send was recorded in its conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRecord {
+    Recorded,
+    Deferred,
+    AlreadyRecorded,
+    SkippedCurrentSession,
+    Failed(String),
+}
+
+impl SessionRecord {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Deferred => "deferred",
+            Self::AlreadyRecorded => "already_recorded",
+            Self::SkippedCurrentSession => "skipped_current_session",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// A delivered proactive send and how it was recorded in its conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProactiveSend {
+    pub message_id: String,
+    /// The session the conversation's turns run in, `{transport}:{conversation_id}`.
+    pub session: Option<String>,
+    /// True when the idempotency key had already been used: nothing was sent again.
+    pub replayed: bool,
+    pub record: SessionRecord,
+}
+
+impl ProactiveSend {
+    /// The receipt both senders return.
+    pub fn receipt(&self, sense: &str, conversation_id: &str) -> Value {
+        let mut out = json!({
+            "delivered": true,
+            "sense": sense,
+            "conversation_id": conversation_id,
+            "message_id": self.message_id,
+            "session": self.session,
+            "session_record": self.record.status(),
+        });
+        if self.replayed {
+            out["replayed"] = json!(true);
+        }
+        if let SessionRecord::Failed(error) = &self.record {
+            out["session_record_error"] = json!(error);
+        }
+        out
+    }
+}
+
+/// One delivered send waiting to be appended to its conversation's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingRecord {
+    session: String,
+    delivery_id: String,
+    via: String,
+    text: String,
+    sent_at_ms: u64,
+}
+
+/// The agent's message a recorded send leaves in its conversation.
+pub fn recorded_text(via: &str, text: &str) -> String {
+    format!("[you sent this via {via}] {text}")
+}
+
+/// Sends proactive messages and records each in the conversation it went to.
+#[derive(Clone)]
+pub struct OutboundRecorder {
+    bundle_root: PathBuf,
+    session_locks: SessionLocks,
+    clock: Arc<dyn Clock>,
+    via: String,
+}
+
+impl OutboundRecorder {
+    /// `session_locks` must be the ones the daemon's turns hold, and `via` names how the sends
+    /// go out in the recorded text (`send_message`, `the Control API`).
+    pub fn new(
+        bundle_root: &Path,
+        session_locks: SessionLocks,
+        clock: Arc<dyn Clock>,
+        via: &str,
+    ) -> Self {
+        Self {
+            bundle_root: bundle_root.to_path_buf(),
+            session_locks,
+            clock,
+            via: via.to_string(),
+        }
+    }
+
+    /// Delivers `text` through `host`, then records it in the conversation it went to. Only the
+    /// delivery can fail: recording is best-effort and reported in [`ProactiveSend::record`].
+    /// `current_session` is the session of the turn sending it, if any.
+    pub fn send(
+        &self,
+        host: &Host,
+        sense: &str,
+        conversation_id: &str,
+        text: &str,
+        idempotency_key: &str,
+        current_session: Option<&str>,
+    ) -> Result<ProactiveSend, String> {
+        // A key already in the journal is a retry: the sense host answers with the first
+        // delivery's receipt instead of sending again, and that delivery was recorded.
+        let replayed = matches!(host.store().get_side_effect(idempotency_key), Ok(Some(_)));
+        let message_id = host.send_proactive(sense, conversation_id, text, idempotency_key)?;
+        let session = delivered_session(host, idempotency_key);
+        let record = match session.as_deref() {
+            None => SessionRecord::Failed(format!(
+                "the sense host journaled no payload for `{idempotency_key}`"
+            )),
+            Some(target) if current_session == Some(target) => SessionRecord::SkippedCurrentSession,
+            Some(_) if replayed => SessionRecord::AlreadyRecorded,
+            Some(target) => self.record(target, idempotency_key, text),
+        };
+        Ok(ProactiveSend {
+            message_id,
+            session,
+            replayed,
+            record,
+        })
+    }
+
+    fn record(&self, session: &str, delivery_id: &str, text: &str) -> SessionRecord {
+        let pending = PendingRecord {
+            session: session.to_string(),
+            delivery_id: delivery_id.to_string(),
+            via: self.via.clone(),
+            text: text.to_string(),
+            sent_at_ms: self.clock.now_ms(),
+        };
+        if let Err(error) = write_pending(&self.bundle_root, &pending) {
+            return SessionRecord::Failed(error);
+        }
+        let lock = lock_for_session(&self.session_locks, session);
+        // Never wait for the lock: the turn holding it may be the one sending (a sub-agent's
+        // parent), or may be sending here in turn. It appends the record when it ends.
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return SessionRecord::Deferred,
+        };
+        match drain_pending(&self.bundle_root, session) {
+            Ok(appended) if appended.iter().any(|id| id == delivery_id) => SessionRecord::Recorded,
+            Ok(_) => SessionRecord::Deferred,
+            Err(error) => SessionRecord::Failed(error),
+        }
+    }
+}
+
+/// The session the sense host runs the delivered conversation's turns in, read from the payload
+/// it journaled for `key`, so it always names the transport the host really sent on.
+fn delivered_session(host: &Host, key: &str) -> Option<String> {
+    let payload = host.store().side_effect_payload(key).ok().flatten()?;
+    let transport = payload.get("transport")?.as_str()?;
+    let conversation_id = payload.get("conversation_id")?.as_str()?;
+    Some(format!("{transport}:{conversation_id}"))
+}
+
+fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
+    bundle_root
+        .join("state")
+        .join("outbound-records")
+        .join(sanitize(session))
+}
+
+fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), String> {
+    let digest = Sha256::digest(pending.delivery_id.as_bytes());
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = pending_dir(bundle_root, &pending.session);
+    let path = dir.join(format!("{name}.json"));
+    let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let text = serde_json::to_string(pending).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(fail)?;
+    std::fs::rename(&tmp, &path).map_err(fail)
+}
+
+/// Appends every record waiting for `session` to its history, oldest first, and returns their
+/// delivery ids. The caller must hold the session's lock. While the history ends in a tool call
+/// still waiting for its result (an approval), the records keep waiting, because resuming that
+/// call needs it to stay last. A record file that can't be read is set aside as `.unreadable`.
+pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<String>, String> {
+    let dir = pending_dir(bundle_root, session);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    let mut pending: Vec<(PathBuf, PendingRecord)> = Vec::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let parsed = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PendingRecord>(&bytes).ok());
+        match parsed {
+            Some(record) if record.session == session => pending.push((path, record)),
+            // Another session whose name sanitizes to this folder drains its own records.
+            Some(_) => {}
+            None => {
+                let _ = std::fs::rename(&path, path.with_extension("unreadable"));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let history_path = session_history_path(bundle_root, session);
+    let mut history = read_session_history(&history_path).map_err(|e| {
+        format!(
+            "session history at `{}` is unreadable: {e}",
+            history_path.display()
+        )
+    })?;
+    if history
+        .last()
+        .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
+    {
+        return Ok(Vec::new());
+    }
+    pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
+    for (_, record) in &pending {
+        history.push(Message::assistant_text(recorded_text(
+            &record.via,
+            &record.text,
+        )));
+    }
+    write_session_history(&history_path, &history)
+        .map_err(|e| format!("cannot write {}: {e}", history_path.display()))?;
+    for (path, _) in &pending {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(pending
+        .into_iter()
+        .map(|(_, record)| record.delivery_id)
+        .collect())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    fn record(session: &str, id: &str, text: &str, sent_at_ms: u64) -> PendingRecord {
+        PendingRecord {
+            session: session.into(),
+            delivery_id: id.into(),
+            via: "send_message".into(),
+            text: text.into(),
+            sent_at_ms,
+        }
+    }
+
+    fn history_texts(root: &Path, session: &str) -> Vec<String> {
+        read_session_history(&session_history_path(root, session))
+            .unwrap()
+            .iter()
+            .map(Message::text)
+            .collect()
+    }
+
+    #[test]
+    fn drain_appends_oldest_first_once_and_sets_aside_unreadable_or_foreign_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let session = "imessage:chat-1";
+        write_pending(root, &record(session, "late", "second", 20)).unwrap();
+        write_pending(root, &record(session, "early", "first", 10)).unwrap();
+        let folder = pending_dir(root, session);
+        std::fs::write(folder.join("broken.json"), "{not json").unwrap();
+        let foreign = record("imessage:chat-2", "other", "not here", 5);
+        std::fs::write(
+            folder.join("foreign.json"),
+            serde_json::to_string(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        let drained = drain_pending(root, session).unwrap();
+        assert_eq!(drained, vec!["early".to_string(), "late".to_string()]);
+        assert_eq!(
+            history_texts(root, session),
+            vec![
+                "[you sent this via send_message] first",
+                "[you sent this via send_message] second"
+            ]
+        );
+        assert!(folder.join("broken.unreadable").exists());
+        assert!(folder.join("foreign.json").exists());
+        assert!(drain_pending(root, session).unwrap().is_empty());
+        assert_eq!(history_texts(root, session).len(), 2);
+    }
+
+    #[test]
+    fn drain_waits_behind_a_tool_call_awaiting_approval_and_never_clobbers_bad_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let session = "teams:conv-1";
+        let path = session_history_path(root, session);
+        let awaiting = vec![
+            Message::user_text("please deploy"),
+            Message::assistant(vec![ouro_core::ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "shell".into(),
+                input: json!({"command": "deploy"}),
+            }]),
+        ];
+        write_session_history(&path, &awaiting).unwrap();
+        write_pending(root, &record(session, "d1", "heads up", 1)).unwrap();
+        assert!(drain_pending(root, session).unwrap().is_empty());
+        assert_eq!(read_session_history(&path).unwrap(), awaiting);
+
+        std::fs::write(&path, "[not history").unwrap();
+        let err = drain_pending(root, session).unwrap_err();
+        assert!(err.contains("history"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[not history");
+        assert_eq!(
+            std::fs::read_dir(pending_dir(root, session))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn record_recovers_a_poisoned_session_lock_and_defers_behind_a_held_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(7));
+        let recorder = OutboundRecorder::new(dir.path(), Arc::clone(&locks), clock, "send_message");
+
+        let poisoned = lock_for_session(&locks, "teams:poisoned");
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the session lock");
+        })
+        .join();
+        assert_eq!(
+            recorder.record("teams:poisoned", "p1", "still recorded"),
+            SessionRecord::Recorded
+        );
+
+        let held = lock_for_session(&locks, "teams:busy");
+        let guard = held.lock().unwrap();
+        assert_eq!(
+            recorder.record("teams:busy", "b1", "waits"),
+            SessionRecord::Deferred
+        );
+        drop(guard);
+        assert_eq!(drain_pending(dir.path(), "teams:busy").unwrap(), vec!["b1"]);
+    }
+
+    #[test]
+    fn record_reports_failure_when_its_folder_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state"), "a file, not a folder").unwrap();
+        let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(7));
+        let recorder = OutboundRecorder::new(dir.path(), locks, clock, "send_message");
+        let SessionRecord::Failed(error) = recorder.record("teams:x", "f1", "lost") else {
+            panic!("expected a failed record");
+        };
+        assert!(error.contains("cannot write"), "{error}");
+        assert_eq!(SessionRecord::Failed(error).status(), "failed");
+    }
+}

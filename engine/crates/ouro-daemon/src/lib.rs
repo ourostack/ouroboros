@@ -11,6 +11,7 @@ pub mod imessage_health;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod outbound_record;
 pub mod providers;
 pub mod schedule_tools;
 pub mod scheduler;
@@ -20,6 +21,7 @@ pub mod tools;
 
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
+use crate::outbound_record::OutboundRecorder;
 use crate::providers::LaneExecutor;
 use crate::schedule_tools::HabitRunnerSlot;
 use crate::scheduler::LiveHabitRunner;
@@ -86,7 +88,7 @@ pub use schedule_tools::{
 };
 pub use scheduler::{
     BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
-    read_local_machine_id, run_habit_now_on_daemon, scheduler_lane,
+    read_local_machine_id, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 pub use sense_bridge::{
     DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
@@ -257,7 +259,7 @@ pub struct Daemon {
     /// Live `ouro-sense-host::Host` attached when the daemon serves out-of-process sense plugins.
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
-    session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    session_locks: SessionLocks,
     /// Live model executor attached for manual `run_habit_now` invocations inside turns.
     habit_model: Arc<Mutex<Option<Arc<dyn ModelExecutor>>>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
@@ -290,6 +292,51 @@ pub(crate) fn sanitize(session: &str) -> String {
     let hash = Sha256::digest(session.as_bytes());
     let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{suffix}")
+}
+
+/// Per-session turn locks, shared by every path that reads or writes a session's history.
+pub type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+/// The lock that serializes everything touching `session`'s history.
+pub(crate) fn lock_for_session(locks: &SessionLocks, session: &str) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        map.entry(session.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Where `session`'s history lives in the bundle at `bundle_root`.
+pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf {
+    bundle_root
+        .join("state")
+        .join("sessions")
+        .join(format!("{}.history.json", sanitize(session)))
+}
+
+/// Reads a session's history; a missing file is an empty history. The error names what went
+/// wrong, not the path, which the caller adds.
+pub(crate) fn read_session_history(path: &Path) -> std::result::Result<Vec<Message>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Replaces a session's history in one step (a temporary file renamed over it). The error names
+/// what went wrong, not the path, which the caller adds.
+pub(crate) fn write_session_history(
+    path: &Path,
+    history: &[Message],
+) -> std::result::Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(history).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 pub(crate) fn format_trust(trust: Trust) -> &'static str {
@@ -629,6 +676,7 @@ impl Daemon {
                 skills: Arc::new(self.extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 runtime_info: self.runtime_introspection(),
+                session_locks: Arc::clone(&self.session_locks),
                 shell_config: self.bundle.agent.shell.clone(),
                 extra: self.extra_tools.clone(),
             },
@@ -1740,14 +1788,36 @@ impl Daemon {
     }
 
     pub fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .session_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            map.entry(session.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        lock_for_session(&self.session_locks, session)
+    }
+
+    /// Sends proactive messages that are recorded in the conversations they go to, naming how
+    /// they went out with `via` (see [`outbound_record`]).
+    pub fn outbound_recorder(&self, via: &str) -> OutboundRecorder {
+        OutboundRecorder::new(
+            self.bundle.root(),
+            Arc::clone(&self.session_locks),
+            Arc::clone(&self.clock),
+            via,
         )
+    }
+
+    /// Appends proactive sends that waited for `session` while a turn held it. The caller holds
+    /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
+    /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
+    fn drain_outbound_records(&self, session: &str) {
+        if let Err(error) = outbound_record::drain_pending(self.bundle.root(), session) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "outbound_record_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error.as_str()),
+            );
+        }
     }
 
     /// Returns `true` when an active turn currently holds the per-session lock for `session`.
@@ -1757,41 +1827,18 @@ impl Daemon {
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
-        self.bundle
-            .root()
-            .join("state")
-            .join("sessions")
-            .join(format!("{}.history.json", sanitize(session)))
+        session_history_path(self.bundle.root(), session)
     }
 
     fn load_history(&self, session: &str) -> Result<Vec<Message>> {
         let path = self.history_path(session);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| DaemonError::History {
-                path,
-                detail: e.to_string(),
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(DaemonError::History {
-                path,
-                detail: e.to_string(),
-            }),
-        }
+        read_session_history(&path).map_err(|detail| DaemonError::History { path, detail })
     }
 
     fn save_history(&self, session: &str, history: &[Message]) -> Result<()> {
         let path = self.history_path(session);
-        let fail = |detail: String| DaemonError::History {
-            path: path.clone(),
-            detail,
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| fail(e.to_string()))?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string(history).map_err(|e| fail(e.to_string()))?;
-        std::fs::write(&tmp, text).map_err(|e| fail(e.to_string()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| fail(e.to_string()))
+        write_session_history(&path, history)
+            .map_err(|detail| DaemonError::History { path, detail })
     }
 
     fn hooks(&self) -> Result<Hooks> {
@@ -2259,6 +2306,7 @@ impl Daemon {
         cancel: CancelToken,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        self.drain_outbound_records(&req.session);
         let mut history = self.load_history(&req.session)?;
         let hooks = Arc::new(self.hooks()?);
         let cfg_preview = self.turn_config(req, model_name, &history, shared.base_tools.as_ref());
@@ -2314,6 +2362,7 @@ impl Daemon {
             None => run_turn(&deps, &cfg, &mut history, user_message)?,
         };
         self.save_history(&req.session, &history)?;
+        self.drain_outbound_records(&req.session);
         Ok(self.render(key, outcome, compaction.triggered))
     }
 
@@ -2505,6 +2554,7 @@ impl Daemon {
         );
         let outcome = resume_turn(&deps, &cfg, &mut history, answer)?;
         self.save_history(&req.session, &history)?;
+        self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
         Ok(self.render("resume", outcome, false))
     }

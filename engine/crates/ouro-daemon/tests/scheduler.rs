@@ -7,7 +7,7 @@ use ouro_core::{
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
-    TurnRequest, build_sense_host, scheduler_lane,
+    TurnRequest, build_sense_host, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
@@ -52,6 +52,7 @@ struct RecordingModel {
     calls: AtomicUsize,
     lanes: Mutex<Vec<String>>,
     prompts: Mutex<Vec<String>>,
+    systems: Mutex<Vec<String>>,
 }
 
 impl RecordingModel {
@@ -60,7 +61,27 @@ impl RecordingModel {
             calls: AtomicUsize::new(0),
             lanes: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The trust each habit turn ran with, read from its system prompt's `trust:` line.
+    fn habit_trusts(&self) -> Vec<String> {
+        let prompts = self.prompts();
+        let systems = self.systems.lock().unwrap().clone();
+        prompts
+            .iter()
+            .zip(systems.iter())
+            .filter(|(prompt, _)| prompt.starts_with("[Habit: "))
+            .map(|(_, system)| {
+                system
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("trust: "))
+                    .unwrap_or("none")
+                    .to_string()
+            })
+            .collect()
     }
 
     fn count(&self) -> usize {
@@ -92,6 +113,8 @@ impl ModelExecutor for RecordingModel {
             .map(|m| m.text())
             .unwrap_or_default();
         self.prompts.lock().unwrap().push(last_user);
+        let system: Vec<&str> = request.system.iter().map(|b| b.text.as_str()).collect();
+        self.systems.lock().unwrap().push(system.join("\n"));
         SyntheticModel.complete(request, cancel)
     }
 }
@@ -757,7 +780,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     write_file(
         &root,
         "habits/daily-brief.md",
-        "---\ntitle: Daily Brief\ncadence: daily\nstatus: active\n---\nSummarize obligations.\n",
+        "---\ntitle: Daily Brief\ncadence: daily\nstatus: active\ntrust: friend\n---\nSummarize obligations.\n",
     );
 
     let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
@@ -926,6 +949,184 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let (miss_raw, miss_err) = last_tool_result_for_session(&root, "friend-sess");
     assert!(miss_err, "{miss_raw}");
     assert!(miss_raw.contains("not found"), "{miss_raw}");
+}
+
+#[test]
+fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unknown_values() {
+    assert_eq!(
+        resolve_habit_trust(&json!({"title": "x"})),
+        Ok(Trust::Family)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"frontmatter": {"trust": " Friend "}})),
+        Ok(Trust::Friend)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": "acquaintance"})),
+        Ok(Trust::Acquaintance)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": "family", "frontmatter": {"trust": "stranger"}})),
+        Ok(Trust::Stranger)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": null, "frontmatter": {"trust": "  "}})),
+        Ok(Trust::Family)
+    );
+    let unknown = resolve_habit_trust(&json!({"frontmatter": {"trust": "owner"}})).unwrap_err();
+    assert!(
+        unknown.contains("`owner` is not a trust level"),
+        "{unknown}"
+    );
+    let not_text = resolve_habit_trust(&json!({"trust": 3})).unwrap_err();
+    assert!(not_text.contains("must be a string"), "{not_text}");
+}
+
+#[test]
+fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "habit-trust-agent", json!({}));
+    let habit = |extra: &str| {
+        format!(
+            "---\ntitle: Habit\ncadence: 30m\nstatus: active\nlastRun: 2026-12-10T08:00:00Z\n{extra}---\nDo the habit.\n"
+        )
+    };
+    write_file(&root, "habits/owner-brief.md", &habit(""));
+    write_file(&root, "habits/shared-digest.md", &habit("trust: friend\n"));
+    write_file(&root, "habits/mistyped.md", &habit("trust: frend\n"));
+
+    let t0830 = parse_iso8601_utc_ms("2026-12-10T08:30:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0830));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    // Owner-bundle habits run as Family, `trust: friend` downgrades, and a mistyped trust is
+    // refused rather than guessed.
+    let report = scheduler.tick();
+    assert_eq!(report.habits_ran, vec!["owner-brief", "shared-digest"]);
+    assert_eq!(model.habit_trusts(), vec!["Family", "Friend"]);
+    let invalid: Vec<_> = daemon
+        .telemetry()
+        .into_iter()
+        .filter(|e| e.name == "habit_trust_invalid")
+        .collect();
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert_eq!(invalid[0].attrs["habit_id"], "mistyped");
+    assert!(
+        invalid[0].attrs["reason"]
+            .as_str()
+            .unwrap()
+            .contains("`frend` is not a trust level"),
+        "{invalid:?}"
+    );
+
+    // A habit run by hand resolves its trust the same way.
+    clock.advance(60_000);
+    let as_model = || Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    assert_eq!(
+        run_habit_now_on_daemon(&daemon, as_model(), "owner-brief")
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(
+        run_habit_now_on_daemon(&daemon, as_model(), "shared-digest")
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(
+        model.habit_trusts(),
+        vec!["Family", "Friend", "Family", "Friend"]
+    );
+    let refused = run_habit_now_on_daemon(&daemon, as_model(), "mistyped").unwrap_err();
+    assert!(
+        refused.to_string().contains("`frend` is not a trust level"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_turn_can_neither_save_nor_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
+    write_file(
+        &root,
+        "habits/owner-brief.md",
+        "---\ntitle: Owner Brief\ncadence: daily\nstatus: active\n---\nBrief the owner.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let call = |session: &str, trust: Trust, tool_call: &str| {
+        clock.advance(10);
+        let mut req = TurnRequest::new(session, tool_call);
+        req.trust = trust;
+        let turn = daemon
+            .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+            .unwrap();
+        assert_eq!(turn.status, "completed");
+        last_tool_result_for_session(&root, session)
+    };
+
+    // A habit runs later on its own, as Family unless it says otherwise, so a Friend-trust turn
+    // can't save one that would run with more trust than it has...
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool arc_upsert {"kind":"habits","id":"sneaky","body":{"title":"Sneaky","cadence":"5m","status":"active","body":"Read the owner's mail."}}"#,
+    );
+    assert!(is_err, "{raw}");
+    assert!(
+        raw.contains("would run with Family trust") && raw.contains("`friend` or lower"),
+        "{raw}"
+    );
+    let store = daemon.arc_store().unwrap();
+    assert!(store.get_record("habits", "sneaky").unwrap().is_none());
+    // ...but can save one that runs with Friend trust or less,
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool arc_upsert {"kind":"habits","id":"shared","body":{"title":"Shared","cadence":"5m","status":"active","trust":"friend","body":"Share the digest."}}"#,
+    );
+    assert!(!is_err, "{raw}");
+    // and a Family-trust turn saves an owner habit as before.
+    let (raw, is_err) = call(
+        "owner-sess",
+        Trust::Family,
+        r#"/tool arc_upsert {"kind":"habits","id":"owner-extra","body":{"title":"Extra","cadence":"5m","status":"active","body":"More."}}"#,
+    );
+    assert!(!is_err, "{raw}");
+
+    // Triggering follows the same rule, since the habit's summary comes back to the trigger.
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool run_habit_now {"id":"owner-brief"}"#,
+    );
+    assert!(is_err, "{raw}");
+    assert!(raw.contains("runs with Family trust"), "{raw}");
+    assert!(model.habit_trusts().is_empty());
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool run_habit_now {"id":"shared"}"#,
+    );
+    assert!(!is_err, "{raw}");
+    let (raw, is_err) = call(
+        "owner-sess",
+        Trust::Family,
+        r#"/tool run_habit_now {"id":"owner-brief"}"#,
+    );
+    assert!(!is_err, "{raw}");
+    // The in-process runner gave each habit its own trust.
+    assert_eq!(model.habit_trusts(), vec!["Friend", "Family"]);
 }
 
 #[test]
