@@ -606,8 +606,19 @@ class Rule:
     reply: Reply
 
 
+# The line the sense host puts before an inline reply's own words (`reply_marker` in
+# ouro-sense-host's host.rs): `[replying to <who>: "<quoted text>"]` or `[replying to message <id>]`.
+REPLY_MARKER = re.compile(r'\[replying to (?:message [^\]\n]*|[^\n]*?: ".*?")\]\n', re.DOTALL)
+
+
+def own_words(text: str) -> str:
+    """A user message without the reply marker, so a rule never matches the message it quotes."""
+    marker = REPLY_MARKER.match(text)
+    return text[marker.end():] if marker else text
+
+
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
-    return lambda r: r.final_role() == "user" and fragment in r.final_text()
+    return lambda r: r.final_role() == "user" and fragment in own_words(r.final_text())
 
 
 def when_tool_returns(fragment: str) -> Callable[[ModelRequest], bool]:

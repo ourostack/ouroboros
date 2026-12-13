@@ -1,0 +1,1 @@
+- The v2 lived-in release gate passes again for inline iMessage replies. Its stand-in model was matching an inline reply by the message it quotes, so it gave the wrong answer and the gate failed. It now matches only the reply's own words. Ouro's behavior hasn't changed.

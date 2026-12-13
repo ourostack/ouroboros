@@ -357,6 +357,20 @@ class ModelRequestTests(unittest.TestCase):
         self.assertTrue(li.when_tool_returned()(r))
         empty = self.request([])
         self.assertEqual((empty.final_role(), empty.final_text(), empty.prior_texts()), ("", "", []))
+
+    def test_an_inline_reply_matches_its_own_words_not_the_message_it_quotes(self) -> None:
+        quoted = self.request([{"role": "user", "content":
+                                '[replying to their own message: "Did the plumber confirm?"]\nAsk about ten.'}])
+        self.assertFalse(li.when_user_says("Did the plumber confirm?")(quoted))
+        self.assertTrue(li.when_user_says("Ask about ten.")(quoted))
+        multiline = self.request([{"role": "user", "content": '[replying to you: "line one\nline two"]\nyes'}])
+        self.assertFalse(li.when_user_says("line two")(multiline))
+        self.assertTrue(li.when_user_says("yes")(multiline))
+        by_id = self.request([{"role": "user", "content": "[replying to message guid-1]\nstill that one"}])
+        self.assertTrue(li.when_user_says("still that one")(by_id))
+        self.assertFalse(li.when_user_says("guid-1")(by_id))
+        habit = self.request([{"role": "user", "content": "[Habit: check-in]\nrun it"}])
+        self.assertTrue(li.when_user_says("[Habit:")(habit))
         self.assertEqual(li.message_text({"content": None}), "")
 
 
