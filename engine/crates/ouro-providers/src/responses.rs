@@ -282,13 +282,23 @@ impl ResponsesDecoder {
     fn terminal(&mut self, response: &Value, stop: StopReason) -> Vec<ModelEvent> {
         self.done = true;
         let u = &response["usage"];
-        let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+        // Responses names them `input_tokens*`; a gateway that relays the chat names
+        // (`prompt_tokens*`) still gets its cached tokens counted rather than dropped.
+        let get = |names: [&str; 2]| {
+            names
+                .iter()
+                .find_map(|p| u.pointer(p).and_then(Value::as_u64))
+                .unwrap_or(0)
+        };
         let mut out = Vec::new();
         if u.is_object() {
             out.push(ModelEvent::Usage(usage_with_cache(
-                get("/input_tokens"),
-                get("/output_tokens"),
-                get("/input_tokens_details/cached_tokens"),
+                get(["/input_tokens", "/prompt_tokens"]),
+                get(["/output_tokens", "/completion_tokens"]),
+                get([
+                    "/input_tokens_details/cached_tokens",
+                    "/prompt_tokens_details/cached_tokens",
+                ]),
             )));
         }
         out.push(ModelEvent::Stop(stop));

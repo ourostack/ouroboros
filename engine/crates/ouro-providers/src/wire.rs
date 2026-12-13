@@ -27,7 +27,13 @@ const QUOTA_HINTS: [&str; 9] = [
     "billing",
 ];
 
-const CONTEXT_HINTS: [&str; 8] = [
+/// Phrasings providers use when the request is larger than the model's context window:
+/// OpenAI and compatible servers (`context_length_exceeded`, "maximum context length"),
+/// Anthropic ("prompt is too long", "exceed context limit"), the Copilot API
+/// (`model_max_prompt_tokens_exceeded`, "prompt token count of N exceeds the limit of M"),
+/// Gemini ("input token count ... exceeds the maximum number of tokens"), xAI ("maximum prompt
+/// length") and llama.cpp ("exceeds the available context size").
+const CONTEXT_HINTS: [&str; 15] = [
     "context_length_exceeded",
     "maximum context length",
     "prompt is too long",
@@ -36,7 +42,32 @@ const CONTEXT_HINTS: [&str; 8] = [
     "input is too long",
     "exceeds the context",
     "context length",
+    "context limit",
+    "model_max_prompt_tokens_exceeded",
+    "prompt token count",
+    "exceeds the maximum number of tokens",
+    "maximum prompt length",
+    "exceeds the available context size",
+    "request_too_large",
 ];
+
+/// Statuses a provider uses for a request that is too large: a bad request, an entity too large
+/// or an unprocessable entity. A rate limit (429) or a refused credential (401, 403) is never an
+/// overflow, whatever its message says about tokens.
+fn overflow_status(status: u16) -> bool {
+    matches!(status, 400 | 413 | 422)
+}
+
+fn has_context_hint(lower: &str) -> bool {
+    CONTEXT_HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// Whether `err` says the request did not fit the model's context window. Such a request needs
+/// compaction, not a retry or another provider: overflow is never an outage, so failover and
+/// account pools pass it straight back to the caller.
+pub fn is_context_overflow(err: &ModelError) -> bool {
+    matches!(err, ModelError::ContextOverflow(_))
+}
 
 /// `Retry-After` (seconds) or `Retry-After-Ms`, as milliseconds.
 pub fn retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
@@ -87,10 +118,7 @@ pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> 
     if status < 500 && (status == 402 || QUOTA_HINTS.iter().any(|h| lower.contains(h))) {
         return quota(&message);
     }
-    if status < 500
-        && status != 401
-        && (status == 413 || CONTEXT_HINTS.iter().any(|h| lower.contains(h)))
-    {
+    if overflow_status(status) && (status == 413 || has_context_hint(&lower)) {
         return ModelError::ContextOverflow(message);
     }
     match status {
@@ -137,6 +165,8 @@ pub fn map_stream_error(kind: &str, message: &str) -> ModelError {
         "authentication_error" | "permission_error" | "invalid_api_key" => {
             ModelError::Invalid(format!("{kind}: {message}"))
         }
+        // The code alone can say it (`context_length_exceeded` with a bare message).
+        _ if has_context_hint(&k) => ModelError::ContextOverflow(format!("{kind}: {message}")),
         _ => {
             let mapped = map_http_error(400, &[], message);
             match mapped {
