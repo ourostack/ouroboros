@@ -13,11 +13,14 @@
 //   the census can prove it: its name holds no literal and reads only that function's parameters, the function holds
 //   that one schema, and no call passes it a literal. That proof is about the function's body alone; a call that
 //   passes the passthrough a value (`harnessTools.map(passthrough)`), not just one it invokes directly, can still make
-//   it build names for tools that are not the connected server's. A passthrough spec can add a declared source, as
-//   `<file>#<function>#<source>`: the name of the parameter, or the callee, the value every legitimate call must trace
-//   back to (through locals and loop sources) with nothing else read along the way. With a source declared, a direct
-//   call or a `.map`/`.flatMap` passing the passthrough as a value is a gap at the call when its argument, or the
-//   list it maps, doesn't trace to exactly that source; without one, only a direct call is checked, as before. A flat
+//   it build names for tools that are not the connected server's. A passthrough spec can add declared sources, each
+//   after a `#` (`<file>#<function>#<source>#<source>`): the names of parameters, or callees, that every legitimate
+//   call must trace back to, with nothing else read along the way. Tracing follows locals, for-of loops, a callback's
+//   element (`list.map((tool) => ...)` reads `list`), an index (`tools[0]` reads `tools`) and every value of an object
+//   literal, and a property read from a source (`entry.server` within `entry`) traces to it. With sources declared, a
+//   direct call is a gap when any argument doesn't trace to one of them, and a `.map`/`.flatMap` passing the
+//   passthrough as a value is a gap when the list it maps doesn't; without them, only a direct call is checked, as
+//   before. Declaring, dropping or narrowing sources tightens the passthrough, so the base-branch check keeps it. A flat
 //   schema in a configured `reshape` function is excluded as `re-encoding` (a counted tool sent in another wire shape)
 //   by the same proof over the function's own names. A schema there that fails the proof is unwalked, and a
 //   configured function with none is a census error.
@@ -157,35 +160,171 @@ function declarationOf(id: ts.Identifier): ts.ParameterDeclaration | ts.Variable
   return null;
 }
 
-/** A dotted chain of plain property reads (`req.body.tools`), or null once anything but an identifier is read. */
-function dottedPath(expr: ts.Expression): string | null {
-  if (ts.isIdentifier(expr)) return expr.text;
-  if (!ts.isPropertyAccessExpression(expr)) return null;
-  const base = dottedPath(unwrap(expr.expression));
-  return base ? `${base}.${expr.name.text}` : null;
+/** The collection methods whose callback's first parameter is one element of the list they are called on. */
+const ELEMENT_CALLBACKS = new Set(["map", "flatMap", "filter", "forEach", "some", "every", "find", "findLast"]);
+
+/** The list a callback parameter is one element of (`list` in `list.map((tool) => ...)`), or null for any other parameter. */
+function elementListOf(param: ts.ParameterDeclaration): ts.Expression | null {
+  const fn = param.parent;
+  if (!isFn(fn) || fn.parameters[0] !== param) return null;
+  const call = fn.parent;
+  if (!call || !ts.isCallExpression(call) || call.arguments[0] !== fn) return null;
+  const callee = unwrap(call.expression);
+  return ts.isPropertyAccessExpression(callee) && ELEMENT_CALLBACKS.has(callee.name.text) ? callee.expression : null;
 }
 
+/** The list methods whose result holds only elements of the list they are called on. */
+const SUBSET_METHODS = new Set(["filter", "slice", "sort", "toSorted", "reverse", "toReversed"]);
+
+/** The expression a callback returns: an arrow's expression body, or a block's one `return`; null for anything else. */
+function returnOf(fn: ts.Expression): ts.Expression | null {
+  if (!isFn(fn)) return null;
+  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) return fn.body;
+  const body = fn.body;
+  if (!body || !ts.isBlock(body) || body.statements.length !== 1) return null;
+  const only = body.statements[0]!;
+  return ts.isReturnStatement(only) && only.expression ? only.expression : null;
+}
+
+const extend = (roots: string[] | null, path: readonly string[]): string[] | null => (roots && path.length > 0 ? roots.map((r) => [r, ...path].join(".")) : roots);
+
 /**
- * The one name a (possibly locally chained) expression is built from: a parameter's name; a call's callee, by its
- * name or dotted path (`listTools()`, `client.listTools()`); a dotted property chain (`req.body.tools`); or an
- * identifier's own name when it reads nothing the functions around it declare (an import, a module-scope `const`).
- * Null for a literal, or an expression built from more than this one traceable root.
+ * The names an expression's value at `path` (the properties read from it, `["name"]`; none for the whole value) is
+ * built from, each a dotted path (`req.body.tools`): a parameter's name; a call's callee, by its name or dotted path
+ * (`listTools()`, `client.listTools()`); or an identifier's own name when it reads nothing the functions around it
+ * declare (an import, a module-scope `const`), each with the properties read after it. A local, a for-of variable and a
+ * callback's element (`list.map((tool) => ...)`) are followed to what they were read from, so `entry.tools` inside
+ * `view.entries.map((entry) => ...)` is `view.entries.tools`. An object literal is the value of the property the path
+ * reads (none when it lacks it), or every value for the whole; a list's element is what a `.map` callback returns, an
+ * element of the list a `.filter` or `.slice` was called on, or each element of an array literal. Null for a literal
+ * at the path, or anything else.
  */
-function sourceRootOf(expr: ts.Expression, seen = new Set<ts.Node>()): string | null {
+function sourceRootsOf(expr: ts.Expression, seen = new Set<ts.Node>(), path: readonly string[] = []): string[] | null {
   const e = unwrap(expr);
-  if (holdsLiteral(e)) return null;
-  if (ts.isCallExpression(e)) return dottedPath(unwrap(e.expression));
-  const dotted = ts.isPropertyAccessExpression(e) ? dottedPath(e) : null;
-  if (dotted) return dotted;
-  if (!ts.isIdentifier(e)) return null;
-  const decl = declarationOf(e);
-  if (!decl) return e.text;
-  if (ts.isParameter(decl)) return ts.isIdentifier(decl.name) ? decl.name.text : null;
+  if (ts.isObjectLiteralExpression(e)) return objectRootsOf(e, seen, path);
+  if (ts.isCallExpression(e)) {
+    const callee = unwrap(e.expression);
+    // A `.filter` or `.slice` holds only the list's own elements, whatever literal its predicate compares with.
+    if (ts.isPropertyAccessExpression(callee) && SUBSET_METHODS.has(callee.name.text)) return sourceRootsOf(callee.expression, seen, path);
+    return holdsLiteral(e) ? null : extend(chainRootsOf(callee, seen), path);
+  }
+  if (ts.isElementAccessExpression(e)) return holdsLiteral(e.argumentExpression) ? null : elementRootsOf(e.expression, seen, path);
+  return ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) ? chainRootsOf(e, seen, path) : null;
+}
+
+/** `sourceRootsOf` for an object literal: the property the path reads, or every value for the whole. */
+function objectRootsOf(e: ts.ObjectLiteralExpression, seen: Set<ts.Node>, path: readonly string[]): string[] | null {
+  const roots: string[] = [];
+  const add = (r: string[] | null): boolean => (r ? (roots.push(...r), true) : false);
+  if (path.length === 0) {
+    for (const p of e.properties) {
+      const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : ts.isSpreadAssignment(p) ? p.expression : null;
+      if (!value || !add(sourceRootsOf(value, seen))) return null;
+    }
+    return roots;
+  }
+  const [key, ...rest] = path;
+  for (const p of e.properties) {
+    if (ts.isSpreadAssignment(p)) {
+      if (!add(sourceRootsOf(p.expression, seen, path))) return null;
+      continue;
+    }
+    if (!p.name || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) return null;
+    if (p.name.text !== key) continue;
+    if (ts.isPropertyAssignment(p)) return add(sourceRootsOf(p.initializer, seen, rest)) ? roots : null;
+    if (ts.isShorthandPropertyAssignment(p)) return add(sourceRootsOf(p.name, seen, rest)) ? roots : null;
+    return null;
+  }
+  return roots;
+}
+
+/** `sourceRootsOf` for an element of a list, at a path. */
+function elementRootsOf(list: ts.Expression, seen: Set<ts.Node>, path: readonly string[]): string[] | null {
+  const l = unwrap(list);
+  if (ts.isArrayLiteralExpression(l)) {
+    const roots: string[] = [];
+    for (const el of l.elements) {
+      const r = ts.isSpreadElement(el) ? elementRootsOf(el.expression, seen, path) : sourceRootsOf(el, seen, path);
+      if (!r) return null;
+      roots.push(...r);
+    }
+    return roots;
+  }
+  if (ts.isCallExpression(l)) {
+    const callee = unwrap(l.expression);
+    if (ts.isPropertyAccessExpression(callee) && SUBSET_METHODS.has(callee.name.text)) return elementRootsOf(callee.expression, seen, path);
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "map" && l.arguments[0]) {
+      const made = returnOf(unwrap(l.arguments[0]));
+      return made ? sourceRootsOf(made, seen, path) : null;
+    }
+  }
+  if (ts.isIdentifier(l)) {
+    const decl = declarationOf(l);
+    if (decl && ts.isVariableDeclaration(decl) && decl.initializer && !ts.isForOfStatement(decl.parent?.parent) && !seen.has(decl)) {
+      seen.add(decl);
+      return elementRootsOf(decl.initializer, seen, path);
+    }
+  }
+  return extend(sourceRootsOf(l, seen), path);
+}
+
+/** `sourceRootsOf` for an identifier or a chain of property reads on one (or on a call, an index or a parenthesis). */
+function chainRootsOf(expr: ts.Expression, seen: Set<ts.Node>, after: readonly string[] = []): string[] | null {
+  const path: string[] = [];
+  let base = unwrap(expr);
+  while (ts.isPropertyAccessExpression(base)) {
+    path.unshift(base.name.text);
+    base = unwrap(base.expression);
+  }
+  path.push(...after);
+  if (!ts.isIdentifier(base)) return sourceRootsOf(base, seen, path);
+  const decl = declarationOf(base);
+  if (!decl) return extend([base.text], path);
+  if (ts.isParameter(decl)) {
+    const list = elementListOf(decl);
+    if (list) return elementRootsOf(list, seen, path);
+    return ts.isIdentifier(decl.name) ? extend([decl.name.text], path) : null;
+  }
+  // A local function is a callee by its own name, as an imported one is.
+  if (decl.initializer && isFn(unwrap(decl.initializer))) return extend([base.text], path);
   if (seen.has(decl)) return null;
   seen.add(decl);
   const loop = decl.parent?.parent;
-  const source = loop && ts.isForOfStatement(loop) ? loop.expression : decl.initializer;
-  return source ? sourceRootOf(source, seen) : null;
+  if (loop && ts.isForOfStatement(loop)) return elementRootsOf(loop.expression, seen, path);
+  return decl.initializer ? sourceRootsOf(decl.initializer, seen, path) : null;
+}
+
+/** Whether every name the roots were built from is one of the declared sources, or a property read from one. */
+function tracedTo(roots: string[] | null, sources: readonly string[]): boolean {
+  return roots !== null && roots.every((r) => sources.some((s) => r === s || r.startsWith(`${s}.`)));
+}
+
+/**
+ * What a passthrough's name reads from each of its parameters, by position: the property paths it reads (`entry.server`
+ * is `["server"]`, a method called on one stops there), `[[]]` for a parameter it reads whole, and null for one it
+ * doesn't read. Null when a parameter is destructured or a rest parameter, so every argument is checked whole.
+ */
+function nameReads(fn: Fn, name: ts.Expression): (string[][] | null)[] | null {
+  if (fn.parameters.some((p) => !ts.isIdentifier(p.name) || p.dotDotDotToken)) return null;
+  const reads: (string[][] | null)[] = fn.parameters.map(() => null);
+  const visit = (n: ts.Node): void => {
+    if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) {
+      const i = fn.parameters.findIndex((p) => (p.name as ts.Identifier).text === n.text);
+      if (i >= 0) {
+        const path: string[] = [];
+        let at: ts.Node = n;
+        while (ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && !(ts.isCallExpression(at.parent.parent) && at.parent.parent.expression === at.parent)) {
+          path.push(at.parent.name.text);
+          at = at.parent;
+        }
+        reads[i] = [...(reads[i] ?? []), path];
+      }
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(name);
+  return reads;
 }
 
 /** Whether a function can be imported from its file: exported where it's declared, or by an `export { name }`. */
@@ -288,8 +427,8 @@ interface Spec {
   file: string;
   fn: string;
   spec: string;
-  /** passthrough only: the one name (a parameter, or a call's callee) every legitimate call must trace back to. */
-  source?: string;
+  /** passthrough only: the names (a parameter, or a call's callee) every legitimate call must trace back to. */
+  sources?: string[];
 }
 
 function parseSpec(spec: string, option: string, errors: string[]): Spec | null {
@@ -301,7 +440,7 @@ function parseSpec(spec: string, option: string, errors: string[]): Spec | null 
   return { file: spec.slice(0, hash), fn: spec.slice(hash + 1), spec };
 }
 
-/** `<file>#<function>`, as `parseSpec`, with an optional declared source after a second `#` (`<file>#<function>#<source>`). */
+/** `<file>#<function>`, as `parseSpec`, with optional declared sources, each after a `#` (`<file>#<function>#<source>#<source>`). */
 function parsePassthroughSpec(spec: string, errors: string[]): Spec | null {
   const first = spec.indexOf("#");
   if (first <= 0 || first === spec.length - 1) {
@@ -311,12 +450,12 @@ function parsePassthroughSpec(spec: string, errors: string[]): Spec | null {
   const rest = spec.slice(first + 1);
   const second = rest.indexOf("#");
   const fn = second < 0 ? rest : rest.slice(0, second);
-  const source = second < 0 ? undefined : rest.slice(second + 1);
-  if (fn.length === 0 || source === "") {
-    errors.push(`tool-schemas: passthrough ${spec}: give it as <file>#<function>, optionally with a declared source as <file>#<function>#<source>.`);
+  const sources = second < 0 ? undefined : rest.slice(second + 1).split("#");
+  if (fn.length === 0 || sources?.includes("")) {
+    errors.push(`tool-schemas: passthrough ${spec}: give it as <file>#<function>, optionally with declared sources as <file>#<function>#<source>, each after a #.`);
     return null;
   }
-  return { file: spec.slice(0, first), fn, spec, source };
+  return { file: spec.slice(0, first), fn, spec, ...(sources ? { sources } : {}) };
 }
 
 interface Definition {
@@ -384,6 +523,8 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
   const reshape = (opts.reshape ?? []).map((s) => parseSpec(s, "reshape", errors)).filter((s): s is Spec => s !== null);
   // The schemas each passthrough or re-encoding function was proved to build, by spec.
   const proved = new Map<string, string[]>();
+  // What each proved passthrough's name reads from its parameters, by spec: only those are checked at its calls.
+  const passthroughReads = new Map<string, (string[][] | null)[] | null>();
   const files = new Map<string, ts.SourceFile>();
   const parse = (path: string): ts.SourceFile => {
     let sf = files.get(path);
@@ -506,7 +647,10 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
         const reads = readsOf(expr);
         const outside = reads.filter((r) => !params.has(r));
         if (holdsLiteral(expr)) gap(node, expr.getText(sf), `name: in passthrough ${inPassthrough.spec}, but it holds a literal, so it isn't only what a connected server lists`);
-        else if (reads.length > 0 && outside.length === 0) prove(inPassthrough, node);
+        else if (reads.length > 0 && outside.length === 0) {
+          prove(inPassthrough, node);
+          passthroughReads.set(inPassthrough.spec, nameReads(fn, expr));
+        }
         else gap(node, expr.getText(sf), `name: in passthrough ${inPassthrough.spec}, but it reads ${outside.join(", ") || "no parameter"}, so it isn't only what a connected server lists`);
         return;
       }
@@ -586,6 +730,15 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
   // the caller's parameters, or, with a declared source, trace back to exactly that one. With a declared source, a
   // call that passes the passthrough as a value to `.map`/`.flatMap` is checked too, over the list it is mapped on.
   for (const p of passthrough) {
+    const declared = p.sources === undefined ? "" : p.sources.length === 1 ? `the declared source ${p.sources[0]}` : `one of the declared sources ${p.sources.join(", ")}`;
+    // An argument, or each element of a list the passthrough is mapped over, traced along what the name reads from the
+    // parameter it fills: a parameter the name doesn't read is not checked, and a spread argument is checked whole.
+    const argumentTraced = (arg: ts.Expression, index: number, element: boolean): boolean => {
+      const reads = ts.isSpreadElement(arg) ? null : passthroughReads.get(p.spec);
+      const paths = reads ? (index < reads.length ? reads[index] : null) : [[]];
+      const value = ts.isSpreadElement(arg) ? arg.expression : arg;
+      return (paths ?? []).every((path) => tracedTo(element ? elementRootsOf(value, new Set(), path) : sourceRootsOf(value, new Set(), path), p.sources!));
+    };
     const target = resolve(opts.root, p.file);
     const aliases = new Map<string, Set<string>>();
     for (const i of importsOf(target, p.fn)) if (!i.namespace) aliases.set(i.path, new Set([...(aliases.get(i.path) ?? []), i.local]));
@@ -596,27 +749,26 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
       const visit = (n: ts.Node): void => {
         ts.forEachChild(n, visit);
         if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["map", "flatMap"].includes(n.expression.name.text) && n.arguments[0] && isRef(n.arguments[0])) {
-          if (p.source === undefined) return;
-          const root = sourceRootOf(n.expression.expression);
-          if (root !== p.source)
+          if (p.sources === undefined) return;
+          if (!argumentTraced(n.expression.expression, 0, true))
             gapAt(
               relative(opts.root, path),
               lineIn(sf, n),
               n.getText(sf),
-              `name: passthrough ${p.spec} is passed to .map here over what isn't traced to the declared source ${p.source}, so its name may not come from a connected server`,
+              `name: passthrough ${p.spec} is passed to .map here over what isn't traced to ${declared}, so its name may not come from a connected server`,
             );
           return;
         }
         if (!ts.isCallExpression(n) || !isRef(n.expression)) return;
         const why =
-          n.arguments.some(holdsLiteral)
-            ? "a literal"
-            : p.source === undefined
-              ? n.arguments.some((a) => impureRead(a))
+          p.sources !== undefined
+            ? n.arguments.every((a, i) => argumentTraced(a, i, false))
+              ? null
+              : `what isn't traced to ${declared}`
+            : n.arguments.some(holdsLiteral)
+              ? "a literal"
+              : n.arguments.some((a) => impureRead(a))
                 ? "what isn't only the caller's parameters"
-                : null
-              : n.arguments.some((a) => sourceRootOf(a) !== p.source)
-                ? `what isn't traced to the declared source ${p.source}`
                 : null;
         if (why) gapAt(relative(opts.root, path), lineIn(sf, n), n.getText(sf), `name: passthrough ${p.spec} is called here with ${why}, so its name may not come from a connected server`);
       };

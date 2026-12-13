@@ -1,10 +1,10 @@
 {
   "tool": "ouro-census",
   "version": "0.1.0",
-  "checker": "261855bbe2f03c44349575145c0394b63de2e57174cd825d21d3a321d8691062",
+  "checker": "1ceeb854abaeac8415b0c89eb82de85140b6c0a8fd5df02f509075119e7c65fe",
   "files": {
     "base.mts": "b5ef17d10c1540c3e7007ad252e7bd23131efadcad9ba3380f6afc683845b0c0",
-    "baseline.mts": "ad81b6fed50bde188a249ad8e4e32a0307cf2e1c1933331d8e935646e66921cf",
+    "baseline.mts": "2537fdc114d0f12705e08374951bb5b41d50b17399d95bb286339b21fcd64571",
     "cards.mts": "60e786192d06d4d34874ad62904f68dfd23cac02fa3fb2ee06856ef15a1aabd5",
     "census.mts": "033ea267afef0887d865ca268f0067661b617c482def2721c3bc29b41a0caaed",
     "checker.mts": "0abc2e0c5a50a6b1aab3f341f5d60199a6ee335e0c1924d219aceec6eba520fa",
@@ -19,7 +19,7 @@
     "walkers/mcp-schemas.mts": "4ea014694750d9c0e80a85bfcdf2442ce5524904cc9874532720793263f4c991",
     "walkers/registry.mts": "4fec511eecec992e8cd37f7c1772d6085f69b36ec547f8aebfd8e6ce44c79d6c",
     "walkers/source-files.mts": "4f12c2e19b930e44d23391679180f1d060a27552d949c4a7edf920940eb7b0bb",
-    "walkers/tool-schemas.mts": "4ad7b6234ca8893775bd8f8cdee6ebf242ffbbf80833f29c862e0b66b9af0e52",
+    "walkers/tool-schemas.mts": "b8ce498c36ab97812db925325e415bf0d6a7360b05f59fe91824660559d95a2a",
     "walkers/ts-argv.mts": "b427cee6802aa2f5d76afdb1511ab24fc62d6b86bdb264aff5495d74ba36915c",
     "walkers/ts-parser.mts": "0ce06b5c80a9179f6b6f178ef23bf55be0f4906bdfaa1ce8396ddb2bbd827820"
   }

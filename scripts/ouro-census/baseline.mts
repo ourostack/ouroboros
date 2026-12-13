@@ -81,9 +81,25 @@ export interface WalkerSource {
   server?: string;
 }
 
+/** A passthrough spec's `<file>#<function>`, without the sources it declares. */
+const passthroughFunction = (spec: string): string => spec.split("#").slice(0, 2).join("#");
+
+/**
+ * Whether a branch's passthrough of the same function checks at least every call the base's does: either no sources
+ * on the base, or sources here each of which is one of the base's or a property read from one (`view.entries` within
+ * `view`). Declared sources only add checks on the calls, so declaring, dropping or narrowing them tightens it.
+ */
+function tightens(mine: string, base: string): boolean {
+  const before = base.split("#").slice(2);
+  if (before.length === 0) return true;
+  const now = mine.split("#").slice(2);
+  return now.length > 0 && now.every((s) => before.some((b) => s === b || s.startsWith(`${b}.`)));
+}
+
 /**
  * The walker sources the base branch's config has that this branch's config lacks. Removing or narrowing a source
- * would make its doors vanish from the count, so it fails like a growing baseline does; adding one is fine.
+ * would make its doors vanish from the count, so it fails like a growing baseline does; adding one is fine. A
+ * passthrough that declares sources the base's didn't, or fewer or narrower ones, is the same passthrough, tightened.
  */
 export function checkSources(sources: readonly WalkerSource[], baseSources: readonly WalkerSource[] | null): string[] {
   if (!baseSources) return [];
@@ -91,22 +107,23 @@ export function checkSources(sources: readonly WalkerSource[], baseSources: read
   // can hide doors as surely as a removed source. Cards only describe doors already found, and a handlers file only
   // raises codes a card declares, so a base source with no cards matches a branch source that is the same apart from
   // gaining cards, a handlers file, or both.
-  const key = (s: WalkerSource, withCards: boolean) =>
+  const key = (s: WalkerSource, withCards: boolean, exact = false) =>
     [
       s.walker, s.module, s.source, ...(s.parser ? [s.parser] : []), ...(s.kinds ? [s.kinds] : []), ...(s.claims ?? []).map((c) => `claims ${c.entry}=${c.parser}`),
-      ...(withCards && s.cards ? [`cards ${s.cards}`] : []), ...(s.passthrough ?? []).map((p) => `passthrough ${p}`), ...(s.approvals ?? []).map((a) => `approvals ${a}`),
+      ...(withCards && s.cards ? [`cards ${s.cards}`] : []), ...(s.passthrough ?? []).map((p) => `passthrough ${exact ? p : passthroughFunction(p)}`), ...(s.approvals ?? []).map((a) => `approvals ${a}`),
       ...(s.reshape ?? []).map((r) => `reshape ${r}`), ...(s.server ? [`server ${s.server}`] : []),
     ].join(" ");
   const hereWithCards = new Map(sources.map((s) => [key(s, true), s]));
   const hereWithoutCards = new Map(sources.map((s) => [key(s, false), s]));
   return baseSources.flatMap((s) => {
-    const mine = s.cards ? hereWithCards.get(key(s, true)) : hereWithoutCards.get(key(s, false));
-    if (!mine) return [`${key(s, true)}: a walker source on the base branch is missing here. Fix: restore it in ax/census.config.json; removing a source makes its doors vanish from the count.`];
+    const found = s.cards ? hereWithCards.get(key(s, true)) : hereWithoutCards.get(key(s, false));
+    const mine = found && (s.passthrough ?? []).every((p, i) => tightens(found.passthrough![i]!, p)) ? found : undefined;
+    if (!mine) return [`${key(s, true, true)}: a walker source on the base branch is missing here. Fix: restore it in ax/census.config.json; removing a source makes its doors vanish from the count.`];
     // No card on the base means no code it declares could count as raised, so a gained handlers file is harmless.
     if (!s.cards) return [];
     // Dropping a handlers file only makes codes harder to count as raised; adding one can make them all count.
     return (mine.handlers ?? []).filter((h) => !(s.handlers ?? []).includes(h))
-      .map((h) => `${key(s, true)}: handlers ${h} is new here. Fix: raise each code where the door handles it; a new handlers file can make any card's codes count as raised.`);
+      .map((h) => `${key(s, true, true)}: handlers ${h} is new here. Fix: raise each code where the door handles it; a new handlers file can make any card's codes count as raised.`);
   });
 }
 

@@ -733,6 +733,11 @@ async function checkCli(ctx: Context) {
    */
   const single = commands.some((c) => c.words.length === 0);
   recordInventory(rec, "cli.inventory", ctx.inventory?.cli ? compareInventory(ctx.inventory.cli, names) : null, "help --json");
+  // One way to tell the tool's makers what went wrong (ax-feedback-command); a tool with one command has no room for a second.
+  if (!single && commands.length) {
+    const listed = commands.some((c) => c.name === "feedback");
+    rec.add("cli.feedback", listed ? "feedback" : "--help", listed ? "pass" : "fail", listed ? `${name} feedback is listed` : `${name} --help lists no feedback command`);
+  }
 
   if (help) {
     for (const c of commands) {
