@@ -13,9 +13,43 @@ import { readCheckInSnapshot, reconcileShepherdDispatch } from "../../../senses/
 import { emitNervesEvent } from "../../../nerves/runtime"
 
 vi.mock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
+// Hardware fsync barriers and SQLite crash-durability modes are tested in checkin-store,
+// recovery, mandates, and atomic-file suites. This suite writes ephemeral per-test temp dirs
+// removed in afterEach; skipping hardware flushes and keeping the rollback journal in memory
+// preserves real SQLite schemas, transactions, file writes, atomic renames, and permissions
+// while eliminating 200+ synchronous disk flush barriers in the undisplayed-page case.
+const fsState = vi.hoisted(() => ({
+  actual: null as typeof import("node:fs") | null,
+  noopFsyncSync: () => undefined,
+}))
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>()
-  return { ...actual, fstatSync: vi.fn(actual.fstatSync), readSync: vi.fn(actual.readSync), renameSync: vi.fn(actual.renameSync) }
+  fsState.actual = actual
+  const fstatSync = vi.fn(actual.fstatSync)
+  const readSync = vi.fn(actual.readSync)
+  const renameSync = vi.fn(actual.renameSync)
+  const overrides = { fsyncSync: fsState.noopFsyncSync, fstatSync, readSync, renameSync }
+  return { ...actual, ...overrides, default: { ...actual, ...overrides } }
+})
+vi.mock("../../../heart/sqlite", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        const originalPragma = database.pragma.bind(database)
+        database.pragma = ((source: string, pragmaOptions?: Parameters<typeof database.pragma>[1]) => {
+          if (/^\s*synchronous\s*=/i.test(source)) return originalPragma("synchronous = OFF", pragmaOptions)
+          if (/^\s*journal_mode\s*=/i.test(source)) return originalPragma("journal_mode = MEMORY", pragmaOptions)
+          return originalPragma(source, pragmaOptions)
+        }) as typeof database.pragma
+        originalPragma("journal_mode = MEMORY")
+        originalPragma("synchronous = OFF")
+      }
+      return database
+    },
+  }
 })
 
 const now = Date.parse("2026-10-17T20:00:00.000Z")
@@ -29,9 +63,9 @@ const record: ReturnRecord = {
   agent: "Copilot", cwd: "/synthetic/project", task: "test task", kind: "done",
   action: "let_through", reason: "token=synthetic-secret", reply: null, latencyMs: 1, inputTokens: 1,
 }
-beforeEach(async () => {
+beforeEach(() => {
   vi.restoreAllMocks()
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+  const actual = fsState.actual!
   vi.mocked(fs.fstatSync).mockReset().mockImplementation(actual.fstatSync)
   vi.mocked(fs.readSync).mockReset().mockImplementation(actual.readSync)
   vi.mocked(fs.renameSync).mockReset().mockImplementation(actual.renameSync)
@@ -129,20 +163,17 @@ describe("sense-owned observation publisher", () => {
     expect(readShepherdSupervision("slugger", { agentRoot: root }).sourceHealth.returns).toBe("error")
   })
 
-  it.each(["hardlink", "directory", "oversized", "changed", "growth"] as const)("rejects an unsafe %s returns source", async fault => {
+  it.each(["hardlink", "directory", "oversized", "changed", "growth"] as const)("rejects an unsafe %s returns source", fault => {
     appendReturn(root, record)
     const file = returnsLogPath(root)
+    const actual = fsState.actual!
     if (fault === "hardlink") fs.linkSync(file, `${file}.link`)
     else if (fault === "directory") { fs.renameSync(file, `${file}.saved`); fs.mkdirSync(file) }
     else if (fault === "oversized") fs.writeFileSync(file, " ".repeat(2 * 1024 * 1024 + 1))
     else if (fault === "growth") vi.mocked(fs.readSync).mockImplementation(() => 2 * 1024 * 1024 + 1)
-    else {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
-      vi.mocked(fs.fstatSync).mockImplementation(fd => { const stat = actual.fstatSync(fd); stat.ino++; return stat })
-    }
+    else vi.mocked(fs.fstatSync).mockImplementation(fd => { const stat = actual.fstatSync(fd); stat.ino++; return stat })
     const publisher = createShepherdObservationPublisher({ agentRoot: root, agentName: "slugger", host: "cmux" })
     expect(publisher.refresh()).toBe(true)
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
     vi.mocked(fs.fstatSync).mockImplementation(actual.fstatSync)
     vi.mocked(fs.readSync).mockImplementation(actual.readSync)
     expect(readShepherdSupervision("slugger", { agentRoot: root }).sourceHealth.returns).toBe("error")
