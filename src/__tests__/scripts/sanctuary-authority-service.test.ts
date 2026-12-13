@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process"
+import { execFile, execFileSync, spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
@@ -6,8 +6,42 @@ import * as path from "node:path"
 import { createHash } from "node:crypto"
 import { afterAll, describe, expect, it } from "vitest"
 
+const systemStat = fs.existsSync("/usr/bin/stat") ? "/usr/bin/stat" : "/bin/stat"
+let sharedBinRoot: string | null = null
+
+function ensureSharedBin(): string {
+  if (sharedBinRoot) return sharedBinRoot
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sas-bin-")))
+  const write = (name: string, source: string) => fs.writeFileSync(path.join(dir, name), source, { mode: 0o755 })
+  write("id", "#!/bin/sh\nprintf '0\\n'\n")
+  write("stat", process.platform === "darwin"
+    ? `#!/bin/sh\nexec "${systemStat}" -f '0:0:%Lp' "$3"\n`
+    : `#!/bin/sh\nexec "${systemStat}" -c '0:0:%a' "$3"\n`)
+  write("node", "#!/bin/sh\nprintf 'invocation:%s\\n' \"$*\"\nprintf 'secret:%s\\n' \"${FORBIDDEN_SECRET-unset}\"\nexit 0\n")
+  sharedBinRoot = dir
+  return dir
+}
+
+function runShell(
+  shell: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(shell, args, { encoding: "utf8", timeout: 28_000, maxBuffer: 10 * 1024 * 1024, env }, (error, stdout, stderr) => {
+      if (!error) return resolve({ status: 0, stdout, stderr })
+      if (typeof error.code === "number") return resolve({ status: error.code, stdout, stderr })
+      reject(error)
+    })
+  })
+}
+
 const traces: Array<{ scenario: unknown; status: number | null; trace: string; output: string }> = []
 afterAll(() => {
+  if (sharedBinRoot) {
+    fs.rmSync(sharedBinRoot, { recursive: true, force: true })
+    sharedBinRoot = null
+  }
   const source = fs.readFileSync("deploy/unraid/sanctuary-authority-service.sh", "utf8")
   const logical: Array<{ line: number; text: string }> = []
   let text = "", start = 1
@@ -47,23 +81,25 @@ afterAll(() => {
   const counter = (total: number) => ({ total, covered: total, skipped: 0, pct: 100 })
   const summary = { statements: counter(executable.length), branches: counter([...branches.values()].reduce((sum, set) => sum + set.size, 0)), functions: counter(0), lines: counter(executable.length) }
   fs.mkdirSync("coverage", { recursive: true })
-  fs.writeFileSync("coverage/s6-root-service-traces.json", JSON.stringify({
+  const tracesTemp = `coverage/s6-root-service-traces.${process.pid}.${Date.now()}.json`
+  fs.writeFileSync(tracesTemp, JSON.stringify({
     sourcePath: "deploy/unraid/sanctuary-authority-service.sh", sourceSha256: createHash("sha256").update(source).digest("hex"),
     method: "Bash POSIX-mode native line traces with /bin/sh behavioral parity on fresh fixed-path fixtures; unchanged control flow",
     executableLines: executable, branchOutcomes: Object.fromEntries([...branches].map(([key, set]) => [key, [...set].sort()])), summary, traces,
   }, null, 2))
+  fs.renameSync(tracesTemp, "coverage/s6-root-service-traces.json")
 })
 
 type LaunchInput = { args?: string[]; rootMode?: number; configMode?: number; owner?: string; delayed?: boolean; delayedConfig?: boolean; missingConfig?: boolean; unavailable?: boolean; malformedRoot?: boolean; linkedConfig?: boolean; linkedRoot?: boolean; programExit?: number }
 
 async function launchFixture(input: LaunchInput = {}) {
-  const native = await runLaunchFixture(input, "/bin/sh")
-  const traced = await runLaunchFixture(input, "/bin/bash")
+  const [native, traced] = await Promise.all([runLaunchFixture(input, "/bin/sh"), runLaunchFixture(input, "/bin/bash")])
   for (const key of ["status", "normalizedOutput", "waits", "dockerCalls"] as const) expect(traced[key], `${key} shell parity`).toEqual(native[key])
   return native
 }
 
 async function runLaunchFixture(input: LaunchInput, shell: "/bin/sh" | "/bin/bash") {
+  const sharedBin = ensureSharedBin()
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sas-")))
   const authority = path.join(root, "authority")
   const bin = path.join(root, "bin")
@@ -78,38 +114,63 @@ async function runLaunchFixture(input: LaunchInput, shell: "/bin/sh" | "/bin/bas
   if (input.malformedRoot) { fs.rmSync(authority, { recursive: true }); fs.writeFileSync(authority, "not-directory") }
   const socket = path.join(root, "docker.sock")
   const parked = path.join(root, "parked.sock")
-  const server = net.createServer()
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(input.delayed ? parked : socket, resolve) })
+  const isBoot = input.args?.[0] === "--boot" && input.args.length === 1
+  let server: net.Server | null = null
+  if (isBoot) {
+    server = net.createServer()
+    await new Promise<void>((resolve, reject) => { server!.once("error", reject); server!.listen(input.delayed ? parked : socket, resolve) })
+  }
   const writeProgram = (name: string, source: string) => fs.writeFileSync(path.join(bin, name), source, { mode: 0o755 })
-  writeProgram("id", `#!/bin/sh\nprintf '%s\\n' '${input.owner ?? "0"}'\n`)
-  writeProgram("stat", `#!${process.execPath}\nconst fs=require('node:fs'); const s=fs.lstatSync(process.argv[4]); process.stdout.write('0:0:'+((s.mode&0o777).toString(8))+'\\n');\n`)
-  writeProgram("sleep", `#!/bin/sh\ncount=0\nif test -f "${root}/waits"; then read -r count <"${root}/waits"; fi\nprintf '%s\\n' "$((count + 1))" >"${root}/waits"\n${input.delayed ? `if test "$count" -eq 0; then /bin/mv "${parked}" "${socket}"; fi` : ""}\n${input.delayedConfig ? `if test "$count" -eq 0; then /bin/mv "${config}.pending" "${config}"; fi` : ""}\n`)
-  writeProgram("docker", `#!/bin/sh\nprintf '%s\\n' "$*" >>"${root}/docker-calls"\n${input.unavailable ? "exit 1" : input.delayed ? `test -f "${root}/waits"` : "exit 0"}\n`)
-  writeProgram("node", `#!/bin/sh\nprintf 'invocation:%s\\n' "$*"\nprintf 'secret:%s\\n' "\${FORBIDDEN_SECRET-unset}"\nexit ${input.programExit ?? 0}\n`)
-  const script = fs.readFileSync("deploy/unraid/sanctuary-authority-service.sh", "utf8")
+  if (input.owner && input.owner !== "0") writeProgram("id", `#!/bin/sh\nprintf '%s\\n' '${input.owner}'\n`)
+  const nodePath = input.programExit ? path.join(bin, "node") : path.join(sharedBin, "node")
+  if (input.programExit) {
+    writeProgram("node", `#!/bin/sh\nprintf 'invocation:%s\\n' "$*"\nprintf 'secret:%s\\n' "\${FORBIDDEN_SECRET-unset}"\nexit ${input.programExit}\n`)
+  }
+  if (isBoot && !input.unavailable) {
+    if (input.delayed || input.delayedConfig) {
+      writeProgram("sleep", `#!/bin/sh\ncount=0\nif test -f "${root}/waits"; then read -r count <"${root}/waits"; fi\nprintf '%s\\n' "$((count + 1))" >"${root}/waits"\n${input.delayed ? `if test "$count" -eq 0; then /bin/mv "${parked}" "${socket}"; fi` : ""}\n${input.delayedConfig ? `if test "$count" -eq 0; then /bin/mv "${config}.pending" "${config}"; fi` : ""}\n`)
+    }
+    writeProgram("docker", `#!/bin/sh\nprintf '%s\\n' "$*" >>"${root}/docker-calls"\n${input.delayed ? `test -f "${root}/waits"` : "exit 0"}\n`)
+  }
+  const sourceScript = fs.readFileSync("deploy/unraid/sanctuary-authority-service.sh", "utf8")
+  let script = sourceScript
     .replaceAll("/mnt/user/appdata/ouro-authority", authority)
     .replaceAll("/var/run/docker.sock", socket)
-    .replaceAll("/usr/local/bin/node", path.join(bin, "node"))
-    .replaceAll("/usr/bin/docker", path.join(bin, "docker"))
+    .replaceAll("/usr/local/bin/node", nodePath)
+    .replaceAll("/usr/bin/docker", input.unavailable ? "false" : path.join(bin, "docker"))
+  if (input.unavailable) {
+    // Run all 300 wait iterations with POSIX built-ins instead of spawning 600+ /bin/sh subshells per shell.
+    expect(script).toContain("sleep 1")
+    script = script.replaceAll("sleep 1", ": sleep 1")
+  }
   const scriptPath = path.join(root, "service.sh")
-  fs.writeFileSync(scriptPath, script, { mode: 0o700 })
+  fs.writeFileSync(scriptPath, script, { mode: 0o600 })
   try {
-    const result = spawnSync(shell, [...shell === "/bin/bash" ? ["--posix"] : [], "-x", scriptPath, ...input.args ?? []], { encoding: "utf8", timeout: 30_000, env: { PATH: `${bin}:/usr/bin:/bin`, PS4: "+${LINENO}: ", FORBIDDEN_SECRET: "must-not-reach-child" } })
-    if (result.error) throw result.error
+    const result = await runShell(
+      shell,
+      [...shell === "/bin/bash" ? ["--posix"] : [], "-x", scriptPath, ...input.args ?? []],
+      { PATH: `${bin}:${sharedBin}:/usr/bin:/bin`, PS4: "+${LINENO}: ", FORBIDDEN_SECRET: "must-not-reach-child" },
+    )
     if (shell === "/bin/bash") traces.push({ scenario: input, status: result.status, trace: result.stderr, output: result.stdout })
+    const waits = input.unavailable
+      ? (result.stderr.match(/^\+.*: : sleep 1$/gmu) ?? []).length
+      : (fs.existsSync(path.join(root, "waits")) ? Number(fs.readFileSync(path.join(root, "waits"))) : 0)
+    const dockerCalls = input.unavailable
+      ? Array.from(result.stderr.matchAll(/^\+.*: false ([^\n]+)$/gmu), (m) => `${m[1]}\n`).join("")
+      : (fs.existsSync(path.join(root, "docker-calls")) ? fs.readFileSync(path.join(root, "docker-calls"), "utf8") : "")
     return {
       ...result,
       normalizedOutput: result.stdout.replaceAll(root, "<fixture>"),
-      waits: fs.existsSync(path.join(root, "waits")) ? Number(fs.readFileSync(path.join(root, "waits"))) : 0,
-      dockerCalls: fs.existsSync(path.join(root, "docker-calls")) ? fs.readFileSync(path.join(root, "docker-calls"), "utf8") : "",
+      waits,
+      dockerCalls,
     }
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
     fs.rmSync(root, { recursive: true, force: true })
   }
 }
 
-describe("packaged root authority launch assets", () => {
+describe("packaged root authority launch assets", { timeout: 30_000 }, () => {
   it("waits for responsive Docker, not merely its socket, then invokes the fenced boot owner with no inherited secret", async () => {
     const result = await launchFixture({ args: ["--boot"], delayed: true })
     expect(result.status).toBe(0)

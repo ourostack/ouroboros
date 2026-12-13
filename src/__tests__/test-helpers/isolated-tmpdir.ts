@@ -10,11 +10,13 @@ import { afterAll } from "vitest"
 // at once, and wrote test records into the developer's real home. os.tmpdir() and
 // os.homedir() read TMPDIR and HOME on every call.
 const MARKER = "OURO_TEST_ISOLATED_ROOT"
+const RUNNER_TMPDIR_KEY = Symbol.for("ouroboros.test-runner-tmpdir")
 
 // A Vitest run launched from inside an isolated test (cross-process tests spawn child
 // runs) shares its parent's private directories: the parent and child meet there.
 if (process.env[MARKER] === undefined) {
   const runnerTmpdir = tmpdir()
+  ;(globalThis as Record<PropertyKey, unknown>)[RUNNER_TMPDIR_KEY] = runnerTmpdir
   const runnerHome = process.env.HOME
   // Unix socket paths are capped (104 bytes on macOS), and tests put sockets in the temp
   // dir, so the private root must be short: the real /tmp (/private/tmp on macOS) keeps
@@ -37,6 +39,7 @@ if (process.env[MARKER] === undefined) {
     if (runnerHome === undefined) delete process.env.HOME
     else process.env.HOME = runnerHome
     delete process.env[MARKER]
+    delete (globalThis as Record<PropertyKey, unknown>)[RUNNER_TMPDIR_KEY]
     rmSync(isolated, { recursive: true, force: true })
   })
 }
