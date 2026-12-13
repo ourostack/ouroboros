@@ -24,6 +24,10 @@ pub struct TurnRequest {
     pub text: String,
     pub sender: BoundSender,
     pub attempt: u32,
+    /// The turn's control handle, shared with the host: cancelled when the person talks over
+    /// the agent, and the mailbox the host steers the running turn through (see
+    /// [`CancelToken::steer`]). Hand it to the turn loop as `TurnDeps::cancel` and guidance
+    /// reaches the turn before its next model step and before any consequential tool call.
     pub cancel: CancelToken,
     /// Validated `vlm_safe` image attachments ready for multimodal vision encoding.
     pub media: Vec<StagedMedia>,
@@ -59,6 +63,11 @@ pub enum TurnReply {
     },
 }
 
+/// Runs a turn for the host. The host steers and cancels a running turn through the
+/// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
+/// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
+/// still queued on the token when the runner returns is the host's to settle; a runner leaves it
+/// there.
 pub trait TurnRunner: Send + Sync {
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.

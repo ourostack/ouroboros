@@ -11,6 +11,7 @@
 //! * [`notice`]/[`control`]: the deterministic outbound notice router and the non-LLM
 //!   pause/resume interception that works while the provider is down.
 //! * [`media`]/[`compose`]: mobile-safe attachment validation and the Composed UI fallback.
+//! * [`steer`]: live steering of a running turn, barge-in, and the active-turn status snapshot.
 
 pub mod auth;
 pub mod compose;
@@ -23,3 +24,4 @@ pub mod link;
 pub mod media;
 pub mod notice;
 pub mod runner;
+pub mod steer;
