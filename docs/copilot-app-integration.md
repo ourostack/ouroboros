@@ -2,6 +2,8 @@
 
 The GitHub Copilot app talks to Ouroboros directly: `sense-ahp` is a local Agent Host Protocol (AHP) 1.0 server that the app connects to, and every prompt goes straight to the Ouroboros daemon. Editors and agent panes that speak the Agent Client Protocol (ACP) run `ouro-v2 acp-serve` over stdio instead. Neither path needs a relay session.
 
+How this fits the rest of the engine is in the [v2 architecture](architecture/rust-v2-architecture.md); moving a v1 agent onto v2 is in the [cutover runbook](migrations/v1-to-v2-cutover.md).
+
 ```mermaid
 flowchart LR
     app["Copilot app<br/>(AHP client)"] -- "AHP 1.0 over ws://127.0.0.1:port" --> ahp["sense-ahp"]
@@ -11,10 +13,10 @@ flowchart LR
 
 ## Set up the Copilot app connection
 
-1. Turn the sense on in the bundle's `agent.json`:
+1. Turn the sense on in the bundle's `agent.json`, and name the address it will listen on so `ouro-v2 doctor` can check it:
 
    ```json
-   "senses": { "ahp": { "enabled": true } }
+   "senses": { "ahp": { "enabled": true, "listen": "127.0.0.1:<port>" } }
    ```
 
 2. Start the daemon. It opens the sense socket at `<bundle>/state/sense.sock` and writes the sense's token to `<bundle>/state/sense-tokens/ahp.token`.
@@ -73,6 +75,17 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 `ouro-v2 senses` shows whether the sense is connected to the daemon and whether it reported an error; `/health` adds the detail above.
 
+`ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro` reads the same `/health` at the address `senses.ahp.listen` names, and its `ahp_sense_health` check warns, with the command that fixes it, when:
+
+| Code | What doctor saw |
+|---|---|
+| `ahp_sense_unreachable` | Nothing answered at that address. |
+| `ahp_sense_disconnected` | The sense answered, but its link to the daemon is down. |
+| `ahp_sense_unhealthy` | The sense reported a `problem`. |
+| `ahp_frames_failing` | `failed_frames` is above zero. |
+
+Without `listen` it reports `ahp_health_unconfigured` instead, because `sense-ahp` started without `--listen` picks a free port that doctor cannot know.
+
 ## What you see in the app
 
 **Replies stream.** Ouroboros's reply appears as it is written. When the turn ends, the app gets only text it has not been shown yet. If the final reply differs from what streamed, it arrives as a new part whose action carries `_meta["ouro.replaces"]` with the id of the part it supersedes.
@@ -81,7 +94,7 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 **Stop works mid-turn.** Stopping a turn tells the daemon at once, and the daemon stops the model and its tools. A new prompt sent right after a stop reaches the daemon after the stop, and any late text from the stopped turn is dropped.
 
-**Messages queue and steer.** A message sent while a turn runs waits in the queue, which the app can reorder; queued messages start in the order shown. A steering message skips the queue and goes to Ouroboros while the turn runs.
+**Messages queue.** A message sent while a turn runs waits in the queue, which the app can reorder; queued messages start in the order shown. A steering message skips that queue: it reaches the daemon at once and runs as the next turn, right after the one running now, which it does not change.
 
 **History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
 
@@ -115,7 +128,6 @@ ACP defines `refusal` as a turn whose prompt is left out of everything the agent
 
 ## Limits
 
-- **`ouro-v2 doctor` does not check this sense yet.** A check that reads `/health` needs a change in the daemon; until then, use `ouro-v2 senses` and `/health`.
 - **ACP clients cannot resume a session.** `acp-serve` does not offer `session/load`, so reopening a client starts a new conversation. Offering it needs a change in the ACP server.
 - **ACP tool progress covers approval-gated tools only.** The daemon does not yet report each tool call to `acp-serve` while a turn runs.
 - **`acp-serve` runs turns in its own process** against the bundle. It does not attach to a running daemon, so the daemon's status does not show its turns.
