@@ -319,3 +319,53 @@ fn replay_guard_requires_strictly_increasing_sequence() {
     assert!(g.check(&m(3)).is_ok());
     assert!(g.check(&m(2)).is_err());
 }
+
+/// A plugin end connected to `connector` and past the handshake, writing frames by hand.
+fn raw_plugin(connector: &MockConnector) -> ouro_sense_sdk::transport::FrameWriter {
+    use ouro_sense_sdk::transport::{Connector, FrameReader, FrameWriter};
+    let conn = connector.connect().unwrap();
+    let mut writer = FrameWriter::new(conn.writer);
+    let mut reader = FrameReader::new(conn.reader, 1 << 20);
+    let hello = HandshakeParams {
+        sense_id: "voice".into(),
+        protocol_version: PROTOCOL_VERSION.into(),
+        capabilities: caps(),
+        max_inflight: 4,
+        token: "secret".into(),
+    };
+    writer
+        .send(&Frame::request(1, method::HANDSHAKE, &hello))
+        .unwrap();
+    assert!(matches!(
+        reader.next_frame(),
+        Ok(Some(Frame::Response { outcome: Ok(_), .. }))
+    ));
+    writer
+}
+
+#[test]
+fn a_request_sent_before_a_response_is_kept_for_the_next_recv() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), false);
+    let mut plugin = raw_plugin(&connector);
+    // As a sense does when answering a host push starts its next turn: the new turn's inbound
+    // is written before the push's response.
+    plugin
+        .send(&Frame::request(2, method::INBOUND, &inbound("next")))
+        .unwrap();
+    plugin
+        .send(&Frame::notification(method::HEALTH, &json!({})))
+        .unwrap();
+    plugin.send(&Frame::ok(7, &json!({"ok": true}))).unwrap();
+    assert_eq!(host.recv_response(7, T), Some(Ok(json!({"ok": true}))));
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, T) else {
+        panic!("the inbound read past was dropped")
+    };
+    assert_eq!(params["idempotency_key"], "next");
+    // Held frames come back once, in the order they arrived.
+    let Some(Frame::Notification { method: m, .. }) = host.recv(T) else {
+        panic!("the heartbeat read past was dropped")
+    };
+    assert_eq!(m, method::HEALTH);
+    assert!(host.recv(Duration::from_millis(50)).is_none());
+    assert_eq!(host.recv_response(8, Duration::from_millis(50)), None);
+}

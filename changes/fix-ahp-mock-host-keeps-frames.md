@@ -1,0 +1,1 @@
+- Tests only: the AHP sense's cancel-and-queue test no longer fails on Windows. While the test waited for the sense to answer a reply, it threw away the next queued turn's message when that message arrived first. The sense's mock host now keeps those messages for the test's next read. Ouro's behavior hasn't changed.
