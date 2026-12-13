@@ -48,14 +48,18 @@ use ouro_core::turn::{
     run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest,
-    ModelStream, OsRng, SubagentSpec, SystemBlock, SystemClock, ToolContext, ToolExecutor, Trust,
-    estimate_tokens, random_hex, sort_tool_descriptors,
+    CancelToken, Clock, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext, ToolExecutor,
+    Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens, random_hex,
+    sort_tool_descriptors,
 };
+use ouro_mind::compaction::MidLoopTrigger;
+use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::{
-    Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, Compactor,
-    ContextBudget, Diagnostic, FileTranscriptSink, LaneName, Severity,
+    Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
+    Compactor, ContextBudget, Diagnostic, FileTranscriptSink, LaneName, Severity, TranscriptSink,
 };
+use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -64,6 +68,7 @@ use ouro_tools::JobManager;
 use ouro_tools::with_subagents;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -215,7 +220,18 @@ pub struct TurnReport {
     pub steps: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Input tokens the provider served from its prompt cache, summed over the turn's steps.
+    pub cache_read_tokens: u64,
+    /// Input tokens the provider wrote to its prompt cache, summed over the turn's steps.
+    pub cache_write_tokens: u64,
+    /// Whether the session was compacted before the turn or between its steps.
     pub compacted: bool,
+    /// Compactions run between steps: at the soft threshold, or after the provider rejected a
+    /// step as too long for its context window.
+    pub mid_loop_compactions: u32,
+    /// Steps sent again after the provider rejected them as too long and the session was
+    /// compacted.
+    pub overflow_retries: u32,
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
@@ -229,8 +245,15 @@ impl TurnReport {
             "status": self.status,
             "text": self.text,
             "steps": self.steps,
-            "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
+            "usage": {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "cache_read_tokens": self.cache_read_tokens,
+                "cache_write_tokens": self.cache_write_tokens,
+            },
             "compacted": self.compacted,
+            "mid_loop_compactions": self.mid_loop_compactions,
+            "overflow_retries": self.overflow_retries,
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
@@ -403,6 +426,58 @@ pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf
         .join(format!("{}.history.json", sanitize(session)))
 }
 
+/// Where the canonical id of the session saved under file name `name` is kept, when the file
+/// name alone doesn't spell it (see [`sanitize`]). The records live in their own folder, so
+/// nothing that reads `state/sessions/` meets a file that isn't a history or a transcript.
+fn session_id_record_path(bundle_root: &Path, name: &str) -> PathBuf {
+    bundle_root
+        .join("state")
+        .join("session-ids")
+        .join(format!("{name}.json"))
+}
+
+/// Records `session`'s own id in `state/session-ids/` when its history's file name is a hashed
+/// stand-in, so listing can give the id back and an id read off a file name resolves to it. A
+/// session whose id is its file name needs no record.
+fn record_session_id(bundle_root: &Path, session: &str) -> std::result::Result<(), String> {
+    let name = sanitize(session);
+    if name == session {
+        return Ok(());
+    }
+    let path = session_id_record_path(bundle_root, &name);
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = json!({"session_id": session}).to_string();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// The canonical id of the session saved under file name `name`: the id recorded for it, when
+/// `name` is a hashed stand-in for one; otherwise `None`, and `name` is the id itself.
+fn recorded_session_id(bundle_root: &Path, name: &str) -> Option<String> {
+    // A stand-in is itself a plain file name ending in `-` and 8 lowercase hex digits.
+    if sanitize(name) != name {
+        return None;
+    }
+    let suffix = name.len().checked_sub(9).and_then(|at| name.get(at..))?;
+    let hex = suffix.strip_prefix('-')?;
+    if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let text = std::fs::read_to_string(session_id_record_path(bundle_root, name)).ok()?;
+    let id = serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get("session_id")?
+        .as_str()?
+        .to_string();
+    (id != name && sanitize(&id) == name).then_some(id)
+}
+
 /// Reads a session's history; a missing file is an empty history. The error names what went
 /// wrong, not the path, which the caller adds.
 pub(crate) fn read_session_history(path: &Path) -> std::result::Result<Vec<Message>, String> {
@@ -474,6 +549,32 @@ pub(crate) fn append_volatile_block(system: &mut Vec<SystemBlock>, text: &str) {
         return;
     }
     system.push(SystemBlock::plain(text));
+}
+
+/// Adds `line` to `text` on a line of its own; an empty `line` adds nothing.
+fn push_line(text: &mut String, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(line);
+}
+
+/// What a message says, without the `<turn_context>` evidence the harness put in front of a
+/// user turn.
+fn spoken_text(message: &Message) -> String {
+    let skip = usize::from(turn_context_of(message).is_some());
+    message
+        .content
+        .iter()
+        .skip(skip)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn counts(diagnostics: &[Diagnostic]) -> Value {
@@ -639,8 +740,34 @@ fn compact_media_block(
 }
 
 /// Writes a session's history with every inline image stored under `state/session-media/` and
-/// named by handle, reporting each image that couldn't be kept (`session_media_dropped`).
+/// named by handle, reporting each image that couldn't be kept (`session_media_dropped`). A
+/// session whose file name is a hashed stand-in gets its id recorded beside it; a record that
+/// can't be written is reported (`session_id_record_failed`) and the history is still saved.
 pub(crate) fn persist_session_history(
+    bundle_root: &Path,
+    path: &Path,
+    history: &[Message],
+    session: &str,
+    sink: &dyn TelemetrySink,
+    clock: &dyn Clock,
+) -> std::result::Result<(), String> {
+    write_media_compacted_history(bundle_root, path, history, session, sink, clock)?;
+    if let Err(error) = record_session_id(bundle_root, session) {
+        sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "session_id_record_failed",
+                Level::Warn,
+                clock.now_ms(),
+            )
+            .attr("session_id", session)
+            .attr("error", error),
+        );
+    }
+    Ok(())
+}
+
+fn write_media_compacted_history(
     bundle_root: &Path,
     path: &Path,
     history: &[Message],
@@ -837,6 +964,352 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
+/// Tokens a request spends next to its messages: its system blocks and its tool catalog.
+fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescriptor]) -> usize {
+    let system_text = system
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    estimate_tokens(&[Message::user_text(system_text)])
+        + serde_json::to_string(tools).map_or(0, |s| s.len().div_ceil(4))
+}
+
+/// `messages` without provider prompt-cache marks. Saved history carries none: each request
+/// marks its own copy.
+fn without_cache_marks(mut messages: Vec<Message>) -> Vec<Message> {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let ContentBlock::Text { cache_control, .. }
+        | ContentBlock::ToolResult { cache_control, .. } = block
+        {
+            *cache_control = None;
+        }
+    }
+    messages
+}
+
+/// Reads `stream` up to its first output event, so an error the provider sends before any
+/// output (a context overflow reported inside the stream, say) comes back as the call's own
+/// error and the step can be sent again. The events read so far lead the returned stream.
+fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStream, ModelError> {
+    let mut read = Vec::new();
+    for event in stream.by_ref() {
+        let event = event?;
+        let output = !matches!(event, ModelEvent::Usage(_));
+        read.push(Ok(event));
+        if output {
+            break;
+        }
+    }
+    Ok(Box::new(read.into_iter().chain(stream)))
+}
+
+/// What compaction between steps made of a running turn's session: `compacted` stands for the
+/// first `replaced` messages of the turn loop's history, which itself only ever grows.
+#[derive(Default)]
+struct LoopSplice {
+    replaced: usize,
+    /// Blocks the last replaced message had when it was compacted. Guidance the loop adds to that
+    /// message afterwards (steering before a step that is tried again) is carried onto
+    /// `compacted`.
+    boundary_blocks: usize,
+    compacted: Vec<Message>,
+}
+
+impl LoopSplice {
+    /// `history` as the session now stands: the compacted messages, then everything the loop
+    /// added after them. `None` while nothing has been compacted.
+    fn apply(&self, history: &[Message]) -> Option<Vec<Message>> {
+        if self.replaced == 0 || history.len() < self.replaced {
+            return None;
+        }
+        let mut out = self.compacted.clone();
+        if let (Some(boundary), Some(last)) = (history.get(self.replaced - 1), out.last_mut())
+            && let Some(added) = boundary.content.get(self.boundary_blocks..)
+        {
+            last.content.extend(added.iter().cloned());
+        }
+        out.extend_from_slice(&history[self.replaced..]);
+        Some(out)
+    }
+}
+
+/// Where a running turn's own messages start in its loop's history. Guidance that steers the turn
+/// (`CancelToken::steer`) joins the history as the sender wrote it, and the conversation layout
+/// tells the model only the harness writes `<turn_context>` blocks, so every look-alike tag the
+/// sender adds is made inert ([`neutralize_turn_context_tags`]) before the model sees it or the
+/// session is saved.
+#[derive(Clone, Copy)]
+struct TurnGuard {
+    /// Index of the turn's first message in the loop's history.
+    start: usize,
+    /// Whether that message opens with the turn's own evidence, the one block left as it is.
+    evidence_first: bool,
+}
+
+impl TurnGuard {
+    /// `history` with look-alike tags defused in the text the user side added from `start` on,
+    /// except the turn's evidence. Borrowed when there was nothing to defuse.
+    fn apply<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
+        let mut defused: Option<Vec<Message>> = None;
+        for (i, message) in history.iter().enumerate().skip(self.start) {
+            if message.role != Role::User {
+                continue;
+            }
+            let evidence = usize::from(i == self.start && self.evidence_first);
+            for (j, block) in message.content.iter().enumerate().skip(evidence) {
+                let ContentBlock::Text { text, .. } = block else {
+                    continue;
+                };
+                let Cow::Owned(clean) = neutralize_turn_context_tags(text) else {
+                    continue;
+                };
+                let copy = defused.get_or_insert_with(|| history.to_vec());
+                if let ContentBlock::Text { text, .. } = &mut copy[i].content[j] {
+                    *text = clean;
+                }
+            }
+        }
+        defused.map_or(Cow::Borrowed(history), Cow::Owned)
+    }
+}
+
+#[derive(Default)]
+struct LoopState {
+    splice: LoopSplice,
+    /// Set once a threshold compaction frees nothing, so later steps of the turn don't pay for
+    /// another attempt. Overflow compaction still runs.
+    threshold_spent: bool,
+    compactions: u32,
+    overflow_retries: u32,
+}
+
+/// The model a conversation turn's loop calls. It keeps the turn inside the context window:
+///
+/// - Before a step whose session has reached the soft threshold, it compacts the session
+///   ([`MidLoopTrigger::Threshold`]).
+/// - When the provider rejects a step as too long for its window (`ModelError::ContextOverflow`,
+///   from the call or from the stream before any output), it compacts once
+///   ([`MidLoopTrigger::Overflow`]) and sends the step again instead of failing the turn.
+///
+/// Either way the raw transcript is stored first and the summary, from the model or mechanical,
+/// carries the active work frame, so the turn keeps its objective, decisions and next action.
+/// The loop's own history keeps every message; the compacted session, with the sender's
+/// look-alike tags defused ([`TurnGuard`]), is what the provider gets and what the daemon
+/// checkpoints and saves ([`CompactingExecutor::saved`]).
+struct CompactingExecutor<'a> {
+    inner: &'a dyn ModelExecutor,
+    compactor: &'a Compactor<'a>,
+    tool_ctx: &'a ToolContext,
+    transcripts: &'a dyn TranscriptSink,
+    sink: &'a dyn TelemetrySink,
+    clock: &'a dyn Clock,
+    guard: TurnGuard,
+    state: Mutex<LoopState>,
+}
+
+impl<'a> CompactingExecutor<'a> {
+    fn new(
+        inner: &'a dyn ModelExecutor,
+        compactor: &'a Compactor<'a>,
+        tool_ctx: &'a ToolContext,
+        transcripts: &'a dyn TranscriptSink,
+        sink: &'a dyn TelemetrySink,
+        clock: &'a dyn Clock,
+        guard: TurnGuard,
+    ) -> Self {
+        Self {
+            inner,
+            compactor,
+            tool_ctx,
+            transcripts,
+            sink,
+            clock,
+            guard,
+            state: Mutex::new(LoopState::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LoopState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `history` as it should be checkpointed and saved: defused, and compacted once a step
+    /// compacted it.
+    fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
+        let history = self.guard.apply(history);
+        match self.state().splice.apply(&history) {
+            Some(spliced) => Cow::Owned(spliced),
+            None => history,
+        }
+    }
+
+    /// Adds what happened between the turn's steps to its report.
+    fn annotate(&self, report: &mut TurnReport) {
+        let state = self.state();
+        report.mid_loop_compactions = state.compactions;
+        report.overflow_retries = state.overflow_retries;
+        report.compacted |= state.compactions > 0;
+    }
+
+    fn emit(&self, name: &str, level: Level) -> TelemetryEvent {
+        TelemetryEvent::new("daemon", name, level, self.clock.now_ms())
+            .attr("session_id", self.tool_ctx.session_id.as_str())
+    }
+
+    /// Compacts `session` in place. `Ok(true)` when it freed something; `Ok(false)` when it
+    /// freed nothing or failed (reported, and `session` must then be discarded); an error only
+    /// when the turn was cancelled meanwhile.
+    fn compact(
+        &self,
+        session: &mut Vec<Message>,
+        overhead: usize,
+        trigger: MidLoopTrigger,
+        cancel: &CancelToken,
+    ) -> std::result::Result<bool, ModelError> {
+        let trigger_name = match trigger {
+            MidLoopTrigger::Threshold => "threshold",
+            MidLoopTrigger::Overflow => "overflow",
+        };
+        let mut ctx = CompactionContext::new(self.tool_ctx, self.transcripts);
+        ctx.overhead_tokens = overhead + session_media_estimate_gap(session);
+        ctx.cancel = cancel.clone();
+        match self.compactor.compact_mid_loop(session, &ctx, trigger) {
+            Ok(report) if compaction_freed(&report) => {
+                self.sink.emit(
+                    self.emit("mid_loop_compaction", Level::Info)
+                        .attr("trigger", trigger_name)
+                        .attr("tokens_before", report.tokens_before)
+                        .attr("tokens_after", report.tokens_after)
+                        .attr("passes", report.passes.len())
+                        .attr("truncations", report.truncations.len())
+                        .attr("provider_calls", report.provider_calls)
+                        .attr(
+                            "work_frame",
+                            report.passes.iter().any(|p| !p.work_frame.is_empty()),
+                        ),
+                );
+                Ok(true)
+            }
+            Ok(report) => {
+                self.sink.emit(
+                    self.emit("mid_loop_compaction_skipped", Level::Info)
+                        .attr("trigger", trigger_name)
+                        .attr("tokens_before", report.tokens_before),
+                );
+                Ok(false)
+            }
+            Err(CompactionError::Cancelled) => Err(ModelError::Cancelled),
+            Err(error) => {
+                self.sink.emit(
+                    self.emit("mid_loop_compaction_failed", Level::Warn)
+                        .attr("trigger", trigger_name)
+                        .attr("error", error.to_string()),
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Sends `request`, with `messages` in place of its own when the session was compacted.
+    fn send(
+        &self,
+        request: &ModelRequest,
+        messages: Option<&[Message]>,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        let stream = match messages {
+            None => self.inner.complete(request, cancel)?,
+            Some(messages) => {
+                let mut messages = messages.to_vec();
+                apply_conversation_cache_checkpoint(&mut messages, 1);
+                let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
+                sent.system = request.system.clone();
+                sent.tools = request.tools.clone();
+                sent.max_tokens = request.max_tokens;
+                sent.thinking = request.thinking.clone();
+                sent.effort = request.effort;
+                self.inner.complete(&sent, cancel)?
+            }
+        };
+        until_first_output(stream)
+    }
+}
+
+/// Who a turn's compaction acts as: the turn's own agent, session and trust, never approved.
+fn compaction_tool_ctx(cfg: &TurnConfig) -> ToolContext {
+    ToolContext {
+        bundle_id: cfg.bundle_id.clone(),
+        session_id: cfg.session_id.clone(),
+        trust: cfg.trust,
+        approved: false,
+        subagent_depth: 0,
+    }
+}
+
+/// Whether a compaction run actually made the session smaller.
+fn compaction_freed(report: &CompactionReport) -> bool {
+    report.triggered && (!report.passes.is_empty() || !report.truncations.is_empty())
+}
+
+impl ModelExecutor for CompactingExecutor<'_> {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        let mut state = self.state();
+        let overhead = request_overhead_tokens(&request.system, &request.tools);
+        // The loop's history with the sender's look-alike tags defused; sent in place of the
+        // request's own messages when defusing changed them.
+        let history = self.guard.apply(&request.messages);
+        let mut session = match state.splice.apply(&history) {
+            Some(spliced) => Some(without_cache_marks(spliced)),
+            None => matches!(history, Cow::Owned(_)).then(|| without_cache_marks(history.to_vec())),
+        };
+        if !state.threshold_spent {
+            let current = session.as_deref().unwrap_or(&history);
+            let total = overhead + session_media_estimate_gap(current) + estimate_tokens(current);
+            if total >= self.compactor.config().budget.soft_threshold() {
+                let mut working = without_cache_marks(current.to_vec());
+                if self.compact(&mut working, overhead, MidLoopTrigger::Threshold, cancel)? {
+                    state.absorb(&history, working);
+                    session = state.splice.apply(&history);
+                } else {
+                    state.threshold_spent = true;
+                }
+            }
+        }
+        let overflow = match self.send(request, session.as_deref(), cancel) {
+            Err(error) if is_context_overflow(&error) => error,
+            other => return other,
+        };
+        let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
+        if !self.compact(&mut working, overhead, MidLoopTrigger::Overflow, cancel)? {
+            return Err(overflow);
+        }
+        state.absorb(&history, working);
+        state.overflow_retries += 1;
+        self.sink.emit(
+            self.emit("context_overflow_retry", Level::Warn)
+                .attr("error", overflow.to_string()),
+        );
+        self.send(request, Some(&state.splice.compacted), cancel)
+    }
+}
+
+impl LoopState {
+    /// Makes `compacted` stand for every message of the loop's `history` so far.
+    fn absorb(&mut self, history: &[Message], compacted: Vec<Message>) {
+        self.splice = LoopSplice {
+            replaced: history.len(),
+            boundary_blocks: history.last().map_or(0, |m| m.content.len()),
+            compacted,
+        };
+        self.compactions += 1;
+    }
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         status: status.into(),
@@ -844,7 +1317,11 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         steps: 0,
         input_tokens: 0,
         output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
         compacted: false,
+        mid_loop_compactions: 0,
+        overflow_retries: 0,
         approval: None,
         inbound_key: key.into(),
         events: Vec::new(),
@@ -1216,6 +1693,8 @@ impl Daemon {
     ) -> Result<Value> {
         let model_name = self.lane_model(lane)?;
         let shared = self.ensure_state()?;
+        let canonical = self.canonical_session(session);
+        let session: &str = &canonical;
         let session_lock = self.session_lock(session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut history = self.load_history(session)?;
@@ -1229,6 +1708,7 @@ impl Daemon {
                 "before_tokens": before_tokens,
                 "after_tokens": before_tokens,
                 "compacted": false,
+                "work_frame": null,
             }));
         }
         let fallback_model = SyntheticModel;
@@ -1261,6 +1741,15 @@ impl Daemon {
         }
         let after_messages = history.len();
         let after_tokens = estimate_tokens(&history);
+        // The work frame the newest summary carries, as the model will read it.
+        let work_frame = report
+            .passes
+            .last()
+            .map(|p| {
+                p.work_frame
+                    .render(compactor.config().work_frame_max_bytes())
+            })
+            .filter(|frame| !frame.is_empty());
         Ok(json!({
             "session": session,
             "before_messages": before_messages,
@@ -1268,6 +1757,7 @@ impl Daemon {
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "compacted": report.triggered,
+            "work_frame": work_frame,
         }))
     }
 
@@ -1626,6 +2116,8 @@ impl Daemon {
         sense_bridge::senses_snapshot(self, sense_host.or(attached.as_ref()))
     }
 
+    /// Every saved conversation, each under its canonical session id: the id its turns run
+    /// under, which a hashed file name only stands for.
     pub fn list_conversations(&self) -> Result<Value> {
         let dir = self.bundle.root().join("state").join("sessions");
         let mut conversations = Vec::new();
@@ -1636,9 +2128,11 @@ impl Daemon {
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let Some(id) = fname.strip_suffix(".history.json") else {
+                let Some(name) = fname.strip_suffix(".history.json") else {
                     continue;
                 };
+                let id = recorded_session_id(self.bundle.root(), name)
+                    .unwrap_or_else(|| name.to_string());
                 let history: Vec<Message> = std::fs::read_to_string(&path)
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
@@ -1652,7 +2146,7 @@ impl Daemon {
                     .last()
                     .map(|m| {
                         self.redactor
-                            .redact(&m.text())
+                            .redact(&spoken_text(m))
                             .chars()
                             .take(120)
                             .collect::<String>()
@@ -1668,7 +2162,7 @@ impl Daemon {
                         json!({
                             "id": format!("{id}-m-{idx}"),
                             "role": format!("{:?}", m.role).to_lowercase(),
-                            "text": self.redactor.redact(&m.text()),
+                            "text": self.redactor.redact(&spoken_text(m)),
                         })
                     })
                     .collect();
@@ -1688,14 +2182,18 @@ impl Daemon {
         Ok(json!({"conversations": conversations}))
     }
 
+    /// One conversation's messages, as the people in it said them (without the evidence the
+    /// harness put in front of each user turn).
     pub fn read_conversation(&self, session: &str) -> Result<Value> {
+        let canonical = self.canonical_session(session);
+        let session: &str = &canonical;
         let history = self.load_history(session)?;
         let messages: Vec<Value> = history
             .iter()
             .map(|m| {
                 json!({
                     "role": format!("{:?}", m.role).to_lowercase(),
-                    "text": self.redactor.redact(&m.text()),
+                    "text": self.redactor.redact(&spoken_text(m)),
                     "blocks": m.content.len(),
                 })
             })
@@ -2254,7 +2752,7 @@ impl Daemon {
         req.lane = lane;
         req.trust = trust;
         req.transport = Some("subagent".into());
-        let cfg = self.turn_config(&req, &model_name, &[], shared.base_tools.as_ref());
+        let cfg = self.subagent_turn_config(&req, &model_name);
         let allowed_tools: Vec<String> = shared
             .base_tools
             .descriptors()
@@ -2300,8 +2798,31 @@ impl Daemon {
         }))
     }
 
+    /// The lock that serializes everything touching `session`'s history, held under the
+    /// session's canonical id ([`Daemon::canonical_session`]).
     pub fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
-        lock_for_session(&self.session_locks, session)
+        lock_for_session(&self.session_locks, &self.canonical_session(session))
+    }
+
+    /// The canonical id of `session`. Listings once gave a hashed stand-in's file name as the
+    /// id (`teams_x-1a2b3c4d` for `teams:x`). That name opens the same history, so it resolves
+    /// here to the id its turns lock, record approvals and drain sends under.
+    pub fn canonical_session<'s>(&self, session: &'s str) -> Cow<'s, str> {
+        match recorded_session_id(self.bundle.root(), session) {
+            Some(id) => Cow::Owned(id),
+            None => Cow::Borrowed(session),
+        }
+    }
+
+    /// `req` with its session under its canonical id.
+    fn canonical_request<'r>(&self, req: &'r TurnRequest) -> Cow<'r, TurnRequest> {
+        match self.canonical_session(&req.session) {
+            Cow::Borrowed(_) => Cow::Borrowed(req),
+            Cow::Owned(session) => Cow::Owned(TurnRequest {
+                session,
+                ..req.clone()
+            }),
+        }
     }
 
     /// Sends proactive messages that are recorded in the conversations they go to, naming how
@@ -2380,14 +2901,16 @@ impl Daemon {
     }
 
     /// The deliveries the latest run of `prompt` on `session` made, read from the saved history
-    /// (a turn that failed keeps every step it finished).
+    /// (a turn that failed keeps every step it finished). The saved prompt carries its turn's
+    /// evidence in front and any look-alike tags neutralized, so it is compared without them.
     pub(crate) fn saved_turn_deliveries(&self, session: &str, prompt: &str) -> Vec<Delivered> {
         let Ok(history) = self.load_history(session) else {
             return Vec::new();
         };
+        let prompt = neutralize_turn_context_tags(prompt);
         history
             .iter()
-            .rposition(|m| m.role == ouro_core::Role::User && m.text() == prompt)
+            .rposition(|m| m.role == Role::User && spoken_text(m) == prompt)
             .and_then(|start| history.get(start..))
             .map(deliveries)
             .unwrap_or_default()
@@ -2455,28 +2978,10 @@ impl Daemon {
         lines.join("\n")
     }
 
-    fn turn_config(
-        &self,
-        req: &TurnRequest,
-        model: &str,
-        history: &[Message],
-        tools: &dyn ToolExecutor,
-    ) -> TurnConfig {
-        let mut cfg = TurnConfig::new(
-            &self.bundle.agent.name,
-            &req.session,
-            req.lane.as_str(),
-            model,
-        );
-        cfg.trust = req.trust;
-        let lane_cfg = self.bundle.agent.lane(req.lane);
-        if let Some(mt) = lane_cfg.max_tokens {
-            cfg.max_tokens = mt;
-        }
-        cfg.effort = lane_cfg.effort;
-        cfg.thinking = lane_cfg.thinking.clone();
-
-        let mut volatile = self.volatile_context(req);
+    /// This turn's evidence: time, sense, sender and trust, then the sender's friend context
+    /// (redacted).
+    fn turn_evidence(&self, req: &TurnRequest) -> String {
+        let mut evidence = self.volatile_context(req);
         if let Some(friend_id) = req
             .friend_id
             .as_deref()
@@ -2497,32 +3002,58 @@ impl Daemon {
                 friend_id,
                 req.sender_name.as_deref(),
             ) {
-                let redacted = self.redactor.redact(&friend_ctx);
-                if !redacted.is_empty() {
-                    if !volatile.is_empty() {
-                        volatile.push('\n');
-                    }
-                    volatile.push_str(&redacted);
-                }
+                push_line(&mut evidence, &self.redactor.redact(&friend_ctx));
             }
         }
-        let mut input = ouro_mind::PromptInput::new(
+        evidence
+    }
+
+    /// A turn config with the lane's settings and no system prompt yet.
+    fn lane_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
+        let mut cfg = TurnConfig::new(
+            &self.bundle.agent.name,
+            &req.session,
+            req.lane.as_str(),
+            model,
+        );
+        cfg.trust = req.trust;
+        let lane_cfg = self.bundle.agent.lane(req.lane);
+        if let Some(mt) = lane_cfg.max_tokens {
+            cfg.max_tokens = mt;
+        }
+        cfg.effort = lane_cfg.effort;
+        cfg.thinking = lane_cfg.thinking.clone();
+        cfg
+    }
+
+    fn prompt_input(&self, cfg: &TurnConfig) -> ouro_mind::PromptInput<'_> {
+        ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,
-            tools.descriptors(),
-            history,
-            self.budget(model, cfg.max_tokens),
-        );
-        input.volatile_context = Some(&volatile);
+            Vec::new(),
+            &[],
+            self.budget(&cfg.model, cfg.max_tokens),
+        )
+    }
+
+    /// The config a conversation turn runs with. Its one system block is cached and the same on
+    /// every turn: the psyche, the instructions and the turn-context contract. The turn's
+    /// evidence rides on its user message instead ([`attach_turn_context`]), so each turn reuses
+    /// the whole cached prefix of the turns before it.
+    fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
+        let mut cfg = self.lane_turn_config(req, model);
+        cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
+        cfg
+    }
+
+    /// The config sub-agents start from. A sub-agent's first message is its task, with no
+    /// evidence on it, so the evidence goes in an uncached second system block.
+    fn subagent_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
+        let mut cfg = self.lane_turn_config(req, model);
+        let evidence = self.turn_evidence(req);
+        let mut input = self.prompt_input(&cfg);
+        input.volatile_context = Some(&evidence);
         cfg.system = ouro_mind::assemble(&input).system;
-        if cfg.system.is_empty() {
-            cfg.system
-                .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
-                    &self.bundle,
-                    STATIC_INSTRUCTIONS,
-                )));
-            cfg.system.push(SystemBlock::plain(volatile));
-        }
         cfg
     }
 
@@ -2598,6 +3129,8 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         self.check_ready()?;
+        let canonical = self.canonical_request(req);
+        let req: &TurnRequest = &canonical;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
@@ -2631,6 +3164,8 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         self.check_ready()?;
+        let canonical = self.canonical_request(req);
+        let req: &TurnRequest = &canonical;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
@@ -2735,6 +3270,8 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
     ) -> Result<Option<TurnReport>> {
         self.check_ready_for_scheduled_lane(req.lane)?;
+        let canonical = self.canonical_request(req);
+        let req: &TurnRequest = &canonical;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         let session_lock = self.session_lock(&req.session);
@@ -2861,74 +3398,120 @@ impl Daemon {
         self.drain_outbound_records(&req.session);
         let mut history = self.load_history(&req.session)?;
         let hooks = Arc::new(self.hooks()?);
-        let cfg_preview = self.turn_config(req, model_name, &history, shared.base_tools.as_ref());
-
-        let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
-
-        let mut cfg = self.turn_config(req, model_name, &history, active_tools.as_ref());
+        let active_tools = self.tools_with_subagents(
+            shared,
+            &hooks,
+            self.subagent_turn_config(req, model_name),
+            child_model,
+        );
+        let cfg = self.conversation_turn_config(req, model_name);
         let model = SessionMediaExecutor::new(
             model,
             self.bundle.root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
-        let compactor = Compactor::new(
-            &model,
-            active_tools.as_ref(),
-            CompactionConfig::new(
-                &cfg.lane,
-                &cfg.model,
-                self.budget(&cfg.model, cfg.max_tokens),
+        let rng = OsRng;
+        let mut evidence = self.turn_evidence(req);
+        let injected = ouro_core::turn::session_start(
+            &self.deps(
+                &model,
+                active_tools.as_ref(),
+                &hooks,
+                &shared.arc,
+                &cancel,
+                &rng,
             ),
+            &cfg,
         );
-        let tool_ctx = ToolContext {
-            bundle_id: cfg.bundle_id.clone(),
-            session_id: cfg.session_id.clone(),
-            trust: cfg.trust,
-            approved: false,
-            subagent_depth: 0,
-        };
+        push_line(&mut evidence, &injected.join("\n"));
+        // The evidence rides on the turn's own user message and is saved with it, so `system`
+        // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        let user_message = attach_turn_context(&self.build_user_message(req), &evidence);
+        let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
+        let tool_ctx = compaction_tool_ctx(&cfg);
         let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
         let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
-        let mut descriptors = active_tools.descriptors();
-        sort_tool_descriptors(&mut descriptors);
-        let tool_tokens = serde_json::to_string(&descriptors).map_or(0, |s| s.len().div_ceil(4));
-        ctx.overhead_tokens = estimate_tokens(&[Message::user_text(
-            cfg.system
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )]) + tool_tokens
-            + session_media_estimate_gap(&history);
+        ctx.overhead_tokens = request_overhead_tokens(&cfg.system, &active_tools.descriptors())
+            + session_media_estimate_gap(&history)
+            + estimate_tokens(std::slice::from_ref(&user_message));
         let compaction = compactor.compact(&mut history, &ctx)?;
-        let rng = OsRng;
-        let deps = self.deps(
+        let turn_start = history.len();
+        let looped = CompactingExecutor::new(
             &model,
+            &compactor,
+            &tool_ctx,
+            &transcripts,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            TurnGuard {
+                start: turn_start,
+                evidence_first: true,
+            },
+        );
+        let deps = self.deps(
+            &looped,
             active_tools.as_ref(),
             &hooks,
             &shared.arc,
             &cancel,
             &rng,
         );
-        let injected = ouro_core::turn::session_start(&deps, &cfg);
-        if !injected.is_empty() {
-            append_volatile_block(&mut cfg.system, &injected.join("\n"));
-        }
-        let user_message = self.build_user_message(req);
-        let turn_start = history.len();
-        let mut checkpoint = |history: &[Message]| self.checkpoint_history(&req.session, history);
+        let mut checkpoint =
+            |history: &[Message]| self.checkpoint_history(&req.session, &looped.saved(history));
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
         };
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer)?;
-        self.save_history(&req.session, &history)?;
+        self.save_history(&req.session, &looped.saved(&history))?;
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, compaction.triggered);
+        looped.annotate(&mut report);
+        // The loop's own history keeps every message of the turn, compacted or not.
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
-        Ok(report)
+        Ok(self.finish(&cfg, report))
+    }
+
+    /// The compactor a turn on `cfg`'s lane and model uses, before it starts and between steps.
+    fn compactor<'a>(
+        &self,
+        model: &'a dyn ModelExecutor,
+        tools: &'a dyn ToolExecutor,
+        cfg: &TurnConfig,
+    ) -> Compactor<'a> {
+        Compactor::new(
+            model,
+            tools,
+            CompactionConfig::new(
+                &cfg.lane,
+                &cfg.model,
+                self.budget(&cfg.model, cfg.max_tokens),
+            ),
+        )
+    }
+
+    /// Reports the turn's usage (`turn_usage`), cache reads and writes included, and lists the
+    /// events seen so far in `report`.
+    fn finish(&self, cfg: &TurnConfig, mut report: TurnReport) -> TurnReport {
+        self.sink.emit(
+            TelemetryEvent::new("daemon", "turn_usage", Level::Info, self.clock.now_ms())
+                .attr("session_id", cfg.session_id.as_str())
+                .attr("lane", cfg.lane.as_str())
+                .attr("model", cfg.model.as_str())
+                .attr("status", report.status.as_str())
+                .attr("steps", report.steps)
+                .attr("input_tokens", report.input_tokens)
+                .attr("output_tokens", report.output_tokens)
+                .attr("cache_read_tokens", report.cache_read_tokens)
+                .attr("cache_write_tokens", report.cache_write_tokens)
+                .attr("compacted", report.compacted)
+                .attr("mid_loop_compactions", report.mid_loop_compactions)
+                .attr("overflow_retries", report.overflow_retries),
+        );
+        report.events = self.sink.names();
+        report
     }
 
     /// Runs a journaled turn using an `Arc<dyn ModelExecutor>` so in-process sub-agents spawned
@@ -2980,10 +3563,11 @@ impl Daemon {
     fn render(&self, key: &str, outcome: TurnOutcome, compacted: bool) -> TurnReport {
         let mut r = report(key, "", "");
         r.compacted = compacted;
-        r.events = self.sink.names();
-        let set_usage = |r: &mut TurnReport, u: &ouro_core::Usage| {
+        let set_usage = |r: &mut TurnReport, u: &Usage| {
             r.input_tokens = u.input_tokens;
             r.output_tokens = u.output_tokens;
+            r.cache_read_tokens = u.cache_read_tokens;
+            r.cache_write_tokens = u.cache_write_tokens;
         };
         match outcome {
             TurnOutcome::Completed {
@@ -3096,6 +3680,8 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         cancel: CancelToken,
     ) -> Result<TurnReport> {
+        let canonical = self.canonical_request(req);
+        let req: &TurnRequest = &canonical;
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         let session_lock = self.session_lock(&req.session);
@@ -3105,37 +3691,60 @@ impl Daemon {
             return Err(DaemonError::NoPendingApproval(req.session.clone()));
         }
         let hooks = Arc::new(self.hooks()?);
-        let cfg_preview = self.turn_config(req, &model_name, &history, shared.base_tools.as_ref());
-        let active_tools = self.tools_with_subagents(shared, &hooks, cfg_preview, child_model);
-        let cfg = self.turn_config(req, &model_name, &history, active_tools.as_ref());
+        let active_tools = self.tools_with_subagents(
+            shared,
+            &hooks,
+            self.subagent_turn_config(req, &model_name),
+            child_model,
+        );
+        // The resumed turn goes on under the evidence its own user message already carries.
+        let cfg = self.conversation_turn_config(req, &model_name);
         let model = SessionMediaExecutor::new(
             model,
             self.bundle.root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
+        let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
+        let tool_ctx = compaction_tool_ctx(&cfg);
+        let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+        // Everything from here on is new: the turn's evidence is already in the saved history.
+        let turn_start = history.len();
+        let looped = CompactingExecutor::new(
+            &model,
+            &compactor,
+            &tool_ctx,
+            &transcripts,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            TurnGuard {
+                start: turn_start,
+                evidence_first: false,
+            },
+        );
         let rng = OsRng;
         let deps = self.deps(
-            &model,
+            &looped,
             active_tools.as_ref(),
             &hooks,
             &shared.arc,
             &cancel,
             &rng,
         );
-        let turn_start = history.len();
-        let mut checkpoint = |history: &[Message]| self.checkpoint_history(&req.session, history);
+        let mut checkpoint =
+            |history: &[Message]| self.checkpoint_history(&req.session, &looped.saved(history));
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
         };
         let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer)?;
-        self.save_history(&req.session, &history)?;
+        self.save_history(&req.session, &looped.saved(&history))?;
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
         let mut report = self.render("resume", outcome, false);
+        looped.annotate(&mut report);
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
-        Ok(report)
+        Ok(self.finish(&cfg, report))
     }
 
     /// Resolves the session from the pending approval checkpoint (unless overridden) and decides it.

@@ -18,6 +18,7 @@ use ouro_daemon::{
     SchedulerConfig, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
+use ouro_mind::prompt::turn_context_of;
 use ouro_providers::{FailoverChain, FailoverEntry};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::StagedMedia;
@@ -771,7 +772,12 @@ fn a_provider_failure_at_step_two_keeps_step_one_in_saved_history() {
     let (_, saved) = saved_history(&root, "cli");
     assert_eq!(saved.len(), 3, "{saved:?}");
     assert_eq!(saved[0].role, Role::User);
-    assert_eq!(saved[0].text(), "Which reminders do I have?");
+    // The user turn is saved with the harness's evidence in front of what the sender wrote.
+    let evidence = turn_context_of(&saved[0]).expect("the saved turn keeps its evidence");
+    assert_eq!(
+        saved[0].text(),
+        format!("{evidence}Which reminders do I have?")
+    );
     assert_eq!(
         saved[1].tool_uses(),
         [("call-list-1", "list_scheduled_tasks", &json!({}))]

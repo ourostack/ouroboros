@@ -30,7 +30,7 @@ use ouro_daemon::{CredentialSource, Daemon, DaemonTools, TurnRequest};
 use ouro_mind::{
     Bundle, CompactionConfig, CompactionContext, CompactionError, Compactor, ContextBudget,
     DeskKind, DeskRecord, FallbackReason, FlushOutcome, LaneName, MemoryTranscriptSink,
-    PromptInput, TranscriptError, TranscriptSink, assemble,
+    PromptInput, TranscriptError, TranscriptSink, assemble, prompt::turn_context_of,
 };
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -359,8 +359,8 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     }
     assertions += 1;
 
-    // Assert Breakpoint 1 (system[0]) text + cache_control AND sorted tool catalog digest are
-    // 100% invariant across all 4 calls!
+    // Assert Breakpoint 1 (the one system block) text + cache_control AND sorted tool catalog
+    // digest are 100% invariant across all 4 calls!
     let base_bp1 = captured[0].system.first();
     let base_tool_digest = tool_catalog_digest(&captured[0].tools);
     let base_tool_names: Vec<&str> = captured[0].tools.iter().map(|t| t.name.as_str()).collect();
@@ -376,12 +376,23 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
             "baseline Breakpoint 1 or tool sorting invalid",
         );
     }
+    // The turn's evidence rides on its own user message: the latest one carrying a turn context.
+    let evidence = |req: &ModelRequest| -> String {
+        req.messages
+            .iter()
+            .rev()
+            .find_map(turn_context_of)
+            .unwrap_or_default()
+            .to_string()
+    };
     for (idx, req) in captured.iter().enumerate() {
-        if req.system.first() != base_bp1 {
+        if req.system.len() != 1 || req.system.first() != base_bp1 {
             return fail(
                 id,
                 assertions,
-                format!("Breakpoint 1 drifted on model call {idx}"),
+                format!(
+                    "Breakpoint 1 drifted or a second system block appeared on model call {idx}"
+                ),
             );
         }
         if tool_catalog_digest(&req.tools) != base_tool_digest {
@@ -391,21 +402,23 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
                 format!("tool catalog digest drifted on model call {idx}"),
             );
         }
-        if req.system.get(1).is_none_or(|b| b.cache_control.is_some()) {
+        if evidence(req).is_empty() {
             return fail(
                 id,
                 assertions,
-                format!("volatile_context block missing or cached on call {idx}"),
+                format!("turn context missing from the current user turn on call {idx}"),
             );
         }
     }
     assertions += 2;
 
-    // Assert volatile_context changed genuinely across the 3 turns (date, sense, sender, trust).
-    let v0 = &captured[0].system[1].text;
-    let v1 = &captured[1].system[1].text;
-    let v3 = &captured[3].system[1].text;
-    let volatile_ok = v0.contains("2026-12-01T")
+    // Assert the turn context changed genuinely across the 3 turns (date, sense, sender, trust)
+    // and stayed the same across turn 2's two steps.
+    let v0 = &evidence(&captured[0]);
+    let v1 = &evidence(&captured[1]);
+    let v3 = &evidence(&captured[3]);
+    let volatile_ok = evidence(&captured[2]) == *v1
+        && v0.contains("2026-12-01T")
         && v0.contains("sense: cli")
         && v0.contains("Alex Synthetic")
         && v0.contains("trust: Family")
@@ -423,7 +436,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
             id,
             assertions,
             format!(
-                "volatile_context did not track turn metadata cleanly: v0={v0:?}, v1={v1:?}, v3={v3:?}"
+                "turn context did not track turn metadata cleanly: v0={v0:?}, v1={v1:?}, v3={v3:?}"
             ),
         );
     }
@@ -492,7 +505,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
         id,
         assertions,
         format!(
-            "Breakpoint 1 & {}-tool catalog digest stayed 100% invariant across 3 multi-turn/tool-use turns while uncached volatile_context tracked date/sense/sender/trust and BP3 advanced without mutating disk history; wire: {}",
+            "Breakpoint 1 & {}-tool catalog digest stayed 100% invariant across 3 multi-turn/tool-use turns while the current user turn's turn context tracked date/sense/sender/trust and BP3 advanced without mutating disk history; wire: {}",
             base_tool_names.len(),
             wire.summary()
         ),
@@ -504,12 +517,10 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
 // -------------------------------------------------------------------------
 
 /// Whether a turn must be able to reuse the previous turn's whole payload, conversation history
-/// included. Volatile turn metadata (`time_utc`, `sense`, `sender`, `trust`) still rides in an
-/// uncached system block ahead of the history, so the next turn reuses only the tools and the
-/// stable system block, and every message breakpoint is written for nothing. Flip this to `true`
-/// in the change that moves volatile metadata behind the history; from then on losing history
-/// reuse fails the eval.
-pub const HISTORY_PREFIX_REUSE_REQUIRED: bool = false;
+/// included. Volatile turn metadata (`time_utc`, `sense`, `sender`, `trust`) rides on each turn's
+/// own user message behind the history, so everything ahead of the history stays identical
+/// between turns, and losing history reuse fails the eval.
+pub const HISTORY_PREFIX_REUSE_REQUIRED: bool = true;
 
 const WIRE_MODEL: &str = "eval-wire-model";
 const WIRE_FAMILY: &str = "anthropic-messages";

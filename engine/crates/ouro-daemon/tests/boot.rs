@@ -15,6 +15,7 @@ use ouro_daemon::{
     Daemon, DaemonError, DaemonTurnRunner, SyntheticModel, TurnRequest, build_lane_executor,
     format_utc_iso8601, provider_settings,
 };
+use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
 use ouro_sense_host::identity::BoundSender;
@@ -512,6 +513,28 @@ impl ModelExecutor for CapturingSynthetic {
     }
 }
 
+/// The harness's evidence for the request's current turn: the `<turn_context>` block opening
+/// the latest user message that carries one. It must carry no cache mark of its own.
+fn turn_context(req: &ModelRequest) -> &str {
+    let current = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| turn_context_of(m).is_some())
+        .expect("the current user turn carries its turn context");
+    assert!(
+        matches!(
+            current.content[0],
+            ContentBlock::Text {
+                cache_control: None,
+                ..
+            }
+        ),
+        "the current turn's evidence carries no cache mark"
+    );
+    turn_context_of(current).unwrap()
+}
+
 #[test]
 fn utc_iso8601_formatter_handles_epoch_leap_day_and_modern_timestamps() {
     assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
@@ -580,30 +603,26 @@ fn turn_preserves_cache_breakpoints_populates_volatile_context_and_propagates_la
         })
     );
 
-    // Breakpoint 1 (system[0]) is cached and byte-identical even after clock advances!
-    assert_eq!(seen[0].system.len(), 2);
+    // Breakpoint 1: the one system block is cached and byte-identical even after the clock
+    // advances.
+    assert_eq!(seen[0].system.len(), 1);
     assert!(seen[0].system[0].cache_control.is_some());
-    assert_eq!(seen[0].system[0], seen[1].system[0]);
+    assert_eq!(seen[0].system, seen[1].system);
 
-    // Volatile context (system[1]) is uncached and includes UTC time, sense, sender, and trust.
-    assert!(seen[0].system[1].cache_control.is_none());
+    // Volatile context rides on the current user turn and includes UTC time, sense, sender, and
+    // trust.
+    let (first, second) = (turn_context(&seen[0]), turn_context(&seen[1]));
+    assert!(first.contains("time_utc: 2026-01-01T00:00:00Z"), "{first}");
     assert!(
-        seen[0].system[1]
-            .text
-            .contains("time_utc: 2026-01-01T00:00:00Z")
+        second.contains("time_utc: 2026-01-01T00:01:00Z"),
+        "{second}"
     );
+    assert!(first.contains("sense: teams"), "{first}");
     assert!(
-        seen[1].system[1]
-            .text
-            .contains("time_utc: 2026-01-01T00:01:00Z")
+        first.contains("sender: Ari (friend_id: friend-ari)"),
+        "{first}"
     );
-    assert!(seen[0].system[1].text.contains("sense: teams"));
-    assert!(
-        seen[0].system[1]
-            .text
-            .contains("sender: Ari (friend_id: friend-ari)")
-    );
-    assert!(seen[0].system[1].text.contains("trust: Family"));
+    assert!(first.contains("trust: Family"), "{first}");
 
     // Breakpoint 2: tool descriptors are deterministically sorted.
     let tool_names: Vec<&str> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
@@ -671,9 +690,9 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
 
     let seen = model.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].system.len(), 1);
     assert!(seen[0].system[0].cache_control.is_some());
-    assert!(seen[0].system[1].cache_control.is_none());
-    let volatile = &seen[0].system[1].text;
+    let volatile = turn_context(&seen[0]);
     assert!(
         volatile.contains("time_utc: 2026-01-01T00:00:00Z"),
         "{volatile}"
@@ -710,7 +729,7 @@ fn volatile_context_normalizes_cli_and_local_transport_to_cli() {
     let seen = model.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     for (idx, req) in seen.iter().enumerate() {
-        let volatile = &req.system[1].text;
+        let volatile = turn_context(req);
         assert!(
             volatile.contains("sense: cli"),
             "turn {idx} expected `sense: cli`, got: {volatile}"
@@ -830,7 +849,7 @@ fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
 }
 
 #[test]
-fn session_start_hook_injected_context_reaches_uncached_system_block() {
+fn session_start_hook_injected_context_reaches_the_turn_context() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
     write(
@@ -852,13 +871,13 @@ fn session_start_hook_injected_context_reaches_uncached_system_block() {
     d.run_turn(&TurnRequest::new("hook-ctx", "hi"), model.as_ref())
         .unwrap();
     let seen = model.seen.lock().unwrap();
+    assert_eq!(seen[0].system.len(), 1);
     assert!(seen[0].system[0].cache_control.is_some());
     assert!(!seen[0].system[0].text.contains("session hook note"));
-    assert!(seen[0].system[1].cache_control.is_none());
+    let volatile = turn_context(&seen[0]);
     assert!(
-        seen[0].system[1]
-            .text
-            .contains("session hook note: verify builds")
+        volatile.contains("session hook note: verify builds"),
+        "{volatile}"
     );
 }
 
@@ -954,8 +973,13 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
     let seen = model.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let user_msg = &seen[0].messages[0];
-    assert_eq!(user_msg.content.len(), 2, "text + 1 vlm_safe PNG only");
-    match &user_msg.content[1] {
+    assert!(turn_context_of(user_msg).is_some());
+    assert_eq!(
+        user_msg.content.len(),
+        3,
+        "turn context + text + 1 vlm_safe PNG only"
+    );
+    match &user_msg.content[2] {
         ContentBlock::Media {
             handle,
             mime_type,

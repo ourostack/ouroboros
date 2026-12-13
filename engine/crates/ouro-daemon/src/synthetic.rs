@@ -37,7 +37,20 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
     }) {
         format!("synthetic: tool result: {}", clip(result))
     } else {
-        let user = last.map(|m| m.text()).unwrap_or_default();
+        // What the sender wrote: the harness's `<turn_context>` evidence block is not theirs.
+        let user = last
+            .map(|m| {
+                let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
+                m.content
+                    .iter()
+                    .skip(skip)
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
         if let Some(rest) = user.strip_prefix("/tool ") {
             let (name, raw) = rest.split_once(' ').unwrap_or((rest, "{}"));
             let input = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));
