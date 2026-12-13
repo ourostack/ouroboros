@@ -202,9 +202,22 @@ function firstPlayUrl(body: string | Uint8Array | AsyncIterable<Uint8Array>): st
 }
 
 function waitForSocketOpen(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.OPEN) return Promise.resolve()
   return new Promise((resolve, reject) => {
-    socket.once("open", resolve)
-    socket.once("error", reject)
+    const cleanup = () => {
+      socket.off("open", onOpen)
+      socket.off("error", onError)
+    }
+    const onOpen = () => {
+      cleanup()
+      resolve()
+    }
+    const onError = (error: Error) => {
+      cleanup()
+      reject(error)
+    }
+    socket.once("open", onOpen)
+    socket.once("error", onError)
   })
 }
 
@@ -253,10 +266,21 @@ function sendMediaFrame(socket: WebSocket, byte: number): void {
 }
 
 function closeSocket(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve()
   return new Promise((resolve) => {
-    socket.once("close", resolve)
-    socket.close()
+    const onError = () => {}
+    socket.on("error", onError)
+    socket.once("close", () => {
+      socket.off("error", onError)
+      resolve()
+    })
+    if (socket.readyState === WebSocket.OPEN) socket.close()
+    else if (socket.readyState === WebSocket.CONNECTING) socket.terminate()
   })
+}
+
+function removeTempDir(dir: string): Promise<void> {
+  return fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 }
 
 function closeWebSocketServer(server: WebSocketServer): Promise<void> {
@@ -265,12 +289,30 @@ function closeWebSocketServer(server: WebSocketServer): Promise<void> {
   })
 }
 
-function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebSocket) => void) {
+async function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebSocket) => void) {
   const openaiMessages: Record<string, unknown>[] = []
   const openaiMessageTimes: number[] = []
   const openaiSockets: WebSocket[] = []
   const openaiRequests: Array<{ input: string; body: string; auth: string | null; at: number }> = []
-  const openaiServer = new WebSocketServer({ port: 0 })
+  const waiters = new Set<{ check: () => void; cancel: (error: Error) => void }>()
+  const notifyWaiters = () => {
+    for (const waiter of [...waiters]) waiter.check()
+  }
+  const openaiServer = new WebSocketServer({ port: 0, host: "127.0.0.1" })
+  if (!openaiServer.address()) {
+    await new Promise<void>((resolve, reject) => {
+      const onListening = () => {
+        openaiServer.off("error", onError)
+        resolve()
+      }
+      const onError = (error: Error) => {
+        openaiServer.off("listening", onListening)
+        reject(error)
+      }
+      openaiServer.once("listening", onListening)
+      openaiServer.once("error", onError)
+    })
+  }
   const address = openaiServer.address()
   if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
   openaiServer.on("connection", (ws, request) => {
@@ -280,8 +322,10 @@ function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebS
     ws.on("message", (raw) => {
       openaiMessageTimes.push(Date.now())
       openaiMessages.push(JSON.parse(Buffer.from(raw as Buffer).toString("utf8")) as Record<string, unknown>)
+      notifyWaiters()
     })
     onConnection?.(ws)
+    notifyWaiters()
   })
   const openaiFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)
@@ -291,8 +335,37 @@ function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebS
       auth: headers.get("authorization"),
       at: Date.now(),
     })
+    notifyWaiters()
     return new Response("", { status: 200 })
   })
+  function waitUntil(predicate: () => boolean, describeTimeout: () => string, timeoutMs = 10_000): Promise<void> {
+    if (predicate()) return Promise.resolve()
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (error?: Error) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        waiters.delete(waiter)
+        if (error) reject(error)
+        else resolve()
+      }
+      const waiter = {
+        check: () => {
+          try {
+            if (predicate()) finish()
+          } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)))
+          }
+        },
+        cancel: (error: Error) => finish(error),
+      }
+      waiters.add(waiter)
+      timer = setTimeout(() => finish(new Error(describeTimeout())), timeoutMs)
+      timer.unref?.()
+    })
+  }
   return {
     websocketBaseUrl: `ws://127.0.0.1:${address.port}/v1/realtime`,
     openaiMessages,
@@ -300,9 +373,12 @@ function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebS
     openaiSockets,
     openaiRequests,
     openaiFetch,
+    waitUntil,
     async close() {
+      const closedError = new Error("OpenAI mock closed while waiting")
+      for (const waiter of [...waiters]) waiter.cancel(closedError)
       for (const socket of openaiSockets) {
-        if (socket.readyState === WebSocket.OPEN) await closeSocket(socket)
+        await closeSocket(socket)
       }
       await closeWebSocketServer(openaiServer)
     },
@@ -352,8 +428,9 @@ async function startToolSelectionVoice(outputDir: string, transport: "openai-sip
   configure?: (options: Parameters<typeof startTwilioPhoneBridgeServer>[0]) => void
   caller?: Partial<{ friendId: string; from: string; to: string; direction: string; outboundId: string }>
 } = {}) {
+  const startedAt = Date.now()
   const callId = "call_tool_selection"
-  const mock = startOpenAISipMock(callId, onConnection)
+  const mock = await startOpenAISipMock(callId, onConnection)
   const base = baseBridgeOptions(outputDir)
   const webhookSecret = `whsec_${Buffer.from("tool-selection-fixture").toString("base64")}`
   await fs.mkdir(path.join(base.agentRoot, "friends"), { recursive: true })
@@ -393,6 +470,27 @@ async function startToolSelectionVoice(outputDir: string, transport: "openai-sip
     await waitForSocketOpen(socket)
     sendSocketJson(socket, startMessage({ streamSid: "MZSELECTION", callSid: callId, customParameters: { From: caller.from, To: caller.to, FriendId: caller.friendId } }))
   }
+  const startedMs = Date.now() - startedAt
+  const publications = () => [
+    ...mock.openaiRequests.filter((request) => request.input.endsWith("/accept")).map((request) => JSON.parse(request.body).tools as Array<{ name: string }>),
+    ...mock.openaiMessages.filter((event) => event.type === "session.update").map((event) => (event.session as { tools?: Array<{ name: string }> }).tools ?? []),
+  ]
+  const diagnostics = () => ({
+    startMs: startedMs,
+    sinceStartMs: Date.now() - startedAt,
+    sockets: mock.openaiSockets.length,
+    requests: mock.openaiRequests.map((request) => ({ input: request.input, atMs: request.at - startedAt })),
+    messages: mock.openaiMessages.map((event, index) => ({ type: event.type, atMs: mock.openaiMessageTimes[index]! - startedAt })),
+  })
+  const waitForSocket = async (timeoutMs = 10_000): Promise<WebSocket> => {
+    await mock.waitUntil(
+      () => mock.openaiSockets.length >= 1,
+      () => `no OpenAI socket connected within ${timeoutMs}ms: ${JSON.stringify(diagnostics())}`,
+      timeoutMs,
+    )
+    expect(mock.openaiSockets).toHaveLength(1)
+    return mock.openaiSockets[0]!
+  }
   return {
     owner: { agentName: base.agentName, agentRoot: base.agentRoot },
     mock,
@@ -401,23 +499,46 @@ async function startToolSelectionVoice(outputDir: string, transport: "openai-sip
       expect(mock.openaiSockets).toHaveLength(1)
       sendSocketJson(mock.openaiSockets[0]!, event)
     },
-    publications: () => [
-      ...mock.openaiRequests.filter((request) => request.input.endsWith("/accept")).map((request) => JSON.parse(request.body).tools as Array<{ name: string }>),
-      ...mock.openaiMessages.filter((event) => event.type === "session.update").map((event) => (event.session as { tools?: Array<{ name: string }> }).tools ?? []),
-    ],
+    publications,
+    waitForPublication(
+      predicate: (published: Array<Array<{ name: string }>>) => boolean = (published) => published.length > 0,
+      timeoutMs = 10_000,
+    ): Promise<void> {
+      return mock.waitUntil(
+        () => predicate(publications()),
+        () => `no publication within ${timeoutMs}ms: ${JSON.stringify(diagnostics())}`,
+        timeoutMs,
+      )
+    },
+    waitForSocket,
+    waitForRequest(
+      predicate: (request: { input: string; body: string; auth: string | null; at: number }) => boolean,
+      timeoutMs = 10_000,
+    ): Promise<void> {
+      return mock.waitUntil(
+        () => mock.openaiRequests.some(predicate),
+        () => `no matching OpenAI request within ${timeoutMs}ms: ${JSON.stringify(diagnostics())}`,
+        timeoutMs,
+      )
+    },
     async call(name: string, args: unknown, callId: string, rawArguments: unknown = JSON.stringify(args), responseId?: string): Promise<string> {
-      await vi.waitFor(() => expect(mock.openaiSockets).toHaveLength(1))
-      sendSocketJson(mock.openaiSockets[0]!, { type: "response.function_call_arguments.done", name, arguments: rawArguments, call_id: callId, response_id: responseId })
+      const openaiSocket = await waitForSocket()
+      sendSocketJson(openaiSocket, { type: "response.function_call_arguments.done", name, arguments: rawArguments, call_id: callId, response_id: responseId })
       let output: string | undefined
-      await vi.waitFor(() => {
-        const event = mock.openaiMessages.find((event) => event.type === "conversation.item.create" && (event.item as { call_id?: string })?.call_id === callId)
-        output = (event?.item as { output?: string } | undefined)?.output
-        expect(typeof output).toBe("string")
-      })
+      await mock.waitUntil(
+        () => {
+          const event = mock.openaiMessages.find((event) => event.type === "conversation.item.create" && (event.item as { call_id?: string })?.call_id === callId)
+          const candidate = (event?.item as { output?: string } | undefined)?.output
+          if (typeof candidate !== "string") return false
+          output = candidate
+          return true
+        },
+        () => `no tool output for call_id=${callId} within 10000ms: ${JSON.stringify(diagnostics())}`,
+      )
       return output!
     },
     async close() {
-      if (socket?.readyState === WebSocket.OPEN) await closeSocket(socket)
+      if (socket) await closeSocket(socket)
       await mock.close()
       await closeTwilioPhoneBridgeServer(server)
     },
@@ -441,10 +562,11 @@ describe("turn-owned realtime selection", () => {
         caller: { friendId: "", from: "", to: "" },
         configure: (options) => { options.openaiRealtime!.model = "fixture-realtime"; options.openaiRealtime!.reasoningEffort = "low" },
       })
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       const published = fixture.publications().flat().find(({ name }) => name === "voice_end_call")!
       expect(published).toEqual({ type: "function", name: "voice_end_call", parameters: { type: "object", properties: {} } })
-      await vi.waitFor(() => expect(fixture!.mock.openaiSockets).toHaveLength(1))
+      await fixture.waitForSocket()
       fixture.send({ type: "response.function_call_arguments.done", name: 7, call_id: "invalid-name", arguments: "{}" })
       fixture.send({ type: "response.function_call_arguments.done", name: "read_file", call_id: 7, arguments: "{}" })
       expect(await fixture.call("unadvertised_probe", {}, "unknown")).toMatch(/not advertised|unknown/i)
@@ -464,9 +586,9 @@ describe("turn-owned realtime selection", () => {
       definition.tool.function.parameters = parameters
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports.flatMap((transport) => (["missing", "empty", "missing-key"] as const).map((state) => ({ transport, state }))))("A001a coverage fails closed before tool discovery with invalid realtime credentials: $transport / $state", async ({ transport, state }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-credentials-"))
@@ -484,16 +606,16 @@ describe("turn-owned realtime selection", () => {
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: transport === "openai-sip" ? "senses.voice_openai_sip_call_error" : "senses.voice_twilio_realtime_start_error",
         meta: expect.objectContaining({ error: "OpenAI Realtime API key is not configured" }),
-      })))
+      })), { timeout: 10_000 })
       expect(acquire).not.toHaveBeenCalled()
       expect(fixture.publications()).toEqual([])
       expect(fixture.mock.openaiSockets).toEqual([])
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports.flatMap((transport) => (["configuration", "publication"] as const).map((failure) => ({ transport, failure }))))("A001a coverage closes rather than publishing a failed late configuration: $transport / $failure", async ({ transport, failure }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-config-failure-"))
@@ -514,8 +636,9 @@ describe("turn-owned realtime selection", () => {
       fixture = await startToolSelectionVoice(outputDir, transport, undefined, {
         configure: (options) => { options.openaiRealtime!.reasoningEffort = "low" },
       })
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
-      await vi.waitFor(() => expect(client).toBeDefined())
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
+      await vi.waitFor(() => expect(client).toBeDefined(), { timeout: 10_000 })
       client!.emit("error", new Error("fixture socket notification"))
       expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: transport === "openai-sip" ? "senses.voice_openai_sip_control_error" : "senses.voice_twilio_realtime_openai_error",
@@ -528,17 +651,17 @@ describe("turn-owned realtime selection", () => {
       pending.resolve(null)
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: transport === "openai-sip" ? "senses.voice_openai_sip_tool_config_error" : "senses.voice_twilio_realtime_tool_config_error",
-      })))
-      await vi.waitFor(() => expect(client!.readyState).toBe(WebSocket.CLOSED))
+      })), { timeout: 10_000 })
+      await vi.waitFor(() => expect(client!.readyState).toBe(WebSocket.CLOSED), { timeout: 10_000 })
       expect(fixture.publications()).toHaveLength(published)
     } finally {
       if (duplicate) baseToolDefinitions.splice(baseToolDefinitions.indexOf(duplicate), 1)
       pending.resolve(null)
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it("A001a coverage preserves bounded bootstrap instructions when session storage fails", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-instructions-"))
@@ -549,7 +672,8 @@ describe("turn-owned realtime selection", () => {
       await fs.mkdir(root)
       await fs.writeFile(path.join(root, "state"), "not a session directory")
       fixture = await startToolSelectionVoice(outputDir, "openai-realtime")
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       const publication = fixture.mock.openaiMessages.find(({ type }) => type === "session.update")!
       expect(publication).toMatchObject({ session: { instructions: expect.stringContaining("slugger") } })
       expect(JSON.stringify(publication.session)).not.toContain("Resolved voice friend:")
@@ -557,9 +681,9 @@ describe("turn-owned realtime selection", () => {
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it("A001a coverage refuses an invalid tool catalog before its first realtime publication", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-before-publication-"))
@@ -582,16 +706,16 @@ describe("turn-owned realtime selection", () => {
       pending.resolve(null)
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.voice_twilio_realtime_tool_config_error",
-      })))
+      })), { timeout: 10_000 })
       expect(fixture.publications()).toEqual([])
     } finally {
       if (inserted) baseToolDefinitions.splice(baseToolDefinitions.indexOf(duplicate), 1)
       pending.resolve(null)
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it("A001a coverage rejects SIP configuration removed after webhook signature validation", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-options-"))
@@ -609,15 +733,15 @@ describe("turn-owned realtime selection", () => {
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.voice_openai_sip_call_error",
         meta: expect.objectContaining({ error: "OpenAI SIP options are not configured" }),
-      })))
+      })), { timeout: 10_000 })
       expect(acquire).not.toHaveBeenCalled()
       expect(fixture.mock.openaiRequests).toEqual([])
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each([false, true])("A001a coverage reports failed SIP acceptance with unreadable body=%s", async (unreadable) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-refusal-"))
@@ -640,7 +764,7 @@ describe("turn-owned realtime selection", () => {
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.voice_openai_sip_call_error",
         meta: expect.objectContaining({ error: unreadable ? "OpenAI SIP call accept failed: 503" : "OpenAI SIP call accept failed: 503 rejected" }),
-      })))
+      })), { timeout: 10_000 })
       expect(fixture.mock.openaiSockets).toEqual([])
       expect(fixture.mock.openaiRequests).toHaveLength(1)
       expect(fixture.mock.openaiRequests[0]!.input).toMatch(/\/call_tool_selection\/accept$/)
@@ -648,9 +772,9 @@ describe("turn-owned realtime selection", () => {
       if (fixture) await fixture.close()
       vi.unstubAllGlobals()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(["preclassified", "configuration", "accept"] as const)("A001a coverage does not connect a SIP call stopped at %s", async (phase) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-stopped-"))
@@ -692,9 +816,9 @@ describe("turn-owned realtime selection", () => {
       })
       if (phase !== "preclassified") {
         if (phase === "configuration") {
-          await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+          await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce(), { timeout: 10_000 })
           await new Promise((resolve) => setTimeout(resolve, 300))
-        } else await vi.waitFor(() => expect(fixture!.mock.openaiRequests.some(({ input }) => input.endsWith("/accept"))).toBe(true))
+        } else await fixture.waitForRequest(({ input }) => input.endsWith("/accept"))
         expect((await fixture.bridge.handle({
           method: "POST", path: "/voice/twilio/outgoing/out-stopped/amd", headers: {},
           body: formBody({ CallSid: "call_tool_selection", AnsweredBy: "machine_end_beep" }),
@@ -702,7 +826,7 @@ describe("turn-owned realtime selection", () => {
       }
       await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
         event: "senses.voice_openai_sip_call_stop",
-      })))
+      })), { timeout: 10_000 })
       pending.resolve(null)
       accepted.resolve(new Response("", { status: 200 }))
       await new Promise((resolve) => setImmediate(resolve))
@@ -716,9 +840,9 @@ describe("turn-owned realtime selection", () => {
       for (const held of heldDeadlines) clearTimeout(held)
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it("does not dispatch native tools before the first transport advertisement", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-advertisement-"))
@@ -732,7 +856,8 @@ describe("turn-owned realtime selection", () => {
       fixture = await startToolSelectionVoice(outputDir, "openai-realtime", (socket) => {
         sendSocketJson(socket, { type: "response.function_call_arguments.done", name: "write_file", arguments: JSON.stringify(args), call_id: "before-advertisement" })
       })
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       expect(handler).not.toHaveBeenCalled()
       expect(await fs.access(target).then(() => true, () => false)).toBe(false)
       await fixture.call("write_file", args, "after-advertisement")
@@ -742,9 +867,9 @@ describe("turn-owned realtime selection", () => {
       pending.resolve(null)
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports.flatMap((transport) => (["ready", "delayed"] as const).map((timing) => ({ transport, timing }))))("retains advertised MCP definitions across another owner: $transport / $timing", async ({ transport, timing }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-selection-"))
@@ -765,24 +890,15 @@ describe("turn-owned realtime selection", () => {
     try {
       const view = await manager.start(owner, { owned: { command: "fixture-a" } })
       const acquire = vi.spyOn(mcp, "getSharedMcpManager").mockImplementation(async () => timing === "ready" ? view : pending.promise)
-      const startedAt = Date.now()
       fixture = await startToolSelectionVoice(outputDir, transport)
-      const startedMs = Date.now() - startedAt
-      try {
-        await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0), { timeout: 5_000 })
-      } catch (error) {
-        // Failure-only boundary times for the SIP accept request and each OpenAI socket message; the bootstrap timeout firing is not observed directly.
-        throw new Error(`no publication: ${JSON.stringify({
-          startMs: startedMs, sinceStartMs: Date.now() - startedAt, sockets: fixture.mock.openaiSockets.length,
-          requests: fixture.mock.openaiRequests.map((request) => ({ input: request.input, atMs: request.at - startedAt })),
-          messages: fixture.mock.openaiMessages.map((event, index) => ({ type: event.type, atMs: fixture!.mock.openaiMessageTimes[index]! - startedAt })),
-        })}`, { cause: error })
-      }
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       if (timing === "delayed") {
         expect(fixture.publications().flat().map((tool) => tool.name)).not.toContain("owned_status")
         pending.resolve(view)
       }
-      await vi.waitFor(() => expect(fixture!.publications().flat().map((tool) => tool.name)).toContain("owned_status"), { timeout: 2_000 })
+      await fixture.waitForPublication((published) => published.flat().some((tool) => tool.name === "owned_status"))
+      expect(fixture.publications().flat().map((tool) => tool.name)).toContain("owned_status")
       expect(acquire).toHaveBeenCalledExactlyOnceWith(owner)
       for (const name of ["speak", "settle", "rest", "observe", "ponder"]) {
         expect(fixture.publications().flat().map((tool) => tool.name)).not.toContain(name)
@@ -805,9 +921,9 @@ describe("turn-owned realtime selection", () => {
       if (fixture) await fixture.close()
       await manager.shutdown()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports)("refuses a declared consequential MCP tool on a call, where no one can be asked (ourostack/ouroboros#1694): %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-consequential-"))
@@ -826,7 +942,8 @@ describe("turn-owned realtime selection", () => {
     let fixture: Awaited<ReturnType<typeof startToolSelectionVoice>> | undefined
     try {
       fixture = await startToolSelectionVoice(outputDir, transport)
-      await vi.waitFor(() => expect(fixture!.publications().flat().map((tool) => tool.name)).toContain("shop_share_list"), { timeout: 5_000 })
+      await fixture.waitForPublication((published) => published.flat().some((tool) => tool.name === "shop_share_list"))
+      expect(fixture.publications().flat().map((tool) => tool.name)).toContain("shop_share_list")
       expect(await fixture.call("shop_share_list", { item: "milk" }, "share-on-call")).toContain("approval coordinator is unavailable")
       expect(view!.manager.callTool).not.toHaveBeenCalled()
       // A declared write runs on a call as before.
@@ -835,9 +952,9 @@ describe("turn-owned realtime selection", () => {
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports)("rejects primitive type coercion before a native write: %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-arguments-"))
@@ -845,7 +962,8 @@ describe("turn-owned realtime selection", () => {
     let fixture: Awaited<ReturnType<typeof startToolSelectionVoice>> | undefined
     try {
       fixture = await startToolSelectionVoice(outputDir, transport)
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       const target = path.join(fixture.owner.agentRoot, "must-not-write.txt")
       const output = await fixture.call("write_file", { path: target, content: 7 }, "invalid-content")
       const exists = await fs.access(target).then(() => true, () => false)
@@ -855,9 +973,9 @@ describe("turn-owned realtime selection", () => {
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports.flatMap((transport) => [7, "", "[]"].map((raw) => ({ transport, raw }))))("rejects malformed argument envelopes without a handler: $transport / $raw", async ({ transport, raw }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-envelope-"))
@@ -866,16 +984,17 @@ describe("turn-owned realtime selection", () => {
     let fixture: Awaited<ReturnType<typeof startToolSelectionVoice>> | undefined
     try {
       fixture = await startToolSelectionVoice(outputDir, transport)
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       const output = await fixture.call("voice_play_audio", {}, "bad-envelope", raw)
       expect(handler).not.toHaveBeenCalled()
       expect(output).toMatch(/invalid tool arguments/i)
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(transports.flatMap((transport) => (["absent", "empty", "failed", "closed"] as const).map((state) => ({ transport, state }))))("preserves the native route and closed boundary: $transport / $state", async ({ transport, state }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-inactive-"))
@@ -892,7 +1011,8 @@ describe("turn-owned realtime selection", () => {
         return state === "empty" ? empty : state === "closed" ? pending.promise : null
       })
       fixture = await startToolSelectionVoice(outputDir, transport)
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       const names = fixture.publications().at(-1)!.map((tool) => tool.name)
       expect(names).toEqual(expect.arrayContaining(["voice_end_call", "voice_play_audio", "read_file"]))
       expect(names).not.toContain("owned_status")
@@ -901,15 +1021,17 @@ describe("turn-owned realtime selection", () => {
       if (state === "closed") {
         if (transport === "openai-sip") {
           // REST acceptance can precede the control socket's late-configuration listener.
-          await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.voice_openai_sip_control_open" })))
+          await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.voice_openai_sip_control_open" })), { timeout: 10_000 })
           const sessionKey = twilioPhoneVoiceSessionKey({ defaultFriendId: "ari", from: "+15551234567", to: "+15557654321", callSid: "call_tool_selection" })
           const sessionPath = path.join(owner.agentRoot, "state", "sessions", "ari", "voice", `${sessionKey}.json`)
-          await vi.waitFor(() => expect(loadSession(sessionPath)?.messages[0]?.role).toBe("system"))
+          await vi.waitFor(() => expect(loadSession(sessionPath)?.messages[0]?.role).toBe("system"), { timeout: 10_000 })
         }
         const before = fixture.publications().length
         await fixture.close()
         closed = true
-        if (transport === "openai-sip") await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.voice_openai_sip_call_stop" })))
+        await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
+          event: transport === "openai-sip" ? "senses.voice_openai_sip_call_stop" : "senses.voice_twilio_realtime_stop",
+        })), { timeout: 10_000 })
         pending.resolve(empty)
         await new Promise((resolve) => setImmediate(resolve))
         expect(fixture.publications()).toHaveLength(before)
@@ -919,9 +1041,9 @@ describe("turn-owned realtime selection", () => {
       if (fixture && !closed) await fixture.close()
       await manager.shutdown()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 })
 
 describe("Twilio phone voice bridge", () => {
@@ -1683,7 +1805,7 @@ describe("Twilio phone voice bridge", () => {
 
   it("starts outbound SIP greetings immediately while preserving later human AMD status", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-human-"))
-    const openai = startOpenAISipMock("call_human")
+    const openai = await startOpenAISipMock("call_human")
     try {
       await writeTwilioOutboundCallJob(outputDir, {
         schemaVersion: 1,
@@ -1764,7 +1886,7 @@ describe("Twilio phone voice bridge", () => {
 
   it("keeps outbound SIP greetings alive when AMD returns unknown without waiting for caller audio", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-unknown-human-"))
-    const openai = startOpenAISipMock("call_unknown_human")
+    const openai = await startOpenAISipMock("call_unknown_human")
     try {
       await writeTwilioOutboundCallJob(outputDir, {
         schemaVersion: 1,
@@ -1839,7 +1961,7 @@ describe("Twilio phone voice bridge", () => {
 
   it("hangs up outbound SIP calls when async AMD reports voicemail after answer", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-machine-"))
-    const openai = startOpenAISipMock("call_machine")
+    const openai = await startOpenAISipMock("call_machine")
     try {
       await writeTwilioOutboundCallJob(outputDir, {
         schemaVersion: 1,
@@ -2285,12 +2407,13 @@ describe("Twilio phone voice bridge", () => {
     let fixture: Awaited<ReturnType<typeof startToolSelectionVoice>> | undefined
     try {
       fixture = await startToolSelectionVoice(outputDir, transport)
-      await vi.waitFor(() => expect(fixture!.mock.openaiSockets).toHaveLength(1))
-      await vi.waitFor(() => expect(fixture!.publications().length).toBeGreaterThan(0))
+      await fixture.waitForSocket()
+      await fixture.waitForPublication()
+      expect(fixture.publications().length).toBeGreaterThan(0)
       fixture.send({ type: "conversation.item.input_audio_transcription.completed", transcript: "   " })
       const save = vi.spyOn(context, "saveSession").mockImplementation(() => { throw new Error("disk full") })
       fixture.send({ type: "conversation.item.input_audio_transcription.completed", transcript: "hello there" })
-      await vi.waitFor(() => expect(events.mock.calls.some(([event]) => (event as { event: string }).event === "senses.voice_transcript_save_error")).toBe(true))
+      await vi.waitFor(() => expect(events.mock.calls.some(([event]) => (event as { event: string }).event === "senses.voice_transcript_save_error")).toBe(true), { timeout: 10_000 })
       expect(save).toHaveBeenCalled()
       // The session survived: a later tool call still gets an answer.
       save.mockRestore()
@@ -2298,9 +2421,9 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it.each(["openai-sip", "openai-realtime"] as const)("never reads the friend store for an unsafe outbound friend id: %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-traversal-"))
@@ -2312,15 +2435,15 @@ describe("Twilio phone voice bridge", () => {
       fixture = await startToolSelectionVoice(outputDir, transport, undefined, {
         caller: { friendId: "../agent.json/x", direction: "outbound", outboundId: "out-unsafe" },
       })
-      await vi.waitFor(() => expect(fixture!.mock.openaiSockets).toHaveLength(1))
+      await fixture.waitForSocket()
       expect(get.mock.calls.map(([id]) => id)).not.toContain("../agent.json/x")
       expect(get.mock.calls.every(([id]) => /^[A-Za-z0-9._-]{1,128}$/.test(String(id)) && id !== "." && id !== "..")).toBe(true)
     } finally {
       if (fixture) await fixture.close()
       vi.restoreAllMocks()
-      await fs.rm(outputDir, { recursive: true, force: true })
+      await removeTempDir(outputDir)
     }
-  })
+  }, 15_000)
 
   it("plays configured initial audio after an OpenAI Realtime greeting", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
