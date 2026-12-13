@@ -53,7 +53,7 @@ function fakeNpm(options: {
   local: string
   remote: string | null
   lookupFailure?: string
-  publish?: () => NpmResult
+  publish?: (args: string[]) => NpmResult
 }) {
   const calls: string[][] = []
   const state = { remote: options.remote }
@@ -65,7 +65,7 @@ function fakeNpm(options: {
       return state.remote ? ok(JSON.stringify(VERSION)) : NOT_FOUND
     }
     if (command === "publish") {
-      return options.publish ? options.publish() : ok()
+      return options.publish ? options.publish(args) : ok()
     }
     if (command === "pack") {
       const destination = args[args.indexOf("--pack-destination") + 1]
@@ -81,6 +81,24 @@ function fakeNpm(options: {
 
 const publishCalls = (calls: string[][]) => calls.filter(([command]) => command === "publish")
 
+// npm's debug log for a publish whose trusted-publishing token exchange worked and whose upload the registry refused.
+const DEBUG_LOG = [
+  "0 verbose cli /usr/local/bin/node /usr/local/bin/npm",
+  "20 http fetch GET 200 https://token.actions.example/idtoken?api-version=2.0&audience=npm%3Aregistry.npmjs.org 150ms (cache skip)",
+  "21 http fetch POST 201 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@ouro.bot%2fcli 300ms (cache skip)",
+  "22 verbose oidc Successfully retrieved and set token",
+  "23 notice 1.0kB dist/cli.js",
+  "24 http fetch PUT 404 https://registry.npmjs.org/@ouro.bot%2fcli 900ms",
+  "25 verbose statusCode 404",
+].join("\n")
+
+function writeDebugLog(args: string[], text: string) {
+  expect(args).toContain("--logs-dir")
+  const logsDir = args[args.indexOf("--logs-dir") + 1]
+  fs.mkdirSync(logsDir, { recursive: true })
+  fs.writeFileSync(path.join(logsDir, "2026-12-13T19_46_33_914Z-debug-0.log"), text)
+}
+
 describe("npm publish idempotency", () => {
   it("publishes when the exact version is absent from npm", () => {
     const local = tarball("local", SAME_FILES)
@@ -93,7 +111,7 @@ describe("npm publish idempotency", () => {
       outcome: "published",
       spec: SPEC,
     })
-    expect(publishCalls(fake.calls)).toEqual([["publish", "--access", "public", "--tag", "latest"]])
+    expect(publishCalls(fake.calls)).toEqual([["publish", "--access", "public", "--tag", "latest", "--logs-dir", expect.stringMatching(/npm-logs$/)]])
   })
 
   it("records npm's bounded output when a publish exits 0", () => {
@@ -210,7 +228,43 @@ describe("npm publish idempotency", () => {
     expect(message).not.toContain("npm notice")
   })
 
-  it("the CLI, run with a fake npm over piped stderr, ends with npm's error line and exit 1", () => {
+  it("adds the trusted-publishing token exchange and the upload from npm's debug log to a failed publish", () => {
+    const local = tarball("local", SAME_FILES)
+    const fake = fakeNpm({ local, remote: null, publish: (args) => {
+      writeDebugLog(args, DEBUG_LOG)
+      return fail("npm error code E404\nnpm error 404 Not Found - PUT https://registry.npmjs.org/@ouro.bot%2fcli - Not found")
+    } })
+
+    let message = ""
+    try {
+      publishPackageIdempotently({ cwd: work, tag: "latest" }, fake.npm)
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toBe(
+      `npm publish ${SPEC} failed: npm error code E404\nnpm error 404 Not Found - PUT https://registry.npmjs.org/@ouro.bot%2fcli - Not found (exit 1)\n` +
+        "From npm's debug log, its trusted-publishing token exchange and upload:\n" +
+        "21 http fetch POST 201 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@ouro.bot%2fcli 300ms (cache skip)\n" +
+        "22 verbose oidc Successfully retrieved and set token\n" +
+        "24 http fetch PUT 404 https://registry.npmjs.org/@ouro.bot%2fcli 900ms",
+    )
+  })
+
+  it("says when npm's debug log has none of those lines, and when there is no log to read", () => {
+    const local = tarball("local", SAME_FILES)
+    const quiet = fakeNpm({ local, remote: null, publish: (args) => {
+      writeDebugLog(args, "0 verbose cli /usr/local/bin/node /usr/local/bin/npm\n1 notice 1.0kB dist/cli.js")
+      return fail("npm error code E500 boom")
+    } })
+    expect(() => publishPackageIdempotently({ cwd: work, tag: "latest" }, quiet.npm))
+      .toThrow("token exchange and upload:\n(no such lines)")
+
+    const silent = fakeNpm({ local, remote: null, publish: () => fail("npm error code E500 boom") })
+    expect(() => publishPackageIdempotently({ cwd: work, tag: "latest" }, silent.npm))
+      .toThrow(/token exchange and upload:\n\(could not read it: ENOENT/)
+  })
+
+  it("the CLI, run with a fake npm over piped stderr, prints npm's error and debug-log lines in full and exits 1", () => {
     const bin = fs.mkdtempSync(path.join(os.tmpdir(), "fake-npm-bin-"))
     try {
       const fakeNpm = [
@@ -218,6 +272,9 @@ describe("npm publish idempotency", () => {
         "const a = process.argv[2]",
         "if (a === 'pack') { console.log(JSON.stringify([{ filename: 'x.tgz' }])); process.exit(0) }",
         "if (a === 'view') { console.error('npm error code E404'); process.exitCode = 1; return }",
+        "const at = process.argv.indexOf('--logs-dir')",
+        "if (at > 0) require('fs').mkdirSync(process.argv[at + 1], { recursive: true })",
+        `if (at > 0) require('fs').writeFileSync(process.argv[at + 1] + '/x-debug-0.log', ${JSON.stringify(DEBUG_LOG)})`,
         "for (let i = 0; i < 3000; i += 1) console.error('npm notice 1.0kB vendor/desk/file-' + i + '.ts')",
         "console.error('npm error code E500'); console.error('npm error 500 registry exploded'); process.exitCode = 1",
       ].join("\n")
@@ -230,6 +287,7 @@ describe("npm publish idempotency", () => {
       expect(run.status).toBe(1)
       expect(run.stderr).toContain("npm error 500 registry exploded (exit 1)")
       expect(run.stderr).not.toContain("npm notice")
+      expect(run.stderr.trimEnd().endsWith("24 http fetch PUT 404 https://registry.npmjs.org/@ouro.bot%2fcli 900ms")).toBe(true)
     } finally {
       fs.rmSync(bin, { recursive: true, force: true })
     }

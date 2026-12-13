@@ -1,0 +1,1 @@
+When a release fails to publish to npm, its log now shows npm's trusted-publishing token exchange and the upload from npm's debug log, so a refused token exchange can be told apart from a registry that refuses the upload of a properly signed-in publish.
