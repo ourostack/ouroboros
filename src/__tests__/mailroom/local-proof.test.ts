@@ -2,6 +2,7 @@ import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import type { SMTPServer } from "smtp-server"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { resetIdentity, setAgentName } from "../../heart/identity"
 import { cacheRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from "../../heart/runtime-credentials"
@@ -22,25 +23,29 @@ function tempDir(): string {
   return dir
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolve) => {
-    const server = net.createServer()
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address() as net.AddressInfo
-      const port = address.port
-      server.close(() => resolve(port))
-    })
+function listen(server: SMTPServer): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.server.off("listening", onListening)
+      reject(error)
+    }
+    const onListening = () => {
+      server.off("error", onError)
+      const address = server.server.address()
+      if (!address || typeof address === "string") {
+        reject(new Error("expected SMTP server to bind an IP port"))
+        return
+      }
+      resolve(address.port)
+    }
+    server.once("error", onError)
+    server.server.once("listening", onListening)
+    server.listen(0, "127.0.0.1")
   })
 }
 
-function listen(server: { listen(port: number, host: string, callback: () => void): unknown }): Promise<number> {
-  return getFreePort().then((port) => new Promise((resolve) => {
-    server.listen(port, "127.0.0.1", () => resolve(port))
-  }))
-}
-
-function close(server: { close(callback: () => void): unknown }): Promise<void> {
-  return new Promise((resolve) => server.close(resolve))
+function close(server: SMTPServer): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()))
 }
 
 async function smtpSession(port: number, commands: string[]): Promise<string> {
@@ -186,8 +191,8 @@ describe("Agent Mail local proof", () => {
     ]))
 
     const smtp = createMailroomSmtpServer({ registry, store })
-    const smtpPort = await listen(smtp)
     try {
+      const smtpPort = await listen(smtp)
       const rejected = await smtpSession(smtpPort, [
         "HELO localhost\r\n",
         "MAIL FROM:<stranger@example.com>\r\n",
