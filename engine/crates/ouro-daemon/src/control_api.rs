@@ -2,11 +2,13 @@
 //! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
+use crate::outbound_record::SessionRecord;
 use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, TurnRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_core::policy::ApprovalAnswer;
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
@@ -942,16 +944,31 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     "no sense host is active on this daemon",
                 );
             };
-            match host.send_proactive(&sense_id, conversation_id, text, &idempotency_key) {
-                Ok(message_id) => {
-                    let payload = json!({
-                        "ok": true,
-                        "delivered": true,
-                        "sense": sense_id,
-                        "conversation_id": conversation_id,
-                        "message_id": message_id,
-                        "idempotency_key": idempotency_key,
-                    });
+            let recorder = state.daemon.outbound_recorder("the Control API");
+            match recorder.send(
+                &host,
+                &sense_id,
+                conversation_id,
+                text,
+                &idempotency_key,
+                None,
+            ) {
+                Ok(sent) => {
+                    if let SessionRecord::Failed(error) = &sent.record {
+                        state.daemon.telemetry_sink().emit(
+                            TelemetryEvent::new(
+                                "control_api",
+                                "outbound_record_failed",
+                                Level::Warn,
+                                state.daemon.clock().now_ms(),
+                            )
+                            .attr("sense_id", sense_id.as_str())
+                            .attr("error", error.as_str()),
+                        );
+                    }
+                    let mut payload = sent.receipt(&sense_id, conversation_id);
+                    payload["ok"] = json!(true);
+                    payload["idempotency_key"] = json!(idempotency_key);
                     state.events.publish(
                         "sense_outbound",
                         payload.clone(),

@@ -1,0 +1,495 @@
+//! A proactive send is written into the conversation it went to, once, so the next turn there
+//! knows what the agent said. Covers `send_message` and the Control API's send endpoint, over a
+//! real sense host with a plugin connected to it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
+use ouro_daemon::{
+    ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, build_sense_host,
+    ensure_sense_token,
+};
+use ouro_mind::LaneName;
+use ouro_sense_host::host::Host;
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
+    OutboundParams, RpcError, SenseClient, SenseHandler,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(20);
+/// A prompt containing this makes the model wait inside its turn until the test lets it go.
+const HOLD: &str = "[hold]";
+
+fn write_file(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("companion.ouro");
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "companion",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {
+                "cli": {"enabled": true},
+                "imessage": {"enabled": true},
+            },
+        })
+        .to_string(),
+    );
+    write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    root
+}
+
+/// The plugin's side: every message the host delivered, as `(conversation_id, text)`.
+#[derive(Default)]
+struct Outbox {
+    sent: Mutex<Vec<(String, String)>>,
+    arrived: Condvar,
+}
+
+impl Outbox {
+    fn sent(&self) -> Vec<(String, String)> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn wait_for(&self, count: usize) -> Vec<(String, String)> {
+        let sent = self.sent.lock().unwrap();
+        let (sent, waited) = self
+            .arrived
+            .wait_timeout_while(sent, WAIT, |sent| sent.len() < count)
+            .unwrap();
+        assert!(
+            !waited.timed_out(),
+            "waited for {count} deliveries, got {sent:?}"
+        );
+        sent.clone()
+    }
+}
+
+impl SenseHandler for Outbox {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((params.conversation_id, params.text));
+        let external_message_id = format!("imsg-{}", sent.len());
+        self.arrived.notify_all();
+        Ok(DeliveryReceipt {
+            external_message_id,
+            delivered_at: 1_000,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Hold {
+    waiting: bool,
+    released: bool,
+}
+
+/// The synthetic model, keeping every request it is sent.
+#[derive(Default)]
+struct SeeingModel {
+    requests: Mutex<Vec<ModelRequest>>,
+    hold: Mutex<Hold>,
+    hold_changed: Condvar,
+}
+
+impl SeeingModel {
+    /// The messages, in order, that the model was shown when it answered `prompt`.
+    fn shown_with(&self, prompt: &str) -> Vec<(Role, String)> {
+        let requests = self.requests.lock().unwrap();
+        let request = requests
+            .iter()
+            .find(|r| {
+                r.messages
+                    .last()
+                    .is_some_and(|m| m.role == Role::User && m.text().contains(prompt))
+            })
+            .unwrap_or_else(|| panic!("the model was never asked about {prompt:?}"));
+        request
+            .messages
+            .iter()
+            .map(|m| (m.role, m.text()))
+            .collect()
+    }
+
+    fn wait_until_held(&self) {
+        let hold = self.hold.lock().unwrap();
+        let (_hold, waited) = self
+            .hold_changed
+            .wait_timeout_while(hold, WAIT, |h| !h.waiting)
+            .unwrap();
+        assert!(!waited.timed_out(), "no turn reached the model with {HOLD}");
+    }
+
+    fn release(&self) {
+        self.hold.lock().unwrap().released = true;
+        self.hold_changed.notify_all();
+    }
+}
+
+impl ModelExecutor for SeeingModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let held = request
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::User && m.text().contains(HOLD));
+        if held {
+            let mut hold = self.hold.lock().unwrap();
+            hold.waiting = true;
+            self.hold_changed.notify_all();
+            let _released = self
+                .hold_changed
+                .wait_timeout_while(hold, WAIT, |h| !h.released)
+                .unwrap();
+        }
+        SyntheticModel.complete(request, cancel)
+    }
+}
+
+/// Connects a plugin for `imessage` to `host` over an in-memory connection.
+fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
+    let host = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let plugin = SenseClient::start(
+        ClientConfig::new("imessage", token, Capabilities::default()),
+        Arc::new(connector),
+        outbox,
+        Arc::new(NullSink),
+    );
+    assert!(plugin.wait_connected(WAIT));
+    plugin
+}
+
+/// A daemon serving the Control API, with an `imessage` plugin connected to its sense host.
+struct World {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    daemon: Arc<Daemon>,
+    model: Arc<SeeingModel>,
+    server: ControlServer,
+    plugin: Option<SenseClient>,
+    outbox: Arc<Outbox>,
+    keys: AtomicUsize,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let model = Arc::new(SeeingModel::default());
+        let executor: Arc<dyn ModelExecutor> = model.clone();
+        let host = build_sense_host(
+            Arc::clone(&daemon),
+            Arc::clone(&executor),
+            LaneName::Outward,
+            vec![],
+        )
+        .unwrap();
+        let server = ControlServer::start(
+            Arc::clone(&daemon),
+            executor,
+            Some(host.clone()),
+            ControlConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                bearer_token: None,
+                write_descriptor: false,
+                default_lane: LaneName::Outward,
+                sense_socket: None,
+            },
+        )
+        .unwrap();
+        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+        let outbox = Arc::new(Outbox::default());
+        let plugin = connect(&host, &token, Arc::clone(&outbox));
+        Self {
+            _dir: dir,
+            root,
+            daemon,
+            model,
+            server,
+            plugin: Some(plugin),
+            outbox,
+            keys: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_key(&self, what: &str) -> String {
+        format!("{what}-{}", self.keys.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Runs a turn in `session` whose model calls `send_message` to `conversation_id`, and
+    /// returns the tool's receipt.
+    fn send_message(&self, session: &str, conversation_id: &str, text: &str) -> Value {
+        let call = json!({"sense": "imessage", "conversation_id": conversation_id, "text": text});
+        let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some(self.next_key("turn"));
+        let executor: Arc<dyn ModelExecutor> = self.model.clone();
+        let report = self.daemon.run_turn_arc(&req, executor).unwrap();
+        assert_eq!(report.status, "completed", "{}", report.text);
+        let receipt = report
+            .text
+            .strip_prefix("synthetic: tool result: ")
+            .unwrap_or_else(|| panic!("no tool result in {:?}", report.text));
+        serde_json::from_str(receipt).unwrap_or_else(|e| panic!("receipt {receipt:?}: {e}"))
+    }
+
+    /// A person writes `text` in `conversation_id`; returns once the host accepted it.
+    fn deliver(&self, conversation_id: &str, text: &str) {
+        let plugin = self.plugin.as_ref().unwrap();
+        let ack = plugin
+            .send_inbound(&InboundParams {
+                idempotency_key: self.next_key("inbound"),
+                transport: "imessage".into(),
+                conversation_id: conversation_id.into(),
+                thread_id: None,
+                sender_external_id: "+15550100001".into(),
+                sent_at: 1_000,
+                content_blocks: vec![ContentBlock::Text { text: text.into() }],
+                attachments: Vec::new(),
+                transport_meta: Value::Null,
+            })
+            .unwrap();
+        assert!(ack.accepted && !ack.duplicate, "{ack:?}");
+    }
+
+    /// A person writes `text` in `conversation_id`; returns the agent's reply there.
+    fn inbound(&self, conversation_id: &str, text: &str) -> String {
+        let before = self.outbox.sent().len();
+        self.deliver(conversation_id, text);
+        let (to, reply) = self.outbox.wait_for(before + 1)[before].clone();
+        assert_eq!(to, conversation_id);
+        reply
+    }
+
+    /// `session`'s history as `(role, text)`.
+    fn history(&self, session: &str) -> Vec<(String, String)> {
+        let conversation = self.daemon.read_conversation(session).unwrap();
+        conversation["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["role"].as_str().unwrap().to_string(),
+                    m["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The agent's messages in `session` that record a proactive send.
+    fn records(&self, session: &str) -> Vec<String> {
+        self.history(session)
+            .into_iter()
+            .filter(|(role, text)| role == "assistant" && text.starts_with("[you sent this via "))
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// Loses `session`'s history, as when a turn dies before saving it.
+    fn forget(&self, session: &str) {
+        let path = self
+            .root
+            .join("state")
+            .join("sessions")
+            .join(format!("{session}.history.json"));
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(plugin) = self.plugin.take() {
+            plugin.shutdown();
+        }
+        self.server.shutdown();
+    }
+}
+
+/// Asserts the model saw `record` as the agent's own message before the person's `prompt`.
+fn assert_seen_before(shown: &[(Role, String)], record: &str, prompt: &str) {
+    let recorded_at = shown
+        .iter()
+        .position(|(role, text)| *role == Role::Assistant && text == record)
+        .unwrap_or_else(|| panic!("the model was not shown {record:?}: {shown:?}"));
+    let asked_at = shown
+        .iter()
+        .rposition(|(role, text)| *role == Role::User && text.contains(prompt))
+        .unwrap();
+    assert!(recorded_at < asked_at, "{shown:?}");
+}
+
+#[test]
+fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_message() {
+    let world = World::new();
+    let text = "Your package arrived at the front desk.";
+    let receipt = world.send_message("cli:owner", "chat-1", text);
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["message_id"], "imsg-1");
+    assert_eq!(receipt["session"], "imessage:chat-1");
+    assert_eq!(receipt["session_record"], "recorded");
+    assert_eq!(world.outbox.sent(), vec![("chat-1".into(), text.into())]);
+
+    let record = format!("[you sent this via send_message] {text}");
+    let reply = world.inbound("chat-1", "Thanks! Which desk?");
+    assert!(reply.contains("Which desk?"), "{reply}");
+    assert_seen_before(
+        &world.model.shown_with("Thanks! Which desk?"),
+        &record,
+        "Thanks! Which desk?",
+    );
+    assert_eq!(world.records("imessage:chat-1"), vec![record]);
+    assert!(world.records("cli:owner").is_empty());
+}
+
+#[test]
+fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
+    let world = World::new();
+    let client = world.server.client();
+    let body = json!({
+        "conversation_id": "chat-2",
+        "text": "Running ten minutes late.",
+        "idempotency_key": "api-late-1",
+    });
+    let first = client.send_sense_message("imessage", &body).unwrap();
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["session"], "imessage:chat-2");
+    assert_eq!(first["session_record"], "recorded");
+    assert!(first.get("replayed").is_none(), "{first}");
+
+    let retry = client.send_sense_message("imessage", &body).unwrap();
+    assert_eq!(retry["message_id"], first["message_id"]);
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["session_record"], "already_recorded");
+    assert_eq!(world.outbox.sent().len(), 1);
+
+    let record = "[you sent this via the Control API] Running ten minutes late.";
+    world.inbound("chat-2", "No problem, see you soon.");
+    assert_seen_before(
+        &world.model.shown_with("No problem, see you soon."),
+        record,
+        "No problem, see you soon.",
+    );
+    assert_eq!(world.records("imessage:chat-2"), vec![record]);
+}
+
+#[test]
+fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() {
+    let world = World::new();
+    world.deliver("chat-3", &format!("{HOLD} Are we still on for tonight?"));
+    world.model.wait_until_held();
+
+    let receipt = world.send_message("cli:owner", "chat-3", "Your table is booked for 7.");
+    assert_eq!(receipt["session_record"], "deferred");
+    assert!(world.records("imessage:chat-3").is_empty());
+
+    world.model.release();
+    let sent = world.outbox.wait_for(2);
+    assert_eq!(
+        sent[0],
+        ("chat-3".into(), "Your table is booked for 7.".into())
+    );
+    let history = world.history("imessage:chat-3");
+    assert_eq!(
+        history.last().unwrap(),
+        &(
+            "assistant".to_string(),
+            "[you sent this via send_message] Your table is booked for 7.".to_string()
+        ),
+        "{history:?}"
+    );
+
+    world.inbound("chat-3", "Perfect, thank you.");
+    assert_eq!(
+        world.records("imessage:chat-3"),
+        vec!["[you sent this via send_message] Your table is booked for 7."]
+    );
+}
+
+#[test]
+fn a_send_that_waited_behind_a_held_conversation_lands_before_the_next_turn_there() {
+    let world = World::new();
+    let lock = world.daemon.session_lock("imessage:chat-4");
+    let busy = lock.lock().unwrap();
+    let receipt = world.send_message("cli:owner", "chat-4", "The plumber comes at noon.");
+    assert_eq!(receipt["session_record"], "deferred");
+    drop(busy);
+
+    let record = "[you sent this via send_message] The plumber comes at noon.";
+    world.inbound("chat-4", "Noon works.");
+    assert_seen_before(
+        &world.model.shown_with("Noon works."),
+        record,
+        "Noon works.",
+    );
+    assert_eq!(world.records("imessage:chat-4"), vec![record]);
+}
+
+#[test]
+fn a_send_into_the_conversation_the_turn_is_in_is_not_recorded_again() {
+    let world = World::new();
+    let receipt = world.send_message("imessage:chat-5", "chat-5", "Sending the photo now.");
+    assert_eq!(receipt["session"], "imessage:chat-5");
+    assert_eq!(receipt["session_record"], "skipped_current_session");
+    assert!(world.records("imessage:chat-5").is_empty());
+    assert!(
+        world
+            .history("imessage:chat-5")
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("Sending the photo now."))
+    );
+}
+
+#[test]
+fn a_retried_send_message_call_neither_sends_nor_records_twice() {
+    let world = World::new();
+    let first = world.send_message("retry-session", "chat-6", "Dinner is at 7.");
+    assert_eq!(first["session_record"], "recorded");
+
+    // The turn dies before saving its history; its call runs again with the same id and input.
+    world.forget("retry-session");
+    let retry = world.send_message("retry-session", "chat-6", "Dinner is at 7.");
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["message_id"], first["message_id"]);
+    assert_eq!(retry["session_record"], "already_recorded");
+    assert_eq!(world.outbox.sent().len(), 1);
+
+    // A different message under a call id the provider reuses is still sent and recorded.
+    world.forget("retry-session");
+    let other = world.send_message("retry-session", "chat-6", "Make that 7:30.");
+    assert!(other.get("replayed").is_none(), "{other}");
+    assert_eq!(other["session_record"], "recorded");
+    assert_eq!(world.outbox.sent().len(), 2);
+    assert_eq!(
+        world.records("imessage:chat-6"),
+        vec![
+            "[you sent this via send_message] Dinner is at 7.",
+            "[you sent this via send_message] Make that 7:30.",
+        ]
+    );
+}
