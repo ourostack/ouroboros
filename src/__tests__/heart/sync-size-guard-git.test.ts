@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest"
+import { describe, it, expect, beforeEach, afterEach } from "vitest"
 import { execFileSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
@@ -6,6 +6,19 @@ import * as path from "path"
 import { postTurnPush, preTurnPull, SYNC_FILE_SIZE_LIMIT_BYTES, type SyncResult } from "../../heart/sync"
 
 const CONFIG = { enabled: true, remote: "origin", branch: "main" }
+
+// Every case drives a real git remote and stages 50 MiB sparse files across
+// dozens of git subprocesses; a busy CI runner can cross Vitest's 5 s default.
+const REAL_GIT_TEST_TIMEOUT_MS = 60_000
+
+const GIT_TEST_FLAGS = [
+  "-c", "user.name=Agent",
+  "-c", "user.email=agent@example.invalid",
+  "-c", "commit.gpgsign=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "gc.auto=0",
+]
 
 /** Commit, then wait for the push the commit started. */
 async function sync(bundle: string): Promise<SyncResult> {
@@ -17,9 +30,14 @@ async function sync(bundle: string): Promise<SyncResult> {
 // commit that reaches the remote, and that a later small change still syncs.
 
 const roots: string[] = []
+let savedNoSystem: string | undefined
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  return execFileSync("git", [...GIT_TEST_FLAGS, ...args], {
+    cwd,
+    stdio: "pipe",
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0" },
+  }).toString().trim()
 }
 
 function makeBundleWithRemote(): { bundle: string; remote: string } {
@@ -29,9 +47,6 @@ function makeBundleWithRemote(): { bundle: string; remote: string } {
   const bundle = path.join(root, "bundle.ouro")
   git(root, ["init", "-q", "--bare", "-b", "main", remote])
   git(root, ["init", "-q", "-b", "main", bundle])
-  git(bundle, ["config", "user.email", "agent@example.invalid"])
-  git(bundle, ["config", "user.name", "Agent"])
-  git(bundle, ["config", "commit.gpgsign", "false"])
   git(bundle, ["remote", "add", "origin", remote])
   fs.writeFileSync(path.join(bundle, ".gitignore"), "state/\n", "utf-8")
   git(bundle, ["add", ".gitignore"])
@@ -46,11 +61,18 @@ function sparseFile(filePath: string, bytes: number): void {
   fs.truncateSync(filePath, bytes)
 }
 
+beforeEach(() => {
+  savedNoSystem = process.env.GIT_CONFIG_NOSYSTEM
+  process.env.GIT_CONFIG_NOSYSTEM = "1"
+})
+
 afterEach(() => {
+  if (savedNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+  else process.env.GIT_CONFIG_NOSYSTEM = savedNoSystem
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
-describe("postTurnPush size guard against a real git remote", () => {
+describe("postTurnPush size guard against a real git remote", { timeout: REAL_GIT_TEST_TIMEOUT_MS }, () => {
   it("pushes small files, leaves the oversized one uncommitted and records it", async () => {
     const { bundle, remote } = makeBundleWithRemote()
     fs.writeFileSync(path.join(bundle, "notes.md"), "hello\n", "utf-8")
@@ -89,11 +111,9 @@ describe("postTurnPush size guard against a real git remote", () => {
     // Another machine pushes a change.
     const other = path.join(path.dirname(remote), "other")
     git(path.dirname(remote), ["clone", "-q", remote, other])
-    git(other, ["config", "user.email", "other@example.invalid"])
-    git(other, ["config", "user.name", "Other"])
     fs.writeFileSync(path.join(other, "from-other.md"), "hi\n", "utf-8")
     git(other, ["add", "from-other.md"])
-    git(other, ["commit", "-q", "-m", "other machine"])
+    git(other, ["-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit", "-q", "-m", "other machine"])
     git(other, ["push", "-q", "origin", "main"])
 
     // Here, a tracked file grows past the limit and a small file changes.
