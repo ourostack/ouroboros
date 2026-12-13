@@ -402,9 +402,16 @@ fn real_host_inherited_path_runs_owner_tools_by_name() {
     assert_eq!(strict_path.stdout, SYSTEM_PATH);
 
     // A Homebrew tool runs by its bare name with the owner's PATH, and is not found without it.
-    let Some(tool) = ["jq", "rg", "gh"]
+    // macOS ships some (`jq` in `/usr/bin` since macOS 15), so only one the system PATH lacks
+    // proves anything.
+    let on_system_path = |tool: &str| {
+        SYSTEM_PATH
+            .split(':')
+            .any(|dir| Path::new(dir).join(tool).exists())
+    };
+    let Some(tool) = ["rg", "gh", "jq", "fd", "wget", "pkg-config", "cmake"]
         .into_iter()
-        .find(|t| Path::new("/opt/homebrew/bin").join(t).exists())
+        .find(|t| Path::new("/opt/homebrew/bin").join(t).exists() && !on_system_path(t))
     else {
         return;
     };
