@@ -428,11 +428,17 @@ execution and unknown Teams acceptance are not automatically replayed. A
 definitely-not-sent transport result can retry, while `sent` requires the actual
 conversation and message receipt. It is transport acceptance, not a read receipt.
 
-Feedback lives privately under `state/senses/shepherd/feedback/` in the agent
-bundle (`0700` directories, `0600` database/receipts). The active queue is bounded
-at 512 records; accepted closed deliveries retain keyed immutable receipt
-archives for idempotency and clarification, rather than consuming a lifetime
-512-submission allowance. Unresolved records are never silently evicted.
+Feedback lives privately under `state/senses/shepherd/feedback/` in the agent bundle (`0700` directories, `0600` database/receipts). The active queue holds up to 512 records; accepted deliveries write keyed immutable receipt archives (`receipts/<hash>.json`) and release their hot-queue slots while preserving idempotency and Teams reply binding. Unresolved records are never silently evicted.
+
+To reclaim hot-queue capacity held by permanently uncertain feedback review (`claimed` or `uncertain`) or delivery (`unknown`) records, inspect the queue and explicitly archive each record with local-owner authorization while Shepherd is disabled and stopped:
+
+```sh
+ouro shepherd status --agent <name> --json
+ouro shepherd inspect --agent <name> --id feedback:<UUID> --json
+ouro shepherd reconcile --agent <name> --expected-revision <n> --request-id <id> --id feedback:<UUID> --resolution archived_uncertain_review|archived_uncertain_delivery --reason "<why>" --json
+```
+
+`ouro shepherd status` reports `feedback.revision`, active capacity usage, and the first page of the local owner's feedback records (page further with `ouro shepherd inspect --cursor <feedback:...> --limit 200 --json`). Feedback reconciliation requires a fresh disabled-and-stopped daemon proof, an exact `--expected-revision`, a unique `--request-id`, a resolution matching the record's actual uncertain phase, and a non-empty `--reason`. Archiving writes the unmodified record to its immutable receipt file, appends an audit entry in `feedback_reconciliations`, bumps the feedback revision, and frees the hot-queue slot while preserving the original receipt, actor and conversation binding, and idempotency without re-invoking model/tool effects or replaying unknown Teams sends. Reconciled records whose delivery never reached `sent` remain rejected by Teams reply binding (`resolveFeedbackReply`) and visible through `shepherd_feedback_status`.
 
 ## Tools
 

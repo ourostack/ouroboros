@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { runShepherdOperation, type ShepherdOperationDeps } from "../../../senses/shepherd/operations"
 import { readGuidance } from "../../../senses/shepherd/guidance"
 import { checkInStorePath, openCheckInStore, type DispatchInput } from "../../../senses/shepherd/checkin-store"
+import { feedbackStorePath, openFeedbackStore, readFeedbackSnapshot } from "../../../senses/shepherd/feedback-store"
 import { readCheckInSnapshot } from "../../../senses/shepherd/recovery"
 import { readShepherdMandates } from "../../../heart/shepherd/mandates"
 import { buildShepherdSupervisionView, type ShepherdSupervisionSnapshot } from "../../../heart/shepherd/supervision"
@@ -279,5 +280,55 @@ describe("trusted local-owner operation composition", () => {
     expect(receipt).toMatchObject({ archivedCount: 1, retainedCount: 0 })
     expect(await runShepherdOperation(command, deps)).toEqual(receipt)
     expect(readCheckInSnapshot(checkInStorePath(root), { limit: 1 }).totalCount).toBe(0)
+  })
+
+  it("inspects and reconciles permanently uncertain feedback records through local-owner operations with stopped-sense proof", async () => {
+    const file = feedbackStorePath(root)
+    const feedbackId1 = "feedback:11111111-1111-4111-8111-111111111111"
+    const feedbackId2 = "feedback:22222222-2222-4222-8222-222222222222"
+    const store = openFeedbackStore(file)
+    try {
+      for (const id of [feedbackId1, feedbackId2]) {
+        store.submit({
+          id, actorId: "existing-local-owner", agent: "ouro", bodyHash: "a".repeat(64),
+          createdAt: "2026-10-15T19:00:00.000Z",
+          source: { id: "33333333-3333-4333-8333-333333333333", host: "cmux", label: "Copilot", tty: "/dev/ttys001", cwd: root, task: null },
+          packet: { feedback: "Should have caught this.", context: null, screen: "Screen", previousReturn: null },
+          recipient: { friendId: "existing-local-owner", aadObjectId: "aad-owner", tenantId: "tenant" },
+          receipt: `Orchid: received (${id}).`,
+        })
+      }
+      store.claimReview(feedbackId1, "existing-local-owner", "crashed-worker")
+      store.claimReview(feedbackId2, "existing-local-owner", "worker")
+      store.completeReview(feedbackId2, "existing-local-owner", "worker", "Recorded.")
+      store.claimDelivery(feedbackId2, "existing-local-owner", "sender")
+      store.completeDelivery(feedbackId2, "existing-local-owner", "sender", { state: "unknown", reason: "timeout" })
+    } finally { store.close() }
+
+    const status = await runShepherdOperation({ kind: "shepherd.status", agent: "ouro" }, deps) as { feedback: { activeCount: number; uncertainCount: number; revision: number } }
+    expect(status.feedback).toMatchObject({ state: "ready", activeCount: 2, uncertainCount: 2, revision: 0 })
+
+    const inspected = await runShepherdOperation({ kind: "shepherd.inspect", agent: "ouro", limit: 1, id: feedbackId1 }, deps) as { entries: Array<{ id: string }> }
+    expect(inspected.entries.map(entry => entry.id)).toEqual([feedbackId1])
+
+    const page1 = readFeedbackSnapshot(file, { actorId: "existing-local-owner", limit: 1 })
+    const page2 = await runShepherdOperation({ kind: "shepherd.inspect", agent: "ouro", limit: 1, cursor: page1.nextCursor! }, deps) as { entries: Array<{ id: string }> }
+    expect(page2.entries.map(entry => entry.id)).toEqual([feedbackId2])
+
+    const r1 = await runShepherdOperation({
+      kind: "shepherd.reconcile", ...admin, id: feedbackId1,
+      resolution: "archived_uncertain_review", reason: "Worker crashed mid-review",
+    }, deps)
+    expect(r1).toMatchObject({ revision: 1, feedbackId: feedbackId1, resolution: "archived_uncertain_review" })
+
+    const r2 = await runShepherdOperation({
+      kind: "shepherd.reconcile", ...admin, expectedRevision: 1, requestId: "request-2", id: feedbackId2,
+      resolution: "archived_uncertain_delivery", reason: "Confirmed Teams externally",
+    }, deps)
+    expect(r2).toMatchObject({ revision: 2, feedbackId: feedbackId2, resolution: "archived_uncertain_delivery" })
+
+    expect(readFeedbackSnapshot(file, { actorId: "existing-local-owner", limit: 10 })).toMatchObject({
+      activeCount: 0, uncertainCount: 0, archivedCount: 2, reconciledCount: 2, revision: 2,
+    })
   })
 })

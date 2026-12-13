@@ -244,4 +244,26 @@ describe("bound native feedback submission", () => {
       provider: "aad", linkedAt: "2026-10-15", ...identity,
     }] })).toThrow("identity")
   })
+
+  it("reports reconciliation audit receipt in status and preserves idempotent submit receipt without re-queuing", async () => {
+    const fixture = setup()
+    const accepted = await submitShepherdFeedback(fixture.request, fixture.deps)
+    fixture.store.claimReview(accepted.id, "owner", "worker")
+    const reconciliation = fixture.store.reconcile({
+      id: accepted.id, actorId: "owner", expectedRevision: 0, requestId: "rec-submit-test",
+      actor: { kind: "local_owner_administration", actorId: "owner" }, approved: true,
+      resolution: "archived_uncertain_review", reason: "Worker crashed mid-review",
+      sense: { kind: "daemon_lifecycle", enabled: false, processState: "stopped", checkedAt: new Date().toISOString() },
+    })
+    const status = await shepherdFeedbackStatus({
+      agent: "orchid", friendId: "owner", requestId: fixture.request.submission.requestId,
+    }, fixture.deps)
+    expect(status).toMatchObject({
+      id: accepted.id, receipt: accepted.receipt, review: "claimed", delivery: "pending", reconciliation,
+    })
+    expect(await submitShepherdFeedback(fixture.request, fixture.deps)).toEqual({
+      id: accepted.id, receipt: accepted.receipt, state: "claimed",
+    })
+    expect(fixture.store.pending()).toEqual([])
+  })
 })

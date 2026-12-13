@@ -363,4 +363,56 @@ describe("managed feedback review and owner acknowledgement", () => {
     }).drain()
     expect(fixture.store.findReply("owner", "primary-chat", "primary")?.id).toBe(fixture.record.id)
   })
+
+  it("never replays reconciled uncertain review or delivery records across future worker drains while processing reclaimed capacity", async () => {
+    const fixture = setup()
+    const sense = () => ({ kind: "daemon_lifecycle" as const, enabled: false as const, processState: "stopped" as const, checkedAt: new Date().toISOString() })
+    const actor = { kind: "local_owner_administration" as const, actorId: "owner" }
+
+    // 1. Produce an uncertain review record whose delivery stays pending (Teams unavailable).
+    await fixture.start({
+      run: async () => { throw new Error("provider aborted after possible tool call") },
+      send: async () => ({ delivered: false, delivery: { state: "not_sent" }, reason: "bot offline" }),
+    }).drain()
+    expect(fixture.store.read(fixture.record.id, "owner")).toMatchObject({
+      review: { state: "uncertain" }, delivery: { state: "pending" },
+    })
+
+    // 2. Produce an unknown delivery record.
+    const unknownDelivery = fixture.store.submit({ ...fixture.record, id: `feedback:${randomUUID()}` })
+    fixture.store.claimReview(unknownDelivery.id, "owner", "prev-worker")
+    fixture.store.completeReview(unknownDelivery.id, "owner", "prev-worker", "Previously recorded.")
+    fixture.store.claimDelivery(unknownDelivery.id, "owner", "prev-sender")
+    fixture.store.completeDelivery(unknownDelivery.id, "owner", "prev-sender", { state: "unknown", reason: "socket dropped" })
+
+    // Reconcile and archive both uncertain records while Shepherd is stopped.
+    fixture.store.reconcile({
+      id: fixture.record.id, actorId: "owner", expectedRevision: 0, requestId: "rec-review",
+      actor, approved: true, resolution: "archived_uncertain_review", reason: "Reviewed externally", sense: sense(),
+    })
+    fixture.store.reconcile({
+      id: unknownDelivery.id, actorId: "owner", expectedRevision: 1, requestId: "rec-delivery",
+      actor, approved: true, resolution: "archived_uncertain_delivery", reason: "Confirmed Teams manually", sense: sense(),
+    })
+
+    // Fresh worker drains MUST invoke ZERO model turns and ZERO Teams sends for either archived record.
+    const postRun = vi.fn(async () => result("Fresh legitimate feedback reviewed."))
+    const postSend = vi.fn<NoticeSender>(async () => ({
+      delivered: true, delivery: { state: "accepted", conversationId: "private-chat", messageId: "fresh-msg" },
+    }))
+    const worker = fixture.start({ run: postRun, send: postSend })
+    fixture.advance()
+    await worker.drain()
+    expect(postRun).not.toHaveBeenCalled()
+    expect(postSend).not.toHaveBeenCalled()
+
+    // New legitimate feedback submitted into the reclaimed slot IS reviewed and delivered exactly once.
+    const fresh = fixture.store.submit({ ...fixture.record, id: `feedback:${randomUUID()}` })
+    await worker.drain()
+    expect(postRun).toHaveBeenCalledTimes(1)
+    expect(postSend).toHaveBeenCalledTimes(1)
+    expect(fixture.store.read(fresh.id, "owner")?.delivery.state).toBe("sent")
+    expect(fixture.store.read(fixture.record.id, "owner")?.reconciliation?.resolution).toBe("archived_uncertain_review")
+    expect(fixture.store.read(unknownDelivery.id, "owner")?.reconciliation?.resolution).toBe("archived_uncertain_delivery")
+  })
 })

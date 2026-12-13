@@ -118,4 +118,32 @@ describe("feedback reply selection", () => {
     expect(() => resolveFeedbackReply({ ...input, conversationId: "other-chat", replyToId: "sent-a" }))
       .toThrow(FeedbackReplyRefusal)
   })
+
+  it("refuses reconciled archived uncertain deliveries while preserving existing sent reply binding", () => {
+    const input = fixture()
+    const uncertainId = "feedback:55555555-5555-4555-8555-555555555555"
+    const store = openFeedbackStore(feedbackStorePath(input.agentRoot))
+    try {
+      store.submit({
+        id: uncertainId, actorId: "owner", agent: "orchid", bodyHash: "b".repeat(64), createdAt: "2026-10-15T19:00:00Z",
+        source: { id: "33333333-3333-4333-8333-333333333333", host: "cmux", label: "Historic coding session",
+          tty: "/dev/ttys001", cwd: "/original", task: "original task" },
+        packet: { feedback: "Uncertain delivery", context: null, screen: "Screen", previousReturn: null },
+        recipient: { friendId: "owner", aadObjectId: "aad-owner", tenantId: "tenant" }, receipt: "Received.",
+      })
+      store.claimReview(uncertainId, "owner", "w")
+      store.completeReview(uncertainId, "owner", "w", "Reviewed.")
+      store.claimDelivery(uncertainId, "owner", "s")
+      store.completeDelivery(uncertainId, "owner", "s", { state: "unknown", conversationId: "private-chat", messageId: "unknown-msg", reason: "ambiguous" })
+      store.reconcile({
+        id: uncertainId, actorId: "owner", expectedRevision: 0, requestId: "rec-unknown",
+        actor: { kind: "local_owner_administration", actorId: "owner" }, approved: true,
+        resolution: "archived_uncertain_delivery", reason: "Archived uncertain delivery",
+        sense: { kind: "daemon_lifecycle", enabled: false, processState: "stopped", checkedAt: new Date().toISOString() },
+      })
+    } finally { store.close() }
+    expect(() => resolveFeedbackReply({ ...input, replyToId: "unknown-msg" })).toThrow(FeedbackReplyRefusal)
+    expect(() => resolveFeedbackReply({ ...input, text: uncertainId })).toThrow(FeedbackReplyRefusal)
+    expect(resolveFeedbackReply({ ...input, replyToId: "sent-a" })?.id).toBe(first)
+  })
 })

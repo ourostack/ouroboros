@@ -4,7 +4,10 @@ import * as path from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import Database from "better-sqlite3"
-import { openFeedbackStore, type FeedbackInput, type FeedbackStore } from "../../../senses/shepherd/feedback-store"
+import {
+  feedbackStorePath, openFeedbackStore, readFeedbackSnapshot, reconcileShepherdFeedback,
+  type FeedbackInput, type FeedbackReconciliationRequest, type FeedbackStore,
+} from "../../../senses/shepherd/feedback-store"
 
 vi.mock("node:fs", async original => {
   const actual = await original<typeof import("node:fs")>()
@@ -377,5 +380,269 @@ describe("durable session feedback custody", () => {
     })
     try { expect(() => store.read(record.id, "owner")).toThrow("archive changed") }
     finally { hook.mockRestore() }
+  })
+
+  it("reconciles and archives permanently uncertain review and delivery records to reclaim full 512 capacity", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-feedback-reclaim-"))
+    const file = feedbackStorePath(root)
+    const store = openFeedbackStore(file)
+    stores.push(store)
+    const sense = () => ({ kind: "daemon_lifecycle" as const, enabled: false as const, processState: "stopped" as const, checkedAt: new Date().toISOString() })
+    const actor = { kind: "local_owner_administration" as const, actorId: "owner" }
+
+    // 1. Permanently uncertain claimed review (crashed worker mid-review)
+    const claimedReview = store.submit(input())
+    store.claimReview(claimedReview.id, "owner", "crashed-worker")
+
+    // 2. Permanently uncertain failed review (review uncertain, delivery still pending)
+    const uncertainReview = store.submit(input())
+    store.claimReview(uncertainReview.id, "owner", "worker-2")
+    store.completeReview(uncertainReview.id, "owner", "worker-2", "Could not confirm review.", "provider failed")
+
+    // 3. Permanently uncertain delivery (review complete, delivery unknown with conversation binding)
+    const uncertainDelivery = store.submit(input())
+    store.claimReview(uncertainDelivery.id, "owner", "worker-3")
+    store.completeReview(uncertainDelivery.id, "owner", "worker-3", "Recorded guidance.")
+    store.claimDelivery(uncertainDelivery.id, "owner", "sender-3")
+    store.completeDelivery(uncertainDelivery.id, "owner", "sender-3", {
+      state: "unknown", conversationId: "private-chat-3", reason: "timeout after submit",
+    })
+
+    // 4. Permanently uncertain both review and delivery (crashed mid-send with active delivery owner)
+    const uncertainBoth = store.submit(input())
+    store.claimReview(uncertainBoth.id, "owner", "worker-4")
+    store.completeReview(uncertainBoth.id, "owner", "worker-4", "Could not confirm review.", "interrupted")
+    store.claimDelivery(uncertainBoth.id, "owner", "crashed-sender")
+
+    // Fill remaining 508 hot-queue slots to reach the exact 512 ceiling.
+    for (let index = 0; index < 508; index++) store.submit(input())
+    expect(() => store.submit(input())).toThrow("hot queue capacity")
+
+    const beforeSnapshot = readFeedbackSnapshot(file, { actorId: "owner", limit: 10 })
+    expect(beforeSnapshot).toMatchObject({ state: "ready", schemaVersion: 2, revision: 0, activeCount: 512, capacityLimit: 512, uncertainCount: 4, archivedCount: 0, reconciledCount: 0 })
+    expect(beforeSnapshot.nextCursor).toMatch(/^feedback:/)
+
+    // Reconcile all four uncertain records via the explicit authorized path.
+    const r1 = store.reconcile({
+      id: claimedReview.id, actorId: "owner", expectedRevision: 0, requestId: "req-1", actor, approved: true,
+      resolution: "archived_uncertain_review", reason: "Worker crashed mid-review; verified manually token=secret123", sense: sense(),
+    })
+    expect(r1).toMatchObject({
+      revision: 1, feedbackId: claimedReview.id, actorId: "owner", requestId: "req-1",
+      resolution: "archived_uncertain_review", originalReviewState: "claimed", originalDeliveryState: "pending",
+      conversationId: null, messageId: null, receipt: claimedReview.receipt,
+    })
+    expect(r1.reason).not.toContain("secret123")
+
+    // Idempotent retry of the exact same request returns the original receipt without re-mutating revision.
+    expect(store.reconcile({
+      id: claimedReview.id, actorId: "owner", expectedRevision: 0, requestId: "req-1", actor, approved: true,
+      resolution: "archived_uncertain_review", reason: "Worker crashed mid-review; verified manually token=secret123", sense: sense(),
+    })).toEqual(r1)
+    expect(store.revision()).toBe(1)
+
+    const r2 = store.reconcile({
+      id: uncertainReview.id, actorId: "owner", expectedRevision: 1, requestId: "req-2", actor, approved: true,
+      resolution: "archived_uncertain_review", reason: "Operator inspected guidance and waived delivery", sense: sense(),
+    })
+    expect(r2).toMatchObject({ revision: 2, originalReviewState: "uncertain", originalDeliveryState: "pending" })
+
+    const r3 = await reconcileShepherdFeedback(root, {
+      id: uncertainDelivery.id, actorId: "owner", expectedRevision: 2, requestId: "req-3", actor, approved: true,
+      resolution: "archived_uncertain_delivery", reason: "Confirmed Teams message externally",
+      expectedConversationId: "private-chat-3", sense: sense(),
+    })
+    expect(r3).toMatchObject({
+      revision: 3, originalReviewState: "complete", originalDeliveryState: "unknown",
+      conversationId: "private-chat-3", messageId: null, receipt: uncertainDelivery.receipt,
+    })
+
+    const r4 = store.reconcile({
+      id: uncertainBoth.id, actorId: "owner", expectedRevision: 3, requestId: "req-4", actor, approved: true,
+      resolution: "archived_uncertain_delivery", reason: "Sender crashed mid-send; archiving without replay", sense: sense(),
+    })
+    expect(r4).toMatchObject({ revision: 4, originalReviewState: "uncertain", originalDeliveryState: "unknown" })
+
+    // Four hot-queue slots were reclaimed: four new legitimate submissions succeed, fifth hits 512 again.
+    for (let index = 0; index < 4; index++) store.submit(input())
+    expect(() => store.submit(input())).toThrow("hot queue capacity")
+
+    // Preserved immutable receipts, actor/conversation binding, idempotency, and zero replay on archived records.
+    const readClaimed = store.read(claimedReview.id, "owner")!
+    expect(readClaimed.receipt).toBe(claimedReview.receipt)
+    expect(readClaimed.review.state).toBe("claimed")
+    expect(readClaimed.reconciliation).toEqual(r1)
+    expect(store.read(uncertainDelivery.id, "owner")?.delivery.conversationId).toBe("private-chat-3")
+    expect(store.pending().some(item => [claimedReview.id, uncertainReview.id, uncertainDelivery.id, uncertainBoth.id].includes(item.id))).toBe(false)
+    expect(store.claimReview(claimedReview.id, "owner", "late-worker")).toBeNull()
+    expect(store.claimDelivery(uncertainReview.id, "owner", "late-sender")).toBeNull()
+    expect(() => store.completeReview(claimedReview.id, "owner", "crashed-worker", "late result")).toThrow("already archived")
+    expect(() => store.completeDelivery(uncertainBoth.id, "owner", "crashed-sender", { state: "pending" })).toThrow("already archived")
+    // Re-submitting with same ID & body returns archived record without consuming capacity; changed body refuses.
+    expect(store.submit({ ...claimedReview })).toMatchObject({ id: claimedReview.id, receipt: claimedReview.receipt, reconciliation: r1 })
+    expect(() => store.submit({ ...claimedReview, bodyHash: "b".repeat(64) })).toThrow("different")
+
+    const afterEntry = readFeedbackSnapshot(file, { actorId: "owner", limit: 1, id: uncertainDelivery.id })
+    expect(afterEntry).toMatchObject({
+      state: "ready", revision: 4, activeCount: 512, uncertainCount: 0, archivedCount: 4, reconciledCount: 4, nextCursor: null,
+      entries: [expect.objectContaining({
+        id: uncertainDelivery.id, archived: true, uncertain: false, eligibleResolutions: [],
+        delivery: expect.objectContaining({ state: "unknown", conversationId: "private-chat-3" }),
+        reconciliation: r3,
+      })],
+    })
+  })
+
+  it("refuses unauthorized, malformed, stale, conflicting, healthy, mismatched, and missing reconciliations", async () => {
+    const missingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-feedback-missing-"))
+    const actor = { kind: "local_owner_administration" as const, actorId: "owner" }
+    const freshSense = () => ({ kind: "daemon_lifecycle" as const, enabled: false as const, processState: "stopped" as const, checkedAt: new Date().toISOString() })
+    await expect(reconcileShepherdFeedback(missingRoot, null as unknown as FeedbackReconciliationRequest)).rejects.toThrow("authorization")
+    await expect(reconcileShepherdFeedback(missingRoot, {
+      id: `feedback:${randomUUID()}`, actorId: "owner", expectedRevision: 0, requestId: "req-missing",
+      actor, approved: true, resolution: "archived_uncertain_review", reason: "missing store", sense: freshSense(),
+    })).rejects.toThrow("missing")
+    expect(fs.existsSync(path.join(missingRoot, "state"))).toBe(false)
+
+    const { store, file } = open()
+    const pendingRec = store.submit(input())
+    const reviewedPending = store.submit(input())
+    store.claimReview(reviewedPending.id, "owner", "w1")
+    store.completeReview(reviewedPending.id, "owner", "w1", "Done.")
+    const sentRec = store.submit(input())
+    store.claimReview(sentRec.id, "owner", "w2")
+    store.completeReview(sentRec.id, "owner", "w2", "Done.")
+    store.claimDelivery(sentRec.id, "owner", "s2")
+    store.completeDelivery(sentRec.id, "owner", "s2", { state: "sent", conversationId: "chat-sent", messageId: "msg-sent" })
+    const claimedRec = store.submit(input())
+    store.claimReview(claimedRec.id, "owner", "w3")
+    const unknownDelivery = store.submit(input())
+    store.claimReview(unknownDelivery.id, "owner", "w4")
+    store.completeReview(unknownDelivery.id, "owner", "w4", "Done.")
+    store.claimDelivery(unknownDelivery.id, "owner", "s4")
+    store.completeDelivery(unknownDelivery.id, "owner", "s4", { state: "unknown", conversationId: "chat-4", reason: "timeout" })
+
+    const base: FeedbackReconciliationRequest = {
+      id: claimedRec.id, actorId: "owner", expectedRevision: 0, requestId: "valid-req", actor, approved: true,
+      resolution: "archived_uncertain_review", reason: "Manual operator check", sense: freshSense(),
+    }
+
+    // Invalid authorization fields
+    for (const bad of [
+      { ...base, approved: false as unknown as true },
+      { ...base, actor: { kind: "other" as unknown as "local_owner_administration", actorId: "owner" } },
+      { ...base, actor: { kind: "local_owner_administration" as const, actorId: "other-actor" } },
+      { ...base, reason: "   " },
+      { ...base, reason: "bad\nline" },
+      { ...base, reason: "x".repeat(1025) },
+      { ...base, id: "not-feedback" },
+      { ...base, requestId: "x".repeat(201) },
+      { ...base, expectedRevision: -1 },
+      { ...base, resolution: "guessed" as unknown as "archived_uncertain_review" },
+      { ...base, expectedConversationId: "" },
+    ]) {
+      expect(() => store.reconcile(bad)).toThrow()
+    }
+
+    // Stale, future, or running sense proofs refused
+    expect(() => store.reconcile({ ...base, sense: { ...freshSense(), checkedAt: new Date(Date.now() - 31_000).toISOString() } })).toThrow("stopped sense")
+    expect(() => store.reconcile({ ...base, sense: { ...freshSense(), checkedAt: new Date(Date.now() + 5_000).toISOString() } })).toThrow("stopped sense")
+    expect(() => store.reconcile({ ...base, sense: { ...freshSense(), enabled: true as unknown as false } })).toThrow("stopped sense")
+
+    // Revision conflict, unknown request, already archived, non-uncertain, mismatched resolution, conversation mismatch
+    expect(() => store.reconcile({ ...base, expectedRevision: 9 })).toThrow("revision conflict")
+    expect(() => store.reconcile({ ...base, id: `feedback:${randomUUID()}` })).toThrow("unknown request")
+    expect(() => store.reconcile({ ...base, id: sentRec.id })).toThrow("already archived")
+    expect(() => store.reconcile({ ...base, id: pendingRec.id })).toThrow("not permanently uncertain")
+    expect(() => store.reconcile({ ...base, id: reviewedPending.id })).toThrow("not permanently uncertain")
+    expect(() => store.reconcile({ ...base, id: claimedRec.id, resolution: "archived_uncertain_delivery" })).toThrow("does not match")
+    expect(() => store.reconcile({ ...base, id: unknownDelivery.id, resolution: "archived_uncertain_review" })).toThrow("does not match")
+    expect(() => store.reconcile({
+      ...base, id: unknownDelivery.id, resolution: "archived_uncertain_delivery", expectedConversationId: "wrong-chat",
+    })).toThrow("conversation binding mismatch")
+
+    // Reconcile once, then test reusing requestId with different args and corrupt stored request receipt
+    store.reconcile(base)
+    expect(() => store.reconcile({ ...base, reason: "Different reason with same request ID" })).toThrow("different arguments")
+
+    const db = new Database(file)
+    try {
+      db.prepare("UPDATE feedback_reconciliation_requests SET receipt=? WHERE request_id=?").run(JSON.stringify({ bad: true }), base.requestId)
+      expect(() => store.reconcile(base)).toThrow("invalid reconciliation request receipt schema")
+
+      // Corrupt or missing reconciliation audit row on archived non-sent record fails closed
+      db.prepare("UPDATE feedback_reconciliations SET data=? WHERE feedback_id=?").run(JSON.stringify({ bad: true }), claimedRec.id)
+      expect(() => store.read(claimedRec.id, "owner")).toThrow("invalid reconciliation audit")
+      db.prepare("DELETE FROM feedback_reconciliations WHERE feedback_id=?").run(claimedRec.id)
+      expect(() => store.read(claimedRec.id, "owner")).toThrow("missing reconciliation audit")
+
+      // Corrupt feedback_meta revision fails closed
+      db.prepare("UPDATE feedback_meta SET revision=-1 WHERE singleton=1").run()
+      expect(() => store.revision()).toThrow("revision schema")
+    } finally { db.close() }
+  })
+
+  it("supports read-only snapshots across missing, v1, v2, pagination, and corrupt-state boundaries", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-feedback-snap-"))
+    const file = path.join(dir, "feedback", "queue.sqlite")
+
+    expect(() => readFeedbackSnapshot("relative.sqlite", { actorId: "owner", limit: 10 })).toThrow("path")
+    expect(() => readFeedbackSnapshot(file, { actorId: "", limit: 10 })).toThrow("inspection options")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 0 })).toThrow("inspection options")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 201 })).toThrow("inspection options")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10, id: "bad" })).toThrow("inspection ID")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10, id: `feedback:${randomUUID()}`, cursor: "feedback:abc" })).toThrow("conflicting cursor")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10, cursor: "bad-cursor" })).toThrow("cursor")
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10, cursor: `feedback:${Buffer.from(JSON.stringify({ after: "bad", revision: 0 })).toString("base64url")}` })).toThrow("cursor")
+
+    // Missing dir and missing file both return missing without creating anything.
+    expect(readFeedbackSnapshot(file, { actorId: "owner", limit: 10 })).toMatchObject({ state: "missing", schemaVersion: null, activeCount: null, capacityLimit: 512 })
+    expect(fs.existsSync(path.dirname(file))).toBe(false)
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    expect(readFeedbackSnapshot(file, { actorId: "owner", limit: 10 }).state).toBe("missing")
+    expect(fs.existsSync(file)).toBe(false)
+
+    // Populate a store and test pagination + cursor revision conflict + v1 readonly + v1->v2 migration.
+    const store = openFeedbackStore(file)
+    stores.push(store)
+    const first = store.submit(input({ id: "feedback:11111111-1111-4111-8111-111111111111" }))
+    const second = store.submit(input({ id: "feedback:22222222-2222-4222-8222-222222222222" }))
+    store.claimReview(first.id, "owner", "w1")
+    const page1 = readFeedbackSnapshot(file, { actorId: "owner", limit: 1 })
+    expect(page1.entries.map(entry => entry.id)).toEqual([first.id])
+    expect(page1.entries[0]).toMatchObject({ uncertain: true, eligibleResolutions: ["archived_uncertain_review"], archived: false })
+    expect(page1.nextCursor).toBeTruthy()
+    const page2 = readFeedbackSnapshot(file, { actorId: "owner", limit: 1, cursor: page1.nextCursor! })
+    expect(page2.entries.map(entry => entry.id)).toEqual([second.id])
+    expect(page2.nextCursor).toBeNull()
+
+    // Reconcile first record to bump revision, proving stale cursor fails closed.
+    store.reconcile({
+      id: first.id, actorId: "owner", expectedRevision: 0, requestId: "bump-rev",
+      actor: { kind: "local_owner_administration", actorId: "owner" }, approved: true,
+      resolution: "archived_uncertain_review", reason: "bump",
+      sense: { kind: "daemon_lifecycle", enabled: false, processState: "stopped", checkedAt: new Date().toISOString() },
+    })
+    expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 1, cursor: page1.nextCursor! })).toThrow("revision conflict")
+    store.close()
+
+    // Simulate legacy v1 database: read-only snapshot reads without mutating; archived non-sent row on v1 fails closed; writer migrates cleanly.
+    const db = new Database(file)
+    try {
+      db.exec("DROP TABLE feedback_meta; DROP TABLE feedback_reconciliation_requests; DROP TABLE feedback_reconciliations;")
+      db.pragma("user_version = 1")
+      expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10 })).toThrow("missing reconciliation audit")
+      db.prepare("DELETE FROM feedback WHERE id=?").run(first.id)
+      const v1Snap = readFeedbackSnapshot(file, { actorId: "owner", limit: 10 })
+      expect(v1Snap).toMatchObject({ state: "ready", schemaVersion: 1, revision: 0, activeCount: 1, reconciledCount: 0 })
+      db.pragma("user_version = 99")
+      expect(() => readFeedbackSnapshot(file, { actorId: "owner", limit: 10 })).toThrow("schema")
+      db.pragma("user_version = 1")
+    } finally { db.close() }
+
+    const migrated = openFeedbackStore(file)
+    stores.push(migrated)
+    expect(migrated.revision()).toBe(0)
+    expect(migrated.read(second.id, "owner")?.id).toBe(second.id)
   })
 })

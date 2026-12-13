@@ -124,7 +124,8 @@ export async function shepherdFeedbackStatus(input: { agent: string; friendId: s
     if (await deps.resolveOwner() !== input.friendId || input.friendId === SELF_FRIEND_ID) refuse("existing local-family owner required")
     const record = deps.store.read(`feedback:${input.requestId}`, input.friendId) ?? refuse("unknown request")
     return { id: record.id, receipt: record.receipt, review: record.review.state,
-      delivery: record.delivery.state, reason: record.delivery.reason ?? record.review.reason }
+      delivery: record.delivery.state, reason: record.delivery.reason ?? record.review.reason,
+      ...(record.reconciliation ? { reconciliation: record.reconciliation } : {}) }
   } finally { if (!injected) deps.store.close() }
 }
 
