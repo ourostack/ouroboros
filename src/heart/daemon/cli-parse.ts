@@ -409,7 +409,7 @@ export function usage(): string {
     "  ouro shepherd mandate revoke --agent <name> --expected-revision <n> --request-id <id> --id <mandate-id> [--json]",
     "  ouro shepherd mandate.grant --agent <name> --expected-revision <n> --request-id <id> --project <path> --task <task> --expires-at <ISO time> [--host cmux|herdr [--session <id> [--instance <id>]]] [--json]   (one-word spelling)",
     "  ouro shepherd mandate.revoke --agent <name> --expected-revision <n> --request-id <id> --id <mandate-id> [--json]   (one-word spelling)",
-    "  ouro shepherd reconcile --agent <name> --expected-revision <n> --request-id <id> --id <id> --resolution retired|delivered [--json]",
+    "  ouro shepherd reconcile --agent <name> --expected-revision <n> --request-id <id> --id <id> --resolution retired|delivered|archived_uncertain_review|archived_uncertain_delivery [--reason <text>] [--json]",
     "  ouro shepherd maintenance --agent <name> --expected-revision <n> --request-id <id> --destination <path> [--json]",
     "  ouro session list [--agent <name>]",
     ...mailboxUsageLines().map((line) => `  ${line}`),

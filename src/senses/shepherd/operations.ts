@@ -7,6 +7,7 @@ import { readShepherdSupervision } from "../../heart/shepherd/supervision-read"
 import { SHEPHERD_ALPHA_AUTOMATION_WARNING } from "../../heart/shepherd/supervision"
 import { readGuidance, setShepherdSessionPause } from "./guidance"
 import { checkInStorePath } from "./checkin-store"
+import { feedbackStorePath, readFeedbackSnapshot, reconcileShepherdFeedback } from "./feedback-store"
 import { maintainShepherdCustody, readCheckInSnapshot, readMaintenanceCheckInSnapshot, reconcileShepherdDispatch } from "./recovery"
 import { emitNervesEvent } from "../../nerves/runtime"
 
@@ -34,8 +35,18 @@ export async function runShepherdOperation(command: ShepherdOperation, deps: She
       supervision: readShepherdSupervision(command.agent, { agentRoot: root }),
       guidance: readGuidance(root), mandates: readShepherdMandates(root),
       custody: readCheckInSnapshot(file, { limit: 50 }),
+      feedback: readFeedbackSnapshot(feedbackStorePath(root), { actorId, limit: 50 }),
     }
-    if (command.kind === "shepherd.inspect") return readCheckInSnapshot(file, command)
+    if (command.kind === "shepherd.inspect") {
+      if (command.id?.startsWith("feedback:") || command.cursor?.startsWith("feedback:")) {
+        return readFeedbackSnapshot(feedbackStorePath(root), {
+          actorId, limit: command.limit,
+          ...(command.id ? { id: command.id } : {}),
+          ...(command.cursor ? { cursor: command.cursor } : {}),
+        })
+      }
+      return readCheckInSnapshot(file, command)
+    }
     if (command.kind === "shepherd.mandate.grant") return await updateShepherdMandate(root, {
       operation: "grant", context: { ...actor, requestId: command.requestId }, expectedRevision: command.expectedRevision,
       target: {
@@ -60,6 +71,13 @@ export async function runShepherdOperation(command: ShepherdOperation, deps: She
       }, [target])
     }
     if (command.kind === "shepherd.reconcile") {
+      if (command.resolution === "archived_uncertain_review" || command.resolution === "archived_uncertain_delivery") {
+        const sense = await deps.senseStopped(command.agent)
+        return await reconcileShepherdFeedback(root, {
+          id: command.id, actorId, expectedRevision: command.expectedRevision, requestId: command.requestId,
+          actor, approved: true, resolution: command.resolution, reason: command.reason, sense,
+        })
+      }
       if (command.resolution === "delivered") throw new Error("confirmed delivery is unsupported: no qualified guarded host receipt lookup is available")
       const snapshot = readCheckInSnapshot(file, { limit: 1, id: command.id })
       const entry = snapshot.entries[0]

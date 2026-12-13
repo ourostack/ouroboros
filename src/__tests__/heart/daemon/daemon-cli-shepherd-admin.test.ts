@@ -5,6 +5,7 @@ import type { OuroCliDeps } from "../../../heart/daemon/cli-types"
 import { parseShepherdOperation } from "../../../heart/shepherd/operations"
 
 const id = "a".repeat(64)
+const feedbackId = "feedback:11111111-1111-4111-8111-111111111111"
 const admin = ["--agent", "ouro", "--expected-revision", "0", "--request-id", "request-1"]
 
 describe("local-owner Shepherd administration CLI", () => {
@@ -15,6 +16,16 @@ describe("local-owner Shepherd administration CLI", () => {
     expect(parseShepherdOperation(["mandate", "revoke", ...admin, "--id", `mandate:${id}`])).toMatchObject({ id: `mandate:${id}` })
     expect(parseShepherdOperation(["reconcile", ...admin, "--id", id, "--resolution", "delivered"])).toMatchObject({ resolution: "delivered" })
     expect(parseShepherdOperation(["inspect", "--agent", "ouro"])).toMatchObject({ limit: 50 })
+    expect(parseShepherdOperation(["inspect", "--agent", "ouro", "--id", feedbackId])).toMatchObject({ id: feedbackId, limit: 50 })
+    expect(parseShepherdOperation([
+      "reconcile", ...admin, "--id", feedbackId, "--resolution", "archived_uncertain_review", "--reason", "Worker crashed mid-review",
+    ])).toEqual({
+      kind: "shepherd.reconcile", agent: "ouro", expectedRevision: 0, requestId: "request-1",
+      id: feedbackId, resolution: "archived_uncertain_review", reason: "Worker crashed mid-review",
+    })
+    expect(parseShepherdOperation([
+      "reconcile", ...admin, "--id", feedbackId, "--resolution", "archived_uncertain_delivery", "--reason", "Confirmed in Teams",
+    ])).toMatchObject({ id: feedbackId, resolution: "archived_uncertain_delivery", reason: "Confirmed in Teams" })
   })
 
   it.each([
@@ -23,6 +34,10 @@ describe("local-owner Shepherd administration CLI", () => {
     ["inspect", "--agent", "ouro", "--id", "invalid"], ["inspect", "--agent", "ouro", "--limit", "9007199254740992"],
     ["pause", ...admin.slice(0, 4), "--request-id", "x".repeat(201), "--host", "cmux", "--session", "x"],
     ["reconcile", ...admin, "--id", id, "--resolution", "guess"],
+    ["reconcile", ...admin, "--id", id, "--resolution", "retired", "--reason", "unexpected"],
+    ["reconcile", ...admin, "--id", feedbackId, "--resolution", "retired", "--reason", "wrong resolution"],
+    ["reconcile", ...admin, "--id", feedbackId, "--resolution", "archived_uncertain_review"],
+    ["reconcile", ...admin, "--id", feedbackId, "--resolution", "archived_uncertain_review", "--reason", "x".repeat(1025)],
     ["maintenance", ...admin, "--destination", "relative"],
     ["mandate", "grant", ...admin, "--project", "/project", "--task", "finish", "--expires-at", "bad"],
     ["mandate", "grant", ...admin, "--project", "/project", "--task", "finish", "--expires-at", "2026-10-18T23:00:00Z"],

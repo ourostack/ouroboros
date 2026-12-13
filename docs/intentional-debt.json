@@ -3,7 +3,7 @@
   "items": [
     {
       "id": "shepherd-feedback-unresolved-capacity",
-      "status": "open",
+      "status": "resolved",
       "owner": "Shepherd",
       "due": "2026-12-13",
       "removalCriteria": "Add an explicitly authorized, audited reconciliation/archive path for permanently uncertain feedback review or delivery records, preserving immutable receipts, actor/conversation binding and no automatic replay; verify capacity can be reclaimed without re-invoking model/tool effects or duplicating unknown Teams sends."
