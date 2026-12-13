@@ -162,7 +162,8 @@ function parseFields(line: string): Record<string, string> {
   return parsed
 }
 
-function shellArg(value: string): string {
+/** The value as one POSIX shell word: as it is when it is plainly safe, single-quoted otherwise. */
+export function shellArg(value: string): string {
   return /^[A-Za-z0-9._/-]+$/.test(value)
     ? value
     : `'${value.replace(/'/g, "'\\''")}'`

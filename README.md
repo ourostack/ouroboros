@@ -224,6 +224,16 @@ ouro mcp doctor --agent <name> --json
 
 This registers `ouro mcp-serve --agent <name>` (`send_message`, `ask`, `check_response`, `status`, `search_facts`, `delegate`), installs non-blocking lifecycle hooks (`SessionStart`, `Stop`, `PostToolUse` via `ouro hook <event> --agent <name>`), and runs a bounded canary. See [`skills/configure-dev-tools.md`](skills/configure-dev-tools.md) and [`docs/mcp-repair.md`](docs/mcp-repair.md).
 
+### Reaching an agent from Orca or a script
+
+Orca mail can't reach an Ouro agent. Orca delivers only to its own terminals, Runs, Dispatches and bots, so `orca orchestration send --to <agent>` fails with `terminal_not_found`. The `--from <agent>` on Orca mail an agent sends is only a label, so mail back to that name fails the same way. Send the message through Ouro instead. This runs one turn and prints the agent's reply:
+
+```bash
+ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --session <your-name> --message "<message>"
+```
+
+`--session` keeps your conversation apart from other callers', who otherwise share the `cli` session. On v1, `ouro msg --to <agent> --why "<reason>" "<message>"` queues the message and wakes the agent; for an agent that `ouro-v2` serves, `ouro msg` refuses with `runs-on-v2` and prints the `ouro-v2 run-turn` command that reaches it. An Ouro agent that sends Orca mail should end the mail with this command, filled in with its own name, so the recipient can reply.
+
 ## Common v1 Commands & Bounded Repairs
 
 ```bash

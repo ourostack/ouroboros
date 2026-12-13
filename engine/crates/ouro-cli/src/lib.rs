@@ -407,6 +407,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         flags: &[
             BUNDLE,
+            AGENT,
             Flag::str_req("message", "The user message for this turn"),
             Flag::str_opt(
                 "session",
@@ -428,12 +429,14 @@ const COMMANDS: &[Command] = &[
             ALLOW_ENV,
         ],
         refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
             "bundle_not_ready",
             "credential_required",
             "provider_unsupported",
             "turn_failed",
         ],
-        example: "ouro-v2 run-turn --synthetic --message 'hello' --json",
+        example: "ouro-v2 run-turn --agent default --message 'hello' --json",
     },
     Command {
         name: "chat",
@@ -1009,7 +1012,8 @@ fn live_client_for(bundle_root: &Path) -> Option<(ouro_daemon::DaemonDescriptor,
     client.health().ok().map(|_| (desc, client))
 }
 
-fn turn_outcome(action: &str, session: &str, r: &Value) -> OutcomeBuilder {
+/// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
+fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeBuilder {
     let status = r["status"].as_str().unwrap_or("completed");
     let text = r["text"].as_str().unwrap_or("");
     let mut out = OutcomeBuilder::done(action, format!("{status}: {text}"));
@@ -1024,7 +1028,8 @@ fn turn_outcome(action: &str, session: &str, r: &Value) -> OutcomeBuilder {
         let digest = a["digest"].as_str().unwrap_or("");
         let tool = a["tool"].as_str().unwrap_or("tool");
         let resume_cmd = format!(
-            "{TOOL_NAME} approvals --session {session} --checkpoint {cp} --digest {digest} --json"
+            "{TOOL_NAME} approvals --bundle {} --session {session} --checkpoint {cp} --digest {digest} --json",
+            root.display()
         );
         out.state = OutcomeState::NeedsHuman;
         out.summary = format!("Turn paused awaiting digest-bound approval for `{tool}`.");
@@ -1051,7 +1056,10 @@ fn turn_outcome(action: &str, session: &str, r: &Value) -> OutcomeBuilder {
             how: "persisted turn history and journaled completion".into(),
         };
         out.next = vec![next_step(
-            format!("{TOOL_NAME} run-turn --session {session} --message <next> --json"),
+            format!(
+                "{TOOL_NAME} run-turn --bundle {} --session {session} --message <next> --json",
+                root.display()
+            ),
             "continue the same conversation",
         )];
     }
@@ -2946,7 +2954,12 @@ fn execute(
                 };
                 match decided {
                     Ok(v) => {
-                        let mut out = turn_outcome("approvals", session_opt.unwrap_or(cp), &v);
+                        let mut out = turn_outcome(
+                            "approvals",
+                            daemon.bundle().root(),
+                            session_opt.unwrap_or(cp),
+                            &v,
+                        );
                         out.effect = AxEffect::Others;
                         out.audience = Audience::others("the agent and the approved tool's target");
                         out.receipt = Some(Receipt {
@@ -3066,7 +3079,12 @@ fn execute(
                             v["text"].as_str().unwrap_or("")
                         );
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome("run-turn", session, &v)),
+                            outcome: Box::new(turn_outcome(
+                                "run-turn",
+                                daemon.bundle().root(),
+                                session,
+                                &v,
+                            )),
                             text,
                         }
                     }
@@ -3116,7 +3134,12 @@ fn execute(
                         let v = r.to_json();
                         let text = format!("{}: {}", r.status, r.text);
                         ExecResult::Outcome {
-                            outcome: Box::new(turn_outcome("run-turn", session, &v)),
+                            outcome: Box::new(turn_outcome(
+                                "run-turn",
+                                daemon.bundle().root(),
+                                session,
+                                &v,
+                            )),
                             text,
                         }
                     }
@@ -3635,5 +3658,34 @@ mod tests {
             q,
             r#"up --bundle "C:\Program Files\Ouro Agent\me.ouro" "a\"b" trail\"#
         );
+    }
+
+    #[test]
+    fn a_turns_follow_up_commands_name_its_bundle_so_they_reach_the_same_agent() {
+        let root = Path::new("/agents/aria.ouro");
+        let done = turn_outcome(
+            "run-turn",
+            root,
+            "orca-worker",
+            &json!({"status": "completed", "text": "hi"}),
+        );
+        assert_eq!(
+            done.next[0].command,
+            "ouro-v2 run-turn --bundle /agents/aria.ouro --session orca-worker --message <next> --json"
+        );
+
+        let paused = turn_outcome(
+            "run-turn",
+            root,
+            "orca-worker",
+            &json!({
+                "status": "paused",
+                "text": "",
+                "approval": {"checkpoint_id": "cp1", "digest": "d1", "tool": "shell"},
+            }),
+        );
+        let resume = "ouro-v2 approvals --bundle /agents/aria.ouro --session orca-worker --checkpoint cp1 --digest d1 --json";
+        assert_eq!(paused.next[0].command, resume);
+        assert_eq!(paused.human.unwrap().resume.command, resume);
     }
 }
