@@ -380,13 +380,14 @@ describe("HealthMonitor", () => {
       expect(onCriticalAgent).not.toHaveBeenCalled()
     })
 
-    it("does not call onCriticalAgent for parked non-autostart agents", async () => {
+    it("does not call onCriticalAgent for parked non-autostart or idle-unloaded agents", async () => {
       const onCriticalAgent = vi.fn()
       const alertSink = vi.fn(async () => undefined)
       const monitor = new HealthMonitor({
         processManager: {
           listAgentSnapshots: () => [
             { name: "slugger", status: "stopped", autoStart: false },
+            { name: "sleeper", status: "stopped", autoStart: true, idleUnloaded: true },
             { name: "helper", status: "running", autoStart: true },
           ],
         },
@@ -402,7 +403,7 @@ describe("HealthMonitor", () => {
       expect(results[0]).toEqual({
         name: "agent-processes",
         status: "ok",
-        message: "all auto-start managed agents running; parked agents: slugger",
+        message: "all auto-start managed agents running; parked agents: slugger, sleeper",
       })
       expect(onCriticalAgent).not.toHaveBeenCalled()
       expect(alertSink).not.toHaveBeenCalled()

@@ -5,6 +5,7 @@ import {
   DaemonProcessManager,
   type DaemonManagedAgent,
 } from "../../../heart/daemon/process-manager"
+import * as nervesRuntime from "../../../nerves/runtime"
 
 class MockChild extends EventEmitter {
   connected = true
@@ -2968,6 +2969,311 @@ describe("daemon process manager", () => {
         await manager.restartAgent("slugger")
       }
       expect(manager.getAgentSnapshot("slugger")?.errorReason).toBeNull()
+    })
+  })
+
+  describe("small-host worker heap cap propagation", () => {
+    it("propagates --max-old-space-size from daemonExecArgv to spawned workers", async () => {
+      const child = new MockChild()
+      spawn.mockReturnValue(child)
+      now.mockReturnValue(1_000)
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        daemonExecArgv: ["--max-old-space-size=160"],
+        daemonNodeOptions: undefined,
+      })
+
+      await manager.startAgent("slugger")
+      expect(spawn).toHaveBeenCalledWith(
+        "node",
+        ["--max-old-space-size=160", expect.stringContaining("heart/agent-entry.js"), "--agent", "slugger"],
+        expect.any(Object),
+      )
+    })
+
+    it("respects explicit workerMaxOldSpaceMb override and explicit null disable", async () => {
+      spawn.mockImplementation(() => new MockChild())
+      now.mockReturnValue(1_000)
+
+      const overridden = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerMaxOldSpaceMb: 128,
+        daemonExecArgv: ["--max-old-space-size=160"],
+      })
+      await overridden.startAgent("slugger")
+      expect(spawn).toHaveBeenNthCalledWith(
+        1,
+        "node",
+        ["--max-old-space-size=128", expect.stringContaining("heart/agent-entry.js"), "--agent", "slugger"],
+        expect.any(Object),
+      )
+
+      const disabled = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerMaxOldSpaceMb: null,
+        daemonExecArgv: ["--max-old-space-size=160"],
+      })
+      await disabled.startAgent("slugger")
+      expect(spawn).toHaveBeenNthCalledWith(
+        2,
+        "node",
+        [expect.stringContaining("heart/agent-entry.js"), "--agent", "slugger"],
+        expect.any(Object),
+      )
+    })
+
+    it("avoids duplicating --max-old-space-size when child NODE_OPTIONS already sets the same cap, and restores it if child env strips NODE_OPTIONS", async () => {
+      spawn.mockImplementation(() => new MockChild())
+      now.mockReturnValue(1_000)
+
+      const matchingEnvAgents: DaemonManagedAgent[] = [
+        {
+          name: "slugger",
+          entry: "heart/agent-entry.js",
+          channel: "private-runtime",
+          autoStart: true,
+          env: { NODE_OPTIONS: "--max-old-space-size=160" },
+        },
+        {
+          name: "stripped",
+          entry: "heart/agent-entry.js",
+          channel: "private-runtime",
+          autoStart: false,
+          env: { NODE_OPTIONS: "--require foo.js" },
+        },
+      ]
+
+      const manager = new DaemonProcessManager({
+        agents: matchingEnvAgents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        daemonExecArgv: [],
+        daemonNodeOptions: "--max-old-space-size=160",
+      })
+
+      await manager.startAgent("slugger")
+      expect(spawn).toHaveBeenNthCalledWith(
+        1,
+        "node",
+        [expect.stringContaining("heart/agent-entry.js"), "--agent", "slugger"],
+        expect.any(Object),
+      )
+
+      await manager.startAgent("stripped")
+      expect(spawn).toHaveBeenNthCalledWith(
+        2,
+        "node",
+        ["--max-old-space-size=160", expect.stringContaining("heart/agent-entry.js"), "--agent", "stripped"],
+        expect.any(Object),
+      )
+    })
+  })
+
+  describe("opt-in idle worker unload", () => {
+    it("is disabled by default when workerIdleMs is omitted", async () => {
+      const child = new MockChild()
+      spawn.mockReturnValue(child)
+      now.mockReturnValue(1_000)
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+      })
+
+      await manager.startAgent("slugger")
+      expect(setTimeoutFn).not.toHaveBeenCalled()
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
+    })
+
+    it("unloads an idle worker without crash penalty and restarts it on demand", async () => {
+      const first = new MockChild()
+      const second = new MockChild()
+      spawn.mockReturnValueOnce(first).mockReturnValueOnce(second)
+      now.mockReturnValue(1_000)
+      const onSnapshotChange = vi.fn()
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerIdleMs: 600_000,
+        onSnapshotChange,
+      })
+
+      await manager.startAgent("slugger")
+      expect(timers).toHaveLength(1)
+      expect(timers[0]?.delay).toBe(600_000)
+
+      // Calling startAgent while already running refreshes the idle timer without respawning.
+      await manager.startAgent("slugger")
+      expect(spawn).toHaveBeenCalledTimes(1)
+      expect(clearTimeoutFn).toHaveBeenCalled()
+      expect(timers).toHaveLength(2)
+
+      // sendToAgent also resets the idle timer.
+      manager.sendToAgent("slugger", { type: "poke" })
+      expect(timers).toHaveLength(3)
+
+      // Fire the latest idle timer -> clean graceful unload with zero crash/restart penalty.
+      const emitSpy = vi.spyOn(nervesRuntime, "emitNervesEvent")
+      timers[2]?.cb()
+      await Promise.resolve()
+
+      const unloaded = manager.getAgentSnapshot("slugger")
+      expect(first.kill).toHaveBeenCalledWith("SIGTERM")
+      expect(emitSpy).toHaveBeenCalledWith(expect.objectContaining({
+        component: "daemon",
+        event: "daemon.agent_idle_unloaded",
+        meta: expect.objectContaining({ agent: "slugger", pid: 4321, idleMs: 600_000 }),
+      }))
+      emitSpy.mockRestore()
+      expect(unloaded).toEqual(expect.objectContaining({
+        status: "stopped",
+        pid: null,
+        restartCount: 0,
+        lastCrashAt: null,
+        errorReason: null,
+        idleUnloaded: true,
+      }))
+
+      // Next wake/start spawns a fresh worker and clears idleUnloaded.
+      await manager.startAgent("slugger")
+      expect(spawn).toHaveBeenCalledTimes(2)
+      expect(manager.getAgentSnapshot("slugger")).toEqual(expect.objectContaining({
+        status: "running",
+        pid: 4321,
+      }))
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
+
+      // Explicit stopAgent clears the idle timer and does not mark idleUnloaded.
+      await manager.stopAgent("slugger")
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
+    })
+
+    it("does not unload while an acknowledged dispatch is in flight, and arms the timer once it finishes", async () => {
+      const child = new MockChild()
+      spawn.mockReturnValue(child)
+      now.mockReturnValue(1_000)
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerIdleMs: 600_000,
+      })
+
+      await manager.startAgent("slugger")
+      expect(timers).toHaveLength(1)
+
+      const dispatch = manager.dispatchToAgent("slugger", { type: "message" }, { timeoutMs: 120_000 })
+      // The idle timer was cancelled while the dispatch is active; only the dispatch timeout timer was added.
+      expect(clearTimeoutFn).toHaveBeenCalledWith(1)
+      expect(timers).toHaveLength(2)
+      expect(timers[1]?.delay).toBe(120_000)
+
+      const sent = child.send.mock.calls[0]?.[0] as { dispatchId: string }
+      child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: sent.dispatchId, ok: true })
+      await dispatch
+
+      // Once the last dispatch completes, a fresh idle timer is armed.
+      expect(timers).toHaveLength(3)
+      expect(timers[2]?.delay).toBe(600_000)
+
+      // Unloads cleanly once idle expires after work settles.
+      timers[2]?.cb()
+      await Promise.resolve()
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBe(true)
+    })
+
+    it("awaits an in-flight idle unload before starting a replacement worker on demand", async () => {
+      const first = new MockChild()
+      first.kill.mockImplementation(() => true) // defer exit to simulate shutdown grace
+      const second = new MockChild()
+      spawn.mockReturnValueOnce(first).mockReturnValueOnce(second)
+      now.mockReturnValue(1_000)
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerIdleMs: 600_000,
+      })
+
+      await manager.startAgent("slugger")
+      // Trigger idle unload; child has not exited yet.
+      timers[0]?.cb()
+      expect(first.kill).toHaveBeenCalledWith("SIGTERM")
+
+      // A wake arrives while the old child is still exiting.
+      const restartPromise = manager.startAgent("slugger")
+      expect(spawn).toHaveBeenCalledTimes(1)
+
+      // Old child finishes exiting cleanly -> startAgent spawns the replacement.
+      first.connected = false
+      first.emit("exit", 0, null)
+      await restartPromise
+
+      expect(spawn).toHaveBeenCalledTimes(2)
+      expect(manager.getAgentSnapshot("slugger")?.status).toBe("running")
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
+    })
+
+    it("swallows stopAgent errors during idle unload and cleans up timers on stopAll", async () => {
+      const failing = new MockChild()
+      failing.kill.mockImplementation(() => false)
+      spawn.mockReturnValue(failing)
+      now.mockReturnValue(1_000)
+
+      const manager = new DaemonProcessManager({
+        agents,
+        spawn,
+        now,
+        setTimeoutFn,
+        clearTimeoutFn,
+        workerIdleMs: 600_000,
+      })
+
+      await manager.startAgent("slugger")
+      timers[0]?.cb()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(manager.getAgentSnapshot("slugger")?.errorReason).toContain("rejected SIGTERM")
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
+
+      // Allow stopAll to clean up gracefully.
+      failing.kill.mockImplementation(() => {
+        failing.connected = false
+        failing.emit("exit", 0, null)
+        return true
+      })
+      await manager.stopAll()
+      expect(manager.getAgentSnapshot("slugger")?.status).toBe("stopped")
+      expect(manager.getAgentSnapshot("slugger")?.idleUnloaded).toBeUndefined()
     })
   })
 })

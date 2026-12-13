@@ -370,7 +370,7 @@ function buildTimedOutStartupResult(
 }
 
 function isPassiveStoppedWorker(worker: StatusPayload["workers"][number]): boolean {
-  return worker.autoStart === false && worker.status === "stopped"
+  return (worker.autoStart === false || worker.idleUnloaded === true) && worker.status === "stopped"
 }
 
 function formatStartupWorkerLine(payload: StatusPayload["workers"][number]): string {

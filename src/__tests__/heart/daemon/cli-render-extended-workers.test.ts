@@ -114,6 +114,20 @@ describe("parseStatusPayload extended worker fields", () => {
     expect(payload!.workers[0].autoStart).toBe(true)
   })
 
+  it("parses and renders idleUnloaded on stopped workers", () => {
+    const data = {
+      overview: makeOverview(),
+      workers: [makeWorkerRow({ autoStart: true, status: "stopped", pid: null, idleUnloaded: true })],
+      senses: [],
+    }
+    const payload = parseStatusPayload(data)
+    expect(payload).not.toBeNull()
+    expect(payload!.workers[0].idleUnloaded).toBe(true)
+
+    const output = formatDaemonStatusOutput({ ok: true, data }, "fallback")
+    expect(output).toContain("idle-unloaded")
+  })
+
   it("handles null startedAt", () => {
     const data = {
       overview: makeOverview(),

@@ -4,6 +4,7 @@ import * as path from "path"
 import { getRepoRoot } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { killProcessTree, listProcesses, processTreeTargets, sendSignal, targetsStillInTree, type ProcessRow } from "./process-tree"
+import { parseMaxOldSpaceMb, parseMaxOldSpaceMbFromNodeOptions } from "./linux-service"
 import type { RuntimeCredentialBootstrapMessage, RuntimeCredentialConfig, RuntimeCredentialItemKind } from "../runtime-credentials"
 import type { ProviderCredentialRecord } from "../provider-credentials"
 
@@ -55,6 +56,10 @@ export interface DaemonAgentSnapshot {
   /** Actionable command/instruction to fix the config error, or null
    *  when there is no current error. Same lifecycle as errorReason. */
   fixHint: string | null
+  /** True when the worker was gracefully unloaded after sitting idle past
+   *  `workerIdleMs`. Cleared on the next start or explicit stop. Health checks
+   *  treat an idle-unloaded worker as healthy and waiting for on-demand start. */
+  idleUnloaded?: boolean
 }
 
 export interface DaemonAgentStartOptions {
@@ -70,6 +75,20 @@ export interface DaemonProcessManagerOptions {
   cooldownRecoveryMs?: number
   maxCooldownRetries?: number
   startupStaleAfterMs?: number
+  /** V8 old-space heap cap in MB for spawned workers. Omit to inherit from
+   *  `daemonExecArgv` (`process.execArgv`) or `daemonNodeOptions`
+   *  (`process.env.NODE_OPTIONS`); pass `null` to disable inheritance. */
+  workerMaxOldSpaceMb?: number | null
+  /** Node execArgv inspected for `--max-old-space-size` when
+   *  `workerMaxOldSpaceMb` is omitted. Defaults to `process.execArgv`. */
+  daemonExecArgv?: readonly string[]
+  /** NODE_OPTIONS string inspected for `--max-old-space-size` when
+   *  `workerMaxOldSpaceMb` and `daemonExecArgv` do not set one. Defaults to
+   *  `process.env.NODE_OPTIONS`. */
+  daemonNodeOptions?: string | undefined
+  /** Gracefully unload running workers after this many milliseconds without
+   *  in-flight dispatches or IPC activity. Disabled when omitted. */
+  workerIdleMs?: number
   /** Maximum time a managed worker may take to exit after SIGTERM before it
    *  is sent SIGKILL. A replacement is never spawned unless the old worker
    *  emits `exit`. */
@@ -143,6 +162,9 @@ interface AgentRuntimeState {
   stopFailureActive: boolean
   /** Set once the agent's home moved to another machine; it never starts here again. */
   displacedReason: string | null
+  idleTimer: unknown | null
+  idleUnloading: boolean
+  idleUnloadPromise: Promise<void> | null
 }
 
 function startOfHour(ms: number): number {
@@ -185,6 +207,8 @@ export class DaemonProcessManager {
   private readonly startupStaleAfterMs: number
   private readonly stopTimeoutMs: number
   private readonly killTimeoutMs: number
+  private readonly workerMaxOldSpaceMb: number | null
+  private readonly workerIdleMs: number | null
   private readonly existsSyncFn: ((p: string) => boolean) | null
   private readonly configCheckFn: ((agent: string) => { ok: boolean; error?: string; fix?: string; skip?: boolean } | Promise<{ ok: boolean; error?: string; fix?: string; skip?: boolean }>) | null
   private readonly statusWriterFn: (text: string) => void
@@ -272,6 +296,19 @@ export class DaemonProcessManager {
     this.startupStaleAfterMs = options.startupStaleAfterMs ?? 45_000
     this.stopTimeoutMs = options.stopTimeoutMs ?? 4_000
     this.killTimeoutMs = options.killTimeoutMs ?? 2_000
+    if (options.workerMaxOldSpaceMb === null) {
+      this.workerMaxOldSpaceMb = null
+    } else if (typeof options.workerMaxOldSpaceMb === "number" && Number.isInteger(options.workerMaxOldSpaceMb) && options.workerMaxOldSpaceMb > 0) {
+      this.workerMaxOldSpaceMb = options.workerMaxOldSpaceMb
+    } else {
+      const execArgvCap = parseMaxOldSpaceMb(options.daemonExecArgv ?? process.execArgv)
+      this.workerMaxOldSpaceMb = execArgvCap ?? parseMaxOldSpaceMbFromNodeOptions(
+        "daemonNodeOptions" in options ? options.daemonNodeOptions : process.env.NODE_OPTIONS,
+      )
+    }
+    this.workerIdleMs = typeof options.workerIdleMs === "number" && Number.isFinite(options.workerIdleMs) && options.workerIdleMs > 0
+      ? options.workerIdleMs
+      : null
     this.spawnFn = options.spawn ?? ((command, args, spawnOptions) => nodeSpawn(command, args, spawnOptions))
     this.listProcessesFn = options.listProcesses ?? (options.spawn ? () => [] : listProcesses)
     this.killProcessFn = options.killProcess ?? (options.spawn ? () => {} : sendSignal)
@@ -305,6 +342,9 @@ export class DaemonProcessManager {
         fastCrashCount: 0,
         stopFailureActive: false,
         displacedReason: null,
+        idleTimer: null,
+        idleUnloading: false,
+        idleUnloadPromise: null,
         snapshot: {
           name: agent.name,
           channel: agent.channel,
@@ -348,9 +388,16 @@ export class DaemonProcessManager {
 
   async startAgent(agent: string, options: DaemonAgentStartOptions = {}): Promise<void> {
     const state = this.requireAgent(agent)
+    if (state.idleUnloadPromise) {
+      await state.idleUnloadPromise
+    }
     if (this.shutdownRequested) return
     if (state.displacedReason !== null) return
-    if (state.process || state.startInFlight) return
+    if (state.process) {
+      this.armIdleTimer(state)
+      return
+    }
+    if (state.startInFlight) return
 
     const attemptId = state.startAttemptId + 1
     state.startAttemptId = attemptId
@@ -358,7 +405,9 @@ export class DaemonProcessManager {
     state.startAttemptedAtMs = this.currentTimeMs()
     try {
       this.clearRestartTimer(state)
+      this.clearIdleTimer(state)
       state.stopRequested = false
+      delete state.snapshot.idleUnloaded
       state.snapshot.status = "starting"
 
       if (this.configCheckFn && options.skipConfigCheck !== true) {
@@ -442,10 +491,15 @@ export class DaemonProcessManager {
       }
 
       const agentArgs = state.config.getArgs?.() ?? state.config.args ?? []
-      const args = [entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
+      const childEnv = state.config.env ? { ...process.env, ...state.config.env } : process.env
+      const childNodeOptionsCap = parseMaxOldSpaceMbFromNodeOptions(childEnv.NODE_OPTIONS)
+      const nodeArgs = this.workerMaxOldSpaceMb !== null && childNodeOptionsCap !== this.workerMaxOldSpaceMb
+        ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
+        : []
+      const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
       const child = this.spawnFn("node", args, {
         cwd: runCwd,
-        env: state.config.env ? { ...process.env, ...state.config.env } : process.env,
+        env: childEnv,
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       })
 
@@ -481,6 +535,7 @@ export class DaemonProcessManager {
         if (!pending || pending.child !== child) return
         state.pendingDispatches.delete(result.dispatchId)
         this.clearTimeoutFn(pending.timer)
+        this.armIdleTimer(state)
         if (result.ok === true) pending.resolve()
         else pending.reject(new Error(typeof result.error === "string" && result.error.trim() ? result.error.slice(0, 1_000) : "private-runtime dispatch failed"))
       })
@@ -558,7 +613,12 @@ export class DaemonProcessManager {
         component: "daemon",
         event: "daemon.agent_started",
         message: "daemon started managed agent process",
-        meta: { agent, pid: child.pid ?? null, cwd: runCwd },
+        meta: {
+          agent,
+          pid: child.pid ?? null,
+          cwd: runCwd,
+          ...(this.workerMaxOldSpaceMb !== null ? { maxOldSpaceMb: this.workerMaxOldSpaceMb } : {}),
+        },
       })
       this.notifySnapshotChange(state.snapshot)
 
@@ -583,6 +643,8 @@ export class DaemonProcessManager {
         state.startAttemptedAtMs = null
         if (!state.process) {
           this.rejectPendingDispatchesForChild(state, null, new Error(`Managed agent '${agent}' startup ended before acknowledged dispatch completed.`))
+        } else {
+          this.armIdleTimer(state)
         }
       }
     }
@@ -592,7 +654,11 @@ export class DaemonProcessManager {
     const state = this.requireAgent(agent)
     this.clearRestartTimer(state)
     this.clearCooldownTimer(state)
+    this.clearIdleTimer(state)
     state.stopRequested = true
+    if (!state.idleUnloading) {
+      delete state.snapshot.idleUnloaded
+    }
     for (const [dispatchId] of state.pendingDispatches) {
       this.rejectPendingDispatch(state, dispatchId, new Error(`Managed agent '${agent}' stopped before acknowledged dispatch completed.`))
     }
@@ -937,6 +1003,7 @@ export class DaemonProcessManager {
       return
     }
     try {
+      this.armIdleTimer(state)
       state.process.send(message)
     } catch {
       emitNervesEvent({
@@ -958,6 +1025,7 @@ export class DaemonProcessManager {
         const pending = state.pendingDispatches.get(dispatchId)
         if (!pending) return
         state.pendingDispatches.delete(dispatchId)
+        this.armIdleTimer(state)
         if (pending.child && state.process === pending.child) {
           try { pending.child.send?.({ type: "ouro.privateRuntimeDispatchCancel", dispatchId }) } catch { /* cancellation is best effort */ }
         }
@@ -966,6 +1034,7 @@ export class DaemonProcessManager {
       const child = state.process?.connected === false ? null : state.process
       state.pendingDispatches.set(dispatchId, { child, timer, resolve, reject })
       if (child) {
+        this.clearIdleTimer(state)
         this.sendAcknowledgedMessage(state, child, dispatchId, message)
         return
       }
@@ -986,6 +1055,7 @@ export class DaemonProcessManager {
     if (!pending) return
     state.pendingDispatches.delete(dispatchId)
     this.clearTimeoutFn(pending.timer)
+    this.armIdleTimer(state)
     pending.reject(error)
   }
 
@@ -1020,10 +1090,12 @@ export class DaemonProcessManager {
   private onExit(state: AgentRuntimeState, child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     /* v8 ignore next -- defensive: replacement cannot start before this child's one-shot exit listener drains @preserve */
     if (state.process !== child) return
+    this.clearIdleTimer(state)
     this.rejectPendingDispatchesForChild(state, child, new Error(`Managed agent '${state.config.name}' exited before acknowledged dispatch completed.`))
     state.process = null
     state.startInFlight = false
     state.startAttemptedAtMs = null
+    const previousPid = state.snapshot.pid
     state.snapshot.pid = null
     state.snapshot.lastExitCode = code
     state.snapshot.lastSignal = signal
@@ -1053,6 +1125,15 @@ export class DaemonProcessManager {
 
     if (!unexpectedExit) {
       state.snapshot.status = "stopped"
+      if (state.idleUnloading && !this.shutdownRequested && state.displacedReason === null) {
+        state.snapshot.idleUnloaded = true
+        emitNervesEvent({
+          component: "daemon",
+          event: "daemon.agent_idle_unloaded",
+          message: "unloaded idle managed agent worker to release memory",
+          meta: { agent: state.config.name, pid: previousPid, idleMs: this.workerIdleMs },
+        })
+      }
       this.notifySnapshotChange(state.snapshot)
       return
     }
@@ -1175,6 +1256,52 @@ export class DaemonProcessManager {
     if (state.cooldownTimer === null) return
     this.clearTimeoutFn(state.cooldownTimer)
     state.cooldownTimer = null
+  }
+
+  private clearIdleTimer(state: AgentRuntimeState): void {
+    if (state.idleTimer === null) return
+    this.clearTimeoutFn(state.idleTimer)
+    state.idleTimer = null
+  }
+
+  private canIdleUnload(state: AgentRuntimeState): boolean {
+    return this.workerIdleMs !== null
+      && !this.shutdownRequested
+      && !state.stopRequested
+      && state.process !== null
+      && !state.startInFlight
+      && state.pendingDispatches.size === 0
+      && state.pendingIpcMessages.length === 0
+  }
+
+  private armIdleTimer(state: AgentRuntimeState): void {
+    this.clearIdleTimer(state)
+    if (!this.canIdleUnload(state)) return
+    const timer = this.setTimeoutFn(() => {
+      state.idleTimer = null
+      void this.unloadIdleAgent(state)
+    }, this.workerIdleMs!)
+    ;(timer as { unref?: () => void } | null)?.unref?.()
+    state.idleTimer = timer
+  }
+
+  private async unloadIdleAgent(state: AgentRuntimeState): Promise<void> {
+    /* v8 ignore next -- defensive: idle timer is cleared on stop, exit, and dispatch before it can fire @preserve */
+    if (!this.canIdleUnload(state)) return
+    const agent = state.config.name
+    state.idleUnloading = true
+    const unloadWork = (async () => {
+      try {
+        await this.stopAgent(agent)
+      } catch {
+        // stopAgent already recorded errorReason and emitted daemon.agent_stop_error/timeout.
+      } finally {
+        state.idleUnloading = false
+        state.idleUnloadPromise = null
+      }
+    })()
+    state.idleUnloadPromise = unloadWork
+    await unloadWork
   }
 
   private requireAgent(agent: string): AgentRuntimeState {

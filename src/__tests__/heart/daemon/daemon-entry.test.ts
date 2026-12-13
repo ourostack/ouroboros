@@ -2304,4 +2304,95 @@ describe("daemon entrypoint", () => {
 
     argvSpy.mockRestore()
   })
+
+  it("propagates small-host worker limits from service.json to DaemonProcessManager and DaemonSenseManager and treats idle-unloaded workers as healthy", async () => {
+    vi.resetModules()
+    listEnabledBundleAgentsMock.mockReturnValue(["slugger"])
+    const cliHome = path.join(testHomeRoot, ".ouro-cli")
+    fs.mkdirSync(cliHome, { recursive: true })
+    fs.writeFileSync(
+      path.join(cliHome, "service.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        init: "sysv",
+        path: "/etc/init.d/S99ouro",
+        socketPath: "/tmp/small-host.sock",
+        supervision: { maxOldSpaceMb: 160, workerIdleMinutes: 10 },
+      }),
+      "utf-8",
+    )
+
+    const processManagerCtor = vi.fn()
+    const senseManagerCtor = vi.fn()
+    const start = vi.fn(async () => undefined)
+    const stop = vi.fn(async () => undefined)
+    const emitNervesEvent = vi.fn()
+    const configureDaemonRuntimeLogger = vi.fn()
+
+    vi.spyOn(process, "on").mockImplementation(((_event: string, _cb: () => void) => process) as any)
+    vi.doMock("../../../heart/daemon/daemon", () => ({
+      OuroDaemon: class MockOuroDaemon {
+        start = start
+        stop = stop
+      },
+    }))
+    vi.doMock("../../../heart/daemon/process-manager", () => ({
+      DaemonProcessManager: class MockProcessManager {
+        constructor(options: unknown) {
+          processManagerCtor(options)
+        }
+        listAgentSnapshots = vi.fn(() => [
+          {
+            name: "slugger",
+            channel: "private-runtime",
+            autoStart: true,
+            status: "stopped",
+            pid: null,
+            restartCount: 0,
+            startedAt: null,
+            lastCrashAt: null,
+            backoffMs: 1000,
+            lastExitCode: 0,
+            lastSignal: null,
+            errorReason: null,
+            fixHint: null,
+            idleUnloaded: true,
+          },
+        ])
+        sendToAgent = vi.fn()
+      },
+    }))
+    vi.doMock("../../../heart/daemon/sense-manager", () => ({
+      DaemonSenseManager: class MockSenseManager {
+        constructor(options: unknown) {
+          senseManagerCtor(options)
+        }
+        listSenseRows = vi.fn(() => [])
+        listHealthProbes = vi.fn(() => [])
+        startAutoStartSenses = vi.fn(async () => undefined)
+        stopAll = vi.fn(async () => undefined)
+      },
+    }))
+    vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
+    vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
+
+    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/small-host.sock"])
+    const execArgvSpy = vi.spyOn(process, "execArgv", "get").mockReturnValue([])
+
+    await import("../../../heart/daemon/daemon-entry")
+    await Promise.resolve()
+
+    expect(processManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
+      workerMaxOldSpaceMb: 160,
+      workerIdleMs: 600_000,
+    }))
+    // Senses inherit the heap cap but do not get idle unload (long-lived listeners stay up).
+    expect(senseManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
+      workerMaxOldSpaceMb: 160,
+    }))
+    expect(senseManagerCtor.mock.calls[0]?.[0]).not.toHaveProperty("workerIdleMs")
+
+    argvSpy.mockRestore()
+    execArgvSpy.mockRestore()
+  })
 })

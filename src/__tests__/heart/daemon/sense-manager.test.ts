@@ -3864,11 +3864,14 @@ describe("daemon sense manager", () => {
     const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
     new DaemonSenseManager({
       agents: ["slugger"],
+      workerMaxOldSpaceMb: 160,
     })
 
     const options = processManagerCtor.mock.calls[0]?.[0] as {
+      workerMaxOldSpaceMb?: number
       configCheck: (name: string) => Promise<{ ok: boolean; error?: string; fix?: string; skip?: boolean }>
     }
+    expect(options.workerMaxOldSpaceMb).toBe(160)
 
     await expect(options.configCheck("slugger:mail")).resolves.toEqual({
       ok: false,

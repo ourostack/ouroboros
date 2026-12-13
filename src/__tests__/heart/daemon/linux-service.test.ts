@@ -13,7 +13,11 @@ import {
   generateSysvInitScript,
   generateSystemdUnit,
   installLinuxService,
+  parseMaxOldSpaceMb,
+  parseMaxOldSpaceMbFromNodeOptions,
+  parseWorkerIdleMinutes,
   readServiceRecord,
+  resolveDaemonWorkerLimits,
   serviceRecordPath,
   shellQuote,
   startLinuxService,
@@ -73,12 +77,13 @@ describe("linux service", () => {
     expect(script).toContain(`OURO_HOME='/userdata/ouro'`)
     expect(script).toContain(`PATH='/opt/node/bin:/usr/bin:/bin'`)
     expect(script).toContain(`PIDFILE='/userdata/ouro/.ouro-cli/service.pid'`)
-    expect(script).toContain(`HOME="$OURO_HOME" exec "$NODE" \${MAX_OLD_SPACE_MB:+--max-old-space-size=$MAX_OLD_SPACE_MB} "$ENTRY" --socket "$SOCKET"`)
+    expect(script).toContain(`HOME="$OURO_HOME" exec "$NODE" \${MAX_OLD_SPACE_MB:+--max-old-space-size=$MAX_OLD_SPACE_MB} "$ENTRY" --socket "$SOCKET" \${WORKER_IDLE_MINUTES:+--worker-idle-minutes=$WORKER_IDLE_MINUTES}`)
     expect(script).toContain(`[ "$code" -eq 0 ] && break`)
     expect(script).toContain(`ALERT_FILE='/userdata/ouro/.ouro-cli/service-alert.log'`)
     expect(script).toContain("MIN_MEM_AVAILABLE_KB=0\n")
     expect(script).toContain("MAX_OLD_SPACE_MB=\n")
     expect(script).toContain("OOM_SCORE_ADJ=\n")
+    expect(script).toContain("WORKER_IDLE_MINUTES=\n")
     expect(script).toContain("  delay=5\n")
     expect(script).toContain(`[ "$delay" -gt 600 ] && delay=600`)
     expect(script).toContain(`[ $((now - started)) -ge 600 ] && delay=5`)
@@ -117,23 +122,96 @@ describe("linux service", () => {
   it("bakes the supervision settings into the init script", () => {
     const script = generateSysvInitScript({
       ...OPTIONS,
-      supervision: { minMemAvailableMb: 250, maxOldSpaceMb: 160, oomScoreAdj: 900, alertFile: "/var/log/ouro alert" },
+      supervision: { minMemAvailableMb: 250, maxOldSpaceMb: 160, oomScoreAdj: 900, alertFile: "/var/log/ouro alert", workerIdleMinutes: 10 },
     })
     expect(script).toContain("MIN_MEM_AVAILABLE_KB=256000\n")
     expect(script).toContain("MAX_OLD_SPACE_MB=160\n")
     expect(script).toContain("OOM_SCORE_ADJ=900\n")
+    expect(script).toContain("WORKER_IDLE_MINUTES=10\n")
     expect(script).toContain(`ALERT_FILE='/var/log/ouro alert'`)
     expect(defaultAlertFile("/h/.ouro-cli")).toBe("/h/.ouro-cli/service-alert.log")
   })
 
   it("maps the supervision settings onto systemd's own", () => {
-    const unit = generateSystemdUnit({ ...OPTIONS, supervision: { maxOldSpaceMb: 160, oomScoreAdj: 900, minMemAvailableMb: 250 } }, false)
-    expect(unit).toContain(`ExecStart="/opt/node/bin/node" --max-old-space-size=160 "${OPTIONS.entryPath}"`)
+    const unit = generateSystemdUnit({ ...OPTIONS, supervision: { maxOldSpaceMb: 160, oomScoreAdj: 900, minMemAvailableMb: 250, workerIdleMinutes: 15 } }, false)
+    expect(unit).toContain(`ExecStart="/opt/node/bin/node" --max-old-space-size=160 "${OPTIONS.entryPath}" --socket "/tmp/ouroboros-daemon.sock" --worker-idle-minutes=15`)
     expect(unit).toContain("OOMScoreAdjust=900")
     expect(unit).toContain("StartLimitIntervalSec=600\nStartLimitBurst=5")
     expect(unit).toContain("RestartSec=5\nRestartSteps=7\nRestartMaxDelaySec=600")
     expect(generateSystemdUnit({ ...OPTIONS, supervision: { oomScoreAdj: 0 } }, false)).toContain("OOMScoreAdjust=0")
     expect(generateSystemdUnit(OPTIONS, false)).not.toContain("OOMScoreAdjust")
+  })
+
+  it("persists normalized supervision settings in service.json and parses daemon worker limits", () => {
+    const deps = fakeDeps(true)
+    const installed = installLinuxService(deps, {
+      ...OPTIONS,
+      supervision: { minMemAvailableMb: 250, maxOldSpaceMb: 160, oomScoreAdj: 900, alertFile: "/var/log/alert.log", workerIdleMinutes: 10 },
+    }, { init: "sysv" })
+    expect(installed.record.supervision).toEqual({
+      minMemAvailableMb: 250,
+      maxOldSpaceMb: 160,
+      oomScoreAdj: 900,
+      alertFile: "/var/log/alert.log",
+      workerIdleMinutes: 10,
+    })
+    expect(readServiceRecord(deps, OPTIONS.ouroCliHome)).toEqual(installed.record)
+
+    // Non-object or empty/invalid supervision payloads in service.json are ignored safely.
+    deps.writeFile(serviceRecordPath(OPTIONS.ouroCliHome), JSON.stringify({
+      schemaVersion: 1,
+      init: "sysv",
+      path: "/etc/init.d/S99ouro",
+      socketPath: OPTIONS.socketPath,
+      supervision: { maxOldSpaceMb: 0, oomScoreAdj: 2000, alertFile: "   ", workerIdleMinutes: -5 },
+    }), 0o644)
+    expect(readServiceRecord(deps, OPTIONS.ouroCliHome)).toEqual({
+      schemaVersion: 1,
+      init: "sysv",
+      path: "/etc/init.d/S99ouro",
+      socketPath: OPTIONS.socketPath,
+    })
+
+    deps.writeFile(serviceRecordPath(OPTIONS.ouroCliHome), JSON.stringify({
+      schemaVersion: 1,
+      init: "sysv",
+      path: "/etc/init.d/S99ouro",
+      socketPath: OPTIONS.socketPath,
+      supervision: ["not-an-object"],
+    }), 0o644)
+    expect(readServiceRecord(deps, OPTIONS.ouroCliHome)?.supervision).toBeUndefined()
+
+    expect(parseMaxOldSpaceMb(["--max-old-space-size=160"])).toBe(160)
+    expect(parseMaxOldSpaceMb(["--max-old-space-size=0", "--max_old_space_size", "128", "--max-old-space-size", "0"])).toBe(128)
+    expect(parseMaxOldSpaceMb(["--max-old-space-size", "abc", "--max-old-space-size=256"])).toBe(256)
+    expect(parseMaxOldSpaceMb(["--other"])).toBeNull()
+    expect(parseMaxOldSpaceMbFromNodeOptions(" --require foo.js --max-old-space-size=192 ")).toBe(192)
+    expect(parseMaxOldSpaceMbFromNodeOptions("   ")).toBeNull()
+    expect(parseMaxOldSpaceMbFromNodeOptions(undefined)).toBeNull()
+
+    expect(parseWorkerIdleMinutes(["node", "daemon-entry.js", "--worker-idle-minutes=10"])).toBe(10)
+    expect(parseWorkerIdleMinutes(["node", "daemon-entry.js", "--worker-idle-minutes=0", "--worker-idle-minutes", "15", "--worker-idle-minutes", "0"])).toBe(15)
+    expect(parseWorkerIdleMinutes(["node", "daemon-entry.js", "--worker-idle-minutes", "abc"])).toBeNull()
+
+    // Direct argv/execArgv override service.json; matching service.json fills omitted limits; different socket is ignored.
+    expect(resolveDaemonWorkerLimits({
+      argv: ["node", "daemon-entry.js"],
+      execArgv: [],
+      socketPath: OPTIONS.socketPath,
+      serviceRecord: installed.record,
+    })).toEqual({ workerMaxOldSpaceMb: 160, workerIdleMs: 600_000 })
+    expect(resolveDaemonWorkerLimits({
+      argv: ["node", "daemon-entry.js", "--worker-idle-minutes", "5"],
+      execArgv: ["--max-old-space-size=128"],
+      socketPath: OPTIONS.socketPath,
+      serviceRecord: installed.record,
+    })).toEqual({ workerMaxOldSpaceMb: 128, workerIdleMs: 300_000 })
+    expect(resolveDaemonWorkerLimits({
+      argv: ["node", "daemon-entry.js"],
+      execArgv: [],
+      socketPath: "/tmp/other.sock",
+      serviceRecord: installed.record,
+    })).toEqual({})
   })
 
   it("writes a systemd unit that restarts on failure only", () => {

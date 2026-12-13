@@ -72,6 +72,8 @@ export interface DaemonSenseManagerLike {
 export interface DaemonSenseManagerOptions {
   agents: string[]
   bundlesRoot?: string
+  /** Optional V8 heap cap in MB propagated to daemon-managed sense workers. */
+  workerMaxOldSpaceMb?: number | null
   processManager?: {
     startAutoStartAgents(): Promise<void>
     triggerAutoStartAgents?(): void
@@ -897,6 +899,7 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
 
     this.processManager = options.processManager ?? new DaemonProcessManager({
       agents: managedSenseAgents,
+      ...(options.workerMaxOldSpaceMb !== undefined ? { workerMaxOldSpaceMb: options.workerMaxOldSpaceMb } : {}),
       configCheck: async (name) => {
         const parsed = parseSenseSnapshotName(name)
         if (!parsed) return { ok: true }

@@ -22,7 +22,7 @@ const SUMMARY_HEALTH_CHECKS = new Set(["agent-processes", "cron-health", "sense-
 /** Everything `ouro up`'s final daemon check refuses on, in the order it reports them: workers, senses, health checks. */
 export function finalHandoffBlockers(payload: StatusPayload): HandoffBlocker[] {
   const workers = payload.workers
-    .filter((worker) => !(worker.autoStart === false && worker.status === "stopped") && worker.status !== "running")
+    .filter((worker) => !((worker.autoStart === false || worker.idleUnloaded === true) && worker.status === "stopped") && worker.status !== "running")
     .map((worker) => {
       const detail = [
         worker.errorReason,

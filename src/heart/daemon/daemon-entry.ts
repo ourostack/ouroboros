@@ -3,6 +3,7 @@ import { execSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
 import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process-manager"
+import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { registerGlobalLogSink } from "../../nerves/index"
@@ -88,6 +89,19 @@ function parseSocketPath(argv: string[]): string {
 }
 
 const socketPath = parseSocketPath(process.argv)
+const serviceRecord = readServiceRecord(
+  {
+    existsFile: fs.existsSync,
+    readFile: (filePath) => fs.readFileSync(filePath, "utf-8"),
+  },
+  getOuroCliHome(),
+)
+const workerLimits = resolveDaemonWorkerLimits({
+  argv: process.argv,
+  execArgv: process.execArgv,
+  socketPath,
+  serviceRecord,
+})
 configureDaemonRuntimeLogger("daemon")
 // Before anything spawns git: bundle sync and agent workers inherit this PATH.
 activatePortableGit()
@@ -284,6 +298,7 @@ function emitHabitPrivateWakeDispatchError(options: {
 }
 
 const processManager = new DaemonProcessManager({
+  ...workerLimits,
   agents: managedPrivateRuntimes.map(({ agent, config }) => ({
     name: agent,
     entry: "heart/agent-entry.js",
@@ -449,6 +464,7 @@ const router = new FileMessageRouter()
 
 const senseManager = new DaemonSenseManager({
   agents: [...managedAgents],
+  ...(workerLimits.workerMaxOldSpaceMb !== undefined ? { workerMaxOldSpaceMb: workerLimits.workerMaxOldSpaceMb } : {}),
 })
 
 // Tells the owner over a working channel when the channel they hear the agent on stays down (owner-channel-outage.ts).
@@ -592,10 +608,14 @@ const daemon = new OuroDaemon({
 const daemonStartedAt = new Date().toISOString()
 const degradedComponents: DegradedComponent[] = []
 
+function isPassiveWorkerSnapshot(snapshot: { status: string; autoStart?: boolean; idleUnloaded?: boolean }): boolean {
+  return snapshot.autoStart === false || (snapshot.status === "stopped" && snapshot.idleUnloaded === true)
+}
+
 function buildDaemonHealthState(): DaemonHealthState {
   const snapshots = processManager.listAgentSnapshots()
   const agentDegradedComponents: DegradedComponent[] = snapshots
-    .filter((snapshot) => snapshot.status !== "running" && snapshot.autoStart !== false)
+    .filter((snapshot) => snapshot.status !== "running" && !isPassiveWorkerSnapshot(snapshot))
     .map((snapshot) => {
       const reasonParts = [
         snapshot.errorReason ?? `${snapshot.channel} is ${snapshot.status}`,
@@ -635,9 +655,10 @@ function buildDaemonHealthState(): DaemonHealthState {
   const rollupStatus = computeDaemonRollup({
     enabledAgents: snapshots.map((snapshot) => ({
       name: snapshot.name,
-      // A parked non-autostart worker is intentionally not serving; it should
-      // remain visible in worker status but should not degrade daemon health.
-      status: snapshot.autoStart === false ? "running" : snapshot.status,
+      // A parked non-autostart worker or an idle-unloaded worker is
+      // intentionally not serving; it should remain visible in worker status
+      // but should not degrade daemon health.
+      status: isPassiveWorkerSnapshot(snapshot) ? "running" : snapshot.status,
     })),
     bootstrapDegraded: degradedComponents,
     safeMode: false,

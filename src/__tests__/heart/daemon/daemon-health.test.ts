@@ -466,6 +466,7 @@ describe("daemon-health", () => {
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.habit_cron_verification_failed")
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.habit_fire")
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.agent_exit")
+      expect(HEALTH_TRACKED_EVENTS).toContain("daemon.agent_idle_unloaded")
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.agent_started")
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.agent_config_invalid")
       expect(HEALTH_TRACKED_EVENTS).toContain("daemon.agent_config_failure")
