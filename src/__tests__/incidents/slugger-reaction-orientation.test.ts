@@ -40,6 +40,7 @@ vi.mock("../../heart/identity", async () => {
     ...actual,
     getAgentName: () => "synthetic-incident-agent",
     getAgentRoot: () => incidentRuntime.agentRoot,
+    getAgentStateRoot: () => path.join(incidentRuntime.agentRoot, "state"),
   }
 })
 
