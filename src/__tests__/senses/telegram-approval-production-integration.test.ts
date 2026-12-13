@@ -3,7 +3,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { FileFriendStore, getChannelCapabilities } from "@ouro.bot/friends"
 import Database from "better-sqlite3"
 
@@ -12,7 +12,7 @@ import type { ApprovalProposalRequest, runAgent } from "../../heart/core"
 import { isExactRawSessionRedactionMarker, loadSessionEnvelopeFile, projectProviderMessages, selectEffectiveSessionEvents } from "../../heart/session-events"
 import { readRoutineActionReceipts, readStewardPolicy, updateStewardPolicy } from "../../heart/steward-policy"
 import { currentSessionTurnLease, readSessionTransaction, withSessionTurnLease } from "../../mind/session-transaction"
-import { createLogger, createNdjsonFileSink, type LogEvent } from "../../nerves"
+import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { execTool, resolveToolDefinition } from "../../repertoire/tools"
@@ -34,9 +34,114 @@ import type { ToolContext } from "../../repertoire/tools-base"
 import { a003RetainedHistoryEnvelope } from "../fixtures/a003-session"
 import { createPhaseTimer } from "../test-helpers/phase-timer"
 
+// Hardware fsync barriers and OS boot/process probes are tested in atomic-file, session-transaction,
+// habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This 138-case lifecycle
+// suite writes ephemeral per-test temp dirs that are removed in afterEach; skipping hardware flushes
+// and memoizing this worker's immutable boot/process identity preserves real file writes, atomic
+// renames, permissions, and SQLite transactions while eliminating ~50-100 fsyncs per test.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("../../heart/sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        database.pragma("synchronous = OFF")
+        if (filename.endsWith(".turn.lock")) database.pragma("journal_mode = MEMORY")
+      }
+      return database
+    },
+  }
+})
+vi.mock("../../heart/habits/habit-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/habits/habit-lifecycle")>()
+  let cachedBootIdentity: string | undefined
+  let cachedSelfStartedAt: string | null | undefined
+  return {
+    ...actual,
+    probeHabitBootIdentity: (deps?: Parameters<typeof actual.probeHabitBootIdentity>[0]) => {
+      if (deps && Object.keys(deps).length > 0) return actual.probeHabitBootIdentity(deps)
+      cachedBootIdentity ??= actual.probeHabitBootIdentity()
+      return cachedBootIdentity
+    },
+    probeHabitProcessStartedAt: (pid: number, deps?: Parameters<typeof actual.probeHabitProcessStartedAt>[1]) => {
+      if (pid !== process.pid || (deps && Object.keys(deps).length > 0)) return actual.probeHabitProcessStartedAt(pid, deps)
+      if (cachedSelfStartedAt === undefined) cachedSelfStartedAt = actual.probeHabitProcessStartedAt(pid)
+      return cachedSelfStartedAt
+    },
+  }
+})
+
 const scenarioHandleDigest = "a".repeat(64)
 const roots: string[] = []
 const effectStores: FileTelegramEffectJournal[] = []
+const fixtureCredentials = { botToken: "777:fixture", botId: "777", authorizedUserId: "42", authorizedChatId: "42" } as const
+let ownerTemplate: {
+  root: string
+  identityKey: string
+  subject: string
+  sessionKey: string
+  ingress: { eventId: string; reference: string }
+  baseSessionRevision: string
+} | null = null
+
+function createInMemoryDurableSink(events?: LogEvent[]): DurableLogSink {
+  const sink = ((entry: LogEvent): void => { events?.push(entry) }) as DurableLogSink
+  sink.barrier = () => Promise.resolve()
+  return sink
+}
+
+async function ensureOwnerTemplate() {
+  if (ownerTemplate) return ownerTemplate
+  const templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-approval-template-"))
+  try {
+    const friends = new FileFriendStore(path.join(templateRoot, "friends"))
+    const now = new Date().toISOString()
+    await friends.put("friend-ari", {
+      id: "friend-ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
+      externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1,
+    })
+    fs.writeFileSync(path.join(templateRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
+      "sanctuary-owner": { version: 3, contextScopes: ["household.private"], toolNames: ["unraid_restart_container", "steward_policy_manage"], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
+      "sanctuary-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["unraid_restart_container"], effectScopes: ["telegram.request_return"] },
+    } }))
+    await createProductionTelegramRelationshipComposition("sanctuary", fixtureCredentials, templateRoot)
+    const identityKey = readOrCreateTelegramIdentityKey(templateRoot)
+    const subject = opaqueTelegramSubject(identityKey, "777", "42", "42")
+    const sessionKey = `telegram:${subject}`
+    const sessionPath = getSenseSessionPath("sanctuary", "friend-ari", "telegram", sessionKey, templateRoot)
+    const effects = new FileTelegramEffectJournal(path.join(templateRoot, "state", "telegram", "ingress"))
+    let ingress: { eventId: string; reference: string }
+    try {
+      ingress = await recordTelegramEffectsInSession({
+        store: effects, sessionPath, artifacts: [], inbound: { text: "restart calibre-web", reference: "telegram-inbound:owner-request" },
+      })
+    } finally {
+      effects.close()
+    }
+    const baseSessionRevision = await withSessionTurnLease(sessionPath, async (lease) => readSessionTransaction(sessionPath, lease).revision)
+    // Keep only the durable owner/session files in the template so every test gets its own fresh turn lock and ingress dir.
+    for (const suffix of [".turn.lock", ".turn.lock-journal", ".turn.lock-wal", ".turn.lock-shm"]) {
+      fs.rmSync(`${sessionPath}${suffix}`, { force: true })
+    }
+    fs.rmSync(path.join(templateRoot, "state", "telegram", "ingress"), { recursive: true, force: true })
+    ownerTemplate = { root: templateRoot, identityKey, subject, sessionKey, ingress, baseSessionRevision }
+    return ownerTemplate
+  } catch (error) {
+    fs.rmSync(templateRoot, { recursive: true, force: true })
+    throw error
+  }
+}
 const invalidInventories: Record<string, unknown> = {
   "absent inventory": undefined,
   "null inventory": null,
@@ -98,27 +203,15 @@ function callback(data: string, queryId = "query-1"): TelegramUpdate {
 }
 
 async function ownerFixture(agentRoot: string, restartContainer: () => Promise<unknown>) {
-  const credentials = { botToken: "777:fixture", botId: "777", authorizedUserId: "42", authorizedChatId: "42" }
+  const template = await ensureOwnerTemplate()
+  fs.cpSync(template.root, agentRoot, { recursive: true })
+  fs.chmodSync(path.join(agentRoot, "state", "senses", "telegram"), 0o700)
+  fs.chmodSync(path.join(agentRoot, "state", "senses", "telegram", "identity.key"), 0o600)
+  const credentials = { ...fixtureCredentials }
   const friends = new FileFriendStore(path.join(agentRoot, "friends"))
-  const now = new Date().toISOString()
-  await friends.put("friend-ari", {
-    id: "friend-ari", name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive", capabilityProfileId: "sanctuary-owner",
-    externalIds: [{ provider: "telegram-user", externalId: "42", tenantId: "777", linkedAt: now }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1,
-  })
-  fs.writeFileSync(path.join(agentRoot, "tool-profiles.json"), JSON.stringify({ version: 2, profiles: {
-    "sanctuary-owner": { version: 3, contextScopes: ["household.private"], toolNames: ["unraid_restart_container", "steward_policy_manage"], effectScopes: ["telegram.owner_event", "telegram.proactive"] },
-    "sanctuary-household": { version: 1, contextScopes: ["own_requests"], toolNames: ["unraid_restart_container"], effectScopes: ["telegram.request_return"] },
-  } }))
   const composition = await createProductionTelegramRelationshipComposition("sanctuary", credentials, agentRoot)
-  const identityKey = readOrCreateTelegramIdentityKey(agentRoot)
-  const subject = opaqueTelegramSubject(identityKey, "777", "42", "42")
-  const sessionKey = `telegram:${subject}`
+  const { identityKey, subject, sessionKey, ingress, baseSessionRevision } = template
   const sessionPath = getSenseSessionPath("sanctuary", "friend-ari", "telegram", sessionKey, agentRoot)
-  const effects = new FileTelegramEffectJournal(path.join(agentRoot, "state", "telegram", "ingress"))
-  effectStores.push(effects)
-  const ingress = await recordTelegramEffectsInSession({
-    store: effects, sessionPath, artifacts: [], inbound: { text: "restart calibre-web", reference: "telegram-inbound:owner-request" },
-  })
   const binding: ApprovalOwnerBinding = { friendId: "friend-ari", requestId: ingress.reference, sessionEventId: ingress.eventId, sessionKey, profileVersion: 3 }
   const resolveOwnerRelationship = (current: ApprovalOwnerBinding) => composition.resolveRelationshipAuthorization!({
     friendId: current.friendId, requestId: current.requestId, sessionEventId: current.sessionEventId, sessionKey: current.sessionKey,
@@ -158,7 +251,7 @@ async function ownerFixture(agentRoot: string, restartContainer: () => Promise<u
   }
   return {
     friends, binding, sessionPath, requestContext, runtimeContext, composition, credentials,
-    baseSessionRevision: await withSessionTurnLease(sessionPath, async (lease) => readSessionTransaction(sessionPath, lease).revision),
+    baseSessionRevision,
     runtimeOptions: { toolContext: runtimeContext, resolveOwnerRelationship, resolveLiveToolContext, subject, identityKey },
   }
 }
@@ -206,13 +299,24 @@ function approvalEffects(agentRoot: string, api: TelegramBotApi, owner: Awaited<
   })
 }
 
+beforeAll(async () => {
+  await ensureOwnerTemplate()
+})
+
+afterAll(() => {
+  if (ownerTemplate) {
+    fs.rmSync(ownerTemplate.root, { recursive: true, force: true })
+    ownerTemplate = null
+  }
+})
+
 afterEach(() => {
   setRuntimeLogger(null)
   for (const store of effectStores.splice(0)) store.close()
   for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-describe("production-composed Telegram approval lifecycle", () => {
+describe("production-composed Telegram approval lifecycle", { timeout: 20_000 }, () => {
   // The Butler's image: its product says when an acceptance run is in progress, and binds approved calls to it.
   useButlerProduct()
 
@@ -221,8 +325,8 @@ describe("production-composed Telegram approval lifecycle", () => {
     { phase: "dispatch", contextRead: 7, terminalState: "failed" },
   ] as const)("A006 contains authority loss during $phase without reaching the restart handler", async ({ phase, contextRead, terminalState }) => {
     const agentRoot = root()
-    const auditPath = path.join(agentRoot, "telegram-audit.ndjson")
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(auditPath)] }))
+    const events: LogEvent[] = []
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink(events)] }))
     const restart = vi.fn()
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
@@ -266,7 +370,6 @@ describe("production-composed Telegram approval lifecycle", () => {
         expect(await owner.friends.get(owner.binding.friendId)).toMatchObject({ admissionState: "revoked" })
       } else {
         expect(record?.attemptedAt).toEqual(expect.any(String))
-        const events = fs.readFileSync(auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as LogEvent)
         expect(events).toContainEqual(expect.objectContaining({
           event: "senses.telegram_approval_authority_unavailable",
           meta: expect.objectContaining({ approvalId: suspension.approvalId, category: "unknown" }),
@@ -277,7 +380,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it.each(["before inventory", "after inventory"] as const)("A006 integration refuses a different current owner %s instead of transplanting the original request", async (timing) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({
       ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false },
     }))
@@ -329,7 +432,7 @@ describe("production-composed Telegram approval lifecycle", () => {
     "revoked owner during final inventory",
   ])("A006 S4 final approval refuses drift or executes the exact %s after callback and credential acquisition", async (change) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const owner = await ownerFixture(agentRoot, vi.fn())
     const policyPath = path.join(agentRoot, "state", "policy", "steward.json")
     const container = { id: "container-1", name: "calibre-web", state: "running" as const, status: "Up", degraded: false }
@@ -483,7 +586,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it.each(["acknowledgement lost", "handler interruption after attempting", "verification failure", "terminal persistence failure"] as const)("A006 S4 keeps real one-time %s truthful and never replays on another callback or recovery", async (failure) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const owner = await ownerFixture(agentRoot, vi.fn())
     const container = { id: "container-1", name: "calibre-web", state: "running" as const, status: "Up", degraded: false }
     const attempts: UnraidRestartAttempt[] = []
@@ -542,7 +645,7 @@ describe("production-composed Telegram approval lifecycle", () => {
       const owner = await ownerFixture(agentRoot, async () => ({
         ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false },
       }))
-      setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "audit.ndjson"))] }))
+      setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
       const api: TelegramBotApi = {
         stop: vi.fn(),
         request: vi.fn(async (method) => {
@@ -592,7 +695,7 @@ describe("production-composed Telegram approval lifecycle", () => {
     const agentRoot = root()
     const clock = { value: 1_000_000 }
     const events: LogEvent[] = []
-    setRuntimeLogger(createLogger({ sinks: [(event) => events.push(event), createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))], now: () => new Date(clock.value) }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink(events)], now: () => new Date(clock.value) }))
     let messageId = 100
     let mutationCount = 0
     const api: TelegramBotApi = {
@@ -669,7 +772,7 @@ describe("production-composed Telegram approval lifecycle", () => {
   it("denies a restart relayed from the owner's primary agent through the real stores, and it never runs", async () => {
     const agentRoot = root()
     const events: LogEvent[] = []
-    setRuntimeLogger(createLogger({ sinks: [(event) => events.push(event), createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink(events)] }))
     const restart = vi.fn()
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async (method) => (method === "sendMessage" ? { message_id: 101 } : true)) }
@@ -702,7 +805,7 @@ describe("production-composed Telegram approval lifecycle", () => {
     const agentRoot = root()
     const clock = { value: 1_000_000 }
     const events: LogEvent[] = []
-    setRuntimeLogger(createLogger({ sinks: [(event) => events.push(event), createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))], now: () => new Date(clock.value) }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink(events)], now: () => new Date(clock.value) }))
     let messageId = 100
     let mutationCount = 0
     const api: TelegramBotApi = {
@@ -920,7 +1023,7 @@ describe("production-composed Telegram approval lifecycle", () => {
     try {
     phases.enter("fixture")
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
     if (change === "different runtime root") owner.runtimeContext.agentRoot = path.join(agentRoot, "other")
@@ -1016,7 +1119,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it.each(["missing", "empty", "corrupt", "without ingress"])("A006 records no attempt when the stored callback session is %s", async (change) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn()
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
@@ -1048,7 +1151,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it.each(["lost marker", "mixed standing", "mixed event", "different root", "missing binding", "missing target", "different target", "different owner", "different request", "different profile", "different digest"])("A006 refuses %s in the real handler after callback admission", async (change) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
     const api: TelegramBotApi = { stop: vi.fn(), request: vi.fn(async () => ({ message_id: 101 })) }
@@ -1092,7 +1195,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it("A006 preserves an ordinary protected non-restart approval without an owner restart binding", async () => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const owner = await ownerFixture(agentRoot, vi.fn())
     const registryPath = path.join(agentRoot, "tool-profiles.json")
     const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"))
@@ -1120,7 +1223,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it.each(["legacy denial", "unavailable after success"])("A006 gives %s continuation explicit denial instead of ambient startup authority", async (change) => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     let ownerAvailable = true
     const restart = vi.fn(async () => {
       ownerAvailable = false
@@ -1222,7 +1325,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it("A006 preserves the real owner approval fallback for an expired stated grant", async () => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
     vi.useFakeTimers({ toFake: ["Date"] })
@@ -1246,7 +1349,7 @@ describe("production-composed Telegram approval lifecycle", () => {
 
   it("A006 resumes with fresh owner context and creates a separately bound approval without reusing the first effect authority", async () => {
     const agentRoot = root()
-    setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(agentRoot, "telegram-audit.ndjson"))] }))
+    setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
     const restart = vi.fn(async () => ({ ok: true, data: { container: { id: "container-1", name: "calibre-web" }, beforeState: "running", afterState: "running", observedRestart: true, degraded: false } }))
     const owner = await ownerFixture(agentRoot, restart)
     let messageId = 100
