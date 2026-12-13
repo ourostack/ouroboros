@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import { BUTLER_RENAME_PREDECESSOR_MARKERS, SANCTUARY_KEEPER_BOOT_LINES, SanctuaryAuthorityRootLifecycle, predecessorExpectsPsycheMount, predecessorHasBundleSync, recordSanctuaryRootLifecycleFailure, runSanctuaryAuthorityRootCli, sanctuaryRootLifecycleFailureText } from "../../../heart/daemon/sanctuary-authority-root-lifecycle"
 import { withSessionTurnLease } from "../../../mind/session-transaction"
 import { createLogger, type LogEvent } from "../../../nerves"
@@ -10,10 +10,46 @@ import { setRuntimeLogger } from "../../../nerves/runtime"
 
 const host = vi.hoisted(() => ({ exec: vi.fn(), spawn: vi.fn(), cursor: vi.fn(), close: vi.fn() }))
 const vault = vi.hoisted(() => vi.fn())
+// Bulk temp-dir replays call fsyncSync ~9,000 times and open ~2,000 SQLite lease DBs; real disk barriers
+// synchronously stall the event loop under shared CI shard load. Skip disk flushes and back per-path lease
+// DBs with in-memory SQLite on disposable test trees by default, while a dedicated real-fsync test below
+// sets realFsync = true to prove OS fsyncSync and on-disk SQLite durability work end-to-end.
+const fsControl = vi.hoisted(() => ({ realFsync: false, fsyncCalls: 0 }))
+const memoryDbs = vi.hoisted(() => new Map<string, { close(): void }>())
 vi.mock("node:child_process", () => ({ execFileSync: host.exec, spawn: host.spawn }))
-vi.mock("node:fs", async (original) => ({ ...await original<typeof fs>() }))
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof fs>()
+  return {
+    ...actual,
+    fsyncSync: (fd: number) => {
+      fsControl.fsyncCalls += 1
+      if (fsControl.realFsync) actual.fsyncSync(fd)
+    },
+  }
+})
 vi.mock("../../../heart/daemon/sanctuary-authority-vault-migration", () => ({ migrateSanctuaryAuthorityVault: vault }))
 vi.mock("../../../mind/session-transaction", async (original) => ({ ...await original<typeof import("../../../mind/session-transaction")>() }))
+vi.mock("../../../heart/sqlite", async (original) => {
+  const actual = await original<typeof import("../../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      if (fsControl.realFsync) return actual.openDatabase(filename, options)
+      let db = memoryDbs.get(filename) as ReturnType<typeof actual.openDatabase> | undefined
+      if (!db) {
+        db = actual.openDatabase(":memory:", options)
+        memoryDbs.set(filename, db)
+      }
+      return new Proxy(db, {
+        get(target, prop) {
+          if (prop === "close") return () => target
+          const value = Reflect.get(target, prop, target)
+          return typeof value === "function" ? value.bind(target) : value
+        },
+      })
+    },
+  }
+})
 vi.mock("../../../senses/sanctuary-authority-resident", () => ({ openSanctuaryResidentAuthority: () => ({ cursorSnapshot: host.cursor, authorityTransport: { api: { stop: host.close } } }) }))
 const roots: string[] = []
 const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`
@@ -60,36 +96,94 @@ function alterDocker(mutate: (args: string[], value: string) => string) {
     return file === "/usr/bin/docker" ? mutate(args, value) : value
   })
 }
-async function transactionFixture(f: ReturnType<typeof fixture>) {
+async function transactionOptionsFor(f: ReturnType<typeof fixture>) {
   const module = await import("../../../../deploy/unraid/docker-man-template-transaction.mjs")
   const journalPath = f.p("/boot/config/custom/ouro-butler/docker-man-template-transaction.json")
   const targetPath = f.p("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml")
+  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), withLease: withSessionTurnLease, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
+  return { module, options, journalPath }
+}
+function resignTransactionJournal(journalPath: string): void {
+  const { digest: _ignored, ...unsigned } = JSON.parse(fs.readFileSync(journalPath, "utf8"))
+  fs.writeFileSync(journalPath, `${JSON.stringify({ ...unsigned, digest: digest(JSON.stringify(unsigned)) })}\n`, { mode: 0o600 })
+}
+async function transactionFixture(f: ReturnType<typeof fixture>) {
+  const { module, options, journalPath } = await transactionOptionsFor(f)
   f.write("/source/sanctuary.xml", `<?xml version="1.0"?>\n<Container version="2"><Name>ouro-butler</Name><Repository>ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816</Repository><TemplateURL>https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml</TemplateURL><Icon>https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png</Icon><WebUI/><Config Target="/run/ouro-authority" Type="Path" Mode="ro">/run/ouro-authority</Config></Container>`)
   f.write("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml", "old-template")
   fs.mkdirSync(path.dirname(journalPath), { recursive: true, mode: 0o700 })
-  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), withLease: withSessionTurnLease, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
   module.prepareDockerManTemplateTransaction({ ...f.transaction, sourceTemplatePath: f.p("/source/sanctuary.xml"), reviewedManifestDigest: digest("manifest"), canonicalVersionTag: "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816" }, options)
   return { module, options, journalPath }
 }
-function fixture() {
+type DirectorySnapshot = {
+  templatePrefix: string
+  dirs: Array<{ rel: string; mode: number }>
+  files: Array<{ rel: string; data: Buffer; mode: number; embedsPrefix: boolean }>
+}
+function snapshotDirectory(root: string): DirectorySnapshot {
+  const dirs: DirectorySnapshot["dirs"] = []
+  const files: DirectorySnapshot["files"] = []
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.endsWith(".turn.lock") || entry.name.endsWith(".turn.lock-journal")) continue
+      const full = path.join(dir, entry.name)
+      const rel = full.slice(root.length)
+      const stat = fs.lstatSync(full)
+      if (entry.isDirectory()) {
+        dirs.push({ rel, mode: stat.mode & 0o7777 })
+        walk(full)
+      } else if (entry.isFile()) {
+        const data = fs.readFileSync(full)
+        files.push({ rel, data, mode: stat.mode & 0o7777, embedsPrefix: data.includes(root) })
+      }
+    }
+  }
+  walk(root)
+  return { templatePrefix: root, dirs, files }
+}
+function materializeSnapshot(snapshot: DirectorySnapshot): string {
   const prefix = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "root-lifecycle-")))
   roots.push(prefix)
+  for (const dir of snapshot.dirs) {
+    const full = `${prefix}${dir.rel}`
+    fs.mkdirSync(full, { mode: dir.mode })
+    if ((dir.mode & 0o077) !== 0) fs.chmodSync(full, dir.mode)
+  }
+  for (const file of snapshot.files) {
+    const full = `${prefix}${file.rel}`
+    const data = file.embedsPrefix
+      ? Buffer.from(file.data.toString("utf8").replaceAll(snapshot.templatePrefix, prefix), "utf8")
+      : file.data
+    fs.writeFileSync(full, data, { mode: file.mode })
+    if ((file.mode & 0o077) !== 0) fs.chmodSync(full, file.mode)
+  }
+  return prefix
+}
+let preparedSnapshot: DirectorySnapshot | null = null
+let installedSnapshot: DirectorySnapshot | null = null
+function fixture(fromSnapshot?: { prefix: string; running: boolean; target: boolean; tokenPresent: boolean; currentToken?: string }) {
+  const prefix = fromSnapshot ? fromSnapshot.prefix : fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "root-lifecycle-")))
+  if (!fromSnapshot) roots.push(prefix)
   const p = (name: string) => `${prefix}${name}`
   const write = (name: string, value: unknown) => {
     fs.mkdirSync(path.dirname(p(name)), { recursive: true, mode: 0o700 })
     fs.writeFileSync(p(name), typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 })
   }
-  const request = {
-    schemaVersion: 1, epochId: "fixture-epoch", botId: "123", ownerUserId: "42", ownerChatId: "42",
-    packageDigest: digest("manifest"), nodeDigest: digest("node"), prlimitDigest: digest("prlimit"),
-    setsidDigest: digest("setsid"), shellDigest: digest("shell"),
+  const request = fromSnapshot
+    ? JSON.parse(fs.readFileSync(p(`${rootPath}/request.json`), "utf8"))
+    : {
+        schemaVersion: 1, epochId: "fixture-epoch", botId: "123", ownerUserId: "42", ownerChatId: "42",
+        packageDigest: digest("manifest"), nodeDigest: digest("node"), prlimitDigest: digest("prlimit"),
+        setsidDigest: digest("setsid"), shellDigest: digest("shell"),
+      }
+  if (!fromSnapshot) {
+    write(`${rootPath}/request.json`, request)
+    write(`${bundle}/state/senses/telegram/offset.json`, { nextUpdateId: 87 })
   }
-  write(`${rootPath}/request.json`, request)
-  write(`${bundle}/state/senses/telegram/offset.json`, { nextUpdateId: 87 })
-  let running = true
-  let target = false
-  let tokenPresent = true
-  let currentToken = oldToken
+  let running = fromSnapshot ? fromSnapshot.running : true
+  let target = fromSnapshot ? fromSnapshot.target : false
+  let tokenPresent = fromSnapshot ? fromSnapshot.tokenPresent : true
+  let currentToken = fromSnapshot?.currentToken ?? oldToken
   host.exec.mockImplementation((file: string, args: string[], options?: { input?: string }) => {
     if (file === "/usr/sbin/sysctl") return "fixture-boot"
     if (file === "/bin/ps") return "fixture-process-start"
@@ -124,8 +218,10 @@ function fixture() {
   const transaction = { targetImageId: digest("new-image"), rollbackImageId: digest("old-image") }
   const rootOptions = { prefix, expectedUid: process.getuid!(), expectedGid: process.getgid!(), socketGroupId: process.getgid!() }
   const lifecycle = new SanctuaryAuthorityRootLifecycle(transaction, rootOptions)
-  write("/var/lib/docker/unraid-autostart", "jellyfin 0\nunrelated 5\n")
-  fs.chmodSync(p("/var/lib/docker/unraid-autostart"), 0o644)
+  if (!fromSnapshot) {
+    write("/var/lib/docker/unraid-autostart", "jellyfin 0\nunrelated 5\n")
+    fs.chmodSync(p("/var/lib/docker/unraid-autostart"), 0o644)
+  }
   function staged() {
     const files = Object.fromEntries([
       "dist/heart/daemon/sanctuary-telegram-authority-entry.js",
@@ -153,14 +249,10 @@ function fixture() {
     write(`${rootPath}/request.json`, request)
     return new SanctuaryAuthorityRootLifecycle(transaction, { prefix, expectedUid: process.getuid!(), expectedGid: process.getgid!(), socketGroupId: process.getgid!() })
   }
-  return { lifecycle, request, write, p, staged, rootOptions, transaction, setRunning: (value: boolean) => { running = value }, createTarget: () => { target = true; running = false }, createRollback: () => { target = false; running = false } }
+  return { lifecycle, request, write, p, staged, rootOptions, transaction, getState: () => ({ running, target, tokenPresent, currentToken }), setRunning: (value: boolean) => { running = value }, createTarget: () => { target = true; running = false }, createRollback: () => { target = false; running = false } }
 }
-async function preparedFixture() {
-  const f = fixture()
-  const lifecycle = f.staged()
-  f.write(`${rootPath}/incoming-token`, "123:newTokenabcdefghijklmnopqrstuvwxyz")
+function attachPreparedMocks(f: ReturnType<typeof fixture>, lifecycle: SanctuaryAuthorityRootLifecycle) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(JSON.stringify(String(url).includes("oldToken") ? { ok: false } : { ok: true, result: { id: 123 } }), { status: String(url).includes("oldToken") ? 401 : 200 }))
-  for (const step of ["freeze-resident", "stage-authority", "verify-token-rotation", "transfer-cursor", "remove-resident-token"]) await lifecycle.effect(step).apply()
   const epochRoot = `${rootPath}/epochs/fixture-epoch`
   const epoch = JSON.parse(fs.readFileSync(f.p(`${epochRoot}/epoch.json`), "utf8"))
   host.cursor.mockResolvedValue({ keyId: "fixture-epoch", botId: "123", publicKeyDigest: epoch.publicKeyDigest, cursor: 87 })
@@ -173,16 +265,52 @@ async function preparedFixture() {
   host.spawn.mockImplementation(() => { publish(); return { unref: vi.fn(), once: vi.fn() } })
   return { ...f, lifecycle, epochRoot, epoch, publish }
 }
+async function preparedFixture(fresh = false) {
+  if (!fresh && preparedSnapshot) {
+    const f = fixture({ prefix: materializeSnapshot(preparedSnapshot), running: false, target: false, tokenPresent: false })
+    return attachPreparedMocks(f, f.lifecycle)
+  }
+  const f = fixture()
+  const lifecycle = f.staged()
+  f.write(`${rootPath}/incoming-token`, "123:newTokenabcdefghijklmnopqrstuvwxyz")
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(JSON.stringify(String(url).includes("oldToken") ? { ok: false } : { ok: true, result: { id: 123 } }), { status: String(url).includes("oldToken") ? 401 : 200 }))
+  for (const step of ["freeze-resident", "stage-authority", "verify-token-rotation", "transfer-cursor", "remove-resident-token"]) await lifecycle.effect(step).apply()
+  if (!preparedSnapshot) preparedSnapshot = snapshotDirectory(f.rootOptions.prefix)
+  return attachPreparedMocks(f, lifecycle)
+}
 async function installedStoppedGatewayFixture() {
+  if (installedSnapshot) {
+    const f = fixture({ prefix: materializeSnapshot(installedSnapshot), running: true, target: true, tokenPresent: false })
+    return attachPreparedMocks(f, f.lifecycle)
+  }
   const f = await preparedFixture()
   await f.lifecycle.effect("start-gateway").apply()
   f.createTarget()
   for (const step of ["configure-resident", "start-resident", "verify-install"]) await f.lifecycle.effect(step).apply()
   fs.rmSync(f.p("/proc/45678"), { recursive: true })
+  installedSnapshot = snapshotDirectory(f.rootOptions.prefix)
   return f
 }
-afterEach(() => { butlerImages.clear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })
+afterEach(() => { fsControl.realFsync = false; fsControl.fsyncCalls = 0; for (const db of memoryDbs.values()) db.close(); memoryDbs.clear(); butlerImages.clear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks() })
+// Each test gets a unique mkdtempSync prefix; defer recursive tree removal to afterAll so slow
+// recursive rmSync calls on busy CI disks cannot consume any individual test's 5s budget.
+afterAll(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) }, 30_000)
 describe("fixed root installation effects", () => {
+  it("flushes private writes, unlinks, and turn leases with real OS fsyncSync", async () => {
+    fsControl.realFsync = true
+    fsControl.fsyncCalls = 0
+    const f = fixture()
+    await f.lifecycle.effect("freeze-resident").apply()
+    const afterWrites = fsControl.fsyncCalls
+    expect(afterWrites).toBeGreaterThanOrEqual(4)
+    f.write(`${rootPath}/activation.json`, { ...f.transaction, state: "active", epochId: f.request.epochId })
+    await f.lifecycle.effect("rollback:freeze-resident").apply()
+    expect(fsControl.fsyncCalls).toBeGreaterThan(afterWrites)
+    expect(fs.existsSync(f.p(`${rootPath}/activation.json`))).toBe(false)
+    await withSessionTurnLease(f.p(`${rootPath}/real-lease.json`), () => undefined, { timeoutMs: 0 })
+    expect(fs.existsSync(f.p(`${rootPath}/real-lease.json.turn.lock`))).toBe(true)
+  })
+
   it("refreshes only explicitly reviewed execution pins and preserves authority, cursor and owner state", async () => {
     const f = await installedStoppedGatewayFixture()
     const beforeRequest = JSON.parse(fs.readFileSync(f.p(`${rootPath}/request.json`), "utf8"))
@@ -515,25 +643,50 @@ describe("fixed root installation effects", () => {
     alterDocker((args, value) => vaultOp(args) === "snapshot" ? value.replace(/"token":"[^"]*"/u, '"token":"123:wrongTokenabcdefghijklmnopqrstuvwxyz"') : value)
     await expect(f.lifecycle.effect("rollback:restore-token-cursor").apply()).rejects.toThrow(/identity/u)
   })
-  it.each([...installSteps, ...rollbackSteps.map((step) => `rollback:${step}`)])("recovers the concrete %s side effect after interruption without a second mutation", (interrupted) => withPhaseReport(`recovery ${interrupted}`, async (mark) => {
-    const f = await preparedFixture()
-    mark("prepared")
-    const tx = await transactionFixture(f)
-    mark("transaction")
-    tx.module.beginDockerManAuthorityHandoff(f.lifecycle.plan(), tx.options)
+  const allRecoverySteps = [...installSteps, ...rollbackSteps.map((step) => `rollback:${step}`)]
+  const recoverySnapshots = new Map<string, { dir: DirectorySnapshot; state: ReturnType<ReturnType<typeof fixture>["getState"]>; rollbackStarted: boolean }>()
+  it.each(allRecoverySteps)("recovers the concrete %s side effect after interruption without a second mutation", (interrupted) => withPhaseReport(`recovery ${interrupted}`, async (mark) => {
+    const saved = recoverySnapshots.get(interrupted)
+    let f: Awaited<ReturnType<typeof preparedFixture>>
+    let tx: Awaited<ReturnType<typeof transactionFixture>>
+    let rollbackStarted = false
+    const startIndex = saved ? allRecoverySteps.indexOf(interrupted) : 0
+    const mockRetirementKill = (target: Awaited<ReturnType<typeof preparedFixture>>) => {
+      // Model root retirement signals without signalling a host process.
+      vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+        if (signal === "SIGUSR2") {
+          target.write(`${target.epochRoot}/retirement.json`, { schemaVersion: 1, keyId: target.epoch.epochId, publicKeyDigest: target.epoch.publicKeyDigest, cursor: 91, quiescent: true })
+          fs.rmSync(target.p("/proc/45678"), { recursive: true })
+        }
+        return true
+      })
+    }
+    if (saved) {
+      const base = fixture({ prefix: materializeSnapshot(saved.dir), ...saved.state })
+      f = attachPreparedMocks(base, base.lifecycle)
+      mark("prepared")
+      tx = await transactionOptionsFor(f)
+      resignTransactionJournal(tx.journalPath)
+      mark("transaction")
+      rollbackStarted = saved.rollbackStarted
+      if (rollbackStarted) mockRetirementKill(f)
+    } else {
+      f = await preparedFixture()
+      mark("prepared")
+      tx = await transactionFixture(f)
+      mark("transaction")
+      tx.module.beginDockerManAuthorityHandoff(f.lifecycle.plan(), tx.options)
+    }
     let lifecycle = f.lifecycle
-    for (const name of [...installSteps, ...rollbackSteps.map((step) => `rollback:${step}`)]) {
+    for (const name of allRecoverySteps.slice(startIndex)) {
+      if (!saved && !recoverySnapshots.has(name) && name !== allRecoverySteps[0]) {
+        recoverySnapshots.set(name, { dir: snapshotDirectory(f.rootOptions.prefix), state: f.getState(), rollbackStarted })
+      }
       if (name === "configure-resident") f.createTarget()
       if (name === "rollback:freeze-resident") {
         await tx.module.beginDockerManAuthorityRollback(async () => null, tx.options)
-        // Model root retirement signals without signalling a host process.
-        vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
-          if (signal === "SIGUSR2") {
-            f.write(`${f.epochRoot}/retirement.json`, { schemaVersion: 1, keyId: f.epoch.epochId, publicKeyDigest: f.epoch.publicKeyDigest, cursor: 91, quiescent: true })
-            fs.rmSync(f.p("/proc/45678"), { recursive: true })
-          }
-          return true
-        })
+        rollbackStarted = true
+        mockRetirementKill(f)
       }
       if (name === "rollback:restore-resident") f.createRollback()
       const effect = lifecycle.effect(name)
@@ -556,14 +709,31 @@ describe("fixed root installation effects", () => {
     expect(fs.existsSync(f.p(`${f.epochRoot}/current-token`))).toBe(false)
     expect(fs.existsSync(f.p(`${rootPath}/activation.json`))).toBe(false)
   }))
-  it.each(["freeze-resident", "stage-authority", "verify-token-rotation", "transfer-cursor", "remove-resident-token"])("recovers interruption of initial concrete %s, including partial durable writes", async (interrupted) => {
-    const f = fixture()
-    const lifecycle = f.staged()
-    const tx = await transactionFixture(f)
-    tx.module.beginDockerManAuthorityHandoff(lifecycle.plan(), tx.options)
-    f.write(`${rootPath}/incoming-token`, "123:newTokenabcdefghijklmnopqrstuvwxyz")
+  const initialRecoverySteps = installSteps.slice(0, 5)
+  const initialRecoverySnapshots = new Map<string, { dir: DirectorySnapshot; state: ReturnType<ReturnType<typeof fixture>["getState"]> }>()
+  it.each(initialRecoverySteps)("recovers interruption of initial concrete %s, including partial durable writes", async (interrupted) => {
+    const saved = initialRecoverySnapshots.get(interrupted)
+    let f: ReturnType<typeof fixture>
+    let lifecycle: SanctuaryAuthorityRootLifecycle
+    let tx: Awaited<ReturnType<typeof transactionFixture>>
+    const startIndex = saved ? initialRecoverySteps.indexOf(interrupted) : 0
+    if (saved) {
+      f = fixture({ prefix: materializeSnapshot(saved.dir), ...saved.state })
+      lifecycle = f.lifecycle
+      tx = await transactionOptionsFor(f)
+      resignTransactionJournal(tx.journalPath)
+    } else {
+      f = fixture()
+      lifecycle = f.staged()
+      tx = await transactionFixture(f)
+      tx.module.beginDockerManAuthorityHandoff(lifecycle.plan(), tx.options)
+      f.write(`${rootPath}/incoming-token`, "123:newTokenabcdefghijklmnopqrstuvwxyz")
+    }
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(JSON.stringify(String(url).includes("oldToken") ? { ok: false } : { ok: true, result: { id: 123 } }), { status: String(url).includes("oldToken") ? 401 : 200 }))
-    for (const name of installSteps.slice(0, 5)) {
+    for (const name of initialRecoverySteps.slice(startIndex)) {
+      if (!saved && !initialRecoverySnapshots.has(name) && name !== initialRecoverySteps[0]) {
+        initialRecoverySnapshots.set(name, { dir: snapshotDirectory(f.rootOptions.prefix), state: f.getState() })
+      }
       const effect = lifecycle.effect(name)
       if (name !== interrupted) { await tx.module.runDockerManAuthorityEffect(name, effect, tx.options); continue }
       const apply = vi.fn(async () => { await effect.apply(); throw new Error("crash after concrete effect") })
@@ -741,11 +911,15 @@ describe("fixed root installation effects", () => {
       await vi.advanceTimersByTimeAsync(60_000)
       await launch
       host.spawn.mockImplementation(() => ({ unref: vi.fn(), once: vi.fn() }))
+      const pendingStart = Date.now()
       const pending = f.lifecycle.effect("start-gateway").apply()
       const failure = expect(pending).rejects.toThrow(/timed out/u)
       // Readiness has a 15-minute budget: a cold Unraid page cache makes the gateway's
       // package verification take minutes.
-      await vi.advanceTimersByTimeAsync(900_100)
+      await vi.advanceTimersByTimeAsync(100)
+      vi.setSystemTime(pendingStart + 899_800)
+      await vi.advanceTimersByTimeAsync(100)
+      await vi.advanceTimersByTimeAsync(100)
       await failure
       expect(host.exec.mock.calls.some((call) => call[1][0] === "start")).toBe(false)
     })
@@ -784,10 +958,15 @@ describe("fixed root installation effects", () => {
       it("never extends the readiness budget: a gateway dying at 14:59 is not relaunched with a fresh 900 s", async () => {
         const f = await preparedFixture()
         vi.useFakeTimers()
-        host.spawn.mockImplementation(() => ({ unref: vi.fn(), once: (event: string, listener: (...args: unknown[]) => void) => { if (event === "exit") setTimeout(() => listener(1, null), 899_000) } }))
+        let onExit: ((code: number | null, signal: string | null) => void) | undefined
+        host.spawn.mockImplementation(() => ({ unref: vi.fn(), once: (event: string, listener: (...args: unknown[]) => void) => { if (event === "exit") onExit = listener as (code: number | null, signal: string | null) => void } }))
+        const start = Date.now()
         const apply = f.lifecycle.effect("start-gateway").apply()
         const failure = expect(apply).rejects.toThrow(/exited \(code 1\) before readiness after 1 attempts/u)
-        await vi.advanceTimersByTimeAsync(900_000)
+        await vi.advanceTimersByTimeAsync(100)
+        vi.setSystemTime(start + 899_000)
+        onExit!(1, null)
+        await vi.advanceTimersByTimeAsync(100)
         await failure
         expect(host.spawn).toHaveBeenCalledOnce()
       })
@@ -795,14 +974,22 @@ describe("fixed root installation effects", () => {
         const f = await preparedFixture()
         vi.useFakeTimers()
         let launches = 0
+        let onFirstExit: ((code: number | null, signal: string | null) => void) | undefined
         host.spawn.mockImplementation(() => {
           launches += 1
-          return { unref: vi.fn(), once: (event: string, listener: (...args: unknown[]) => void) => { if (event === "exit" && launches === 1) setTimeout(() => listener(1, null), 800_000) } }
+          return { unref: vi.fn(), once: (event: string, listener: (...args: unknown[]) => void) => { if (event === "exit" && launches === 1) onFirstExit = listener as (code: number | null, signal: string | null) => void } }
         })
+        const start = Date.now()
         const apply = f.lifecycle.effect("start-gateway").apply()
         const failure = expect(apply).rejects.toThrow(/timed out/u)
         // The second launch never exits or becomes ready; it must time out at the original deadline (900 s), not 800 s + 2 s + 900 s.
-        await vi.advanceTimersByTimeAsync(901_000)
+        await vi.advanceTimersByTimeAsync(100)
+        vi.setSystemTime(start + 800_000)
+        onFirstExit!(1, null)
+        await vi.advanceTimersByTimeAsync(2_100)
+        vi.setSystemTime(start + 899_800)
+        await vi.advanceTimersByTimeAsync(100)
+        await vi.advanceTimersByTimeAsync(100)
         await failure
         expect(host.spawn).toHaveBeenCalledTimes(2)
       })
@@ -1095,7 +1282,7 @@ describe("fixed root installation effects", () => {
     expect(host.exec.mock.calls.some((call) => call[1][0] === "run")).toBe(false)
   })
   it("persists vault writes: remove-resident-token binds the real store writable, never a throwaway copy (D-021)", async () => {
-    await preparedFixture()
+    await preparedFixture(true)
     // snapshot/presence are reads (copied into a tmpfs); remove is a write whose
     // whole point is to change the vault, so it must bind the real store writable.
     // Copying to tmpfs here silently discards the removal and fails the readback.
@@ -1406,9 +1593,32 @@ describe("in-place authority upgrade", () => {
   const next = (name: string) => `next ${name} ouro-keep`
   const steps = ["stop", "switch", "resident", "migrate", "start"] as const
   const records = ["request.json", "package-manifest.json", "active.json", "activation.json", "epochs/fixture-epoch/migration.json", "epochs/fixture-epoch/stage.json", "epochs/fixture-epoch/configured.json"]
-  async function upgradeFixture() {
-    const f = await installedStoppedGatewayFixture()
-    f.publish()
+  let upgradeSnapshot: DirectorySnapshot | null = null
+  const upgradeManifest = JSON.stringify({
+    schemaVersion: 1,
+    files: Object.fromEntries(programs.map((name) => [name, { digest: digest(next(name)), mode: 0o700 }])),
+  })
+  const upgradeManifestDigest = digest(upgradeManifest)
+  async function upgradeFixture(overrideSnapshot?: DirectorySnapshot) {
+    let f: Awaited<ReturnType<typeof installedStoppedGatewayFixture>>
+    let nextRequest: typeof f.request
+    const activeSnapshot = overrideSnapshot ?? upgradeSnapshot
+    if (activeSnapshot) {
+      const base = fixture({ prefix: materializeSnapshot(activeSnapshot), running: true, target: true, tokenPresent: false })
+      f = attachPreparedMocks(base, base.lifecycle)
+      nextRequest = { ...f.request, packageDigest: upgradeManifestDigest }
+    } else {
+      f = await installedStoppedGatewayFixture()
+      f.publish()
+      for (const name of programs) {
+        f.write(`${rootPath}/incoming-package/${name}`, next(name))
+        fs.chmodSync(f.p(`${rootPath}/incoming-package/${name}`), 0o700)
+      }
+      nextRequest = { ...f.request, packageDigest: upgradeManifestDigest }
+      f.write(`${rootPath}/incoming-package-manifest.json`, upgradeManifest)
+      f.write(`${rootPath}/incoming-request.json`, nextRequest)
+      upgradeSnapshot = snapshotDirectory(f.rootOptions.prefix)
+    }
     const resident = { image: digest("new-image"), reference: currentReference, running: true, exists: true, healthy: "healthy" }
     const bundleOps: string[] = []
     let pendingMigration = false
@@ -1446,15 +1656,6 @@ describe("in-place authority upgrade", () => {
       return original(file, args, options)
     })
     vi.spyOn(process, "kill").mockImplementation(() => { fs.rmSync(f.p("/proc/45678"), { recursive: true, force: true }); return true })
-    const files = Object.fromEntries(programs.map((name) => {
-      f.write(`${rootPath}/incoming-package/${name}`, next(name))
-      fs.chmodSync(f.p(`${rootPath}/incoming-package/${name}`), 0o700)
-      return [name, { digest: digest(next(name)), mode: 0o700 }]
-    }))
-    const manifest = JSON.stringify({ schemaVersion: 1, files })
-    const nextRequest = { ...f.request, packageDigest: digest(manifest) }
-    f.write(`${rootPath}/incoming-package-manifest.json`, manifest)
-    f.write(`${rootPath}/incoming-request.json`, nextRequest)
     const snapshot = () => ({
       records: records.map((name) => fs.readFileSync(f.p(`${rootPath}/${name}`), "utf8")),
       packages: programs.map((name) => fs.existsSync(f.p(`${rootPath}/package/${name}`)) ? fs.readFileSync(f.p(`${rootPath}/package/${name}`), "utf8") : null),
@@ -1464,7 +1665,7 @@ describe("in-place authority upgrade", () => {
     const lifecycleFor = () => new SanctuaryAuthorityRootLifecycle(JSON.parse(fs.readFileSync(f.p(`${rootPath}/activation.json`), "utf8")), f.rootOptions)
     // The installed package can take a rollback across a change of the Butler's name (it has #1983 and M2 step 4b).
     const renameReady = (markers = BUTLER_RENAME_PREDECESSOR_MARKERS) => { for (const [file, marker] of markers) f.write(`${rootPath}/package/${file}`, `/* ${marker} */`) }
-    return { ...f, resident, bundleOps, nextRequest, manifest, snapshot, lifecycleFor, renameReady, setPending: (value: boolean) => { pendingMigration = value } }
+    return { ...f, resident, bundleOps, nextRequest, manifest: upgradeManifest, snapshot, lifecycleFor, renameReady, setPending: (value: boolean) => { pendingMigration = value } }
   }
   function readEpoch(f: { p: (name: string) => string }) {
     const epoch = JSON.parse(fs.readFileSync(f.p(`${rootPath}/epochs/fixture-epoch/epoch.json`), "utf8"))
@@ -1638,13 +1839,21 @@ describe("in-place authority upgrade", () => {
     vi.useFakeTimers()
     let healthyAt = Number.POSITIVE_INFINITY
     Object.defineProperty(f.resident, "healthy", { get: () => Date.now() >= healthyAt ? "healthy" : "starting" })
+    const forwardStart = Date.now()
     const forward = f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference })
     const forwardFailed = expect(forward).rejects.toThrow(/readback timed out/u)
-    await vi.advanceTimersByTimeAsync(300_500)
+    await vi.advanceTimersByTimeAsync(100)
+    vi.setSystemTime(forwardStart + 299_800)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.advanceTimersByTimeAsync(100)
     await forwardFailed
-    healthyAt = Date.now() + 8 * 60_000
+    const rollbackStart = Date.now()
+    healthyAt = rollbackStart + 8 * 60_000
     const rollback = f.lifecycleFor().rollbackUpgrade()
-    await vi.advanceTimersByTimeAsync(8 * 60_000 + 1_000)
+    await vi.advanceTimersByTimeAsync(100)
+    vi.setSystemTime(rollbackStart + 8 * 60_000 - 200)
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.advanceTimersByTimeAsync(100)
     await expect(rollback).resolves.toBe(true)
     expect(f.resident.reference).toBe(currentReference)
   })
@@ -1903,10 +2112,18 @@ describe("in-place authority upgrade", () => {
 
   describe("cgroup keep child (D-026)", () => {
     const keep = "/sys/fs/cgroup/ouro-authority/ouro-keep"
+    let keepAwareSnapshot: DirectorySnapshot | null = null
     async function keepAware() {
+      if (keepAwareSnapshot) {
+        const f = await upgradeFixture(keepAwareSnapshot)
+        f.resident.image = digest("next-image")
+        f.resident.reference = nextReference
+        return f
+      }
       const f = await upgradeFixture()
       await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference })
       fs.rmSync(f.p("/proc/45678"), { recursive: true, force: true })
+      keepAwareSnapshot = snapshotDirectory(f.rootOptions.prefix)
       return f
     }
     it("keeps the child once the installed package understands it, retrying a reaper race at boot", async () => {
