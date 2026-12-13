@@ -1,9 +1,13 @@
 //! `sense-voice`: Twilio Media Streams / OpenAI Realtime SIP sense binary. Configured by CLI
 //! arguments and files only (zero environment variables).
+//!
+//! No live media bridge ships in this binary yet, so it runs with `UnconfiguredCallControl`:
+//! it reports `needs_config`, refuses incoming calls, and answers speech and call control with
+//! an explicit `unavailable` error rather than a receipt for something that never happened.
 
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
-use sense_voice::{NullCallControl, VoiceConfig, VoiceSense};
+use sense_voice::{UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -119,7 +123,7 @@ fn run() -> Result<(), String> {
         cfg,
         &sense_token,
         connector,
-        Arc::new(NullCallControl),
+        Arc::new(UnconfiguredCallControl),
         Arc::new(StderrSink),
     )
     .map_err(|e| format!("cannot start: {e}"))?;

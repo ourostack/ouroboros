@@ -1,17 +1,17 @@
 //! HTTP listener for Twilio webhooks, OpenAI Realtime SIP webhooks, and strictly path-confined,
 //! token-authenticated `/audio/<call_id>/<file>` serving.
 
-use crate::VoiceConfig;
 use crate::handler::VoiceHandler;
 use crate::sip::{SipWebhookOutcome, handle_sip_incoming, verify_openai_webhook};
 use crate::twilio::{
     admit_incoming_call, parse_form_urlencoded, stream_failure_twiml, verify_twilio_signature,
 };
+use crate::{TRANSPORT_PSTN, TRANSPORT_SIP, VoiceConfig, capabilities, unconfigured_health_detail};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{SenseClient, now_ms, random_token_hex};
+use ouro_sense_sdk::{HealthStatus, SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::media::{MediaError, handle_audio};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -61,7 +61,7 @@ struct ServerState {
     cfg: VoiceConfig,
     pending: Arc<PendingCallRegistry>,
     handler: Arc<VoiceHandler>,
-    _client: Arc<SenseClient>,
+    client: Arc<SenseClient>,
     telemetry: Arc<dyn TelemetrySink>,
     seen_webhooks: Mutex<SeenWebhooks>,
 }
@@ -86,7 +86,7 @@ impl VoiceHttpServer {
             cfg,
             pending,
             handler,
-            _client: client,
+            client,
             telemetry,
             seen_webhooks: Mutex::new(SeenWebhooks::new()),
         });
@@ -122,7 +122,8 @@ fn serve_one(mut req: tiny_http::Request, st: &ServerState) {
     let url_str = req.url().to_string();
     let path = url_str.split('?').next().unwrap_or("");
     if path == "/health" && *req.method() == Method::Get {
-        let _ = req.respond(Response::from_string("ok").with_status_code(StatusCode(200)));
+        let (status, body) = health(st);
+        respond_json(req, status, &body);
         return;
     }
 
@@ -205,6 +206,11 @@ fn serve_one(mut req: tiny_http::Request, st: &ServerState) {
                 );
                 return;
             }
+            if !st.handler.is_media_live() {
+                refuse_call(st, TRANSPORT_PSTN, "no_live_media_actuator");
+                respond_xml(req, 200, stream_failure_twiml());
+                return;
+            }
             let nonce = random_token_hex(16);
             let twiml = admit_incoming_call(&st.cfg, &st.pending, &params, &nonce, now_ms());
             respond_xml(req, 200, twiml);
@@ -285,6 +291,11 @@ fn serve_one(mut req: tiny_http::Request, st: &ServerState) {
                     let _ = req
                         .respond(Response::from_string(reason).with_status_code(StatusCode(403)));
                 }
+                SipWebhookOutcome::Unavailable(reason) => {
+                    refuse_call(st, TRANSPORT_SIP, reason);
+                    let _ = req
+                        .respond(Response::from_string(reason).with_status_code(StatusCode(503)));
+                }
             }
         }
         _ => {
@@ -292,6 +303,49 @@ fn serve_one(mut req: tiny_http::Request, st: &ServerState) {
                 req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
         }
     }
+}
+
+/// The sense's health as `/health` serves it: what it can do right now and why not, from the
+/// same capability declaration the host received. 200 only with a live media actuator and a
+/// healthy host connection; otherwise 503.
+fn health(st: &ServerState) -> (u16, Value) {
+    let actuator = st.handler.media_actuator();
+    let caps = capabilities(actuator.is_some());
+    let (status, detail) = if actuator.is_some() {
+        st.client.health()
+    } else {
+        (
+            HealthStatus::NeedsConfig,
+            Some(unconfigured_health_detail()),
+        )
+    };
+    let ok = actuator.is_some() && matches!(status, HealthStatus::Ready | HealthStatus::Running);
+    let body = json!({
+        "ok": ok,
+        "status": status,
+        "detail": detail,
+        "media_actuator": actuator,
+        "voice_realtime": caps.voice_realtime,
+        "actions": caps.actions,
+        "active_calls": st.handler.active_calls(),
+    });
+    (if ok { 200 } else { 503 }, body)
+}
+
+fn refuse_call(st: &ServerState, transport: &str, reason: &str) {
+    st.telemetry.emit(
+        TelemetryEvent::new("sense_voice", "call_refused", Level::Warn, now_ms())
+            .attr("transport", transport)
+            .attr("reason", reason),
+    );
+}
+
+fn respond_json(req: tiny_http::Request, status: u16, body: &Value) {
+    let mut resp = Response::from_string(body.to_string()).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
+        resp = resp.with_header(h);
+    }
+    let _ = req.respond(resp);
 }
 
 fn respond_xml(req: tiny_http::Request, status: u16, xml: String) {

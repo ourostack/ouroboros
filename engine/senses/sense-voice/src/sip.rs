@@ -1,6 +1,6 @@
 //! OpenAI Realtime SIP webhook verification, call admission, and Realtime event handling.
 
-use crate::handler::VoiceHandler;
+use crate::handler::{TranscriptionRecovery, VoiceHandler};
 use crate::{TRANSPORT_SIP, VoiceConfig};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -8,7 +8,6 @@ use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient};
 use ouro_voice_sense::auth::{
     CallTokenPurpose, PendingCallRegistry, ct_eq, hmac_sha256, verify_call_token,
 };
-use ouro_voice_sense::floor::TranscriptionFailureOutcome;
 use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
 
@@ -61,8 +60,13 @@ pub fn verify_openai_webhook(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SipWebhookOutcome {
-    Accepted { call_id: String, caller: String },
+    Accepted {
+        call_id: String,
+        caller: String,
+    },
     Rejected(&'static str),
+    /// No live media actuator is attached, so the call cannot be taken.
+    Unavailable(&'static str),
     Ignored,
 }
 
@@ -78,6 +82,9 @@ pub fn handle_sip_incoming(
     let event_type = body.get("type").and_then(Value::as_str).unwrap_or("");
     if event_type != "realtime.call.incoming" {
         return SipWebhookOutcome::Ignored;
+    }
+    if !handler.is_media_live() {
+        return SipWebhookOutcome::Unavailable("no_live_media_actuator");
     }
     let data = body.get("data").and_then(Value::as_object);
     let sip_call_id = data
@@ -141,7 +148,8 @@ pub fn handle_sip_incoming(
 pub enum RealtimeEventOutcome {
     TranscriptForwarded(String),
     BargeInSent(Value),
-    TranscriptionRecovered(&'static str),
+    /// A failed transcription and whether the prompt to repeat actually reached the caller.
+    TranscriptionRecovery(TranscriptionRecovery),
     Noop,
 }
 
@@ -210,12 +218,10 @@ pub fn handle_realtime_event(
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
         "conversation.item.input_audio_transcription.failed" => {
-            match handler.on_transcription_failed(call_id) {
-                Some(TranscriptionFailureOutcome::Recover {
-                    recovery_prompt, ..
-                }) => RealtimeEventOutcome::TranscriptionRecovered(recovery_prompt),
-                _ => RealtimeEventOutcome::Noop,
-            }
+            handler.on_transcription_failed(call_id, now_ms).map_or(
+                RealtimeEventOutcome::Noop,
+                RealtimeEventOutcome::TranscriptionRecovery,
+            )
         }
         "response.created" => {
             if let Some(rid) = event

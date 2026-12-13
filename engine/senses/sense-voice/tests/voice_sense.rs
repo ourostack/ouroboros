@@ -1,9 +1,11 @@
+mod support;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, NullSink, OutboundKind,
-    OutboundParams, RpcError, method, now_ms,
+    OutboundParams, method, now_ms,
 };
 use ouro_voice_sense::auth::{
     CallDirection, CallTokenClaims, CallTokenPurpose, PendingCallRecord, mint_call_token,
@@ -12,55 +14,14 @@ use ouro_voice_sense::media::{AudioArtifactClaims, mint_audio_token};
 use ouro_voice_sense::reconnect::LinkState;
 use sense_voice::sip::{RealtimeEventOutcome, compute_openai_webhook_sig, handle_realtime_event};
 use sense_voice::twilio::{MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame};
-use sense_voice::{CallControlSink, VoiceConfig, VoiceSense};
-use serde_json::{Value, json};
+use sense_voice::{
+    CallControlSink, PromptDelivery, TranscriptionRecovery, VoiceConfig, VoiceSense,
+};
+use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-
-#[derive(Default)]
-struct RecordingControl {
-    events: Mutex<Vec<String>>,
-}
-
-impl RecordingControl {
-    fn events(&self) -> Vec<String> {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn push(&self, entry: String) {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
-    }
-}
-
-impl CallControlSink for RecordingControl {
-    fn speak(&self, call_id: &str, _response_id: &str, text: &str) -> Result<(), RpcError> {
-        self.push(format!("speak:{call_id}:{text}"));
-        Ok(())
-    }
-    fn cancel_response(&self, call_id: &str, frame: &Value) -> Result<(), RpcError> {
-        self.push(format!("cancel:{call_id}:{}", frame["type"]));
-        Ok(())
-    }
-    fn send_dtmf(&self, call_id: &str, digits: &str) -> Result<(), RpcError> {
-        self.push(format!("dtmf:{call_id}:{digits}"));
-        Ok(())
-    }
-    fn transfer_call(&self, call_id: &str, target: &str, warm: bool) -> Result<(), RpcError> {
-        self.push(format!("pass:{call_id}:{target}:{warm}"));
-        Ok(())
-    }
-    fn hangup(&self, call_id: &str, reason: &str) -> Result<(), RpcError> {
-        self.push(format!("hangup:{call_id}:{reason}"));
-        Ok(())
-    }
-}
+use support::RecordingCallControl;
 
 #[test]
 fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving() {
@@ -73,7 +34,7 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
     std::fs::write(out_dir.join("leak.json"), b"{\"secret\":1}").unwrap();
 
     let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let control = Arc::new(RecordingControl::default());
+    let control = Arc::new(RecordingCallControl::default());
     let cfg = VoiceConfig::new(
         "assistant",
         "127.0.0.1:0",
@@ -302,7 +263,7 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         .handler()
         .on_realtime_reconnected("CA777", now_ms() + 250);
 
-    // Transcription failure recovers cleanly via spoken prompt.
+    // Transcription failure recovers cleanly: the floor is free, so the prompt is spoken.
     let tx_fail = json!({"type": "conversation.item.input_audio_transcription.failed"});
     assert!(matches!(
         handle_realtime_event(
@@ -312,7 +273,10 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
             Some(sense.client()),
             now_ms()
         ),
-        RealtimeEventOutcome::TranscriptionRecovered(_)
+        RealtimeEventOutcome::TranscriptionRecovery(TranscriptionRecovery {
+            delivery: PromptDelivery::Spoken { .. },
+            ..
+        })
     ));
 
     // Authorized voice_end_call terminates immediately with post-call summary.
