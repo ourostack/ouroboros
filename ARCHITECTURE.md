@@ -230,7 +230,7 @@ Habits are the agent's autonomous rhythms — recurring patterns that fire indep
 
 - Habits live at `~/AgentBundles/<agent>.ouro/habits/` as simple markdown files.
 - Each habit has: title, cadence (e.g., `"30m"`, `"1d"`), status (`active`/`paused`), created, and a body (the agent's instructions to themselves).
-- The `HabitScheduler` registers each active habit as an OS cron entry (launchd on macOS, crontab on Linux).
+- The `HabitScheduler` schedules active habits with `launchd` plists on macOS, the daemon's own in-process timers on Linux hosts, and `supercronic` inside Ouro containers.
 - When a cron fires, it pokes the daemon with trigger provenance (`launchd`, `cron`, `overdue`, or `poke`), which starts an explicit private habit session for the agent.
 - The agent sees their own habit body as the private session prompt, with per-run `state/habit-sessions/<runId>/` paths, permission policy, return routes, and an Arc receipt.
 - Runtime timestamps such as `lastRun` live in `state/habits/<habit>.json`; auditable run history lives in `arc/flight-recorder/habit-receipts/`.
@@ -305,14 +305,11 @@ When the update checker finds a new version, `performStagedRestart`:
 
 The daemon does NOT rely on launchd KeepAlive for restart — it spawns its own replacement. This works whether or not launchd is configured.
 
-### launchd KeepAlive
+### OS supervision (`launchd` on macOS, `systemd` / SysV on Linux)
 
-`ouro up` installs a launchd LaunchAgent (`bot.ouro.daemon`) with `KeepAlive: true` and `RunAtLoad: true`. This provides:
+On macOS, `ouro up` installs a `launchd` LaunchAgent (`bot.ouro.daemon`) with `KeepAlive: true` and `RunAtLoad: true`, providing automatic restart after a crash outside a staged restart and automatic start on login. `ouro dev` explicitly uninstalls the LaunchAgent to prevent the production daemon from fighting the dev daemon, and `ouro up` reinstalls it.
 
-- Automatic restart if the daemon crashes outside of a staged restart
-- Automatic start on login
-
-`ouro dev` explicitly uninstalls the LaunchAgent to prevent the production daemon from fighting the dev daemon. `ouro up` reinstalls it.
+On Linux (including WSL2), run `ouro service install --init systemd` (system unit as root, user unit otherwise) or `ouro service install --init sysv` (BusyBox/SysV respawn script with backoff and a 5-crash circuit breaker). Both restart the daemon only on non-zero exits, so `ouro stop` and `ouro dev` keep the supervised service stopped while `ouro up` starts through it. See [`docs/cross-machine-setup.md#keeping-the-daemon-running-on-linux`](docs/cross-machine-setup.md#keeping-the-daemon-running-on-linux).
 
 ### Crash forensics
 

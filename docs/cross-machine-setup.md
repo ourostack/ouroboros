@@ -10,7 +10,7 @@ You need:
 - **Access to the bundle's git remote** (the repo where the agent's bundle is backed up)
 
 If you're setting up on **Windows**, you also need:
-- **WSL2** — install with `wsl --install` from an admin PowerShell. Native Windows is not yet supported; the agent daemon runs inside WSL.
+- **WSL2** — install with `wsl --install` from an admin PowerShell. Shipping v1 does not support native Windows; the v1 daemon runs inside WSL2 (for native Windows preview status on Rust v2 `ouro-v2`, see [Platform support](#platform-support)).
 - **Node.js installed inside WSL** (not the Windows-side Node)
 - **Claude Code installed on the Windows side** if you want the agent available in Claude Code
 
@@ -266,14 +266,16 @@ When running from WSL, the setup command automatically:
 
 After setup, open Claude Code in PowerShell — the agent is there.
 
+Keep `~/.ouro-cli` on the WSL Linux filesystem (such as `$HOME` on ext4), because Windows mounts such as `/mnt/c` lack reliable POSIX Unix sockets, symlinks, and file permissions. To keep the daemon supervised inside WSL2, run `ouro service install --init systemd` then `ouro up` when systemd is enabled in `/etc/wsl.conf` (`[boot]` / `systemd=true`); on WSL2 distros without systemd, use `ouro service install --init sysv` or start the daemon detached with `ouro up`.
+
 ## Platform support
 
 | Platform | Status | Notes |
 |----------|--------|-------|
-| macOS | Full support | Primary development platform |
-| Linux | Full support | Uses crontab for scheduling. `~/.ouro-cli` must be on a POSIX filesystem such as ext4: FAT and exFAT have no Unix sockets, symlinks or file permissions, so `ouro up` and the daemon refuse to start there. |
-| Windows (WSL2) | Supported | Daemon runs in WSL, dev tools bridge to Windows |
-| Windows (native) | Not yet supported | Use WSL2 for now |
+| macOS | Full support (v1 & v2 preview) | v1: `ouro up` installs a `launchd` LaunchAgent (`bot.ouro.daemon`) for login auto-start and crash restart, schedules habits via `launchd`, and installs an hourly updater (`bot.ouro.updater`); `ouro dev` temporarily disables `launchd` auto-restart until `ouro up` restores it. Rust v2 preview (`ouro-v2`) ships `arm64`/`x86_64` binaries and a SwiftUI companion (supervise `ouro-v2 up --foreground` under `launchd`; no built-in `ouro-v2` service installer yet). |
+| Linux | Full support (v1 & v2 preview) | v1: supervise auto-start and crash restart via `ouro service install --init systemd` (system or user unit) or `--init sysv` (BusyBox/SysV respawn script with backoff and a 5-crash circuit breaker); see [Keeping the daemon running on Linux](#keeping-the-daemon-running-on-linux). Scheduled habits fire from the daemon's in-process timers (or `supercronic` in containers); unattended updates are opt-in via `ouro self-update enable`. `~/.ouro-cli` must be on a POSIX filesystem such as ext4: FAT and exFAT have no Unix sockets, symlinks or file permissions, so `ouro up` and the daemon refuse to start there. Rust v2 preview (`ouro-v2`) ships `x86_64`/`aarch64` binaries and `engine/Dockerfile.v2` (supervise `ouro-v2 up --foreground` under your own `systemd` unit or container runtime). |
+| Windows (WSL2) | Supported (v1 & v2) | Runs the Linux runtime inside WSL2 (Node 22+ and `~/.ouro-cli` on the WSL Linux filesystem), bridges dev tools to Windows, and supports `ouro service install --init systemd` when systemd is enabled in WSL2 (or `--init sysv` otherwise). |
+| Windows (native) | v1: Not supported (use WSL2); v2 preview: Partial | Shipping v1 requires WSL2. Rust v2 preview (`ouro-v2`) publishes native `x86_64` Windows binaries with `ouro-v2 up` (detached or `--foreground`), loopback HTTP/WS Control API, in-process habit scheduler, and a Windows 11 WinUI 3 companion (`engine/apps/windows/`). Current native Windows gaps in v2: no built-in Windows Service installer yet (supervise `ouro-v2 up --foreground` via Task Scheduler or a service wrapper), `SenseSocketServer` for out-of-process sense plugins is Unix sockets only today, CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend. |
 
 ## What syncs vs. what stays local
 
