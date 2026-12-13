@@ -57,6 +57,8 @@ interface TeamsStream {
   emit(activity: string | Record<string, any>): void
   update(text: string): void
   close(): void
+  /** True when `update()` sends a stateless typing activity (e.g. `{ type: "typing" }`), not an HttpStream informative bubble. */
+  advisoryTyping?: boolean
 }
 
 // AIGeneratedContent entity and feedbackLoopEnabled channelData for all outbound
@@ -214,6 +216,8 @@ export interface TeamsCallbackOptions {
   conversationId?: string
   /** When true, suppress the "(completed with tool calls only)" fallback in flush(). */
   suppressEmptyStreamMessage?: boolean
+  /** When true, defer `stream.update()` until the stream holds text so an HttpStream is never opened without a final message. */
+  deferUpdatesUntilContent?: boolean
 }
 
 // Extended callbacks type that includes flush() for chunked streaming.
@@ -221,7 +225,12 @@ export interface TeamsCallbackOptions {
 // deliveryState() reports whether every reply chunk was acknowledged by the transport: "failed" when any chunk was lost,
 // "unconfirmed" when a chunk had no acknowledgement to await (or none was sent), else "confirmed".
 export type TeamsDeliveryState = "confirmed" | "failed" | "unconfirmed"
-export type TeamsCallbacksWithFlush = ChannelCallbacks & { flush(): void | Promise<void>; deliveryState(): TeamsDeliveryState }
+export type TeamsCallbacksWithFlush = ChannelCallbacks & {
+  onClearText(): void
+  stopTimers(): void
+  flush(options?: { suppressEmptyFallback?: boolean }): void | Promise<void>
+  deliveryState(): TeamsDeliveryState
+}
 
 // Create Teams-specific callbacks for the agent loop.
 // The SDK handles cumulative text, debouncing (500ms), and the streaming
@@ -313,6 +322,13 @@ export function createTeamsCallbacks(
     if (flushTimer) { clearInterval(flushTimer); flushTimer = null }
   }
 
+  // Stop all active background timers (phrase rotation, flush tick, typing keepalive). Idempotent.
+  function stopTimers(): void {
+    stopPhraseRotation()
+    stopFlushTimer()
+    stopTypingKeepalive()
+  }
+
   // Mark stream as broken and abort the agent loop.
   function markStopped(where: string, err?: unknown): void {
     if (stopped) return
@@ -324,18 +340,12 @@ export function createTeamsCallbacks(
       meta: { where, error: err instanceof Error ? err.message : err === undefined ? null : String(err), conversationId: options?.conversationId ?? null },
     })
     stopped = true
-    stopPhraseRotation()
-    stopFlushTimer()
-    stopTypingKeepalive()
+    stopTimers()
     controller.abort()
   }
 
   // Clean up timers when the controller is aborted externally
-  controller.signal.addEventListener("abort", () => {
-    stopPhraseRotation()
-    stopFlushTimer()
-    stopTypingKeepalive()
-  })
+  controller.signal.addEventListener("abort", stopTimers)
 
   // Handle the result of a stream call: if it returns a Promise (the Teams SDK
   // does async HTTP under the hood even though the interface types it as void),
@@ -433,10 +443,10 @@ export function createTeamsCallbacks(
   // Safely send a status update to the stream.
   // On error (e.g. 403 from Teams stop button), abort the controller.
   // The SDK opens a new stream for any update and can only close one that holds text. An update after the stream
-  // was closed, or before any text on a turn that sends none, would leave a stream Teams shows as stopped.
+  // was closed, or before any text on an informative stream or silent-capable turn, would leave a stream Teams shows as stopped.
   function safeUpdate(text: string): void {
     if (stopped || streamFinalized) return
-    if (options?.suppressEmptyStreamMessage && !streamHasContent) return
+    if ((options?.suppressEmptyStreamMessage || options?.deferUpdatesUntilContent) && !streamHasContent) return
     try {
       catchAsync(stream.update(text))
     } catch (err) {
@@ -678,11 +688,10 @@ export function createTeamsCallbacks(
         safeSend(msg)
       }
     },
+    stopTimers,
     deliveryState: () => lost > 0 ? "failed" : unacked > 0 || acked === 0 ? "unconfirmed" : "confirmed",
-    flush: async () => {
-      stopFlushTimer()
-      stopPhraseRotation()
-      stopTypingKeepalive()
+    flush: async (flushOptions?: { suppressEmptyFallback?: boolean }) => {
+      stopTimers()
       if (textBuffer) {
         // Bypass MIN_INITIAL_CHARS threshold — flush delivers all remaining content
         firstContentEmitted = true
@@ -711,7 +720,7 @@ export function createTeamsCallbacks(
         } else if (stopped && !sendMessage) {
           lost++
         }
-      } else if (!streamHasContent && !options?.suppressEmptyStreamMessage) {
+      } else if (!streamHasContent && !options?.suppressEmptyStreamMessage && !flushOptions?.suppressEmptyFallback) {
         safeEmit("(completed with tool calls only — no text response)")
       }
       await sendChain
@@ -1085,6 +1094,10 @@ function handleTeamsSlashCommand(
 }
 /* v8 ignore stop */
 
+// Outcomes where the agent intentionally chose not to reply or was halted before replying.
+// Teams must not fabricate a "(completed with tool calls only)" fallback for these.
+const SILENT_TURN_OUTCOMES = new Set(["observed", "rested", "aborted", "suspended"])
+
 // Handle an incoming Teams message
 export async function handleTeamsMessage(text: string, stream: TeamsStream, conversationId: string, teamsContext?: TeamsMessageContext, sendMessage?: (text: string) => Promise<void>, reactionOverrides?: {
   isReactionSignal?: boolean
@@ -1142,6 +1155,7 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
   const channelConfig = getTeamsChannelConfig()
   const traceId = createTraceId()
   const observedStream: TeamsStream = {
+    advisoryTyping: stream.advisoryTyping,
     emit(activity) {
       const result = stream.emit(activity)
       reportTeamsRequest("reply_emitted", conversationId, teamsContext, { traceId, delivery: "unconfirmed_stream" })
@@ -1150,7 +1164,12 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
     update(text) { return stream.update(text) },
     close: stream.close.bind(stream),
   }
-  const callbacks = createTeamsCallbacks(observedStream, controller, sendMessage, { conversationId, flushIntervalMs: channelConfig.flushIntervalMs, ...(reactionOverrides?.suppressEmptyStreamMessage ? { suppressEmptyStreamMessage: true } : {}) })
+  const callbacks = createTeamsCallbacks(observedStream, controller, sendMessage, {
+    conversationId,
+    flushIntervalMs: channelConfig.flushIntervalMs,
+    ...(reactionOverrides?.suppressEmptyStreamMessage ? { suppressEmptyStreamMessage: true } : {}),
+    ...(!stream.advisoryTyping ? { deferUpdatesUntilContent: true } : {}),
+  })
   const inbound = teamsContext?.inbound
   if (inbound) {
     // A tool that messages a person is noted just before it runs; a failed note stops it.
@@ -1176,6 +1195,7 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
 
   try {
   await runWithLease(sessPath, async (sessionTurnLease) => {
+  try {
   reportTeamsRequest("running", conversationId, teamsContext, { traceId, friendId })
   // Messages sent into this conversation while another turn held it wait outside the session; they go in first.
   drainOutboundRecords(owner.agentRoot, friendId, "teams", conversationId, sessionTurnLease)
@@ -1190,11 +1210,6 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
     await stream.emit(error.message)
     return
   }
-  // Do not emit any activity until this turn owns the durable session.
-  if (!reactionOverrides) {
-    stream.update(pickPhrase(getPhrases().thinking) + "...")
-  }
-  await new Promise(r => setImmediate(r))
   // Build Teams-specific toolContext fields for injection into the pipeline
   const teamsToolContext: Partial<ToolContext> = { ...owner, ...(teamsContext ? {
     graphToken: teamsContext.graphToken,
@@ -1212,6 +1227,7 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
   } : {}) }
 
   let currentText = text
+  let initialThinkingSent = false
   const mcpManager = await getSharedMcpManager(owner) ?? undefined
 
   while (true) {
@@ -1295,6 +1311,14 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
       claimHeldNotices: (heldFriendId) => claimHeldNotices(agentName, heldFriendId),
       confirmHeldNoticeDelivery: true,
       runAgent: async (msgs, cb, channel, sig, opts) => {
+        // Send initial thinking only after commands, trust gate, and session load pass, and only on a
+        // stateless typing transport — calling HttpStream.update() before text opens a bubble Teams shows
+        // as "This response was stopped" if the turn later observes, is superseded, or throws without replying.
+        if (stream.advisoryTyping && !reactionOverrides && !initialThinkingSent) {
+          initialThinkingSent = true
+          stream.update(pickPhrase(getPhrases().thinking) + "...")
+          await new Promise(r => setImmediate(r))
+        }
         consumingTeamsSteering.add(turnKey)
         try { return await runAgent(msgs, cb, channel, sig, {
         ...opts,
@@ -1334,17 +1358,24 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
       if (result.commandAction === "new") {
         deleteSession(sessPath)
         await stream.emit("session cleared")
+      } else {
+        // For "response" commands (and link codes): flush only buffered text, never a tool-calls-only fallback.
+        await callbacks.flush({ suppressEmptyFallback: true })
       }
-      // For "response" commands: pipeline already emitted the response via onTextChunk
-      await callbacks.flush()
       return
     }
 
     /* v8 ignore start -- failover display: tested via pipeline integration tests @preserve */
     if (result.failoverMessage) {
+      await callbacks.flush({ suppressEmptyFallback: true })
       await stream.emit(result.failoverMessage)
+      result.heldNoticeDelivery?.release()
+      return
     } else if (capturedTerminalError) {
       callbacks.onError(capturedTerminalError, "terminal")
+      await callbacks.flush({ suppressEmptyFallback: true })
+      result.heldNoticeDelivery?.release()
+      return
     }
     /* v8 ignore stop */
 
@@ -1356,15 +1387,54 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
       return
     }
 
+    // Pipeline declined without running the agent (e.g. agent homed on another machine).
+    if (!result.turnOutcome && result.messages === undefined) {
+      return
+    }
+
+    // Superseded turn: never emit a tool-calls-only fallback for the cancelled turn.
+    // Either replay the superseding ask on this same stream or exit quietly.
+    if (result.turnOutcome === "superseded") {
+      callbacks.stopTimers()
+      callbacks.onClearText()
+      result.heldNoticeDelivery?.release()
+      const supersedingIndex = drainedSteeringFollowUps
+        .map((followUp) => followUp.effect)
+        .lastIndexOf("clear_and_supersede")
+      if (supersedingIndex < 0) {
+        return
+      }
+      // A session reset must not carry the old feedback binding into its replay.
+      feedbackReply = null
+      const supersedingFollowUp = drainedSteeringFollowUps[supersedingIndex]
+      const replayTail = drainedSteeringFollowUps
+        .slice(supersedingIndex + 1)
+        .map((followUp) => followUp.text.trim())
+        .filter((followUpText) => followUpText.length > 0)
+        .join("\n")
+
+      if (replayTail) {
+        currentText = replayTail
+        continue
+      }
+
+      if (handleTeamsSlashCommand(supersedingFollowUp.text, createTeamsCommandRegistry(), friendId, conversationId, stream, false)) {
+        return
+      }
+
+      currentText = supersedingFollowUp.text
+      continue
+    }
+
     // Flush any remaining accumulated text at end of turn. The held notices are settled only once this reached the
     // person with a reply that the transport acknowledged; anything less puts them back.
+    const suppressEmptyFallback = Boolean(result.turnOutcome && SILENT_TURN_OUTCOMES.has(result.turnOutcome))
     let delivered = false
     try {
-      await callbacks.flush()
+      await callbacks.flush(suppressEmptyFallback ? { suppressEmptyFallback: true } : undefined)
       const finalReply = result.messages?.findLast((message) => message.role === "assistant")
       const replyText = typeof finalReply?.content === "string" ? finalReply.content.trim() : ""
-      delivered = callbacks.deliveryState() === "confirmed" && result.turnOutcome !== "superseded"
-        && replyText.length > 0
+      delivered = callbacks.deliveryState() === "confirmed" && replyText.length > 0
     } finally {
       if (delivered) result.heldNoticeDelivery?.confirm()
       else result.heldNoticeDelivery?.release()
@@ -1379,35 +1449,10 @@ export async function handleTeamsMessage(text: string, stream: TeamsStream, conv
       if (allContent.includes("AUTH_REQUIRED:github") && teamsContext.githubConnectionName) await teamsContext.signin(teamsContext.githubConnectionName)
     }
 
-    if (result.turnOutcome !== "superseded") {
-      return
-    }
-
-    const supersedingIndex = drainedSteeringFollowUps
-      .map((followUp) => followUp.effect)
-      .lastIndexOf("clear_and_supersede")
-    if (supersedingIndex < 0) {
-      return
-    }
-    // A session reset must not carry the old feedback binding into its replay.
-    feedbackReply = null
-    const supersedingFollowUp = drainedSteeringFollowUps[supersedingIndex]
-    const replayTail = drainedSteeringFollowUps
-      .slice(supersedingIndex + 1)
-      .map((followUp) => followUp.text.trim())
-      .filter((followUpText) => followUpText.length > 0)
-      .join("\n")
-
-    if (replayTail) {
-      currentText = replayTail
-      continue
-    }
-
-    if (handleTeamsSlashCommand(supersedingFollowUp.text, createTeamsCommandRegistry(), friendId, conversationId, stream, false)) {
-      return
-    }
-
-    currentText = supersedingFollowUp.text
+    return
+  }
+  } finally {
+    callbacks.stopTimers()
   }
   })
   } catch (error) {
@@ -1587,13 +1632,26 @@ function registerBotHandlers(app: InstanceType<typeof App> & { id?: string; api?
         return sending
       }
       const notedStream: TeamsStream = {
+        advisoryTyping: true,
         // The SDK stream queues an emit and returns at once, so the hand-off is what is counted.
         emit: (value) => {
           inbound.noteSpoke(turnSpoke("speak", typeof value === "string" ? value : typeof value.text === "string" ? value.text : null))
           stream.emit(value)
           inbound.noteSent(true)
         },
-        update: (value) => stream.update(value),
+        // Plain typing never opens an HttpStream informative bubble that Teams would show as stopped if no text follows.
+        update: async () => {
+          try {
+            await ctx.send({ type: "typing" })
+          } catch (error) {
+            emitNervesEvent({
+              level: "warn", component: "channels", event: "channel.teams_typing_failed",
+              message: "Teams rejected an advisory typing update; the reply is still pending",
+              meta: { conversationId: convId, inboundActivityId: activity.id,
+                error: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
         close: () => stream.close(),
       }
       await handleTeamsMessage(syntheticText, notedStream, convId, teamsContext, ctxSend, isReactionSignal ? { isReactionSignal: true, suppressEmptyStreamMessage: true } : {})
@@ -1601,7 +1659,7 @@ function registerBotHandlers(app: InstanceType<typeof App> & { id?: string; api?
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       settleFailedTeamsTurn(inbound, msg)
-      emitNervesEvent({ level: "error", event: "channel.feedback_handler_error", component: "channels", message: msg.slice(0, 200), meta: {} })
+      emitNervesEvent({ level: "error", event: "channel.feedback_handler_error", component: "channels", message: msg.slice(0, 200), meta: { conversationId: convId } })
     } finally {
       if (activeTeamsInbound.get(turnKey) === inbound) activeTeamsInbound.delete(turnKey)
     }
@@ -1686,6 +1744,7 @@ function registerBotHandlers(app: InstanceType<typeof App> & { id?: string; api?
     // HttpStream queues void emits and retries unknown HTTP failures internally.
     // Use the SDK's single-attempt, awaitable send instead of that hidden retry loop.
     const stream: TeamsStream = {
+      advisoryTyping: true,
       emit: value => sendText(typeof value === "string" ? value : value.text),
       update: async () => {
         try {
