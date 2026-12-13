@@ -6,7 +6,7 @@ use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, anthropic_effort, join_url, json_u64, map_http_error, map_stream_error,
+    DecodedStream, Decoder, anthropic_effort, join_url, map_http_error, map_stream_error,
     map_transport_error, parse_json,
 };
 use ouro_core::exec::{
@@ -552,6 +552,33 @@ impl AnthropicDecoder {
     }
 }
 
+/// Folds one `usage` object into the running totals. Anthropic's counts are cumulative, so a
+/// later event never lowers one: a `message_delta` (or a proxy) that repeats a count as 0 or
+/// leaves it out keeps what `message_start` reported. Cache writes come from
+/// `cache_creation_input_tokens`, or from the per-TTL `cache_creation` breakdown when only that
+/// is sent.
+fn merge_usage(usage: &mut Usage, u: &Value) {
+    let field = |p: &str| u.pointer(p).and_then(Value::as_u64);
+    let cache_write = field("/cache_creation_input_tokens").or_else(|| {
+        u.get("cache_creation")
+            .and_then(Value::as_object)
+            .map(|parts| parts.values().filter_map(Value::as_u64).sum())
+    });
+    for (slot, value) in [
+        (&mut usage.input_tokens, field("/input_tokens")),
+        (&mut usage.output_tokens, field("/output_tokens")),
+        (
+            &mut usage.cache_read_tokens,
+            field("/cache_read_input_tokens"),
+        ),
+        (&mut usage.cache_write_tokens, cache_write),
+    ] {
+        if let Some(n) = value {
+            *slot = (*slot).max(n);
+        }
+    }
+}
+
 fn map_stop(reason: &str) -> StopReason {
     match reason {
         "end_turn" | "stop_sequence" => StopReason::EndTurn,
@@ -568,13 +595,7 @@ impl Decoder for AnthropicDecoder {
         let index = v["index"].as_u64().unwrap_or(0);
         let mut out = Vec::new();
         match kind {
-            "message_start" => {
-                let u = &v["message"]["usage"];
-                self.usage.input_tokens = json_u64(u, "/input_tokens");
-                self.usage.output_tokens = json_u64(u, "/output_tokens");
-                self.usage.cache_read_tokens = json_u64(u, "/cache_read_input_tokens");
-                self.usage.cache_write_tokens = json_u64(u, "/cache_creation_input_tokens");
-            }
+            "message_start" => merge_usage(&mut self.usage, &v["message"]["usage"]),
             "content_block_start" => {
                 let cb = &v["content_block"];
                 let partial = match cb["type"].as_str().unwrap_or("") {
@@ -655,24 +676,7 @@ impl Decoder for AnthropicDecoder {
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
                     self.stop = Some(map_stop(r));
                 }
-                if let Some(o) = v["usage"]["output_tokens"].as_u64() {
-                    self.usage.output_tokens = o;
-                }
-                for (ptr, slot) in [
-                    ("/usage/input_tokens", &mut self.usage.input_tokens),
-                    (
-                        "/usage/cache_read_input_tokens",
-                        &mut self.usage.cache_read_tokens,
-                    ),
-                    (
-                        "/usage/cache_creation_input_tokens",
-                        &mut self.usage.cache_write_tokens,
-                    ),
-                ] {
-                    if let Some(n) = v.pointer(ptr).and_then(Value::as_u64) {
-                        *slot = n;
-                    }
-                }
+                merge_usage(&mut self.usage, &v["usage"]);
             }
             "message_stop" => out.extend(self.finish_events()),
             "error" => {

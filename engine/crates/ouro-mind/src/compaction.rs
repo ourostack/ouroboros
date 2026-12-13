@@ -3,10 +3,16 @@
 //! Order of every trim: select span -> persist raw transcript -> `beforeTrim` flush ->
 //! summarize (LLM, or the deterministic non-LLM fallback) -> replace the span. History is never
 //! emptied, and nothing leaves context before its raw transcript is stored.
+//!
+//! Every summary also carries the [`ActiveWorkFrame`]: the objective, current decisions,
+//! promises, running jobs and next action, derived without a model and handed from summary to
+//! summary. Only the newest frame stays in the session, so the frame never disagrees with an
+//! older copy of itself.
 
 use crate::budget::ContextBudget;
 use crate::extract::{
-    SpanFacts, mechanical_summary_text, render_span, span_facts, truncate_output,
+    ActiveWorkFrame, SpanFacts, WORK_FRAME_START, active_work_frame, defuse_work_frame_markers,
+    mechanical_summary_text, render_span, span_facts, strip_work_frames, truncate_output,
 };
 use crate::transcript::{TranscriptError, TranscriptSink};
 use ouro_core::{
@@ -23,7 +29,13 @@ const TAIL_KEEP: usize = 2;
 /// Room for the instruction text and role labels around a rendered span.
 const REQUEST_OVERHEAD_TOKENS: usize = 512;
 
-const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize only the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add facts outside the span or call tools.";
+const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize only the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add facts outside the span or call tools. When an active work frame follows the span, the harness appends it to your summary verbatim: do not repeat it, and record what the span adds to it or contradicts.";
+
+/// Introduces the work frame in a summary request.
+const SUMMARY_FRAME_LEAD: &str = "Active work frame the harness carries forward (appended to your summary verbatim; do not repeat it):";
+/// Introduces the work frame in a `beforeTrim` request.
+const FLUSH_FRAME_LEAD: &str =
+    "Active work frame the harness carries forward (already kept; save durable facts it lacks):";
 
 const FLUSH_SYSTEM: &str = "beforeTrim memory flush. The messages below are about to leave your active context. Save any unrecorded decisions, file paths, commitments, preferences, obligations, or friend facts using your durable memory write tools. If nothing new needs saving, reply briefly without calling tools. This turn is silent and not shown to anyone.";
 
@@ -61,6 +73,23 @@ impl CompactionConfig {
             .context_window
             .saturating_sub(self.summary_max_tokens as usize + REQUEST_OVERHEAD_TOKENS)
     }
+
+    /// Largest work frame a summary carries: half the summary's own output budget, between
+    /// 256 bytes and 2 KiB.
+    pub fn work_frame_max_bytes(&self) -> usize {
+        (self.summary_max_tokens as usize * 2).clamp(256, 2_048)
+    }
+}
+
+/// Why [`Compactor::compact_mid_loop`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MidLoopTrigger {
+    /// Between two steps, once the estimate reaches the soft threshold (as [`Compactor::compact`]).
+    #[default]
+    Threshold,
+    /// The provider just rejected the request as too long (`ModelError::ContextOverflow`): the
+    /// estimate under-counts, so compact now, whatever it says, down to half of it.
+    Overflow,
 }
 
 /// Per-call inputs: who is calling, where raw transcripts go, and what else fills the window.
@@ -152,6 +181,8 @@ pub struct PassReport {
     pub transcript: String,
     /// Mechanical summaries inside the span that this pass re-summarized.
     pub mechanical_inputs: usize,
+    /// The work frame this pass derived and appended to its summary.
+    pub work_frame: ActiveWorkFrame,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +309,34 @@ impl<'a> Compactor<'a> {
         session: &mut Vec<Message>,
         ctx: &CompactionContext<'_>,
     ) -> Result<CompactionReport, CompactionError> {
+        self.run(session, ctx, false)
+    }
+
+    /// Compaction between two steps of one tool-using turn: call it after a step's tool results
+    /// are in `session` and before the next model call. The current user turn and the latest
+    /// step (the last tool call and its results) are never summarized, a tool call is never
+    /// parted from its result, and everything else follows [`Compactor::compact`]: raw
+    /// transcript first, the `beforeTrim` flush, an LLM or mechanical summary carrying the work
+    /// frame.
+    ///
+    /// With [`MidLoopTrigger::Overflow`] it runs even below the soft threshold, first cuts every
+    /// oversized tool output, the latest step's included (the originals are stored), and aims at
+    /// half the estimated size, because the provider has just shown the estimate is too low.
+    pub fn compact_mid_loop(
+        &self,
+        session: &mut Vec<Message>,
+        ctx: &CompactionContext<'_>,
+        trigger: MidLoopTrigger,
+    ) -> Result<CompactionReport, CompactionError> {
+        self.run(session, ctx, trigger == MidLoopTrigger::Overflow)
+    }
+
+    fn run(
+        &self,
+        session: &mut Vec<Message>,
+        ctx: &CompactionContext<'_>,
+        after_overflow: bool,
+    ) -> Result<CompactionReport, CompactionError> {
         let budget = &self.config.budget;
         let (soft, hard) = (budget.soft_threshold(), budget.hard_threshold());
         let mut report = CompactionReport {
@@ -285,10 +344,17 @@ impl<'a> Compactor<'a> {
             ..CompactionReport::default()
         };
         report.tokens_after = report.tokens_before;
-        if session.is_empty() || report.tokens_before < soft {
+        if session.is_empty() || (report.tokens_before < soft && !after_overflow) {
             return Ok(report);
         }
         report.triggered = true;
+        // Passes run while the total is at or above `stop`, each aiming at `target`.
+        let (stop, target) = if after_overflow {
+            let target = (soft / 2).min(report.tokens_before / 2);
+            (target + 1, target)
+        } else {
+            (soft, soft / 2)
+        };
         let latest_user = session
             .get(current_turn_index(session))
             .filter(|m| m.role == Role::User)
@@ -296,13 +362,13 @@ impl<'a> Compactor<'a> {
         let mut provider_ok = ctx.provider_available;
         let mut calls = 0u32;
 
-        if report.tokens_before >= hard {
+        if report.tokens_before >= hard || after_overflow {
             self.truncate_outputs(session, self.config.tool_output_cap_bytes, ctx, &mut report)?;
         }
 
         for _ in 0..self.config.max_passes {
             let total = Self::total_tokens(session, ctx);
-            if total < soft {
+            if total < stop {
                 break;
             }
             let fit = if provider_ok {
@@ -310,7 +376,7 @@ impl<'a> Compactor<'a> {
             } else {
                 usize::MAX
             };
-            let Some(span) = self.select_span(session, total, fit) else {
+            let Some(span) = self.select_span(session, total, fit, target) else {
                 break;
             };
             let pass = self.trim_pass(session, span, ctx, &mut provider_ok, &mut calls)?;
@@ -318,7 +384,8 @@ impl<'a> Compactor<'a> {
             report.passes.push(pass);
         }
 
-        if Self::total_tokens(session, ctx) >= hard {
+        let still = Self::total_tokens(session, ctx);
+        if still >= hard || (after_overflow && still >= stop) {
             let cap = (self.config.tool_output_cap_bytes / 4).max(256);
             self.truncate_outputs(session, cap, ctx, &mut report)?;
         }
@@ -329,10 +396,16 @@ impl<'a> Compactor<'a> {
         Ok(report)
     }
 
-    /// Oldest tool-coherent span that brings the window under the target, or the largest span
+    /// Oldest tool-coherent span that brings the window under `target`, or the largest span
     /// whose summary request still fits the model. Protected: the latest LLM summary, the
     /// current user turn and (in-turn) the last messages.
-    fn select_span(&self, session: &[Message], total: usize, fit_limit: usize) -> Option<Span> {
+    fn select_span(
+        &self,
+        session: &[Message],
+        total: usize,
+        fit_limit: usize,
+        target: usize,
+    ) -> Option<Span> {
         let n = session.len();
         let current = current_turn_index(session);
         let latest_summary = session.iter().rposition(|m| summary_kind(m).is_some());
@@ -361,7 +434,6 @@ impl<'a> Compactor<'a> {
             .map_or(start + 1, |i| start + i + 1);
 
         let blocked = blocked_cuts(session);
-        let target = self.config.budget.soft_threshold() / 2;
         let summary_estimate = self.config.summary_max_tokens as usize;
         let (mut cumulative, mut rendered, mut first_valid, mut largest_valid) =
             (0usize, 0usize, None, None);
@@ -419,10 +491,19 @@ impl<'a> Compactor<'a> {
             "compaction",
             &session[span.start..span.end],
         )?;
-        let flush =
-            self.before_trim_flush(&session[span.start..span.end], ctx, provider_ok, calls)?;
+        // The frame as of the end of the span: earlier frames carried forward, then the span.
+        let work_frame = active_work_frame(&session[..span.end]);
+        let frame_text = work_frame.render(self.config.work_frame_max_bytes());
+        let flush = self.before_trim_flush(
+            &session[span.start..span.end],
+            &frame_text,
+            ctx,
+            provider_ok,
+            calls,
+        )?;
         let summary = self.summarize(
             &session[span.start..span.end],
+            &frame_text,
             &pointer,
             ctx,
             provider_ok,
@@ -438,6 +519,7 @@ impl<'a> Compactor<'a> {
             drop(session.splice(span.start..=span.start, removed));
             return Ok(None);
         }
+        keep_only_latest_work_frame(session);
         Ok(Some(PassReport {
             start: span.start,
             end: span.end,
@@ -447,6 +529,7 @@ impl<'a> Compactor<'a> {
             flush,
             transcript: pointer,
             mechanical_inputs,
+            work_frame,
         }))
     }
 
@@ -455,6 +538,7 @@ impl<'a> Compactor<'a> {
     fn before_trim_flush(
         &self,
         span: &[Message],
+        frame_text: &str,
         ctx: &CompactionContext<'_>,
         provider_ok: &mut bool,
         calls: &mut u32,
@@ -470,22 +554,31 @@ impl<'a> Compactor<'a> {
             .into_iter()
             .filter(|d| BEFORE_TRIM_TOOLS.contains(&d.name.as_str()))
             .collect();
-        let rendered = render_span(span);
+        let rendered = request_span(span);
+        let tool_tokens = serde_json::to_string(&allowed).map_or(0, |s| s.len().div_ceil(4));
+        let needed = |text: &str| {
+            estimate_tokens(&[Message::user_text(text)])
+                + tool_tokens
+                + self.config.flush_max_tokens as usize
+                + REQUEST_OVERHEAD_TOKENS
+        };
+        if needed(&rendered) > self.config.budget.context_window {
+            return Ok(FlushReport::skipped(FlushOutcome::SkippedInputTooLarge));
+        }
+        // The frame rides along only when it still fits; the span alone decides whether to run.
+        let text = with_frame(&rendered, FLUSH_FRAME_LEAD, frame_text);
+        let text = if needed(&text) > self.config.budget.context_window {
+            rendered
+        } else {
+            text
+        };
         let mut request = ModelRequest::new(
             &self.config.lane,
             &self.config.model,
-            vec![Message::user_text(rendered)],
+            vec![Message::user_text(text)],
         );
         request.system = vec![SystemBlock::plain(FLUSH_SYSTEM)];
         request.max_tokens = self.config.flush_max_tokens;
-        let tool_tokens = serde_json::to_string(&allowed).map_or(0, |s| s.len().div_ceil(4));
-        let needed = estimate_tokens(&request.messages)
-            + tool_tokens
-            + self.config.flush_max_tokens as usize
-            + REQUEST_OVERHEAD_TOKENS;
-        if needed > self.config.budget.context_window {
-            return Ok(FlushReport::skipped(FlushOutcome::SkippedInputTooLarge));
-        }
         request.tools = allowed;
 
         let response = match self.call(&request, ctx, calls) {
@@ -548,6 +641,7 @@ impl<'a> Compactor<'a> {
     fn summarize(
         &self,
         span: &[Message],
+        frame_text: &str,
         pointer: &str,
         ctx: &CompactionContext<'_>,
         provider_ok: &mut bool,
@@ -557,7 +651,7 @@ impl<'a> Compactor<'a> {
         let fallback = |reason: FallbackReason| Summary {
             kind: CompactionKind::Mechanical,
             model: None,
-            text: mechanical_summary_text(&facts, pointer),
+            text: append_frame(mechanical_summary_text(&facts, pointer), frame_text),
             fallback: Some(reason),
         };
         if !*provider_ok {
@@ -565,21 +659,32 @@ impl<'a> Compactor<'a> {
                 "provider unavailable".into(),
             )));
         }
-        let rendered = render_span(span);
+        let rendered = request_span(span);
+        let fit = self.config.fit_limit_tokens();
+        if estimate_tokens(&[Message::user_text(rendered.as_str())]) > fit {
+            return Ok(fallback(FallbackReason::InputExceedsModelLimit));
+        }
+        // The frame rides along only when it still fits; it is appended to the summary anyway.
+        let text = with_frame(&rendered, SUMMARY_FRAME_LEAD, frame_text);
+        let text = if estimate_tokens(&[Message::user_text(text.as_str())]) > fit {
+            rendered
+        } else {
+            text
+        };
         let mut request = ModelRequest::new(
             &self.config.lane,
             &self.config.model,
-            vec![Message::user_text(rendered)],
+            vec![Message::user_text(text)],
         );
         request.system = vec![SystemBlock::plain(SUMMARY_SYSTEM)];
         request.max_tokens = self.config.summary_max_tokens;
-        if estimate_tokens(&request.messages) > self.config.fit_limit_tokens() {
-            return Ok(fallback(FallbackReason::InputExceedsModelLimit));
-        }
         match self.call(&request, ctx, calls) {
             Ok(response) => {
+                // A model that copies the frame back does not get to restate it: the harness
+                // appends the one it derived.
+                let answer = response.text();
                 let body = cap_body(
-                    &response.text(),
+                    &strip_work_frames(&answer),
                     self.config.summary_max_tokens as usize * 4,
                 );
                 if body.trim().is_empty() {
@@ -588,7 +693,7 @@ impl<'a> Compactor<'a> {
                 Ok(Summary {
                     kind: CompactionKind::Llm,
                     model: Some(self.config.model.clone()),
-                    text: llm_summary_text(body.trim(), &facts, pointer),
+                    text: append_frame(llm_summary_text(body.trim(), &facts, pointer), frame_text),
                     fallback: None,
                 })
             }
@@ -694,6 +799,58 @@ fn llm_summary_text(body: &str, facts: &SpanFacts, pointer: &str) -> String {
     }
     text.push_str(&format!("\nRaw transcript: {pointer}"));
     text
+}
+
+/// `summary` with the rendered frame appended on its own lines (unchanged when there is none).
+fn append_frame(mut summary: String, frame_text: &str) -> String {
+    if !frame_text.is_empty() {
+        summary.push('\n');
+        summary.push_str(frame_text);
+    }
+    summary
+}
+
+/// The span as a flush or summary request shows it, so the model sees one frame: the one sent
+/// beside the span. A summary inside the span loses its frame (the frame sent beside the span
+/// was derived from it and supersedes it), and a marker anything else quotes is made inert.
+/// Nothing anyone wrote is dropped.
+fn request_span(span: &[Message]) -> String {
+    let mut span = span.to_vec();
+    strip_summary_frames(&mut span);
+    defuse_work_frame_markers(&render_span(&span))
+}
+
+/// Removes the frame section from every summary in `messages`.
+fn strip_summary_frames(messages: &mut [Message]) {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let ContentBlock::CompactionSummary { text, .. } = block
+            && let std::borrow::Cow::Owned(stripped) = strip_work_frames(text)
+        {
+            *text = stripped;
+        }
+    }
+}
+
+/// A request body: the rendered span, then the frame under `lead` (just the span when there is
+/// no frame).
+fn with_frame(rendered: &str, lead: &str, frame_text: &str) -> String {
+    if frame_text.is_empty() {
+        rendered.to_string()
+    } else {
+        format!("{rendered}{lead}\n{frame_text}\n")
+    }
+}
+
+/// One canonical frame per session: the last frame section stays, every earlier one is removed
+/// from its summary (the newer frame was derived from it, so nothing is lost).
+fn keep_only_latest_work_frame(session: &mut [Message]) {
+    let latest = session.iter().rposition(|m| {
+        m.content.iter().any(|b| {
+            matches!(b, ContentBlock::CompactionSummary { text, .. } if text.contains(WORK_FRAME_START))
+        })
+    });
+    let Some(latest) = latest else { return };
+    strip_summary_frames(&mut session[..latest]);
 }
 
 /// Internal invariant: compaction never leaves `[]`. If it would, keep the latest user turn
