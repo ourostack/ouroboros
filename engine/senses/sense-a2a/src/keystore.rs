@@ -1,76 +1,373 @@
-//! OS Keychain / Agent Vault key custody abstraction closing `#1692` — ZERO plaintext A2A
-//! signing keys on disk — plus narrowed `DelegatedCommandScope` grants.
+//! Where A2A signing keys are kept, and what a key that relays the owner's commands may do.
+//!
+//! A 32-byte Ed25519 seed is only ever kept by an [`A2AKeyStore`]: the OS keychain
+//! ([`OsKeychainKeyStore`]), an unlocked agent vault ([`VaultKeyStore`]), process memory
+//! ([`MemoryKeyStore`]), or, only when the operator passes `--plaintext-key-dir` on a machine
+//! with no OS keychain, a file only this OS user can read ([`FileKeyStore`]).
+//!
+//! - [`choose_store`] applies that rule. It never falls back from a keychain that exists but
+//!   fails, because a fresh store would make a new key and change the identity's DID.
+//! - [`open_identity`] loads the identity's key, or makes one only when its store has none and
+//!   no old key still sits in a plaintext file. It says where the key is ([`KeyCustody`]).
+//! - [`move_key_file`] moves a plaintext key file, such as v1's
+//!   `~/.ouro-cli/a2a/client-identity.json`, into the store once, checks the store kept it,
+//!   and leaves the file holding no key, only a note of where the key went.
+//!
+//! What this does not do (`#1692`): a macOS Keychain item written through `/usr/bin/security`
+//! trusts that tool, so any process running as the same OS user can read it back without a
+//! prompt. Keeping a same-user shell away from the key needs a signer under another OS user or
+//! a signed helper. [`KeyCustody::readable_by`] says so rather than claim otherwise.
 
+mod file;
+mod grant;
+mod os;
+
+pub use file::{FileKeyStore, KeyMove, move_key_file, v1_client_identity_file};
+pub use grant::{DelegatedCommandScope, NEVER_DELEGABLE_VERBS};
+pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
+
+use crate::crypto::A2AIdentity;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+
+/// The identity `sense-a2a send` and `sense-a2a identity` use when given no name: this
+/// machine's client identity, the one v1's CLI kept in `~/.ouro-cli/a2a/client-identity.json`.
+pub const DEFAULT_IDENTITY_ID: &str = "default";
+
+/// The keychain service A2A seeds are kept under unless `--keychain-service` names another.
+pub const DEFAULT_KEYCHAIN_SERVICE: &str = "bot.ouro.a2a";
+
+/// What to do where there is no OS keychain sense-a2a can use. Plaintext key files rely on Unix
+/// file modes, so they are offered only where those exist.
+const NO_KEYCHAIN_NEXT_STEP: &str = if cfg!(unix) {
+    "Install and start one (on Linux, a Secret Service such as gnome-keyring, and secret-tool from libsecret-tools), or, where there is none, pass --plaintext-key-dir <dir> to keep keys in files only this OS user can read"
+} else {
+    "sense-a2a cannot keep A2A keys on this platform yet"
+};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Every failure to find, keep or move a key. No variant ever carries key material: the
+/// messages name stores, paths, exit codes and DIDs (which are public keys), never a seed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeyStoreError {
     #[error(
-        "plaintext A2A signing key files are forbidden (#1692): store keys in the agent vault or OS keychain, never `{0}`"
+        "sense-a2a does not take a signing key from a file you name (`{0}`, #1692). To move a key file into this machine's key store, run: sense-a2a identity --move-key-file <path>"
     )]
     PlaintextKeyFileForbidden(String),
     #[error("invalid A2A identity seed: {0}")]
     InvalidSeed(String),
     #[error("key storage backend error: {0}")]
     Backend(String),
+    #[error("no OS keychain here: {reason}. {}", NO_KEYCHAIN_NEXT_STEP)]
+    Unavailable { reason: String },
+    #[error("a key for `{identity_id}` is already stored, so it was left as it is")]
+    AlreadyStored { identity_id: String },
+    #[error("{path} {problem}")]
+    KeyFile { path: String, problem: String },
+    #[error(
+        "{path} holds a different key ({file_did}) from the one {store} already keeps for `{identity_id}` ({stored_did}). Nothing was moved. Keep the key your peers know: to keep the stored one, delete the file; to keep the file's, delete the stored key and move the file again"
+    )]
+    KeyConflict {
+        path: String,
+        identity_id: String,
+        store: String,
+        file_did: String,
+        stored_did: String,
+    },
+    #[error(
+        "the key for `{identity_id}` ({did}) is still in a plaintext file, {path}, and {store} has none, so no new key was made (it would change this identity's DID). Move the file's key in first, with the same key-store flags as this command: sense-a2a identity --identity-id {identity_id} --move-key-file {path}"
+    )]
+    UnmovedKeyFile {
+        path: String,
+        identity_id: String,
+        store: String,
+        did: String,
+    },
+    #[error(
+        "this machine has a working OS keychain ({store}), so its keys are kept there and --plaintext-key-dir is refused: drop the flag.{hint}"
+    )]
+    KeychainPresent { store: String, hint: String },
 }
 
-/// Refuses any configuration path that attempts to persist or read a plaintext A2A signing key
-/// file on disk (closing `#1692`).
+impl KeyStoreError {
+    fn key_file(path: &Path, problem: impl Into<String>) -> Self {
+        Self::KeyFile {
+            path: path.display().to_string(),
+            problem: problem.into(),
+        }
+    }
+}
+
+/// Refuses a flag that names a signing key file to read the key from (`#1692`): keys come
+/// from a key store, and a key file is only ever moved into one with
+/// `sense-a2a identity --move-key-file`.
 pub fn reject_plaintext_key_path(path: &Path) -> Result<(), KeyStoreError> {
     Err(KeyStoreError::PlaintextKeyFileForbidden(
         path.to_string_lossy().into_owned(),
     ))
 }
 
-/// Abstract custody for 32-byte Ed25519 A2A seeds. Implementations MUST hold secrets in an OS
-/// keychain, an unlocked agent vault in memory, or zeroized process memory — never plaintext files.
+/// Where a store keeps one identity's key and who can read it back. Safe to print and log:
+/// it never holds the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyCustody {
+    /// `macos-keychain`, `secret-service`, `plaintext-file`, `agent-vault` or `memory`.
+    pub store: &'static str,
+    /// Where in that store: a keychain service and account, a vault field, or a file path.
+    pub location: String,
+    /// True only for the `--plaintext-key-dir` fallback.
+    pub plaintext: bool,
+    /// Who can read the key back, plainly.
+    pub readable_by: &'static str,
+    /// Why the key is in a plaintext file; set only when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl KeyCustody {
+    /// `macos-keychain (service bot.ouro.a2a, account default)`.
+    pub fn describe(&self) -> String {
+        format!("{} ({})", self.store, self.location)
+    }
+}
+
+/// Custody for 32-byte Ed25519 A2A seeds.
 pub trait A2AKeyStore: Send + Sync {
+    /// The stored seed, or `None` only when the store affirmatively holds none for
+    /// `identity_id`. A failure to look is an error, never `None`: a caller that took a
+    /// failure for "none" would make a new key and change the identity's DID.
     fn load_seed(&self, identity_id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError>;
+    /// Keeps a seed for an identity that has none. Never replaces a seed: when one is already
+    /// stored it returns [`KeyStoreError::AlreadyStored`] and leaves it as it is.
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError>;
+    /// Removes the identity's seed; removing one that is not there is not an error.
     fn delete_seed(&self, identity_id: &str) -> Result<(), KeyStoreError>;
     fn backend_name(&self) -> &'static str;
+    /// Where this store keeps `identity_id`'s key and who can read it back.
+    fn custody(&self, identity_id: &str) -> KeyCustody;
+    /// The file holding `identity_id`'s key, for a store that keeps keys in files.
+    fn key_file(&self, _identity_id: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
-fn decode_seed_b64(encoded: &str) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
-    let raw = URL_SAFE_NO_PAD
-        .decode(encoded.trim())
-        .map_err(|_| KeyStoreError::InvalidSeed("not valid base64url".into()))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| KeyStoreError::InvalidSeed("expected exactly 32-byte Ed25519 seed".into()))?;
-    Ok(Zeroizing::new(arr))
+pub(crate) fn decode_seed_b64(encoded: &str) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+    let raw = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(encoded.trim())
+            .map_err(|_| KeyStoreError::InvalidSeed("not valid base64url".into()))?,
+    );
+    if raw.len() != 32 {
+        return Err(KeyStoreError::InvalidSeed(
+            "expected exactly 32-byte Ed25519 seed".into(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&raw);
+    Ok(seed)
 }
 
-/// Loads an existing seed from `store` or mints and persists a fresh 32-byte Ed25519 seed.
-/// A malformed stored seed FAILS FAST (never silently re-mints, which would alter the DID).
+pub(crate) fn encode_seed_b64(seed: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(seed))
+}
+
+/// The `did:key` a seed makes. A DID is a public key, so it is safe to print.
+pub(crate) fn did_of(seed: &[u8; 32]) -> String {
+    A2AIdentity::from_seed(Zeroizing::new(*seed)).did
+}
+
+pub(crate) fn same_seed(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    bool::from(a[..].ct_eq(&b[..]))
+}
+
+/// Loads an existing seed from `store` or mints, keeps and returns a fresh one. A malformed
+/// stored seed, or any failure to look, fails fast: it never re-mints, which would change the
+/// DID.
 pub fn load_or_mint_seed(
     store: &dyn A2AKeyStore,
     identity_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
-    if let Some(existing) = store.load_seed(identity_id)? {
-        return Ok(existing);
+    match store.load_seed(identity_id)? {
+        Some(existing) => Ok(existing),
+        None => mint_and_keep(store, identity_id).map(|(seed, _)| seed),
     }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed)
-        .map_err(|e| KeyStoreError::Backend(format!("os rng failed: {e}")))?;
-    store.store_seed(identity_id, &seed)?;
-    Ok(seed)
 }
 
-// ---- 1. In-memory zeroized store (tests & ephemeral sessions) ---------------------------
+/// Mints a seed, has `store` keep it, and returns what the store then holds, with whether it
+/// is the one minted here. The store is the source of truth: a seed it did not keep is never
+/// used, and when another process stored one first, that one is used.
+fn mint_and_keep(
+    store: &dyn A2AKeyStore,
+    identity_id: &str,
+) -> Result<(Zeroizing<[u8; 32]>, bool), KeyStoreError> {
+    let mut fresh = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *fresh)
+        .map_err(|e| KeyStoreError::Backend(format!("os rng failed: {e}")))?;
+    let stored_here = match store.store_seed(identity_id, &fresh) {
+        Ok(()) => true,
+        Err(KeyStoreError::AlreadyStored { .. }) => false,
+        Err(e) => return Err(e),
+    };
+    let kept = store
+        .load_seed(identity_id)?
+        .ok_or_else(|| lost_write(store, identity_id))?;
+    let created = stored_here && same_seed(&kept, &fresh);
+    Ok((kept, created))
+}
+
+fn lost_write(store: &dyn A2AKeyStore, identity_id: &str) -> KeyStoreError {
+    KeyStoreError::Backend(format!(
+        "{} did not keep the new key for `{identity_id}`, so it was not used",
+        store.backend_name()
+    ))
+}
+
+/// Picks the store for `identity_id`: the OS keychain, or the plaintext key directory the
+/// operator named, which is allowed only where this machine has no OS keychain.
+///
+/// - With no `plaintext_key_dir`, the keychain. Its errors surface when it is used.
+/// - With one, the keychain is asked first. If it answers, the flag is refused
+///   ([`KeyStoreError::KeychainPresent`]), naming the key the directory holds, if any, and how
+///   to move it. If it reports that there is no keychain, the directory is used and its
+///   [`KeyCustody`] says the key is plaintext and why. Any other keychain failure is returned:
+///   a keychain that exists but fails is never swapped for a file, which would make a new key.
+pub fn choose_store(
+    keychain: OsKeychainKeyStore,
+    plaintext_key_dir: Option<&Path>,
+    identity_id: &str,
+) -> Result<Box<dyn A2AKeyStore>, KeyStoreError> {
+    let Some(dir) = plaintext_key_dir else {
+        return Ok(Box::new(keychain));
+    };
+    match keychain.load_seed(identity_id) {
+        Ok(_) => {
+            let hint = match file::key_path(dir, identity_id) {
+                Ok(path) if std::fs::symlink_metadata(&path).is_ok() => format!(
+                    " The directory has a key file for `{identity_id}`: move it into the keychain first with: sense-a2a identity --identity-id {identity_id} --move-key-file {}",
+                    path.display()
+                ),
+                _ => String::new(),
+            };
+            Err(KeyStoreError::KeychainPresent {
+                store: keychain.backend_name().into(),
+                hint,
+            })
+        }
+        Err(KeyStoreError::Unavailable { reason }) => Ok(Box::new(FileKeyStore::new(
+            dir,
+            format!(
+                "this machine has no OS keychain ({reason}) and the operator passed --plaintext-key-dir"
+            ),
+        ))),
+        Err(other) => Err(other),
+    }
+}
+
+/// An identity loaded from (or newly kept in) its store, with where its key is.
+#[derive(Debug)]
+pub struct OpenedIdentity {
+    pub identity: A2AIdentity,
+    pub custody: KeyCustody,
+    /// True when no key existed and this call made and stored one.
+    pub created: bool,
+    /// Things the operator should know, such as an old plaintext copy of the key still on disk.
+    pub notices: Vec<String>,
+}
+
+/// Loads `identity_id`'s key from `store`, or makes one when the store has none.
+///
+/// `legacy_key_file` names a plaintext key file that may still hold this identity's key (v1's
+/// CLI identity file, for the default identity). While it holds a key the store lacks, no key
+/// is made: that would split the identity in two. The error says how to move the file's key.
+/// Nor is one made when the file says its key was moved to this very store, which now has
+/// none: the store may be locked or out of this session's sight. When the store already has a
+/// key, a plaintext copy left behind becomes a notice.
+pub fn open_identity(
+    store: &dyn A2AKeyStore,
+    identity_id: &str,
+    legacy_key_file: Option<&Path>,
+) -> Result<OpenedIdentity, KeyStoreError> {
+    let custody = store.custody(identity_id);
+    let legacy = legacy_key_file.map(|path| (path, file::read_key_file(path)));
+    let mut notices = Vec::new();
+    let (seed, created) = match store.load_seed(identity_id)? {
+        Some(seed) => {
+            if let Some((path, found)) = legacy
+                && let Some(notice) = leftover_notice(identity_id, &seed, path, found)
+            {
+                notices.push(notice);
+            }
+            (seed, false)
+        }
+        None => {
+            match legacy {
+                Some((path, Ok(Some(file::KeyFileContent::Key { did, .. })))) => {
+                    return Err(KeyStoreError::UnmovedKeyFile {
+                        path: path.display().to_string(),
+                        identity_id: identity_id.into(),
+                        store: custody.describe(),
+                        did,
+                    });
+                }
+                Some((path, Ok(Some(file::KeyFileContent::Moved { moved_to }))))
+                    if moved_to == custody.describe() =>
+                {
+                    return Err(KeyStoreError::key_file(
+                        path,
+                        format!(
+                            "says this identity's key was moved to {moved_to}, which has no key for it now, so no new key was made (it would change this identity's DID). If that store is locked or out of this session's sight (as over SSH), unlock it or run where it is; if the key is gone for good, delete this file to start a new identity"
+                        ),
+                    ));
+                }
+                // A key file that cannot be read may still hold this identity's key.
+                Some((_, Err(problem))) => return Err(problem),
+                _ => {}
+            }
+            mint_and_keep(store, identity_id)?
+        }
+    };
+    Ok(OpenedIdentity {
+        identity: A2AIdentity::from_seed(seed),
+        custody,
+        created,
+        notices,
+    })
+}
+
+/// What to tell the operator about an old key file left beside a stored key, if anything.
+fn leftover_notice(
+    identity_id: &str,
+    seed: &[u8; 32],
+    path: &Path,
+    found: Result<Option<file::KeyFileContent>, KeyStoreError>,
+) -> Option<String> {
+    let path = path.display();
+    match found {
+        Ok(Some(file::KeyFileContent::Key { seed: old, did })) if same_seed(&old, seed) => {
+            Some(format!(
+                "a plaintext copy of this key ({did}) is still in {path}; empty it with: sense-a2a identity --identity-id {identity_id} --move-key-file {path}"
+            ))
+        }
+        Ok(Some(file::KeyFileContent::Key { did, .. })) => Some(format!(
+            "{path} still holds an older, different key ({did}) in plaintext; this identity is {}. Delete the file once nothing uses that key",
+            did_of(seed)
+        )),
+        Ok(_) => None,
+        Err(problem) => Some(format!("could not check an old key file: {problem}")),
+    }
+}
+
+// ---- In-memory zeroized store (tests & ephemeral sessions) ------------------------------
 
 #[derive(Default)]
 pub struct MemoryKeyStore {
@@ -89,7 +386,13 @@ impl A2AKeyStore for MemoryKeyStore {
     }
 
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
-        lock(&self.seeds).insert(identity_id.into(), Zeroizing::new(*seed));
+        let mut seeds = lock(&self.seeds);
+        if seeds.contains_key(identity_id) {
+            return Err(KeyStoreError::AlreadyStored {
+                identity_id: identity_id.into(),
+            });
+        }
+        seeds.insert(identity_id.into(), Zeroizing::new(*seed));
         Ok(())
     }
 
@@ -99,11 +402,21 @@ impl A2AKeyStore for MemoryKeyStore {
     }
 
     fn backend_name(&self) -> &'static str {
-        "memory-zeroized"
+        "memory"
+    }
+
+    fn custody(&self, identity_id: &str) -> KeyCustody {
+        KeyCustody {
+            store: self.backend_name(),
+            location: format!("this process, identity {identity_id}"),
+            plaintext: false,
+            readable_by: "this process only; the key is gone when it exits",
+            why: None,
+        }
     }
 }
 
-// ---- 2. Agent Vault key store (Bitwarden/Vaultwarden in-memory cache) -------------------
+// ---- Agent Vault key store (Bitwarden/Vaultwarden in-memory cache) ----------------------
 
 pub trait VaultBackend: Send + Sync {
     fn get_secret(&self, item_path: &str, field: &str) -> Result<Option<String>, String>;
@@ -112,7 +425,7 @@ pub trait VaultBackend: Send + Sync {
 }
 
 /// Stores agent A2A seeds in the owning agent's Bitwarden/Vaultwarden vault under
-/// `runtime/machines/<machine_id>/config` (`a2a.identity.ed25519Seed`).
+/// `runtime/machines/<machine_id>/config` (`a2a.identity.<identity_id>.ed25519Seed`).
 pub struct VaultKeyStore {
     machine_id: String,
     vault: std::sync::Arc<dyn VaultBackend>,
@@ -144,11 +457,17 @@ impl A2AKeyStore for VaultKeyStore {
         else {
             return Ok(None);
         };
+        let encoded = Zeroizing::new(encoded);
         Ok(Some(decode_seed_b64(&encoded)?))
     }
 
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
-        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(seed));
+        if self.load_seed(identity_id)?.is_some() {
+            return Err(KeyStoreError::AlreadyStored {
+                identity_id: identity_id.into(),
+            });
+        }
+        let encoded = encode_seed_b64(seed);
         self.vault
             .set_secret(&self.item_path(), &Self::field_name(identity_id), &encoded)
             .map_err(KeyStoreError::Backend)
@@ -163,240 +482,18 @@ impl A2AKeyStore for VaultKeyStore {
     fn backend_name(&self) -> &'static str {
         "agent-vault"
     }
-}
 
-// ---- 3. OS-native Keychain / Secret Service / Windows DPAPI store -----------------------
-
-/// Stores CLI or host A2A seeds in the operating system's native secret store:
-/// - macOS: Keychain (`security`)
-/// - Linux: Secret Service (`secret-tool`)
-/// - Windows: Credential Manager / DPAPI (`powershell` ProtectedData)
-pub struct OsKeychainKeyStore {
-    service: String,
-}
-
-impl OsKeychainKeyStore {
-    pub fn new(service: &str) -> Self {
-        Self {
-            service: service.into(),
+    fn custody(&self, identity_id: &str) -> KeyCustody {
+        KeyCustody {
+            store: self.backend_name(),
+            location: format!(
+                "vault item {}, field {}",
+                self.item_path(),
+                Self::field_name(identity_id)
+            ),
+            plaintext: false,
+            readable_by: "whoever can unlock this agent's vault",
+            why: None,
         }
-    }
-}
-
-impl A2AKeyStore for OsKeychainKeyStore {
-    fn load_seed(&self, identity_id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            let out = Command::new("security")
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    identity_id,
-                    "-w",
-                ])
-                .output()
-                .map_err(|e| KeyStoreError::Backend(format!("macos keychain error: {e}")))?;
-            if !out.status.success() {
-                return Ok(None);
-            }
-            let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).to_string());
-            Ok(Some(decode_seed_b64(&text)?))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let out = Command::new("secret-tool")
-                .args(["lookup", "service", &self.service, "account", identity_id])
-                .output()
-                .map_err(|e| KeyStoreError::Backend(format!("linux secret-tool error: {e}")))?;
-            if !out.status.success() || out.stdout.is_empty() {
-                return Ok(None);
-            }
-            let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).to_string());
-            Ok(Some(decode_seed_b64(&text)?))
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (&self.service, identity_id);
-            Err(KeyStoreError::Backend(
-                "windows credential manager lookup requires configured vault backend".into(),
-            ))
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = (&self.service, identity_id);
-            Err(KeyStoreError::Backend(
-                "unsupported OS keychain target".into(),
-            ))
-        }
-    }
-
-    fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
-        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(seed));
-        #[cfg(target_os = "macos")]
-        {
-            use std::io::Write;
-            use std::process::Stdio;
-            fn quote_security_arg(s: &str) -> Result<String, KeyStoreError> {
-                if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
-                    return Err(KeyStoreError::Backend(
-                        "macos keychain value must not contain control newlines".into(),
-                    ));
-                }
-                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-                Ok(format!("\"{escaped}\""))
-            }
-            let cmd = Zeroizing::new(format!(
-                "add-generic-password -U -s {} -a {} -w {}\n",
-                quote_security_arg(&self.service)?,
-                quote_security_arg(identity_id)?,
-                quote_security_arg(&encoded)?
-            ));
-            let mut child = Command::new("security")
-                .arg("-i")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| KeyStoreError::Backend(format!("macos keychain write: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(cmd.as_bytes())
-                    .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
-            }
-            let status = child
-                .wait()
-                .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(KeyStoreError::Backend(
-                    "macos keychain refused write".into(),
-                ))
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::Write;
-            use std::process::Stdio;
-            let mut child = Command::new("secret-tool")
-                .args([
-                    "store",
-                    "--label",
-                    "Ouroboros A2A Identity",
-                    "service",
-                    &self.service,
-                    "account",
-                    identity_id,
-                ])
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| KeyStoreError::Backend(format!("linux secret-tool write: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(encoded.as_bytes())
-                    .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
-            }
-            let status = child
-                .wait()
-                .map_err(|e| KeyStoreError::Backend(e.to_string()))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(KeyStoreError::Backend("secret-tool refused write".into()))
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (&self.service, identity_id, encoded);
-            Err(KeyStoreError::Backend(
-                "OS keychain write requires configured vault backend on this platform".into(),
-            ))
-        }
-    }
-
-    fn delete_seed(&self, identity_id: &str) -> Result<(), KeyStoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("security")
-                .args([
-                    "delete-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    identity_id,
-                ])
-                .status();
-            Ok(())
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("secret-tool")
-                .args(["clear", "service", &self.service, "account", identity_id])
-                .status();
-            Ok(())
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (&self.service, identity_id);
-            Ok(())
-        }
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "os-keychain"
-    }
-}
-
-// ---- Narrowed delegated-command scope (closing #1692 ask #2) ----------------------------
-
-/// Replaces unbounded `principal_commands` with an explicitly scoped, expiring delegation grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DelegatedCommandScope {
-    pub grantee_did: String,
-    pub allowed_actions: Vec<String>,
-    pub denied_actions: Vec<String>,
-    pub expires_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-impl DelegatedCommandScope {
-    /// Evaluates whether `grantee_did` may invoke `action` at `now_ms` (and optional `session_id`).
-    /// Wildcards (`*`) are rejected fail-closed so unbounded `principal_commands` cannot recur.
-    pub fn permits(
-        &self,
-        grantee_did: &str,
-        action: &str,
-        session_id: Option<&str>,
-        now_ms: u64,
-    ) -> Result<(), &'static str> {
-        if self.grantee_did != grantee_did {
-            return Err("grantee_did_mismatch");
-        }
-        if self.expires_at_ms <= now_ms {
-            return Err("delegation_grant_expired");
-        }
-        if let Some(bound_session) = self.session_id.as_deref()
-            && session_id != Some(bound_session)
-        {
-            return Err("delegation_session_mismatch");
-        }
-        let act = action.trim();
-        if act.is_empty() || act == "*" {
-            return Err("wildcard_delegation_forbidden");
-        }
-        if self.allowed_actions.iter().any(|a| a.trim() == "*") {
-            return Err("wildcard_delegation_forbidden");
-        }
-        if self.denied_actions.iter().any(|d| d == act) {
-            return Err("action_explicitly_denied");
-        }
-        if !self.allowed_actions.iter().any(|a| a == act) {
-            return Err("action_not_in_delegated_scope");
-        }
-        Ok(())
     }
 }
