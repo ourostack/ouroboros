@@ -75,6 +75,7 @@ interface StatusWorkerRow {
   startedAt: string | null
   errorReason: string | null
   fixHint: string | null
+  idleUnloaded?: boolean
 }
 
 interface StatusSyncRow {
@@ -278,6 +279,7 @@ export function parseStatusPayload(data: unknown): StatusPayload | null {
       startedAt: stringField(row.startedAt) ?? null,
       errorReason: stringField(row.errorReason) ?? null,
       fixHint: stringField(row.fixHint) ?? null,
+      ...(booleanField(row.idleUnloaded) === true ? { idleUnloaded: true } : {}),
     } satisfies StatusWorkerRow
   })
 
@@ -579,7 +581,8 @@ export function formatDaemonStatusOutput(response: DaemonResponse, fallback: str
         if (row.lastExitCode !== null) exitStr = `exit=${row.lastExitCode}`
         if (row.lastSignal !== null) exitStr = row.lastExitCode !== null ? `exit=${row.lastExitCode} sig=${row.lastSignal}` : `sig=${row.lastSignal}`
         /* v8 ignore stop */
-        const details = [pidStr, restartStr, exitStr].filter(Boolean).join("  ")
+        const idleStr = row.idleUnloaded ? "idle-unloaded" : ""
+        const details = [pidStr, restartStr, exitStr, idleStr].filter(Boolean).join("  ")
         lines.push(`    ${name} ${dot} ${row.status.padEnd(10)}  ${dim(details)}`)
         if (row.errorReason) {
           lines.push(`      ${dim(`error: ${row.errorReason}`)}`)

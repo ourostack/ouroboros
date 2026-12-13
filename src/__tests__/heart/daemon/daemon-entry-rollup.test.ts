@@ -327,4 +327,32 @@ describe("daemon-entry rollup vocabulary", () => {
     // unchanged — preserving backwards-compatible inspection per the doing doc.
     expect(capturedHealthStates[0]?.degraded.some((d) => d.component === "habits:alpha")).toBe(true)
   })
+
+  it("returns 'healthy' when a managed agent is gracefully idle-unloaded", async () => {
+    vi.resetModules()
+    listEnabledBundleAgentsMock.mockReturnValue(["alpha"])
+    setupDaemonMocks([
+      {
+        name: "alpha",
+        channel: "private-runtime",
+        status: "stopped",
+        pid: null,
+        restartCount: 0,
+        lastCrashAt: null,
+        errorReason: null,
+        fixHint: null,
+        idleUnloaded: true,
+      } as any,
+    ])
+    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
+
+    await import("../../../heart/daemon/daemon-entry")
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    registeredHealthSinks[0]!({ event: "daemon.agent_idle_unloaded" })
+    expect(capturedHealthStates).toHaveLength(1)
+    expect(capturedHealthStates[0]?.status).toBe("healthy")
+    expect(capturedHealthStates[0]?.degraded).toEqual([])
+  })
 })

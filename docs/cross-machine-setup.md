@@ -227,11 +227,27 @@ For a small host, add any of these to `ouro service install`:
 | Flag | Effect |
 |------|--------|
 | `--min-mem-available-mb <mb>` | Before each start, wait (without counting a crash) until `MemAvailable` in `/proc/meminfo` reaches this floor. SysV only. |
-| `--max-old-space-size <mb>` | Passed to Node for the daemon. |
+| `--max-old-space-size <mb>` | Passed to Node for the daemon and propagated to every agent and sense worker the daemon spawns. |
+| `--worker-idle-minutes <min>` | Unload idle private-runtime agent workers after this many minutes without in-flight work or IPC activity, releasing their memory without recording a crash; the next message, habit, or wake starts the worker again on demand. Long-lived sense listeners stay running. |
 | `--oom-score-adj <n>` | `oom_score_adj` for the daemon and its workers, so under memory pressure the kernel kills them before the rest of the device (for example 900). |
 | `--alert-file <file>` | Where the circuit breaker writes its one line (default `~/.ouro-cli/service-alert.log`). With systemd, the unit's own start limit is the breaker, and `systemctl status` shows it. |
 
-For example, on a 1 GB appliance: `ouro service install --init sysv --min-mem-available-mb 250 --max-old-space-size 160 --oom-score-adj 900`. After installing, `ouro up` starts the daemon through the service. Add `--print` to see the file without installing it, or `--path <file>` to write it elsewhere (the SysV default is `/etc/init.d/S99ouro`, which BusyBox and Buildroot run at boot). `ouro service uninstall` removes it.
+For example, on a 1 GB appliance: `ouro service install --init sysv --min-mem-available-mb 250 --max-old-space-size 160 --worker-idle-minutes 10 --oom-score-adj 900`. After installing, `ouro up` starts the daemon through the service. Add `--print` to see the file without installing it, or `--path <file>` to write it elsewhere (the SysV default is `/etc/init.d/S99ouro`, which BusyBox and Buildroot run at boot). `ouro service uninstall` removes it.
+
+#### Memory budget on a 1 GB host
+
+Plan a 1 GB Linux appliance around the resident memory each Node process takes plus the headroom your kernel and hardware buffers (such as video-encoder CMA on an IP-KVM) require:
+
+| Component | Measured Linux arm64 footprint | Notes |
+|-----------|-------------------------------|-------|
+| Lean install (`--omit=dev --omit=optional`) | ~76 MiB disk (44 packages) | CI `edge-benchmark` (`linux-arm64`, Node 22, 1 GiB cap, `0.1.0-alpha.1400`). |
+| Idle daemon (`daemon-entry.js`, 1 agent) | ~67 MiB RSS (~44 MiB PSS) | Stays resident while idle; private-runtime worker is absent until a turn runs or after `--worker-idle-minutes` unloads it. |
+| Active private-runtime worker (`agent-entry.js`) | ~126 MiB RSS | Loaded on demand for turns, habits, and wakes; grows under heavy context unless capped with `--max-old-space-size` and unloaded between bursts with `--worker-idle-minutes`. |
+| Short-lived CLI (`ouro --version`) | ~82 MiB peak RSS | Transient; exits when the command finishes. |
+| Optional MCP servers and extra always-on senses | ~50 to 320+ MiB RSS per process | Each enabled sense or spawned MCP server adds a separate Node process. In CI `edge-benchmark`, a turn that also launched two MCP server processes peaked at ~570 MiB RSS (~411 MiB PSS) across 4 processes. Keep only the senses and MCP servers the appliance needs. |
+| OS, kernel, tmpfs, and hardware buffers (CMA) | Device-dependent (commonly 250 to 400+ MiB) | Set `--min-mem-available-mb` to the headroom your appliance needs so Ouro waits instead of starving kernel or video allocations. |
+
+Use `--max-old-space-size 160` to bound V8 heap growth in both the daemon and its workers, `--worker-idle-minutes 10` to return the private-runtime worker's memory between turns, `--min-mem-available-mb 250` (adjust upward if your device reserves larger CMA buffers) to hold starts under low memory, and `--oom-score-adj 900` so the kernel reclaims Ouro before appliance services. For hosts where the Node v1 footprint remains too tight, the Rust v2 preview (`ouro-v2`) measures 9.9 MB wired idle daemon RSS with 3 connected senses and 1 bundle (`cargo run --release --locked -p ouro-eval -- bench`).
 
 The SysV script keeps the daemon's stdout log (`~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log`) under about 5 MB: it checks before each start and every 5 minutes, and past 5 MB copies the log to `ouro-daemon-stdout.log.1` and empties it in place, so at most about 10 MB is kept. Re-run `ouro service install` to pick this up on an installed service.
 

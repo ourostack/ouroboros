@@ -36,6 +36,7 @@ describe("finalHandoffBlockers", () => {
         { agent: "slugger", worker: "inner", status: "crashed", errorReason: "exit 1", fixHint: "ouro up" },
         { agent: "slugger", worker: "plain", status: "crashed", errorReason: null, fixHint: null },
         { agent: "slugger", worker: "idle", status: "stopped", autoStart: false },
+        { agent: "slugger", worker: "unloaded", status: "stopped", autoStart: true, idleUnloaded: true },
         { agent: "slugger", worker: "chat", status: "running" },
       ] as unknown as StatusPayload["workers"],
       senses: [

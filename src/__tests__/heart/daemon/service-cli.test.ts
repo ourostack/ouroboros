@@ -3,7 +3,7 @@ import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
 import { runOuroCli } from "../../../heart/daemon/cli-exec"
 import type { OuroCliDeps } from "../../../heart/daemon/cli-types"
 
-const USAGE = "Usage: ouro service install --init <sysv|systemd> [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] | ouro service uninstall"
+const USAGE = "Usage: ouro service install --init <sysv|systemd> [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] [--worker-idle-minutes <min>] | ouro service uninstall"
 
 describe("ouro service", () => {
   it("parses install and uninstall", () => {
@@ -14,10 +14,10 @@ describe("ouro service", () => {
     expect(parseOuroCommand(["service", "uninstall"])).toEqual({ kind: "service.uninstall" })
     expect(parseOuroCommand([
       "service", "install", "--init", "sysv", "--min-mem-available-mb", "250", "--max-old-space-size", "160",
-      "--oom-score-adj", "900", "--alert-file", "/var/log/ouro-alert",
+      "--oom-score-adj", "900", "--alert-file", "/var/log/ouro-alert", "--worker-idle-minutes", "10",
     ])).toEqual({
       kind: "service.install", init: "sysv", print: false,
-      supervision: { minMemAvailableMb: 250, maxOldSpaceMb: 160, oomScoreAdj: 900, alertFile: "/var/log/ouro-alert" },
+      supervision: { minMemAvailableMb: 250, maxOldSpaceMb: 160, oomScoreAdj: 900, alertFile: "/var/log/ouro-alert", workerIdleMinutes: 10 },
     })
     expect(parseOuroCommand(["service", "install", "--init", "systemd", "--oom-score-adj", "-1000"])).toEqual({
       kind: "service.install", init: "systemd", print: false, supervision: { oomScoreAdj: -1000 },
@@ -45,6 +45,10 @@ describe("ouro service", () => {
       ["service", "install", "--init", "sysv", "--oom-score-adj", "900", "--oom-score-adj", "800"],
       ["service", "install", "--init", "sysv", "--alert-file", "--print"],
       ["service", "install", "--init", "sysv", "--alert-file", "/a", "--alert-file", "/b"],
+      ["service", "install", "--init", "sysv", "--worker-idle-minutes", "0"],
+      ["service", "install", "--init", "sysv", "--worker-idle-minutes", "10m"],
+      ["service", "install", "--init", "sysv", "--worker-idle-minutes"],
+      ["service", "install", "--init", "sysv", "--worker-idle-minutes", "10", "--worker-idle-minutes", "20"],
     ]) {
       expect(() => parseOuroCommand(args), args.join(" ")).toThrow(USAGE)
     }

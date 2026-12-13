@@ -137,7 +137,7 @@ function parseVoiceCommand(args: string[]): OuroCliCommand {
   return { kind: "voice.join", request }
 }
 
-const SERVICE_USAGE = "Usage: ouro service install --init <sysv|systemd> [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] | ouro service uninstall"
+const SERVICE_USAGE = "Usage: ouro service install --init <sysv|systemd> [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] [--worker-idle-minutes <min>] | ouro service uninstall"
 
 function parseServiceCommand(args: string[]): OuroCliCommand {
   const [sub, ...rest] = args
@@ -168,6 +168,9 @@ function parseServiceCommand(args: string[]): OuroCliCommand {
       index += 1
     } else if (token === "--alert-file" && value && !value.startsWith("--") && supervision.alertFile === undefined) {
       supervision.alertFile = value
+      index += 1
+    } else if (token === "--worker-idle-minutes" && megabytes !== undefined && supervision.workerIdleMinutes === undefined) {
+      supervision.workerIdleMinutes = megabytes
       index += 1
     } else if (token === "--init" && (value === "sysv" || value === "systemd") && init === undefined) {
       init = value
@@ -430,7 +433,7 @@ export function usage(): string {
     "  ouro self-update [--unattended]",
     "  ouro self-update enable [--full] [--min-mem-available-mb <mb>] [--reserve-mb <mb>] [--keep-versions <n>]",
     "  ouro self-update disable|status",
-    "  ouro service install --init sysv|systemd [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>]",
+    "  ouro service install --init sysv|systemd [--path <file>] [--print] [--min-mem-available-mb <mb>] [--max-old-space-size <mb>] [--oom-score-adj <-1000..1000>] [--alert-file <file>] [--worker-idle-minutes <min>]",
     "  ouro service uninstall",
     "  ouro git install [--force]",
     "  ouro git status",

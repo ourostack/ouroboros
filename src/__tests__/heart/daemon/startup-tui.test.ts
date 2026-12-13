@@ -87,6 +87,31 @@ describe("startup-tui", () => {
       expect(result.degraded).toEqual([])
     })
 
+    it("treats idle-unloaded stopped workers as passive in assessStability", () => {
+      const now = new Date("2026-04-09T12:00:10.000Z").getTime()
+      const payload = makePayload([
+        { agent: "alpha", status: "running", startedAt: "2026-04-09T12:00:00.000Z" },
+      ])
+      payload.workers.push({
+        agent: "sleeper",
+        worker: "private-runtime",
+        autoStart: true,
+        status: "stopped",
+        pid: null,
+        restartCount: 0,
+        lastExitCode: 0,
+        lastSignal: null,
+        startedAt: null,
+        errorReason: null,
+        fixHint: null,
+        idleUnloaded: true,
+      })
+      const result = assessStability(payload, now)
+      expect(result.resolved).toBe(true)
+      expect(result.stable).toEqual(["alpha"])
+      expect(result.degraded).toEqual([])
+    })
+
     it("returns not resolved when agent running < 5s", () => {
       const now = new Date("2026-04-09T12:00:03.000Z").getTime()
       const payload = makePayload([

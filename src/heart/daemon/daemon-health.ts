@@ -129,6 +129,7 @@ export const HEALTH_TRACKED_EVENTS: ReadonlySet<string> = new Set([
   "daemon.habit_cron_verification_failed",
   "daemon.habit_fire",
   "daemon.agent_exit",
+  "daemon.agent_idle_unloaded",
   "daemon.agent_started",
   "daemon.agent_config_invalid",
   "daemon.agent_config_failure",

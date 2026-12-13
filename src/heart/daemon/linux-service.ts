@@ -29,18 +29,22 @@ export interface LinuxServiceRecord {
   user?: boolean
   /** The socket the supervised daemon listens on. */
   socketPath: string
+  /** Optional small-host supervision limits recorded at install time. */
+  supervision?: ServiceSupervision
 }
 
 /** How the supervisor treats a small or crashing host. Every field is optional. */
 export interface ServiceSupervision {
   /** Wait, without counting a crash, until /proc/meminfo MemAvailable reaches this many MB before each start. */
   minMemAvailableMb?: number
-  /** Node's --max-old-space-size for the daemon, in MB. */
+  /** Node's --max-old-space-size for the daemon and its managed workers, in MB. */
   maxOldSpaceMb?: number
   /** oom_score_adj for the daemon and its workers (-1000..1000); higher is killed first under memory pressure. */
   oomScoreAdj?: number
   /** The file that gets one line when the circuit breaker stops respawning. Defaults to ~/.ouro-cli/service-alert.log. */
   alertFile?: string
+  /** Unload idle private-runtime workers after this many minutes without work; the next wake starts them again. */
+  workerIdleMinutes?: number
 }
 
 export interface LinuxServiceOptions {
@@ -124,6 +128,7 @@ export function generateSysvInitScript(options: LinuxServiceOptions): string {
     `MIN_MEM_AVAILABLE_KB=${(supervision.minMemAvailableMb ?? 0) * 1024}`,
     `MAX_OLD_SPACE_MB=${supervision.maxOldSpaceMb ?? ""}`,
     `OOM_SCORE_ADJ=${supervision.oomScoreAdj ?? ""}`,
+    `WORKER_IDLE_MINUTES=${supervision.workerIdleMinutes ?? ""}`,
     ...(options.envPath ? [`PATH=${shellQuote(options.envPath)}`, "export PATH"] : []),
     "",
     "note() {",
@@ -178,7 +183,7 @@ export function generateSysvInitScript(options: LinuxServiceOptions): string {
     "    # The subshell sets oom_score_adj and then becomes node, so the daemon and its workers inherit it.",
     "    (",
     "      [ -n \"$OOM_SCORE_ADJ\" ] && echo \"$OOM_SCORE_ADJ\" >/proc/self/oom_score_adj 2>/dev/null",
-    "      HOME=\"$OURO_HOME\" exec \"$NODE\" ${MAX_OLD_SPACE_MB:+--max-old-space-size=$MAX_OLD_SPACE_MB} \"$ENTRY\" --socket \"$SOCKET\"",
+    "      HOME=\"$OURO_HOME\" exec \"$NODE\" ${MAX_OLD_SPACE_MB:+--max-old-space-size=$MAX_OLD_SPACE_MB} \"$ENTRY\" --socket \"$SOCKET\" ${WORKER_IDLE_MINUTES:+--worker-idle-minutes=$WORKER_IDLE_MINUTES}",
     "    ) >>\"$LOG_DIR/ouro-daemon-stdout.log\" 2>&1 &",
     "    child=$!",
     "    wait \"$child\"",
@@ -249,6 +254,7 @@ export function generateSysvInitScript(options: LinuxServiceOptions): string {
 export function generateSystemdUnit(options: LinuxServiceOptions, user: boolean): string {
   const supervision = options.supervision ?? {}
   const maxOldSpace = supervision.maxOldSpaceMb ? `--max-old-space-size=${supervision.maxOldSpaceMb} ` : ""
+  const workerIdle = supervision.workerIdleMinutes ? ` --worker-idle-minutes=${supervision.workerIdleMinutes}` : ""
   const lines = [
     "# Ouro daemon, written by `ouro service install --init systemd`.",
     "[Unit]",
@@ -261,7 +267,7 @@ export function generateSystemdUnit(options: LinuxServiceOptions, user: boolean)
     "",
     "[Service]",
     "Type=simple",
-    `ExecStart=${systemdQuote(options.nodePath)} ${maxOldSpace}${systemdQuote(options.entryPath)} --socket ${systemdQuote(options.socketPath)}`,
+    `ExecStart=${systemdQuote(options.nodePath)} ${maxOldSpace}${systemdQuote(options.entryPath)} --socket ${systemdQuote(options.socketPath)}${workerIdle}`,
     `Environment=${systemdQuote(`HOME=${options.homeDir}`)}`,
     ...(options.envPath ? [`Environment=${systemdQuote(`PATH=${options.envPath}`)}`] : []),
     // A clean exit (ouro stop, SIGTERM) stays stopped; a crash or failed start is retried.
@@ -279,6 +285,103 @@ export function generateSystemdUnit(options: LinuxServiceOptions, user: boolean)
   return lines.join("\n")
 }
 
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+function normalizeServiceSupervision(raw: unknown): ServiceSupervision | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const source = raw as Partial<ServiceSupervision>
+  const supervision: ServiceSupervision = {}
+  const minMemAvailableMb = positiveInt(source.minMemAvailableMb)
+  const maxOldSpaceMb = positiveInt(source.maxOldSpaceMb)
+  const workerIdleMinutes = positiveInt(source.workerIdleMinutes)
+  if (minMemAvailableMb !== undefined) supervision.minMemAvailableMb = minMemAvailableMb
+  if (maxOldSpaceMb !== undefined) supervision.maxOldSpaceMb = maxOldSpaceMb
+  if (typeof source.oomScoreAdj === "number" && Number.isInteger(source.oomScoreAdj) && source.oomScoreAdj >= -1000 && source.oomScoreAdj <= 1000) {
+    supervision.oomScoreAdj = source.oomScoreAdj
+  }
+  if (typeof source.alertFile === "string" && source.alertFile.trim().length > 0) supervision.alertFile = source.alertFile
+  if (workerIdleMinutes !== undefined) supervision.workerIdleMinutes = workerIdleMinutes
+  return Object.keys(supervision).length > 0 ? supervision : undefined
+}
+
+/** Parse Node's `--max-old-space-size` (or `--max_old_space_size`) in MB from an argument list; last valid wins. */
+export function parseMaxOldSpaceMb(tokens: readonly string[]): number | null {
+  let resolved: number | null = null
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]
+    const eqMatch = /^--max[-_]old[-_]space[-_]size=(\d+)$/.exec(token)
+    if (eqMatch) {
+      const value = Number(eqMatch[1])
+      if (value > 0) resolved = value
+      continue
+    }
+    if (token === "--max-old-space-size" || token === "--max_old_space_size") {
+      const next = tokens[index + 1]
+      if (next && /^\d+$/.test(next)) {
+        const value = Number(next)
+        if (value > 0) resolved = value
+        index += 1
+      }
+    }
+  }
+  return resolved
+}
+
+/** Parse `--max-old-space-size` from a `NODE_OPTIONS` string. */
+export function parseMaxOldSpaceMbFromNodeOptions(nodeOptions: string | undefined): number | null {
+  const trimmed = nodeOptions?.trim()
+  if (!trimmed) return null
+  return parseMaxOldSpaceMb(trimmed.split(/\s+/))
+}
+
+/** Parse `--worker-idle-minutes` from daemon CLI argv; last valid positive integer wins. */
+export function parseWorkerIdleMinutes(argv: readonly string[]): number | null {
+  let resolved: number | null = null
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    const eqMatch = /^--worker-idle-minutes=(\d+)$/.exec(token)
+    if (eqMatch) {
+      const value = Number(eqMatch[1])
+      if (value > 0) resolved = value
+      continue
+    }
+    if (token === "--worker-idle-minutes") {
+      const next = argv[index + 1]
+      if (next && /^\d+$/.test(next)) {
+        const value = Number(next)
+        if (value > 0) resolved = value
+        index += 1
+      }
+    }
+  }
+  return resolved
+}
+
+export interface DaemonWorkerLimits {
+  workerMaxOldSpaceMb?: number
+  workerIdleMs?: number
+}
+
+/** Resolve small-host worker limits from daemon argv/execArgv, falling back to a matching service.json record. */
+export function resolveDaemonWorkerLimits(options: {
+  argv: readonly string[]
+  execArgv: readonly string[]
+  socketPath: string
+  serviceRecord?: LinuxServiceRecord | null
+}): DaemonWorkerLimits {
+  const matchingSupervision = options.serviceRecord?.socketPath === options.socketPath
+    ? options.serviceRecord.supervision
+    : undefined
+  const maxOldSpaceMb = parseMaxOldSpaceMb(options.execArgv) ?? matchingSupervision?.maxOldSpaceMb ?? null
+  const workerIdleMinutes = parseWorkerIdleMinutes(options.argv) ?? matchingSupervision?.workerIdleMinutes ?? null
+  return {
+    ...(maxOldSpaceMb !== null ? { workerMaxOldSpaceMb: maxOldSpaceMb } : {}),
+    ...(workerIdleMinutes !== null ? { workerIdleMs: workerIdleMinutes * 60_000 } : {}),
+  }
+}
+
 function systemctl(record: Pick<LinuxServiceRecord, "user">, args: string[]): string[] {
   return record.user ? ["--user", ...args] : args
 }
@@ -289,7 +392,15 @@ export function readServiceRecord(deps: Pick<LinuxServiceDeps, "readFile" | "exi
   try {
     const parsed = JSON.parse(deps.readFile(recordPath)) as Partial<LinuxServiceRecord>
     if (parsed.schemaVersion !== 1 || (parsed.init !== "sysv" && parsed.init !== "systemd") || typeof parsed.path !== "string" || typeof parsed.socketPath !== "string") return null
-    return { schemaVersion: 1, init: parsed.init, path: parsed.path, ...(parsed.user ? { user: true } : {}), socketPath: parsed.socketPath }
+    const supervision = normalizeServiceSupervision(parsed.supervision)
+    return {
+      schemaVersion: 1,
+      init: parsed.init,
+      path: parsed.path,
+      ...(parsed.user ? { user: true } : {}),
+      socketPath: parsed.socketPath,
+      ...(supervision ? { supervision } : {}),
+    }
   } catch {
     return null
   }
@@ -310,7 +421,15 @@ export function installLinuxService(
   const content = request.init === "sysv" ? generateSysvInitScript(options) : generateSystemdUnit(options, user)
   deps.mkdirp(path.dirname(servicePath))
   deps.writeFile(servicePath, content, request.init === "sysv" ? 0o755 : 0o644)
-  const record: LinuxServiceRecord = { schemaVersion: 1, init: request.init, path: servicePath, ...(user ? { user: true } : {}), socketPath: options.socketPath }
+  const supervision = normalizeServiceSupervision(options.supervision)
+  const record: LinuxServiceRecord = {
+    schemaVersion: 1,
+    init: request.init,
+    path: servicePath,
+    ...(user ? { user: true } : {}),
+    socketPath: options.socketPath,
+    ...(supervision ? { supervision } : {}),
+  }
   if (request.init === "systemd") {
     deps.run("systemctl", systemctl(record, ["daemon-reload"]))
     deps.run("systemctl", systemctl(record, ["enable", path.basename(servicePath)]))

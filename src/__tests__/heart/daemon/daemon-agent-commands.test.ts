@@ -398,4 +398,48 @@ describe("daemon agent service command routing", () => {
       await daemon.stop()
     }
   })
+
+  it("reports idle-unloaded workers as healthy in daemon.status and starts them on demand on wake", async () => {
+    const socketPath = tmpSocketPath("agent-idle-unloaded-status")
+    const { daemon, processManager } = make(socketPath, { privatePolicyResult: "allow" })
+    processManager.listAgentSnapshots.mockReturnValue([
+      {
+        name: "sleeper",
+        channel: "private-runtime",
+        autoStart: true,
+        status: "stopped",
+        pid: null,
+        restartCount: 0,
+        startedAt: null,
+        lastCrashAt: null,
+        backoffMs: 1_000,
+        lastExitCode: 0,
+        lastSignal: null,
+        errorReason: null,
+        fixHint: null,
+        idleUnloaded: true,
+      },
+    ] as any)
+
+    const status = await daemon.handleCommand({ kind: "daemon.status" })
+    expect(status.ok).toBe(true)
+    expect((status.data as any).overview.health).toBe("ok")
+    expect((status.data as any).workers).toEqual([
+      expect.objectContaining({
+        agent: "sleeper",
+        status: "stopped",
+        idleUnloaded: true,
+      }),
+    ])
+
+    const wake = await daemon.handleCommand({
+      kind: "private.wake",
+      agent: "sleeper",
+      reason: "operator message",
+      triggerSource: "operator-cli",
+    })
+    expect(wake.ok).toBe(true)
+    expect(processManager.startAgent).toHaveBeenCalledWith("sleeper")
+    expect(processManager.sendToAgent).toHaveBeenCalledWith("sleeper", expect.objectContaining({ type: "message" }))
+  })
 })

@@ -1,0 +1,3 @@
+- Propagate `--max-old-space-size` from the daemon (and its installed Linux service record) to every agent and sense worker process the daemon spawns, so small-host heap caps bound worker memory too.
+- Add opt-in `--worker-idle-minutes <min>` to `ouro service install` so small Linux hosts unload idle private-runtime agent workers without recording crashes and restart them on demand when the next message, habit, or wake arrives.
+- Document a measured 1 GB Linux host memory budget in `docs/cross-machine-setup.md`.

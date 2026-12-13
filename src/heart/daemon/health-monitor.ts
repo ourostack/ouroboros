@@ -14,6 +14,7 @@ export interface HealthMonitorOptions {
       name: string
       status: string
       autoStart?: boolean
+      idleUnloaded?: boolean
       errorReason?: string | null
       fixHint?: string | null
     }>
@@ -141,8 +142,10 @@ export class HealthMonitor {
     const results: DaemonHealthResult[] = []
 
     const snapshots = this.processManager.listAgentSnapshots()
-    const unhealthy = snapshots.filter((snapshot) => snapshot.status !== "running" && snapshot.autoStart !== false)
-    const parked = snapshots.filter((snapshot) => snapshot.status !== "running" && snapshot.autoStart === false)
+    const isPassive = (snapshot: { status: string; autoStart?: boolean; idleUnloaded?: boolean }): boolean =>
+      snapshot.autoStart === false || (snapshot.status === "stopped" && snapshot.idleUnloaded === true)
+    const unhealthy = snapshots.filter((snapshot) => snapshot.status !== "running" && !isPassive(snapshot))
+    const parked = snapshots.filter((snapshot) => snapshot.status !== "running" && isPassive(snapshot))
     if (unhealthy.length > 0) {
       const unhealthySummary = unhealthy.map((item) => {
         const detail = [

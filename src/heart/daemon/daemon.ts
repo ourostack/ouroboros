@@ -468,6 +468,7 @@ export interface DaemonProcessManagerLike {
     lastSignal?: string | null
     errorReason?: string | null
     fixHint?: string | null
+    idleUnloaded?: boolean
   }>
 }
 
@@ -633,6 +634,7 @@ interface DaemonWorkerRow {
   lastSignal: string | null
   errorReason: string | null
   fixHint: string | null
+  idleUnloaded?: boolean
 }
 
 interface DaemonStatusOverview {
@@ -704,6 +706,7 @@ function buildWorkerRows(
     lastSignal: snapshot.lastSignal ?? null,
     errorReason: snapshot.errorReason ?? null,
     fixHint: snapshot.fixHint ?? null,
+    ...(snapshot.idleUnloaded ? { idleUnloaded: true } : {}),
   }))
 }
 
@@ -717,7 +720,7 @@ function unhealthySenseRows(senses: DaemonSenseRow[]): DaemonSenseRow[] {
 }
 
 function isParkedWorker(row: DaemonWorkerRow): boolean {
-  return row.autoStart === false && row.status === "stopped"
+  return (row.autoStart === false || row.idleUnloaded === true) && row.status === "stopped"
 }
 
 function unhealthyWorkerRows(workers: DaemonWorkerRow[]): DaemonWorkerRow[] {
