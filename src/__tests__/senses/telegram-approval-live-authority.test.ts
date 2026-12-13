@@ -1,8 +1,9 @@
 import * as fs from "node:fs"
+import { createRequire } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
 import { createHash } from "node:crypto"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
@@ -14,9 +15,95 @@ import { digestApprovalToolDefinition } from "../../heart/tool-approval"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { resolveToolDefinition } from "../../repertoire/tools"
 import { getSenseSessionPath } from "../../senses/shared-turn"
-import { createLogger, createNdjsonFileSink } from "../../nerves"
+import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { FileTelegramEffectJournal, recordTelegramEffectsInSession } from "../../senses/telegram-effect-adapter"
+
+// Hardware fsync barriers and OS boot/process probes are tested in atomic-file, session-transaction,
+// habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This suite writes ephemeral
+// per-test temp dirs that are removed in afterEach; skipping hardware flushes and memoizing this
+// worker's immutable boot/process identity preserves real file writes, atomic renames, permissions,
+// and SQLite transactions while eliminating ~50-65 fsyncs and ~20 OS probe spawns per case.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  const fsyncSync = () => undefined
+  return { ...actual, fsyncSync, default: { ...actual, fsyncSync } }
+})
+vi.mock("../../heart/sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) {
+        database.pragma("synchronous = OFF")
+        if (filename.endsWith(".turn.lock")) database.pragma("journal_mode = MEMORY")
+      }
+      return database
+    },
+  }
+})
+vi.mock("../../heart/habits/habit-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/habits/habit-lifecycle")>()
+  let cachedBootIdentity: string | undefined
+  let cachedSelfStartedAt: string | null | undefined
+  return {
+    ...actual,
+    probeHabitBootIdentity: (deps?: Parameters<typeof actual.probeHabitBootIdentity>[0]) => {
+      if (deps && Object.keys(deps).length > 0) return actual.probeHabitBootIdentity(deps)
+      cachedBootIdentity ??= actual.probeHabitBootIdentity()
+      return cachedBootIdentity
+    },
+    probeHabitProcessStartedAt: (pid: number, deps?: Parameters<typeof actual.probeHabitProcessStartedAt>[1]) => {
+      if (pid !== process.pid || (deps && Object.keys(deps).length > 0)) return actual.probeHabitProcessStartedAt(pid, deps)
+      if (cachedSelfStartedAt === undefined) cachedSelfStartedAt = actual.probeHabitProcessStartedAt(pid)
+      return cachedSelfStartedAt
+    },
+  }
+})
+
+function createInMemoryDurableSink(): DurableLogSink {
+  const sink = ((_entry: LogEvent): void => undefined) as DurableLogSink
+  sink.barrier = () => Promise.resolve()
+  return sink
+}
+
+// External CJS packages (such as @ouro.bot/friends FileFriendStore) load node:fs and node:fs/promises
+// outside Vite's ESM module graph. Neutralize their hardware flushes for this ephemeral-dir suite and
+// restore the originals in afterAll.
+const cjsRequire = createRequire(import.meta.url)
+const cjsFs = cjsRequire("node:fs") as typeof import("node:fs")
+const cjsFsPromises = cjsRequire("node:fs/promises") as typeof import("node:fs/promises")
+let originalCjsFsyncSync: typeof cjsFs.fsyncSync | null = null
+let originalCjsFsPromisesOpen: typeof cjsFsPromises.open | null = null
+
+beforeAll(() => {
+  originalCjsFsyncSync = cjsFs.fsyncSync
+  cjsFs.fsyncSync = (() => undefined) as typeof cjsFs.fsyncSync
+  originalCjsFsPromisesOpen = cjsFsPromises.open
+  const open = originalCjsFsPromisesOpen
+  cjsFsPromises.open = (async (...args: Parameters<typeof cjsFsPromises.open>) => {
+    const handle = await open(...args)
+    handle.sync = async () => undefined
+    return handle
+  }) as typeof cjsFsPromises.open
+})
+
+afterAll(() => {
+  if (originalCjsFsyncSync) {
+    cjsFs.fsyncSync = originalCjsFsyncSync
+    originalCjsFsyncSync = null
+  }
+  if (originalCjsFsPromisesOpen) {
+    cjsFsPromises.open = originalCjsFsPromisesOpen
+    originalCjsFsPromisesOpen = null
+  }
+})
 
 const roots: string[] = []
 const ingressStores: FileTelegramEffectJournal[] = []
@@ -27,13 +114,13 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
-describe("configured-owner Telegram approval authority", () => {
+describe("configured-owner Telegram approval authority", { timeout: 20_000 }, () => {
   it.each(["unchanged", "revoked", "trust", "profile", "tool", "bot", "missing-profile", "missing-friend", "expired-revoked", "wrong-session", "missing-ingress", "producer-profile", "late-missing-friend", "missing-resolver"] as const)(
     "uses the real current Friend/profile producer at decision and continuation: %s",
     async (change) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-approval-owner-"))
       roots.push(root)
-      setRuntimeLogger(createLogger({ sinks: [createNdjsonFileSink(path.join(root, "nerves.ndjson"))] }))
+      setRuntimeLogger(createLogger({ sinks: [createInMemoryDurableSink()] }))
       const profilePath = path.join(root, "tool-profiles.json")
       fs.copyFileSync(path.resolve(__dirname, "../../../deploy/unraid/sanctuary.ouro/tool-profiles.json"), profilePath)
       const friends = new FileFriendStore(path.join(root, "friends"))
