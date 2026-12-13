@@ -12,6 +12,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
+use ouro_sense_host::steer::SteerError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -892,6 +893,83 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 }
             }
         }
+        ("POST", ["v1", "turns", session, "steer"]) => {
+            let session = percent_decode(session);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Some(text) = body
+                .get("text")
+                .or_else(|| body.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "missing_text",
+                    "`text` (non-empty string) is required: the guidance for the running turn",
+                );
+            };
+            match state
+                .daemon
+                .steer_turn(state.sense_host.as_ref(), &session, text)
+            {
+                Ok(receipt) => {
+                    state.events.publish(
+                        "turn_steered",
+                        json!({"session": receipt.session_id}),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(
+                        202,
+                        "Accepted",
+                        &json!({
+                            "ok": true,
+                            "session": receipt.session_id,
+                            "state": "queued",
+                            "summary": "Queued for the running turn: it sees this before its next model step or consequential tool call. If the turn ends first, the guidance is reported as `steer_undelivered` and not run; send it as a message then.",
+                        }),
+                    )
+                }
+                Err(e @ SteerError::Blank) => {
+                    HttpResp::err(400, "Bad Request", "missing_text", &e.to_string())
+                }
+                Err(e @ SteerError::NotSteerable(_)) => {
+                    HttpResp::err(409, "Conflict", "not_steerable", &e.to_string())
+                }
+            }
+        }
+        ("POST", ["v1", "sessions", id, "reflect"]) => {
+            let session = percent_decode(id);
+            let reflected = state.daemon.reflect_session(&session).and_then(|r| {
+                let payload = serde_json::to_value(&r)
+                    .map_err(|e| DaemonError::ControlApi(format!("reflection result: {e}")))?;
+                Ok((r, payload))
+            });
+            match reflected {
+                Ok((r, payload)) => {
+                    state.events.publish(
+                        "session_reflected",
+                        json!({
+                            "session": r.session,
+                            "episodes_saved": r.episodes_saved.len(),
+                            "promises": r.promises.len(),
+                            "obligations_opened": r.obligations_opened.len(),
+                            "obligations_fulfilled": r.obligations_fulfilled.len(),
+                            "psyche_proposals": r.psyche.proposals.len(),
+                        }),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(200, "OK", &payload)
+                }
+                Err(e @ DaemonError::Reflection(_)) => {
+                    HttpResp::err(400, "Bad Request", e.code(), &e.to_string())
+                }
+                Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+            }
+        }
         ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
             Ok(data) => HttpResp::json(200, "OK", &data),
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
@@ -1493,6 +1571,25 @@ impl ControlClient {
         expect_200(self.post_turn(
             &format!("/v1/conversations/{}/messages", percent_encode_segment(id)),
             body,
+        ))
+    }
+
+    /// Queues `text` as guidance for the turn running in `session`
+    /// (`POST /v1/turns/{session}/steer`); `/v1/status` lists the turns running now under
+    /// `active_turns`.
+    pub fn steer_turn(&self, session: &str, text: &str) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            &format!("/v1/turns/{}/steer", percent_encode_segment(session)),
+            &json!({"text": text}),
+        ))
+    }
+
+    /// Reflects on `session`'s saved history (`POST /v1/sessions/{id}/reflect`): the episodes
+    /// saved, promises found, obligations opened or closed, and psyche lines proposed.
+    pub fn reflect_session(&self, session: &str) -> std::result::Result<Value, String> {
+        expect_200(self.post_turn(
+            &format!("/v1/sessions/{}/reflect", percent_encode_segment(session)),
+            &json!({}),
         ))
     }
 

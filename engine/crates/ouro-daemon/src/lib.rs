@@ -32,9 +32,10 @@ use crate::tools::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
-    ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt, HabitInput,
-    ImportReceipt, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart,
-    bundle_db_path, export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
+    ArcError, ArcStore, DebouncedSnapshotExporter, EpisodeRecord, ExportOptions, ExportReceipt,
+    HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
+    import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -55,15 +56,19 @@ use ouro_core::{
 };
 use ouro_mind::compaction::MidLoopTrigger;
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
+use ouro_mind::reflection::{PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped};
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
-    Compactor, ContextBudget, Diagnostic, FileTranscriptSink, LaneName, Severity, TranscriptSink,
+    Compactor, ContextBudget, Diagnostic, FileTranscriptSink, KnownPerson, LaneName, PsycheConfig,
+    PsycheReview, ReflectionConfig, ReflectionWindow, Severity, TranscriptSink,
+    propose_psyche_updates, reflect,
 };
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
+use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use ouro_tools::JobManager;
 use ouro_tools::with_subagents;
 use serde_json::{Value, json};
@@ -150,6 +155,8 @@ pub enum DaemonError {
     UnknownAction(String),
     #[error("invalid action input: {0}")]
     InvalidActionInput(String),
+    #[error("reflection failed: {0}")]
+    Reflection(#[from] ouro_mind::ReflectionError),
 }
 
 impl DaemonError {
@@ -171,6 +178,7 @@ impl DaemonError {
             Self::ControlApi(_) => "control_api_error",
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
+            Self::Reflection(_) => "reflection_failed",
         }
     }
 }
@@ -237,6 +245,10 @@ pub struct TurnReport {
     pub events: Vec<String>,
     /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
     pub delivered: Vec<Delivered>,
+    /// Guidance [`Daemon::steer_turn`] queued after the turn's last step, so the turn never saw
+    /// it (also reported as `steer_undelivered`): send it as a message. Always 0 for a turn on a
+    /// caller's token, such as the sense host's, which settles its own.
+    pub undelivered_guidance: u32,
 }
 
 impl TurnReport {
@@ -258,6 +270,7 @@ impl TurnReport {
             "inbound_key": self.inbound_key,
             "events": self.events,
             "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
+            "undelivered_guidance": self.undelivered_guidance,
         })
     }
 }
@@ -339,11 +352,240 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
     delivered
 }
 
+/// How many of the newest episodes [`Daemon::reflect_session`] checks a session's content
+/// against, besides the session's own, and reviews for lessons that recur.
+const REFLECTION_RECENT_EPISODES: usize = 200;
+
+/// What [`Daemon::reflect_session`] kept from a session, what it found and what it proposes.
+/// Reflecting again keeps nothing twice: with nothing new said, `episodes_saved`, `promises`,
+/// `obligations_opened` and `obligations_fulfilled` come back empty.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct SessionReflection {
+    pub session: String,
+    /// Episodes stored now, by id, in turn order.
+    pub episodes_saved: Vec<String>,
+    /// Stretches of turns that gave no new episode, and why: an episode already covers them or
+    /// holds the same content (`existing_id`), or nothing in them was worth keeping.
+    pub skipped: Vec<Skipped>,
+    /// Promises in the turns reflected now, and earlier promises those turns kept, each quoted
+    /// from its turn and cited as `<session>#<turn>`.
+    pub promises: Vec<PromiseCandidate>,
+    /// Obligations opened now for promises the agent owes, each under its promise's id.
+    pub obligations_opened: Vec<String>,
+    /// Obligations reflection opened earlier whose promises these turns kept, now `fulfilled`.
+    pub obligations_fulfilled: Vec<String>,
+    /// Lines proposed for `psyche/TACIT.md` and `psyche/LORE.md` from lessons that recur across
+    /// episodes, with what was held back. Nothing is written until someone applies one.
+    pub psyche: PsycheReview,
+}
+
+/// The people reflection recognizes by name: each `friends/*.json` record (its `id`, else its
+/// file name) under its `name` and, for a name of several words, its first word too.
+fn known_people(bundle_root: &Path) -> Vec<KnownPerson> {
+    fn text<'v>(record: &'v Value, key: &str) -> Option<&'v str> {
+        record
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let Ok(dir) = std::fs::read_dir(bundle_root.join("friends")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = dir.flatten().map(|entry| entry.path()).collect();
+    files.sort();
+    files
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        })
+        .filter_map(|path| {
+            let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+            let id = text(&record, "id").or_else(|| path.file_stem()?.to_str())?;
+            let name = text(&record, "name")?;
+            let mut names = vec![name.to_string()];
+            if let Some(first) = name.split_whitespace().next().filter(|f| *f != name) {
+                names.push(first.to_string());
+            }
+            Some(KnownPerson::new(id, names))
+        })
+        .collect()
+}
+
+/// Opens the obligation for a promise the agent owes, under the promise's own id, in the shape
+/// `track_promise` writes, unless a record with that id is already there (opened by an earlier
+/// reflection, and perhaps closed since). Returns whether it was opened now.
+fn open_reflected_obligation(
+    arc: &ArcStore,
+    promise: &PromiseCandidate,
+    now_ms: u64,
+) -> Result<bool> {
+    let now = format_utc_iso8601(now_ms);
+    let channel = promise
+        .session_id
+        .split_once(':')
+        .map_or("session", |(channel, _)| channel);
+    let mut origin = serde_json::Map::new();
+    if let Some(friend_id) = promise
+        .counterparty
+        .as_ref()
+        .and_then(|person| person.friend_id.as_deref())
+    {
+        origin.insert("friendId".into(), json!(friend_id));
+    }
+    origin.insert("channel".into(), json!(channel));
+    origin.insert("key".into(), json!(promise.session_id));
+    let mut body = json!({
+        "id": promise.id,
+        "origin": origin,
+        "sourceProvenance": {
+            "kind": promise.provenance_kind(),
+            "source": "reflection",
+            "ref": promise.provenance_ref(),
+        },
+        "content": promise.quoted_snippet,
+        "status": "pending",
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    if let (Some(obj), Some(due)) = (
+        body.as_object_mut(),
+        promise
+            .due_hint
+            .as_ref()
+            .and_then(|due| due.resolved.as_deref()),
+    ) {
+        obj.insert("dueAt".into(), json!(due));
+    }
+    arc.transaction(|tx| {
+        if tx.get_record(KIND_OBLIGATIONS, &promise.id)?.is_some() {
+            return Ok(false);
+        }
+        tx.put_record(KIND_OBLIGATIONS, &promise.id, &body)?;
+        Ok(true)
+    })
+    .map_err(DaemonError::from)
+}
+
+/// Marks the obligation reflection opened for `promise` as `fulfilled`, when it is still
+/// `pending`: the turns kept the promise. Returns whether it was closed now.
+fn fulfil_reflected_obligation(
+    arc: &ArcStore,
+    promise: &PromiseCandidate,
+    now_ms: u64,
+) -> Result<bool> {
+    let now = format_utc_iso8601(now_ms);
+    arc.transaction(|tx| {
+        let Some(record) = tx.get_record(KIND_OBLIGATIONS, &promise.id)? else {
+            return Ok(false);
+        };
+        let mut body = record.body;
+        let Some(obj) = body
+            .as_object_mut()
+            .filter(|obj| obj.get("status").and_then(Value::as_str) == Some("pending"))
+        else {
+            return Ok(false);
+        };
+        obj.insert("status".into(), json!("fulfilled"));
+        obj.insert("fulfilledAt".into(), json!(now));
+        obj.insert("updatedAt".into(), json!(now));
+        if let Some(turn) = promise.kept_at_turn {
+            obj.insert(
+                "latestNote".into(),
+                json!(format!("kept at {}#{turn}", promise.session_id)),
+            );
+        }
+        tx.cas_update(KIND_OBLIGATIONS, &promise.id, record.generation, &body)?;
+        Ok(true)
+    })
+    .map_err(DaemonError::from)
+}
+
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
     base_tools: Arc<dyn ToolExecutor>,
+}
+
+/// Who holds a turn's [`CancelToken`], its mailbox: the holder steers the turn and settles the
+/// guidance it never saw.
+enum TurnMailbox {
+    /// The daemon makes the token and lists the turn while it runs, so [`Daemon::steer_turn`]
+    /// reaches it; guidance it never saw is reported as `steer_undelivered` and counted in
+    /// [`TurnReport::undelivered_guidance`].
+    Own {
+        transport: String,
+        attempt: Option<u32>,
+    },
+    /// The caller's token (the sense host's, an ACP client's): steering the turn, and guidance
+    /// still on the token when it returns, are the caller's.
+    Caller(CancelToken),
+}
+
+impl TurnMailbox {
+    /// The daemon's own mailbox for a turn that arrived through `req.transport`, else `default`.
+    fn own(req: &TurnRequest, default: &str, attempt: Option<u32>) -> Self {
+        let transport = req
+            .transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(default);
+        Self::Own {
+            transport: transport.to_string(),
+            attempt,
+        }
+    }
+}
+
+/// A turn running on a token the daemon made.
+struct OwnTurn {
+    token: CancelToken,
+    transport: String,
+    attempt: Option<u32>,
+    started_ms: u64,
+}
+
+/// Keeps a daemon-run turn listed for steering until it is settled or dropped.
+struct OwnTurnListing<'d> {
+    daemon: &'d Daemon,
+    session: String,
+    token: CancelToken,
+    settled: bool,
+}
+
+impl OwnTurnListing<'_> {
+    /// Takes the turn off the list, then counts the guidance it never saw: [`Daemon::steer_turn`]
+    /// queues guidance only while the turn is listed, so nothing joins it after this.
+    fn settle(&mut self) -> u32 {
+        if std::mem::replace(&mut self.settled, true) {
+            return 0;
+        }
+        self.daemon.own_turns().remove(&self.session);
+        let missed = self.token.take_steering().len();
+        if missed > 0 {
+            self.daemon.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "steer_undelivered",
+                    Level::Warn,
+                    self.daemon.clock.now_ms(),
+                )
+                .attr("session_id", self.session.as_str())
+                .attr("count", missed),
+            );
+        }
+        u32::try_from(missed).unwrap_or(u32::MAX)
+    }
+}
+
+impl Drop for OwnTurnListing<'_> {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 pub struct Daemon {
@@ -368,6 +610,9 @@ pub struct Daemon {
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
     session_locks: SessionLocks,
+    /// The turns running now on tokens the daemon made, by canonical session: what
+    /// [`Daemon::steer_turn`] reaches besides the sense host's turns.
+    own_turns: Mutex<HashMap<String, OwnTurn>>,
     /// Per-lane executors for work the daemon starts on its own (`run_habit_now` inside a
     /// turn): installed by the control server, or adopted from the first live turn.
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
@@ -1326,6 +1571,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         inbound_key: key.into(),
         events: Vec::new(),
         delivered: Vec::new(),
+        undelivered_guidance: 0,
     }
 }
 
@@ -1361,6 +1607,7 @@ impl Daemon {
             state: OnceLock::new(),
             sense_host: Arc::new(Mutex::new(None)),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
+            own_turns: Mutex::new(HashMap::new()),
             lanes: Arc::new(Mutex::new(None)),
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
@@ -1761,6 +2008,104 @@ impl Daemon {
         }))
     }
 
+    /// Reflects on `session`'s saved history with the deterministic extractor
+    /// ([`ouro_mind::reflect`], no model call): stores the episodes worth keeping, opens an
+    /// obligation for each promise the agent owes and closes the ones these turns kept, and
+    /// proposes psyche lines from lessons that recur across episodes, without writing them.
+    /// Holds the session's lock, so it never reads a turn half-written.
+    ///
+    /// Reflecting again stores nothing twice: turns an episode of this session covers are
+    /// skipped, and an episode or obligation already stored is left as it is. Turns are message
+    /// positions in the saved history, so after a compaction shortens it, turns at positions an
+    /// earlier episode covers are skipped until the history grows past them.
+    pub fn reflect_session(&self, session: &str) -> Result<SessionReflection> {
+        let shared = self.ensure_state()?;
+        let canonical = self.canonical_session(session);
+        let session: &str = &canonical;
+        let session_lock = self.session_lock(session);
+        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let history = self.load_history(session)?;
+        let arc = shared.arc.as_ref();
+        let now_ms = self.clock.now_ms();
+        let mut existing: Vec<EpisodeRecord> = arc
+            .session_episodes(session)?
+            .into_iter()
+            .map(|record| record.body)
+            .collect();
+        for record in arc.recent_episodes(REFLECTION_RECENT_EPISODES)? {
+            if !existing.iter().any(|e| e.id == record.body.id) {
+                existing.push(record.body);
+            }
+        }
+        let people = known_people(self.bundle.root());
+        let window = ReflectionWindow::new(session, 0, &history, now_ms).with_known_people(&people);
+        let reflection = reflect(&window, &existing, &ReflectionConfig::default())?;
+        let mut out = SessionReflection {
+            session: session.to_string(),
+            skipped: reflection.skipped,
+            ..SessionReflection::default()
+        };
+        for draft in &reflection.episodes {
+            match arc.remember_episode(&draft.to_record())? {
+                RememberOutcome::Stored { id } => out.episodes_saved.push(id),
+                RememberOutcome::Duplicate {
+                    existing_id,
+                    reason,
+                } => out.skipped.push(Skipped {
+                    turns: draft.turns,
+                    reason: match reason {
+                        ouro_arc::DuplicateReason::SameContent => SkipReason::SameContent,
+                        _ => SkipReason::AlreadyReflected,
+                    },
+                    existing_id: Some(existing_id),
+                }),
+            }
+        }
+        for promise in &reflection.promises {
+            if promise.agent_owes() {
+                if open_reflected_obligation(arc, promise, now_ms)? {
+                    out.obligations_opened.push(promise.id.clone());
+                }
+            } else if promise.status == PromiseStatus::Kept
+                && fulfil_reflected_obligation(arc, promise, now_ms)?
+            {
+                out.obligations_fulfilled.push(promise.id.clone());
+            }
+        }
+        out.promises = reflection.promises;
+        let recent: Vec<EpisodeRecord> = arc
+            .recent_episodes(REFLECTION_RECENT_EPISODES)?
+            .into_iter()
+            .map(|record| record.body)
+            .collect();
+        let psyche = |target: PsycheTarget| {
+            std::fs::read_to_string(self.bundle.root().join(target.path())).unwrap_or_default()
+        };
+        out.psyche = propose_psyche_updates(
+            &recent,
+            &psyche(PsycheTarget::Tacit),
+            &psyche(PsycheTarget::Lore),
+            &PsycheConfig::default(),
+        );
+        if !(out.episodes_saved.is_empty()
+            && out.obligations_opened.is_empty()
+            && out.obligations_fulfilled.is_empty())
+        {
+            self.mark_snapshots_dirty();
+        }
+        self.sink.emit(
+            TelemetryEvent::new("daemon", "session_reflected", Level::Info, now_ms)
+                .attr("session_id", session)
+                .attr("episodes_saved", out.episodes_saved.len())
+                .attr("skipped", out.skipped.len())
+                .attr("promises", out.promises.len())
+                .attr("obligations_opened", out.obligations_opened.len())
+                .attr("obligations_fulfilled", out.obligations_fulfilled.len())
+                .attr("psyche_proposals", out.psyche.proposals.len()),
+        );
+        Ok(out)
+    }
+
     pub fn mark_snapshots_dirty(&self) {
         if let Some(s) = self.state.get() {
             s.exporter.mark_dirty();
@@ -1969,6 +2314,7 @@ impl Daemon {
             "snapshot_dirty": snapshot_dirty,
             "senses": sense_bridge::senses_snapshot(self, effective_host),
             "mcp_servers": self.mcp_tools.status_snapshot(),
+            "active_turns": self.active_turns(effective_host),
         }))
     }
 
@@ -2752,7 +3098,8 @@ impl Daemon {
         req.lane = lane;
         req.trust = trust;
         req.transport = Some("subagent".into());
-        let cfg = self.subagent_turn_config(&req, &model_name);
+        let evidence = self.turn_evidence(&req);
+        let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
             .descriptors()
@@ -2858,6 +3205,121 @@ impl Daemon {
     pub fn is_session_busy(&self, session: &str) -> bool {
         let lock = self.session_lock(session);
         lock.try_lock().is_err()
+    }
+
+    fn own_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, OwnTurn>> {
+        self.own_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The token a turn in `session` runs on. A daemon-made one is listed for steering until
+    /// the returned listing is settled or dropped; the caller holds `session`'s lock throughout.
+    fn open_mailbox(
+        &self,
+        session: &str,
+        mailbox: TurnMailbox,
+    ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
+        match mailbox {
+            TurnMailbox::Caller(token) => (token, None),
+            TurnMailbox::Own { transport, attempt } => {
+                let token = CancelToken::new();
+                self.own_turns().insert(
+                    session.to_string(),
+                    OwnTurn {
+                        token: token.clone(),
+                        transport,
+                        attempt,
+                        started_ms: self.clock.now_ms(),
+                    },
+                );
+                let listing = OwnTurnListing {
+                    daemon: self,
+                    session: session.to_string(),
+                    token: token.clone(),
+                    settled: false,
+                };
+                (token, Some(listing))
+            }
+        }
+    }
+
+    /// Every turn running now, oldest first: the sense host's conversations (as
+    /// [`Host::active_turns_snapshot`] lists them; `sense_host`, else the attached one) and the
+    /// turns the daemon runs itself, such as Control API messages and scheduled habits. Each
+    /// names the `session_id` that [`Self::steer_turn`] takes.
+    pub fn active_turns(&self, sense_host: Option<&Host>) -> Vec<ActiveTurn> {
+        let attached = sense_host.is_none().then(|| self.sense_host()).flatten();
+        let mut turns = sense_host
+            .or(attached.as_ref())
+            .map(Host::active_turns_snapshot)
+            .unwrap_or_default();
+        turns.extend(self.own_turns().iter().map(|(session, turn)| ActiveTurn {
+            transport: turn.transport.clone(),
+            conversation_id: session.clone(),
+            session_id: session.clone(),
+            attempt: turn.attempt,
+            started_ms: turn.started_ms,
+            queued_count: 0,
+            steerable: !turn.token.is_cancelled(),
+        }));
+        turns.sort_by(|a, b| {
+            (a.started_ms, &a.transport, &a.session_id).cmp(&(
+                b.started_ms,
+                &b.transport,
+                &b.session_id,
+            ))
+        });
+        turns
+    }
+
+    /// Queues `guidance` for the turn running in `session`: the turn sees it as the person's
+    /// words before its next model step or consequential tool call, rather than after it ends.
+    /// Reaches the daemon's own turns and the sense host's (`sense_host`, else the attached
+    /// one) alike. Guidance that comes after the turn's last step is reported as
+    /// `steer_undelivered`, not run; send it as a message instead.
+    pub fn steer_turn(
+        &self,
+        sense_host: Option<&Host>,
+        session: &str,
+        guidance: &str,
+    ) -> std::result::Result<SteerReceipt, SteerError> {
+        if guidance.trim().is_empty() {
+            return Err(SteerError::Blank);
+        }
+        let session = self.canonical_session(session).into_owned();
+        // A turn the daemon runs holds the session's lock, so a sense-host turn listed for the
+        // same session is still waiting behind it: the daemon's own turn is the running one.
+        let steered = self
+            .own_turns()
+            .get(&session)
+            .filter(|turn| !turn.token.is_cancelled())
+            .map(|turn| {
+                turn.token.steer(guidance);
+                turn.transport.clone()
+            });
+        if let Some(transport) = steered {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "turn_steered", Level::Info, self.clock.now_ms())
+                    .attr("session_id", session.as_str())
+                    .attr("transport", transport)
+                    .attr("count", 1),
+            );
+            return Ok(SteerReceipt {
+                session_id: session,
+            });
+        }
+        let attached = sense_host.is_none().then(|| self.sense_host()).flatten();
+        if let Some(host) = sense_host.or(attached.as_ref()) {
+            let running = host
+                .active_turns_snapshot()
+                .into_iter()
+                .find(|turn| turn.session_id == session && turn.steerable);
+            if let Some(turn) = running {
+                return host.steer_active_turn(&turn.transport, &turn.conversation_id, guidance);
+            }
+        }
+        Err(SteerError::NotSteerable(session))
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -2978,8 +3440,12 @@ impl Daemon {
         lines.join("\n")
     }
 
-    /// This turn's evidence: time, sense, sender and trust, then the sender's friend context
-    /// (redacted).
+    /// This turn's evidence: time, sense, sender and trust, then (redacted) the sender's
+    /// continuity: who they are, what is still open with them, and the past episodes with them
+    /// most relevant to what they just wrote, each cited with its record id
+    /// ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
+    /// bound friend or when nothing is known about them. It rides on the turn's user message,
+    /// never in `system`.
     fn turn_evidence(&self, req: &TurnRequest) -> String {
         let mut evidence = self.volatile_context(req);
         if let Some(friend_id) = req
@@ -2996,13 +3462,16 @@ impl Daemon {
                     opened_arc.as_ref()
                 }
             };
-            if let Some(friend_ctx) = friend_context::build_friend_context(
+            let turn_text = Some(req.message.as_str()).filter(|t| !t.trim().is_empty());
+            if let Some(continuity) = friend_context::build_turn_continuity_context(
                 self.bundle.root(),
                 arc_ref,
                 friend_id,
-                req.sender_name.as_deref(),
+                turn_text,
+                self.clock.now_ms(),
+                MAX_FRIEND_CONTEXT_CHARS,
             ) {
-                push_line(&mut evidence, &self.redactor.redact(&friend_ctx));
+                push_line(&mut evidence, &self.redactor.redact(&continuity));
             }
         }
         evidence
@@ -3047,12 +3516,11 @@ impl Daemon {
     }
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
-    /// evidence on it, so the evidence goes in an uncached second system block.
-    fn subagent_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
+    /// evidence on it, so the turn's `evidence` goes in an uncached second system block.
+    fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
-        let evidence = self.turn_evidence(req);
         let mut input = self.prompt_input(&cfg);
-        input.volatile_context = Some(&evidence);
+        input.volatile_context = Some(evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
     }
@@ -3149,7 +3617,7 @@ impl Daemon {
             model,
             child_model,
             &key,
-            cancel,
+            TurnMailbox::Caller(cancel),
             on_delta,
         )?;
         let _ = shared.exporter.flush_if_due();
@@ -3186,8 +3654,8 @@ impl Daemon {
             },
             now,
         )?;
-        match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
-            TurnStart::Started { .. } => {}
+        let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
                 return Ok(report(
@@ -3203,7 +3671,7 @@ impl Daemon {
                     &format!("gave up after {attempts} attempts"),
                 ));
             }
-        }
+        };
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         match self.attempt(
@@ -3213,7 +3681,7 @@ impl Daemon {
             model,
             child_model,
             &key,
-            CancelToken::new(),
+            TurnMailbox::own(req, "cli", Some(attempt)),
             on_delta,
         ) {
             Ok(r) => {
@@ -3294,8 +3762,8 @@ impl Daemon {
             },
             now,
         )?;
-        match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
-            TurnStart::Started { .. } => {}
+        let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(Some(report(&key, "in_progress", ""))),
             TurnStart::AlreadyCompleted => {
                 return Ok(Some(report(
@@ -3311,7 +3779,7 @@ impl Daemon {
                     &format!("gave up after {attempts} attempts"),
                 )));
             }
-        }
+        };
         let m_ref = Arc::clone(&model);
         match self.attempt(
             req,
@@ -3320,7 +3788,7 @@ impl Daemon {
             m_ref.as_ref(),
             Some(model),
             &key,
-            CancelToken::new(),
+            TurnMailbox::own(req, "scheduler", Some(attempt)),
             None,
         ) {
             Ok(r) => {
@@ -3392,16 +3860,17 @@ impl Daemon {
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
         key: &str,
-        cancel: CancelToken,
+        mailbox: TurnMailbox,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         self.drain_outbound_records(&req.session);
         let mut history = self.load_history(&req.session)?;
         let hooks = Arc::new(self.hooks()?);
+        let mut evidence = self.turn_evidence(req);
         let active_tools = self.tools_with_subagents(
             shared,
             &hooks,
-            self.subagent_turn_config(req, model_name),
+            self.subagent_turn_config(req, model_name, &evidence),
             child_model,
         );
         let cfg = self.conversation_turn_config(req, model_name);
@@ -3412,7 +3881,8 @@ impl Daemon {
             self.clock.as_ref(),
         );
         let rng = OsRng;
-        let mut evidence = self.turn_evidence(req);
+        // Listed from here, so guidance sent while the turn starts reaches its first step.
+        let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let injected = ouro_core::turn::session_start(
             &self.deps(
                 &model,
@@ -3464,13 +3934,16 @@ impl Daemon {
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
         };
-        let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer)?;
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
+        let outcome = outcome?;
         self.save_history(&req.session, &looped.saved(&history))?;
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, compaction.triggered);
         looped.annotate(&mut report);
         // The loop's own history keeps every message of the turn, compacted or not.
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
     }
 
@@ -3612,14 +4085,15 @@ impl Daemon {
         r
     }
 
-    /// Resumes a turn suspended on a digest-bound approval.
+    /// Resumes a turn suspended on a digest-bound approval, listed for [`Self::steer_turn`]
+    /// while it runs.
     pub fn resume(
         &self,
         req: &TurnRequest,
         answer: &ApprovalAnswer,
         model: &dyn ModelExecutor,
     ) -> Result<TurnReport> {
-        self.resume_with_cancel(req, answer, model, CancelToken::new())
+        self.resume_inner(req, answer, model, None, TurnMailbox::own(req, "cli", None))
     }
 
     fn tools_with_subagents(
@@ -3651,6 +4125,8 @@ impl Daemon {
         with_subagents(Arc::clone(&shared.base_tools), spawner)
     }
 
+    /// Resumes a suspended turn on the caller's `cancel` token: steering it, and guidance left
+    /// on the token when it returns, are the caller's.
     pub fn resume_with_cancel(
         &self,
         req: &TurnRequest,
@@ -3658,7 +4134,7 @@ impl Daemon {
         model: &dyn ModelExecutor,
         cancel: CancelToken,
     ) -> Result<TurnReport> {
-        self.resume_inner(req, answer, model, None, cancel)
+        self.resume_inner(req, answer, model, None, TurnMailbox::Caller(cancel))
     }
 
     pub fn resume_with_cancel_arc(
@@ -3669,7 +4145,13 @@ impl Daemon {
         cancel: CancelToken,
     ) -> Result<TurnReport> {
         let m_ref = Arc::clone(&model);
-        self.resume_inner(req, answer, m_ref.as_ref(), Some(model), cancel)
+        self.resume_inner(
+            req,
+            answer,
+            m_ref.as_ref(),
+            Some(model),
+            TurnMailbox::Caller(cancel),
+        )
     }
 
     fn resume_inner(
@@ -3678,7 +4160,7 @@ impl Daemon {
         answer: &ApprovalAnswer,
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
-        cancel: CancelToken,
+        mailbox: TurnMailbox,
     ) -> Result<TurnReport> {
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -3691,10 +4173,11 @@ impl Daemon {
             return Err(DaemonError::NoPendingApproval(req.session.clone()));
         }
         let hooks = Arc::new(self.hooks()?);
+        let evidence = self.turn_evidence(req);
         let active_tools = self.tools_with_subagents(
             shared,
             &hooks,
-            self.subagent_turn_config(req, &model_name),
+            self.subagent_turn_config(req, &model_name, &evidence),
             child_model,
         );
         // The resumed turn goes on under the evidence its own user message already carries.
@@ -3723,6 +4206,7 @@ impl Daemon {
             },
         );
         let rng = OsRng;
+        let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -3737,13 +4221,16 @@ impl Daemon {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
         };
-        let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer)?;
+        let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer);
+        let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
+        let outcome = outcome?;
         self.save_history(&req.session, &looped.saved(&history))?;
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
         let mut report = self.render("resume", outcome, false);
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
     }
 
@@ -3773,7 +4260,9 @@ impl Daemon {
         let mut req = TurnRequest::new(&session, "");
         req.lane = lane;
         req.trust = answer.actor_trust;
-        self.resume_with_cancel_arc(&req, answer, model, CancelToken::new())
+        let m_ref = Arc::clone(&model);
+        let mailbox = TurnMailbox::own(&req, "cli", None);
+        self.resume_inner(&req, answer, m_ref.as_ref(), Some(model), mailbox)
     }
 
     fn resolve_approval_session(

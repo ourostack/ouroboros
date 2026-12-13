@@ -5,6 +5,12 @@
 //! key `"paused"` in `ouro-arc`). `DaemonTurnRunner` delegates execution to
 //! `Daemon::run_turn_unjournaled` / `Daemon::resume_with_cancel`, propagating caller trust and
 //! cancellation cleanly.
+//!
+//! The host's per-turn `CancelToken` is the turn's mailbox, and the daemon's turn loop runs on
+//! it: guidance queued on it (a sense message whose `transport_meta.mode` is `"steer"`,
+//! `Host::steer_active_turn` or `Daemon::steer_turn`) reaches the turn before its next model
+//! step or consequential tool call, and a barge-in cancels the turn at its next step. Guidance
+//! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::{Daemon, TurnRequest};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
