@@ -14,15 +14,27 @@
 //! are stripped to the clean body, and the peer's attribution rides in `transport_meta`.
 //! [`PeerTools`] calls tools a client registers through `session/activeClientSet`.
 //!
+//! A client's `chat/turnCancelled` ends the turn and asks the host to stop it with a Sense
+//! Protocol barge-in, so the daemon stops the model instead of finishing a reply nobody will
+//! see. A prompt cancelled before it reached the host is never sent, and the rest of a stream
+//! the host had started for a cancelled turn is acknowledged without being shown.
+//!
+//! With [`HubConfig::state_file`] set, sessions, chats and finished turns are saved after every
+//! change and restored at start, so session and chat URIs a client holds keep working and each
+//! chat keeps reaching the same Ouroboros conversation across a restart.
+//!
 //! Scope and limitations:
 //! - `ws://` on loopback only. Non-loopback binds are refused with
 //!   [`ServerError::NonLoopbackWithoutTls`]; configuring TLS returns
 //!   [`ServerError::TlsUnsupported`] because `wss://` is not implemented.
 //! - No action replay log: `reconnect` always answers with fresh snapshots.
-//! - `chat/turnCancelled` is local only (the Sense Protocol cannot cancel a running host turn)
-//!   and `chat/toolCallConfirmed` is rejected.
+//! - A reply the host begins after a client cancels but before the barge-in reaches it can
+//!   still arrive, as a separate agent turn. A client that disconnects does not stop the host.
+//! - `chat/toolCallConfirmed` is rejected.
 //! - `chat/pendingMessageSet` of kind steering starts a turn when the chat is idle.
-//! - Chat state is kept in memory; it is not persisted across restarts.
+//! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
+//!   queued messages are not kept. Each chat keeps its last 200 finished turns. Without a
+//!   state file nothing is saved.
 
 mod conn;
 mod envelope;
@@ -37,7 +49,7 @@ pub use envelope::{
 };
 pub use error::{AhpError, PeerToolError, ServerError};
 pub use hub::{
-    AdvertisedTool, Hub, HubConfig, InboundJob, PeerToolCall, PeerTools, STATUS_IDLE,
+    AdvertisedTool, Delivery, Hub, HubConfig, InboundJob, PeerToolCall, PeerTools, STATUS_IDLE,
     STATUS_IN_PROGRESS, STATUS_INPUT_NEEDED, TOOL_CREATE_SESSION, TOOL_GET_SESSIONS_STATUS,
     TOOL_LIST_SESSIONS, TOOL_SEND_SESSION_MESSAGE,
 };
@@ -45,14 +57,17 @@ pub use server::{Server, ServerConfig, TlsConfig, check_bind};
 
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ClientError, DeliveryReceipt, HealthStatus, OutboundParams,
-    RpcError, SenseClient, SenseHandler, TelemetrySink,
+    ActionName, ActionRequest, ActionResult, BargeIn, Capabilities, ClientConfig, ClientError,
+    DeliveryReceipt, HealthStatus, OutboundParams, RpcError, SenseClient, SenseHandler,
+    TelemetrySink, code,
 };
+use serde_json::json;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The Sense Protocol transport name of every inbound message from this sense.
 pub const TRANSPORT: &str = "ahp";
@@ -84,11 +99,13 @@ impl AhpSenseConfig {
     }
 }
 
-/// The capabilities this sense declares to the host.
+/// The capabilities this sense declares to the host. `response.cancel` is how the host
+/// answers the barge-in this sense sends when a client cancels a turn.
 pub fn capabilities() -> Capabilities {
     Capabilities {
         streaming_edits: true,
         composed_ui: true,
+        actions: vec![ActionName::ResponseCancel.as_str().into()],
         ..Capabilities::default()
     }
 }
@@ -105,6 +122,25 @@ impl SenseHandler for Bridge {
 
     fn pause(&self, paused: bool) {
         self.hub.set_paused(paused);
+    }
+
+    /// The host asks for the reply in flight to stop after this sense's barge-in. Nothing is
+    /// left to stop here: the client's cancel already ended the AHP turn, and the rest of its
+    /// stream is dropped as it arrives.
+    fn execute_action(&self, request: &ActionRequest) -> ActionResult {
+        match request.action {
+            ActionName::ResponseCancel => ActionResult::ok(
+                &request.request_id,
+                json!({"call_id": request.args.get("call_id"), "turn_ended": true}),
+            ),
+            other => ActionResult::error(
+                &request.request_id,
+                RpcError::new(
+                    code::UNSUPPORTED,
+                    format!("the AHP sense does not run `{}`", other.as_str()),
+                ),
+            ),
+        }
     }
 
     fn shutdown(&self, reason: &str) {
@@ -129,8 +165,8 @@ impl AhpSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Result<AhpSense, ServerError> {
         check_bind(&cfg.server)?;
-        let (inbound_tx, inbound_rx) = mpsc::channel();
-        let hub = Hub::new(cfg.hub.clone(), inbound_tx);
+        let (to_host, work) = mpsc::channel();
+        let hub = Hub::open(cfg.hub.clone(), to_host)?;
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let mut client_cfg = ClientConfig::new(SENSE_ID, &cfg.token, capabilities());
         client_cfg.heartbeat_override = cfg.heartbeat_override;
@@ -145,7 +181,7 @@ impl AhpSense {
             let hub = Arc::clone(&hub);
             let client = Arc::clone(&client);
             let timeout = cfg.delivery_timeout;
-            std::thread::spawn(move || deliver_loop(&hub, &client, &inbound_rx, timeout))
+            std::thread::spawn(move || deliver_loop(&hub, &client, &work, timeout))
         };
         Ok(AhpSense {
             hub,
@@ -190,22 +226,203 @@ impl AhpSense {
     }
 }
 
-fn deliver_loop(hub: &Hub, client: &SenseClient, jobs: &Receiver<InboundJob>, timeout: Duration) {
-    while let Ok(job) = jobs.recv() {
-        let deadline = std::time::Instant::now() + timeout;
-        let failure = loop {
-            match client.send_inbound(&job.params) {
-                Ok(_) => break None,
-                Err(ClientError::Backpressure | ClientError::NotConnected)
-                    if std::time::Instant::now() < deadline && !hub.is_closed() =>
+fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, timeout: Duration) {
+    // The last prompt turn per chat that reached the host.
+    let mut reached: HashMap<String, String> = HashMap::new();
+    while let Ok(item) = work.recv() {
+        match item {
+            Delivery::Inbound(job) => {
+                let job = *job;
+                if deliver(hub, client, &job, timeout)
+                    && let Some(turn) = job.turn_id
                 {
-                    std::thread::sleep(Duration::from_millis(25));
+                    reached.insert(job.chat, turn);
                 }
-                Err(e) => break Some(e.to_string()),
+            }
+            Delivery::Cancel {
+                chat,
+                turn_id,
+                prompt,
+            } => {
+                // A prompt that never reached the host has nothing to stop. Any other turn is
+                // the host's own output (or a tool call it made), so the host is running it.
+                if !prompt || reached.get(&chat) == Some(&turn_id) {
+                    let _ = client.send_barge_in(&BargeIn {
+                        transport: TRANSPORT.into(),
+                        call_id: chat,
+                        energy: 1.0,
+                    });
+                }
+            }
+            Delivery::Health(None) => client.set_health(HealthStatus::Running, None),
+            Delivery::Health(Some(problem)) => {
+                client.set_health(HealthStatus::Error, Some(&problem));
+            }
+        }
+    }
+}
+
+/// Sends one job, retrying host backpressure until `timeout`. True once the host has it;
+/// false when it failed (its turn then ends with `chat/error`) or its turn ended first.
+fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration) -> bool {
+    let open = || {
+        job.turn_id
+            .as_deref()
+            .is_none_or(|turn| hub.is_turn_open(&job.chat, turn))
+    };
+    let deadline = Instant::now() + timeout;
+    let failure = loop {
+        if !open() {
+            return false;
+        }
+        match client.send_inbound(&job.params) {
+            Ok(_) => return true,
+            Err(ClientError::Backpressure | ClientError::NotConnected)
+                if Instant::now() < deadline && !hub.is_closed() =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => break e.to_string(),
+        }
+    };
+    if let Some(turn) = job.turn_id.as_deref() {
+        hub.delivery_failed(&job.chat, turn, &failure);
+    }
+    false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ouro_sense_sdk::testing::MockHost;
+    use ouro_sense_sdk::{Frame, Limits, NullSink, method};
+    use serde_json::Value;
+
+    const T: Duration = Duration::from_secs(5);
+
+    /// A hub with one initialized client subscribed to the primary chat, driven frame by frame.
+    fn hub_with_client(cfg: HubConfig) -> (Arc<Hub>, Receiver<Delivery>, impl Fn(Value)) {
+        let (to_host, work) = mpsc::channel();
+        let hub = Hub::open(cfg, to_host).unwrap();
+        let (out, frames) = mpsc::channel();
+        let conn = hub.register_conn(out);
+        let chat = hub.primary_chat_uri();
+        let send = {
+            let hub = Arc::clone(&hub);
+            move |params: Value| {
+                let method = if params.get("action").is_some() {
+                    "dispatchAction"
+                } else {
+                    "subscribe"
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+                hub.handle_text(conn, &frame.to_string());
+                // Keep the connection's queue drained; replies are not under test here.
+                while frames.try_recv().is_ok() {}
             }
         };
-        if let (Some(reason), Some(turn)) = (failure, job.turn_id.as_deref()) {
-            hub.delivery_failed(&job.chat, turn, &reason);
-        }
+        hub.handle_text(
+            conn,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "channel": "ahp-root://", "protocolVersions": ["1.0.0"], "clientId": "client-a"}})
+            .to_string(),
+        );
+        send(json!({"channel": chat}));
+        (hub, work, send)
+    }
+
+    fn turn(chat: &str, seq: u64, id: &str) -> Value {
+        json!({"channel": chat, "clientSeq": seq, "action": {
+            "type": "chat/turnStarted", "turnId": id, "startedAt": "2025-01-01T00:00:00.000Z",
+            "message": {"text": "hello", "origin": {"kind": "user"}}}})
+    }
+
+    fn cancel(chat: &str, seq: u64, id: &str) -> Value {
+        json!({"channel": chat, "clientSeq": seq, "action": {
+            "type": "chat/turnCancelled", "turnId": id, "duration": 0}})
+    }
+
+    #[test]
+    fn a_prompt_cancelled_before_it_reaches_the_host_is_never_sent_nor_barged_in() {
+        let (hub, work, send) = hub_with_client(HubConfig::default());
+        let chat = hub.primary_chat_uri();
+        send(turn(chat, 1, "t1"));
+        send(cancel(chat, 2, "t1"));
+        send(turn(chat, 3, "t2"));
+
+        // Only now does the host connection start draining what the hub queued.
+        let (host, connector) = MockHost::new("tok", Limits::default(), true);
+        let (stop, _stopped) = mpsc::channel();
+        let bridge = Arc::new(Bridge {
+            hub: Arc::clone(&hub),
+            shutdown_tx: Mutex::new(stop),
+        });
+        let client = Arc::new(SenseClient::start(
+            ClientConfig::new(SENSE_ID, "tok", capabilities()),
+            Arc::new(connector),
+            bridge,
+            Arc::new(NullSink),
+        ));
+        assert!(client.wait_connected(T));
+        let worker = {
+            let (hub, client) = (Arc::clone(&hub), Arc::clone(&client));
+            std::thread::spawn(move || deliver_loop(&hub, &client, &work, T))
+        };
+        let first = loop {
+            match host.recv(T).expect("a prompt reaches the host") {
+                Frame::Notification { method: m, .. } if m == method::BARGE_IN => {
+                    panic!("nothing was running to stop")
+                }
+                Frame::Request {
+                    method: m, params, ..
+                } if m == method::INBOUND => break params,
+                _ => {}
+            }
+        };
+        assert_eq!(first["idempotency_key"], format!("ahp:{chat}:t2"));
+        hub.shutdown();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_as_health_until_saving_works_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ahp.json");
+        let cfg = HubConfig {
+            state_file: Some(state.clone()),
+            ..HubConfig::default()
+        };
+        let (hub, work, send) = hub_with_client(cfg);
+        let chat = hub.primary_chat_uri();
+        assert!(state.is_file(), "the state file is written at start");
+        let health = || -> Vec<Option<String>> {
+            work.try_iter()
+                .filter_map(|d| match d {
+                    Delivery::Health(h) => Some(h),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(health().is_empty());
+
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        send(turn(chat, 1, "t1"));
+        let reported = health();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        let problem = reported[0].clone().unwrap();
+        assert!(problem.contains(&state.display().to_string()), "{problem}");
+        assert!(problem.contains("lost if the sense restarts"), "{problem}");
+
+        std::fs::remove_dir(&state).unwrap();
+        send(cancel(chat, 2, "t1"));
+        assert_eq!(health(), [None], "recovery is reported once");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(
+            saved["sessions"][0]["chats"][0]["turns"][0]["state"],
+            "cancelled"
+        );
+        hub.shutdown();
     }
 }

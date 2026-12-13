@@ -1,9 +1,11 @@
 //! The AHP server state machine: sessions, chats, subscriptions, turn lifecycle and the bridge
 //! to Sense Protocol inbound/outbound. All state lives behind one lock; connection threads
 //! only push text frames into per-connection queues, so nothing here blocks on a socket.
+//! With a state file configured, every change to sessions, chats or finished turns is saved
+//! before the lock is released (see `store`).
 
 use crate::envelope::{PromptSource, inbound_for};
-use crate::error::{AhpError, PeerToolError, error_response};
+use crate::error::{AhpError, PeerToolError, ServerError, error_response};
 use crate::util::{CHAT_PREFIX, ROOT, SESSION_PREFIX, iso_timestamp, lock, path_to_uri};
 use ahp_types::actions::{ActionEnvelope, ActionOrigin, StateAction};
 use ahp_types::commands::{
@@ -24,16 +26,21 @@ use ouro_sense_sdk::{
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 mod peer_tools;
+mod store;
 pub use peer_tools::*;
 
 const PRIMARY_SESSION: &str = "ahp-session:/00000000-0000-4000-8000-0000000000a0";
 const PRIMARY_CHAT: &str = "ahp-chat:/00000000-0000-4000-8000-0000000000a1";
 const LIST_LIMIT_DEFAULT: usize = 100;
 const RECEIPT_CAP: usize = 1024;
+/// Finished turns a chat keeps (in memory and in the state file); older ones are dropped.
+const TURN_HISTORY_CAP: usize = 200;
 
 pub const STATUS_IDLE: u32 = 1;
 pub const STATUS_IN_PROGRESS: u32 = 8;
@@ -47,6 +54,9 @@ pub struct HubConfig {
     pub provider: String,
     pub server_name: String,
     pub server_version: String,
+    /// Where sessions, chats and finished turns are saved so a restart keeps them; `None`
+    /// keeps them in memory only.
+    pub state_file: Option<PathBuf>,
 }
 
 impl Default for HubConfig {
@@ -56,6 +66,7 @@ impl Default for HubConfig {
             provider: "ouroboros".into(),
             server_name: "ouroboros-sense-ahp".into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
+            state_file: None,
         }
     }
 }
@@ -65,8 +76,26 @@ impl Default for HubConfig {
 pub struct InboundJob {
     pub params: InboundParams,
     pub chat: String,
-    /// The turn to fail with `chat/error` if delivery cannot succeed.
+    /// The turn to fail with `chat/error` if delivery cannot succeed. A prompt whose turn has
+    /// already ended (a client cancelled it) is not sent.
     pub turn_id: Option<String>,
+}
+
+/// Work for the thread that talks to the host, in the order the hub produced it, so a
+/// cancel is always handled after the prompt it cancels.
+#[derive(Debug, Clone)]
+pub enum Delivery {
+    /// A prompt or an approval answer for the host.
+    Inbound(Box<InboundJob>),
+    /// A client cancelled `turn_id`. The host is asked to stop (a Sense Protocol barge-in)
+    /// unless the turn is a `prompt` that never reached it.
+    Cancel {
+        chat: String,
+        turn_id: String,
+        prompt: bool,
+    },
+    /// Saving the state file failed (`Some`, with what to tell the operator) or works again.
+    Health(Option<String>),
 }
 
 pub(crate) enum Out {
@@ -142,7 +171,28 @@ pub(crate) struct Chat {
     seen: HashSet<String>,
     inputs: Vec<PendingInput>,
     streams: HashMap<String, StreamState>,
+    /// Streams of turns a client cancelled (stream id to the part it was shown in): the
+    /// host's later frames for them are acknowledged without being shown.
+    dropped: HashMap<String, String>,
     pub(crate) waiters: HashMap<String, Waiter>,
+}
+
+impl Chat {
+    fn new(uri: String, title: String, modified_at: String) -> Self {
+        Chat {
+            uri,
+            title,
+            modified_at,
+            turns: Vec::new(),
+            active: None,
+            queued: VecDeque::new(),
+            seen: HashSet::new(),
+            inputs: Vec::new(),
+            streams: HashMap::new(),
+            dropped: HashMap::new(),
+            waiters: HashMap::new(),
+        }
+    }
 }
 
 enum End {
@@ -161,13 +211,43 @@ pub(crate) struct State {
     ids: u64,
     paused: bool,
     closed: bool,
-    inbound: Option<Sender<InboundJob>>,
+    to_host: Option<Sender<Delivery>>,
     receipts: HashMap<String, String>,
+    /// The state file, when there is one.
+    store: Option<PathBuf>,
+    /// Something the state file holds changed since it was last written.
+    dirty: bool,
+    /// Why the last write of the state file failed, until one succeeds.
+    save_error: Option<String>,
 }
 
 /// Shared AHP server state. Cheap to clone as `Arc<Hub>`.
 pub struct Hub {
     pub(crate) state: Mutex<State>,
+}
+
+/// The locked hub state. Releasing it saves the state file first when anything the file
+/// holds changed, so every change is on disk before another thread sees it.
+pub(crate) struct Locked<'a>(MutexGuard<'a, State>);
+
+impl Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.0.flush();
+    }
 }
 
 fn parse<T: DeserializeOwned>(v: Value) -> Result<T, AhpError> {
@@ -234,19 +314,9 @@ impl State {
         let now = iso_timestamp(now_ms());
         self.chats.insert(
             chat.clone(),
-            Chat {
-                uri: chat.clone(),
-                title: title.into(),
-                modified_at: now.clone(),
-                turns: Vec::new(),
-                active: None,
-                queued: VecDeque::new(),
-                seen: HashSet::new(),
-                inputs: Vec::new(),
-                streams: HashMap::new(),
-                waiters: HashMap::new(),
-            },
+            Chat::new(chat.clone(), title.into(), now.clone()),
         );
+        self.dirty = true;
         self.sessions.push(Session {
             uri,
             title: title.into(),
@@ -452,7 +522,45 @@ impl State {
     }
 
     fn deliver(&self, job: InboundJob) -> bool {
-        self.inbound.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+        self.send_to_host(Delivery::Inbound(Box::new(job)))
+    }
+
+    fn send_to_host(&self, work: Delivery) -> bool {
+        self.to_host
+            .as_ref()
+            .is_some_and(|tx| tx.send(work).is_ok())
+    }
+
+    /// A client stopped the chat's open turn: it ends as cancelled, the rest of any stream
+    /// the host had started for it is dropped on arrival, and the host is asked to stop it.
+    fn stop_turn(&mut self, chat_uri: &str, origin: Option<ActionOrigin>, err: PeerToolError) {
+        let Some(chat) = self.chats.get_mut(chat_uri) else {
+            return;
+        };
+        let Some((turn_id, prompt)) = chat
+            .active
+            .as_ref()
+            .map(|t| (t.id.clone(), t.owner.is_some()))
+        else {
+            return;
+        };
+        let streams: Vec<String> = chat
+            .streams
+            .iter()
+            .filter(|(_, s)| s.turn_id == turn_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in streams {
+            if let Some(s) = chat.streams.remove(&id) {
+                chat.dropped.insert(id, s.part_id);
+            }
+        }
+        self.end_turn(chat_uri, End::Cancelled, origin, err);
+        self.send_to_host(Delivery::Cancel {
+            chat: chat_uri.into(),
+            turn_id,
+            prompt,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +589,7 @@ impl State {
             ephemeral,
             finishing: false,
         });
+        self.dirty = true;
         let mut action = json!({"type": "chat/turnStarted", "turnId": turn_id, "startedAt": started_at, "message": message});
         if let (Some(id), Some(obj)) = (queued_id, action.as_object_mut()) {
             obj.insert("queuedMessageId".into(), json!(id));
@@ -550,11 +659,14 @@ impl State {
             "responseParts": parts,
             "state": state,
         }));
+        let excess = chat.turns.len().saturating_sub(TURN_HISTORY_CAP);
+        chat.turns.drain(..excess);
         chat.modified_at = iso_timestamp(now_ms());
         chat.inputs.clear();
         for (_, w) in chat.waiters.drain() {
             let _ = w.tx.send(Err(waiter_err.clone()));
         }
+        self.dirty = true;
         self.publish(chat_uri, action, origin);
         self.start_next_queued(chat_uri);
     }
@@ -764,6 +876,33 @@ impl State {
             .map(|ui| ui.actions.clone())
             .unwrap_or_default();
         let has_approval = approvals.iter().any(|a| a.approval_digest.is_some());
+        let streamed = !matches!(p.kind, OutboundKind::Message);
+        let sid = p
+            .stream_id
+            .clone()
+            .unwrap_or_else(|| p.idempotency_key.clone());
+        let dropped = match self.chats.get_mut(&chat_uri) {
+            Some(c) if streamed && has_approval => {
+                // An approval request is never hidden: something still waits on the answer.
+                c.dropped.remove(&sid);
+                None
+            }
+            Some(c) if streamed && matches!(p.kind, OutboundKind::StreamFinal) => {
+                c.dropped.remove(&sid)
+            }
+            Some(c) if streamed => c.dropped.get(&sid).cloned(),
+            _ => None,
+        };
+        if let Some(part_id) = dropped {
+            // The rest of a stream whose turn a client cancelled: acknowledged, not shown.
+            if matches!(p.kind, OutboundKind::StreamFinal) {
+                self.remember_receipt(p.idempotency_key, part_id.clone());
+            }
+            return Ok(DeliveryReceipt {
+                external_message_id: part_id,
+                delivered_at: now_ms(),
+            });
+        }
         let body = if p.text.is_empty() && !has_approval {
             card.clone().unwrap_or_default()
         } else {
@@ -780,10 +919,6 @@ impl State {
                 part_id
             }
             OutboundKind::StreamStart | OutboundKind::StreamUpdate | OutboundKind::StreamFinal => {
-                let sid = p
-                    .stream_id
-                    .clone()
-                    .unwrap_or_else(|| p.idempotency_key.clone());
                 self.stream_text(&chat_uri, &sid, &body)
                     .ok_or_else(internal_rpc)?
             }
@@ -797,22 +932,27 @@ impl State {
             OutboundKind::Message => self.finish_or_wait(&chat_uri),
             OutboundKind::StreamFinal => {
                 if let Some(c) = self.chats.get_mut(&chat_uri) {
-                    c.streams
-                        .remove(p.stream_id.as_deref().unwrap_or(&p.idempotency_key));
+                    c.streams.remove(&sid);
                 }
                 self.finish_or_wait(&chat_uri);
             }
         }
         if matches!(p.kind, OutboundKind::Message | OutboundKind::StreamFinal) {
-            if self.receipts.len() >= RECEIPT_CAP {
-                self.receipts.clear();
-            }
-            self.receipts.insert(p.idempotency_key, external.clone());
+            self.remember_receipt(p.idempotency_key, external.clone());
         }
         Ok(DeliveryReceipt {
             external_message_id: external,
             delivered_at: now_ms(),
         })
+    }
+
+    /// Records a finished outbound so a host retry of it is acknowledged, not shown twice.
+    fn remember_receipt(&mut self, key: String, external: String) {
+        if self.receipts.len() >= RECEIPT_CAP {
+            self.receipts.clear();
+        }
+        self.receipts.insert(key, external);
+        self.dirty = true;
     }
 }
 
@@ -829,9 +969,12 @@ fn result_line(id: &Value, result: &Value) -> String {
 }
 
 impl Hub {
-    /// Creates the hub with its one persistent primary session, "Ouroboros".
-    pub fn new(cfg: HubConfig, inbound: Sender<InboundJob>) -> Arc<Hub> {
+    /// Creates the hub with its one persistent primary session, "Ouroboros", plus every
+    /// session the state file saved. A state file that cannot be read, does not parse or
+    /// cannot be written stops the sense here, before any client is answered.
+    pub fn open(cfg: HubConfig, to_host: Sender<Delivery>) -> Result<Arc<Hub>, ServerError> {
         let dirs = cfg.working_directories.clone();
+        let store = cfg.state_file.clone();
         let mut state = State {
             cfg,
             seq: 0,
@@ -842,8 +985,11 @@ impl Hub {
             ids: 0,
             paused: false,
             closed: false,
-            inbound: Some(inbound),
+            to_host: Some(to_host),
             receipts: HashMap::new(),
+            store: None,
+            dirty: false,
+            save_error: None,
         };
         state.add_session(
             PRIMARY_SESSION.into(),
@@ -852,9 +998,32 @@ impl Hub {
             dirs,
             true,
         );
-        Arc::new(Hub {
+        if let Some(path) = store {
+            if let Some(saved) = store::load(&path).map_err(ServerError::State)? {
+                state.restore(saved).map_err(|e| {
+                    ServerError::State(format!("AHP state file {}: {e}", path.display()))
+                })?;
+            }
+            store::save(&path, &state).map_err(ServerError::State)?;
+            state.store = Some(path);
+        }
+        state.dirty = false;
+        Ok(Arc::new(Hub {
             state: Mutex::new(state),
-        })
+        }))
+    }
+
+    pub(crate) fn lock(&self) -> Locked<'_> {
+        Locked(lock(&self.state))
+    }
+
+    /// Whether `turn_id` is still the chat's open turn.
+    pub fn is_turn_open(&self, chat: &str, turn_id: &str) -> bool {
+        self.lock()
+            .chats
+            .get(chat)
+            .and_then(|c| c.active.as_ref())
+            .is_some_and(|a| a.id == turn_id)
     }
 
     pub fn primary_session_uri(&self) -> &'static str {
@@ -866,7 +1035,7 @@ impl Hub {
     }
 
     pub(crate) fn register_conn(&self, tx: Sender<Out>) -> u64 {
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let id = st.next_conn;
         st.next_conn += 1;
         if st.closed {
@@ -886,7 +1055,7 @@ impl Hub {
     /// Cleans up after a closed connection: its client tools disappear, tool calls it owned
     /// fail, and turns only it was watching are cancelled so none is left unterminated.
     pub(crate) fn disconnect(&self, conn_id: u64) {
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let Some(conn) = st.conns.remove(&conn_id) else {
             return;
         };
@@ -955,16 +1124,16 @@ impl Hub {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        lock(&self.state).paused = paused;
+        self.lock().paused = paused;
     }
 
     pub fn is_paused(&self) -> bool {
-        lock(&self.state).paused
+        self.lock().paused
     }
 
     /// Terminates every open turn, fails pending tool calls and hangs up on every client.
     pub fn shutdown(&self) {
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         st.closed = true;
         let chat_uris: Vec<String> = st.chats.keys().cloned().collect();
         for uri in chat_uris {
@@ -973,16 +1142,16 @@ impl Hub {
         for conn in st.conns.values() {
             let _ = conn.tx.send(Out::Close);
         }
-        st.inbound = None;
+        st.to_host = None;
     }
 
     pub fn is_closed(&self) -> bool {
-        lock(&self.state).closed
+        self.lock().closed
     }
 
     /// Records a spawned task/sub-agent session and announces it to root subscribers.
     pub fn register_session(&self, title: &str, working_directories: &[String]) -> String {
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let sid = st.new_id();
         let cid = st.new_id();
         let uri = format!("{SESSION_PREFIX}{sid}");
@@ -1034,7 +1203,7 @@ impl Hub {
     }
 
     fn reply_raw(&self, conn_id: u64, line: String) {
-        lock(&self.state).send(conn_id, line);
+        self.lock().send(conn_id, line);
     }
 
     fn route(
@@ -1050,7 +1219,8 @@ impl Hub {
             "reconnect" => return self.reconnect(conn_id, params),
             _ => {}
         }
-        let initialized = lock(&self.state)
+        let initialized = self
+            .lock()
             .conns
             .get(&conn_id)
             .is_some_and(|c| c.client_id.is_some());
@@ -1064,7 +1234,7 @@ impl Hub {
             "subscribe" => self.subscribe(conn_id, params),
             "unsubscribe" => {
                 let p: UnsubscribeParams = parse(params)?;
-                if let Some(c) = lock(&self.state).conns.get_mut(&conn_id) {
+                if let Some(c) = self.lock().conns.get_mut(&conn_id) {
                     c.subs.remove(&p.channel);
                 }
                 Ok(json!({}))
@@ -1074,9 +1244,7 @@ impl Hub {
             "fetchTurns" => {
                 let channel = channel_param(&params)?;
                 match channel_kind(&channel) {
-                    ChannelKind::Chat if lock(&self.state).chats.contains_key(&channel) => {
-                        Ok(json!({}))
-                    }
+                    ChannelKind::Chat if self.lock().chats.contains_key(&channel) => Ok(json!({})),
                     ChannelKind::Chat | ChannelKind::Session | ChannelKind::Other => {
                         Err(AhpError::NotFound(channel))
                     }
@@ -1114,7 +1282,7 @@ impl Hub {
             }
             Ok(Some(v)) => v.to_string(),
         };
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let conn = st
             .conns
             .get_mut(&conn_id)
@@ -1159,7 +1327,7 @@ impl Hub {
         if p.client_id.trim().is_empty() {
             return Err(AhpError::InvalidParams("clientId must not be empty".into()));
         }
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let conn = st
             .conns
             .get_mut(&conn_id)
@@ -1202,7 +1370,7 @@ impl Hub {
                 AhpError::InvalidParams("cursor is not one this server issued".into())
             })?,
         };
-        let st = lock(&self.state);
+        let st = self.lock();
         let all: Vec<&Session> = st.sessions.iter().collect();
         let end = start.saturating_add(limit).min(all.len());
         let items = all
@@ -1217,7 +1385,7 @@ impl Hub {
 
     fn subscribe(&self, conn_id: u64, params: Value) -> Result<Value, AhpError> {
         let p: SubscribeParams = parse(params)?;
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let snapshot = st.snapshot(&p.channel)?;
         if let Some(c) = st.conns.get_mut(&conn_id) {
             c.subs.insert(p.channel);
@@ -1229,7 +1397,7 @@ impl Hub {
 
     fn dispose_session(&self, params: Value) -> Result<Value, AhpError> {
         let channel = channel_param(&params)?;
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let Some(pos) = st.sessions.iter().position(|s| s.uri == channel) else {
             return Err(AhpError::SessionNotFound(channel));
         };
@@ -1239,10 +1407,10 @@ impl Hub {
             ));
         }
         let session = st.sessions.remove(pos);
+        st.dirty = true;
         for chat_uri in &session.chats {
-            st.end_turn(
+            st.stop_turn(
                 chat_uri,
-                End::Cancelled,
                 None,
                 PeerToolError::SessionNotFound(session.uri.clone()),
             );
@@ -1272,7 +1440,7 @@ impl Hub {
                 Some(t) => Err(AhpError::InvalidParams(format!("unsupported action `{t}`"))),
             };
         }
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let (client_id, subscribed) = match st.conns.get(&conn_id) {
             Some(c) => (
                 c.client_id.clone().unwrap_or_default(),
@@ -1322,12 +1490,12 @@ impl Hub {
 
     /// The Sense Protocol host's reply frames, rendered as AHP actions.
     pub fn handle_outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        lock(&self.state).outbound(params)
+        self.lock().outbound(params)
     }
 
     /// A prompt could not reach the host; fail its turn so it never dangles.
     pub fn delivery_failed(&self, chat: &str, turn_id: &str, reason: &str) {
-        let mut st = lock(&self.state);
+        let mut st = self.lock();
         let current = st
             .chats
             .get(chat)
@@ -1495,6 +1663,7 @@ impl State {
                     client_id: client_id.into(),
                 };
                 let kind = a.kind;
+                self.dirty = true;
                 self.publish(
                     chat_uri,
                     to_json(&StateAction::ChatPendingMessageSet(a)),
@@ -1539,9 +1708,8 @@ impl State {
                         "no matching active turn to cancel".into(),
                     ));
                 }
-                self.end_turn(
+                self.stop_turn(
                     chat_uri,
-                    End::Cancelled,
                     Some(origin.clone()),
                     PeerToolError::Invalid("the turn was cancelled".into()),
                 );

@@ -2384,8 +2384,16 @@ fn execute(
             };
             match fetched {
                 Ok((mut data, daemon_running)) => {
+                    let lanes = [
+                        chat::LaneView::of(&daemon, LaneName::Outward),
+                        chat::LaneView::of(&daemon, LaneName::Inner),
+                    ];
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("daemon_running".into(), json!(daemon_running));
+                        obj.insert(
+                            "lanes".into(),
+                            json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
+                        );
                         if let Some((desc, _)) = &live {
                             obj.insert("daemon_addr".into(), json!(desc.addr));
                             if let Some(sock) = &desc.sense_socket {
@@ -2395,13 +2403,39 @@ fn execute(
                         }
                     }
                     let ready = data["ready"] == json!(true);
-                    let text = format!(
+                    let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
                         if ready { "ready" } else { "not ready" },
-                        if daemon_running { " (daemon up)" } else { "" }
+                        match &live {
+                            Some((desc, _)) => format!(" (daemon up at {})", desc.addr),
+                            None => String::new(),
+                        }
                     );
-                    let mut out = OutcomeBuilder::done("status", &text);
+                    let mut lines = vec![headline.clone()];
+                    for view in &lanes {
+                        lines.push(format!(
+                            "  {}: {}, effort {}, {} window (compaction at {})",
+                            view.lane.as_str(),
+                            view.label(),
+                            view.effort_label(),
+                            chat::tokens(view.context_window),
+                            chat::tokens(view.compacts_at)
+                        ));
+                    }
+                    lines.push(format!(
+                        "  work: {} approval(s) waiting; {} job(s) running{}",
+                        data["pending_approvals"].as_u64().unwrap_or(0),
+                        data["running_jobs"].as_u64().unwrap_or(0),
+                        if data["paused"] == json!(true) {
+                            "; paused"
+                        } else {
+                            ""
+                        }
+                    ));
+                    lines.push(format!("  senses: {}", chat::senses_line(&data)));
+                    let text = lines.join("\n");
+                    let mut out = OutcomeBuilder::done("status", &headline);
                     out.target = Some(AxRef {
                         kind: "agent".into(),
                         id: agent,
@@ -3123,6 +3157,20 @@ fn execute(
                     daemon: &daemon,
                     client,
                     addr: desc.addr,
+                    // The daemon keeps its model to itself, so `/compact` builds the
+                    // configured one here; without a credential it says so and falls back
+                    // to a mechanical summary.
+                    summarizer: chat::Summarizer::new(|| {
+                        model_for(p, &daemon, lane, &mut std::io::empty()).map_err(|o| {
+                            o.error.as_ref().map_or_else(
+                                || "no model could be built for this lane".to_string(),
+                                |e| match &e.fix {
+                                    Some(fix) => format!("{}; {fix}", e.problem),
+                                    None => e.problem.clone(),
+                                },
+                            )
+                        })
+                    }),
                 },
                 None => {
                     let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
@@ -3159,6 +3207,7 @@ fn execute(
                         trust: chat_trust,
                         interactive,
                         stream_output,
+                        synthetic: has(p, "synthetic"),
                     },
                     stdin,
                     writer_ref,
@@ -3197,10 +3246,12 @@ fn execute(
             }
         }
         "mcp-serve" => {
-            let live_client = live_client_for(daemon.bundle().root()).map(|(_, c)| c);
+            let live_client = live_client_for(daemon.bundle().root());
             if let Some(addr) = flag(p, "http") {
                 let driver = match live_client {
-                    Some(client) => serve::make_live_mcp_driver(daemon, client, lane, trust),
+                    Some((desc, client)) => {
+                        serve::make_live_mcp_driver(daemon, desc, client, lane, trust)
+                    }
                     None => {
                         let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
                             Ok(m) => m,
@@ -3287,7 +3338,9 @@ fn execute(
                 });
             };
             let driver = match live_client {
-                Some(client) => serve::make_live_mcp_driver(daemon, client, lane, trust),
+                Some((desc, client)) => {
+                    serve::make_live_mcp_driver(daemon, desc, client, lane, trust)
+                }
                 None => {
                     let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
                         Ok(m) => m,
