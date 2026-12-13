@@ -4,6 +4,16 @@ import * as net from "net"
 import * as os from "os"
 import * as path from "path"
 
+const noopFsyncSync = vi.hoisted(() => () => undefined)
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>()
+  return { ...actual, default: { ...actual, fsyncSync: noopFsyncSync }, fsyncSync: noopFsyncSync }
+})
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>()
+  return { ...actual, default: { ...actual, fsyncSync: noopFsyncSync }, fsyncSync: noopFsyncSync }
+})
+
 const mockEmitNervesEvent = vi.hoisted(() => vi.fn())
 vi.mock("../../../nerves/runtime", () => ({
   emitNervesEvent: (...args: any[]) => mockEmitNervesEvent(...args),
@@ -14,7 +24,7 @@ import { buildHabitPrivateWakeCommand } from "../../../heart/daemon/habit-privat
 import { readPrivateTurnLedger } from "../../../heart/private-runtime"
 import { readHabitLastRun } from "../../../heart/habits/habit-runtime-state"
 import { listHabitRunReceipts } from "../../../arc/flight-recorder"
-import { claimExternalEvent, commitExternalEventDisposition, failExternalEventAttempt, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, reconcileExternalEvent, recordExternalEvent } from "../../../heart/external-events/router"
+import { claimExternalEvent, commitExternalEventDisposition, externalEventRecordPath, failExternalEventAttempt, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, reconcileExternalEvent, recordExternalEvent } from "../../../heart/external-events/router"
 import { cacheProviderCredentialRecords, createProviderCredentialRecord, resetProviderCredentialCache } from "../../../heart/provider-credentials"
 import { clearProviderReadinessCache, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import * as providerBindingResolver from "../../../heart/provider-binding-resolver"
@@ -1427,90 +1437,95 @@ describe("daemon command plane branches", () => {
       priority: "high",
     } as const
 
-    const first = await daemon.handleCommand(command)
-    const duplicate = await daemon.handleCommand(command)
+    try {
+      const first = await daemon.handleCommand(command)
+      const duplicate = await daemon.handleCommand(command)
 
-    expect(first).toMatchObject({
-      ok: true,
-      message: expect.stringContaining("queued external event app-store-connect/feedback-1 as external-event:"),
-      data: {
-        event: expect.objectContaining({
+      expect(first).toMatchObject({
+        ok: true,
+        message: expect.stringContaining("queued external event app-store-connect/feedback-1 as external-event:"),
+        data: {
+          event: expect.objectContaining({
+            agent: "slugger",
+            source: "app-store-connect",
+            eventType: "feedback.created",
+            eventId: "feedback-1",
+            duplicateCount: 0,
+          }),
+          wake: expect.objectContaining({
+            message: "woke private runtime for slugger",
+          }),
+        },
+      })
+      expect(duplicate).toMatchObject({
+        ok: true,
+        message: "updated external event app-store-connect/feedback-1 without wake",
+        data: {
+          event: expect.objectContaining({ duplicateCount: 0 }),
+          receipt: null,
+          wake: null,
+        },
+      })
+
+      expect(router.send).not.toHaveBeenCalled()
+      expect(policyDeps.evaluatePolicy).toHaveBeenCalledWith(
+        expect.objectContaining({
           agent: "slugger",
-          source: "app-store-connect",
-          eventType: "feedback.created",
-          eventId: "feedback-1",
-          duplicateCount: 0,
+          origin: "daemon.private.wake",
+          reason: "external event app-store-connect/feedback.created",
+          triggerSource: "external-event",
+          budgetClass: "interactive",
+          idempotencyKey: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1",
+          originRefs: [
+            { kind: "external-event", id: "feedback-1", source: "app-store-connect", eventType: "feedback.created" },
+            { kind: "queue-receipt", id: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1" },
+            { kind: "daemon-command", id: "external.event.submit" },
+          ],
         }),
-        wake: expect.objectContaining({
-          message: "woke private runtime for slugger",
+        expect.any(Object),
+      )
+      expect(processManager.startAgent).toHaveBeenCalledTimes(1)
+      expect(processManager.sendToAgent).toHaveBeenCalledTimes(1)
+      expect(processManager.sendToAgent).toHaveBeenCalledWith("slugger", expect.objectContaining({
+        type: "message",
+        privateTurnDecision: expect.objectContaining({
+          idempotencyKey: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1",
         }),
-      },
-    })
-    expect(duplicate).toMatchObject({
-      ok: true,
-      message: "updated external event app-store-connect/feedback-1 without wake",
-      data: {
-        event: expect.objectContaining({ duplicateCount: 0 }),
-        receipt: null,
-        wake: null,
-      },
-    })
+        externalEvent: expect.objectContaining({ generation: 1, observationRevision: expect.any(String), claimOwner: expect.any(String) }),
+      }))
 
-    expect(router.send).not.toHaveBeenCalled()
-    expect(policyDeps.evaluatePolicy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        agent: "slugger",
-        origin: "daemon.private.wake",
-        reason: "external event app-store-connect/feedback.created",
-        triggerSource: "external-event",
-        budgetClass: "interactive",
-        idempotencyKey: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1",
-        originRefs: [
-          { kind: "external-event", id: "feedback-1", source: "app-store-connect", eventType: "feedback.created" },
-          { kind: "queue-receipt", id: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1" },
-          { kind: "daemon-command", id: "external.event.submit" },
-        ],
-      }),
-      expect.any(Object),
-    )
-    expect(processManager.startAgent).toHaveBeenCalledTimes(1)
-    expect(processManager.sendToAgent).toHaveBeenCalledTimes(1)
-    expect(processManager.sendToAgent).toHaveBeenCalledWith("slugger", expect.objectContaining({
-      type: "message",
-      privateTurnDecision: expect.objectContaining({
-        idempotencyKey: "external-event:slugger:app-store-connect:feedback-1:generation:1:attempt:1",
-      }),
-      externalEvent: expect.objectContaining({ generation: 1, observationRevision: expect.any(String), claimOwner: expect.any(String) }),
-    }))
-
-    const recordPath = path.join(externalEventRoot, "slugger", "app-store-connect", "feedback-1.json")
-    const record = JSON.parse(fs.readFileSync(recordPath, "utf-8")) as { duplicateCount: number; payloadPath: string }
-    expect(record).toMatchObject({
-      duplicateCount: 0,
-      payloadPath: "/tmp/feedback/event.json",
-    })
-    const pendingDir = path.join(bundlesRoot, "slugger.ouro", "state", "pending", "self", "inner", "dialog")
-    const pendingFiles = fs.readdirSync(pendingDir).filter((entry) => entry.endsWith(".json"))
-    expect(pendingFiles).toHaveLength(1)
-    const pending = JSON.parse(fs.readFileSync(path.join(pendingDir, pendingFiles[0]), "utf-8"))
-    expect(pending).toMatchObject({
-      from: "ouro-external-event",
-      friendId: "ouro-external-event",
-      channel: "external-event",
-      key: "app-store-connect:feedback-1",
-      delegatedFrom: {
+      const recordPath = path.join(externalEventRoot, "slugger", "app-store-connect", "feedback-1.json")
+      const record = JSON.parse(fs.readFileSync(recordPath, "utf-8")) as { duplicateCount: number; payloadPath: string }
+      expect(record).toMatchObject({
+        duplicateCount: 0,
+        payloadPath: "/tmp/feedback/event.json",
+      })
+      const pendingDir = path.join(bundlesRoot, "slugger.ouro", "state", "pending", "self", "inner", "dialog")
+      const pendingFiles = fs.readdirSync(pendingDir).filter((entry) => entry.endsWith(".json"))
+      expect(pendingFiles).toHaveLength(1)
+      const pending = JSON.parse(fs.readFileSync(path.join(pendingDir, pendingFiles[0]), "utf-8"))
+      expect(pending).toMatchObject({
+        from: "ouro-external-event",
         friendId: "ouro-external-event",
         channel: "external-event",
         key: "app-store-connect:feedback-1",
-      },
-      obligationStatus: "pending",
-      mode: "relay",
-    })
-    expect(pending.content).toContain("[External Event]")
-    expect(pending.content).toContain("type: feedback.created")
-    expect(pending.content).toContain("/tmp/feedback/screenshot-1.jpg")
-    expect(readPrivateTurnLedger(ledgerPath)).toHaveLength(1)
-    fs.rmSync(bundlesRoot, { recursive: true, force: true })
+        delegatedFrom: {
+          friendId: "ouro-external-event",
+          channel: "external-event",
+          key: "app-store-connect:feedback-1",
+        },
+        obligationStatus: "pending",
+        mode: "relay",
+      })
+      expect(pending.content).toContain("[External Event]")
+      expect(pending.content).toContain("type: feedback.created")
+      expect(pending.content).toContain("/tmp/feedback/screenshot-1.jpg")
+      expect(readPrivateTurnLedger(ledgerPath)).toHaveLength(1)
+    } finally {
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+      fs.rmSync(externalEventRoot, { recursive: true, force: true })
+      fs.rmSync(ledgerPath, { force: true })
+    }
   })
 
   it("wakes the running Butler for an event saved under the Butler's other name", async () => {
@@ -2391,14 +2406,28 @@ describe("daemon command plane branches", () => {
     const externalEventRoot = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-provider-batch-root-"))
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-provider-batch-bundles-"))
     const ledgerPath = path.join(os.tmpdir(), `legacy-provider-batch-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
-    const records = Array.from({ length: 158 }, (_, index) => deadLetter({
+    const template = deadLetter({
       root: externalEventRoot,
-      eventId: `legacy-${String(index).padStart(3, "0")}`,
+      eventId: "legacy-000",
       error: "private-runtime wake denied for slugger: provider lane resolution failed",
-    }))
-    for (const record of records) {
-      fs.writeFileSync(record.recordPath, `${JSON.stringify({ ...record, updatedAt: "2099-01-01T00:00:00.000Z", version: record.version + 1 }, null, 2)}\n`)
-    }
+    })
+    const records = Array.from({ length: 158 }, (_, index) => {
+      const eventId = `legacy-${String(index).padStart(3, "0")}`
+      const recordPath = externalEventRecordPath(externalEventRoot, {
+        agent: template.agent,
+        source: template.source,
+        eventId,
+      })
+      const record = {
+        ...template,
+        eventId,
+        recordPath,
+        updatedAt: "2099-01-01T00:00:00.000Z",
+        version: template.version + 1,
+      }
+      fs.writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`)
+      return record
+    })
     const agentRoot = writeProviderBundle(bundlesRoot)
     const credentialRevision = cacheMinimaxCredential()
     const policyDeps = privateRuntimePolicyDeps(ledgerPath, "allow")
