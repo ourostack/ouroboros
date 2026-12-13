@@ -301,6 +301,22 @@ describe("config-registry", () => {
       expect(enabledEntry?.validate).toBeDefined()
       expect(enabledEntry!.validate!(42)).toContain("expected boolean")
     })
+
+    it("validates context.maxAutoContinuations bounds and types", async () => {
+      emitTestEvent("validates context.maxAutoContinuations")
+      const { getRegistryEntry } = await import("../../heart/config-registry")
+      const entry = getRegistryEntry("context.maxAutoContinuations")
+      expect(entry).toBeDefined()
+      expect(entry!.tier).toBe("self")
+      expect(entry!.default).toBe(2)
+      expect(entry!.validate!(0)).toBeUndefined()
+      expect(entry!.validate!(2)).toBeUndefined()
+      expect(entry!.validate!(10)).toBeUndefined()
+      expect(entry!.validate!(-1)).toContain("expected integer between 0 and 10")
+      expect(entry!.validate!(11)).toContain("expected integer between 0 and 10")
+      expect(entry!.validate!(1.5)).toContain("expected integer")
+      expect(entry!.validate!("2")).toContain("expected number")
+    })
   })
 })
 

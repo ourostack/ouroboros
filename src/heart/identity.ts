@@ -132,6 +132,7 @@ export interface AgentConfig {
     maxTokens?: number
     contextMargin?: number
     maxStepsPerTurn?: number
+    maxAutoContinuations?: number
   }
   logging?: {
     level?: LogLevel

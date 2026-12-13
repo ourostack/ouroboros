@@ -1704,7 +1704,7 @@ function buildAuthFailureGuidance(provider: ProviderId, model: string, agentName
   return lines.join("\n")
 }
 
-type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }
+type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; endedAtStepLimitWithProgress?: boolean }
 
 /** The window in estimated tokens: the budget counts characters ÷ 4, so shrink it by what the provider measured those to be worth. */
 function budgetWindow(model: string): number {
@@ -2045,8 +2045,10 @@ async function runCountedTurn(
   // The iteration whose tool calls last made progress. The budget grows when any of the last few iterations did, so one
   // step without progress at the boundary (a speak, a check that exits 1, a rejected call) does not end a working turn.
   let lastProgressIteration = 0;
+  let lastLoopGuardIteration = 0;
   const progressedRecently = (): boolean => lastProgressIteration > 0 && lastProgressIteration >= providerIterations - STEP_BUDGET_EXTENSION
   let stepReportIteration: number | null = null;
+  let stepBudgetExhaustedWithProgress = false;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
@@ -2619,13 +2621,16 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard()
         stepReportIteration = providerIterations + 1
         stepReportTool = wrapUpTool
+        stepBudgetExhaustedWithProgress = stepBudget >= stepBudgetCeiling
+          && progressedRecently()
+          && lastLoopGuardIteration < lastProgressIteration
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
           { role: "user", content: wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION },
         ])
         callbacks.onClearText?.()
         turnTally.stepBudgetExhausted()
-        emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up; requesting a ${wrapUpTool}-only progress report`, meta: { stepBudget, providerIterations } })
+        emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up; requesting a ${wrapUpTool}-only progress report`, meta: { stepBudget, providerIterations, progressedRecently: stepBudgetExhaustedWithProgress } })
         continue
       }
       // Phase annotation for Codex provider
@@ -3331,7 +3336,10 @@ async function runCountedTurn(
             executionRejections.set(entry.call.id, "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued.")
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
-            if (loop.stuck) executionRejections.set(entry.call.id, `loop guard: ${loop.message}`)
+            if (loop.stuck) {
+              lastLoopGuardIteration = providerIterations
+              executionRejections.set(entry.call.id, `loop guard: ${loop.message}`)
+            }
           }
         }
         if (executionRejections.size > 0) {
@@ -3823,11 +3831,13 @@ async function runCountedTurn(
     message: "runAgent turn completed",
     meta: { done, sawPonder, sawQuerySession, sawBridgeManage },
   });
+  const endedAtStepLimitWithProgress = stepBudgetExhaustedWithProgress && (outcome === "settled" || outcome === "rested");
   return {
     usage: lastUsage,
     outcome,
     completion,
     ...(suspension ? { suspension } : {}),
     ...(terminalError ? { error: terminalError, errorClassification: terminalErrorClassification } : {}),
+    ...(endedAtStepLimitWithProgress ? { endedAtStepLimitWithProgress: true } : {}),
   };
 }

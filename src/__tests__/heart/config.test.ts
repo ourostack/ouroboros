@@ -454,6 +454,7 @@ describe("getContextConfig", () => {
         maxTokens: 100000,
         contextMargin: 25,
         maxStepsPerTurn: 40,
+        maxAutoContinuations: 3,
       },
       phrases: {
         thinking: ["working"],
@@ -477,6 +478,7 @@ describe("getContextConfig", () => {
     expect(ctx.maxTokens).toBe(100000)
     expect(ctx.contextMargin).toBe(25)
     expect(ctx.maxStepsPerTurn).toBe(40)
+    expect(ctx.maxAutoContinuations).toBe(3)
   })
 
   it("returns defaults when not configured", async () => {
@@ -488,6 +490,7 @@ describe("getContextConfig", () => {
 
     expect(ctx.maxTokens).toBe(80000)
     expect(ctx.contextMargin).toBe(20)
+    expect(ctx.maxAutoContinuations).toBeUndefined()
   })
 
   it("falls back per-field defaults when agent.json context has invalid types", async () => {

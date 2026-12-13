@@ -247,6 +247,15 @@ const registryData: ConfigRegistryEntry[] = [
     validate: validateInteger(8, 200),
   },
   {
+    path: "context.maxAutoContinuations",
+    tier: "self",
+    description: "Maximum automatic continuation turns when a turn hits its step ceiling while making progress.",
+    default: 2,
+    effects: "When a turn ends at the hard step ceiling with work in progress, the harness starts up to this many follow-up turns at once. Set to 0 to disable.",
+    topics: ["context", "turn", "steps", "limit", "continuation", "performance"],
+    validate: validateInteger(0, 10),
+  },
+  {
     path: "phrases.thinking",
     tier: "self",
     description: "Array of phrases displayed while the agent is thinking.",
