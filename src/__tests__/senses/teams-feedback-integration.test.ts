@@ -273,6 +273,42 @@ describe("actual Teams feedback adapter and leased pipeline", () => {
     }) }))
   })
 
+  it("never opens an HttpStream informative bubble on an edited message (messageUpdate) that observes or throws", async () => {
+    state.sdkRealTransport = true
+    vi.resetModules()
+    const { startTeamsApp } = await import("../../senses/teams")
+    startTeamsApp()
+    state.run
+      .mockImplementationOnce(async (_messages, callbacks: ChannelCallbacks) => {
+        callbacks.onModelStart()
+        callbacks.onToolStart("observe", { reason: "nothing to add" })
+        return { outcome: "observed" }
+      })
+      .mockImplementationOnce(async (_messages, callbacks: ChannelCallbacks) => {
+        callbacks.onModelStart()
+        throw new Error("fixture edit turn failure")
+      })
+
+    const editObserve = {
+      ...sdkActivity("Edited text that gets observed."),
+      type: "messageUpdate",
+      channelData: { eventType: "editMessage" },
+    }
+    const editThrow = {
+      ...sdkActivity("Edited text whose turn throws."),
+      type: "messageUpdate",
+      channelData: { eventType: "editMessage" },
+    }
+    await state.processActivity!(editObserve)
+    await state.processActivity!(editThrow)
+
+    // Plain typing went out via ctx.send, never as HttpStream informative updates, so HttpStream.close()
+    // had no open stream to abandon with "This response was stopped".
+    expect(state.sdkHttpBodies.filter(value => (value.channelData as { streamType?: string } | undefined)?.streamType === "informative")).toEqual([])
+    expect(state.sdkHttpBodies.filter(value => value.type === "message")).toEqual([])
+    expect(state.requestEvents.filter(event => event.event === "teams.sdk_log" && event.message.includes("no text or attachments"))).toEqual([])
+  })
+
   it("delivers long SDK output as bounded single-attempt messages without an SDK stream resend", async () => {
     state.sdkRealTransport = true
     vi.resetModules()

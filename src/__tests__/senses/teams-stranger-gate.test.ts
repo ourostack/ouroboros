@@ -371,12 +371,13 @@ describe("teams stranger gate integration (pipeline-based)", () => {
       },
     )
 
+    expect(stream.update).not.toHaveBeenCalled()
     expect(stream.emit).toHaveBeenCalledWith("I'm sorry, I'm not allowed to talk to strangers")
     expect(mockRunAgent).not.toHaveBeenCalled()
   })
 
-  it("silently drops when pipeline gate rejects with stranger_silent_drop", async () => {
-    mockHandleInboundTurn.mockResolvedValueOnce({
+  it("silently drops without opening a stream or typing when pipeline gate rejects with stranger_silent_drop", async () => {
+    const gateReject = {
       resolvedContext: {
         friend: {
           id: "friend-1",
@@ -403,19 +404,17 @@ describe("teams stranger gate integration (pipeline-based)", () => {
         allowed: false,
         reason: "stranger_silent_drop",
       },
-    })
+    }
+    mockHandleInboundTurn.mockResolvedValueOnce(gateReject).mockResolvedValueOnce(gateReject)
 
     const { handleTeamsMessage } = await import("../../senses/teams")
 
-    const stream = {
-      update: vi.fn(),
-      emit: vi.fn(),
-      close: vi.fn(),
-    }
+    const informativeStream = { update: vi.fn(), emit: vi.fn(), close: vi.fn() }
+    const typingStream = { update: vi.fn(), emit: vi.fn(), close: vi.fn(), advisoryTyping: true }
 
     await handleTeamsMessage(
       "hello again",
-      stream as any,
+      informativeStream as any,
       "conv-1",
       {
         signin: vi.fn(async () => undefined),
@@ -424,8 +423,22 @@ describe("teams stranger gate integration (pipeline-based)", () => {
         displayName: "Unknown",
       },
     )
+    await handleTeamsMessage(
+      "hello again",
+      typingStream as any,
+      "conv-2",
+      {
+        signin: vi.fn(async () => undefined),
+        aadObjectId: "aad-user-1",
+        tenantId: "tenant-1",
+        displayName: "Unknown",
+      },
+    )
 
-    expect(stream.emit).not.toHaveBeenCalled()
+    expect(informativeStream.update).not.toHaveBeenCalled()
+    expect(informativeStream.emit).not.toHaveBeenCalled()
+    expect(typingStream.update).not.toHaveBeenCalled()
+    expect(typingStream.emit).not.toHaveBeenCalled()
     expect(mockRunAgent).not.toHaveBeenCalled()
   })
 })

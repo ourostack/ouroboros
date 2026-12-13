@@ -681,6 +681,22 @@ describe("Teams adapter - proactive >4000 finalization", () => {
     expect(mockStream.update).toHaveBeenCalledTimes(1)
   })
 
+  it("with deferUpdatesUntilContent, informative updates never open an empty stream before text", async () => {
+    vi.resetModules()
+    const teams = await import("../../senses/teams")
+    const callbacks = teams.createTeamsCallbacks(mockStream as any, controller, vi.fn(), { deferUpdatesUntilContent: true })
+    callbacks.onModelStart()
+    callbacks.onToolStart("read_file", { path: "package.json" })
+    callbacks.onError(new Error("transient"), "transient")
+    vi.advanceTimersByTime(teams.TYPING_KEEPALIVE_MS)
+    expect(mockStream.update).not.toHaveBeenCalled()
+    callbacks.onTextChunk("a".repeat(200))
+    vi.advanceTimersByTime(teams.DEFAULT_FLUSH_INTERVAL_MS)
+    callbacks.onError(new Error("transient"), "transient")
+    expect(mockStream.update).toHaveBeenCalledTimes(1)
+    callbacks.stopTimers()
+  })
+
   it("at 3999 chars: no finalization yet", async () => {
     const teams = await import("../../senses/teams")
     const sendMessage = vi.fn().mockResolvedValue(undefined)
@@ -6985,8 +7001,223 @@ describe("Teams adapter - pipeline integration (U7)", () => {
       displayName: "Stranger",
     })
 
-    // No emit for silent drop
+    // No update or emit for silent drop — stream is never opened
+    expect(mockStream.update).not.toHaveBeenCalled()
     expect(mockStream.emit).not.toHaveBeenCalled()
+  })
+
+  it("declined turn without running agent (e.g. homeElsewhere) opens no stream and emits no fallback", async () => {
+    vi.resetModules()
+    const { mockHandleInboundTurn } = mockPipelineDeps()
+    mockHandleInboundTurn.mockResolvedValueOnce({
+      resolvedContext: {
+        friend: { id: "mock-uuid", name: "Owner", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, createdAt: "2026-01-01", updatedAt: "2026-01-01", schemaVersion: 1 },
+        channel: { channel: "teams", availableIntegrations: [], supportsMarkdown: true, supportsStreaming: true, supportsRichCards: true, maxMessageLength: 28000 },
+      },
+      gateResult: { allowed: true },
+    })
+    const teams = await import("../../senses/teams")
+    const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+    await teams.handleTeamsMessage("hello", mockStream as any, "conv-homed-elsewhere", {
+      signin: vi.fn(),
+      aadObjectId: "aad-user-123",
+      tenantId: "tenant-abc",
+      displayName: "Owner",
+    })
+
+    expect(mockStream.update).not.toHaveBeenCalled()
+    expect(mockStream.emit).not.toHaveBeenCalled()
+  })
+
+  it("superseded turn without replay releases held notices, stops timers, and never opens an informative-only stream", async () => {
+    vi.resetModules()
+    vi.useFakeTimers()
+    try {
+      const heldNoticeDelivery = { confirm: vi.fn(), release: vi.fn() }
+      const runAgentFn = vi.fn().mockImplementation(async (_msgs: any, callbacks: any) => {
+        callbacks.onModelStart()
+        callbacks.onToolStart("read_file", { path: "package.json" })
+        return { usage: undefined, outcome: "superseded" }
+      })
+      const { mockHandleInboundTurn } = mockPipelineDeps({ runAgentFn })
+      mockHandleInboundTurn.mockImplementationOnce(async (input: any) => {
+        const resolvedContext = await input.friendResolver.resolve()
+        const session = await input.sessionLoader.loadOrCreate()
+        const res = await input.runAgent(session.messages, input.callbacks, input.channel, input.signal, input.runAgentOptions)
+        return {
+          resolvedContext,
+          gateResult: { allowed: true },
+          usage: res.usage,
+          turnOutcome: res.outcome,
+          sessionPath: session.sessionPath,
+          messages: session.messages,
+          heldNoticeDelivery,
+        }
+      })
+      const teams = await import("../../senses/teams")
+      const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+      await teams.handleTeamsMessage("hello", mockStream as any, "conv-superseded-silent", {
+        signin: vi.fn(),
+        aadObjectId: "aad-user-123",
+        tenantId: "tenant-abc",
+        displayName: "Test User",
+      })
+
+      vi.advanceTimersByTime(10_000)
+      expect(mockStream.update).not.toHaveBeenCalled()
+      expect(mockStream.emit).not.toHaveBeenCalled()
+      expect(heldNoticeDelivery.release).toHaveBeenCalledTimes(1)
+      expect(heldNoticeDelivery.confirm).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("superseded turn with replacement replay skips premature fallback and delivers only the replacement answer", async () => {
+    vi.resetModules()
+    vi.doMock("../../heart/turn-coordinator", () => ({
+      createTurnCoordinator: vi.fn(() => ({
+        drainFollowUps: vi.fn().mockReturnValue([{ text: "stop, answer this instead", effect: "clear_and_supersede" }]),
+        withTurnLock: vi.fn(),
+        isTurnActive: vi.fn().mockReturnValue(false),
+        enqueueFollowUp: vi.fn(),
+        tryBeginTurn: vi.fn().mockReturnValue(true),
+        endTurn: vi.fn(),
+      })),
+    }))
+    const runAgentFn = vi.fn()
+      .mockImplementationOnce(async (_msgs: any, callbacks: any, _ch: any, _sig: any, opts: any) => {
+        callbacks.onModelStart()
+        callbacks.onTextChunk("stale partial")
+        opts?.drainSteeringFollowUps?.()
+        return { usage: undefined, outcome: "superseded" }
+      })
+      .mockImplementationOnce(async (msgs: any[], callbacks: any) => {
+        callbacks.onTextChunk("Fresh replacement answer.")
+        msgs.push({ role: "assistant", content: "Fresh replacement answer." })
+        return { usage: undefined, outcome: "settled" }
+      })
+    const { mockHandleInboundTurn } = mockPipelineDeps({ runAgentFn })
+    mockHandleInboundTurn.mockImplementation(async (input: any) => {
+      const resolvedContext = await input.friendResolver.resolve()
+      const session = await input.sessionLoader.loadOrCreate()
+      const res = await input.runAgent(session.messages, input.callbacks, input.channel, input.signal, input.runAgentOptions)
+      return {
+        resolvedContext,
+        gateResult: { allowed: true },
+        usage: res.usage,
+        turnOutcome: res.outcome,
+        sessionPath: session.sessionPath,
+        messages: session.messages,
+      }
+    })
+    const teams = await import("../../senses/teams")
+    const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+    await teams.handleTeamsMessage("first ask", mockStream as any, "conv-superseded-replay", {
+      signin: vi.fn(),
+      aadObjectId: "aad-user-123",
+      tenantId: "tenant-abc",
+      displayName: "Test User",
+    })
+
+    expect(runAgentFn).toHaveBeenCalledTimes(2)
+    expect(mockStream.emit).toHaveBeenCalledTimes(1)
+    expect(mockStream.emit).toHaveBeenCalledWith(aiLabeled("Fresh replacement answer."))
+    expect(mockStream.update).not.toHaveBeenCalled()
+  })
+
+  it.each(["observed", "rested", "aborted", "suspended"] as const)("turn with %s outcome and no text leaves no informative-only stream and emits no fallback", async (outcome) => {
+    vi.resetModules()
+    const runAgentFn = vi.fn().mockImplementation(async (_msgs: any, callbacks: any) => {
+      callbacks.onModelStart()
+      callbacks.onToolStart("observe", { reason: "nothing to add" })
+      return { usage: undefined, outcome }
+    })
+    const { mockHandleInboundTurn } = mockPipelineDeps({ runAgentFn })
+    mockHandleInboundTurn.mockImplementationOnce(async (input: any) => {
+      const resolvedContext = await input.friendResolver.resolve()
+      const session = await input.sessionLoader.loadOrCreate()
+      const res = await input.runAgent(session.messages, input.callbacks, input.channel, input.signal, input.runAgentOptions)
+      return {
+        resolvedContext,
+        gateResult: { allowed: true },
+        usage: res.usage,
+        turnOutcome: res.outcome,
+        sessionPath: session.sessionPath,
+        messages: session.messages,
+      }
+    })
+    const teams = await import("../../senses/teams")
+    const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+    await teams.handleTeamsMessage("just checking", mockStream as any, `conv-${outcome}`, {
+      signin: vi.fn(),
+      aadObjectId: "aad-user-123",
+      tenantId: "tenant-abc",
+      displayName: "Test User",
+    })
+
+    expect(mockStream.update).not.toHaveBeenCalled()
+    expect(mockStream.emit).not.toHaveBeenCalled()
+  })
+
+  it("thrown turn after model and tool activity stops background timers and never opens an informative-only stream", async () => {
+    vi.resetModules()
+    vi.useFakeTimers()
+    try {
+      const runAgentFn = vi.fn().mockImplementation(async (_msgs: any, callbacks: any) => {
+        callbacks.onModelStart()
+        callbacks.onToolStart("read_file", { path: "package.json" })
+        throw new Error("provider crashed")
+      })
+      mockPipelineDeps({ runAgentFn })
+      const teams = await import("../../senses/teams")
+      const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+      await expect(teams.handleTeamsMessage("hello", mockStream as any, "conv-throw", {
+        signin: vi.fn(),
+        aadObjectId: "aad-user-123",
+        tenantId: "tenant-abc",
+        displayName: "Test User",
+      })).rejects.toThrow("provider crashed")
+
+      vi.advanceTimersByTime(10_000)
+      expect(mockStream.update).not.toHaveBeenCalled()
+      expect(mockStream.emit).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("normal answered turn on an informative stream defers updates until content is emitted and closes cleanly with final text", async () => {
+    vi.resetModules()
+    const runAgentFn = vi.fn().mockImplementation(async (msgs: any[], callbacks: any) => {
+      callbacks.onModelStart()
+      callbacks.onTextChunk("First part of the reply.")
+      await callbacks.flushNow?.()
+      callbacks.onToolStart("read_file", { path: "package.json" })
+      callbacks.onTextChunk(" Second part.")
+      msgs.push({ role: "assistant", content: "First part of the reply. Second part." })
+      return { usage: undefined, outcome: "settled" }
+    })
+    mockPipelineDeps({ runAgentFn })
+    const teams = await import("../../senses/teams")
+    const mockStream = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
+
+    await teams.handleTeamsMessage("hello", mockStream as any, "conv-normal-stream", {
+      signin: vi.fn(),
+      aadObjectId: "aad-user-123",
+      tenantId: "tenant-abc",
+      displayName: "Test User",
+    })
+
+    // First emit arrives before any update, so the stream already holds text when status updates flow.
+    expect(mockStream.emit).toHaveBeenCalledTimes(2)
+    expect(mockStream.update).toHaveBeenCalledTimes(1)
+    expect(mockStream.emit.mock.invocationCallOrder[0]).toBeLessThan(mockStream.update.mock.invocationCallOrder[0])
   })
 
   it("slash commands route through pipeline and handle /new via command result", async () => {
@@ -7017,8 +7248,10 @@ describe("Teams adapter - pipeline integration (U7)", () => {
       displayName: "Test User",
     })
 
-    // Slash commands now route through pipeline
+    // Slash commands now route through pipeline without opening an informative stream or emitting a duplicate fallback
     expect(mockHandleInboundTurn).toHaveBeenCalled()
+    expect(mockStream.update).not.toHaveBeenCalled()
+    expect(mockStream.emit).toHaveBeenCalledTimes(1)
     expect(mockStream.emit).toHaveBeenCalledWith(expect.stringContaining("session cleared"))
   })
 
