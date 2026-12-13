@@ -5,7 +5,8 @@
 //! every hunk is applied in memory before a single byte is written to disk, guaranteeing
 //! all-or-nothing atomicity on validation or context-match failure.
 
-use crate::fs::contain;
+use crate::diagnose;
+use crate::fs::{contain, same_name_hint};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -146,7 +147,7 @@ impl PatchTools {
                     let target = self.contain_file(&canonical_root, path)?;
                     if current_state(&staged, &target)?.is_some() {
                         return Err(format!(
-                            "patch failed at `{path}`: cannot add file that already exists"
+                            "patch failed at `{path}`: cannot add file that already exists; change it with hunks against its current text, or replace it whole with write_file"
                         ));
                     }
                     let content = join_lines(lines, *trailing_newline, "\n");
@@ -164,7 +165,8 @@ impl PatchTools {
                     let target = self.contain_file(&canonical_root, path)?;
                     let Some(existing) = current_state(&staged, &target)? else {
                         return Err(format!(
-                            "patch failed at `{path}`: cannot delete file that does not exist"
+                            "patch failed at `{path}`: cannot delete file that does not exist{}",
+                            self.missing_hint(&staged, &target, path)
                         ));
                     };
                     if !hunks.is_empty() {
@@ -197,7 +199,8 @@ impl PatchTools {
                     };
                     let Some(existing) = current_state(&staged, &src)? else {
                         return Err(format!(
-                            "patch failed at `{path}`: target file does not exist"
+                            "patch failed at `{path}`: target file does not exist{}",
+                            self.missing_hint(&staged, &src, path)
                         ));
                     };
                     if dst != src && current_state(&staged, &dst)?.is_some() {
@@ -314,6 +317,21 @@ impl PatchTools {
             hunks_applied: total_hunks,
             files: summary_files,
         })
+    }
+
+    /// Why a file the patch changes is missing: an earlier operation in the same patch removed
+    /// it, or it is not there at all and files with its name may be.
+    fn missing_hint(
+        &self,
+        staged: &BTreeMap<PathBuf, StagedContent>,
+        target: &Path,
+        requested: &str,
+    ) -> String {
+        if matches!(staged.get(target), Some(StagedContent::Deleted)) {
+            " (an earlier operation in this patch deletes or moves it)".into()
+        } else {
+            same_name_hint(&self.root, requested)
+        }
     }
 
     fn contain_file(&self, canonical_root: &Path, requested: &str) -> Result<PathBuf, String> {
@@ -442,6 +460,59 @@ fn find_matches(file_lines: &[String], start_from: usize, expected: &[&str]) -> 
     hits
 }
 
+/// The file's lines as they are on disk. Nothing is written when a patch fails, so a failed
+/// hunk is explained against these: they carry the line numbers a fresh read_file shows.
+fn on_disk_lines(original: &str) -> Vec<String> {
+    split_content(original).0
+}
+
+/// Where a hunk that fits more than one place sits in the file on disk.
+fn where_on_disk(original: &str, old_lines: &[&str]) -> String {
+    let starts: Vec<usize> = diagnose::block_positions(&on_disk_lines(original), old_lines)
+        .into_iter()
+        .map(|s| s + 1)
+        .collect();
+    match starts.len() {
+        0 => "an earlier hunk in this patch made those places".into(),
+        1 => format!(
+            "on disk it starts at line {} only, but an earlier hunk in this patch adds another place",
+            starts[0]
+        ),
+        _ => format!("it starts at lines {}", diagnose::line_list(&starts)),
+    }
+}
+
+/// Why a hunk's context and removed lines fit nowhere in the file: the closest lines and what
+/// differs, an earlier hunk of the same patch that changed them, or a misplaced end-of-file mark.
+fn miss_detail(original: &str, hunk: &Hunk, old_lines: &[&str], new_lines: &[&str]) -> String {
+    let on_disk = on_disk_lines(original);
+    let file: Vec<&str> = on_disk.iter().map(String::as_str).collect();
+    if let Some(&at) = diagnose::block_positions(&file, old_lines).last() {
+        let span = diagnose::lines_span(at + 1, at + old_lines.len());
+        return if hunk.eof_anchor && at + old_lines.len() < file.len() {
+            format!(
+                "The hunk's lines are at {span}, but `*** End of File` says they end the file, which has {} lines; drop that marker to patch them where they are.",
+                file.len()
+            )
+        } else {
+            format!(
+                "The hunk's lines are at {span} of the file, but an earlier hunk in this patch changes them; merge the two hunks into one."
+            )
+        };
+    }
+    let expected = hunk
+        .old_start
+        .filter(|_| !hunk.eof_anchor)
+        .map(|s| s.saturating_sub(1));
+    diagnose::hunk_miss(
+        &file,
+        old_lines,
+        new_lines,
+        expected,
+        hunk.anchor.as_deref(),
+    )
+}
+
 fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<String, String> {
     let (mut lines, mut trailing_newline, line_ending) = split_content(original);
     let mut delta: isize = 0;
@@ -488,7 +559,8 @@ fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<Str
                 match candidates.len() {
                     0 => {
                         return Err(format!(
-                            "patch failed at `{display_path}` hunk #{hunk_num}: expected context did not match file contents"
+                            "patch failed at `{display_path}` hunk #{hunk_num}: expected context did not match file contents\n{}",
+                            miss_detail(original, hunk, &old_lines, &new_lines)
                         ));
                     }
                     1 => candidates[0],
@@ -501,8 +573,9 @@ fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<Str
                             best
                         } else {
                             return Err(format!(
-                                "patch failed at `{display_path}` hunk #{hunk_num}: hunk context matched {} locations and expected line {old_start} did not match",
-                                candidates.len()
+                                "patch failed at `{display_path}` hunk #{hunk_num}: hunk context matched {} locations and expected line {old_start} did not match; {}, so include more surrounding context or correct the `@@` line numbers",
+                                candidates.len(),
+                                where_on_disk(original, &old_lines)
                             ));
                         }
                     }
@@ -515,7 +588,8 @@ fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<Str
                 lines.len() - old_lines.len()
             } else {
                 return Err(format!(
-                    "patch failed at `{display_path}` hunk #{hunk_num}: expected end-of-file context did not match"
+                    "patch failed at `{display_path}` hunk #{hunk_num}: expected end-of-file context did not match\n{}",
+                    miss_detail(original, hunk, &old_lines, &new_lines)
                 ));
             }
         } else {
@@ -545,13 +619,15 @@ fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<Str
             match candidates.len() {
                 0 => {
                     return Err(format!(
-                        "patch failed at `{display_path}` hunk #{hunk_num}: expected context did not match file contents"
+                        "patch failed at `{display_path}` hunk #{hunk_num}: expected context did not match file contents\n{}",
+                        miss_detail(original, hunk, &old_lines, &new_lines)
                     ));
                 }
                 1 => candidates[0],
                 n => {
                     return Err(format!(
-                        "patch failed at `{display_path}` hunk #{hunk_num}: hunk context is ambiguous ({n} matches); include more surrounding context"
+                        "patch failed at `{display_path}` hunk #{hunk_num}: hunk context is ambiguous ({n} matches); {}, so include more surrounding context or an `@@` line naming text above the change",
+                        where_on_disk(original, &old_lines)
                     ));
                 }
             }
@@ -1071,7 +1147,7 @@ impl ToolExecutor for PatchTools {
         vec![
             ToolDescriptor::new(
                 "apply_patch",
-                "Apply a multi-file patch to UTF-8 text files inside the workspace root, supporting both standard unified diffs and Codex Begin Patch format for creating, modifying, moving, and deleting files. Validates every target path against workspace boundaries and verifies every hunk against current file contents before writing a single byte, so any failure leaves all files untouched and names the exact file and hunk. Modifies local workspace files and requires Friend or Family trust. Prefer apply_patch for coordinated multi-file or multi-hunk edits, and use write_file or edit_file for simple single-file changes.",
+                "Apply a multi-file patch to UTF-8 text files inside the workspace root, supporting both standard unified diffs and Codex Begin Patch format for creating, modifying, moving, and deleting files. Validates every target path against workspace boundaries and verifies every hunk against current file contents before writing a single byte, so any failure leaves all files untouched and names the exact file and hunk. When a hunk does not fit, the error shows the closest lines in the file with their line numbers and what differs, such as indentation, or says the patch already appears to be applied. Modifies local workspace files and requires Friend or Family trust. Prefer apply_patch for coordinated multi-file or multi-hunk edits, and use write_file or edit_file for simple single-file changes.",
                 json!({
                     "type": "object",
                     "required": ["patch"],

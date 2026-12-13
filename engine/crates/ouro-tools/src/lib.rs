@@ -2,7 +2,9 @@
 //! filesystem tools, sub-agent tools) and the Agent Plugins 1.0 loader with its embedded
 //! `skill-management` skill.
 
+mod diagnose;
 pub mod fs;
+mod grep;
 pub mod hackamore;
 pub mod jobs;
 pub mod patch;
@@ -10,6 +12,7 @@ pub mod plugins;
 pub mod search;
 pub mod shell;
 pub mod skills;
+mod text;
 pub mod toolset;
 pub mod vision;
 pub mod web;

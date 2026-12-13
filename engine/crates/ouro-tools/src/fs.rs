@@ -2,42 +2,71 @@
 //! `glob` and `grep`. A path that resolves (through `..` or a symlink) outside the root is
 //! refused before anything is touched.
 
+use crate::{diagnose, grep, text};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
+/// The largest file `edit_file` loads to change.
 const MAX_READ_BYTES: u64 = 1 << 20;
 const MAX_RESULTS: usize = 500;
+/// Files one directory walk visits before it stops.
+const MAX_WALK_FILES: usize = 50_000;
+/// Lines `read_file` shows when the call names no end.
+const DEFAULT_READ_LINES: i64 = 2_000;
+/// Bytes of numbered lines one `read_file` call returns.
+const MAX_READ_OUTPUT_BYTES: usize = 64 * 1024;
+/// The largest file `read_file` pages through, and `grep` searches when it is named as `path`.
+pub(crate) const MAX_SCAN_BYTES: u64 = 256 << 20;
+/// Files with the asked-for name suggested when a path does not exist.
+const SAME_NAME_SUGGESTIONS: usize = 5;
 
 pub struct FsTools {
     root: PathBuf,
 }
 
+/// `path` with `.` and `..` resolved by name alone, before any symlink is followed.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolves `requested` against `root` and proves the result stays inside it,
 /// rejecting traversal, escaping symlinks, and dangling symlinks fail-closed.
+///
+/// An absolute `requested` may spell the root canonically or as it was configured, through a
+/// symlinked parent (macOS's `/var` is `/private/var`); both name the same directory, and the
+/// rest of the path is checked component by component either way.
 pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
     if requested.contains('\0') {
         return Err("path contains NUL byte".into());
     }
-    let root = root
+    let canonical = root
         .canonicalize()
         .map_err(|e| format!("workspace root is unavailable: {e}"))?;
-    let joined = root.join(requested);
-    let mut lexical = PathBuf::new();
-    for part in joined.components() {
-        match part {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    let rel = lexical
-        .strip_prefix(&root)
-        .map_err(|_| format!("`{requested}` is outside the workspace"))?;
-    let mut cur = root.clone();
+    let lexical_path = lexical(&canonical.join(requested));
+    let configured = root.is_absolute().then(|| lexical(root));
+    let rel = lexical_path
+        .strip_prefix(&canonical)
+        .ok()
+        .or_else(|| {
+            configured
+                .as_deref()
+                .and_then(|c| lexical_path.strip_prefix(c).ok())
+        })
+        .ok_or_else(|| format!("`{requested}` is outside the workspace"))?;
+    let mut cur = canonical.clone();
     let mut components = rel.components();
     while let Some(comp) = components.next() {
         cur.push(comp.as_os_str());
@@ -46,7 +75,7 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
                 let real = cur.canonicalize().map_err(|_| {
                     format!("`{requested}` traverses a dangling or unreadable symlink")
                 })?;
-                if !real.starts_with(&root) {
+                if !real.starts_with(&canonical) {
                     return Err(format!("`{requested}` is outside the workspace"));
                 }
                 cur = real;
@@ -61,17 +90,18 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
             Err(e) => return Err(format!("cannot resolve `{requested}`: {e}")),
         }
     }
-    if cur.starts_with(&root) {
+    if cur.starts_with(&canonical) {
         Ok(cur)
     } else {
         Err(format!("`{requested}` is outside the workspace"))
     }
 }
 
-/// `*` and `?` stay inside one path segment; `**` crosses segments.
-fn glob_regex(pattern: &str) -> Result<Regex, String> {
+/// `*` and `?` stay inside one path segment; `**` crosses segments; `{a,b}` is either.
+pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     let mut out = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
+    let mut depth = 0usize;
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
@@ -86,6 +116,15 @@ fn glob_regex(pattern: &str) -> Result<Regex, String> {
             }
             '*' => out.push_str("[^/]*"),
             '?' => out.push_str("[^/]"),
+            '{' if chars[i + 1..].contains(&'}') => {
+                depth += 1;
+                out.push_str("(?:");
+            }
+            ',' if depth > 0 => out.push('|'),
+            '}' if depth > 0 => {
+                depth -= 1;
+                out.push(')');
+            }
             c => out.push_str(&regex::escape(&c.to_string())),
         }
         i += 1;
@@ -112,21 +151,81 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if kind.is_file() {
             out.push(path);
         }
-        if out.len() > 50_000 {
+        if out.len() > MAX_WALK_FILES {
             return;
         }
     }
 }
 
-fn rel(root: &Path, p: &Path) -> String {
+/// Regular files under `dir` in sorted order, skipping `.git`, and whether the walk stopped
+/// at its file limit before seeing them all.
+pub(crate) fn files_under(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let capped = files.len() > MAX_WALK_FILES;
+    files.truncate(MAX_WALK_FILES);
+    (files, capped)
+}
+
+pub(crate) fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
         .to_string_lossy()
         .replace('\\', "/")
 }
 
-fn text_of(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+/// Says `requested` does not exist and names files with the same name elsewhere in the
+/// workspace, the usual cause being a wrong directory.
+pub(crate) fn not_found(root: &Path, requested: &str) -> String {
+    format!(
+        "`{requested}` does not exist{}",
+        same_name_hint(root, requested)
+    )
+}
+
+/// The end of a "does not exist" sentence: the workspace files that have the requested file
+/// name (`". Files with that name: `a/x.rs`."`), or that none does.
+pub(crate) fn same_name_hint(root: &Path, requested: &str) -> String {
+    let name = Path::new(requested.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    let (Some(name), Ok(canonical)) = (name, root.canonicalize()) else {
+        return ".".into();
+    };
+    let (files, _) = files_under(&canonical);
+    let same: Vec<String> = files
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == name))
+        .map(|p| format!("`{}`", rel(&canonical, p)))
+        .collect();
+    if same.is_empty() {
+        return format!(
+            "; no file in the workspace is named `{name}` (glob finds files by pattern)."
+        );
+    }
+    let more = same.len().saturating_sub(SAME_NAME_SUGGESTIONS);
+    let listed = same
+        .into_iter()
+        .take(SAME_NAME_SUGGESTIONS)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!(". Files with that name: {listed}{more}.")
+}
+
+/// The file's text for an edit, or why it cannot be edited.
+fn text_of(root: &Path, requested: &str, path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => not_found(root, requested),
+        _ => e.to_string(),
+    })?;
+    if meta.is_dir() {
+        return Err(format!("`{requested}` is a directory, not a file"));
+    }
     if meta.len() > MAX_READ_BYTES {
         return Err(format!(
             "file is {} bytes; the limit is {MAX_READ_BYTES}",
@@ -137,11 +236,91 @@ fn text_of(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
 }
 
-fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
     input
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("`{key}` (string) is required"))
+}
+
+/// An optional whole-number argument. A number sent as a string, such as `"12"`, counts;
+/// anything else that is not a whole number is an error rather than silently ignored.
+pub(crate) fn int_arg(input: &Value, key: &str) -> Result<Option<i64>, String> {
+    let bad = |shown: &dyn std::fmt::Display| format!("`{key}` is a whole number, not {shown}");
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                    .map(|f| f as i64)
+            })
+            .map(Some)
+            .ok_or_else(|| bad(n)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| bad(&format!("`{s}`"))),
+        Some(other) => Err(bad(other)),
+    }
+}
+
+/// An optional whole-number argument that cannot be negative.
+pub(crate) fn uint_arg(input: &Value, key: &str) -> Result<Option<usize>, String> {
+    match int_arg(input, key)? {
+        Some(n) if n < 0 => Err(format!("`{key}` is 0 or more, not {n}")),
+        Some(n) => Ok(Some(n as usize)),
+        None => Ok(None),
+    }
+}
+
+/// An optional flag, `false` when absent. `"true"` and `"false"` as strings count.
+pub(crate) fn bool_arg(input: &Value, key: &str) -> Result<bool, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) if s.trim() == "true" => Ok(true),
+        Some(Value::String(s)) if s.trim() == "false" => Ok(false),
+        Some(other) => Err(format!("`{key}` is true or false, not {other}")),
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The 1-based, inclusive range of lines a `read_file` call asks for, from `start_line` and
+/// `end_line` (negative counts back from the last line) or the older `offset` and `limit`.
+fn read_range(a: &Value, total: usize) -> Result<(usize, usize), String> {
+    let total_i = total as i64;
+    let from_end = |n: i64| if n < 0 { total_i + n + 1 } else { n };
+    let start_arg = match int_arg(a, "start_line")? {
+        Some(n) => Some(n),
+        None => int_arg(a, "offset")?,
+    };
+    let start = start_arg.map_or(1, from_end).max(1);
+    let end = match int_arg(a, "end_line")? {
+        Some(raw) => {
+            let end = from_end(raw);
+            if end < start {
+                return Err(format!(
+                    "`end_line` {raw} comes before the first line asked for ({start}); the file has {}",
+                    plural(total, "line", "lines")
+                ));
+            }
+            end
+        }
+        None => {
+            let limit = int_arg(a, "limit")?.unwrap_or(DEFAULT_READ_LINES);
+            if limit < 1 {
+                return Err(format!("`limit` is 1 or more, not {limit}"));
+            }
+            start.saturating_add(limit - 1)
+        }
+    };
+    Ok((start as usize, end.min(total_i).max(0) as usize))
 }
 
 impl FsTools {
@@ -154,30 +333,88 @@ impl FsTools {
     }
 
     fn read_file(&self, a: &Value) -> Result<String, String> {
-        let path = contain(&self.root, str_arg(a, "path")?)?;
-        let text = text_of(&path)?;
-        let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
-        let lines: Vec<&str> = text.lines().collect();
-        let total = lines.len();
-        let shown: Vec<String> = lines
-            .iter()
-            .enumerate()
-            .skip(offset - 1)
-            .take(limit)
-            .map(|(i, l)| format!("{:>6}\t{l}", i + 1))
-            .collect();
-        let end = if shown.is_empty() {
-            0
-        } else {
-            (offset - 1 + shown.len()).min(total)
-        };
-        Ok(format!(
-            "{}\n[lines {}-{} of {total}]",
-            shown.join("\n"),
-            if shown.is_empty() { 0 } else { offset },
-            end
-        ))
+        let requested = str_arg(a, "path")?;
+        let path = contain(&self.root, requested)?;
+        let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => not_found(&self.root, requested),
+            _ => e.to_string(),
+        })?;
+        if meta.is_dir() {
+            return Err(format!(
+                "`{requested}` is a directory; list what is in it with glob (pattern `{}/*`)",
+                requested.trim_end_matches('/')
+            ));
+        }
+        if meta.len() > MAX_SCAN_BYTES {
+            return Err(format!(
+                "`{requested}` is {} MiB; read_file pages files up to {} MiB, so use shell (for example `sed -n '100,200p'` or `tail -n 200`) for this one",
+                meta.len() >> 20,
+                MAX_SCAN_BYTES >> 20
+            ));
+        }
+        let mut reader = text::open(&path).map_err(|e| e.to_string())?;
+        if text::looks_binary(&mut reader).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "`{requested}` is a binary file (it contains NUL bytes); read_file shows text, and view_image shows images"
+            ));
+        }
+        let total = text::count_lines(&path).map_err(|e| e.to_string())?;
+        if total == 0 {
+            return Ok("[the file is empty: 0 lines]".into());
+        }
+        let (start, end) = read_range(a, total)?;
+        if start > total {
+            return Ok(format!(
+                "[no lines shown: line {start} is past the last line, {total}]"
+            ));
+        }
+
+        let mut lines = text::Lines::new(reader);
+        lines.skip(start - 1).map_err(|e| e.to_string())?;
+        let mut shown: Vec<String> = Vec::new();
+        let (mut bytes, mut cut, mut last, mut full) = (0usize, 0usize, start - 1, false);
+        while last < end {
+            let Some(line) = lines.next_line().map_err(|e| e.to_string())? else {
+                break;
+            };
+            let (body, was_cut) = text::clip(&line.text, line.cut);
+            let entry = format!("{:>6}\t{body}", line.number);
+            if !shown.is_empty() && bytes + entry.len() + 1 > MAX_READ_OUTPUT_BYTES {
+                full = true;
+                break;
+            }
+            bytes += entry.len() + 1;
+            cut += usize::from(was_cut);
+            last = line.number;
+            shown.push(entry);
+        }
+        if shown.is_empty() {
+            return Ok(format!(
+                "[no lines shown: line {start} is past the last line, {total}]"
+            ));
+        }
+        let mut footer = format!("[lines {start}-{last} of {total}");
+        if full {
+            footer.push_str(&format!(
+                "; stopped at the {} KiB output limit",
+                MAX_READ_OUTPUT_BYTES / 1024
+            ));
+        }
+        if last < total {
+            footer.push_str(&format!("; continue with start_line {}", last + 1));
+        }
+        if cut > 0 {
+            footer.push_str(&format!(
+                "; {} cut to {} characters",
+                plural(cut, "long line", "long lines"),
+                text::MAX_LINE_CHARS
+            ));
+        }
+        if lines.lossy {
+            footer.push_str("; bytes that are not UTF-8 show as \u{fffd}");
+        }
+        footer.push(']');
+        Ok(format!("{}\n{footer}", shown.join("\n")))
     }
 
     fn write_file(&self, a: &Value) -> Result<String, String> {
@@ -195,7 +432,8 @@ impl FsTools {
     }
 
     fn edit_file(&self, a: &Value) -> Result<String, String> {
-        let path = contain(&self.root, str_arg(a, "path")?)?;
+        let requested = str_arg(a, "path")?;
+        let path = contain(&self.root, requested)?;
         let old = str_arg(a, "old")?;
         let new = str_arg(a, "new")?;
         let all = a
@@ -205,80 +443,70 @@ impl FsTools {
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
-        let text = text_of(&path)?;
-        let count = text.matches(old).count();
-        match (count, all) {
-            (0, _) => Err("`old` was not found; nothing changed".into()),
+        let text = text_of(&self.root, requested, &path)?;
+        let display = rel(&self.root()?, &path);
+
+        // `read_file` shows lines without their `\r`, so a multi-line `old` copied from it
+        // carries plain newlines; in a CRLF file the same text is there with `\r\n`.
+        let (mut wanted, mut replacement, mut note) = (Cow::Borrowed(old), Cow::Borrowed(new), "");
+        if !text.contains(old) && old.contains('\n') && text.contains("\r\n") {
+            let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+            let old_crlf = crlf(old);
+            if text.contains(&old_crlf) {
+                wanted = Cow::Owned(old_crlf);
+                replacement = Cow::Owned(crlf(new));
+                note = " (matched with the file's CRLF line endings)";
+            }
+        }
+
+        let starts: Vec<usize> = text
+            .match_indices(wanted.as_ref())
+            .map(|(i, _)| diagnose::line_at(&text, i))
+            .collect();
+        match (starts.len(), all) {
+            (0, _) => Err(diagnose::edit_miss(&display, &text, old, new)),
             (n, false) if n > 1 => Err(format!(
-                "`old` matches {n} places; add context to make it unique or set replace_all"
+                "`old` matches {n} places in {display}, at lines {}; add surrounding lines to make it unique, or set replace_all to change them all",
+                diagnose::line_list(&starts)
             )),
-            _ => {
+            (count, _) => {
                 let updated = if all {
-                    text.replace(old, new)
+                    text.replace(wanted.as_ref(), &replacement)
                 } else {
-                    text.replacen(old, new, 1)
+                    text.replacen(wanted.as_ref(), &replacement, 1)
                 };
                 std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+                // Where each replacement now starts: earlier ones shift the later ones.
+                let shift =
+                    replacement.matches('\n').count() as i64 - wanted.matches('\n').count() as i64;
+                let landed: Vec<usize> = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &line)| (line as i64 + k as i64 * shift).max(1) as usize)
+                    .collect();
+                let at = if count == 1 {
+                    format!("line {}", landed[0])
+                } else {
+                    format!("lines {}", diagnose::line_list(&landed))
+                };
                 Ok(format!(
-                    "replaced {count} occurrence(s) in {}",
-                    rel(&self.root()?, &path)
+                    "replaced {count} occurrence(s) in {display} at {at}{note}"
                 ))
             }
         }
     }
 
-    fn files_under(&self, base: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        walk(base, &mut files);
-        files
-    }
-
     fn glob(&self, a: &Value) -> Result<String, String> {
         let re = glob_regex(str_arg(a, "pattern")?)?;
         let root = self.root()?;
-        let found: Vec<String> = self
-            .files_under(&root)
+        let found: Vec<String> = files_under(&root)
+            .0
             .iter()
             .map(|p| rel(&root, p))
             .filter(|r| re.is_match(r))
             .take(MAX_RESULTS + 1)
             .collect();
         Ok(render_list(found))
-    }
-
-    fn grep(&self, a: &Value) -> Result<String, String> {
-        let re = Regex::new(str_arg(a, "pattern")?).map_err(|e| format!("bad pattern: {e}"))?;
-        let root = self.root()?;
-        let base = match a.get("path").and_then(Value::as_str) {
-            Some(p) => contain(&self.root, p)?,
-            None => root.clone(),
-        };
-        let only = match a.get("glob").and_then(Value::as_str) {
-            Some(g) => Some(glob_regex(g)?),
-            None => None,
-        };
-        let candidates = if base.is_file() {
-            vec![base]
-        } else {
-            self.files_under(&base)
-        };
-        let mut hits = Vec::new();
-        'files: for file in candidates {
-            let name = rel(&root, &file);
-            if only.as_ref().is_some_and(|g| !g.is_match(&name)) {
-                continue;
-            }
-            let Ok(text) = text_of(&file) else { continue };
-            for (i, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    hits.push(format!("{name}:{}:{line}", i + 1));
-                    if hits.len() > MAX_RESULTS {
-                        break 'files;
-                    }
-                }
-            }
-        }
-        Ok(render_list(hits))
     }
 }
 
@@ -303,16 +531,26 @@ fn schema(required: &[&str], props: Value) -> Value {
 
 impl ToolExecutor for FsTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let context_side = |side: &str| {
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": grep::MAX_CONTEXT,
+                "description": format!("Lines to show {side} each match in content mode; overrides context_lines on that side.")
+            })
+        };
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a UTF-8 text file inside the workspace root with 1-based line numbers and optional offset and limit pagination. Accepts a workspace-relative path (up to 1 MiB) and returns numbered lines plus a range footer; paths escaping the workspace or traversing external symlinks are refused. Read-only with no side effects. Use load_skill for skills and arc_query for state/ouro.db instead of reading raw SQLite files or scanning skill directories.",
+                "Read a UTF-8 text file inside the workspace root as numbered lines, by default the first 2000 lines or 64 KiB, ending with a footer that gives the range shown, the file's total line count and the start_line that continues. Accepts a workspace-relative path (or an absolute path inside the workspace, such as a shell call's full_output log) with an optional inclusive start_line and end_line, where negative numbers count back from the last line so start_line -100 shows the last 100, or the older offset and limit; files up to 256 MiB can be paged this way and lines over 2000 characters are cut. Read-only with no side effects; binary files and paths escaping the workspace are refused. Use load_skill for skills and arc_query for state/ouro.db instead of reading raw SQLite files or scanning skill directories.",
                 schema(
                     &["path"],
                     json!({
-                        "path": {"type": "string", "description": "Workspace-relative path to the UTF-8 text file."},
-                        "offset": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                        "path": {"type": "string", "description": "Workspace-relative path to the text file, or an absolute path inside the workspace such as a shell call's full_output."},
+                        "start_line": {"type": "integer", "description": "First line to show, 1-based; a negative number counts back from the last line (-1 is the last line). Same as offset."},
+                        "end_line": {"type": "integer", "description": "Last line to show, inclusive; a negative number counts back from the last line. Used instead of limit."},
+                        "offset": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1); start_line is the same and also takes negative numbers."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return when end_line is not given (default 2000)."}
                     }),
                 ),
             ),
@@ -330,7 +568,7 @@ impl ToolExecutor for FsTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "edit_file",
-                "Replace exact literal text in an existing UTF-8 workspace file while leaving the rest of the file untouched. Accepts path, old, new, and an optional replace_all flag (default false), returning the number of replacements; refuses when old is absent or matches multiple locations unless replace_all is true. Modifies local files inside the workspace boundary and requires Friend or Family trust. Use write_file when creating a new file or replacing the entire file, and call read_file first when you need exact surrounding lines.",
+                "Replace exact literal text in an existing UTF-8 workspace file while leaving the rest of the file untouched. Accepts path, old, new, and an optional replace_all flag (default false), returning the number of replacements and the lines they start on; refuses when old is absent or matches multiple locations unless replace_all is true, and a multi-line old written with plain newlines also matches a file that uses CRLF line endings. When old is absent the error shows the closest lines in the file with their line numbers and what differs, such as indentation or escaped line breaks, or says the edit already appears to be in place. Modifies local files inside the workspace boundary and requires Friend or Family trust. Use write_file when creating a new file or replacing the entire file, and call read_file first when you need exact surrounding lines.",
                 schema(
                     &["path", "old", "new"],
                     json!({
@@ -344,23 +582,28 @@ impl ToolExecutor for FsTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "glob",
-                "List files inside the workspace root whose relative paths match a glob pattern (`*` and `?` stay within one segment, `**` crosses directories), skipping `.git` and capping output at 500 paths. Accepts a glob pattern string and returns sorted relative paths or `no matches`. Read-only with no side effects. Prefer this over shell `find` for discovering workspace files, and use list_skills or arc_query rather than globbing skills or database files.",
+                "List files inside the workspace root whose relative paths match a glob pattern (`*` and `?` stay within one segment, `**` crosses directories, `{a,b}` matches either), skipping `.git` and capping output at 500 paths. Accepts a glob pattern string and returns sorted relative paths or `no matches`. Read-only with no side effects. Prefer this over shell `find` for discovering workspace files, and use list_skills or arc_query rather than globbing skills or database files.",
                 schema(
                     &["pattern"],
                     json!({
-                        "pattern": {"type": "string", "description": "Glob pattern relative to the workspace root (for example `src/**/*.rs`)."}
+                        "pattern": {"type": "string", "description": "Glob pattern relative to the workspace root (for example `src/**/*.rs` or `**/*.{ts,tsx}`)."}
                     }),
                 ),
             ),
             ToolDescriptor::new(
                 "grep",
-                "Search UTF-8 text files inside the workspace root with a regular expression, optionally scoped to a subdirectory or file path and a glob filter. Accepts pattern plus optional path and glob strings, returning up to 500 `file:line:text` matches. Read-only with no side effects. Prefer this over shell `grep` or `rg` for workspace text search, and use desk_search or arc_query for searching structured continuity memory.",
+                "Search text files inside the workspace root with a Rust regular expression, optionally limited to a file or directory path and a glob, where a glob without `/` such as `*.rs` or `*.{ts,tsx}` matches file names at any depth. Accepts pattern plus optional path, glob, case_insensitive, output_mode (`content`, the default, prints `file:line:text`; `files_with_matches` prints each matching file once; `count` prints matches per file and a total) and context_lines, before_lines or after_lines to add surrounding lines as `file-line-text` with `--` between groups, returning up to 500 matches or 64 KiB. Read-only with no side effects; binary files are skipped and files over 16 MiB are listed instead of searched unless named as path. Prefer this over shell `grep` or `rg` for workspace text search, including a shell call's full_output log, and use desk_search or arc_query for searching structured continuity memory.",
                 schema(
                     &["pattern"],
                     json!({
-                        "pattern": {"type": "string", "description": "Regular expression pattern to match against file lines."},
-                        "path": {"type": "string", "description": "Optional workspace-relative file or directory to restrict the search."},
-                        "glob": {"type": "string", "description": "Optional glob pattern to filter candidate relative file paths."}
+                        "pattern": {"type": "string", "description": "Rust regular expression matched against each line; escape ( ) [ ] { } . * + ? | ^ $ to match them literally."},
+                        "path": {"type": "string", "description": "Optional workspace-relative (or absolute in-workspace) file or directory to restrict the search."},
+                        "glob": {"type": "string", "description": "Optional glob over candidate files: without a `/` it matches file names at any depth (`*.rs`, `*.{ts,tsx}`), with one it matches workspace-relative paths (`src/**/*.rs`)."},
+                        "case_insensitive": {"type": "boolean", "description": "Set true to ignore letter case (default false)."},
+                        "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "`content` (default) prints matching lines as `file:line:text`; `files_with_matches` prints each matching file once; `count` prints `file:count` per file and a total."},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": grep::MAX_CONTEXT, "description": "Lines to show before and after each match in content mode (default 0)."},
+                        "before_lines": context_side("before"),
+                        "after_lines": context_side("after")
                     }),
                 ),
             ),
@@ -373,12 +616,60 @@ impl ToolExecutor for FsTools {
             "write_file" => self.write_file(&call.input),
             "edit_file" => self.edit_file(&call.input),
             "glob" => self.glob(&call.input),
-            "grep" => self.grep(&call.input),
+            "grep" => grep::grep(&self.root, &call.input),
             other => Err(format!("unknown tool `{other}`")),
         };
         match result {
             Ok(text) => ToolOutcome::ok(text),
             Err(e) => ToolOutcome::error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_take_brace_alternatives() {
+        let re = glob_regex("**/*.{ts,tsx}").unwrap();
+        assert!(re.is_match("a/b.ts") && re.is_match("c.tsx") && !re.is_match("d.js"));
+        let literal = glob_regex("weird{name").unwrap();
+        assert!(literal.is_match("weird{name"));
+    }
+
+    #[test]
+    fn numbers_sent_as_strings_count_and_junk_is_refused() {
+        let input = json!({"a": "12", "b": 3, "c": -4, "d": "x", "e": 2.0, "f": true});
+        assert_eq!(int_arg(&input, "a").unwrap(), Some(12));
+        assert_eq!(int_arg(&input, "b").unwrap(), Some(3));
+        assert_eq!(int_arg(&input, "e").unwrap(), Some(2));
+        assert_eq!(int_arg(&input, "missing").unwrap(), None);
+        assert!(int_arg(&input, "d").unwrap_err().contains("whole number"));
+        assert!(int_arg(&input, "f").is_err());
+        assert!(uint_arg(&input, "c").is_err());
+        assert!(bool_arg(&input, "f").unwrap());
+        assert!(bool_arg(&json!({"f": "yes"}), "f").is_err());
+    }
+
+    #[test]
+    fn read_ranges_resolve_from_either_end() {
+        let range = |input: Value| read_range(&input, 10);
+        assert_eq!(range(json!({})).unwrap(), (1, 10));
+        assert_eq!(
+            range(json!({"start_line": 3, "end_line": 5})).unwrap(),
+            (3, 5)
+        );
+        assert_eq!(range(json!({"offset": 4, "limit": 2})).unwrap(), (4, 5));
+        assert_eq!(range(json!({"start_line": -3})).unwrap(), (8, 10));
+        assert_eq!(range(json!({"start_line": -30})).unwrap(), (1, 10));
+        assert_eq!(
+            range(json!({"start_line": 2, "end_line": -2})).unwrap(),
+            (2, 9)
+        );
+        assert_eq!(range(json!({"start_line": 0})).unwrap(), (1, 10));
+        assert!(range(json!({"start_line": 5, "end_line": 4})).is_err());
+        assert!(range(json!({"limit": 0})).is_err());
+        assert_eq!(range(json!({"start_line": 20})).unwrap().0, 20);
     }
 }
