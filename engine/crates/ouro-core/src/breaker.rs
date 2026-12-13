@@ -99,17 +99,20 @@ impl LoopBreaker {
         self.steps
     }
 
+    fn is_poll(&self, name: &str) -> bool {
+        self.cfg
+            .poll_tools
+            .iter()
+            .any(|p| name.contains(p.as_str()))
+    }
+
     /// Records a finished tool call and its result.
     pub fn record(&mut self, name: &str, input: &Value, result: &str) -> Option<BreakReason> {
         let sig = call_signature(name, input);
         self.history.push(sig.clone());
 
         let result_sig = call_signature("result", &Value::String(result.to_string()));
-        let is_poll = self
-            .cfg
-            .poll_tools
-            .iter()
-            .any(|p| name.contains(p.as_str()));
+        let is_poll = self.is_poll(name);
         if is_poll {
             let entry = self
                 .poll_results
@@ -129,6 +132,7 @@ impl LoopBreaker {
         }
 
         // Polling with changing results is progress; only the no-progress check judges it.
+        // That holds for repeats and for alternation, such as waiting on two jobs in turn.
         let repeat = self.history.iter().rev().take_while(|s| **s == sig).count() as u32;
         if !is_poll && repeat >= self.cfg.repeat_limit {
             return Some(BreakReason::Repeat {
@@ -141,7 +145,10 @@ impl LoopBreaker {
         if self.history.len() >= window {
             let tail = &self.history[self.history.len() - window..];
             let (a, b) = (&tail[0], &tail[1]);
+            let polls = |s: &str| self.is_poll(s.rsplit_once('#').map_or(s, |(name, _)| name));
             if a != b
+                && !polls(a)
+                && !polls(b)
                 && tail
                     .iter()
                     .enumerate()

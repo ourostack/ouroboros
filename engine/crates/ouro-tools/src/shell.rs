@@ -189,7 +189,9 @@ impl ShellTools {
         Err(format!("`{requested}` is outside the workspace"))
     }
 
-    fn run(&self, a: &Value, trust: Trust) -> Result<String, String> {
+    /// Runs a `shell` call. A foreground command that fails, times out or is cancelled through
+    /// `cancel` is an error result that still carries every field of the structured body.
+    fn run(&self, a: &Value, trust: Trust, cancel: &CancelToken) -> Result<ToolOutcome, String> {
         let command = a
             .get("command")
             .and_then(Value::as_str)
@@ -218,11 +220,13 @@ impl ShellTools {
                 .jobs
                 .start(&spec, command, &cwd)
                 .map_err(|e| e.to_string())?;
-            return Ok(json!({
-                "job_id": id,
-                "note": "running in the background; poll with job_status, stop with job_kill"
-            })
-            .to_string());
+            return Ok(ToolOutcome::ok(
+                json!({
+                    "job_id": id,
+                    "note": "running in the background; poll with job_status, stop with job_kill"
+                })
+                .to_string(),
+            ));
         }
         let cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], &cwd)
@@ -231,20 +235,33 @@ impl ShellTools {
         };
         let out = self
             .sandbox
-            .run(&spec, &cmd, &self.cancel, self.overflow_dir.as_deref())
+            .run(&spec, &cmd, cancel, self.overflow_dir.as_deref())
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let stdout = self.redactor.redact(&out.stdout);
         let stderr = self.redactor.redact(&out.stderr);
-        Ok(json!({
+        let mut body = json!({
             "exit_code": out.exit_code,
             "stdout": stdout,
             "stderr": stderr,
             "timed_out": out.timed_out,
+            "cancelled": out.cancelled,
             "output_truncated": out.stdout_truncated || out.stderr_truncated,
             "full_output": out.overflow_artifact.map(|p| p.to_string_lossy().into_owned()),
             "sandbox": out.backend,
+        });
+        if out.timed_out {
+            body["note"] = json!(format!(
+                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}) or run it with background: true",
+                spec.limits.timeout_ms
+            ));
+        } else if out.cancelled {
+            body["note"] = json!("stopped because the turn was cancelled");
+        }
+        Ok(ToolOutcome {
+            content: body.to_string(),
+            is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
+            media: Vec::new(),
         })
-        .to_string())
     }
 
     fn job_id(a: &Value) -> Result<&str, String> {
@@ -266,7 +283,7 @@ impl ToolExecutor for ShellTools {
         vec![
             ToolDescriptor::new(
                 "shell",
-                "Execute a shell command inside the sandboxed workspace (foreground with exit code, stdout, stderr, and overflow artifact path, or background with a persistent job_id that survives restarts). Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+                "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
                 json!({
                     "type": "object",
                     "required": ["command"],
@@ -294,6 +311,16 @@ impl ToolExecutor for ShellTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &self.cancel)
+    }
+
+    /// `cancel` is the turn's token: cancelling the turn stops a foreground command.
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let result = match call.name.as_str() {
             "shell" => {
                 if ctx.trust < Trust::Friend {
@@ -302,14 +329,15 @@ impl ToolExecutor for ShellTools {
                         ctx.trust
                     ))
                 } else {
-                    self.run(&call.input, ctx.trust)
+                    self.run(&call.input, ctx.trust, cancel)
                 }
             }
             "job_status" => Self::job_id(&call.input).and_then(|id| {
                 let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-                Ok(self
-                    .redactor
-                    .redact(&self.jobs.describe(&job, 8000).to_string()))
+                Ok(ToolOutcome::ok(
+                    self.redactor
+                        .redact(&self.jobs.describe(&job, 8000).to_string()),
+                ))
             }),
             "job_kill" => {
                 if ctx.trust < Trust::Friend {
@@ -320,18 +348,16 @@ impl ToolExecutor for ShellTools {
                 } else {
                     Self::job_id(&call.input).and_then(|id| {
                         let job = self.jobs.kill(id).map_err(|e| e.to_string())?;
-                        Ok(self
-                            .redactor
-                            .redact(&self.jobs.describe(&job, 2000).to_string()))
+                        Ok(ToolOutcome::ok(
+                            self.redactor
+                                .redact(&self.jobs.describe(&job, 2000).to_string()),
+                        ))
                     })
                 }
             }
             other => Err(format!("unknown tool `{other}`")),
         };
-        match result {
-            Ok(text) => ToolOutcome::ok(text),
-            Err(e) => ToolOutcome::error(e),
-        }
+        result.unwrap_or_else(ToolOutcome::error)
     }
 }
 

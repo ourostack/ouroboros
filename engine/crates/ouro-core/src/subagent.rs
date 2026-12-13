@@ -1,12 +1,13 @@
-//! Native in-process sub-agents: fresh history, narrowed tools, strict budgets.
+//! Native in-process sub-agents: fresh history, narrowed tools, strict budgets, and a
+//! terminal result for every child, so none can look like it is running forever.
 
 use crate::exec::{
     CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
-    SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall, ToolContext, ToolExecutor,
-    ToolOutcome, Usage,
+    SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext,
+    ToolExecutor, ToolOutcome, Usage,
 };
 use crate::hooks::Hooks;
-use crate::message::{ContentBlock, Message, ToolDescriptor};
+use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
 use crate::policy::{MemoryApprovalStore, PolicyEngine};
 use crate::redact::SecretRedactor;
 use crate::telemetry::TelemetrySink;
@@ -14,13 +15,19 @@ use crate::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Sensible default sub-agent budgets for modern long-horizon tasks.
 pub const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 24;
 pub const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 160_000;
 pub const DEFAULT_SUBAGENT_TIMEOUT_MS: u64 = 300_000;
+/// How long one `subagent_wait` blocks by default, and at most.
+pub const DEFAULT_SUBAGENT_WAIT_MS: u64 = 300_000;
+pub const MAX_SUBAGENT_WAIT_MS: u64 = 600_000;
+
+/// How often a blocking wait looks at the parent turn's cancel and steering signals.
+const WAIT_SLICE: Duration = Duration::from_millis(100);
 
 /// Exposes only the allowed subset of a parent's tools.
 pub struct NarrowedTools {
@@ -44,13 +51,22 @@ impl ToolExecutor for NarrowedTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         if !self.allowed.contains(&call.name) {
             return ToolOutcome::error(format!(
                 "tool `{}` is not available to this sub-agent",
                 call.name
             ));
         }
-        self.inner.execute(call, ctx)
+        self.inner.execute_cancellable(call, ctx, cancel)
     }
 }
 
@@ -68,12 +84,108 @@ pub struct SubagentRuntime {
     pub max_depth: u32,
 }
 
+struct Child {
+    cancel: CancelToken,
+    result: Option<SubagentResult>,
+}
+
+/// Every child this spawner issued, with its result once it has one.
+#[derive(Default)]
+struct Children {
+    table: Mutex<HashMap<String, Child>>,
+    finished: Condvar,
+}
+
+impl Children {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Child>> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a child's result. The first result recorded is final.
+    fn finish(&self, id: &str, result: SubagentResult) {
+        if let Some(child) = self.lock().get_mut(id)
+            && child.result.is_none()
+        {
+            child.result = Some(result);
+        }
+        self.finished.notify_all();
+    }
+
+    fn state_of(table: &HashMap<String, Child>, id: &str) -> SubagentState {
+        match table.get(id) {
+            None => SubagentState::Unknown,
+            Some(Child {
+                result: Some(result),
+                ..
+            }) => SubagentState::Finished(result.clone()),
+            Some(_) => SubagentState::Running,
+        }
+    }
+
+    /// Blocks until `id` finishes or `timeout` passes; `None` waits as long as it takes.
+    fn wait(&self, id: &str, timeout: Option<Duration>) -> SubagentState {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let mut table = self.lock();
+        loop {
+            let state = Self::state_of(&table, id);
+            if !matches!(state, SubagentState::Running) {
+                return state;
+            }
+            table = match (timeout, deadline) {
+                (Some(_), Some(deadline)) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return state;
+                    }
+                    self.finished
+                        .wait_timeout(table, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                _ => self
+                    .finished
+                    .wait(table)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+/// Records `Interrupted` for a child whose thread ends without reporting, such as when the
+/// child's turn panics.
+struct ReportOnExit {
+    children: Arc<Children>,
+    id: String,
+}
+
+impl Drop for ReportOnExit {
+    fn drop(&mut self) {
+        self.children.finish(
+            &self.id,
+            ended(
+                SubagentStatus::Interrupted,
+                "the sub-agent stopped before reporting a result",
+            ),
+        );
+    }
+}
+
+fn ended(status: SubagentStatus, summary: impl Into<String>) -> SubagentResult {
+    SubagentResult {
+        status,
+        summary: summary.into(),
+        artifacts: Vec::new(),
+        evidence_refs: Vec::new(),
+        usage: Usage::default(),
+    }
+}
+
+/// Runs each child on its own thread and keeps every child's result, so a finished child is
+/// never reported as running. Dropping the spawner cancels children that are still running.
 pub struct LoopSubagentSpawner {
     rt: Arc<SubagentRuntime>,
     seq: AtomicU64,
-    running: Mutex<HashMap<String, JoinHandle<SubagentResult>>>,
-    done: Mutex<HashMap<String, SubagentResult>>,
-    cancels: Mutex<HashMap<String, CancelToken>>,
+    children: Arc<Children>,
 }
 
 impl LoopSubagentSpawner {
@@ -81,20 +193,27 @@ impl LoopSubagentSpawner {
         Self {
             rt: Arc::new(rt),
             seq: AtomicU64::new(1),
-            running: Mutex::default(),
-            done: Mutex::default(),
-            cancels: Mutex::default(),
+            children: Arc::default(),
         }
     }
 
-    /// Blocks until the sub-agent finishes and returns its persisted result.
+    /// Blocks until the sub-agent finishes and returns its result; `None` for an id this
+    /// spawner never issued.
     pub fn wait(&self, handle: &SubagentHandle) -> Option<SubagentResult> {
-        let join = self.running.lock().ok()?.remove(&handle.id);
-        if let Some(join) = join {
-            let result = join.join().ok()?;
-            self.done.lock().ok()?.insert(handle.id.clone(), result);
+        match self.children.wait(&handle.id, None) {
+            SubagentState::Finished(result) => Some(result),
+            SubagentState::Running | SubagentState::Unknown => None,
         }
-        self.done.lock().ok()?.get(&handle.id).cloned()
+    }
+}
+
+impl Drop for LoopSubagentSpawner {
+    fn drop(&mut self) {
+        for child in self.children.lock().values() {
+            if child.result.is_none() {
+                child.cancel.cancel();
+            }
+        }
     }
 }
 
@@ -154,6 +273,12 @@ fn run_child(
             "cancelled".into(),
             Usage::default(),
         ),
+        // A provider call cut short by this child's own cancel is a cancellation, not a fault.
+        Err(_) if cancel.is_cancelled() => (
+            SubagentStatus::Cancelled,
+            "cancelled".into(),
+            Usage::default(),
+        ),
         Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
     };
     SubagentResult {
@@ -201,9 +326,13 @@ impl SubagentSpawner for LoopSubagentSpawner {
         }
         let id = format!("sub-{}", self.seq.fetch_add(1, Ordering::SeqCst));
         let cancel = CancelToken::new();
-        if let Ok(mut c) = self.cancels.lock() {
-            c.insert(id.clone(), cancel.clone());
-        }
+        self.children.lock().insert(
+            id.clone(),
+            Child {
+                cancel: cancel.clone(),
+                result: None,
+            },
+        );
 
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
@@ -215,41 +344,59 @@ impl SubagentSpawner for LoopSubagentSpawner {
         cfg.deadline_ms = Some(self.rt.clock.now_ms().saturating_add(spec.timeout_ms));
 
         let rt = self.rt.clone();
-        let join = std::thread::spawn(move || run_child(&rt, &spec, cfg, &cancel));
-        if let Ok(mut r) = self.running.lock() {
-            r.insert(id.clone(), join);
+        let children = self.children.clone();
+        let child_id = id.clone();
+        let started = std::thread::Builder::new()
+            .name(format!("ouro-{id}"))
+            .spawn(move || {
+                // Made on the child's thread, so a thread that never starts reports `Failed`.
+                let report = ReportOnExit {
+                    children,
+                    id: child_id,
+                };
+                let result = run_child(&rt, &spec, cfg, &cancel);
+                report.children.finish(&report.id, result);
+            });
+        if let Err(e) = started {
+            self.children.finish(
+                &id,
+                ended(
+                    SubagentStatus::Failed,
+                    format!("the sub-agent could not start: {e}"),
+                ),
+            );
         }
         Ok(SubagentHandle { id })
     }
 
     fn status(&self, handle: &SubagentHandle) -> Option<SubagentResult> {
-        if let Ok(mut running) = self.running.lock()
-            && running.get(&handle.id).is_some_and(|j| j.is_finished())
-            && let Some(join) = running.remove(&handle.id)
-            && let (Ok(result), Ok(mut done)) = (join.join(), self.done.lock())
-        {
-            done.insert(handle.id.clone(), result);
+        match self.state(handle) {
+            SubagentState::Finished(result) => Some(result),
+            SubagentState::Running | SubagentState::Unknown => None,
         }
-        self.done.lock().ok()?.get(&handle.id).cloned()
     }
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
-        match self
-            .cancels
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&handle.id).cloned())
-        {
-            Some(token) => {
-                token.cancel();
+        match self.children.lock().get(&handle.id) {
+            Some(child) => {
+                child.cancel.cancel();
                 true
             }
             None => false,
         }
     }
+
+    fn state(&self, handle: &SubagentHandle) -> SubagentState {
+        Children::state_of(&self.children.lock(), &handle.id)
+    }
+
+    fn wait_timeout(&self, handle: &SubagentHandle, timeout: Duration) -> SubagentState {
+        self.children.wait(&handle.id, Some(timeout))
+    }
 }
 
-/// Adds `subagent_spawn`, `subagent_status` and `subagent_cancel` in front of a tool set.
+/// Adds `subagent_spawn`, `subagent_wait`, `subagent_status` and `subagent_cancel` in front of
+/// a tool set.
 pub struct SubagentTools {
     inner: Arc<dyn ToolExecutor>,
     spawner: Arc<dyn SubagentSpawner>,
@@ -259,20 +406,151 @@ impl SubagentTools {
     pub fn new(inner: Arc<dyn ToolExecutor>, spawner: Arc<dyn SubagentSpawner>) -> Self {
         Self { inner, spawner }
     }
+
+    /// The read-only tools of the wrapped set: what a child gets when the call names none.
+    fn read_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .inner
+            .descriptors()
+            .into_iter()
+            .filter(|d| d.effect == Effect::Read)
+            .map(|d| d.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn spawn(&self, a: &Value, ctx: &ToolContext) -> ToolOutcome {
+        let Some(task) = a.get("task").and_then(Value::as_str) else {
+            return ToolOutcome::error("`task` is required");
+        };
+        let allowed = match a.get("allowed_tools") {
+            None | Some(Value::Null) => self.read_tools(),
+            Some(Value::Array(names)) => {
+                let Some(names) = names
+                    .iter()
+                    .map(|n| n.as_str().map(String::from))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return ToolOutcome::error("`allowed_tools` must be an array of tool names");
+                };
+                names
+            }
+            Some(_) => {
+                return ToolOutcome::error("`allowed_tools` must be an array of tool names");
+            }
+        };
+        let spec = SubagentSpec {
+            task: task.to_string(),
+            context_slice: Vec::new(),
+            allowed_tools: allowed.clone(),
+            max_steps: a
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(DEFAULT_SUBAGENT_MAX_STEPS)) as u32,
+            max_tokens: a
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SUBAGENT_MAX_TOKENS),
+            timeout_ms: a
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MS),
+            sandbox_profile: a
+                .get("sandbox_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("inherit")
+                .to_string(),
+        };
+        match self.spawner.spawn(spec, ctx) {
+            Ok(h) => ToolOutcome::ok(
+                json!({
+                    "id": h.id,
+                    "tools": allowed,
+                    "next": "call subagent_wait with this id to get the result",
+                })
+                .to_string(),
+            ),
+            Err(e) => ToolOutcome::error(e.to_string()),
+        }
+    }
+
+    /// Blocks in short slices so a cancelled or redirected parent turn stops waiting promptly.
+    fn wait(&self, handle: &SubagentHandle, a: &Value, cancel: &CancelToken) -> ToolOutcome {
+        let wait_ms = a
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SUBAGENT_WAIT_MS)
+            .clamp(1, MAX_SUBAGENT_WAIT_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let state = self.spawner.wait_timeout(handle, left.min(WAIT_SLICE));
+            let interrupted = if cancel.is_cancelled() {
+                Some("your turn was cancelled")
+            } else if cancel.has_steering() {
+                Some("new guidance from the user arrived")
+            } else {
+                None
+            };
+            match state {
+                SubagentState::Running if interrupted.is_none() && !left.is_zero() => continue,
+                SubagentState::Running => {
+                    let note = interrupted.unwrap_or("the wait ended");
+                    return ToolOutcome::ok(
+                        json!({
+                            "id": handle.id,
+                            "status": "running",
+                            "note": format!("{note}; the sub-agent is still running"),
+                            "next": "call subagent_wait again, or subagent_cancel to stop it",
+                        })
+                        .to_string(),
+                    );
+                }
+                other => return self.report(handle, other),
+            }
+        }
+    }
+
+    fn report(&self, handle: &SubagentHandle, state: SubagentState) -> ToolOutcome {
+        match state {
+            SubagentState::Finished(result) => {
+                ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_default())
+            }
+            SubagentState::Running => ToolOutcome::ok(
+                json!({
+                    "id": handle.id,
+                    "status": "running",
+                    "next": "call subagent_wait with this id to block until it finishes",
+                })
+                .to_string(),
+            ),
+            SubagentState::Unknown => ToolOutcome::error(format!(
+                "no sub-agent `{}`; use an id that subagent_spawn returned",
+                handle.id
+            )),
+        }
+    }
 }
 
 impl ToolExecutor for SubagentTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let id_only = json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string", "description": "Id returned by subagent_spawn."}}
+        });
         let mut all = self.inner.descriptors();
         all.push(ToolDescriptor::new(
             "subagent_spawn",
-            "Run a child agent with its own history, a narrowed subset of your tools, and bounded step/token/time budgets (defaults: 24 steps, 160000 tokens, 300000 ms).",
+            "Start a child agent on a self-contained task, with its own history and bounded steps, tokens and time (defaults: 24 steps, 160000 tokens, 300000 ms). It can use your read-only tools, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result.",
             json!({
                 "type": "object",
                 "required": ["task"],
                 "properties": {
                     "task": {"type": "string", "description": "Self-contained objective for the sub-agent."},
-                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Subset of parent tool names granted to the child."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Names of your tools the child may use. Omit to grant all your read-only tools."},
                     "max_steps": {"type": "integer", "description": "Maximum model steps (default 24)."},
                     "max_tokens": {"type": "integer", "description": "Maximum combined input+output tokens (default 160000)."},
                     "timeout_ms": {"type": "integer", "description": "Wall-clock timeout in milliseconds (default 300000)."},
@@ -280,82 +558,69 @@ impl ToolExecutor for SubagentTools {
                 }
             }),
         ));
-        for (name, text) in [
-            (
-                "subagent_status",
-                "Report a sub-agent's typed result, or that it is still running.",
-            ),
-            ("subagent_cancel", "Cancel a running sub-agent."),
-        ] {
-            all.push(ToolDescriptor::new(
-                name,
-                text,
-                json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
-            ));
-        }
+        all.push(ToolDescriptor::new(
+            "subagent_wait",
+            "Wait for a child agent to finish and return its result: status, summary, and the ids of the tool calls that back it. Blocks for up to timeout_ms (default 300000, at most 600000), and returns early if your turn is cancelled or new guidance from the user arrives. If the child is still running when the wait ends, it says so and you can wait again.",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "description": "Id returned by subagent_spawn."},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SUBAGENT_WAIT_MS, "description": "Longest wait in milliseconds (default 300000)."}
+                }
+            }),
+        ));
+        all.push(ToolDescriptor::new(
+            "subagent_status",
+            "Check a child agent without waiting: its result if it has finished, or that it is still running. To wait for the result, use subagent_wait instead of calling this repeatedly. An id that subagent_spawn did not return is an error.",
+            id_only.clone(),
+        ));
+        all.push(ToolDescriptor::new(
+            "subagent_cancel",
+            "Cancel a running child agent when its work is no longer needed. It stops at its next step and reports a cancelled result. Returns whether the id names a child of yours.",
+            id_only,
+        ));
         all
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        let id = || SubagentHandle {
-            id: call
-                .input
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let handle = || {
+            call.input
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| SubagentHandle { id: id.to_string() })
+                .ok_or_else(|| ToolOutcome::error("`id` (string) is required"))
         };
         match call.name.as_str() {
-            "subagent_spawn" => {
-                let a = &call.input;
-                let Some(task) = a.get("task").and_then(Value::as_str) else {
-                    return ToolOutcome::error("`task` is required");
-                };
-                let allowed = a
-                    .get("allowed_tools")
-                    .and_then(Value::as_array)
-                    .map(|v| {
-                        v.iter()
-                            .filter_map(|s| s.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let spec = SubagentSpec {
-                    task: task.to_string(),
-                    context_slice: Vec::new(),
-                    allowed_tools: allowed,
-                    max_steps: a
-                        .get("max_steps")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(u64::from(DEFAULT_SUBAGENT_MAX_STEPS))
-                        as u32,
-                    max_tokens: a
-                        .get("max_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(DEFAULT_SUBAGENT_MAX_TOKENS),
-                    timeout_ms: a
-                        .get("timeout_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MS),
-                    sandbox_profile: a
-                        .get("sandbox_profile")
-                        .and_then(Value::as_str)
-                        .unwrap_or("inherit")
-                        .to_string(),
-                };
-                match self.spawner.spawn(spec, ctx) {
-                    Ok(h) => ToolOutcome::ok(json!({ "id": h.id }).to_string()),
-                    Err(e) => ToolOutcome::error(e.to_string()),
-                }
-            }
-            "subagent_status" => match self.spawner.status(&id()) {
-                Some(r) => ToolOutcome::ok(serde_json::to_string(&r).unwrap_or_default()),
-                None => ToolOutcome::ok(json!({ "status": "running" }).to_string()),
+            "subagent_spawn" => self.spawn(&call.input, ctx),
+            "subagent_wait" => match handle() {
+                Ok(h) => self.wait(&h, &call.input, cancel),
+                Err(e) => e,
             },
-            "subagent_cancel" => {
-                ToolOutcome::ok(json!({ "cancelled": self.spawner.cancel(&id()) }).to_string())
-            }
-            _ => self.inner.execute(call, ctx),
+            "subagent_status" => match handle() {
+                Ok(h) => {
+                    let state = self.spawner.state(&h);
+                    self.report(&h, state)
+                }
+                Err(e) => e,
+            },
+            "subagent_cancel" => match handle() {
+                Ok(h) => ToolOutcome::ok(
+                    json!({ "id": h.id, "cancelled": self.spawner.cancel(&h) }).to_string(),
+                ),
+                Err(e) => e,
+            },
+            _ => self.inner.execute_cancellable(call, ctx, cancel),
         }
     }
 }
