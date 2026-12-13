@@ -25,7 +25,50 @@ export interface StartUpdateCheckerOptions {
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000 // 30 minutes
 export const CLI_UPDATE_CHECK_TIMEOUT_MS = 3_000
+export const DAEMON_UPDATE_CHECK_TIMEOUT_MS = 10_000
 export const CLI_UPDATE_DIST_TAG = "latest"
+export const NPMJS_DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@ouro.bot%2fcli/dist-tags"
+
+export interface FetchNpmDistTagsOptions {
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+  url?: string
+}
+
+/**
+ * Fetches only the package's dist-tags (~30 bytes) over native HTTP with a
+ * bounded timeout instead of downloading the multi-megabyte full packument or
+ * spawning an `npm` subprocess.
+ */
+export async function fetchNpmDistTagsRegistryJson(
+  options: FetchNpmDistTagsOptions = {},
+): Promise<{ "dist-tags": Record<string, string> }> {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const timeoutMs = options.timeoutMs ?? DAEMON_UPDATE_CHECK_TIMEOUT_MS
+  const url = options.url ?? NPMJS_DIST_TAGS_URL
+  const response = await fetchImpl(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { accept: "application/json", "user-agent": "ouro-update-checker" },
+  })
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const raw = (await response.json()) as Record<string, unknown> | null
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("registry dist-tags response is not an object")
+  }
+  const nested = raw["dist-tags"]
+  const source = nested && typeof nested === "object" && !Array.isArray(nested)
+    ? nested as Record<string, unknown>
+    : raw
+  const distTags: Record<string, string> = {}
+  for (const [tag, value] of Object.entries(source)) {
+    if (typeof value === "string") {
+      distTags[tag] = value
+    }
+  }
+  return { "dist-tags": distTags }
+}
 
 export async function checkForUpdate(
   currentVersion: string,

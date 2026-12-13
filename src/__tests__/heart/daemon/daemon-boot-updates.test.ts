@@ -36,6 +36,7 @@ vi.mock("../../../heart/daemon/hooks/bundle-meta", () => ({
 // Mock update-checker
 vi.mock("../../../heart/versioning/update-checker", () => ({
   CLI_UPDATE_DIST_TAG: "latest",
+  fetchNpmDistTagsRegistryJson: vi.fn(),
   startUpdateChecker: (...a: any[]) => mocks.startUpdateChecker(...a),
   stopUpdateChecker: (...a: any[]) => mocks.stopUpdateChecker(...a),
 }))
@@ -54,6 +55,7 @@ vi.mock("../../../mind/bundle-manifest", () => ({
 }))
 
 import { OuroDaemon } from "../../../heart/daemon/daemon"
+import { DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS } from "../../../heart/daemon/daemon-log-rotation"
 
 function tmpSocketPath(name: string): string {
   return path.join(os.tmpdir(), `${name}-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`)
@@ -337,5 +339,55 @@ describe("daemon boot: applyPendingUpdates wiring", () => {
     expect(mocks.startUpdateChecker).toHaveBeenCalledTimes(1)
 
     fs.rmSync(bundlesRoot, { recursive: true, force: true })
+  })
+
+  it("runs stdio log rotation on start, repeats every 5 minutes, absorbs errors, and clears on stop", async () => {
+    vi.useFakeTimers()
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-boot-log-rot-"))
+    const socketPath = tmpSocketPath("daemon-boot-log-rot")
+    let calls = 0
+    const rotate = vi.fn(() => {
+      calls += 1
+      if (calls === 2) throw new Error("transient rotation error")
+    })
+    const { daemon } = makeDaemon(socketPath, bundlesRoot, {
+      selfUpdateLauncher: null,
+      stdioLogRotation: rotate,
+      frontendSocketServerFactory: vi.fn(async () => ({ stop: vi.fn(async () => undefined) })),
+    })
+
+    try {
+      await daemon.start()
+      expect(rotate).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS)
+      expect(rotate).toHaveBeenCalledTimes(2)
+
+      await vi.advanceTimersByTimeAsync(DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS)
+      expect(rotate).toHaveBeenCalledTimes(3)
+
+      await daemon.stop()
+      await vi.advanceTimersByTimeAsync(DAEMON_STDIO_LOG_ROTATION_INTERVAL_MS * 2)
+      expect(rotate).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("skips stdio log rotation when explicitly disabled with null", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-boot-log-rot-off-"))
+    const socketPath = tmpSocketPath("daemon-boot-log-rot-off")
+    const { daemon } = makeDaemon(socketPath, bundlesRoot, {
+      selfUpdateLauncher: null,
+      stdioLogRotation: null,
+    })
+
+    try {
+      await daemon.start()
+      await daemon.stop()
+    } finally {
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
   })
 })

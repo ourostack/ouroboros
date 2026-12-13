@@ -1,12 +1,17 @@
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
 import { describe, expect, it, vi } from "vitest"
 
 import {
   GITHUB_DOWNLOAD_BASE,
   GITHUB_RELEASES_API,
   githubTarballName,
+  hasCustomNpmRegistryConfig,
   installRelease,
   lookupAsRegistryJson,
   lookupLatestRelease,
+  NPMJS_DIST_TAGS_URL,
   NPMJS_REGISTRY,
   selfUpdateE2eOverrides,
   type ReleaseSourceDeps,
@@ -31,6 +36,7 @@ function deps(overrides: {
   npmjs?: unknown
   registry?: string | Error
   github?: unknown
+  hasCustomNpmRegistry?: () => boolean
 } = {}): ReleaseSourceDeps {
   return {
     fetchJson: vi.fn(async (url: string) => {
@@ -42,15 +48,71 @@ function deps(overrides: {
       if (overrides.registry instanceof Error) throw overrides.registry
       return overrides.registry ?? "\"0.1.0-alpha.853\"\n"
     }),
+    hasCustomNpmRegistry: overrides.hasCustomNpmRegistry ?? (() => false),
   }
 }
 
+describe("hasCustomNpmRegistryConfig", () => {
+  it("returns false when no custom registry, proxy, or cafile is configured", () => {
+    expect(hasCustomNpmRegistryConfig({
+      env: {},
+      npmrcPaths: ["/a/.npmrc", "/b/.npmrc"],
+      readFile: (p) => (p === "/a/.npmrc"
+        ? "# comment\n; semicolon comment\n\ninvalidline\nempty=\nomit=optional\nregistry=https://registry.npmjs.org/\n"
+        : null),
+    })).toBe(false)
+  })
+
+  it("detects custom registry, proxy, or cafile from environment variables", () => {
+    expect(hasCustomNpmRegistryConfig({ env: { npm_config_registry: "https://registry.npmjs.org" }, npmrcPaths: [] })).toBe(false)
+    expect(hasCustomNpmRegistryConfig({ env: { npm_config_registry: "https://mirror.example/npm/" }, npmrcPaths: [] })).toBe(true)
+    expect(hasCustomNpmRegistryConfig({ env: { NPM_CONFIG_REGISTRY: "https://mirror.example/npm" }, npmrcPaths: [] })).toBe(true)
+    expect(hasCustomNpmRegistryConfig({ env: { "npm_config_@ouro.bot:registry": "https://mirror.example/npm" }, npmrcPaths: [] })).toBe(true)
+    expect(hasCustomNpmRegistryConfig({ env: { npm_config_proxy: "http://proxy.example:8080" }, npmrcPaths: [] })).toBe(true)
+    expect(hasCustomNpmRegistryConfig({ env: { npm_config_https_proxy: "http://proxy.example:8080" }, npmrcPaths: [] })).toBe(true)
+    expect(hasCustomNpmRegistryConfig({ env: { npm_config_cafile: "/etc/ssl/corp.pem" }, npmrcPaths: [] })).toBe(true)
+  })
+
+  it("detects custom registry, scoped registry, proxy, https-proxy, or cafile in npmrc files", () => {
+    for (const line of [
+      "registry = https://mirror.example/npm/",
+      "@ouro.bot:registry=\"https://mirror.example/npm/\"",
+      "proxy=http://proxy.example:8080",
+      "https-proxy=http://proxy.example:8080",
+      "cafile=/etc/ssl/corp.pem",
+    ]) {
+      expect(hasCustomNpmRegistryConfig({
+        env: {},
+        npmrcPaths: ["/fake/.npmrc"],
+        readFile: () => `${line}\n`,
+      })).toBe(true)
+    }
+  })
+
+  it("reads NPM_CONFIG_USERCONFIG and default paths cleanly with real filesystem reads", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "npmrc-check-"))
+    try {
+      const userRc = path.join(dir, "custom.npmrc")
+      fs.writeFileSync(userRc, "registry=https://mirror.example/npm/\n", "utf8")
+      expect(hasCustomNpmRegistryConfig({ env: { NPM_CONFIG_USERCONFIG: userRc } })).toBe(true)
+      expect(hasCustomNpmRegistryConfig({ env: { npm_config_userconfig: userRc } })).toBe(true)
+      expect(hasCustomNpmRegistryConfig({ env: { NPM_CONFIG_USERCONFIG: "   " }, readFile: () => null })).toBe(false)
+      expect(hasCustomNpmRegistryConfig({ env: { npm_config_userconfig: path.join(dir, "missing.npmrc") }, npmrcPaths: [path.join(dir, "missing.npmrc")] })).toBe(false)
+      // Default env/paths path completes cleanly without throwing.
+      expect(typeof hasCustomNpmRegistryConfig()).toBe("boolean")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("lookupLatestRelease", () => {
-  it("takes the newest version across npmjs, the configured registry and GitHub", async () => {
+  it("takes the newest version over lightweight HTTP (dist-tags + GitHub) without spawning npm", async () => {
     const d = deps({
       npmjs: new Error("Recv failure: Socket is not connected"),
       registry: "\"0.1.0-alpha.853\"",
       github: [githubRelease("0.1.0-alpha.895"), githubRelease("0.1.0-alpha.896"), githubRelease("0.1.0-alpha.894"), githubRelease("0.1.0-alpha.897", false), githubRelease("0.1.0-alpha.898", true, true), { tag_name: 42 }],
+      hasCustomNpmRegistry: () => true,
     })
 
     const result = await lookupLatestRelease(d)
@@ -58,36 +120,85 @@ describe("lookupLatestRelease", () => {
     expect(result.latestVersion).toBe("0.1.0-alpha.896")
     expect(result.answers).toEqual([
       { source: "npmjs", error: "Recv failure: Socket is not connected" },
-      { source: "npm-registry", version: "0.1.0-alpha.853" },
       { source: "github", version: "0.1.0-alpha.896", tarballUrl: assetUrl("0.1.0-alpha.896") },
     ])
-    expect(d.fetchJson).toHaveBeenCalledWith(`${NPMJS_REGISTRY}@ouro.bot%2fcli`, 15_000)
-    expect(d.execFile).toHaveBeenCalledWith("npm", ["view", "@ouro.bot/cli", "dist-tags.latest", "--json"], { timeoutMs: 15_000 })
+    expect(d.fetchJson).toHaveBeenCalledWith(NPMJS_DIST_TAGS_URL, 15_000)
+    expect(d.execFile).not.toHaveBeenCalled()
   })
 
-  it("prefers npmjs when it is newest and reports every malformed answer", async () => {
-    const result = await lookupLatestRelease(deps({
-      npmjs: { "dist-tags": { latest: "0.1.0-alpha.900" } },
-      registry: "null",
+  it("reads flat dist-tags and nested dist-tags from npmjs without spawning npm", async () => {
+    const flatDeps = deps({
+      npmjs: { latest: "0.1.0-alpha.901" },
       github: { message: "rate limited" },
+    })
+    const flat = await lookupLatestRelease(flatDeps)
+    expect(flat.latestVersion).toBe("0.1.0-alpha.901")
+    expect(flat.answers[1]).toEqual({ source: "github", error: "GitHub releases response is not a list" })
+    expect(flatDeps.execFile).not.toHaveBeenCalled()
+
+    const nested = await lookupLatestRelease(deps({
+      npmjs: { "dist-tags": { latest: "0.1.0-alpha.900" } },
+      github: [githubRelease("0.1.0-alpha.896")],
     }))
-    expect(result.latestVersion).toBe("0.1.0-alpha.900")
-    expect(result.answers[1]).toEqual({ source: "npm-registry", error: "npm view returned no latest dist-tag" })
-    expect(result.answers[2]).toEqual({ source: "github", error: "GitHub releases response is not a list" })
+    expect(nested.latestVersion).toBe("0.1.0-alpha.900")
+
+    const githubNewer = await lookupLatestRelease(deps({
+      npmjs: { latest: "0.1.0-alpha.895" },
+      github: [githubRelease("0.1.0-alpha.902")],
+    }))
+    expect(githubNewer.latestVersion).toBe("0.1.0-alpha.902")
   })
 
-  it("returns null when no source answers", async () => {
-    const result = await lookupLatestRelease(deps({
+  it("does not spawn npm view on a default-registry host even when both HTTP sources fail", async () => {
+    const d = deps({
       npmjs: {},
-      registry: new Error("ENOTFOUND"),
       github: [githubRelease("0.1.0-alpha.1", false)],
-    }))
+      hasCustomNpmRegistry: () => false,
+    })
+    const result = await lookupLatestRelease(d)
     expect(result.latestVersion).toBeNull()
+    expect(d.execFile).not.toHaveBeenCalled()
     expect(result.answers.map((answer) => answer.error)).toEqual([
       "registry response has no latest dist-tag",
-      "ENOTFOUND",
       "no GitHub release published by github-actions[bot] carries an npm tarball",
     ])
+  })
+
+  it("falls back to npm view only when both HTTP sources fail and a custom npm registry is configured", async () => {
+    const okDeps = deps({
+      npmjs: new Error("ENOTCONN"),
+      github: new Error("HTTP 403"),
+      registry: "\"0.1.0-alpha.853\"\n",
+      hasCustomNpmRegistry: () => true,
+    })
+    const okResult = await lookupLatestRelease(okDeps)
+    expect(okResult.latestVersion).toBe("0.1.0-alpha.853")
+    expect(okResult.answers).toEqual([
+      { source: "npmjs", error: "ENOTCONN" },
+      { source: "github", error: "HTTP 403" },
+      { source: "npm-registry", version: "0.1.0-alpha.853" },
+    ])
+    expect(okDeps.execFile).toHaveBeenCalledWith("npm", ["view", "@ouro.bot/cli", "dist-tags.latest", "--json"], { timeoutMs: 15_000 })
+
+    const malformedDeps = deps({
+      npmjs: {},
+      github: [githubRelease("0.1.0-alpha.1", false)],
+      registry: "null",
+      hasCustomNpmRegistry: () => true,
+    })
+    const malformed = await lookupLatestRelease(malformedDeps)
+    expect(malformed.latestVersion).toBeNull()
+    expect(malformed.answers[2]).toEqual({ source: "npm-registry", error: "npm view returned no latest dist-tag" })
+  })
+
+  it("uses default hasCustomNpmRegistryConfig when hasCustomNpmRegistry dep is omitted", async () => {
+    const d: ReleaseSourceDeps = {
+      fetchJson: vi.fn(async () => { throw new Error("offline") }),
+      execFile: vi.fn(async () => "\"0.1.0-alpha.999\""),
+    }
+    const result = await lookupLatestRelease(d)
+    expect(result.answers[0]).toEqual({ source: "npmjs", error: "offline" })
+    expect(result.answers[1]).toEqual({ source: "github", error: "offline" })
   })
 
   it("stringifies non-Error failures", async () => {
@@ -99,7 +210,7 @@ describe("lookupLatestRelease", () => {
 
   it("handles a release with no asset list", async () => {
     const result = await lookupLatestRelease(deps({ npmjs: null, github: [{ tag_name: "v0.1.0-alpha.2", author: BOT }] }))
-    expect(result.answers[2]?.error).toBe("no GitHub release published by github-actions[bot] carries an npm tarball")
+    expect(result.answers[1]?.error).toBe("no GitHub release published by github-actions[bot] carries an npm tarball")
   })
 
   it("ignores releases and assets that our release workflow did not publish", async () => {
@@ -117,7 +228,7 @@ describe("lookupLatestRelease", () => {
         { ...githubRelease("0.1.0-alpha.907"), assets: [{ name: githubTarballName("0.1.0-alpha.896"), browser_download_url: assetUrl("0.1.0-alpha.896"), uploader: BOT }] },
       ],
     }))
-    expect(result.answers[2]).toEqual({ source: "github", version: "0.1.0-alpha.896", tarballUrl: assetUrl("0.1.0-alpha.896") })
+    expect(result.answers[1]).toEqual({ source: "github", version: "0.1.0-alpha.896", tarballUrl: assetUrl("0.1.0-alpha.896") })
   })
 
   it("asks only the overridden GitHub source in the package end-to-end test", async () => {
@@ -192,24 +303,31 @@ describe("installRelease", () => {
 })
 
 describe("the update check when npm cannot be reached or lags", () => {
-  it("finds the GitHub release when npmjs is blocked and the configured feed is stuck on an old version", async () => {
-    const lookup = await lookupLatestRelease({
-      ...deps({ npmjs: new Error("ENOTCONN"), registry: "\"0.1.0-alpha.997\"", github: [githubRelease("0.1.0-alpha.1144")] }),
+  it("finds the GitHub release when npmjs is blocked without spawning npm view", async () => {
+    const d = {
+      ...deps({ npmjs: new Error("ENOTCONN"), registry: "\"0.1.0-alpha.997\"", github: [githubRelease("0.1.0-alpha.1144")], hasCustomNpmRegistry: () => true }),
       lookupTimeoutMs: 2_500,
-    })
+    }
+    const lookup = await lookupLatestRelease(d)
     expect(lookupAsRegistryJson(lookup)).toEqual({ "dist-tags": { latest: "0.1.0-alpha.1144" } })
+    expect(d.execFile).not.toHaveBeenCalled()
   })
 
-  it("uses the short lookup limit for every source", async () => {
-    const d = { ...deps({ npmjs: new Error("x"), github: [] }), lookupTimeoutMs: 2_500 }
+  it("uses the short lookup limit for every source queried", async () => {
+    const d = { ...deps({ npmjs: new Error("x"), github: [], hasCustomNpmRegistry: () => true }), lookupTimeoutMs: 2_500 }
     await lookupLatestRelease(d)
-    expect(d.fetchJson).toHaveBeenCalledWith(`${NPMJS_REGISTRY}@ouro.bot%2fcli`, 2_500)
+    expect(d.fetchJson).toHaveBeenCalledWith(NPMJS_DIST_TAGS_URL, 2_500)
     expect(d.fetchJson).toHaveBeenCalledWith(GITHUB_RELEASES_API, 2_500)
     expect(d.execFile).toHaveBeenCalledWith("npm", expect.any(Array), { timeoutMs: 2_500 })
   })
 
   it("reports registry unavailable, with each source's reason, when nothing answers", async () => {
-    const lookup = await lookupLatestRelease(deps({ npmjs: new Error("ENOTCONN"), registry: new Error("npm down"), github: new Error("HTTP 403") }))
-    expect(() => lookupAsRegistryJson(lookup)).toThrow("registry unavailable (npmjs: ENOTCONN; npm-registry: npm down; github: HTTP 403)")
+    const lookup = await lookupLatestRelease(deps({
+      npmjs: new Error("ENOTCONN"),
+      registry: new Error("npm down"),
+      github: new Error("HTTP 403"),
+      hasCustomNpmRegistry: () => true,
+    }))
+    expect(() => lookupAsRegistryJson(lookup)).toThrow("registry unavailable (npmjs: ENOTCONN; github: HTTP 403; npm-registry: npm down)")
   })
 })

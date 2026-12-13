@@ -1,3 +1,5 @@
+import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { compareCliVersions } from "./ouro-version-manager"
@@ -12,6 +14,7 @@ export type ReleaseSourceName = "npmjs" | "npm-registry" | "github"
 
 export const CLI_PACKAGE = "@ouro.bot/cli"
 export const NPMJS_REGISTRY = "https://registry.npmjs.org/"
+export const NPMJS_DIST_TAGS_URL = `${NPMJS_REGISTRY}-/package/${CLI_PACKAGE.replace("/", "%2f")}/dist-tags`
 export const GITHUB_RELEASES_API = "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=20"
 export const GITHUB_DOWNLOAD_BASE = "https://github.com/ourostack/ouroboros/releases/download/"
 /** Only releases and assets that our release workflow created are trusted. */
@@ -33,6 +36,91 @@ export interface ReleaseSourceDeps {
   githubOnly?: boolean
   /** Per-source lookup time limit; defaults to 15 s. `ouro up` passes a short one. */
   lookupTimeoutMs?: number
+  /**
+   * Whether this host configures a non-default npm registry, proxy, or CA.
+   * When false (the default on hosts using registry.npmjs.org), lookupLatestRelease
+   * avoids spawning an `npm view` subprocess so small devices do not spike CPU/RAM.
+   */
+  hasCustomNpmRegistry?: () => boolean
+}
+
+export interface CustomNpmRegistryConfigOptions {
+  env?: NodeJS.ProcessEnv
+  readFile?: (filePath: string) => string | null
+  npmrcPaths?: readonly string[]
+}
+
+function normalizeRegistryUrl(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, "").replace(/\/+$/, "").toLowerCase()
+}
+
+function parseNpmrcHasCustomRegistry(content: string): boolean {
+  const defaultOrigin = normalizeRegistryUrl(NPMJS_REGISTRY)
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue
+    const eq = line.indexOf("=")
+    if (eq < 0) continue
+    const key = line.slice(0, eq).trim().toLowerCase()
+    const value = line.slice(eq + 1).trim()
+    if (!value) continue
+    if (key === "registry" || key === "@ouro.bot:registry") {
+      if (normalizeRegistryUrl(value) !== defaultOrigin) return true
+    } else if (key === "proxy" || key === "https-proxy" || key === "cafile") {
+      return true
+    }
+  }
+  return false
+}
+
+function readOptionalUtf8File(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8")
+  } catch {
+    return null
+  }
+}
+
+function defaultNpmrcPaths(env: NodeJS.ProcessEnv): string[] {
+  const paths: string[] = []
+  const userConfig = env.NPM_CONFIG_USERCONFIG ?? env.npm_config_userconfig
+  if (typeof userConfig === "string" && userConfig.trim() !== "") {
+    paths.push(userConfig.trim())
+  }
+  paths.push(
+    path.join(os.homedir(), ".npmrc"),
+    "/etc/npmrc",
+    path.resolve(path.dirname(process.execPath), "..", "etc", "npmrc"),
+  )
+  return paths
+}
+
+/**
+ * Checks env vars and `.npmrc` files without spawning `npm` to determine
+ * whether this machine uses a custom npm registry, proxy, or CA bundle.
+ */
+export function hasCustomNpmRegistryConfig(options: CustomNpmRegistryConfigOptions = {}): boolean {
+  const env = options.env ?? process.env
+  const defaultOrigin = normalizeRegistryUrl(NPMJS_REGISTRY)
+  for (const key of ["npm_config_registry", "NPM_CONFIG_REGISTRY", "npm_config_@ouro.bot:registry"]) {
+    const value = env[key]
+    if (typeof value === "string" && value.trim() !== "" && normalizeRegistryUrl(value) !== defaultOrigin) {
+      return true
+    }
+  }
+  for (const key of ["npm_config_proxy", "npm_config_https_proxy", "npm_config_cafile"]) {
+    const value = env[key]
+    if (typeof value === "string" && value.trim() !== "") {
+      return true
+    }
+  }
+  const readFile = options.readFile ?? readOptionalUtf8File
+  const npmrcPaths = options.npmrcPaths ?? defaultNpmrcPaths(env)
+  for (const filePath of npmrcPaths) {
+    const content = readFile(filePath)
+    if (content && parseNpmrcHasCustomRegistry(content)) return true
+  }
+  return false
 }
 
 /**
@@ -74,8 +162,11 @@ function message(error: unknown): string {
 }
 
 async function askNpmjs(deps: ReleaseSourceDeps): Promise<SourceAnswer> {
-  const body = await deps.fetchJson(`${NPMJS_REGISTRY}${CLI_PACKAGE.replace("/", "%2f")}`, deps.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS) as { "dist-tags"?: Record<string, unknown> }
-  const version = body?.["dist-tags"]?.latest
+  const body = await deps.fetchJson(NPMJS_DIST_TAGS_URL, deps.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS) as {
+    "dist-tags"?: Record<string, unknown>
+    latest?: unknown
+  } | null
+  const version = body?.["dist-tags"]?.latest ?? body?.latest
   if (typeof version !== "string") throw new Error("registry response has no latest dist-tag")
   return { source: "npmjs", version }
 }
@@ -131,25 +222,49 @@ export function lookupAsRegistryJson(lookup: ReleaseLookup): { "dist-tags": { la
   return { "dist-tags": { latest: lookup.latestVersion } }
 }
 
-export async function lookupLatestRelease(deps: ReleaseSourceDeps): Promise<ReleaseLookup> {
-  const asks: Array<[ReleaseSourceName, () => Promise<SourceAnswer>]> = [
-    ["npmjs", () => askNpmjs(deps)],
-    ["npm-registry", () => askConfiguredRegistry(deps)],
-    ["github", () => askGithub(deps)],
-  ]
-  const answers = await Promise.all(asks.filter(([source]) => !deps.githubOnly || source === "github").map(async ([source, ask]) => {
-    try {
-      return await ask()
-    } catch (error) {
-      return { source, error: message(error) } satisfies SourceAnswer
-    }
-  }))
+function newestVersionFromAnswers(answers: readonly SourceAnswer[]): string | null {
   let latestVersion: string | null = null
   for (const answer of answers) {
     if (answer.version && (!latestVersion || compareCliVersions(answer.version, latestVersion) > 0)) {
       latestVersion = answer.version
     }
   }
+  return latestVersion
+}
+
+export async function lookupLatestRelease(deps: ReleaseSourceDeps): Promise<ReleaseLookup> {
+  const httpAsks: Array<[ReleaseSourceName, () => Promise<SourceAnswer>]> = [
+    ["npmjs", () => askNpmjs(deps)],
+    ["github", () => askGithub(deps)],
+  ]
+  const answers = await Promise.all(
+    httpAsks
+      .filter(([source]) => !deps.githubOnly || source === "github")
+      .map(async ([source, ask]) => {
+        try {
+          return await ask()
+        } catch (error) {
+          return { source, error: message(error) } satisfies SourceAnswer
+        }
+      }),
+  )
+  let latestVersion = newestVersionFromAnswers(answers)
+
+  // Spawn `npm view` only when lightweight HTTP sources both failed and this
+  // host configures a non-default npm registry, proxy, or CA. On normal and
+  // small-disk hosts using registry.npmjs.org, spawning npm duplicates askNpmjs
+  // while booting a second Node + npm CLI process that spikes CPU and memory.
+  if (!deps.githubOnly && !latestVersion && (deps.hasCustomNpmRegistry ?? hasCustomNpmRegistryConfig)()) {
+    let registryAnswer: SourceAnswer
+    try {
+      registryAnswer = await askConfiguredRegistry(deps)
+    } catch (error) {
+      registryAnswer = { source: "npm-registry", error: message(error) }
+    }
+    answers.push(registryAnswer)
+    latestVersion = newestVersionFromAnswers(answers)
+  }
+
   emitNervesEvent({
     component: "daemon",
     event: "daemon.self_update_lookup",

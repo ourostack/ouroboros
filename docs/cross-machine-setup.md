@@ -233,7 +233,7 @@ For a small host, add any of these to `ouro service install`:
 
 For example, on a 1 GB appliance: `ouro service install --init sysv --min-mem-available-mb 250 --max-old-space-size 160 --oom-score-adj 900`. After installing, `ouro up` starts the daemon through the service. Add `--print` to see the file without installing it, or `--path <file>` to write it elsewhere (the SysV default is `/etc/init.d/S99ouro`, which BusyBox and Buildroot run at boot). `ouro service uninstall` removes it.
 
-The SysV script keeps the daemon's stdout log (`~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log`) under about 5 MB: it checks before each start and every 5 minutes, and past 5 MB copies the log to `ouro-daemon-stdout.log.1` and empties it in place, so at most about 10 MB is kept. Re-run `ouro service install` to pick this up on an installed service.
+The daemon rotates its own `~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log` and `ouro-daemon-stderr.log` at start and every 5 minutes by copying to a backup and truncating in place, covering launchd, systemd, SysV, and manual runs. Normal disks cap each file at 20 MiB with 2 backups; volumes smaller than 2 GiB drop to 5 MiB with 1 backup (at most about 10 MiB per stream). The SysV script also keeps `ouro-daemon-stdout.log` under about 5 MiB before each start and every 5 minutes.
 
 `ouro doctor` has a Memory section on Linux: it reports `MemAvailable` from `/proc/meminfo` and warns below the installed SysV service's `--min-mem-available-mb` floor, or 250 MB when no floor is set.
 
