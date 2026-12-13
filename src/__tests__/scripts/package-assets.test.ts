@@ -118,6 +118,20 @@ describe("package asset validation", () => {
     expect(validatePackageAssets(root).missing).toEqual(expect.arrayContaining(ACTION_DOOR_FILES.map((file) => `dist/actions/generated/${file}`)))
     expect(validatePackageAssets(root, undefined, { sourceTree: true }).ok).toBe(true)
   })
+  it("accepts Ouro AX kit program sources before a build, and requires the dist launchers and ESM outputs after", () => {
+    const { OURO_AX_PROGRAM_SOURCES, SHIPPED_OURO_AX_PROGRAM_PATHS } = require("../../../scripts/build-ouro-ax.cjs") as {
+      OURO_AX_PROGRAM_SOURCES: Record<string, string>
+      SHIPPED_OURO_AX_PROGRAM_PATHS: string[]
+    }
+    const root = makeRoot()
+    writeRequiredAssets(root)
+    for (const assetPath of SHIPPED_OURO_AX_PROGRAM_PATHS) {
+      fs.unlinkSync(path.join(root, assetPath))
+      writeFile(root, OURO_AX_PROGRAM_SOURCES[assetPath], "export {}")
+    }
+    expect(validatePackageAssets(root).missing).toEqual(expect.arrayContaining(SHIPPED_OURO_AX_PROGRAM_PATHS))
+    expect(validatePackageAssets(root, undefined, { sourceTree: true }).ok).toBe(true)
+  })
   it("requires the complete compiled root lifecycle entry surface, not just deployment scripts", () => {
     for (const asset of [
       "dist/heart/daemon/sanctuary-authority-root-lifecycle.js",
