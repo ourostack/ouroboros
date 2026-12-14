@@ -28,6 +28,29 @@ pub fn approval_digest(
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Durable progress of a suspended approval checkpoint across crash-restart boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum ApprovalStage {
+    /// Waiting for an approver's answer; the gated tool has not started.
+    #[default]
+    Pending,
+    /// The approved (or denied) step is currently executing; never start it a second time.
+    Executing { approved: bool },
+    /// The approved (or denied) step finished and produced `results`; the post-tool reply may
+    /// still need to finish before the checkpoint is removed.
+    Executed {
+        approved: bool,
+        results: Vec<ContentBlock>,
+    },
+}
+
+impl ApprovalStage {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
 /// A suspended turn: everything needed to resume after an approval, and nothing else.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalCheckpoint {
@@ -43,6 +66,9 @@ pub struct ApprovalCheckpoint {
     pub call_index: usize,
     /// Tool results already produced for earlier calls in the same assistant message.
     pub completed: Vec<ContentBlock>,
+    /// Durable lifecycle stage across crash-restart boundaries.
+    #[serde(default, skip_serializing_if = "ApprovalStage::is_pending")]
+    pub stage: ApprovalStage,
 }
 
 impl ApprovalCheckpoint {
@@ -70,6 +96,7 @@ impl ApprovalCheckpoint {
             min_approver_trust: Trust::Friend,
             call_index,
             completed,
+            stage: ApprovalStage::Pending,
         }
     }
 
@@ -156,8 +183,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Validates exact digest, expiry and approver trust without consuming the checkpoint
-/// (expired checkpoints are still removed). Callers that need extra precondition checks
-/// before consuming call this, then `store.remove(&cp.id)`.
+/// (expired pending checkpoints are still removed). Once a checkpoint has moved past
+/// [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
+/// losing the already-resolved step. Callers that need extra precondition checks before
+/// consuming call this, then update or remove `cp.id`.
 pub fn peek_answer(
     store: &dyn ApprovalStore,
     answer: &ApprovalAnswer,
@@ -166,7 +195,7 @@ pub fn peek_answer(
     let checkpoint = store
         .get(&answer.checkpoint_id)?
         .ok_or_else(|| ApprovalError::Unknown(answer.checkpoint_id.clone()))?;
-    if now_ms >= checkpoint.expires_at_ms {
+    if checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms {
         store.remove(&checkpoint.id)?;
         return Err(ApprovalError::Expired);
     }

@@ -75,6 +75,19 @@ pub(super) struct Approved {
     pub summary: String,
 }
 
+/// Durable in-flight marker recorded before `runner.resume` runs for an approval decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Resuming {
+    /// Whether the answered checkpoint lived in the host's own `ArcStore` approvals table
+    /// before the first resume attempt began.
+    pub checkpoint_in_store: bool,
+    /// Checkpoint IDs already present in `ArcStore` for this session before resume began, so
+    /// recovery can distinguish a follow-up checkpoint created during resume from an older
+    /// replaced one.
+    #[serde(default)]
+    pub prior_approvals: Vec<String>,
+}
+
 /// The cards still open when a host starts, oldest first, each with its conversation.
 #[derive(Default)]
 pub(super) struct Restored {
@@ -146,6 +159,24 @@ impl Decisions<'_> {
     /// What the turn `turn_key` decided on an earlier attempt, when it answered a card.
     pub fn decided(&self, turn_key: &str) -> Result<Option<Decided>> {
         let Some(raw) = self.0.side_effect_payload(&fact("turn", turn_key))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(raw)?))
+    }
+
+    /// Records that the turn `turn_key` is about to invoke `runner.resume` for its approval.
+    /// Written before `runner.resume` runs so a crash between checkpoint consumption and
+    /// [`Self::resumed`] is distinguishable on recovery. The first record stands.
+    pub fn mark_resuming(&self, turn_key: &str, resuming: &Resuming) -> Result<()> {
+        self.0.save_side_effect_payload(
+            &fact("resuming", turn_key),
+            &serde_json::to_value(resuming)?,
+        )
+    }
+
+    /// The in-flight resume marker recorded before `turn_key` first invoked `runner.resume`.
+    pub fn resuming(&self, turn_key: &str) -> Result<Option<Resuming>> {
+        let Some(raw) = self.0.side_effect_payload(&fact("resuming", turn_key))? else {
             return Ok(None);
         };
         Ok(Some(serde_json::from_value(raw)?))
