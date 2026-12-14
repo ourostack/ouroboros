@@ -11,11 +11,14 @@
 //!   action-scoped `DelegatedCommandScope` grants replace unbounded ones.
 //! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
 //!   at edge) + offline `friends-relay` client.
+//! - A loopback-only `GET /health` ([`health`]): the link to the daemon, peers it can reply to,
+//!   sends failing in a row, the last message in, and refused requests with secrets scrubbed.
 //! - A peer directory (`peers::load_peers_file`) naming who can be messaged and how, and
 //!   outbound delivery judged by the peer's own JSON-RPC answer: a refusal is an error, never
 //!   a receipt, and only an unreached peer falls back to its relay.
 
 pub mod crypto;
+pub mod health;
 pub mod keystore;
 pub mod peers;
 pub mod relay;
@@ -29,6 +32,7 @@ pub use crypto::{
     decode_did_key, encode_did_key, jcs_bytes, open_sealed_envelope, seal_envelope,
     verify_envelope_signature, verify_rotation_proof,
 };
+pub use health::{A2AHealth, A2AHealthReport, RequestRejection};
 pub use keystore::{
     A2AKeyStore, DelegatedCommandScope, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore,
     VaultBackend, VaultKeyStore, reject_plaintext_key_path,
