@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest"
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { createRequire, syncBuiltinESMExports } from "node:module"
 import type { ChannelCallbacks, RunAgentOptions, RunAgentOutcome } from "../../heart/core"
 import type { FriendRecord, ResolvedContext, ChannelCapabilities, SenseType, Channel, FriendStore } from "@ouro.bot/friends"
 import type { TrustGateInput, TrustGateResult } from "../../senses/trust-gate"
@@ -1405,6 +1406,56 @@ describe("handleInboundTurn", () => {
 
   // Step 6: postTurn
   describe("postTurn", () => {
+    /** Node's own `fs` object, which `fs` and `node:fs` ESM imports both read from after `syncBuiltinESMExports`. */
+    const nodeFs = createRequire(__filename)("fs") as typeof fs
+    const realFsyncSync = nodeFs.fsyncSync
+    /** Checkpoint helper calls whose `finally` has not run yet; a Vitest timeout leaves one running into later cases. */
+    let unsettledCheckpointHelpers = 0
+
+    /**
+     * Where one checkpoint helper call spends its time: fixed phase labels with elapsed ms, each with the running
+     * count and total ms of `fsyncSync` calls. It records no paths, payloads or error text, and adds no syscall: the
+     * wrapper times the real call and returns its result or throws its error. The ESM namespace cannot be spied on,
+     * and a `vi.mock` would be hoisted over the whole file, so it swaps `fsyncSync` on Node's own `fs` object and
+     * syncs the ESM bindings, which reaches `fs` and `node:fs` importers alike, only while this helper runs. It
+     * wraps only the real function, never another test's double, and `dispose` puts that function back.
+     * `overlapped` says an earlier case's helper was still running, so its fsync calls may be counted here too.
+     */
+    function checkpointDiagnostics() {
+      const began = performance.now()
+      const phases: string[] = []
+      const overlapped = unsettledCheckpointHelpers > 0
+      let fsyncCalls = 0
+      let fsyncMs = 0
+      let restore: (() => void) | null = null
+      if (!vi.isMockFunction(nodeFs.fsyncSync) && nodeFs.fsyncSync === realFsyncSync) {
+        nodeFs.fsyncSync = ((fd: number) => {
+          const started = performance.now()
+          try {
+            return realFsyncSync(fd)
+          } finally {
+            fsyncCalls += 1
+            fsyncMs += performance.now() - started
+          }
+        }) as typeof fs.fsyncSync
+        syncBuiltinESMExports()
+        restore = () => { nodeFs.fsyncSync = realFsyncSync; syncBuiltinESMExports() }
+      }
+      const instrumented = restore !== null
+      return {
+        mark: (label: string) => {
+          phases.push(`${label}@${Math.round(performance.now() - began)}ms fsync=${fsyncCalls}/${Math.round(fsyncMs)}ms`)
+        },
+        report: () => [
+          `checkpoint helper timeline (snapshot when reported): ${phases.join(", ") || "none"}`,
+          instrumented ? `fsync total ${fsyncCalls} calls, ${Math.round(fsyncMs)}ms` : "fsync not instrumented: fsyncSync was already replaced",
+          `overlapped an unsettled earlier case: ${overlapped ? "yes" : "no"}`,
+        ].join("; "),
+        fsyncCalls: () => fsyncCalls,
+        dispose: () => { restore?.(); restore = null },
+      }
+    }
+
     async function recordCheckpointWithStaleObligation(options: {
       outcome?: RunAgentOutcome
       throwError?: Error
@@ -1415,9 +1466,14 @@ describe("handleInboundTurn", () => {
       habitTurn?: boolean
       priorAsk?: string
     }) {
+      const diagnostics = checkpointDiagnostics()
+      // A timed-out case never reaches this helper's `finally`, so the test's own hooks report and restore too.
+      onTestFailed(() => { process.stderr.write(`${diagnostics.report()}\n`) })
+      onTestFinished(() => diagnostics.dispose())
       const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-current-ask-authority-"))
       const agentRootSpy = vi.spyOn(identity, "getAgentRoot" as any).mockReturnValue(agentRoot)
       const agentNameSpy = vi.spyOn(identity, "getAgentName").mockReturnValue("slugger")
+      unsettledCheckpointHelpers += 1
       try {
         const {
           advanceObligation,
@@ -1464,7 +1520,8 @@ describe("handleInboundTurn", () => {
           ...defaultTurnContext(),
           pendingObligations: staleObligations,
         })
-        const postTurn = vi.fn()
+        diagnostics.mark("setup done")
+        const postTurn = vi.fn(() => { diagnostics.mark("postTurn called") })
         const thrown = options.throwError
         const input = makeInput({
           messages: options.messages,
@@ -1483,40 +1540,118 @@ describe("handleInboundTurn", () => {
                 ...(options.habitTurn ? { toolContext: { habitSession: {} } as any } : {}),
               }
             : undefined,
-          runAgent: thrown
-            ? vi.fn().mockRejectedValue(thrown)
-            : vi.fn().mockResolvedValue({ usage: usageData, outcome: options.outcome! }),
+          runAgent: vi.fn(async () => {
+            diagnostics.mark("runAgent called")
+            if (thrown) throw thrown
+            return { usage: usageData, outcome: options.outcome! }
+          }),
           postTurn,
         })
 
         let caught: unknown
+        diagnostics.mark("turn started")
         try {
           await handleInboundTurn(input)
         } catch (error) {
           caught = error
         }
+        diagnostics.mark("turn returned")
 
+        const latestEvent = fs.readdirSync(path.join(agentRoot, "arc", "flight-recorder", "events"))
+          .sort()
+          .flatMap((fileName) => fs.readFileSync(path.join(agentRoot, "arc", "flight-recorder", "events", fileName), "utf-8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line)))
+          .at(-1)
+        const resume = readFlightRecorderResume(agentRoot)
+        diagnostics.mark("checkpoint read")
         return {
           caught,
-          latestEvent: fs.readdirSync(path.join(agentRoot, "arc", "flight-recorder", "events"))
-            .sort()
-            .flatMap((fileName) => fs.readFileSync(path.join(agentRoot, "arc", "flight-recorder", "events", fileName), "utf-8")
-              .trim()
-              .split("\n")
-              .filter(Boolean)
-              .map((line) => JSON.parse(line)))
-            .at(-1),
+          latestEvent,
           obligationId: created.id,
           obligationIds: staleObligations.map((obligation) => obligation.id),
           postTurn,
-          resume: readFlightRecorderResume(agentRoot),
+          resume,
+          diagnostics,
         }
       } finally {
+        unsettledCheckpointHelpers -= 1
+        diagnostics.dispose()
         agentRootSpy.mockRestore()
         agentNameSpy.mockRestore()
         fs.rmSync(agentRoot, { recursive: true, force: true })
       }
     }
+
+    describe("checkpoint helper diagnostics", () => {
+      it("passes every fsync through to the real call, counts it, and restores fs.fsyncSync", () => {
+        const real = fs.fsyncSync
+        const diagnostics = checkpointDiagnostics()
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-fsync-diagnostics-"))
+        try {
+          expect(fs.fsyncSync).not.toBe(real)
+          // A descriptor in range but not open: only the real system call answers EBADF, so this proves call-through.
+          let code: unknown
+          try { fs.fsyncSync(2_147_483_000) } catch (error) { code = (error as NodeJS.ErrnoException).code }
+          expect(code).toBe("EBADF")
+          const fd = fs.openSync(path.join(dir, "flushed"), "w")
+          try { expect(fs.fsyncSync(fd)).toBeUndefined() } finally { fs.closeSync(fd) }
+          expect(diagnostics.fsyncCalls()).toBe(2)
+        } finally {
+          diagnostics.dispose()
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+        expect(fs.fsyncSync).toBe(real)
+        diagnostics.dispose()
+        expect(fs.fsyncSync).toBe(real)
+      })
+
+      it("sees the checkpoint's own flushes, stays quiet when the turn passes, and restores fs.fsyncSync after a thrown turn", async () => {
+        const real = fs.fsyncSync
+        const stderr = vi.spyOn(process.stderr, "write")
+        try {
+          const passed = await recordCheckpointWithStaleObligation({
+            outcome: "settled",
+            messages: [{ role: "user", content: "handle the current synthetic request" }],
+          })
+          expect(fs.fsyncSync).toBe(real)
+          expect(passed.diagnostics.fsyncCalls()).toBeGreaterThan(0)
+          expect(passed.diagnostics.report()).toMatch(new RegExp(
+            "^checkpoint helper timeline \\(snapshot when reported\\): setup done@\\d+ms fsync=\\d+/\\d+ms, "
+            + "turn started@.*runAgent called@.*postTurn called@.*turn returned@.*checkpoint read@\\d+ms fsync=\\d+/\\d+ms; "
+            + "fsync total \\d+ calls, \\d+ms; overlapped an unsettled earlier case: no$",
+          ))
+          const thrown = await recordCheckpointWithStaleObligation({
+            throwError: new Error("synthetic runAgent failure"),
+            messages: [{ role: "user", content: "handle the current synthetic request" }],
+          })
+          expect(thrown.caught).toBeInstanceOf(Error)
+          expect(fs.fsyncSync).toBe(real)
+          expect(stderr.mock.calls.some(([text]) => String(text).includes("checkpoint helper timeline"))).toBe(false)
+        } finally {
+          stderr.mockRestore()
+        }
+      })
+
+      it("leaves an fsync double someone else installed in place", () => {
+        const other = vi.fn(realFsyncSync)
+        nodeFs.fsyncSync = other as typeof fs.fsyncSync
+        syncBuiltinESMExports()
+        try {
+          const diagnostics = checkpointDiagnostics()
+          expect(fs.fsyncSync).toBe(other)
+          expect(diagnostics.report()).toContain("fsync not instrumented: fsyncSync was already replaced")
+          diagnostics.dispose()
+          expect(fs.fsyncSync).toBe(other)
+        } finally {
+          nodeFs.fsyncSync = realFsyncSync
+          syncBuiltinESMExports()
+        }
+        expect(fs.fsyncSync).toBe(realFsyncSync)
+      })
+    })
 
     it("calls postTurn after runAgent with messages and session path and usage", async () => {
       const input = makeInput()
