@@ -44,17 +44,20 @@ fn is_zero_u64(v: &u64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDisposition {
-    /// The approved tool call ran to completion and its result was committed to history.
+    /// The approved tool call ran to completion and succeeded (`is_error == false`).
     Executed,
     /// The tool call was denied by the approver and never ran.
     Denied,
     /// A prior attempt crashed while the approved tool was executing (or the outcome could not
     /// be confirmed); its real-world outcome is unknown and must be verified rather than assumed.
+    #[serde(other)]
     InterruptedUnknown,
     /// The approval checkpoint expired before the gated tool call ran.
     Expired,
-    /// Approval resume failed before execution completed or could be confirmed.
+    /// The approved tool call ran and returned a tool error or failed (`is_error == true`).
     Failed,
+    /// The approved tool call was cancelled before starting and did not run.
+    Cancelled,
 }
 
 /// Durable progress of a suspended approval checkpoint across crash-restart boundaries.
@@ -88,6 +91,11 @@ pub enum ApprovalStage {
         /// tool outcome is unknown (rather than a completed tool run).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         interrupted: bool,
+        /// Authoritative disposition derived from the actual outcome of the gated call.
+        /// Legacy blobs lacking this field deserialize as `None` and derive disposition from
+        /// `(approved, interrupted, results)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disposition: Option<ApprovalDisposition>,
     },
 }
 

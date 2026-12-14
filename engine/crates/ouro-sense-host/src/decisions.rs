@@ -14,11 +14,57 @@ use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, Result};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
-use ouro_sense_sdk::ComposedUi;
+use ouro_sense_sdk::{ComposedUi, OutboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fmt::Display;
+
+/// Exact approval card identity carried across outbound journaling, delivery confirmation,
+/// and restart restoration so a receipt for card A can never mark replacement card B delivered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ApprovalIdentity {
+    pub checkpoint_id: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeliveredRecord {
+    #[serde(default)]
+    delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Extracts the approval digest carried on an outbound approval card payload, if all its
+/// approval actions carry the same digest.
+pub(super) fn approval_digest_in_params(params: &OutboundParams) -> Option<String> {
+    let ui = params.composed_ui.as_ref()?;
+    let mut digests = ui
+        .actions
+        .iter()
+        .filter_map(|a| a.approval_digest.as_deref());
+    let first = digests.next()?;
+    if digests.all(|d| ct_eq_str(d, first)) {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
 
 /// Numbers every card the host opens, from 1.
 const OPENED: &str = "decisions:opened";
@@ -95,9 +141,11 @@ pub(super) struct Resuming {
 pub(super) enum ResumedDisposition {
     Executed,
     Denied,
+    #[serde(other)]
     InterruptedUnknown,
     Expired,
     Failed,
+    Cancelled,
 }
 
 impl From<ApprovalDisposition> for ResumedDisposition {
@@ -108,6 +156,7 @@ impl From<ApprovalDisposition> for ResumedDisposition {
             ApprovalDisposition::InterruptedUnknown => Self::InterruptedUnknown,
             ApprovalDisposition::Expired => Self::Expired,
             ApprovalDisposition::Failed => Self::Failed,
+            ApprovalDisposition::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -191,19 +240,116 @@ impl Decisions<'_> {
             .save_side_effect_payload(&fact("closed", id), &json!({ "reason": reason }))
     }
 
-    /// Records confirmed outbound delivery of approval card `id` so typed replies may bind to it
-    /// (including across restarts).
-    pub fn mark_delivered(&self, id: u64) -> Result<()> {
-        self.0
-            .save_side_effect_payload(&fact("delivered", id), &json!({ "delivered": true }))
+    /// Binds outbound journal key `out_key` write-once to the exact `(checkpoint_id, digest)`
+    /// whose approval card payload was saved under `out_key`.
+    pub fn bind_outbound_approval(
+        &self,
+        out_key: &str,
+        checkpoint_id: &str,
+        digest: &str,
+    ) -> Result<()> {
+        let identity = ApprovalIdentity {
+            checkpoint_id: checkpoint_id.into(),
+            digest: digest.into(),
+        };
+        self.0.save_side_effect_payload(
+            &fact("out_approval", out_key),
+            &serde_json::to_value(identity)?,
+        )
     }
 
-    /// Whether outbound delivery of approval card `id` was durably confirmed.
-    pub fn is_delivered(&self, id: u64) -> Result<bool> {
-        Ok(self
+    /// Reads the exact `(checkpoint_id, digest)` originally bound to outbound key `out_key`.
+    pub fn outbound_approval(&self, out_key: &str) -> Result<Option<ApprovalIdentity>> {
+        let Some(raw) = self.0.side_effect_payload(&fact("out_approval", out_key))? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(raw).ok())
+    }
+
+    /// Whether outbound key `out_key` is cryptographically bound to `(checkpoint_id, digest)`.
+    pub fn outbound_matches(
+        &self,
+        out_key: &str,
+        checkpoint_id: &str,
+        digest: &str,
+    ) -> Result<bool> {
+        let payload_digest = self
             .0
-            .side_effect_payload(&fact("delivered", id))?
-            .is_some())
+            .side_effect_payload(out_key)?
+            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
+            .and_then(|p| approval_digest_in_params(&p));
+        if let Some(bound) = self.outbound_approval(out_key)? {
+            let bound_matches =
+                bound.checkpoint_id == checkpoint_id && ct_eq_str(&bound.digest, digest);
+            let payload_matches = payload_digest
+                .as_deref()
+                .is_none_or(|d| ct_eq_str(d, digest));
+            return Ok(bound_matches && payload_matches);
+        }
+        Ok(payload_digest
+            .as_deref()
+            .is_some_and(|d| ct_eq_str(d, digest)))
+    }
+
+    /// Records confirmed outbound delivery bound strictly to `(checkpoint_id, digest)` so typed
+    /// replies may bind only to that exact card (including across restarts).
+    pub fn mark_delivered(&self, checkpoint_id: &str, digest: &str) -> Result<()> {
+        self.0.save_side_effect_payload(
+            &fact("delivered", checkpoint_id),
+            &json!({
+                "delivered": true,
+                "checkpoint_id": checkpoint_id,
+                "digest": digest,
+            }),
+        )
+    }
+
+    /// Whether outbound delivery of exact `(checkpoint_id, digest)` was durably confirmed.
+    /// Never matches another checkpoint merely because they share an `out_key`.
+    pub fn is_delivered(
+        &self,
+        card_id: u64,
+        checkpoint_id: &str,
+        digest: &str,
+        out_key: &str,
+    ) -> Result<bool> {
+        // 1. Authoritative `(checkpoint_id, digest)`-bound delivery record.
+        if let Some(raw) = self
+            .0
+            .side_effect_payload(&fact("delivered", checkpoint_id))?
+            && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
+            && rec.delivered
+            && rec.checkpoint_id.as_deref() == Some(checkpoint_id)
+            && rec.digest.as_deref().is_some_and(|d| ct_eq_str(d, digest))
+        {
+            return Ok(true);
+        }
+        // 2. Legacy card-id delivery record (`decisions:delivered:<card_id>`): if identity fields
+        //    are present they must match; legacy `{"delivered": true}` rows belong strictly to
+        //    the immutable card row `decisions:card:<card_id>`.
+        if let Some(raw) = self.0.side_effect_payload(&fact("delivered", card_id))?
+            && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
+            && rec.delivered
+        {
+            let id_ok = rec
+                .checkpoint_id
+                .as_deref()
+                .is_none_or(|id| id == checkpoint_id);
+            let digest_ok = rec.digest.as_deref().is_none_or(|d| ct_eq_str(d, digest));
+            if id_ok && digest_ok {
+                return Ok(true);
+            }
+        }
+        // 3. Fallback to an outbound side-effect receipt ONLY when the journaled outbound
+        //    payload is explicitly bound to this exact `(checkpoint_id, digest)`.
+        let has_receipt = self
+            .0
+            .get_side_effect(out_key)?
+            .is_some_and(|rec| rec.receipt.is_some());
+        if !has_receipt {
+            return Ok(false);
+        }
+        self.outbound_matches(out_key, checkpoint_id, digest)
     }
 
     /// Records the option picked on choice card `id`.
@@ -309,11 +455,7 @@ impl Decisions<'_> {
                     expires_at_ms,
                     ui,
                 }) if expires_at_ms > now_ms => {
-                    let delivered = self.is_delivered(id)?
-                        || self
-                            .0
-                            .get_side_effect(&out_key)?
-                            .is_some_and(|rec| rec.receipt.is_some());
+                    let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
                     let pending = PendingApproval {
                         id,
                         session_id,
