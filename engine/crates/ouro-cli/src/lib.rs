@@ -13,6 +13,7 @@ mod acp;
 pub mod ax;
 pub mod chat;
 mod doctor_fix;
+mod memory_cli;
 mod serve;
 pub mod updater;
 
@@ -56,6 +57,10 @@ struct Flag {
     required: bool,
     description: &'static str,
     values: &'static [&'static str],
+    /// The least and most a `number` flag takes; its value is a whole number in this range.
+    range: Option<(u64, u64)>,
+    /// What stands for the value in the usage line, when not the flag's own name.
+    placeholder: Option<&'static str>,
 }
 
 impl Flag {
@@ -67,6 +72,8 @@ impl Flag {
             required: false,
             description,
             values: &[],
+            range: None,
+            placeholder: None,
         }
     }
 
@@ -78,6 +85,8 @@ impl Flag {
             required: true,
             description,
             values: &[],
+            range: None,
+            placeholder: None,
         }
     }
 
@@ -93,6 +102,8 @@ impl Flag {
             required: false,
             description,
             values,
+            range: None,
+            placeholder: None,
         }
     }
 
@@ -104,8 +115,43 @@ impl Flag {
             required: false,
             description,
             values: &[],
+            range: None,
+            placeholder: None,
         }
     }
+
+    /// The same flag, with `<placeholder>` standing for its value in the usage line.
+    const fn shown_as(self, placeholder: &'static str) -> Self {
+        Self {
+            placeholder: Some(placeholder),
+            ..self
+        }
+    }
+
+    /// An optional whole number from `min` to `max`; the parser refuses anything else.
+    const fn number(name: &'static str, min: u64, max: u64, description: &'static str) -> Self {
+        Self {
+            name,
+            kind: "number",
+            takes_value: true,
+            required: false,
+            description,
+            values: &[],
+            range: Some((min, max)),
+            placeholder: None,
+        }
+    }
+}
+
+/// A word a command takes after its name, such as the query of `memory search`.
+struct Arg {
+    name: &'static str,
+    description: &'static str,
+    required: bool,
+    /// Takes every remaining word, joined with spaces.
+    rest: bool,
+    /// The command that lists the values this takes, named when it is missing.
+    listed_by: Option<&'static str>,
 }
 
 struct Command {
@@ -115,6 +161,7 @@ struct Command {
     effect: AxEffect,
     read_only: bool,
     protocol: bool,
+    args: &'static [Arg],
     flags: &'static [Flag],
     refusals: &'static [&'static str],
     example: &'static str,
@@ -180,6 +227,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
+        args: &[],
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
@@ -191,6 +239,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::str_opt("addr", "Loopback bind address (default: 127.0.0.1:0)"),
@@ -224,6 +273,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable", "control_api_error"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
@@ -235,6 +285,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::bool_opt(
@@ -256,6 +307,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::str_req(
@@ -281,6 +333,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
+        args: &[],
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable"],
         example: "ouro-v2 bundle inspect --json",
@@ -292,6 +345,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::bool_opt(
@@ -313,6 +367,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             AGENT,
@@ -335,6 +390,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::bool_opt(
@@ -353,6 +409,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Others,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             Flag::str_opt(
@@ -382,6 +439,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: true,
+        args: &[],
         flags: SERVE_MCP_FLAGS,
         refusals: &[
             "agent_not_found",
@@ -400,6 +458,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: true,
+        args: &[],
         flags: SERVE_ACP_FLAGS,
         refusals: &[
             "bundle_not_ready",
@@ -416,6 +475,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             AGENT,
@@ -456,6 +516,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             BUNDLE,
             AGENT,
@@ -484,12 +545,139 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 chat --bundle ~/AgentBundles/me.ouro --trust family",
     },
     Command {
+        name: "memory search",
+        aliases: &[],
+        summary: "Search what the agent remembers as its recall_memory tool does: FTS5 BM25 plus recency, cited, secrets redacted",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "query",
+            description: "Words to search for; every word after `memory search` is part of it",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::enum_opt(
+                "kind",
+                ouro_arc::MEMORY_KINDS,
+                "Search only this kind of memory (default: every kind)",
+            ),
+            Flag::number(
+                "limit",
+                1,
+                ouro_arc::MAX_MEMORY_LIMIT as u64,
+                "Most memories to show, 1 to 25 (default: 10)",
+            ),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "arc_store_error"],
+        example: "ouro-v2 memory search coffee order --kind episodes --json",
+    },
+    Command {
+        name: "obligations",
+        aliases: &["promises"],
+        summary: "List the promises the agent made, open ones by default, newest first, optionally to one friend",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::enum_opt(
+                "status",
+                &["pending", "fulfilled", "all"],
+                "pending (still open), fulfilled (closed) or all (default: pending)",
+            ),
+            Flag::str_opt(
+                "friend",
+                "Only promises to this friend: a friend id, or a name only one friend has",
+            ),
+            Flag::number(
+                "limit",
+                1,
+                ouro_arc::MAX_MEMORY_LIMIT as u64,
+                "Most promises to show, 1 to 25 (default: 25)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "arc_store_error",
+            "friend_not_found",
+            "friend_ambiguous",
+        ],
+        example: "ouro-v2 obligations --friend jordan --json",
+    },
+    Command {
+        name: "sessions",
+        aliases: &[],
+        summary: "List saved sessions with message counts and when each changed, or show one's recent messages, redacted",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "show",
+                "Show this session's most recent messages instead of the list",
+            )
+            .shown_as("session-id"),
+            Flag::number(
+                "limit",
+                1,
+                memory_cli::SESSIONS_MAX_LIMIT as u64,
+                "Most sessions to list, or with --show most messages to show, 1 to 200 (default: 20)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "session_not_found",
+            "history_unreadable",
+        ],
+        example: "ouro-v2 sessions --limit 5 --json",
+    },
+    Command {
+        name: "reflect",
+        aliases: &[],
+        summary: "Reflect on a saved session without a model call: save episodes, track its promises, propose psyche lines",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "session-id",
+            description: "The saved session to reflect on, as `ouro-v2 sessions` lists it",
+            required: true,
+            rest: false,
+            listed_by: Some("sessions"),
+        }],
+        flags: &[BUNDLE, AGENT],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "bundle_not_ready",
+            "session_not_found",
+            "history_unreadable",
+            "reflection_failed",
+            "arc_store_error",
+            "control_api_error",
+        ],
+        example: "ouro-v2 reflect cli --json",
+    },
+    Command {
         name: "update",
         aliases: &[],
         summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
+        args: &[],
         flags: &[
             Flag::bool_opt(
                 "check",
@@ -518,6 +706,7 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
+        args: &[],
         flags: &[],
         refusals: &[],
         example: "ouro-v2 help --json",
@@ -527,6 +716,15 @@ const COMMANDS: &[Command] = &[
 fn command_input_schema(c: &Command) -> Value {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
+    for a in c.args {
+        properties.insert(
+            a.name.to_string(),
+            json!({"type": "string", "description": a.description}),
+        );
+        if a.required {
+            required.push(json!(a.name));
+        }
+    }
     for f in c.flags {
         let schema_type = match f.kind {
             "boolean" => "boolean",
@@ -539,6 +737,10 @@ fn command_input_schema(c: &Command) -> Value {
         });
         if !f.values.is_empty() {
             field["enum"] = json!(f.values);
+        }
+        if let Some((min, max)) = f.range {
+            field["minimum"] = json!(min);
+            field["maximum"] = json!(max);
         }
         if f.required {
             required.push(json!(f.name));
@@ -553,16 +755,37 @@ fn command_input_schema(c: &Command) -> Value {
     })
 }
 
+/// How `c`'s words are written in its usage line: `<query...>`, `<session-id>`, `[<name>]`.
+fn args_usage(c: &Command) -> String {
+    c.args
+        .iter()
+        .map(|a| {
+            let word = format!("<{}{}>", a.name, if a.rest { "..." } else { "" });
+            if a.required {
+                word
+            } else {
+                format!("[{word}]")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn command_usage(c: &Command) -> String {
     let mut parts = vec![TOOL_NAME.to_string()];
     parts.extend(c.name.split_whitespace().map(str::to_string));
+    if !c.args.is_empty() {
+        parts.push(args_usage(c));
+    }
     for f in c.flags {
         let token = if !f.takes_value {
             format!("--{}", f.name)
         } else if !f.values.is_empty() {
             format!("--{} {}", f.name, f.values.join("|"))
+        } else if f.range.is_some() {
+            format!("--{} <N>", f.name)
         } else {
-            format!("--{} <{}>", f.name, f.name)
+            format!("--{} <{}>", f.name, f.placeholder.unwrap_or(f.name))
         };
         if f.required {
             parts.push(token);
@@ -586,14 +809,27 @@ fn command_manifest(c: &Command) -> Value {
         "summary": c.summary,
         "usage": command_usage(c),
         "inputSchema": command_input_schema(c),
-        "flags": c.flags.iter().map(|f| json!({
-            "name": format!("--{}", f.name),
-            "type": f.kind,
-            "takes_value": f.takes_value,
-            "required": f.required,
-            "values": f.values,
-            "description": f.description,
+        "args": c.args.iter().map(|a| json!({
+            "name": a.name,
+            "description": a.description,
+            "required": a.required,
+            "rest": a.rest,
         })).collect::<Vec<_>>(),
+        "flags": c.flags.iter().map(|f| {
+            let mut flag = json!({
+                "name": format!("--{}", f.name),
+                "type": f.kind,
+                "takes_value": f.takes_value,
+                "required": f.required,
+                "values": f.values,
+                "description": f.description,
+            });
+            if let Some((min, max)) = f.range {
+                flag["minimum"] = json!(min);
+                flag["maximum"] = json!(max);
+            }
+            flag
+        }).collect::<Vec<_>>(),
         "refusals": c.refusals,
         "examples": [c.example],
         "example": c.example,
@@ -611,7 +847,7 @@ pub fn help_json() -> Value {
         "tool": TOOL_NAME,
         "name": TOOL_NAME,
         "about": [
-            "Ouroboros v2 engine CLI: run the daemon, inspect bundles, manage auth/senses/approvals, and run turns."
+            "Ouroboros v2 engine CLI: run the daemon, inspect bundles, manage auth/senses/approvals, run turns, and search the agent's memory, promises and sessions."
         ],
         "effects": {
             "private": "Only you see these",
@@ -645,6 +881,8 @@ struct Parsed {
     json: bool,
     command: String,
     invoked_as: String,
+    /// The words after the command's name, by the name of the [`Arg`] each one is.
+    args: BTreeMap<String, String>,
     flags: BTreeMap<String, Option<String>>,
 }
 
@@ -724,6 +962,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             json,
             command: "help".into(),
             invoked_as: "help".into(),
+            args: BTreeMap::new(),
             flags: BTreeMap::new(),
         });
     }
@@ -733,6 +972,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             json,
             command: "version".into(),
             invoked_as: "version".into(),
+            args: BTreeMap::new(),
             flags: BTreeMap::new(),
         });
     }
@@ -742,6 +982,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             json,
             command: "help".into(),
             invoked_as: "help".into(),
+            args: BTreeMap::new(),
             flags: BTreeMap::new(),
         });
     }
@@ -749,7 +990,10 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     let valid_cmds: Vec<String> = COMMANDS.iter().map(|c| c.name.to_string()).collect();
     let Some((command, consumed)) = lookup(&words) else {
         let bad = words.join(" ");
-        let fix = match did_you_mean(&bad, &all_command_names()) {
+        // `memory coffee` reads as `memory search coffee`: the first word names the command.
+        let close = did_you_mean(&bad, &all_command_names())
+            .or_else(|| did_you_mean(words[0], &all_command_names()));
+        let fix = match close {
             Some(s) => {
                 format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
             }
@@ -764,14 +1008,40 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
     };
 
     let invoked_as = words[..consumed].join(" ");
-    if words.len() > consumed {
-        let extra = words[consumed];
+    let mut given = words[consumed..].iter().copied();
+    let mut args = BTreeMap::new();
+    for spec in command.args {
+        let value = if spec.rest {
+            given.by_ref().collect::<Vec<_>>().join(" ")
+        } else {
+            given.next().unwrap_or_default().to_string()
+        };
+        if !value.trim().is_empty() {
+            args.insert(spec.name.to_string(), value);
+        }
+    }
+    if let Some(extra) = given.next() {
+        let problem = if command.args.is_empty() {
+            format!("unexpected argument `{extra}`")
+        } else {
+            format!(
+                "`{extra}` is one word too many: it takes {}",
+                args_usage(command)
+            )
+        };
         return Err(Usage {
             thing: command.name.into(),
-            problem: format!("unexpected argument `{extra}`"),
+            problem,
             fix: format!("use `{}`", command.example),
             valid: vec![command.example.to_string()],
         });
+    }
+    if let Some(spec) = command
+        .args
+        .iter()
+        .find(|a| a.required && !args.contains_key(a.name))
+    {
+        return Err(missing_arg(command, spec, &raw_flags, json));
     }
 
     let mut flags = BTreeMap::new();
@@ -783,15 +1053,22 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
                 .iter()
                 .map(|f| format!("--{}", f.name))
                 .collect();
-            let fix = match did_you_mean(&name, &flag_names) {
-                Some(s) => format!("use `--{s}` instead of `--{name}`"),
-                None if !valid.is_empty() => {
+            let as_arg = command.args.iter().find(|a| names_arg(a, &name));
+            let fix = match (did_you_mean(&name, &flag_names), as_arg) {
+                (Some(s), _) => format!("use `--{s}` instead of `--{name}`"),
+                (None, Some(a)) => format!(
+                    "drop `--{name}`: `{}` takes the {} as a word, e.g. `{}`",
+                    command.name,
+                    a.name.replace('-', " "),
+                    command.example
+                ),
+                (None, None) if !valid.is_empty() => {
                     format!(
                         "use one of {} (see `{TOOL_NAME} help --json`)",
                         valid.join(", ")
                     )
                 }
-                None => format!("remove `--{name}`; `{}` takes no flags", command.name),
+                (None, None) => format!("remove `--{name}`; `{}` takes no flags", command.name),
             };
             return Err(Usage {
                 thing: format!("--{name}"),
@@ -817,6 +1094,21 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
                 problem: format!("unknown value `{val}` for --{name}"),
                 fix: format!("choose one of: {}", spec.values.join(", ")),
                 valid: spec.values.iter().map(|s| (*s).to_string()).collect(),
+            });
+        }
+        if let Some((min, max)) = spec.range
+            && let Some(val) = value.as_deref()
+            && !val.parse::<u64>().is_ok_and(|n| (min..=max).contains(&n))
+        {
+            let near = match val.parse::<i128>() {
+                Ok(n) if n < i128::from(min) => min,
+                _ => max,
+            };
+            return Err(Usage {
+                thing: format!("--{name}"),
+                problem: format!("`{val}` is not a whole number from {min} to {max}"),
+                fix: format!("pass a whole number from {min} to {max}, e.g. `--{name} {near}`"),
+                valid: vec![format!("{min} to {max}")],
             });
         }
         flags.insert(name, value);
@@ -847,12 +1139,75 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
         json,
         command: command.name.to_string(),
         invoked_as,
+        args,
         flags,
     })
 }
 
 fn flag<'a>(p: &'a Parsed, name: &str) -> Option<&'a str> {
     p.flags.get(name).and_then(|v| v.as_deref())
+}
+
+/// The word given for the command's [`Arg`] called `name`.
+fn arg<'a>(p: &'a Parsed, name: &str) -> Option<&'a str> {
+    p.args.get(name).map(String::as_str)
+}
+
+/// Whether `--flag` names `arg`, as `--session` names `<session-id>`.
+fn names_arg(arg: &Arg, flag: &str) -> bool {
+    arg.name == flag
+        || arg
+            .name
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// The refusal for a command run without a word it needs. When the word came as a flag
+/// (`reflect --session cli`), the fix is the command with the word in its place.
+fn missing_arg(
+    command: &Command,
+    spec: &Arg,
+    raw_flags: &[(String, Option<String>)],
+    json: bool,
+) -> Usage {
+    let word = format!("<{}>", spec.name);
+    let misplaced = raw_flags.iter().find(|(name, value)| {
+        names_arg(spec, name) && value.as_deref().is_some_and(|v| !v.trim().is_empty())
+    });
+    let fix = match (misplaced, spec.listed_by) {
+        (Some((misused, value)), _) => {
+            let rest: String = raw_flags
+                .iter()
+                .filter(|(name, _)| name != misused)
+                .map(|(name, value)| match value {
+                    Some(value) => format!(" --{name} {}", memory_cli::shell_word(value)),
+                    None => format!(" --{name}"),
+                })
+                .collect();
+            format!(
+                "give it as a word, not as --{misused}: `{TOOL_NAME} {} {}{rest}{}`",
+                command.name,
+                memory_cli::shell_word(value.as_deref().unwrap_or_default()),
+                if json { " --json" } else { "" }
+            )
+        }
+        (None, Some(lister)) => format!(
+            "run `{TOOL_NAME} {lister}` to list them, then `{TOOL_NAME} {} {word}`",
+            command.name
+        ),
+        (None, None) => format!(
+            "put the {} after `{}`, e.g. `{}`",
+            spec.name.replace('-', " "),
+            command.name,
+            command.example
+        ),
+    };
+    Usage {
+        thing: command.name.into(),
+        problem: format!("needs {word}"),
+        fix,
+        valid: vec![command.example.to_string()],
+    }
 }
 
 fn has(p: &Parsed, name: &str) -> bool {
@@ -3280,6 +3635,10 @@ fn execute(
                 }
             }
         }
+        "memory search" => memory_cli::search(p, &daemon, &agent),
+        "obligations" => memory_cli::obligations(p, &daemon, &agent),
+        "sessions" => memory_cli::sessions(p, &daemon, &agent),
+        "reflect" => memory_cli::reflect(p, &daemon),
         "chat" => {
             let chat_trust = match flag(p, "trust") {
                 Some("friend") => Trust::Friend,
@@ -3650,14 +4009,16 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
 }
 
 fn usage_output(u: Usage, json_mode: bool) -> Output {
+    // A usage error repeats what was typed, so a secret typed in the wrong place is redacted.
+    let redactor = ouro_core::redact::SecretRedactor::new();
     let shape = AxErrorShape {
         code: "usage".into(),
         exit: EXIT_USAGE,
-        thing: u.thing,
-        problem: u.problem,
-        fix: Some(u.fix),
+        thing: redactor.redact(&u.thing),
+        problem: redactor.redact(&u.problem),
+        fix: Some(redactor.redact(&u.fix)),
         actor: Some("agent-runnable".into()),
-        valid: Some(u.valid),
+        valid: Some(u.valid.iter().map(|v| redactor.redact(v)).collect()),
         detail: None,
     };
     let text = error_line(TOOL_NAME, &shape);
