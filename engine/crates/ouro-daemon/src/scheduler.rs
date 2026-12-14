@@ -13,12 +13,13 @@
 //!    telemetry event while never silently dropping user one-shot reminders.
 //! 4. Per-session lock checks avoid colliding with active interactive turns.
 //!
-//! Two opt-in behaviors, both off by default:
-//! - Quiet hours ([`SchedulerConfig::quiet_hours`]) hold a due task that can wait, by its
-//!   [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
-//! - Idle reflection ([`SchedulerConfig::auto_reflect_idle_ms`]) reflects on a conversation once it
-//!   has been quiet that long, with the daemon's deterministic reflection: no model call, so no
-//!   paid turn.
+//! Two opt-in behaviors, both off by default. `agent.json`'s `scheduler` block turns them on
+//! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with):
+//! - Quiet hours ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that
+//!   can wait, by its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
+//! - Idle reflection ([`SchedulerConfig::auto_reflect_idle_ms`],
+//!   `scheduler.autoReflectIdleMinutes`) reflects on a conversation once it has been quiet that
+//!   long, with the daemon's deterministic reflection: no model call, so no paid turn.
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
@@ -66,8 +67,6 @@ const MAX_REFLECTIONS_PER_TICK: usize = 4;
 /// older one counts as reflected on until it changes, so a restart doesn't reflect on every
 /// conversation ever saved.
 const RECENT_HISTORY_MS: u64 = 86_400_000;
-const MS_PER_HOUR: i64 = 3_600_000;
-const MS_PER_DAY: i64 = 86_400_000;
 
 /// Where a scheduled task's urgency is kept when `schedule_task` is given one: a record in
 /// `ouro.db`'s generic records under the task's id, `{"task_id", "urgency"}`, exported with the
@@ -76,90 +75,10 @@ const MS_PER_DAY: i64 = 86_400_000;
 /// urgency [`TaskUrgency::default_for`] gives it.
 pub const KIND_TASK_URGENCY: &str = "scheduled_task_urgency";
 
-/// The owner's quiet hours: a daily stretch of local time, from `start_hour` until `end_hour`,
-/// during which the scheduler holds a due task that can wait (see [`TaskUrgency`]) until it ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuietHours {
-    start_hour: u8,
-    end_hour: u8,
-    utc_offset_minutes: i32,
-}
-
-impl QuietHours {
-    /// Quiet from `start_hour` until `end_hour` (each 0 to 23) in the local time
-    /// `utc_offset_minutes` from UTC (`0` for UTC, `-480` for UTC−8). Hours that start later than
-    /// they end run past midnight, as `22` to `7` does. The offset is fixed: it doesn't follow
-    /// daylight saving.
-    pub fn new(
-        start_hour: u8,
-        end_hour: u8,
-        utc_offset_minutes: i32,
-    ) -> std::result::Result<Self, String> {
-        if start_hour > 23 || end_hour > 23 {
-            return Err(format!(
-                "quiet hours start and end at an hour from 0 to 23, not {start_hour} to {end_hour}"
-            ));
-        }
-        if start_hour == end_hour {
-            return Err(format!(
-                "quiet hours from {start_hour} to {end_hour} are empty; give two different hours"
-            ));
-        }
-        if !(-720..=840).contains(&utc_offset_minutes) {
-            return Err(format!(
-                "a UTC offset of {utc_offset_minutes} minutes is outside UTC-12:00 to UTC+14:00"
-            ));
-        }
-        Ok(Self {
-            start_hour,
-            end_hour,
-            utc_offset_minutes,
-        })
-    }
-
-    pub fn start_hour(&self) -> u8 {
-        self.start_hour
-    }
-
-    pub fn end_hour(&self) -> u8 {
-        self.end_hour
-    }
-
-    pub fn utc_offset_minutes(&self) -> i32 {
-        self.utc_offset_minutes
-    }
-
-    /// When the quiet hours `at_ms` falls in end, or `None` when `at_ms` is outside them.
-    pub fn end_after(&self, at_ms: u64) -> Option<u64> {
-        let into_day = self.local_ms(at_ms).rem_euclid(MS_PER_DAY);
-        let start = i64::from(self.start_hour) * MS_PER_HOUR;
-        let end = i64::from(self.end_hour) * MS_PER_HOUR;
-        let wait = if start < end {
-            if !(start..end).contains(&into_day) {
-                return None;
-            }
-            end - into_day
-        } else if into_day >= start {
-            MS_PER_DAY - into_day + end
-        } else if into_day < end {
-            end - into_day
-        } else {
-            return None;
-        };
-        at_ms.checked_add(u64::try_from(wait).ok()?)
-    }
-
-    /// The local calendar day `at_ms` falls on, counted in days from 1970-01-01.
-    fn local_day(&self, at_ms: u64) -> i64 {
-        self.local_ms(at_ms).div_euclid(MS_PER_DAY)
-    }
-
-    fn local_ms(&self, at_ms: u64) -> i64 {
-        i64::try_from(at_ms)
-            .unwrap_or(i64::MAX)
-            .saturating_add(i64::from(self.utc_offset_minutes) * 60_000)
-    }
-}
+/// The owner's quiet hours, read from `agent.json`'s `scheduler.quietHours` by
+/// [`SchedulerConfig::from_bundle`]. Defined beside that parser, so the hours `agent.json` may set
+/// and the hours a host may pass are checked by the same rules.
+pub use ouro_mind::QuietHours;
 
 /// How long a due task may wait while the owner's quiet hours last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,12 +165,15 @@ pub struct SchedulerConfig {
     /// Whether to run an initial tick immediately when the background thread starts.
     pub run_on_start: bool,
     /// The owner's quiet hours. While they last, a due scheduled task whose [`TaskUrgency`] lets
-    /// it wait is held until they end. `None` (the default) holds nothing.
+    /// it wait is held until they end. `None` (the default) holds nothing;
+    /// [`SchedulerConfig::from_bundle`] reads them from `agent.json`'s `scheduler.quietHours`.
     pub quiet_hours: Option<QuietHours>,
     /// Reflect on a conversation once its history has gone this many milliseconds without a
     /// change, with [`Daemon::reflect_session`]: no model call, so no paid turn. As the scheduler
     /// starts, a conversation that went quiet more than a day before that waits for its next
-    /// message. `None` (the default) leaves reflection to `POST /v1/sessions/{id}/reflect`.
+    /// message. `None` (the default) leaves reflection to `POST /v1/sessions/{id}/reflect`;
+    /// [`SchedulerConfig::from_bundle`] reads it from `agent.json`'s
+    /// `scheduler.autoReflectIdleMinutes`.
     pub auto_reflect_idle_ms: Option<u64>,
 }
 
@@ -266,6 +188,42 @@ impl Default for SchedulerConfig {
             quiet_hours: None,
             auto_reflect_idle_ms: None,
         }
+    }
+}
+
+impl SchedulerConfig {
+    /// The defaults with the owner's settings from `agent.json`'s `scheduler` block: quiet hours
+    /// and idle reflection, each off unless the block sets it. A setting the block gets wrong
+    /// stays off, and the bundle carries a `scheduler_settings_invalid` warning saying why.
+    /// `ControlServer` starts its scheduler with these, so `ouro-v2 up` keeps them; they are read
+    /// as the server starts.
+    pub fn from_bundle(bundle: &Bundle) -> Self {
+        let settings = bundle.agent.scheduler;
+        Self {
+            quiet_hours: settings.quiet_hours,
+            auto_reflect_idle_ms: settings.auto_reflect_idle_ms,
+            ..Self::default()
+        }
+    }
+
+    /// The settings `GET /v1/status` and `ouro-v2 status` show as `scheduler`: each is `null`
+    /// while off. Quiet hours also say whether they are on at `now_ms` (`active`) and, while they
+    /// are, when they end (`ends_at_ms`).
+    pub fn status_json(&self, now_ms: u64) -> Value {
+        let quiet_hours = self.quiet_hours.map(|quiet| {
+            let ends_at_ms = quiet.end_after(now_ms);
+            json!({
+                "start_hour": quiet.start_hour(),
+                "end_hour": quiet.end_hour(),
+                "utc_offset_minutes": quiet.utc_offset_minutes(),
+                "active": ends_at_ms.is_some(),
+                "ends_at_ms": ends_at_ms,
+            })
+        });
+        json!({
+            "quiet_hours": quiet_hours,
+            "auto_reflect_idle_ms": self.auto_reflect_idle_ms,
+        })
     }
 }
 

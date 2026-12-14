@@ -15,6 +15,7 @@ mod fsutil;
 mod migration;
 pub mod prompt;
 pub mod reflection;
+pub mod scheduler_settings;
 pub mod testing;
 pub mod transcript;
 
@@ -37,4 +38,5 @@ pub use reflection::{
     ground_reflection_reply, propose_psyche_updates, reflect, reflect_with_model,
     reflection_request,
 };
+pub use scheduler_settings::{QuietHours, SchedulerSettings};
 pub use transcript::{FileTranscriptSink, MemoryTranscriptSink, TranscriptError, TranscriptSink};
