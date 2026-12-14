@@ -1812,15 +1812,10 @@ impl Host {
                 return false;
             }
         };
-        let spent_by_shared = shared_disposition.is_some();
-        let spent_in_flight = if !resumed
-            && !spent_by_shared
-            && let Some(r) = resuming.as_ref()
-            && r.checkpoint_in_store
-        {
+        let checkpoint_still_in_store =
             match ApprovalStore::get(&self.inner.store, &approved.checkpoint_id) {
-                Ok(None) => true,
-                Ok(Some(_)) => false,
+                Ok(Some(_)) => true,
+                Ok(None) => false,
                 Err(e) => {
                     self.emit(
                         "decision_store_failed",
@@ -1832,10 +1827,12 @@ impl Host {
                     );
                     return false;
                 }
-            }
-        } else {
-            false
-        };
+            };
+        let spent_by_shared = shared_disposition.is_some() && !checkpoint_still_in_store;
+        let spent_in_flight = !resumed
+            && !spent_by_shared
+            && !checkpoint_still_in_store
+            && resuming.as_ref().is_some_and(|r| r.checkpoint_in_store);
         // Never infer `Executed` when no explicit disposition is recorded (whether after
         // cross-process recovery, a missing shared record, or a legacy empty `{}` `resumed`
         // row): fail safe to `InterruptedUnknown` for approved steps.
