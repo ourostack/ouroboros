@@ -12,7 +12,7 @@ model was actually shown, and what the owner's own `ouro-v2` commands report abo
 remember from it, copy of it and repair in it.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|...|U[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|...|Y[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -65,7 +66,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "Q", "R", "S", "T", "U")
+                "Q", "R", "S", "T", "U", "V", "W", "X", "Y")
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -193,6 +194,35 @@ SECURITY = "/usr/bin/security"
 PROXIED_FROM = "203.0.113.9"
 # What `ouro-v2 doctor` exits with when it has findings (`EXIT_FINDINGS`, `ouro_cli::ax`).
 DOCTOR_FINDINGS_EXIT = 3
+# Scenario V: what the model answers while its provider is down (a `503` is an outage the sense
+# host waits out, `ouro_providers::wire`); where the host keeps what a turn decided on a card
+# before it lets the card go (write-once facts under `decisions:` keys in `side_effect_payloads`,
+# `ouro_sense_host::decisions`); and what no reply may tell the friend after their pick, as if
+# it had been lost.
+UNAVAILABLE = {"error": {"message": "lived-in-model is down for maintenance; try again shortly.",
+                         "type": "service_unavailable", "code": "unavailable"}}
+DECISION_PREFIX = "decisions:"
+DID_NOTHING = "did nothing"
+# Scenario W: three habits that are due every 20s, so each is due again by the scheduler's next
+# tick, 30s after the one at startup (`DEFAULT_SCHEDULER_TICK` in `ouro_daemon::scheduler`). The
+# owner pauses one in its file and deletes another's file between the two ticks.
+TICK_SECONDS = 30.0
+TICK_CADENCE = "20s"
+KEPT_HABIT, PAUSED_HABIT, RETIRED_HABIT = "kept-check", "paused-check", "retired-check"
+HABIT_TITLES = {KEPT_HABIT: "Kept check", PAUSED_HABIT: "Paused check",
+                RETIRED_HABIT: "Retired check"}
+# Scenario X: the Control API session its streamed turns run in, how far apart the model sends
+# the pieces of each reply, and how soon a cancelled turn must stop: the model call ends at its
+# next piece, then the turn at its current step.
+STREAM_SESSION = "lived-in-stream"
+STREAM_PIECE_SECONDS = 0.6
+SLOW_PIECE_SECONDS = 0.5
+SLOW_PIECES = 40
+CANCEL_STOP_SECONDS = 5.0
+# Scenario Y: the agent's core tables, whose records `ouro-v2 backup verify` counts
+# (`ouro_cli::backup_cli`), and the habit the owner keeps paused, so it is stored but never runs.
+CORE_TABLES = ("episodes", "obligations", "cares", "intentions", "habits")
+BACKUP_HABIT = "weekly-review"
 
 
 class HarnessError(Exception):
@@ -1143,6 +1173,13 @@ HABIT_FILE = (
 )
 
 
+def habit_note(title: str, cadence: str, status: str) -> str:
+    """A habit file as the owner writes one: frontmatter with its title, cadence and status, and
+    a body asking only for a one-line report, so its run needs no tool."""
+    return (f"---\ntitle: {title}\ncadence: {cadence}\nstatus: {status}\n---\n"
+            f"Reply with one line saying the {title.lower()} ran.\n")
+
+
 def scheduler_block(start_hour: int = QUIET_START_HOUR) -> Dict[str, Any]:
     """agent.json's `scheduler` block: quiet hours in UTC, so the gate's clock and the daemon's
     agree wherever it runs, and idle reflection. A `start_hour` of 24 is the owner's typo."""
@@ -1387,6 +1424,129 @@ def isolated_env(home: Path) -> Dict[str, str]:
     env["HOME"] = str(home)
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     return env
+
+
+# --------------------------------------------------------------------------------------------
+# Control API turn streams (`POST /v1/turns/stream`)
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class SseEvent:
+    """One server-sent event as it arrived: its name, its data (parsed as JSON, or the text when
+    it is not JSON) and when its last byte arrived (`time.monotonic()`)."""
+
+    name: str
+    data: Any
+    at: float
+
+
+def parse_sse(buffer: bytes) -> Tuple[List[Tuple[str, str]], bytes, int]:
+    """Splits the whole events off the front of `buffer`. Returns each as `(name, data)` (named
+    `message` when it names none, its `data:` lines joined with newlines), the bytes left (an
+    event still arriving) and how many comment lines (`:`, a keep-alive) it skipped."""
+    text = buffer.replace(b"\r\n", b"\n")
+    events: List[Tuple[str, str]] = []
+    comments = 0
+    while b"\n\n" in text:
+        block, text = text.split(b"\n\n", 1)
+        name, data = "message", []
+        for line in block.decode("utf-8", errors="replace").split("\n"):
+            if line.startswith(":"):
+                comments += 1
+                continue
+            key, _, value = line.partition(":")
+            value = value[1:] if value.startswith(" ") else value
+            if key == "event":
+                name = value
+            elif key == "data":
+                data.append(value)
+        if data:
+            events.append((name, "\n".join(data)))
+    return events, text, comments
+
+
+class TurnStream:
+    """A turn the Control API streams (`POST /v1/turns/stream`), read on a thread of its own as
+    its events arrive, so a scenario can act in the middle of the turn (cancel it, say) and still
+    see every event and when each came. Any status but 200 is kept, with its body, as
+    `refusal`."""
+
+    def __init__(self, addr: str, token: str, body: Dict[str, Any], timeout: float = 90.0) -> None:
+        host, _, port = addr.rpartition(":")
+        self.events: List[SseEvent] = []
+        self.comments = 0
+        self.refusal: Any = None
+        self.failure: Optional[str] = None
+        # Bytes left over at the end: an event the stream cut off before it ended.
+        self.unfinished = b""
+        self.closed_at: Optional[float] = None
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        self.conn.request("POST", "/v1/turns/stream", json.dumps(body).encode(), {
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            "Accept": "text/event-stream"})
+        self.response = self.conn.getresponse()
+        self.status = self.response.status
+        self.content_type = self.response.getheader("Content-Type") or ""
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        pending = b""
+        try:
+            if self.status != 200:
+                raw = self.response.read().decode("utf-8", errors="replace")
+                try:
+                    self.refusal = json.loads(raw)
+                except ValueError:
+                    self.refusal = raw
+                return
+            while True:
+                chunk = self.response.read1(65536)
+                if not chunk:
+                    self.unfinished = pending
+                    return
+                now = time.monotonic()
+                events, pending, comments = parse_sse(pending + chunk)
+                with self.lock:
+                    self.comments += comments
+                    for name, data in events:
+                        try:
+                            value: Any = json.loads(data)
+                        except ValueError:
+                            value = data
+                        self.events.append(SseEvent(name, value, now))
+        except (OSError, http.client.HTTPException) as err:
+            self.failure = f"{type(err).__name__}: {err}"
+        finally:
+            self.closed_at = time.monotonic()
+            self.conn.close()
+            self.closed.set()
+
+    def snapshot(self) -> List[SseEvent]:
+        with self.lock:
+            return list(self.events)
+
+    def named(self, name: str) -> List[SseEvent]:
+        return [e for e in self.snapshot() if e.name == name]
+
+    def last(self) -> Optional[SseEvent]:
+        events = self.snapshot()
+        return events[-1] if events else None
+
+    def text(self) -> str:
+        """The reply text its `delta` events carried, in order."""
+        return "".join(str(e.data.get("text", "")) for e in self.named("delta")
+                       if isinstance(e.data, dict))
+
+    def wait_for(self, name: str, timeout: float) -> bool:
+        """Waits until an event called `name` arrives: False when the stream ends without one."""
+        wait_until(lambda: self.named(name) or self.closed.is_set(), timeout, 0.02)
+        return bool(self.named(name))
+
+    def wait_closed(self, timeout: float) -> bool:
+        return self.closed.wait(timeout)
 
 
 class World:
@@ -1715,6 +1875,14 @@ class World:
         return http_request(method, f"http://{desc['addr']}{path}", body,
                             {"Authorization": f"Bearer {desc['token']}"}, timeout)
 
+    def stream_turn(self, body: Dict[str, Any], timeout: float = 90.0) -> TurnStream:
+        """Starts a turn on the Control API's stream (`POST /v1/turns/stream`) with the token in
+        the daemon's `daemon.json`, as a companion app would, and reads it as it runs."""
+        desc = self.descriptor()
+        if not desc:
+            raise OSError("daemon descriptor missing")
+        return TurnStream(str(desc["addr"]), str(desc["token"]), body, timeout)
+
     def run_cli(self, *args: str, timeout: float = CLI_SECONDS) -> Tuple[int, Any, str]:
         """Runs `ouro-v2 --bundle <this world's bundle> <args>` the way the owner would at a
         terminal, in the world's environment, while the world runs. Returns the exit code, the
@@ -1870,6 +2038,48 @@ class World:
                 out.append(receipt)
         return sorted(out, key=lambda r: r.get("ran_at_ms", 0))
 
+    def habit_row(self, habit_id: str) -> Optional[Dict[str, Any]]:
+        """The habit as the store keeps it (its JSON body), or None when it has no row."""
+        try:
+            rows = self.db_rows("SELECT body FROM habits WHERE id = ?", (habit_id,))
+            body = json.loads(rows[0][0]) if rows else None
+        except (sqlite3.Error, ValueError):
+            return None
+        return body if isinstance(body, dict) else None
+
+    def turn_keys(self) -> List[str]:
+        """Every turn the turn journal holds, by key, sorted."""
+        try:
+            return sorted(str(k) for (k,) in self.db_rows("SELECT inbound_key FROM turn_attempts"))
+        except sqlite3.Error:
+            return []
+
+    def decisions(self) -> Dict[str, Any]:
+        """What the sense host decided on its cards, as it keeps it: each `decisions:` fact in
+        `side_effect_payloads`, by key, with its JSON parsed (the text when it is not JSON)."""
+        try:
+            rows = self.db_rows(
+                "SELECT idempotency_key, payload FROM side_effect_payloads "
+                "WHERE substr(idempotency_key, 1, ?) = ?",
+                (len(DECISION_PREFIX), DECISION_PREFIX))
+        except sqlite3.Error:
+            return {}
+        out: Dict[str, Any] = {}
+        for key, payload in rows:
+            try:
+                out[str(key)] = json.loads(payload)
+            except (TypeError, ValueError):
+                out[str(key)] = payload
+        return out
+
+    def record_counts(self, tables: Tuple[str, ...]) -> Dict[str, Optional[int]]:
+        """How many records each of `tables` holds in the live database (`count_records`)."""
+        con = sqlite3.connect(str(self.state / "ouro.db"), timeout=5)
+        try:
+            return count_records(con, tables)
+        finally:
+            con.close()
+
     def journals(self, keys: List[str]) -> Dict[str, Dict[str, Any]]:
         """What the live database's journals hold for each turn key (`journal_rows`)."""
         con = sqlite3.connect(str(self.state / "ouro.db"), timeout=5)
@@ -1909,11 +2119,23 @@ def journal_rows(con: sqlite3.Connection, key: str) -> Dict[str, Any]:
             "sends": [str(status) for (status,) in sends]}
 
 
-def read_snapshot(path: Path, keys: List[str]) -> Dict[str, Any]:
+def count_records(con: sqlite3.Connection, tables: Tuple[str, ...]) -> Dict[str, Optional[int]]:
+    """How many records each of `tables` holds in a database, by table: None for one it lacks."""
+    counts: Dict[str, Optional[int]] = {}
+    for table in tables:
+        try:
+            counts[table] = int(con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
+        except sqlite3.Error:
+            counts[table] = None
+    return counts
+
+
+def read_snapshot(path: Path, keys: List[str], count: Tuple[str, ...] = ()) -> Dict[str, Any]:
     """Opens a copy of the database the way any SQLite reader can, read-only and as a file that
     cannot change (so reading it writes nothing, not even a lock or WAL file beside it), and
-    returns its `integrity_check` lines, its tables, and its journals for each turn key. An
-    `error` says why it could not be read."""
+    returns its `integrity_check` lines, its tables, its journals for each turn key and, when
+    asked, the records in each table `count` names (`counts`). An `error` says why it could not
+    be read."""
     uri = f"file:{urllib.parse.quote(str(path))}?mode=ro&immutable=1"
     try:
         con = sqlite3.connect(uri, uri=True, timeout=5)
@@ -1923,8 +2145,11 @@ def read_snapshot(path: Path, keys: List[str]) -> Dict[str, Any]:
         integrity = [str(row[0]) for row in con.execute("PRAGMA integrity_check")]
         tables = sorted(str(name) for (name,) in con.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'"))
-        return {"integrity": integrity, "tables": tables,
-                "journals": {key: journal_rows(con, key) for key in keys}}
+        snap: Dict[str, Any] = {"integrity": integrity, "tables": tables,
+                                "journals": {key: journal_rows(con, key) for key in keys}}
+        if count:
+            snap["counts"] = count_records(con, count)
+        return snap
     except sqlite3.Error as err:
         return {"error": f"{type(err).__name__}: {err}"}
     finally:
@@ -4182,6 +4407,559 @@ def scenario_u(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_v(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("V", TITLES["V"])
+    # Scenario Q's card, sent the same way; this time the provider is down when the friend picks.
+    owner_ask = "Ask Alex which Friday train suits them, then book the one they pick."
+    owner_done = "I sent Alex a choice card with the three Friday trains."
+    answer = "Booked option 2 for you: the 12:40 midday train on Friday, in by 14:30."
+    lost = "Sorry, I am not sure what the 2 refers to."
+    key = imessage_turn_key("li-v-1")
+    with World("V", ctx) as w:
+        w.model.add_rule("ask-alex", when_user_says(owner_ask), Reply(
+            tool_name="send_choice_card",
+            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "title": CHOICE_TITLE,
+                       "prompt": CHOICE_PROMPT, "options": [dict(o) for o in CHOICE_OPTIONS]}))
+        w.model.add_rule("card-sent", when_tool_returned(), Reply(text=owner_done))
+        # The friend's pick, as the host writes it: refused while the provider is down, then
+        # answered once it is back.
+        w.model.add_sequence("picked", when_user_says("[picked on your choice card"),
+                             [Reply(status=503, error=UNAVAILABLE), Reply(text=answer)])
+        # A try that lost the pick shows the model a bare `2`, and the friend a reply that says so.
+        w.model.add_rule("lost", when_user_ends_with("2"), Reply(text=lost))
+        w.start()
+        pid = w.daemon.pid if w.daemon is not None else None
+        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
+            "message": owner_ask, "trust": "family"}, timeout=60)
+        wait_until(lambda: w.bb.calls_where("POST", r"/api/v1/message/text"), 10)
+        card = [b["text"] for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
+        # 1. The friend answers `2` while the provider is down: the turn waits for another try.
+        before = len(w.model.requests)
+        started = time.monotonic()
+        w.deliver("li-v-1", "2")
+        failed = wait_until(lambda: w.turn(key) == {"status": "pending", "attempts": 1},
+                            FAILURE_SECONDS)
+        failure = {**(w.turn(key) or {}), "error": w.turn_error(key)}
+        kept = w.decisions()
+        # 2. The sense host tries the turn again 15s later, with the provider back.
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), OUTAGE_ANSWER_SECONDS, 0.25)
+        seconds = round(time.monotonic() - started, 1) if answered else None
+        settled = w.wait_turn_settled(key)
+        time.sleep(GRACE_SECONDS)
+        tries = w.model.requests_where(lambda q: q.seq > before)
+        none = ModelRequest(0, "", {}, {})
+        refused, replayed = (tries + [none, none])[:2]
+        texts = [b.text for b in w.bb.agent_bubbles_after("li-v-1")]
+        said = [b["text"] for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
+        turn = w.turn(key)
+        sends = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid
+        decided = kept.get(f"{DECISION_PREFIX}turn:{key}")
+        picks = [v for k, v in sorted(kept.items()) if k.startswith(f"{DECISION_PREFIX}picked:")]
+        gap = round(replayed.arrived - refused.arrived, 1) if refused.seq and replayed.seq else None
+        r.metrics.update({
+            "owner_turn_status": owner_status,
+            "model_answers_to_the_pick": [{"rule": q.rule, "status": q.status} for q in tries],
+            "journal_after_the_outage": failure,
+            "decisions_kept": kept,
+            "seconds_before_retry": gap,
+            "seconds_to_answer": seconds,
+            "turn": turn,
+            "answer_sends": sends,
+            "recipient_sees": texts,
+        })
+        shown = owner_status == 200 and card == [CHOICE_CARD_TEXT]
+        r.check("card_reaches_friend", shown,
+                "the owner's turn sent the friend the card, its numbered text form byte for byte"
+                if shown else f"the owner's turn answered {owner_status}; the friend sees {card!r}")
+        # Without this the scenario would pass without having tested anything.
+        error = str(failure.get("error") or "")
+        struck = failed and refused.status == 503 and refused.rule == "picked[1]" and "503" in error
+        r.check("outage_struck_the_pick", struck,
+                f"the model refused the try that carried the pick with 503, and the turn journal "
+                f"kept the turn for another try: {error!r}" if struck
+                else f"the model's answers to the friend's `2`: "
+                     f"{r.metrics['model_answers_to_the_pick']}; the turn journal said {failure}")
+        durable = decided == {"kind": "choice", "note": CHOICE_PICKED} and picks == [{"number": 2}]
+        r.check("pick_kept_through_the_outage", durable,
+                "while the turn waited, the store held what it decided, the pick line, and the "
+                "card's pick, option 2" if durable
+                else f"while the turn waited, the store held {json.dumps(kept)[:600]}")
+
+        def carries_pick(q: ModelRequest) -> bool:
+            return q.final_role() == "user" \
+                and sum(t.count(CHOICE_PICKED) for t in q.all_texts()) == 1 \
+                and q.final_text().rstrip().endswith(f"{CHOICE_PICKED}\n2")
+
+        bare = [q.seq for q in tries if q.rule == "lost"]
+        same_pick = len(tries) == 2 and carries_pick(refused) and carries_pick(replayed) \
+            and replayed.rule == "picked[2]" and not bare
+        ending = tries[-1].final_text()[-len(CHOICE_PICKED) - 20:] if tries else ""
+        r.check("replay_shows_the_same_pick", same_pick,
+                f"both tries, {gap}s apart, opened the friend's turn with the same pick line, "
+                "option 2 with its label and id, once, then their `2`" if same_pick
+                else f"the model was asked {len(tries)} time(s) for the friend's `2` "
+                     f"({[q.rule for q in tries]}), {len(bare)} of them without the pick; the "
+                     f"last ended {ending!r}")
+        nothing = [t for t in said if DID_NOTHING in t.lower()]
+        told = [norm(t) for t in texts] == [norm(OUTAGE_NOTICE), norm(answer)] and not nothing
+        r.check("told_once_then_answered_option_2", told,
+                f"the friend was told once that the model could not be reached, then got the "
+                f"booking for option 2, the 12:40, {seconds}s after their `2`, and nothing else"
+                if told
+                else f"the friend sees {texts!r}"
+                     + (f"; told it did nothing: {nothing!r}" if nothing else ""))
+        done = settled and turn == {"status": "completed", "attempts": 2} \
+            and sends == [("receipt", 1)] and same
+        r.check("turn_completed_once", done,
+                "the turn journal completed the turn after 2 attempts in the same ouro-v2 "
+                "process, and its answer was sent once, with a receipt" if done
+                else f"turn {turn}, answer sends {sends} (status, attempts), same ouro-v2 "
+                     f"process: {same}")
+    return r
+
+
+def scenario_w(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("W", TITLES["W"])
+    ids = (KEPT_HABIT, PAUSED_HABIT, RETIRED_HABIT)
+    prompts = {h: f"[Habit: {HABIT_TITLES[h]}" for h in ids}
+    habits = {f"{h}.md": habit_note(HABIT_TITLES[h], TICK_CADENCE, "active") for h in ids}
+    with World("W", ctx, habits=habits) as w:
+        for h in ids:
+            w.model.add_rule(h, when_user_says(prompts[h]),
+                             Reply(text=f"The {HABIT_TITLES[h].lower()} ran."))
+        # Habits are the daemon's alone: no sense runs, and nothing sends it a message.
+        w.start_daemon()
+        pid = w.daemon.pid if w.daemon is not None else None
+        # 1. The scheduler's tick at startup runs all three, each due on its first tick.
+        ran = wait_until(lambda: all(w.habit_receipts(h) for h in ids), 60, 0.25)
+        first = {h: [x.get("outcome") for x in w.habit_receipts(h)] for h in ids}
+        first_asked = {h: len(w.model.asked(prompts[h])) for h in ids}
+        first_status = {h: (w.habit_row(h) or {}).get("status") for h in ids}
+        # 2. With no message, turn or command in between, the owner pauses one habit in its file
+        # and deletes another's file.
+        edited_ms = int(time.time() * 1000)
+        edited = time.monotonic()
+        (w.bundle / "habits" / f"{PAUSED_HABIT}.md").write_text(
+            habit_note(HABIT_TITLES[PAUSED_HABIT], TICK_CADENCE, "paused"), encoding="utf-8")
+        (w.bundle / "habits" / f"{RETIRED_HABIT}.md").unlink()
+        # 3. The next tick runs the habit still active, due again 20s after its first run.
+        ticked = wait_until(lambda: len(w.habit_receipts(KEPT_HABIT)) >= 2, 2 * TICK_SECONDS,
+                            0.25)
+        seconds = round(time.monotonic() - edited, 1) if ticked else None
+        # Time for that tick to run anything else it chose, a paused habit included, and settle.
+        time.sleep(GRACE_SECONDS)
+        wait_until(lambda: all(w.turn_status(k) == "completed" for k in w.turn_keys()),
+                   SETTLE_SECONDS)
+        receipts = {h: w.habit_receipts(h) for h in ids}
+        asked = {h: len(w.model.asked(prompts[h])) for h in ids}
+        rows = {h: w.habit_row(h) for h in ids}
+        keys = w.turn_keys()
+        runs = {h: [k for k in keys if k.startswith(f"habit:{h}:")] for h in ids}
+        others = [k for k in keys if not k.startswith("habit:")]
+        chat = [q.seq for q in w.model.requests if "[Habit: " not in q.final_text()]
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid \
+            and (w.descriptor() or {}).get("pid") == pid
+        kept = receipts[KEPT_HABIT]
+        ran_ms = [x.get("ran_at_ms") for x in kept]
+        r.metrics.update({
+            "first_tick_outcomes": first,
+            "seconds_from_edit_to_next_run": seconds,
+            "kept_ran_at_ms": ran_ms,
+            "edited_at_ms": edited_ms,
+            "model_runs": asked,
+            "habit_turns": {h: len(runs[h]) for h in ids},
+            "stored": {h: (rows[h] or {}).get("status") if rows[h] else None for h in ids},
+        })
+        started = ran and all(first[h] == ["completed"] for h in ids) \
+            and all(first_asked[h] == 1 for h in ids) \
+            and all(first_status[h] == "active" for h in ids)
+        r.check("all_three_ran_at_startup", started,
+                "the tick at startup ran all three habits once, each stored as active, each run "
+                "completed" if started
+                else f"after startup the habits had receipts {first}, model runs {first_asked} "
+                     f"and stored statuses {first_status}")
+        # Without these the scenario would pass without having tested anything.
+        second = kept[1] if len(kept) >= 2 else {}
+        later = isinstance(second.get("ran_at_ms"), int) and second["ran_at_ms"] >= edited_ms
+        quiet = ticked and later and w.sense is None and not chat and not others
+        r.check("edited_between_ticks_with_no_chat", quiet,
+                f"the owner's edits landed after the first tick and before the next, {seconds}s "
+                "before it; between them no sense ran, nothing reached the model but habit "
+                "prompts and the turn journal holds only habit turns" if quiet
+                else f"the next tick came: {ticked}, after the edits: {later}; model requests "
+                     f"that were not habit prompts: {chat}; other turns: {others}")
+        cadence = len(ran_ms) == 2 and all(isinstance(t, int) for t in ran_ms) \
+            and ran_ms[1] - ran_ms[0] >= 20_000
+        due = ticked and cadence and [x.get("outcome") for x in kept] == ["completed"] * 2 \
+            and asked[KEPT_HABIT] == 2 and len(runs[KEPT_HABIT]) == 2
+        r.check("next_tick_runs_the_active_habit", due,
+                f"the next tick ran the habit still active again, "
+                f"{(ran_ms[1] - ran_ms[0]) / 1000 if cadence else '?'}s after its first run "
+                f"(it is due every {TICK_CADENCE}), and the run completed" if due
+                else f"the active habit has receipts {[x.get('outcome') for x in kept]} at "
+                     f"{ran_ms}, {asked[KEPT_HABIT]} model run(s) and turns {runs[KEPT_HABIT]}")
+        row = rows[PAUSED_HABIT] or {}
+        paused = len(receipts[PAUSED_HABIT]) == 1 and asked[PAUSED_HABIT] == 1 \
+            and len(runs[PAUSED_HABIT]) == 1 and row.get("status") == "paused" \
+            and row.get("source") == f"habits/{PAUSED_HABIT}.md"
+        r.check("paused_habit_stays_quiet", paused,
+                "the habit paused in its file, due on that tick too, did not run again: one "
+                "receipt, one model run, one turn, and the store holds it as paused" if paused
+                else f"the paused habit has {len(receipts[PAUSED_HABIT])} receipt(s), "
+                     f"{asked[PAUSED_HABIT]} model run(s), turns {runs[PAUSED_HABIT]}, stored as "
+                     f"{json.dumps(rows[PAUSED_HABIT])[:300]}")
+        retired = rows[RETIRED_HABIT] is None and first_status[RETIRED_HABIT] == "active" \
+            and asked[RETIRED_HABIT] == 1 and len(runs[RETIRED_HABIT]) == 1
+        r.check("deleted_habit_retires", retired,
+                "the habit whose file was deleted is gone from the store and did not run again"
+                if retired
+                else f"the deleted habit is stored as {json.dumps(rows[RETIRED_HABIT])[:300]}, "
+                     f"with {asked[RETIRED_HABIT]} model run(s) and turns {runs[RETIRED_HABIT]}")
+        r.check("same_daemon", same,
+                "one ouro-v2 process ran both ticks, with no restart" if same
+                else "the daemon is not the process that started")
+    return r
+
+
+def scenario_x(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("X", TITLES["X"])
+    asks = ("Which Friday train gets me in before three?",
+            "Walk me through every Friday connection, one step at a time.",
+            "Are you still there?")
+    pieces = ["The 12:40 ", "midday train ", "gets you in ", "by 14:30."]
+    reply = "".join(pieces)
+    slow = [f"Step {n} of {SLOW_PIECES}. " for n in range(1, SLOW_PIECES + 1)]
+    after = "Still here, and the 12:40 is still the one."
+    keys = ("li-x-1", "li-x-2", "li-x-3")
+    cancel_path = f"/v1/turns/{urllib.parse.quote(STREAM_SESSION, safe='')}/cancel"
+    with World("X", ctx) as w:
+        w.model.add_rule("streamed", when_user_ends_with(asks[0]),
+                         Reply(chunks=pieces, chunk_delay_s=STREAM_PIECE_SECONDS))
+        w.model.add_rule("slow", when_user_ends_with(asks[1]),
+                         Reply(chunks=slow, chunk_delay_s=SLOW_PIECE_SECONDS))
+        w.model.add_rule("after", when_user_ends_with(asks[2]), Reply(text=after))
+        w.start_daemon()
+        pid = w.daemon.pid if w.daemon is not None else None
+
+        def turn(n: int) -> TurnStream:
+            return w.stream_turn({"session": STREAM_SESSION, "message": asks[n],
+                                  "inbound_key": keys[n]})
+
+        # 1. A turn streamed while the model writes its reply, piece by piece.
+        first = turn(0)
+        first.wait_closed(60)
+        # 2. A slow turn, cancelled once its reply has begun.
+        second = turn(1)
+        begun = second.wait_for("delta", 30)
+        cancel_at = time.monotonic()
+        cancel_status, cancelled = w.control("POST", cancel_path, {}, timeout=10)
+        stopped = second.wait_closed(CANCEL_STOP_SECONDS + 15)
+        stop_seconds = round(second.closed_at - cancel_at, 2) \
+            if stopped and second.closed_at is not None else None
+        # 3. Then there is nothing left to stop.
+        again_status, again = w.control("POST", cancel_path, {}, timeout=10)
+        # 4. The conversation goes on.
+        third = turn(2)
+        third.wait_closed(60)
+        journal = {k: w.turn(k) for k in keys}
+        slow_asks = w.model.requests_where(when_user_ends_with(asks[1]))
+        after_asks = w.model.requests_where(when_user_ends_with(asks[2]))
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid
+        deltas = first.named("delta")
+        names = [e.name for e in first.snapshot()]
+        done = first.named("done")
+        final = done[-1].data if done and isinstance(done[-1].data, dict) else {}
+        spread = round(done[-1].at - deltas[0].at, 2) if deltas and done else None
+        span = round(deltas[-1].at - deltas[0].at, 2) if len(deltas) > 1 else None
+        got, full = second.text(), "".join(slow)
+        last = second.last()
+        error = last.data.get("error") if last is not None and last.name == "error" \
+            and isinstance(last.data, dict) else None
+        error = error if isinstance(error, dict) else {}
+        ended = third.named("done")
+        ended_with = ended[-1].data if ended and isinstance(ended[-1].data, dict) else {}
+        history = after_asks[0].prior_texts() if len(after_asks) == 1 else []
+        r.metrics.update({
+            "stream_status": first.status,
+            "events": names,
+            "delta_texts": [e.data.get("text") if isinstance(e.data, dict) else e.data
+                            for e in deltas],
+            "seconds_first_delta_to_done": spread,
+            "seconds_first_to_last_delta": span,
+            "cancel_answer": cancelled,
+            "seconds_cancel_to_stream_end": stop_seconds,
+            "slow_pieces_streamed": len(second.named("delta")),
+            "slow_turn_ended_with": {"event": last.name, "data": last.data} if last else None,
+            "second_cancel_answer": again,
+            "journal": journal,
+        })
+        # A stream that held its deltas back until the end would send them all at once.
+        want = 0.5 * STREAM_PIECE_SECONDS * (len(pieces) - 1)
+        streamed = first.status == 200 and first.content_type.startswith("text/event-stream") \
+            and len(deltas) >= 2 and first.text() == reply and bool(names) \
+            and names[-1] == "done" and names.count("done") == 1 and "error" not in names \
+            and spread is not None and spread >= want and span is not None and span >= want
+        r.check("deltas_arrive_before_done", streamed,
+                f"POST /v1/turns/stream answered text/event-stream with {len(deltas)} delta "
+                f"events, the first {spread}s before `done` and spread over {span}s as the model "
+                "wrote, joined exactly the reply, then `done` last" if streamed
+                else f"the stream answered {first.status} {first.content_type!r} "
+                     f"({first.refusal or first.failure or ''}) with events {names}; deltas "
+                     f"{r.metrics['delta_texts']}, the first {spread}s before done, spread over "
+                     f"{span}s")
+        answered = final.get("text") == reply and final.get("role") == "assistant" \
+            and final.get("session") == STREAM_SESSION and final.get("id") == keys[0] \
+            and journal[keys[0]] == {"status": "completed", "attempts": 1}
+        r.check("done_carries_the_reply", answered,
+                "`done` carried the whole reply, as the assistant, in the turn's session and "
+                "under its key, and the turn journal completed the turn" if answered
+                else f"`done` carried {json.dumps(final)[:400]}; the turn journal says "
+                     f"{journal[keys[0]]}")
+        accepted = begun and cancel_status == 200 and isinstance(cancelled, dict) \
+            and cancelled.get("ok") is True and cancelled.get("cancelled") is True \
+            and cancelled.get("session") == STREAM_SESSION
+        r.check("cancel_stops_the_running_turn", accepted,
+                f"with the slow reply begun, POST /v1/turns/{STREAM_SESSION}/cancel answered "
+                f"cancelled: {cancelled.get('summary')!r}" if accepted
+                else f"the slow reply began: {begun}; the cancel answered {cancel_status}: "
+                     f"{json.dumps(cancelled)[:300]}")
+        row = journal[keys[1]] or {}
+        prompt = stopped and stop_seconds is not None and stop_seconds <= CANCEL_STOP_SECONDS \
+            and error.get("code") == "cancelled" and not second.named("done") and bool(got) \
+            and full.startswith(got) and len(got) < len(full) and len(slow_asks) == 1 \
+            and row.get("status") not in (None, "running", "completed")
+        r.check("cancelled_turn_stops_promptly", prompt,
+                f"the stream ended {stop_seconds}s after the cancel with an `error` event coded "
+                f"`cancelled`, after {len(second.named('delta'))} of the {SLOW_PIECES} pieces; "
+                f"the model was asked once and the turn journal has the turn "
+                f"{row.get('status')!r}, not completed" if prompt
+                else f"the stream ended: {stopped}, {stop_seconds}s after the cancel, last with "
+                     f"{json.dumps(r.metrics['slow_turn_ended_with'])[:300]}; it streamed "
+                     f"{len(got)} of {len(full)} characters; the model was asked "
+                     f"{len(slow_asks)} time(s); the turn journal says {journal[keys[1]]}")
+        idle = again_status == 200 and isinstance(again, dict) and again.get("ok") is True \
+            and again.get("cancelled") is False
+        r.check("nothing_left_to_stop", idle,
+                f"a second cancel found nothing running: {again.get('summary')!r}" if idle
+                else f"a second cancel answered {again_status}: {json.dumps(again)[:300]}")
+        goes_on = third.status == 200 and third.text() == after \
+            and ended_with.get("text") == after \
+            and journal[keys[2]] == {"status": "completed", "attempts": 1} \
+            and sum(t.count(asks[0]) for t in history) == 1 \
+            and sum(t.count(reply) for t in history) == 1 and same
+        r.check("conversation_goes_on", goes_on,
+                "the next streamed turn in the same session, in the same ouro-v2 process, was "
+                "answered and completed, its prompt holding the first turn's question and "
+                "streamed reply once each" if goes_on
+                else f"the next turn streamed {third.text()!r} with events "
+                     f"{[e.name for e in third.snapshot()]}; the turn journal says "
+                     f"{journal[keys[2]]}; its prompt held the first question "
+                     f"{sum(t.count(asks[0]) for t in history)} time(s) and the reply "
+                     f"{sum(t.count(reply) for t in history)} time(s); same process: {same}")
+    return r
+
+
+def table_page(path: Path, table: str) -> Optional[int]:
+    """The page `table`'s records start on (its root page) in the SQLite file at `path`, read as
+    `read_snapshot` reads, writing nothing; None when the file has no such table."""
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro&immutable=1"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?",
+                          (table,)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    return row[0] if row and isinstance(row[0], int) else None
+
+
+def damage_page(raw: bytes, page: int) -> bytes:
+    """`raw`, a SQLite file, with page `page` (counted from 1) overwritten with 0xFF bytes, as a
+    torn write would leave it. Page 1 holds the header and the schema, so it is refused: ruining
+    it leaves no database at all rather than a database with one bad page."""
+    size = int.from_bytes(raw[16:18], "big")
+    size = 65536 if size == 1 else size
+    if size < 512 or len(raw) % size:
+        raise HarnessError(f"a {len(raw)}-byte file with {size}-byte pages is not a database")
+    if not 2 <= page <= len(raw) // size:
+        raise HarnessError(f"page {page} is not one of pages 2 to {len(raw) // size}")
+    at = (page - 1) * size
+    return raw[:at] + b"\xff" * size + raw[at + size:]
+
+
+def scenario_y(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("Y", TITLES["Y"])
+    ask = "Can you send me the coffee order summary?"
+    key = imessage_turn_key("li-y-1")
+    counted = CORE_TABLES + ("turn_attempts",)
+    # What the owner backs up: the promise and the conversation reflection keeps, the habit
+    # the owner keeps paused and the friend's one turn.
+    want = {"episodes": 1, "obligations": 1, "cares": 0, "intentions": 0, "habits": 1}
+    runs: Dict[str, Dict[str, Any]] = {}
+    habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
+    with World("Y", ctx, habits=habits) as w:
+        w.model.add_rule("promise", when_user_ends_with(ask), Reply(text=PROMISE))
+        w.start()
+        pid = w.daemon.pid if w.daemon is not None else None
+        backups = w.state / "backups"
+
+        def owner(name: str, *args: str) -> Dict[str, Any]:
+            """Runs `ouro-v2 <args> --json` as the owner would, while the agent runs."""
+            code, out, text = w.run_cli(*args, "--json")
+            runs[name] = {"exit": code, "out": out if isinstance(out, dict) else {},
+                          "data": cli_data(out), "text": text}
+            return runs[name]
+
+        def listing(folder: Path) -> List[str]:
+            return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+        # 1. The friend asks, the agent promises, and the owner has it reflect on that.
+        w.deliver("li-y-1", ask)
+        replied = w.wait_reply("li-y-1", PROMISE)
+        settled = w.wait_turn_settled(key)
+        reflected = owner("reflect", "reflect", IMESSAGE_SESSION)
+        # 2. With the agent running, the owner backs it up, lists the backups and verifies one.
+        live = w.record_counts(counted)
+        journals = w.journals([key])
+        made = owner("backup", "backup")
+        after = w.record_counts(counted)
+        data = made["data"]
+        path = Path(str(data["path"])) if isinstance(data.get("path"), str) else None
+        on_disk = path is not None and path.is_file()
+        digest = sha256_file(path) if on_disk and path else None
+        size = path.stat().st_size if on_disk and path else None
+        listed = owner("list", "backup", "list")
+        verified = owner("verify", "backup", "verify", str(path) if path else "missing.db")
+        snap = read_snapshot(path, [key], counted) if on_disk and path \
+            else {"error": "no file"}
+        digest_after = sha256_file(path) if on_disk and path else None
+        left = listing(backups)
+        # 3. A copy of it outside the bundle with the page holding its promise overwritten, as a
+        # torn write would leave it: verify must find it is no backup.
+        name = path.name if path else ""
+        damaged = w.root / "damaged" / (name or "missing.db")
+        damaged.parent.mkdir()
+        page = table_page(path, "obligations") if on_disk and path else None
+        if page is not None and path:
+            damaged.write_bytes(damage_page(path.read_bytes(), page))
+        refused = owner("verify_damaged", "backup", "verify", str(damaged))
+        beside = listing(damaged.parent)
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid
+        desc = w.descriptor() or {}
+        secrets = w.secrets()
+        transcript = (w.logs / "ouro-v2-cli.log").read_text(encoding="utf-8", errors="replace")
+        vdata, rdata = verified["data"], refused["data"]
+        entries = dicts(listed["data"].get("backups"))
+        entry = entries[0] if len(entries) == 1 else {}
+        r.metrics.update({
+            "cli_exit": {n: run["exit"] for n, run in runs.items()},
+            "live_counts": live,
+            "backup": {k: data.get(k) for k in ("bytes", "sha256", "integrity_ok", "keep",
+                                                "pruned", "via")},
+            "backup_name": name,
+            "listed": [e.get("name") for e in entries],
+            "verify": {k: vdata.get(k) for k in ("ok", "integrity_ok", "problems", "counts",
+                                                 "schema_version", "wal_mode")},
+            "copy_counts": snap.get("counts"),
+            "damaged_page": page,
+            "damaged_verify": {k: rdata.get(k) for k in ("ok", "integrity_ok")},
+            "damaged_problems": (rdata.get("problems") or [])[:3]
+            if isinstance(rdata.get("problems"), list) else rdata.get("problems"),
+        })
+        core = {t: live.get(t) for t in CORE_TABLES}
+        rdata_opened = reflected["data"].get("obligations_opened")
+        rdata_saved = reflected["data"].get("episodes_saved")
+        kept = replied and settled and reflected["exit"] == 0 \
+            and isinstance(rdata_opened, list) and len(rdata_opened) == 1 \
+            and isinstance(rdata_saved, list) and len(rdata_saved) == 1 \
+            and core == want and live.get("turn_attempts") == 1
+        r.check("records_to_back_up", kept,
+                "the friend got the agent's promise, and reflect --json kept it: the live store "
+                f"holds {core} and 1 turn" if kept
+                else f"the friend got the promise: {replied}, its turn settled: {settled}; "
+                     f"reflect --json exited {reflected['exit']}, opening {rdata_opened} and "
+                     f"saving {rdata_saved}; the live store holds {live}")
+        in_folder = path is not None and path.parent.resolve() == backups.resolve() \
+            and BACKUP_NAME.fullmatch(name) is not None
+        by_daemon = made["exit"] == 0 and data.get("via") == "daemon" \
+            and data.get("daemon_addr") == desc.get("addr") and data.get("db_present") is True \
+            and data.get("integrity_ok") is True and is_count(data.get("keep"), BACKUP_KEEP) \
+            and data.get("pruned") == [] and in_folder and on_disk and same and after == live
+        r.check("backup_made_by_the_live_daemon", by_daemon,
+                f"backup --json asked the running daemon at {data.get('daemon_addr')}, which "
+                f"wrote state/backups/{name} with its integrity check ok, keeping "
+                f"{BACKUP_KEEP} and removing none, and went on running" if by_daemon
+                else f"backup --json exited {made['exit']} with "
+                     f"{json.dumps(data)[:500]}; the daemon is at {desc.get('addr')}, the same "
+                     f"process: {same}; the file is {'on disk' if on_disk else 'missing'}; "
+                     f"the store went from {live} to {after}")
+        sha = data.get("sha256")
+        hashed = isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) is not None \
+            and sha == digest and is_count(data.get("bytes"), size if isinstance(size, int) else -1)
+        r.check("sha256_and_size_are_the_files", hashed,
+                f"the reported SHA-256 is 64 hex digits and, with the size ({size} bytes), the "
+                "file's on disk" if hashed
+                else f"backup --json reported sha256 {sha!r} and {data.get('bytes')!r} bytes; the "
+                     f"file has {digest!r} and {size!r} bytes")
+        listed_ok = listed["exit"] == 0 and is_count(listed["data"].get("count"), 1) \
+            and Path(str(listed["data"].get("dir"))).resolve() == backups.resolve() \
+            and bool(name) and entry.get("name") == name and entry.get("path") == data.get("path") \
+            and entry.get("bytes") == data.get("bytes") \
+            and entry.get("created_at_ms") == data.get("created_at_ms")
+        r.check("list_names_it", listed_ok,
+                f"backup list --json listed 1 backup in state/backups, {name}, with the path, "
+                "size and time backup --json reported" if listed_ok
+                else f"backup list --json exited {listed['exit']} with "
+                     f"{json.dumps(listed['data'])[:500]}")
+        intact = verified["exit"] == 0 and vdata.get("ok") is True \
+            and vdata.get("integrity_ok") is True and vdata.get("problems") == [] \
+            and vdata.get("path") == data.get("path") and vdata.get("sha256") == digest \
+            and is_count(vdata.get("bytes"), size if isinstance(size, int) else -1) \
+            and digest_after == digest and left == [name]
+        r.check("verify_finds_it_intact", intact,
+                "backup verify --json passed the backup by its path, intact, with the same "
+                "SHA-256 and size, and left it unchanged with nothing written beside it" if intact
+                else f"backup verify --json exited {verified['exit']} with "
+                     f"{json.dumps(vdata)[:500]}; the file's sha256 is now {digest_after!r} "
+                     f"(was {digest!r}); state/backups holds {left}")
+        exact = vdata.get("counts") == want and core == want
+        r.check("verify_counts_the_records_exactly", exact,
+                f"backup verify --json counted {want}, the live store's records at the backup"
+                if exact
+                else f"backup verify --json counted {vdata.get('counts')!r}; the live store held "
+                     f"{core} at the backup; expected {want}")
+        answered = {"turn": ["completed", 1], "inbound": 1, "sends": ["receipt"]}
+        holds = snap.get("integrity") == ["ok"] and snap.get("journals") == journals \
+            and journals.get(key) == answered and snap.get("counts") == live
+        r.check("copy_holds_the_turn_and_records", holds,
+                "Python's sqlite3 opened the copy read-only: integrity ok, the friend's turn "
+                f"completed with its message and its answer's receipt, and {live} records, as "
+                "the live store had them" if holds
+                else f"the copy read as {json.dumps(snap)[:600]}; the live store had journals "
+                     f"{json.dumps(journals)} and counts {live}")
+        problems = rdata.get("problems")
+        flagged = page is not None and refused["exit"] == DOCTOR_FINDINGS_EXIT \
+            and rdata.get("ok") is False and isinstance(problems, list) and bool(problems) \
+            and beside == [damaged.name]
+        r.check("verify_flags_a_damaged_copy", flagged,
+                f"a copy with the page holding the promise (page {page}) overwritten failed "
+                f"backup verify --json with exit {DOCTOR_FINDINGS_EXIT}: "
+                f"{str(problems[0])[:160]!r}, writing nothing beside it" if flagged
+                else f"backup verify --json on a copy with page {page} overwritten exited "
+                     f"{refused['exit']} with {json.dumps(rdata)[:500]}; its folder holds {beside}")
+        leaked = shown_secrets(transcript, secrets)
+        r.check("no_secret_shown", not leaked,
+                f"none of the {len(runs)} owner commands showed any of the world's "
+                f"{len(secrets)} secrets" if not leaked
+                else f"the owner's commands showed {', '.join(leaked)} (see logs/ouro-v2-cli.log)")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -4218,6 +4996,10 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "S": scenario_s,
     "T": scenario_t,
     "U": scenario_u,
+    "V": scenario_v,
+    "W": scenario_w,
+    "X": scenario_x,
+    "Y": scenario_y,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -4241,6 +5023,10 @@ TITLES = {
     "S": "Reflection keeps a promise the owner's commands then find, with a pasted key redacted",
     "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
     "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
+    "V": "A pick on a choice card survives a model outage, and the retry answers option 2",
+    "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",
+    "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
+    "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
 }
 
 
