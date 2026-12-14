@@ -1,13 +1,12 @@
 name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS from day one.
-# Path-filtered so v1 TypeScript pull requests never wait on it.
+# Uses a fast path-detection job (`changes`) and an always-reporting summary gate
+# (`rust-v2`) so the check can be required on main without stalling non-engine PRs
+# or merge-queue builds.
 
 on:
   pull_request:
-    paths:
-      - "engine/**"
-      - ".github/workflows/rust-v2.yml"
   merge_group:
   push:
     branches:
@@ -21,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-v2-${{ github.ref }}
+  group: rust-v2-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -29,8 +28,114 @@ defaults:
     working-directory: engine
 
 jobs:
+  changes:
+    name: rust-v2 changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    outputs:
+      engine: ${{ steps.detect.outputs.engine }}
+    steps:
+      - name: Checkout git metadata
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/workflows/rust-v2.yml
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Detect engine changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
+          WATCH_PATTERN: '^(engine/|\.github/workflows/rust-v2\.yml$)'
+        run: |
+          emit() {
+            echo "engine=$1" >> "$GITHUB_OUTPUT"
+            echo "rust-v2 changes: engine=$1 ($2)"
+            exit 0
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            emit "true" "workflow_dispatch always runs"
+          fi
+
+          BASE=""
+          TARGET=""
+
+          case "$EVENT_NAME" in
+            pull_request)
+              # On pull_request, HEAD is the synthetic merge ref (parent 1 = base, parent 2 = PR head).
+              # Diffing parent 1 against HEAD reflects only the PR's own changes even if main advanced.
+              mapfile -t PARENTS < <(git cat-file commit HEAD | awk 'BEGIN { h=1 } /^$/ { h=0 } h && /^parent / { print $2 }')
+              if [ "${#PARENTS[@]}" -eq 2 ]; then
+                BASE="${PARENTS[0]}"
+                TARGET="HEAD"
+              elif [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+                BASE="$PR_BASE_SHA"
+                TARGET="$PR_HEAD_SHA"
+              else
+                emit "true" "pull_request commit range unavailable; failing safe"
+              fi
+              ;;
+            merge_group)
+              if [ -z "$MG_BASE_SHA" ] || [ -z "$MG_HEAD_SHA" ]; then
+                emit "true" "merge_group SHAs unavailable; failing safe"
+              fi
+              BASE="$MG_BASE_SHA"
+              TARGET="$MG_HEAD_SHA"
+              ;;
+            push)
+              if [ -z "$PUSH_BEFORE_SHA" ] || [[ "$PUSH_BEFORE_SHA" =~ ^0+$ ]] || [ -z "$COMMIT_SHA" ]; then
+                emit "true" "push before SHA is zero or unavailable; failing safe"
+              fi
+              BASE="$PUSH_BEFORE_SHA"
+              TARGET="$COMMIT_SHA"
+              ;;
+            *)
+              emit "true" "unhandled event '${EVENT_NAME}'; failing safe"
+              ;;
+          esac
+
+          FETCH_SHAS=()
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            FETCH_SHAS+=("$BASE")
+          fi
+          if [ "$TARGET" != "HEAD" ] && [ "$TARGET" != "$BASE" ] && ! git cat-file -e "${TARGET}^{commit}" 2>/dev/null; then
+            FETCH_SHAS+=("$TARGET")
+          fi
+          if [ "${#FETCH_SHAS[@]}" -gt 0 ]; then
+            if ! git fetch --no-tags --filter=blob:none --depth=1 origin "${FETCH_SHAS[@]}"; then
+              emit "true" "git fetch failed for ${FETCH_SHAS[*]}; failing safe"
+            fi
+          fi
+
+          CHANGED_FILE="$RUNNER_TEMP/changed-paths.txt"
+          if ! git -c core.quotePath=false diff --no-renames --name-only "$BASE" "$TARGET" > "$CHANGED_FILE"; then
+            emit "true" "git diff failed for ${BASE}..${TARGET}; failing safe"
+          fi
+
+          if grep -Eq "$WATCH_PATTERN" "$CHANGED_FILE"; then
+            echo "Matched paths (up to 20):"
+            grep -E "$WATCH_PATTERN" "$CHANGED_FILE" | awk 'NR <= 20'
+            emit "true" "matched watched paths in ${BASE}..${TARGET}"
+          fi
+
+          emit "false" "no watched paths changed in ${BASE}..${TARGET}"
+
   rust:
     name: rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -79,6 +184,8 @@ jobs:
   # prints yanked crates as warnings.
   audit:
     name: rustsec advisories
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     defaults:
@@ -124,3 +231,49 @@ jobs:
           --ignore RUSTSEC-2026-0459
           --ignore RUSTSEC-2023-0071
           --ignore RUSTSEC-2026-0620
+
+  # Always-reporting summary gate for required branch/merge-queue status checks.
+  # Passes immediately when `changes` reports no watched paths changed; otherwise
+  # requires both the cross-OS `rust` matrix and `audit` to succeed.
+  gate:
+    name: rust-v2
+    needs: [changes, rust, audit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    steps:
+      - name: Evaluate rust-v2 gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          ENGINE_CHANGED: ${{ needs.changes.outputs.engine }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+        run: |
+          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} audit=${AUDIT_RESULT}"
+
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::rust-v2 gate failed: changes job did not succeed (result=${CHANGES_RESULT})"
+            exit 1
+          fi
+
+          if [ "$ENGINE_CHANGED" = "false" ]; then
+            echo "rust-v2 gate passed: no engine/ or rust-v2.yml changes; heavy Rust jobs skipped."
+            exit 0
+          fi
+
+          if [ "$ENGINE_CHANGED" != "true" ]; then
+            echo "::error::rust-v2 gate failed: unexpected changes.outputs.engine='${ENGINE_CHANGED}'"
+            exit 1
+          fi
+
+          if [ "$RUST_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
+            echo "rust-v2 gate passed: rust and rustsec advisories succeeded."
+            exit 0
+          fi
+
+          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
+          exit 1
