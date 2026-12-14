@@ -2662,11 +2662,11 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
     let sense = FlakyApprovalCardSense::new(true);
     let client = connect_custom(&first.host, "chat", "tok-chat", text_caps(), sense.clone());
 
-    // 1. Outbound delivery of approval card A fails.
+    // 1. Outbound delivery of approval card A fails, leaving m1 unsettled (`Running`) for recovery.
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
     assert!(first.host.wait_idle(T));
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
-    assert_eq!(turn(&first, "m1"), (TurnStatus::Pending, 1));
+    assert_eq!(turn(&first, "m1"), (TurnStatus::Running, 1));
     assert!(
         first
             .store
