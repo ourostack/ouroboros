@@ -8,10 +8,10 @@ and can inject faults, a loopback OpenAI-compatible model server that streams sc
 (or rate-limits, or drops a stream mid-tool-call) and records every prompt, byte for byte, and a
 synthetic stdio MCP server that crashes after its first call. Each scenario checks what the
 recipient would actually see, what the model was actually shown, and what the owner's own
-`ouro-v2` commands report about the live world.
+`ouro-v2` commands report about the world and repair in it.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -63,7 +63,8 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P")
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -125,6 +126,42 @@ OUTAGE_ANSWER_SECONDS = 120.0
 MCP_SERVER = "pinger"
 MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
 MCP_CRASH_CODE = 3
+# Scenario Q: the choice card the agent sends the friend with `send_choice_card`. The friend's
+# phone shows its numbered text form, since iMessage has no buttons (`ouro_sense_host::compose`),
+# and the first card in a conversation gets the code `Q1`. The model reads the card in its
+# history, and the friend's pick at the head of their turn, as `ouro_sense_host::host` writes
+# them. `·` is a middle dot and `—` an em dash.
+CHOICE_TITLE = "Which train on Friday?"
+CHOICE_PROMPT = "I will book whichever you pick."
+CHOICE_OPTIONS = (
+    {"id": "early", "label": "Early train", "detail": "The 7:10, in by 9:05."},
+    {"id": "midday", "label": "Midday train", "detail": "The 12:40, in by 14:30."},
+    {"id": "evening", "label": "Evening train", "detail": "The 18:15, in by 20:00."},
+)
+CHOICE_CARD_TEXT = (
+    "Q1 · Which train on Friday?\n"
+    "I will book whichever you pick.\n"
+    "Options (from Ouro):\n"
+    "1 Early train — The 7:10, in by 9:05.\n"
+    "2 Midday train — The 12:40, in by 14:30.\n"
+    "3 Evening train — The 18:15, in by 20:00.\n"
+    'Reply "Q1 1", "Q1 2" or "Q1 3".'
+)
+CHOICE_RECORD = (
+    "[you sent this via send_choice_card] choice card Q1 · Which train on Friday?\n"
+    "I will book whichever you pick.\n"
+    '1 Early train (id "early") — The 7:10, in by 9:05.\n'
+    '2 Midday train (id "midday") — The 12:40, in by 14:30.\n'
+    '3 Evening train (id "evening") — The 18:15, in by 20:00.'
+)
+CHOICE_PICKED = ('[picked on your choice card Q1 "Which train on Friday?": '
+                 '2 Midday train (id "midday") — The 12:40, in by 14:30.]')
+# Scenario R: the habit note the owner wrote by hand, with no frontmatter (the em dash checks that
+# a body beyond ASCII is kept byte for byte), the title `doctor --fix` takes from its first
+# heading, and the code of each repair `doctor --fix` makes (`ouro_cli::doctor_fix`).
+NOTE_HABIT = "# Water the plants\nEvery few days, check the soil — not the leaves.\n"
+NOTE_TITLE = "Water the plants"
+FIX_CODES = ("state_dir_missing", "sense_token_permissions_loose", "habit_frontmatter_missing")
 
 
 class HarnessError(Exception):
@@ -1879,6 +1916,64 @@ def reply_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             and (c["path"].startswith("/api/v1/message/") or c["path"].endswith("/typing"))]
 
 
+def bundle_snapshot(root: Path) -> Dict[str, Tuple[str, int, Optional[str]]]:
+    """Every path under `root`, relative to it, with its kind (`dir`, `file`, `link` or
+    `other`), its permission bits and, for a file, the SHA-256 of its bytes: enough to tell
+    whether a command wrote anything, and what."""
+    out: Dict[str, Tuple[str, int, Optional[str]]] = {}
+    for folder, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = Path(folder) / name
+            info = os.lstat(path)
+            digest = None
+            if stat.S_ISLNK(info.st_mode):
+                kind = "link"
+            elif stat.S_ISDIR(info.st_mode):
+                kind = "dir"
+            elif stat.S_ISREG(info.st_mode):
+                kind, digest = "file", sha256_file(path)
+            else:
+                kind = "other"
+            out[path.relative_to(root).as_posix()] = (kind, stat.S_IMODE(info.st_mode), digest)
+    return out
+
+
+def snapshot_changes(before: Dict[str, Any], after: Dict[str, Any]) -> List[str]:
+    """The paths added, removed or changed between two `bundle_snapshot`s, sorted."""
+    return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+
+def same_repairs(got: Any, want: List[Dict[str, Any]]) -> bool:
+    """Whether `got`, one of `doctor --fix`'s lists of repairs, holds exactly the repairs in
+    `want`, in any order: one entry for each, with at least its fields and values."""
+    if not isinstance(got, list) or len(got) != len(want):
+        return False
+    left = list(got)
+    for repair in want:
+        hit = next((g for g in left if isinstance(g, dict)
+                    and all(g.get(k) == v for k, v in repair.items())), None)
+        if hit is None:
+            return False
+        left.remove(hit)
+    return True
+
+
+def frontmatter_over(text: bytes, body: bytes) -> Optional[List[str]]:
+    """The lines of a `---` frontmatter block, when `text` is exactly such a block followed by
+    every byte of `body`; None otherwise."""
+    if not text.endswith(body):
+        return None
+    lines = text[:len(text) - len(body)].decode("utf-8", errors="replace").split("\n")
+    if len(lines) < 3 or lines[0] != "---" or lines[-2:] != ["---", ""]:
+        return None
+    return lines[1:-2]
+
+
+def diagnostic_codes(data: Dict[str, Any]) -> List[str]:
+    """The code of each diagnostic in `ouro-v2 doctor --json`'s `data`, in order."""
+    return [str(d.get("code")) for d in data.get("diagnostics") or [] if isinstance(d, dict)]
+
+
 # --------------------------------------------------------------------------------------------
 # Scenarios
 # --------------------------------------------------------------------------------------------
@@ -2486,6 +2581,17 @@ def _doctor(w: World) -> Dict[str, Any]:
     card = data.get("self_healing")
     return {"exit": code, "text": text, "data": data, "card": card if isinstance(card, dict) else {},
             "seconds": round(time.monotonic() - began, 2)}
+
+
+def _doctor_fix(w: World, *flags: str) -> Dict[str, Any]:
+    """Runs `ouro-v2 doctor --fix [flags] --json` as the owner would: its exit code, its output,
+    its whole answer, its `data` and its `data.fix` ({} when any is missing)."""
+    code, out, text = w.run_cli("doctor", "--fix", *flags, "--json")
+    out = out if isinstance(out, dict) else {}
+    data = out.get("data") if isinstance(out.get("data"), dict) else {}
+    fix = data.get("fix")
+    return {"exit": code, "text": text, "out": out, "data": data,
+            "fix": fix if isinstance(fix, dict) else {}}
 
 
 def scenario_k(ctx: Context) -> ScenarioResult:
@@ -3134,6 +3240,269 @@ def scenario_p(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_q(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("Q", TITLES["Q"])
+    # The owner asks at the CLI; the agent asks the friend with its `send_choice_card` tool.
+    owner_ask = "Ask Alex which train they want on Friday, then book the one they pick."
+    owner_done = "I sent Alex a choice card with the three Friday trains."
+    answer = "Booked: the 12:40 midday train on Friday, in by 14:30."
+    again = "The 12:40 is already booked for you."
+    key, again_key = imessage_turn_key("li-q-1"), imessage_turn_key("li-q-2")
+    with World("Q", ctx) as w:
+        w.model.add_rule("ask-alex", when_user_says(owner_ask), Reply(
+            tool_name="send_choice_card",
+            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "title": CHOICE_TITLE,
+                       "prompt": CHOICE_PROMPT, "options": [dict(o) for o in CHOICE_OPTIONS]}))
+        w.model.add_rule("card-sent", when_tool_returned(), Reply(text=owner_done))
+        # Matched loosely, so a pick line that reads wrong still gets its answer, and is reported.
+        w.model.add_rule("picked", when_user_says("[picked on your choice card"),
+                         Reply(text=answer))
+        w.model.add_rule("again", when_user_ends_with("2"), Reply(text=again))
+        w.start()
+        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
+            "message": owner_ask, "trust": "family"}, timeout=60)
+        wait_until(lambda: w.bb.calls_where("POST", r"/api/v1/message/text"), 10)
+        results = w.model.requests_where(when_tool_returned())
+        receipt = _tool_result(results[0].final_text()) if results else {}
+        sends = w.bb.calls_where("POST", r"/api/v1/message/text")
+        sent = [str(c["body"].get("message", "")) if isinstance(c["body"], dict) else ""
+                for c in sends]
+        chats = [c["body"].get("chatGuid") if isinstance(c["body"], dict) else None
+                 for c in sends]
+        others = [(c["method"], c["path"]) for c in reply_calls(w.bb.snapshot()["calls"])
+                  if c["path"] != "/api/v1/message/text" and not c["path"].endswith("/typing")]
+        card_bubbles = [b for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
+        # The friend answers the card with its second option's number, as they would type it.
+        before = len(w.model.requests)
+        w.deliver("li-q-1", "2")
+        replied = w.wait_reply("li-q-1", answer)
+        settled = w.wait_turn_settled(key)
+        turn = w.model.requests_where(lambda q: q.seq > before)
+        pick = turn[0] if turn else None
+        final = pick.final_text() if pick else ""
+        everywhere = sum(t.count(CHOICE_PICKED) for t in pick.all_texts()) if pick else 0
+        recorded = sum(t.count(CHOICE_RECORD) for t in pick.prior_texts()) if pick else 0
+        answered = [b.text for b in w.bb.agent_bubbles_after("li-q-1")]
+        # Then they send "2" again: the card was answered, so this is just a "2".
+        before_again = len(w.model.requests)
+        w.deliver("li-q-2", "2")
+        replied_again = w.wait_reply("li-q-2", again)
+        settled_again = w.wait_turn_settled(again_key)
+        later = w.model.requests_where(lambda q: q.seq > before_again)
+        second = later[0].final_text() if later else ""
+        r.metrics.update({
+            "owner_turn_status": owner_status,
+            "send_choice_card_receipt": {k: receipt.get(k) for k in (
+                "delivered", "code", "shown_as", "session_record", "message_id", "error")
+                if k in receipt},
+            "text_sends": len(sends),
+            "recipient_sees": [b["text"] for b in card_bubbles],
+            "pick_request": {"seq": pick.seq, "rule": pick.rule, "stream": pick.body.get("stream"),
+                             "final_role": pick.final_role(),
+                             "ends_with": final[-len(CHOICE_PICKED) - 40:]} if pick else None,
+            "model_runs_for_pick": len(turn),
+            "model_runs_for_second_2": len(later),
+        })
+        card = sent[0] if len(sent) == 1 else ""
+        clean = owner_status == 200 and sent == [CHOICE_CARD_TEXT] and chats == [CHAT_GUID] \
+            and not others and [b["text"] for b in card_bubbles] == [CHOICE_CARD_TEXT]
+        r.check("card_reaches_friend_as_text", clean,
+                "the friend sees one plain-text message, the card's numbered text form byte for "
+                "byte, from one text send to their chat, with no upload, edit or reaction"
+                if clean
+                else f"the owner's turn answered {owner_status}; {len(sends)} text send(s) to "
+                     f"{chats}, the first differing from the card at "
+                     f"{first_difference(card, CHOICE_CARD_TEXT)}; other calls {others}; the "
+                     f"friend sees {[b['text'] for b in card_bubbles]!r}")
+        guid = card_bubbles[0]["guid"] if len(card_bubbles) == 1 else None
+        named = receipt.get("delivered") is True and receipt.get("code") == "Q1" \
+            and receipt.get("shown_as") == "text" and receipt.get("session_record") == "recorded" \
+            and receipt.get("sense") == "imessage" and receipt.get("conversation_id") == CHAT_GUID \
+            and guid is not None and receipt.get("message_id") == guid
+        r.check("receipt_names_the_card", named,
+                f"send_choice_card says delivered and recorded, code Q1, shown as text, with the "
+                f"friend's message {guid}" if named
+                else f"send_choice_card answered {json.dumps(receipt)[:400]}; the friend's "
+                     f"message is {guid!r}")
+        streamed = pick is not None and pick.body.get("stream") is True \
+            and pick.streamed.startswith(b"data: ")
+        clean_pick = streamed and pick.final_role() == "user" and final.count(CHOICE_PICKED) == 1 \
+            and everywhere == 1 and final.rstrip().endswith(f"{CHOICE_PICKED}\n2")
+        r.check("pick_reaches_model", clean_pick,
+                "the next model request, streamed, opens the friend's turn with what they "
+                "picked, option 2's label and id, once, then their own `2`" if clean_pick
+                else "the friend's `2` never reached the model" if pick is None
+                else f"the next model request (stream {pick.body.get('stream')!r}, "
+                     f"{len(pick.streamed)} bytes answered) holds the pick line {everywhere} "
+                     f"time(s), its last message ({pick.final_role()}) ending "
+                     f"{final[-len(CHOICE_PICKED) - 20:]!r}")
+        r.check("model_knows_the_card", recorded == 1,
+                f"that request's history holds the card, each option with its id, "
+                f"{recorded} time(s)")
+        once = replied and settled and answered == [answer] and len(turn) == 1
+        r.check("pick_answered_once", once,
+                "the friend got the answer once, the model ran once and the turn completed"
+                if once
+                else f"after the `2` the friend sees {answered!r}; the model ran {len(turn)} "
+                     f"time(s); the turn is {w.turn_status(key)!r}")
+        closed = replied_again and settled_again and len(later) == 1 \
+            and second.rstrip().endswith("2") and "[picked on your choice card" not in second \
+            and "[your choice card" not in second and "[this reply fits" not in second
+        r.check("card_answers_once", closed,
+                "a second `2` reached the model as just `2`, with nothing about the card, and "
+                "was answered" if closed
+                else f"a second `2` reached the model {len(later)} time(s) as "
+                     f"{second[-240:]!r}; answered: {replied_again}, turn "
+                     f"{w.turn_status(again_key)!r}")
+    return r
+
+
+def scenario_r(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("R", TITLES["R"])
+    ask = "Are you back up and running?"
+    answer = "Yes, I am back up and caught up."
+    key = imessage_turn_key("li-r-1")
+    media, token_path, note = "state/media", "state/sense-tokens/imessage.token", "habits/note.md"
+    want = [
+        {"code": "state_dir_missing", "path": media, "action": "create_dir", "mode": "0700"},
+        {"code": "sense_token_permissions_loose", "path": token_path, "action": "chmod",
+         "from": "0644", "to": "0600"},
+        {"code": "habit_frontmatter_missing", "path": note, "action": "add_frontmatter",
+         "title": NOTE_TITLE, "status": "paused", "bytes_kept": len(NOTE_HABIT.encode())},
+    ]
+    with World("R", ctx, habits={"note.md": NOTE_HABIT}) as w:
+        # The bundle comes back from a backup that kept state/senses and state/sense-tokens, as
+        # 0700 folders, but skipped the empty state/media and left the iMessage sense token
+        # readable by everyone. The owner had written the habit note by hand. The agent is not
+        # running: the owner repairs first.
+        for folder in ("senses", "sense-tokens"):
+            (w.state / folder).mkdir(parents=True)
+            (w.state / folder).chmod(0o700)
+        token = os.urandom(32).hex() + "\n"
+        token_digest = hashlib.sha256(token.encode()).hexdigest()
+        token_file = w.bundle / token_path
+        token_file.write_text(token)
+        token_file.chmod(0o644)
+        snaps = [bundle_snapshot(w.bundle)]
+        runs: Dict[str, Dict[str, Any]] = {}
+        for name, run in (("doctor", lambda: _doctor(w)),
+                          ("dry_run", lambda: _doctor_fix(w, "--dry-run")),
+                          ("fix", lambda: _doctor_fix(w)),
+                          ("doctor_after", lambda: _doctor(w)),
+                          ("fix_again", lambda: _doctor_fix(w))):
+            runs[name] = run()
+            snaps.append(bundle_snapshot(w.bundle))
+        changed = [snapshot_changes(a, b) for a, b in zip(snaps, snaps[1:])]
+        habit = (w.bundle / note).read_bytes()
+        # The agent starts on the repaired bundle, and the friend texts it.
+        w.model.add_rule("back", when_user_says(ask), Reply(text=answer))
+        w.start()
+        w.deliver("li-r-1", ask)
+        replied = w.wait_reply("li-r-1", answer)
+        settled = w.wait_turn_settled(key)
+        kept = token_file.read_bytes() == token.encode()
+        runs["live"] = _doctor(w)
+        codes = {name: diagnostic_codes(run["data"]) for name, run in runs.items()}
+        dry, fixed, again = runs["dry_run"], runs["fix"], runs["fix_again"]
+        r.metrics.update({
+            "doctor_exit": {name: run["exit"] for name, run in runs.items()},
+            "diagnostics": codes,
+            "writes": {name: runs[name]["fix"].get("writes") for name in ("dry_run", "fix",
+                                                                         "fix_again")},
+            "paths_changed": dict(zip(runs, changed)),
+            "habit_bytes": {"before": len(NOTE_HABIT.encode()), "after": len(habit)},
+        })
+        before = runs["doctor"]
+        named = before["exit"] == 0 and all(codes["doctor"].count(c) == 1 for c in FIX_CODES) \
+            and not changed[0]
+        r.check("doctor_names_the_damage", named,
+                f"with the agent stopped, doctor --json named {', '.join(FIX_CODES)} and wrote "
+                "nothing" if named
+                else f"doctor --json exited {before['exit']} with diagnostics {codes['doctor']} "
+                     f"and changed {changed[0]}")
+        plan = dry["fix"]
+        planned = dry["exit"] == 0 and dry["out"].get("state") == "planned" \
+            and plan.get("dry_run") is True and is_count(plan.get("writes"), 0) \
+            and plan.get("applied") == [] and plan.get("failed") == [] \
+            and same_repairs(plan.get("planned"), want) and not changed[1]
+        r.check("dry_run_plans_and_writes_nothing", planned,
+                "doctor --fix --dry-run --json planned exactly the three repairs (create "
+                "state/media at 0700, set the token to 0600, add frontmatter to the note, "
+                "keeping its bytes) and changed no file" if planned
+                else f"doctor --fix --dry-run --json exited {dry['exit']}, state "
+                     f"{dry['out'].get('state')!r}, writes {plan.get('writes')!r}, planned "
+                     f"{json.dumps(plan.get('planned'))[:600]}, applied "
+                     f"{json.dumps(plan.get('applied'))[:200]}, failed "
+                     f"{json.dumps(plan.get('failed'))[:200]}; paths changed {changed[1]}")
+        done = fixed["fix"]
+        after = snaps[3]
+        repaired = fixed["exit"] == 0 and fixed["out"].get("state") == "done" \
+            and (fixed["out"].get("postcondition") or {}).get("holds") is True \
+            and done.get("dry_run") is False and is_count(done.get("writes"), 3) \
+            and same_repairs(done.get("applied"), want) and done.get("planned") == [] \
+            and done.get("failed") == [] and done.get("skipped_manual") == [] \
+            and changed[2] == sorted([media, token_path, note]) \
+            and after.get(media) == ("dir", 0o700, None) \
+            and after.get(token_path) == ("file", 0o600, token_digest)
+        r.check("fix_makes_the_three_repairs", repaired,
+                "doctor --fix --json made exactly the three repairs, its postcondition holds, "
+                "and only those paths changed: state/media is a 0700 folder and the token is "
+                "0600 with the same bytes" if repaired
+                else f"doctor --fix --json exited {fixed['exit']}, state "
+                     f"{fixed['out'].get('state')!r}, postcondition "
+                     f"{json.dumps(fixed['out'].get('postcondition'))[:300]}, writes "
+                     f"{done.get('writes')!r}, applied {json.dumps(done.get('applied'))[:600]}, "
+                     f"failed {json.dumps(done.get('failed'))[:300]}; paths changed "
+                     f"{changed[2]}; state/media {after.get(media)}, token "
+                     f"{after.get(token_path, ('?', 0, None))[:2]}")
+        head = frontmatter_over(habit, NOTE_HABIT.encode())
+        paused = head is not None and "status: paused" in head
+        found = "no frontmatter block over the whole note" if head is None \
+            else f"frontmatter {head}"
+        r.check("habit_kept_and_paused", paused,
+                f"habits/note.md is a frontmatter block with `status: paused` over every one of "
+                f"its {len(NOTE_HABIT.encode())} bytes" if paused
+                else f"habits/note.md is now {byte_summary(habit)}, starting {habit[:120]!r}: "
+                     f"{found}")
+        later = runs["doctor_after"]
+        summary = later["data"].get("summary") if isinstance(later["data"].get("summary"), dict) \
+            else {}
+        clean = later["exit"] == 0 and not set(codes["doctor_after"]) & set(FIX_CODES) \
+            and is_count(summary.get("warning"), 0) and is_count(summary.get("error"), 0) \
+            and not changed[3]
+        r.check("doctor_clean_after_fix", clean,
+                "doctor --json then named none of them, with no warnings or errors" if clean
+                else f"doctor --json then exited {later['exit']} with diagnostics "
+                     f"{codes['doctor_after']} (summary {json.dumps(summary)}) and changed "
+                     f"{changed[3]}")
+        idle = again["fix"]
+        nothing = again["exit"] == 0 and is_count(idle.get("writes"), 0) \
+            and idle.get("applied") == [] and idle.get("planned") == [] \
+            and idle.get("failed") == [] and not changed[4]
+        r.check("second_fix_writes_nothing", nothing,
+                "a second doctor --fix --json made no writes and changed no file" if nothing
+                else f"a second doctor --fix --json exited {again['exit']}, writes "
+                     f"{idle.get('writes')!r}, applied {json.dumps(idle.get('applied'))[:400]}, "
+                     f"planned {json.dumps(idle.get('planned'))[:400]}; paths changed "
+                     f"{changed[4]}")
+        transcript = (w.logs / "ouro-v2-cli.log").read_text(encoding="utf-8", errors="replace")
+        shown = token.strip() in transcript
+        r.check("token_never_shown", not shown,
+                f"none of the {len(runs)} doctor runs printed the sense token" if not shown
+                else "a doctor run printed the sense token (see logs/ouro-v2-cli.log)")
+        live = codes["live"]
+        loose = set(FIX_CODES) | {"state_dir_permissions_loose"}
+        runs_ok = kept and replied and settled and runs["live"]["exit"] == 0 \
+            and not set(live) & loose
+        r.check("agent_runs_on_repaired_bundle", runs_ok,
+                "the agent started on the repaired bundle with the restored token, answered "
+                "the friend, and its doctor still names none of the repairs" if runs_ok
+                else f"token kept: {kept}; answered: {replied}; turn "
+                     f"{w.turn_status(key)!r}; the live doctor exited {runs['live']['exit']} "
+                     f"with diagnostics {live}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -3165,6 +3534,8 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "N": scenario_n,
     "O": scenario_o,
     "P": scenario_p,
+    "Q": scenario_q,
+    "R": scenario_r,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -3183,6 +3554,8 @@ TITLES = {
     "N": "Quiet hours set in agent.json show live in status, and a typo in them is named",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
+    "Q": "A choice card reads cleanly on a phone, and a reply of `2` reaches the model as the pick",
+    "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
 }
 
 

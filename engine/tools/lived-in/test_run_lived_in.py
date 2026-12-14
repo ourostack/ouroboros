@@ -660,6 +660,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
         self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
         self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
+        self.assertEqual(li.parse_scenarios(["r,q", "P"]), ["P", "Q", "R"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -986,6 +987,90 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
         self.assertEqual(li._tool_result("refused")["error"], "refused")
 
+    def test_the_choice_card_texts_are_its_options_as_the_host_writes_them(self) -> None:
+        # Scenario Q's expected texts, rebuilt from its card: an edit to one without the other
+        # fails here, without the binaries.
+        options = li.CHOICE_OPTIONS
+        heading = f"Q1 · {li.CHOICE_TITLE}"
+        self.assertEqual(li.CHOICE_CARD_TEXT, "\n".join(
+            [heading, li.CHOICE_PROMPT, "Options (from Ouro):"]
+            + [f"{n} {o['label']} — {o['detail']}" for n, o in enumerate(options, 1)]
+            + ['Reply "Q1 1", "Q1 2" or "Q1 3".']))
+        lines = [f'{n} {o["label"]} (id "{o["id"]}") — {o["detail"]}'
+                 for n, o in enumerate(options, 1)]
+        self.assertEqual(li.CHOICE_RECORD, "\n".join(
+            [f"[you sent this via send_choice_card] choice card {heading}", li.CHOICE_PROMPT]
+            + lines))
+        self.assertEqual(li.CHOICE_PICKED,
+                         f'[picked on your choice card Q1 "{li.CHOICE_TITLE}": {lines[1]}]')
+        # The card passes `ouro_sense_host::compose`'s checks: distinct ids that are words,
+        # labels without a dash, and a prompt that does not start with a number.
+        self.assertEqual(len({o["id"] for o in options}), 3)
+        for o in options:
+            self.assertTrue(o["id"].isalpha() and "-" not in o["label"], o)
+        self.assertFalse(li.CHOICE_PROMPT[0].isdigit())
+
+    def test_the_hand_written_habit_note_has_no_frontmatter_and_a_heading(self) -> None:
+        self.assertFalse(li.NOTE_HABIT.startswith("---"))
+        self.assertEqual(li.NOTE_HABIT.splitlines()[0], f"# {li.NOTE_TITLE}")
+        self.assertGreater(len(li.NOTE_HABIT.encode()), len(li.NOTE_HABIT))
+
+    def test_a_bundle_snapshot_tells_what_a_command_wrote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "state" / "sense-tokens").mkdir(parents=True)
+            (root / "state" / "sense-tokens").chmod(0o700)
+            token = root / "state" / "sense-tokens" / "imessage.token"
+            token.write_text("abc\n")
+            token.chmod(0o644)
+            (root / "link").symlink_to("state")
+            before = li.bundle_snapshot(root)
+            self.assertEqual(before["state/sense-tokens"], ("dir", 0o700, None))
+            self.assertEqual(before["state/sense-tokens/imessage.token"],
+                             ("file", 0o644, hashlib.sha256(b"abc\n").hexdigest()))
+            self.assertEqual(before["link"][0], "link")
+            self.assertEqual(li.snapshot_changes(before, li.bundle_snapshot(root)), [])
+            token.chmod(0o600)
+            (root / "state" / "media").mkdir()
+            (root / "link").unlink()
+            after = li.bundle_snapshot(root)
+            self.assertEqual(li.snapshot_changes(before, after),
+                             ["link", "state/media", "state/sense-tokens/imessage.token"])
+            token.write_text("abd\n")
+            token.chmod(0o600)
+            self.assertEqual(li.snapshot_changes(after, li.bundle_snapshot(root)),
+                             ["state/sense-tokens/imessage.token"])
+
+    def test_same_repairs_holds_exactly_the_wanted_repairs_in_any_order(self) -> None:
+        want = [{"code": "a", "path": "x"}, {"code": "b", "path": "y", "mode": "0700"}]
+        got = [{"code": "b", "path": "y", "mode": "0700", "action": "create_dir"},
+               {"code": "a", "path": "x"}]
+        self.assertTrue(li.same_repairs(got, want))
+        self.assertTrue(li.same_repairs([], []))
+        for bad in (got[:1], got + [{"code": "a", "path": "x"}], [got[0], got[0]],
+                    [{**got[0], "mode": "0755"}, got[1]], ["a", "b"], None, {"code": "a"}):
+            with self.subTest(bad=bad):
+                self.assertFalse(li.same_repairs(bad, want))
+
+    def test_frontmatter_over_a_body_kept_byte_for_byte(self) -> None:
+        body = li.NOTE_HABIT.encode()
+        block = b"---\ntitle: 'Water the plants'\nstatus: paused\n---\n"
+        self.assertEqual(li.frontmatter_over(block + body, body),
+                         ["title: 'Water the plants'", "status: paused"])
+        self.assertEqual(li.frontmatter_over(b"---\n---\n" + body, body), [])
+        for text in (body, block + body[:-1], block + body + b"\n", block[:-1] + body,
+                     b"title: x\n---\n" + body, block.replace(b"---\n", b"--\n", 1) + body):
+            with self.subTest(text=text):
+                self.assertIsNone(li.frontmatter_over(text, body))
+
+    def test_diagnostic_codes_are_read_in_order(self) -> None:
+        data = {"diagnostics": [{"code": "state_dir_missing"}, "noise",
+                                {"code": "habit_frontmatter_missing", "severity": "warning"}]}
+        self.assertEqual(li.diagnostic_codes(data),
+                         ["state_dir_missing", "habit_frontmatter_missing"])
+        self.assertEqual(li.diagnostic_codes({}), [])
+        self.assertEqual(li.diagnostic_codes({"diagnostics": None}), [])
+
 
 class McpServerTests(unittest.TestCase):
     """Scenario P's synthetic MCP server, run as a real process the way ouro-v2 runs it."""
@@ -1128,6 +1213,21 @@ class WorldDoorTests(unittest.TestCase):
                 run = li._doctor(self.world(script))
                 self.assertEqual(run["card"], {})
         self.assertEqual(li._doctor(self.world("echo '{\"data\": 3}'\n"))["data"], {})
+
+    def test_the_doctor_fix_run_reads_its_answer_and_its_fix(self) -> None:
+        fix = {"dry_run": True, "writes": 0, "planned": [{"code": "state_dir_missing"}]}
+        out = json.dumps({"state": "planned", "args": "@", "data": {"ok": True, "fix": fix}})
+        world = self.world(f"cat <<'EOF' | sed \"s|@|$*|\"\n{out}\nEOF\n")
+        run = li._doctor_fix(world, "--dry-run")
+        self.assertEqual((run["exit"], run["fix"], run["out"]["state"]), (0, fix, "planned"))
+        self.assertEqual(run["out"]["args"], f"--bundle {world.bundle} doctor --fix --dry-run --json")
+        self.assertEqual(run["data"]["ok"], True)
+        for script in ("echo oops\n", "echo '{\"data\": 3}'\n", "echo '[1]'\n",
+                       "echo '{\"data\": {\"fix\": []}}'\n"):
+            with self.subTest(script=script):
+                run = li._doctor_fix(self.world(script))
+                self.assertEqual(run["fix"], {})
+        self.assertEqual(li._doctor_fix(self.world("echo '[1]'\n"))["out"], {})
 
     def test_webhooks_carry_the_worlds_secret_unless_given_an_old_one(self) -> None:
         world = self.world()
