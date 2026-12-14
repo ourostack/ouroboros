@@ -4,13 +4,19 @@
 
 use crate::outbound_record::SessionRecord;
 use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
-use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnRequest};
+use crate::{
+    Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
+use ouro_core::turn::TurnError;
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    OsRng, Trust, random_hex,
+};
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::SteerError;
@@ -21,10 +27,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -33,6 +39,11 @@ const MAX_HEADERS: usize = 100;
 const MAX_CONNECTIONS: usize = 64;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const DESCRIPTOR_REL_PATH: &str = "state/daemon.json";
+/// How long a streamed turn with nothing new to say waits before it sends an SSE comment, so
+/// the client's read timeout sees the connection alive while a tool or the model takes its time.
+const STREAM_HEARTBEAT: Duration = Duration::from_secs(15);
+/// The longest tool error a `tool_end` event carries.
+const TOOL_ERROR_CHARS: usize = 300;
 
 /// Machine-local runtime descriptor for a running `ouro-daemon` (`<bundle>/state/daemon.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +204,8 @@ struct ServerState {
     scheduler: Mutex<Option<SchedulerHandle>>,
     /// What the background scheduler started with, which `GET /v1/status` shows.
     scheduler_config: SchedulerConfig,
+    /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
+    turns: ApiTurns,
 }
 
 impl ServerState {
@@ -301,6 +314,7 @@ impl ControlServer {
             active: AtomicUsize::new(0),
             scheduler: Mutex::new(None),
             scheduler_config: scheduler_config.clone(),
+            turns: ApiTurns::default(),
         });
 
         if config.write_descriptor {
@@ -727,6 +741,10 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
         let _ = write_http(&mut stream, &r);
         return;
     }
+    if req.method == "POST" && req.path.trim_end_matches('/') == "/v1/turns/stream" {
+        stream_turn(state, &req, stream);
+        return;
+    }
     let resp = dispatch_http(state, &req);
     let _ = write_http(&mut stream, &resp);
 }
@@ -911,68 +929,27 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
         }
         ("POST", ["v1", "conversations", id, "messages"]) => {
             let session = percent_decode(id);
-            let body = match parse_json_body(&req.body) {
-                Ok(b) => b,
+            let turn_req = match parse_json_body(&req.body)
+                .and_then(|body| turn_request(state, &session, &body))
+            {
+                Ok(r) => r,
                 Err(r) => return r,
             };
-            let Some(message) = body
-                .get("message")
-                .or_else(|| body.get("text"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return HttpResp::err(
-                    400,
-                    "Bad Request",
-                    "missing_message",
-                    "`message` or `text` (non-empty string) is required",
-                );
-            };
-            let lane = match parse_lane_opt(
-                body.get("lane").and_then(Value::as_str),
-                state.default_lane,
-            ) {
-                Ok(l) => l,
-                Err(r) => return r,
-            };
-            let trust = match parse_trust_opt(body.get("trust").and_then(Value::as_str)) {
-                Ok(t) => t,
-                Err(r) => return r,
-            };
-            let mut turn_req = TurnRequest::new(&session, message);
-            turn_req.lane = lane;
-            turn_req.trust = trust;
-            turn_req.inbound_key = body
-                .get("inbound_key")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let now = state.daemon.clock().now_ms();
+            let lane = turn_req.lane;
             state.events.publish(
                 "turn_started",
                 json!({"session": session, "lane": lane.as_str()}),
-                now,
+                state.daemon.clock().now_ms(),
             );
-            match state
-                .daemon
-                .run_turn_arc(&turn_req, state.lanes.executor(lane))
-            {
+            let turn = state
+                .turns
+                .register(&state.daemon.canonical_session(&session));
+            let model = turn.model(state.lanes.executor(lane), None);
+            let ran = state.daemon.run_turn_arc(&turn_req, model);
+            drop(turn);
+            match ran {
                 Ok(report) => {
-                    let event_name = if report.approval.is_some() {
-                        "approval_required"
-                    } else {
-                        "turn_completed"
-                    };
-                    let mut payload = report.to_json();
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("id".into(), json!(report.inbound_key));
-                        obj.insert("role".into(), json!("assistant"));
-                        obj.insert("session".into(), json!(session));
-                    }
-                    state.events.publish(
-                        event_name,
-                        payload.clone(),
-                        state.daemon.clock().now_ms(),
-                    );
+                    let payload = finished_turn(state, &report, &session);
                     HttpResp::json(200, "OK", &payload)
                 }
                 Err(e) => {
@@ -1036,6 +1013,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     HttpResp::err(409, "Conflict", "not_steerable", &e.to_string())
                 }
             }
+        }
+        ("POST", ["v1", "turns", session, "cancel"]) => {
+            let asked = percent_decode(session);
+            let session = state.daemon.canonical_session(&asked).into_owned();
+            HttpResp::json(200, "OK", &cancel_turn(state, &session))
         }
         ("POST", ["v1", "sessions", id, "reflect"]) => {
             let session = percent_decode(id);
@@ -1452,6 +1434,505 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
     }
 }
 
+// ---- Streamed turns, and stopping a turn ---------------------------------------------------------
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The turn a request body asks for: `message` (or `text`), and optional `lane`, `trust` and
+/// `inbound_key`. `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
+fn turn_request(
+    state: &ServerState,
+    session: &str,
+    body: &Value,
+) -> std::result::Result<TurnRequest, HttpResp> {
+    let Some(message) = body
+        .get("message")
+        .or_else(|| body.get("text"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "missing_message",
+            "`message` or `text` (non-empty string) is required",
+        ));
+    };
+    let lane = parse_lane_opt(body.get("lane").and_then(Value::as_str), state.default_lane)?;
+    let trust = parse_trust_opt(body.get("trust").and_then(Value::as_str))?;
+    let mut turn_req = TurnRequest::new(session, message);
+    turn_req.lane = lane;
+    turn_req.trust = trust;
+    turn_req.inbound_key = body
+        .get("inbound_key")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(turn_req)
+}
+
+/// A finished turn's reply: its report, with the `id` it ran under, `role` and `session`,
+/// published on `WS /v1/events` as `turn_completed`, or `approval_required` when it paused.
+fn finished_turn(state: &ServerState, report: &TurnReport, session: &str) -> Value {
+    let event_name = if report.approval.is_some() {
+        "approval_required"
+    } else {
+        "turn_completed"
+    };
+    let mut payload = report.to_json();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("id".into(), json!(report.inbound_key));
+        obj.insert("role".into(), json!("assistant"));
+        obj.insert("session".into(), json!(session));
+    }
+    state
+        .events
+        .publish(event_name, payload.clone(), state.daemon.clock().now_ms());
+    payload
+}
+
+/// A failed turn as an `error` event carries it. `code` is `cancelled` when the turn was
+/// stopped in the middle of a step, as `POST /v1/turns/{session}/cancel` does.
+fn turn_error(e: &DaemonError) -> Value {
+    let (code, message) = match e {
+        DaemonError::Turn(TurnError::Model(ModelError::Cancelled)) => (
+            "cancelled",
+            "the turn was stopped before it finished".to_string(),
+        ),
+        other => (other.code(), other.to_string()),
+    };
+    json!({"ok": false, "error": {"code": code, "message": message}})
+}
+
+/// `POST /v1/turns/stream`: runs a turn in `session` and streams it as server-sent events while
+/// it runs. `delta` (`{"text"}`) is reply text as the model writes it; `tool_start`
+/// (`{"id","name","input"}`) and `tool_end` (`{"id","name","ok"}`, with `error` when the call
+/// failed and `took_ms` when it ran alone) are the turn's own tool calls, not its sub-agents'.
+/// The last event is `done`, the reply `POST /v1/conversations/{id}/messages` answers, or
+/// `error` (`{"ok":false,"error":{"code","message"}}`). A `:` comment line comes when there has
+/// been nothing to say for a while. A client that goes away does not stop the turn, and its
+/// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it.
+fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
+    let asked = parse_json_body(&req.body).and_then(|body| {
+        let Some(session) = body
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Err(HttpResp::err(
+                400,
+                "Bad Request",
+                "missing_session",
+                "`session` (non-empty string) is required: the conversation the turn runs in",
+            ));
+        };
+        turn_request(state, session, &body)
+    });
+    let turn_req = match asked {
+        Ok(r) => r,
+        Err(resp) => {
+            let _ = write_http(&mut stream, &resp);
+            return;
+        }
+    };
+    let session = turn_req.session.clone();
+    let lane = turn_req.lane;
+    // Listed before the stream opens, so a client that sees it open can always stop the turn.
+    let turn = state
+        .turns
+        .register(&state.daemon.canonical_session(&session));
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
+                Connection: close\r\n\r\n";
+    // Each event goes out as it is written, not held back to share a packet with the next.
+    let _ = stream.set_nodelay(true);
+    if stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return;
+    }
+    state.events.publish(
+        "turn_started",
+        json!({"session": session, "lane": lane.as_str()}),
+        state.daemon.clock().now_ms(),
+    );
+    let (frames, unsent) = mpsc::channel();
+    let narration = Narration {
+        thread: std::thread::current().id(),
+        frames: frames.clone(),
+        asked: Mutex::new(Asked::default()),
+    };
+    let model = turn.model(state.lanes.executor(lane), Some(Arc::new(narration)));
+    let delivered = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || write_frames(stream, &unsent));
+        let last = LastFrame(Some(frames.clone()));
+        let mut on_delta = |text: &str| {
+            let _ = frames.send(Frame::event("delta", &json!({"text": text})));
+        };
+        let ran = state
+            .daemon
+            .run_turn_arc_streaming(&turn_req, model, &mut on_delta);
+        // Off the list before the last event goes out, so a client that has it finds nothing
+        // left to stop.
+        drop(turn);
+        last.send(match ran {
+            Ok(report) => sse("done", &finished_turn(state, &report, &session)),
+            Err(e) => sse("error", &turn_error(&e)),
+        });
+        writer.join().unwrap_or(false)
+    });
+    if !delivered {
+        state.daemon.telemetry_sink().emit(
+            TelemetryEvent::new(
+                "control_api",
+                "turn_stream_lost",
+                Level::Warn,
+                state.daemon.clock().now_ms(),
+            )
+            .attr("session_id", session.as_str()),
+        );
+    }
+}
+
+/// What a streamed turn's writer sends: an event, or the last one, after which it stops.
+enum Frame {
+    Event(String),
+    End(String),
+}
+
+impl Frame {
+    fn event(name: &str, data: &Value) -> Self {
+        Self::Event(sse(name, data))
+    }
+}
+
+/// One server-sent event: `event: <name>`, and its JSON on one `data:` line.
+fn sse(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
+}
+
+/// Sends a streamed turn's last frame: the one it is given, or an `error` when the turn ended
+/// some other way, so the writer never waits on a turn that is gone.
+struct LastFrame(Option<Sender<Frame>>);
+
+impl LastFrame {
+    fn send(mut self, text: String) {
+        if let Some(frames) = self.0.take() {
+            let _ = frames.send(Frame::End(text));
+        }
+    }
+}
+
+impl Drop for LastFrame {
+    fn drop(&mut self) {
+        if let Some(frames) = self.0.take() {
+            let gone = json!({"ok": false, "error": {
+                "code": "turn_failed",
+                "message": "the turn stopped unexpectedly",
+            }});
+            let _ = frames.send(Frame::End(sse("error", &gone)));
+        }
+    }
+}
+
+/// Writes a streamed turn's frames as they come, and a comment when there has been nothing to
+/// say for [`STREAM_HEARTBEAT`], until the last frame. `false` when the client did not get them
+/// all.
+fn write_frames(mut stream: TcpStream, frames: &Receiver<Frame>) -> bool {
+    loop {
+        let (text, last) = match frames.recv_timeout(STREAM_HEARTBEAT) {
+            Ok(Frame::Event(text)) => (text, false),
+            Ok(Frame::End(text)) => (text, true),
+            Err(RecvTimeoutError::Timeout) => (": still working\n\n".to_string(), false),
+            Err(RecvTimeoutError::Disconnected) => return false,
+        };
+        if stream
+            .write_all(text.as_bytes())
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            return false;
+        }
+        if last {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            return true;
+        }
+    }
+}
+
+/// `POST /v1/turns/{session}/cancel`: stops the turn running in `session` (its canonical id).
+/// That is a Control API turn (streamed or not, even one still waiting for the session) or a
+/// turn the daemon runs itself, such as a habit or an approval's resumed turn; it ends at its
+/// current step. A sense's turn cannot be stopped this way yet. Always answers `ok`, with
+/// `cancelled` saying whether a turn was stopped and `summary` what happened.
+fn cancel_turn(state: &ServerState, session: &str) -> Value {
+    let listed = state.turns.cancel(session);
+    // The daemon lists the turns it runs on tokens of its own by session; this module, inside
+    // the crate, reaches the token directly.
+    let own = match state.daemon.own_turns().get(session) {
+        Some(turn) => {
+            turn.token.cancel();
+            true
+        }
+        None => false,
+    };
+    let cancelled = listed || own;
+    let now = state.daemon.clock().now_ms();
+    let summary = if cancelled {
+        state.daemon.telemetry_sink().emit(
+            TelemetryEvent::new("control_api", "turn_cancelled", Level::Info, now)
+                .attr("session_id", session),
+        );
+        state
+            .events
+            .publish("turn_cancelled", json!({"session": session}), now);
+        format!("Stopping the turn in session `{session}`: it ends at its current step.")
+    } else if let Some(turn) = state
+        .daemon
+        .active_turns(state.sense_host.as_ref())
+        .into_iter()
+        .find(|t| t.session_id == session)
+    {
+        format!(
+            "The turn in session `{session}` runs in the `{}` sense, which the Control API \
+             cannot stop yet; POST /v1/turns/{{session}}/steer can still guide it.",
+            turn.transport
+        )
+    } else {
+        format!("No turn is running in session `{session}`, so there was nothing to stop.")
+    };
+    json!({"ok": true, "session": session, "cancelled": cancelled, "summary": summary})
+}
+
+/// The turns the Control API is running, by canonical session, so
+/// `POST /v1/turns/{session}/cancel` reaches one even while it waits for its session.
+#[derive(Default)]
+struct ApiTurns {
+    next: AtomicU64,
+    running: Mutex<Vec<(u64, String, Arc<TurnStop>)>>,
+}
+
+impl ApiTurns {
+    /// Lists a turn in `session` until the returned listing drops.
+    fn register(&self, session: &str) -> ApiTurn<'_> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let stop = Arc::new(TurnStop::default());
+        lock(&self.running).push((id, session.to_string(), Arc::clone(&stop)));
+        ApiTurn {
+            turns: self,
+            id,
+            stop,
+        }
+    }
+
+    /// Stops the turns listed in `session`; whether there were any.
+    fn cancel(&self, session: &str) -> bool {
+        let running = lock(&self.running);
+        let mut found = false;
+        for (_, _, stop) in running.iter().filter(|(_, s, _)| s == session) {
+            stop.cancel();
+            found = true;
+        }
+        found
+    }
+}
+
+/// A turn listed in [`ApiTurns`], taken off the list when dropped.
+struct ApiTurn<'t> {
+    turns: &'t ApiTurns,
+    id: u64,
+    stop: Arc<TurnStop>,
+}
+
+impl ApiTurn<'_> {
+    /// `inner`, made stoppable through this listing; `narration` tells a streamed turn's tool
+    /// calls.
+    fn model(
+        &self,
+        inner: Arc<dyn ModelExecutor>,
+        narration: Option<Arc<Narration>>,
+    ) -> Arc<dyn ModelExecutor> {
+        Arc::new(TurnModel {
+            inner,
+            stop: Arc::clone(&self.stop),
+            narration,
+        })
+    }
+}
+
+impl Drop for ApiTurn<'_> {
+    fn drop(&mut self) {
+        lock(&self.turns.running).retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+/// Stops one turn: it cancels every model call the turn and its sub-agents made and refuses the
+/// next, so a turn still waiting for its session ends at its first step.
+#[derive(Default)]
+struct TurnStop(Mutex<(bool, Vec<CancelToken>)>);
+
+impl TurnStop {
+    fn cancel(&self) {
+        let mut stop = lock(&self.0);
+        stop.0 = true;
+        for token in stop.1.drain(..) {
+            token.cancel();
+        }
+    }
+
+    /// Keeps `token` to cancel with the turn: `false`, with `token` cancelled, once the turn has
+    /// been stopped.
+    fn track(&self, token: &CancelToken) -> bool {
+        let mut stop = lock(&self.0);
+        if stop.0 {
+            token.cancel();
+            return false;
+        }
+        stop.1.push(token.clone());
+        true
+    }
+}
+
+/// Where a streamed turn's tool calls are told: only calls from the thread the turn runs on,
+/// since its sub-agents run on threads of their own.
+struct Narration {
+    thread: ThreadId,
+    frames: Sender<Frame>,
+    asked: Mutex<Asked>,
+}
+
+/// The tool calls a streamed turn asked for whose results have not gone back to the model yet.
+#[derive(Default)]
+struct Asked {
+    /// Each call's id and tool name.
+    calls: Vec<(String, String)>,
+    /// When the last one was asked for.
+    at: Option<Instant>,
+}
+
+impl Narration {
+    /// Tells the tool results `request` carries back to the model.
+    fn results(&self, request: &ModelRequest) {
+        let mut asked = lock(&self.asked);
+        if asked.calls.is_empty() {
+            return;
+        }
+        // A lone call's time is its own; calls run together share theirs, so none is told.
+        let took = asked
+            .at
+            .filter(|_| asked.calls.len() == 1)
+            .map(|at| at.elapsed());
+        for message in request.messages.iter().rev().take(4) {
+            for block in &message.content {
+                let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } = block
+                else {
+                    continue;
+                };
+                let Some(at) = asked.calls.iter().position(|(id, _)| id == tool_use_id) else {
+                    continue;
+                };
+                let (id, name) = asked.calls.remove(at);
+                let mut data = json!({"id": id, "name": name, "ok": !is_error});
+                if let Some(took) = took {
+                    data["took_ms"] = json!(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
+                }
+                if *is_error {
+                    let why = content.lines().map(str::trim).find(|l| !l.is_empty());
+                    let why: String = why
+                        .unwrap_or_default()
+                        .chars()
+                        .take(TOOL_ERROR_CHARS)
+                        .collect();
+                    data["error"] = json!(why);
+                }
+                let _ = self.frames.send(Frame::event("tool_end", &data));
+            }
+        }
+    }
+
+    /// Tells a tool call as the model asks for it.
+    fn asked(&self, id: &str, name: &str, input: &Value) {
+        let mut asked = lock(&self.asked);
+        asked.calls.push((id.to_string(), name.to_string()));
+        asked.at = Some(Instant::now());
+        drop(asked);
+        let data = json!({"id": id, "name": name, "input": input});
+        let _ = self.frames.send(Frame::event("tool_start", &data));
+    }
+}
+
+/// The model a Control API turn runs on: its [`TurnStop`] can stop it, and a streamed turn's
+/// [`Narration`] tells its tool calls as the model asks for them and as their results go back.
+struct TurnModel {
+    inner: Arc<dyn ModelExecutor>,
+    stop: Arc<TurnStop>,
+    narration: Option<Arc<Narration>>,
+}
+
+impl ModelExecutor for TurnModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        if !self.stop.track(cancel) {
+            return Err(ModelError::Cancelled);
+        }
+        let told = self
+            .narration
+            .as_ref()
+            .filter(|n| n.thread == std::thread::current().id())
+            .map(Arc::clone);
+        if let Some(narration) = &told {
+            narration.results(request);
+        }
+        let stream = self.inner.complete(request, cancel)?;
+        Ok(Box::new(TurnModelStream {
+            stream,
+            cancel: cancel.clone(),
+            told,
+            ended: false,
+        }))
+    }
+}
+
+/// A model stream that ends as soon as its call is cancelled and tells tool calls as the model
+/// asks for them.
+struct TurnModelStream {
+    stream: ModelStream,
+    cancel: CancelToken,
+    told: Option<Arc<Narration>>,
+    ended: bool,
+}
+
+impl Iterator for TurnModelStream {
+    type Item = std::result::Result<ModelEvent, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ended {
+            return None;
+        }
+        if self.cancel.is_cancelled() {
+            self.ended = true;
+            return Some(Err(ModelError::Cancelled));
+        }
+        let item = self.stream.next();
+        if let (Some(Ok(ModelEvent::Block(ContentBlock::ToolUse { id, name, input }))), Some(n)) =
+            (&item, &self.told)
+        {
+            n.asked(id, name, input);
+        }
+        item
+    }
+}
+
 // ---- RFC 6455 WebSocket (`WS /v1/events`) ---------------------------------------------------
 
 fn ws_accept_key(client_key: &str) -> String {
@@ -1780,6 +2261,52 @@ impl ControlClient {
         ))
     }
 
+    /// Runs a turn and streams it as it runs (`POST /v1/turns/stream`). `body` is the
+    /// `POST /v1/conversations/{id}/messages` body with `session` added. The events arrive in
+    /// order, ending with `done` (the reply) or `error`; [`Self::cancel_turn`] stops the turn.
+    /// [`TurnStream::Unsupported`] means the daemon predates streamed turns, so the turn has not
+    /// run: send it with [`Self::post_message`].
+    pub fn stream_turn(&self, body: &Value) -> std::result::Result<TurnStream, String> {
+        let url = format!("{}/v1/turns/stream", self.base_url);
+        let resp = self
+            .turn_agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/json")
+            .set("Accept", "text/event-stream")
+            .send_string(&body.to_string());
+        match resp {
+            Ok(r) if r.content_type() == "text/event-stream" => {
+                Ok(TurnStream::Events(TurnEvents {
+                    reader: BufReader::new(r.into_reader()),
+                    ended: false,
+                }))
+            }
+            Ok(r) => Err(format!(
+                "the daemon answered a streamed turn with `{}`, not an event stream",
+                r.content_type()
+            )),
+            Err(e) => match parse_client_resp(Err(e))? {
+                (404, val)
+                    if val.pointer("/error/code").and_then(Value::as_str) == Some("not_found") =>
+                {
+                    Ok(TurnStream::Unsupported)
+                }
+                (status, val) => Err(status_error(status, &val)),
+            },
+        }
+    }
+
+    /// Stops the turn running in `session` (`POST /v1/turns/{session}/cancel`): a turn the
+    /// Control API runs, or one the daemon runs itself, ends at its current step. The answer's
+    /// `cancelled` says whether one was running; `summary` says what happened.
+    pub fn cancel_turn(&self, session: &str) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            &format!("/v1/turns/{}/cancel", percent_encode_segment(session)),
+            &json!({}),
+        ))
+    }
+
     /// Reflects on `session`'s saved history (`POST /v1/sessions/{id}/reflect`): the episodes
     /// saved, promises found, obligations opened or closed, and psyche lines proposed.
     pub fn reflect_session(&self, session: &str) -> std::result::Result<Value, String> {
@@ -1903,11 +2430,95 @@ fn expect_200(
     if (200..300).contains(&status) {
         Ok(val)
     } else {
-        let msg = val
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("request failed");
-        Err(format!("HTTP {status}: {msg}"))
+        Err(status_error(status, &val))
+    }
+}
+
+fn status_error(status: u16, val: &Value) -> String {
+    let msg = val
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("request failed");
+    format!("HTTP {status}: {msg}")
+}
+
+/// What `POST /v1/turns/stream` answered ([`ControlClient::stream_turn`]).
+#[derive(Debug)]
+pub enum TurnStream {
+    /// The turn runs; its events arrive as it does.
+    Events(TurnEvents),
+    /// The daemon predates streamed turns, and the turn did not run.
+    Unsupported,
+}
+
+/// One event of a streamed turn: `delta`, `tool_start`, `tool_end`, then `done` or `error`,
+/// with its JSON data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnStreamEvent {
+    pub event: String,
+    pub data: Value,
+}
+
+/// A streamed turn's events in order. It ends after `done` or `error`; a stream that breaks
+/// before either ends with an `Err` saying so.
+pub struct TurnEvents {
+    reader: BufReader<Box<dyn Read + Send + Sync + 'static>>,
+    ended: bool,
+}
+
+impl std::fmt::Debug for TurnEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnEvents")
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TurnEvents {
+    fn broke(&mut self, why: String) -> Option<std::result::Result<TurnStreamEvent, String>> {
+        self.ended = true;
+        Some(Err(why))
+    }
+}
+
+impl Iterator for TurnEvents {
+    type Item = std::result::Result<TurnStreamEvent, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ended {
+            return None;
+        }
+        let (mut event, mut data) = (String::new(), String::new());
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => {
+                    return self
+                        .broke("the daemon closed the turn's stream before the turn ended".into());
+                }
+                Ok(_) => {}
+                Err(e) => return self.broke(format!("the turn's stream broke: {e}")),
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if data.is_empty() {
+                    continue;
+                }
+                let Ok(data) = serde_json::from_str::<Value>(&data) else {
+                    return self.broke(format!("the daemon sent an unreadable `{event}` event"));
+                };
+                self.ended = matches!(event.as_str(), "done" | "error");
+                return Some(Ok(TurnStreamEvent { event, data }));
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                event = name.trim().to_string();
+            } else if let Some(more) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(more.strip_prefix(' ').unwrap_or(more));
+            }
+        }
     }
 }
 
@@ -2234,5 +2845,165 @@ mod tests {
         let err = backup_reply(Path::new("bundle"), &odd).unwrap_err();
         assert_eq!(err.code(), "control_api_error");
         assert!(err.to_string().contains("backup receipt"), "{err}");
+    }
+
+    /// The events a client reads back from what a daemon wrote.
+    fn events_of(raw: &str) -> Vec<std::result::Result<TurnStreamEvent, String>> {
+        let reader: Box<dyn Read + Send + Sync> =
+            Box::new(std::io::Cursor::new(raw.as_bytes().to_vec()));
+        TurnEvents {
+            reader: BufReader::new(reader),
+            ended: false,
+        }
+        .collect()
+    }
+
+    fn event(name: &str, data: Value) -> std::result::Result<TurnStreamEvent, String> {
+        Ok(TurnStreamEvent {
+            event: name.into(),
+            data,
+        })
+    }
+
+    #[test]
+    fn a_turn_stream_reads_back_event_by_event_and_ends_with_its_last() {
+        let raw = [
+            ": still working\n\n".to_string(),
+            sse("delta", &json!({"text": "Hi"})),
+            "event:tool_start\r\ndata:{\"id\": \"t1\",\r\ndata: \"name\": \"read_file\"}\r\n\r\n"
+                .to_string(),
+            sse("done", &json!({"text": "Hi", "status": "completed"})),
+            sse("delta", &json!({"text": "never read"})),
+        ]
+        .concat();
+        assert_eq!(
+            events_of(&raw),
+            vec![
+                event("delta", json!({"text": "Hi"})),
+                event("tool_start", json!({"id": "t1", "name": "read_file"})),
+                event("done", json!({"text": "Hi", "status": "completed"})),
+            ]
+        );
+        let failed = sse("error", &json!({"ok": false}));
+        assert_eq!(
+            events_of(&failed),
+            vec![event("error", json!({"ok": false}))]
+        );
+    }
+
+    #[test]
+    fn a_turn_stream_that_breaks_says_so_once() {
+        assert_eq!(
+            events_of(&sse("delta", &json!({"text": "Hi"}))),
+            vec![
+                event("delta", json!({"text": "Hi"})),
+                Err("the daemon closed the turn's stream before the turn ended".into()),
+            ]
+        );
+        assert_eq!(
+            events_of("event: delta\ndata: {not json\n\n"),
+            vec![Err("the daemon sent an unreadable `delta` event".into())]
+        );
+    }
+
+    #[test]
+    fn a_streamed_turn_ends_with_the_reply_the_messages_route_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, server) = serve(dir.path());
+        let (_, bus) = server.events().subscribe();
+        let streamed = server
+            .client()
+            .stream_turn(&json!({"session": "desk", "message": "hello there"}))
+            .unwrap();
+        let TurnStream::Events(events) = streamed else {
+            panic!("this daemon streams turns: {streamed:?}");
+        };
+        let events: Vec<TurnStreamEvent> = events.map(Result::unwrap).collect();
+        let (last, said) = events.split_last().unwrap();
+        assert_eq!(last.event, "done", "{events:?}");
+        assert_eq!(last.data["status"], "completed");
+        assert_eq!(last.data["session"], "desk");
+        assert_eq!(last.data["role"], "assistant");
+        let text: String = said
+            .iter()
+            .map(|e| {
+                assert_eq!(e.event, "delta");
+                e.data["text"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            json!(text),
+            last.data["text"],
+            "the deltas add up to the reply"
+        );
+        assert!(daemon.active_turns(None).is_empty());
+        let published: Vec<Value> = bus
+            .try_iter()
+            .map(|frame| serde_json::from_str::<Value>(&frame).unwrap()["type"].clone())
+            .collect();
+        assert_eq!(published, [json!("turn_started"), json!("turn_completed")]);
+    }
+
+    #[test]
+    fn streaming_and_stopping_turns_need_the_token_and_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, _daemon, server) = serve(dir.path());
+        let stranger = ControlClient::new(server.base_url(), "not-the-token");
+        let refused = stranger
+            .stream_turn(&json!({"session": "desk", "message": "hi"}))
+            .unwrap_err();
+        assert!(refused.starts_with("HTTP 401: "), "{refused}");
+        let refused = stranger.cancel_turn("desk").unwrap_err();
+        assert!(refused.starts_with("HTTP 401: "), "{refused}");
+
+        let client = server.client();
+        assert_eq!(
+            client.stream_turn(&json!({"message": "hi"})).unwrap_err(),
+            "HTTP 400: `session` (non-empty string) is required: the conversation the turn runs in"
+        );
+        assert_eq!(
+            client
+                .stream_turn(&json!({"session": "desk", "lane": "sideways", "message": "hi"}))
+                .unwrap_err(),
+            "HTTP 400: unknown lane `sideways`; use outward or inner"
+        );
+        assert_eq!(
+            client.cancel_turn("desk").unwrap(),
+            json!({
+                "ok": true,
+                "session": "desk",
+                "cancelled": false,
+                "summary": "No turn is running in session `desk`, so there was nothing to stop.",
+            })
+        );
+    }
+
+    #[test]
+    fn a_stopped_turn_refuses_its_next_model_call_and_cancels_the_ones_it_made() {
+        let turns = ApiTurns::default();
+        let turn = turns.register("desk");
+        let model = turn.model(Arc::new(SyntheticModel), None);
+        let request = ModelRequest::new("outward", "synthetic-1", Vec::new());
+        let made = CancelToken::new();
+        assert!(model.complete(&request, &made).is_ok());
+        assert!(!turns.cancel("elsewhere"), "only its own session stops it");
+        assert!(!made.is_cancelled());
+        assert!(turns.cancel("desk"));
+        assert!(made.is_cancelled(), "the call it made is cancelled");
+        let next = CancelToken::new();
+        assert!(matches!(
+            model.complete(&request, &next),
+            Err(ModelError::Cancelled)
+        ));
+        assert!(next.is_cancelled(), "and the next is refused");
+        drop(turn);
+        assert!(!turns.cancel("desk"), "a finished turn is off the list");
+        assert_eq!(
+            turn_error(&DaemonError::Turn(TurnError::Model(ModelError::Cancelled))),
+            json!({"ok": false, "error": {
+                "code": "cancelled",
+                "message": "the turn was stopped before it finished",
+            }})
+        );
     }
 }
