@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s engine/tools/lived-in
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -160,6 +161,46 @@ class BlueBubblesMockTests(unittest.TestCase):
         self.assertEqual(body["fields"]["name"], "photo.png")
         self.assertEqual(body["files"][0]["bytes"], len(b"\x89PNGdata"))
         self.assertEqual(bb.bubbles[-1].kind, "attachment")
+
+    def upload(self, bb: li.BlueBubblesMock, parts: List[bytes]) -> Tuple[int, Any]:
+        req = urllib.request.Request(f"{bb.url}/api/v1/message/attachment?password=pw-123",
+                                     data=b"".join(parts) + b"--b1--\r\n", method="POST")
+        req.add_header("Content-Type", "multipart/form-data; boundary=b1")
+        with li._OPENER.open(req) as resp:
+            return resp.status, json.loads(resp.read())
+
+    def test_an_upload_keeps_the_files_exact_bytes_out_of_the_call_record(self) -> None:
+        bb = self.start()
+        png = li.synthetic_png(9, 16)
+        status, answer = self.upload(bb, [
+            b'--b1\r\nContent-Disposition: form-data; name="tempGuid"\r\n\r\nouro:att:k:0\r\n',
+            b'--b1\r\nContent-Disposition: form-data; name="name"\r\n\r\nshot.png\r\n',
+            b'--b1\r\nContent-Disposition: form-data; name="attachment"; filename="shot.png"\r\n'
+            b"Content-Type: image/png\r\n\r\n" + png + b"\r\n"])
+        self.assertEqual(status, 200)
+        call = bb.calls[-1]
+        self.assertEqual(bb.uploads, {call["seq"]: png})
+        [part] = call["body"]["files"]
+        self.assertNotIn("data", part)
+        self.assertEqual((part["content_type"], part["bytes"]), ("image/png", len(png)))
+        self.assertNotIn("PNG", json.dumps(bb.snapshot()))  # the record holds no file bytes
+        data = answer["data"]
+        self.assertEqual((data["guid"], data["tempGuid"]), (bb.bubbles[-1].guid, "ouro:att:k:0"))
+        self.assertEqual(data["attachments"], [{"guid": f"{data['guid']}-file",
+                                                "transferName": "shot.png",
+                                                "mimeType": "image/png", "totalBytes": len(png)}])
+        self.assertEqual((bb.bubbles[-1].kind, bb.bubbles[-1].text),
+                         ("attachment", "[attachment shot.png]"))
+
+    def test_an_upload_without_a_file_still_answers(self) -> None:
+        bb = self.start()
+        status, answer = self.upload(
+            bb, [b'--b1\r\nContent-Disposition: form-data; name="chatGuid"\r\n\r\nx\r\n'])
+        self.assertEqual(status, 200)
+        self.assertEqual(bb.uploads, {bb.calls[-1]["seq"]: b""})
+        self.assertEqual(answer["data"]["attachments"], [{
+            "guid": f"{answer['data']['guid']}-file", "transferName": "attachment",
+            "mimeType": None, "totalBytes": 0}])
 
     def test_bubbles_after_an_inbound_stop_at_the_next_inbound(self) -> None:
         bb = self.start()
@@ -329,6 +370,19 @@ class ModelMockTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(li.http_request("GET", f"{model.url}/v1/other")[0], 404)
 
+    def test_each_request_is_recorded_byte_for_byte(self) -> None:
+        model = self.start()
+        raw = (b'{"model": "m", "stream": false,\n "messages": [{"role": "system", '
+               b'"content": "be brief"},  {"role":"user","content":"hi"}]}')
+        req = urllib.request.Request(f"{model.url}/chat/completions", data=raw, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with li._OPENER.open(req) as resp:
+            self.assertEqual(resp.status, 200)
+        [request] = model.requests
+        self.assertEqual(request.raw, raw)
+        self.assertEqual(request.sent_system(), '{"role": "system", "content": "be brief"}')
+        self.assertEqual(request.sent_messages()[-1], '{"role":"user","content":"hi"}')
+
 
 class ModelRequestTests(unittest.TestCase):
     def request(self, messages: List[Dict[str, Any]]) -> li.ModelRequest:
@@ -373,6 +427,25 @@ class ModelRequestTests(unittest.TestCase):
         self.assertFalse(li.when_user_ends_with(reply)(self.request(
             [{"role": "user", "content": reply}, {"role": "tool", "content": reply}])))
 
+    def sent(self, raw: bytes) -> li.ModelRequest:
+        return li.ModelRequest(1, "/chat/completions", {}, {}, raw=raw)
+
+    def test_what_was_sent_is_read_from_the_bytes_that_arrived(self) -> None:
+        system = '{"role": "system", "content": "be \\"brief\\""}'
+        r = self.sent(('{"model": "m",\n "messages": [ ' + system + ' ,{"role":"user",'
+                       '"content":"hi"}, 1 ], "tools": [{"b": 1}]}').encode())
+        self.assertEqual(r.sent()["tools"], '[{"b": 1}]')
+        self.assertEqual(r.sent_messages(), [system, '{"role":"user","content":"hi"}', "1"])
+        self.assertEqual(r.sent_system(), system)
+        self.assertEqual(self.sent(f'{{"messages": [{system}, {system}]}}'.encode()).sent_system(),
+                         system + system)
+        for raw in (b"", b"\xff", b"[1]", b'{"messages": [1,]}', b'{"messages": "x"}',
+                    b'{"messages": {"a": 1}}'):
+            with self.subTest(raw=raw):
+                unread = self.sent(raw)
+                self.assertEqual((unread.sent_messages(), unread.sent_system()), ([], ""))
+        self.assertEqual(self.sent(b"[1]").sent(), {})
+
 
 class HelperTests(unittest.TestCase):
     def test_synthetic_png_is_a_valid_png(self) -> None:
@@ -406,11 +479,83 @@ class HelperTests(unittest.TestCase):
     def test_parse_multipart_without_a_boundary(self) -> None:
         self.assertEqual(li.parse_multipart(b"x", "text/plain"), {"fields": {}, "files": []})
 
+    def test_parse_multipart_keeps_each_files_type_and_exact_bytes(self) -> None:
+        data = b"\x89PNG\r\n\x1a\nbody\r\n"
+        body = (b'--b1\r\nContent-Disposition: form-data; name="name"\r\n\r\nshot.png\r\n'
+                b'--b1\r\nContent-Disposition: form-data; name="attachment"; filename="shot.png"'
+                b"\r\nContent-Type: image/png; charset=binary\r\n\r\n" + data + b"\r\n"
+                b'--b1\r\nContent-Disposition: form-data; name="extra"; filename="x.bin"\r\n\r\n'
+                b"xyz\r\n--b1--\r\n")
+        form = li.parse_multipart(body, 'multipart/form-data; boundary="b1"')
+        self.assertEqual(form["fields"], {"name": "shot.png"})
+        first, second = form["files"]
+        self.assertEqual((first["field"], first["filename"], first["content_type"], first["data"]),
+                         ("attachment", "shot.png", "image/png", data))
+        self.assertEqual((first["bytes"], first["sha256"]),
+                         (len(data), hashlib.sha256(data).hexdigest()))
+        self.assertEqual((second["content_type"], second["data"]), ("", b"xyz"))
+
+    def test_raw_json_parts_keep_each_member_and_item_as_sent(self) -> None:
+        self.assertEqual(li.raw_json_parts(' { "a" : [1, 2] ,"b":{"c":"d\\"e"}}\n'),
+                         {"a": "[1, 2]", "b": '{"c":"d\\"e"}'})
+        self.assertEqual(li.raw_json_parts('[ {"x": 1} , "y" ,3 ]'), ['{"x": 1}', '"y"', "3"])
+        self.assertEqual((li.raw_json_parts("{}"), li.raw_json_parts(" [ ] ")), ({}, []))
+        for bad in ("", "3", '"text"', '{"a": 1,}', "[1,]", '{"a" 1}', "[1 2]", '{"a": 1} x',
+                    "[] x", "{1: 2}", "[1", '{"a": 1'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                li.raw_json_parts(bad)
+
+    def test_the_turn_context_block_and_its_evidence_lines(self) -> None:
+        text = (f"{li.TURN_CONTEXT_OPEN}>\ntime_utc: 2026-12-13T10:00:00Z\nsense: imessage\n"
+                f"trust: Family\n{li.TURN_CONTEXT_CLOSE}\nIs it on time?")
+        block = li.turn_context_block(text)
+        self.assertEqual(block, text[:-len("\nIs it on time?")])
+        self.assertEqual(li.evidence_line(block, "time_utc"), "2026-12-13T10:00:00Z")
+        self.assertEqual(li.evidence_line(block, "trust"), "Family")
+        self.assertIsNone(li.evidence_line(block, "sender"))
+        self.assertIsNone(li.evidence_line(None, "sense"))
+        self.assertIsNone(li.turn_context_block("Is it on time?"))
+        self.assertIsNone(li.turn_context_block(f"{li.TURN_CONTEXT_OPEN}> never closed"))
+
+    def test_first_difference_and_byte_summary(self) -> None:
+        self.assertEqual(li.first_difference("same", "same"), "identical")
+        self.assertEqual(li.first_difference("abcX", "abcY", 2), "byte 3: b'X' vs b'Y'")
+        self.assertEqual(li.first_difference("abc", "abcdef", 2), "byte 3: b'' vs b'de'")
+        self.assertEqual(li.first_difference("é", "e"), "byte 0: b'\\xc3\\xa9' vs b'e'")
+        self.assertEqual(li.byte_summary(None), "nothing")
+        self.assertEqual(li.byte_summary(b"abc"),
+                         f"3 bytes, sha256 {hashlib.sha256(b'abc').hexdigest()[:12]}")
+        self.assertEqual(li.byte_summary("é"),
+                         f"2 bytes, sha256 {hashlib.sha256('é'.encode()).hexdigest()[:12]}")
+
+    def test_the_scorecard_readers(self) -> None:
+        card = {"schema": li.SELF_HEALING_SCHEMA, "state_db": "present", "healthy": True,
+                "incomplete_turns": {"count": 1, "from_senses": 1, "stuck": 0, "abandoned": 0},
+                "unresolved_outbound_sends": {"count": 0, "stuck": 0, "unconfirmed": 0},
+                "repeated_habit_failures": {"count": 0, "longest_streak": 0},
+                "rejected_webhooks": None, "breaches": ["turn_stuck"],
+                "senses": {"imessage": {"ok": True}}}
+        self.assertEqual(li.text_values({"a": ["x", {"b": "y"}, 3], "c": None}),
+                         [("a[0]", "x"), ("a[1].b", "y")])
+        self.assertEqual(li.scorecard_text(card), [])
+        self.assertEqual(li.scorecard_text({**card, "note": "Alex asked about trains"}),
+                         [("note", "Alex asked about trains")])
+        counts = li.scorecard_counts(card)
+        self.assertEqual((counts["incomplete_turns"], counts["turns_from_senses"],
+                          counts["rejected_webhooks"], counts["breaches"]),
+                         (1, 1, None, ["turn_stuck"]))
+        self.assertEqual(set(li.scorecard_counts({}).values()), {None})
+        self.assertTrue(li.is_count(0, 0))
+        for value in (False, None, 1, 0.0, "0"):
+            with self.subTest(value=value):
+                self.assertFalse(li.is_count(value, 0))
+
     def test_parse_scenarios(self) -> None:
         self.assertEqual(li.parse_scenarios(None), list(li.SCENARIO_IDS))
         self.assertEqual(li.parse_scenarios(["all"]), list(li.SCENARIO_IDS))
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
+        self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -592,6 +737,86 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li._tool_result('{"exit_code": 0}'), {"exit_code": 0})
         self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
         self.assertEqual(li._tool_result("refused")["error"], "refused")
+
+
+class _WebhookCatcher:
+    """Answers every webhook it is posted: 401 when its secret starts with `stale`."""
+
+    def __init__(self) -> None:
+        self.seen: List[Tuple[str, Any]] = []
+
+    def handle(self, h: Any, method: str) -> None:
+        self.seen.append((h.path, json.loads(li.read_request_body(h))))
+        h.send_json(401 if "secret=stale" in h.path else 200, {})
+
+
+class WorldDoorTests(unittest.TestCase):
+    def world(self, script: str = "") -> li.World:
+        """A world whose processes never start; its `ouro-v2` is the shell `script`."""
+        bin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(bin_dir.cleanup)
+        fake = Path(bin_dir.name) / "ouro-v2"
+        fake.write_text("#!/bin/sh\n" + script)
+        fake.chmod(0o755)
+        world = li.World("t", li.Context(Path(bin_dir.name))).__enter__()
+        self.addCleanup(world.__exit__, None, None, None)
+        return world
+
+    def test_run_cli_runs_ouro_v2_on_the_worlds_bundle_and_reads_its_json(self) -> None:
+        world = self.world('printf \'{"args": "%s", "home": "%s"}\\n\' "$*" "$HOME"\n')
+        code, parsed, text = world.run_cli("doctor", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(parsed, {"args": f"--bundle {world.bundle} doctor --json",
+                                  "home": str(world.home)})
+        self.assertEqual(json.loads(text), parsed)
+        self.assertEqual((world.logs / "ouro-v2-cli.log").read_text(),
+                         f"$ ouro-v2 --bundle <bundle> doctor --json\n{text}[exit 0]\n")
+
+    def test_run_cli_hands_back_other_output_and_logs_each_run(self) -> None:
+        world = self.world('echo "no problems found"\necho "warning: x" >&2\nexit 3\n')
+        self.assertEqual(world.run_cli("doctor"), (3, None, "no problems found\n"))
+        self.assertEqual(world.run_cli("status")[0], 3)
+        log = (world.logs / "ouro-v2-cli.log").read_text()
+        self.assertEqual(log.count("warning: x\n[exit 3]\n"), 2)
+        self.assertIn("$ ouro-v2 --bundle <bundle> status\n", log)
+        self.assertNotIn(str(world.bundle), log)
+
+    def test_a_command_that_never_finishes_is_a_harness_error(self) -> None:
+        world = self.world("exec sleep 5\n")
+        started = time.monotonic()
+        with self.assertRaises(li.HarnessError) as caught:
+            world.run_cli("doctor", "--json", timeout=0.2)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(str(caught.exception),
+                         "`ouro-v2 --bundle <bundle> doctor --json` did not finish within 0.2s")
+
+    def test_the_doctor_run_reads_its_data_and_scorecard(self) -> None:
+        card = {"schema": li.SELF_HEALING_SCHEMA, "healthy": True}
+        out = json.dumps({"ok": True, "data": {"ok": True, "self_healing": card}})
+        run = li._doctor(self.world(f"cat <<'EOF'\n{out}\nEOF\n"))
+        self.assertEqual((run["exit"], run["card"], run["data"]["ok"]), (0, card, True))
+        self.assertEqual(run["text"], out + "\n")
+        self.assertGreaterEqual(run["seconds"], 0)
+        for script in ("echo oops\n", "echo '{\"data\": 3}'\n",
+                       "echo '{\"data\": {\"self_healing\": []}}'\n"):
+            with self.subTest(script=script):
+                run = li._doctor(self.world(script))
+                self.assertEqual(run["card"], {})
+        self.assertEqual(li._doctor(self.world("echo '{\"data\": 3}'\n"))["data"], {})
+
+    def test_webhooks_carry_the_worlds_secret_unless_given_an_old_one(self) -> None:
+        world = self.world()
+        catcher = _WebhookCatcher()
+        server = li.LoopbackServer(catcher)
+        server.start()
+        self.addCleanup(server.stop)
+        world.webhook_port = server.port
+        world.webhooks["g-1"] = {"type": "new-message", "data": {"guid": "g-1"}}
+        self.assertEqual(world.redeliver("g-1"), 200)
+        self.assertEqual(world.post_webhook({"type": "x"}, "stale-1"), 401)
+        self.assertEqual(catcher.seen, [
+            (f"/bluebubbles-webhook?secret={world.webhook_secret}", world.webhooks["g-1"]),
+            ("/bluebubbles-webhook?secret=stale-1", {"type": "x"})])
 
 
 class ScorecardTests(unittest.TestCase):

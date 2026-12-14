@@ -6,6 +6,9 @@
 //! A running turn can be steered: a follow-up from the same person joins it before its next
 //! model step instead of waiting behind it, and a barge-in cancels it at once (see
 //! [`crate::steer`]).
+//!
+//! A turn the model could not answer is replayed after a backoff wait while its sense stays
+//! connected, not only when the sense reconnects (see [`crate::outage_replay`]).
 
 use crate::auth::Authenticator;
 use crate::compose;
@@ -16,11 +19,12 @@ use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
+use crate::outage_replay::{Booking, Replays};
 use crate::runner::{ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner};
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
-    RecoveryDecision, SideEffectAttempt, TurnStart,
+    RecoveryDecision, ReplayTurn, SideEffectAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -308,6 +312,8 @@ struct Inner {
     action_cv: Condvar,
     action_seq: AtomicU64,
     alerts: Mutex<Vec<Alert>>,
+    /// Turns the model could not answer, waiting to be replayed.
+    replays: Replays,
 }
 
 #[derive(Clone)]
@@ -359,6 +365,7 @@ impl Host {
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
+                replays: Replays::new(),
             }),
         }
     }
@@ -456,7 +463,9 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
+    /// Stops the host's own replay thread for good and closes every sense connection.
     pub fn shutdown(&self) {
+        self.inner.replays.stop();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             l.close();
@@ -754,15 +763,40 @@ impl Host {
                 false
             });
             let (absorbed, following) = self.finish_turn(ck);
+            if !absorbed.is_empty() {
+                self.settle_absorbed(&key, settled, &absorbed);
+            }
             for steer in absorbed {
-                // A message the turn took in was answered with it, or is replayed with it.
-                if settled {
-                    let _ = self.inner.store.complete_turn(&steer.key);
-                }
                 self.release(&steer.key);
             }
             self.release(&key);
             next = following;
+        }
+    }
+
+    /// Settles the messages a turn took in the way the turn itself settled: answered with it,
+    /// booked to replay when it is, given up with it. Otherwise they wait for their sense to
+    /// reconnect, which replays each as its own turn.
+    fn settle_absorbed(&self, turn_key: &str, settled: bool, absorbed: &[Job]) {
+        let store = &self.inner.store;
+        if settled {
+            for steer in absorbed {
+                let _ = store.complete_turn(&steer.key);
+            }
+        } else if let Some(booking) = self.inner.replays.booking(turn_key) {
+            for steer in absorbed {
+                self.inner
+                    .replays
+                    .book(&steer.key, &booking.sense_id, booking.due_ms);
+            }
+        } else if store
+            .turn_attempt(turn_key)
+            .is_ok_and(|t| t.is_some_and(|t| t.status == TurnStatus::Abandoned))
+        {
+            for steer in absorbed {
+                // A bound of no attempts abandons it now.
+                let _ = store.fail_turn(&steer.key, "abandoned with the turn it steered", 0);
+            }
         }
     }
 
@@ -804,6 +838,9 @@ impl Host {
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
         let max = self.inner.config.max_turn_attempts;
+        // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
+        // waits; a failed attempt books the next replay.
+        self.inner.replays.remove(&job.key);
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
@@ -1077,7 +1114,34 @@ impl Host {
             Level::Warn,
             &[("outage", json!(outage)), ("retryable", json!(retryable))],
         );
-        let (dedupe, text) = if outage {
+        let abandoned = matches!(status, Some(Ok(TurnStatus::Abandoned)));
+        // An outage keeps the turn for replay until the attempt bound abandons it.
+        let finished = abandoned || status.is_none();
+        if matches!(status, Some(Ok(TurnStatus::Pending))) {
+            self.book_replay(ctx);
+            // A turn says it failed once: a replay that fails again stays quiet.
+            if self.told_earlier(&ctx.job.key, ctx.attempt) {
+                return finished;
+            }
+        }
+        if abandoned {
+            self.alert(
+                "turn_abandoned",
+                &ctx.job.key,
+                &format!("gave up after {} attempts", ctx.attempt),
+            );
+        }
+        let (dedupe, text) = if abandoned {
+            // The person was told it would be picked up; say plainly that it will not be.
+            (
+                format!("turn-abandoned:{}", ctx.job.key),
+                if outage {
+                    "I still can't reach my model, so I've stopped trying to answer that. Send it again when you'd like me to try."
+                } else {
+                    "I couldn't finish answering that after a few tries, so I've stopped. Send it again when you'd like me to try."
+                },
+            )
+        } else if outage {
             (
                 "provider-outage".to_string(),
                 "I can't reach my model right now, so I haven't answered yet. I'll pick this up when it's back; /pause still works.",
@@ -1093,16 +1157,79 @@ impl Host {
             dedupe_key: dedupe,
             text: text.into(),
         };
-        if let Ok(NoticeOutcome::Sent { text, .. }) =
+        // The first attempt answers the person. A later one is the agent coming back on its
+        // own, so like any note it sends unprompted it waits out the pause switch.
+        let admitted = if ctx.attempt > 1 {
+            self.inner.notices.admit(&notice, self.now())
+        } else {
             self.inner.notices.admit_reply(&notice, self.now())
-        {
+        };
+        if let Ok(NoticeOutcome::Sent { text, .. }) = admitted {
             self.deliver_notice(ctx, OutboundKind::Message, None, &text);
         }
-        match status {
-            // An outage keeps the turn for replay until the attempt bound abandons it.
-            Some(status) => matches!(status, Ok(ouro_arc::TurnStatus::Abandoned)),
-            None => true,
+        finished
+    }
+
+    /// Books the turn to be replayed once the wait after this attempt is over.
+    fn book_replay(&self, ctx: &Ctx<'_>) {
+        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(ctx.attempt) else {
+            return;
+        };
+        let due_ms = self.now().saturating_add(wait_ms);
+        self.inner
+            .replays
+            .book(&ctx.job.key, &ctx.job.sense_id, due_ms);
+        self.emit(
+            "outage_replay_booked",
+            Level::Info,
+            &[("attempt", json!(ctx.attempt)), ("wait_ms", json!(wait_ms))],
+        );
+        self.start_replay_thread();
+    }
+
+    /// Starts the host's own replay thread the first time a turn waits, when the policy asks
+    /// for one. It holds the host weakly, so it never keeps a dropped host alive.
+    fn start_replay_thread(&self) {
+        let Some(tick) = self.inner.config.outage_replay.tick else {
+            return;
+        };
+        let host = Arc::downgrade(&self.inner);
+        let started = self.inner.replays.start_once(tick, move || {
+            host.upgrade()
+                .map(|inner| Host { inner }.poll_outage_replays())
+                .is_some()
+        });
+        if let Err(e) = started {
+            // Replays still happen at reconnects and through `poll_outage_replays`.
+            self.emit(
+                "outage_replay_thread_failed",
+                Level::Error,
+                &[("error", json!(e.to_string()))],
+            );
         }
+    }
+
+    /// Whether the person already heard, on an earlier attempt of this turn, that it failed:
+    /// a notice message (not the close of a stream) that reached them.
+    fn told_earlier(&self, turn_key: &str, attempt: u32) -> bool {
+        let store = &self.inner.store;
+        (1..attempt).any(|earlier| {
+            (1u32..)
+                .map_while(|n| {
+                    let key = notice_key(turn_key, earlier, n);
+                    let rec = store.get_side_effect(&key).ok().flatten()?;
+                    Some((key, rec))
+                })
+                .any(|(key, rec)| {
+                    rec.receipt.is_some()
+                        && store
+                            .side_effect_payload(&key)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
+                            .is_some_and(|out| out.kind == OutboundKind::Message)
+                })
+        })
     }
 
     fn handle_control(&self, ctx: &mut Ctx<'_>, intent: ControlIntent) -> bool {
@@ -1459,7 +1586,7 @@ impl Host {
         text: &str,
     ) -> bool {
         ctx.notices += 1;
-        let key = format!("notice:{}:{}:{}", ctx.job.key, ctx.attempt, ctx.notices);
+        let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
         self.deliver_keyed(ctx, &key, kind, stream_id, text, None)
     }
 
@@ -1601,8 +1728,12 @@ impl Host {
         if self.inner.notices.is_paused().unwrap_or(false) {
             return Err("outbound messaging is paused".into());
         }
-        let sense_pause_key = format!("paused:{sense_id}");
-        if self.inner.store.flag(&sense_pause_key).unwrap_or(false) {
+        if self
+            .inner
+            .store
+            .flag(&sense_pause_flag(sense_id))
+            .unwrap_or(false)
+        {
             return Err(format!("sense `{sense_id}` is paused"));
         }
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
@@ -1782,22 +1913,12 @@ impl Host {
             for key in turns.abandoned {
                 self.alert("turn_abandoned", &key, "too many failed attempts");
             }
-            for t in turns.replay {
-                let Some(params) = t
-                    .payload
-                    .get("params")
-                    .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())
-                else {
-                    continue;
-                };
-                // A replayed message runs as its own turn: the turn it steered is gone.
-                replays.push(Job {
-                    sense_id: sense_id.to_string(),
-                    key: t.inbound_key,
-                    params,
-                    steer: None,
-                });
-            }
+            replays.extend(
+                turns
+                    .replay
+                    .into_iter()
+                    .filter_map(|t| replay_job(sense_id, t)),
+            );
         }
         (retries, replays)
     }
@@ -1816,19 +1937,132 @@ impl Host {
             }
         }
         for job in replays {
-            // A turn whose answer already landed (perhaps through a retry just above) is done:
-            // replaying it would run the model again and send a second answer.
-            if self.answered(&job.key) {
-                let completed = store.complete_turn(&job.key).is_ok();
-                self.emit(
-                    "turn_already_answered",
-                    Level::Info,
-                    &[("key", json!(job.key)), ("completed", json!(completed))],
-                );
-                continue;
-            }
-            self.enqueue(job);
+            self.replay(job);
         }
+    }
+
+    /// Queues a turn recovery handed back to run again, and returns whether it did. A turn
+    /// whose answer already landed (perhaps through a same-key retry) is completed instead:
+    /// running it again would send a second answer.
+    fn replay(&self, job: Job) -> bool {
+        if self.answered(&job.key) {
+            let completed = self.inner.store.complete_turn(&job.key).is_ok();
+            self.emit(
+                "turn_already_answered",
+                Level::Info,
+                &[("key", json!(job.key)), ("completed", json!(completed))],
+            );
+            return false;
+        }
+        self.enqueue(job);
+        true
+    }
+
+    /// Replays the turns whose outage wait is over, through the senses that brought them, and
+    /// returns how many it queued. The host's own thread calls this every
+    /// [`crate::outage_replay::OutageReplayPolicy::tick`]; tests with a manual clock call it
+    /// after moving the clock.
+    ///
+    /// A turn waits on while the agent is paused, or while its sense is (the `paused:<sense>`
+    /// flag): a replay is the agent coming back unprompted. A turn whose sense is away stops
+    /// waiting, since the sense's reconnect replays it at once. A turn already running or
+    /// queued is left to its worker, and one whose answer already landed is completed rather
+    /// than run again.
+    pub fn poll_outage_replays(&self) -> usize {
+        let now = self.now();
+        let due = self.inner.replays.due(now);
+        if due.is_empty() {
+            return 0;
+        }
+        // Unreadable counts as paused: holding a reply is safe, sending one into a pause is not.
+        if self.inner.notices.is_paused().unwrap_or(true) {
+            return 0;
+        }
+        let mut ready = HashSet::new();
+        for (key, booking) in &due {
+            if !self.is_connected(&booking.sense_id) {
+                self.inner.replays.remove_if_unchanged(key, booking);
+            } else if !self
+                .inner
+                .store
+                .flag(&sense_pause_flag(&booking.sense_id))
+                .unwrap_or(true)
+            {
+                ready.insert(booking.sense_id.clone());
+            }
+        }
+        if ready.is_empty() {
+            return 0;
+        }
+        let (claimed, turns) = self.claim_replays(now, &ready);
+        let turns = match turns {
+            Ok(turns) => turns,
+            Err(e) => {
+                for key in claimed.keys() {
+                    self.alert(
+                        "outage_replay_failed",
+                        key,
+                        &format!("could not read the turn to replay it: {e}"),
+                    );
+                }
+                return 0;
+            }
+        };
+        for key in turns.abandoned {
+            self.alert("turn_abandoned", &key, "too many failed attempts");
+        }
+        let mut queued = 0;
+        for t in turns.replay {
+            let Some(booking) = claimed.get(&t.inbound_key) else {
+                continue;
+            };
+            let attempts = t.attempts;
+            let Some(job) = replay_job(&booking.sense_id, t) else {
+                continue;
+            };
+            let key = job.key.clone();
+            if self.replay(job) {
+                queued += 1;
+                self.emit(
+                    "outage_replay",
+                    Level::Info,
+                    &[("key", json!(key)), ("attempts", json!(attempts))],
+                );
+            }
+        }
+        queued
+    }
+
+    /// Claims the due turns of the `ready` senses that no worker holds, in arrival order, and
+    /// drops their bookings. The live set stays locked across both, as in [`Self::plan_recovery`],
+    /// so no turn can start between check and claim and two polls never claim one turn.
+    fn claim_replays(
+        &self,
+        now: u64,
+        ready: &HashSet<String>,
+    ) -> (HashMap<String, Booking>, ouro_arc::Result<TurnRecovery>) {
+        let active = lock(&self.inner.active_keys);
+        let claimed: HashMap<String, Booking> = self
+            .inner
+            .replays
+            .due(now)
+            .into_iter()
+            .filter(|(key, b)| ready.contains(&b.sense_id) && !active.contains(key))
+            .collect();
+        if claimed.is_empty() {
+            return (claimed, Ok(TurnRecovery::default()));
+        }
+        let turns = self
+            .inner
+            .store
+            .recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
+                claimed.contains_key(&t.inbound_key)
+            });
+        // Claimed now, or settled since it was booked: either way nothing waits on it.
+        for (key, booking) in &claimed {
+            self.inner.replays.remove_if_unchanged(key, booking);
+        }
+        (claimed, turns)
     }
 
     /// Whether some `out:<turn>:<n>` holds a receipt: the turn's answer reached the person.
@@ -2024,6 +2258,31 @@ struct StreamState {
 /// The idempotency key of a turn's `n`th answer message.
 fn answer_key(turn_key: &str, n: u32) -> String {
     format!("out:{turn_key}:{n}")
+}
+
+/// The idempotency key of the `n`th notice a turn's `attempt` sent.
+fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
+    format!("notice:{turn_key}:{attempt}:{n}")
+}
+
+/// The flag that pauses everything the agent sends unprompted through one sense.
+fn sense_pause_flag(sense_id: &str) -> String {
+    format!("paused:{sense_id}")
+}
+
+/// The job that runs `t`, a turn recovery handed back, again through `sense_id`. A replayed
+/// message runs as its own turn: the turn it steered is gone.
+fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
+    let params = t
+        .payload
+        .get("params")
+        .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
+    Some(Job {
+        sense_id: sense_id.to_string(),
+        key: t.inbound_key,
+        params,
+        steer: None,
+    })
 }
 
 fn unified_threads(transport: &str) -> bool {

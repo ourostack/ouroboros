@@ -5,13 +5,14 @@ Launches the compiled `ouro-v2` daemon, `sense-imessage` and (for the cross-sens
 `sense-ahp` against a throwaway synthetic bundle (`synthetic-slugger.ouro`, zero real data) with
 its real SQLite WAL store, a loopback BlueBubbles server that records every call the sense makes
 and can inject faults, and a loopback OpenAI-compatible model server that streams scripted
-replies and records every prompt. Each scenario checks what the recipient would actually see and
-what the model was actually shown.
+replies and records every prompt, byte for byte. Each scenario checks what the recipient would
+actually see, what the model was actually shown, and what the owner's own `ouro-v2` commands
+report about the live world.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H[,...]] [--mode audit|strict] [--bin-dir DIR]
-                  [--output PATH] [--summary PATH] [--keep-artifacts] [--artifacts-dir DIR]
-                  [--edit-stall-seconds N]
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K[,...]] [--mode audit|strict]
+                  [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
+                  [--artifacts-dir DIR] [--edit-stall-seconds N]
 
 Modes: `audit` prints the JSON scorecard and exits 0 whatever the scenarios found (use it to
 measure a build, including main before a fix); `strict` prints the same scorecard and exits 1
@@ -61,7 +62,7 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H")
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -86,6 +87,18 @@ HABIT_ID = "lived-in-check"
 HABIT_PROMPT = "[Habit: Lived-in check"
 HABIT_TOKEN = "lived-in-habit-ok"
 HABIT_COMMAND = f"echo {HABIT_TOKEN}"
+SCREENSHOT_NAME = "train-times.png"
+# The harness's per-turn evidence block, which opens a user turn's text (`ouro_mind::prompt`).
+TURN_CONTEXT_OPEN = '<turn_context source="harness" scope="current_turn"'
+TURN_CONTEXT_CLOSE = "</turn_context>"
+# The evidence is stamped to the second, so turns this far apart carry different evidence.
+TURN_CONTEXT_TICK_SECONDS = 1.1
+# `ouro-v2 doctor --json`'s counts-only runtime scorecard (`data.self_healing`).
+SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
+# Its only text: its schema, its state-db word and its breach codes. Everything else is a count.
+SELF_HEALING_LABELS = ("schema", "state_db")
+# How long one `ouro-v2` command the owner runs gets before the harness gives up on it.
+CLI_SECONDS = 60.0
 
 
 class HarnessError(Exception):
@@ -191,7 +204,9 @@ def read_request_body(handler: http.server.BaseHTTPRequestHandler) -> bytes:
 
 
 def parse_multipart(body: bytes, content_type: str) -> Dict[str, Any]:
-    """Summarizes a multipart/form-data body: text fields verbatim, files by name/size/digest."""
+    """Summarizes a multipart/form-data body: text fields verbatim, files by name, type, size and
+    digest. Each file's exact bytes are under its `data`, for the caller to keep out of any
+    record it serializes."""
     match = re.search(r'boundary="?([^";]+)"?', content_type or "")
     if not match:
         return {"fields": {}, "files": []}
@@ -207,18 +222,69 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, Any]:
         headers = head.decode("utf-8", errors="replace")
         name = re.search(r'name="([^"]*)"', headers)
         filename = re.search(r'filename="([^"]*)"', headers)
+        part_type = re.search(r"(?im)^content-type:\s*([^\r\n;]+)", headers)
         if filename:
             files.append(
                 {
                     "field": name.group(1) if name else "",
                     "filename": filename.group(1),
+                    "content_type": part_type.group(1).strip() if part_type else "",
                     "bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(),
+                    "data": data,
                 }
             )
         elif name:
             fields[name.group(1)] = data.decode("utf-8", errors="replace")
     return {"fields": fields, "files": files}
+
+
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _skip_json_space(text: str, i: int) -> int:
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def raw_json_parts(text: str) -> Any:
+    """The members of a JSON object (a dict) or the items of a JSON array (a list), each as the
+    exact text it was sent as, so two requests can be compared byte for byte. Raises ValueError
+    when `text` is not one JSON object or array."""
+    i = _skip_json_space(text, 0)
+    opener = text[i:i + 1]
+    if opener not in ("{", "["):
+        raise ValueError("not a JSON object or array")
+    closer = "}" if opener == "{" else "]"
+    members: Dict[str, str] = {}
+    items: List[str] = []
+    i = _skip_json_space(text, i + 1)
+    empty = text[i:i + 1] == closer
+    while not empty:
+        if opener == "{":
+            key, i = _JSON_DECODER.raw_decode(text, i)
+            if not isinstance(key, str):
+                raise ValueError(f"an object key is not a string at offset {i}")
+            i = _skip_json_space(text, i)
+            if text[i:i + 1] != ":":
+                raise ValueError(f"expected ':' at offset {i}")
+            i = _skip_json_space(text, i + 1)
+        start = i
+        _, i = _JSON_DECODER.raw_decode(text, i)
+        if opener == "{":
+            members[key] = text[start:i]
+        else:
+            items.append(text[start:i])
+        i = _skip_json_space(text, i)
+        if text[i:i + 1] == closer:
+            break
+        if text[i:i + 1] != ",":
+            raise ValueError(f"expected ',' or {closer!r} at offset {i}")
+        i = _skip_json_space(text, i + 1)
+    if _skip_json_space(text, i + 1) != len(text):
+        raise ValueError(f"text after the closing {closer!r}")
+    return members if opener == "{" else items
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -323,7 +389,8 @@ class BlueBubblesMock:
     exactly what the friend's phone would show. `edit_fault` is None, "stall" (hold the edit for
     `edit_stall_s` seconds, then answer 504) or "504" (answer 504 at once). While `hold_sends` is
     set to an event, a text send is recorded at once but delivered and answered only once the
-    event is set (at most `SEND_HOLD_LIMIT_SECONDS` later), keeping it in flight.
+    event is set (at most `SEND_HOLD_LIMIT_SECONDS` later), keeping it in flight. An attachment
+    upload is summarized in its call and its file's exact bytes kept in `uploads`, by call `seq`.
     """
 
     def __init__(self, password: str, edit_fault: Optional[str] = None,
@@ -338,6 +405,7 @@ class BlueBubblesMock:
         self.calls: List[Dict[str, Any]] = []
         self.bubbles: List[Bubble] = []
         self.attachments: Dict[str, Tuple[bytes, str]] = {}
+        self.uploads: Dict[int, bytes] = {}
         self.stopping = threading.Event()
         self._seq = 0
         self._started = time.monotonic()
@@ -419,8 +487,10 @@ class BlueBubblesMock:
         body = read_request_body(h)
         authorized = query.get("password", [None])[0] == self.password
         content_type = h.headers.get("Content-Type") or ""
+        files: List[bytes] = []
         if "multipart/form-data" in content_type:
             summary: Any = parse_multipart(body, content_type)
+            files = [part.pop("data") for part in summary["files"]]
         else:
             try:
                 summary = json.loads(body.decode("utf-8")) if body else None
@@ -454,11 +524,8 @@ class BlueBubblesMock:
         if method == "POST" and len(rest) == 3 and rest[0] == "message" and rest[2] == "edit":
             return self._edit(h, call, rest[1], summary if isinstance(summary, dict) else {})
         if method == "POST" and rest == ["message", "attachment"]:
-            fields = summary.get("fields", {}) if isinstance(summary, dict) else {}
-            name = fields.get("name") or "attachment"
-            guid = self._add_agent_bubble(f"[attachment {name}]", "attachment",
-                                          fields.get("tempGuid", ""), None)
-            return self._answer(h, call, 200, {"status": 200, "data": {"guid": guid}}, "sent")
+            return self._send_attachment(h, call, summary if isinstance(summary, dict) else {},
+                                         files)
         if method == "POST" and rest == ["message", "react"]:
             return self._answer(h, call, 200, {"status": 200, "data": {"guid": f"bb-react-{call['seq']}"}})
         if method in ("POST", "DELETE") and len(rest) == 3 and rest[0] == "chat" and rest[2] == "typing":
@@ -494,6 +561,24 @@ class BlueBubblesMock:
         guid = self._add_agent_bubble(text, "text", temp, payload.get("selectedMessageGuid"))
         self._answer(h, call, 200, {"status": 200, "message": "Message sent!", "data": {
             "guid": guid, "tempGuid": temp, "text": text, "isFromMe": True}}, outcome)
+
+    def _send_attachment(self, h: _Handler, call: Dict[str, Any], summary: Dict[str, Any],
+                         files: List[bytes]) -> None:
+        """An upload adds an attachment bubble and keeps the file's bytes, then answers with the
+        message BlueBubbles made of it."""
+        fields = summary.get("fields") or {}
+        parts = summary.get("files") or []
+        name = fields.get("name") or "attachment"
+        temp = fields.get("tempGuid", "")
+        guid = self._add_agent_bubble(f"[attachment {name}]", "attachment", temp, None)
+        with self.lock:
+            self.uploads[call["seq"]] = files[0] if files else b""
+        attachment = {"guid": f"{guid}-file", "transferName": name,
+                      "mimeType": parts[0].get("content_type") if parts else None,
+                      "totalBytes": parts[0].get("bytes") if parts else 0}
+        self._answer(h, call, 200, {"status": 200, "message": "Attachment sent!", "data": {
+            "guid": guid, "tempGuid": temp, "isFromMe": True, "attachments": [attachment]}},
+            "sent")
 
     def text_sends_of(self, text: str) -> List[Dict[str, Any]]:
         """Every text send whose message is `text`, answered or still in flight."""
@@ -571,11 +656,39 @@ class ModelRequest:
     # Set once the model starts answering (after any hold), so a scenario can tell a turn whose
     # model call is still held from one that has moved on.
     answered: bool = False
+    # The body exactly as it arrived, so what was sent can be compared byte for byte.
+    raw: bytes = b""
 
     @property
     def messages(self) -> List[Dict[str, Any]]:
         msgs = self.body.get("messages")
         return [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+
+    def sent(self) -> Dict[str, str]:
+        """Each top-level member of the body exactly as it was sent ({} if it cannot be read)."""
+        try:
+            parts = raw_json_parts(self.raw.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError too
+            return {}
+        return parts if isinstance(parts, dict) else {}
+
+    def sent_messages(self) -> List[str]:
+        """Each message exactly as it was sent: the bytes a provider's prefix cache compares."""
+        try:
+            items = raw_json_parts(self.sent().get("messages", ""))
+        except ValueError:
+            return []
+        return items if isinstance(items, list) else []
+
+    def sent_system(self) -> str:
+        """The system messages exactly as they were sent, in order. For the provider to reuse a
+        conversation's cached prefix, these must not change from turn to turn."""
+        system = []
+        for raw in self.sent_messages():
+            message = json.loads(raw)
+            if isinstance(message, dict) and message.get("role") == "system":
+                system.append(raw)
+        return "".join(system)
 
     def final_role(self) -> str:
         return str(self.messages[-1].get("role", "")) if self.messages else ""
@@ -737,7 +850,7 @@ class ModelMock:
             return h.send_json(400, {"error": {"message": "body is not JSON"}})
         headers = {k.lower(): v for k, v in h.headers.items() if k.lower() != "authorization"}
         with self.lock:
-            request = ModelRequest(len(self.requests) + 1, path, body, headers)
+            request = ModelRequest(len(self.requests) + 1, path, body, headers, raw=raw)
             self.requests.append(request)
         reply = self._pick(request)
         if reply.hold is not None:
@@ -1114,6 +1227,27 @@ class World:
         return http_request(method, f"http://{desc['addr']}{path}", body,
                             {"Authorization": f"Bearer {desc['token']}"}, timeout)
 
+    def run_cli(self, *args: str, timeout: float = CLI_SECONDS) -> Tuple[int, Any, str]:
+        """Runs `ouro-v2 --bundle <this world's bundle> <args>` the way the owner would at a
+        terminal, in the world's environment, while the world runs. Returns the exit code, the
+        output parsed as JSON (None when it is not JSON) and the output as text. Each run is also
+        appended to `logs/ouro-v2-cli.log`."""
+        command = [self._bin("ouro-v2"), "--bundle", str(self.bundle), *args]
+        shown = " ".join(["ouro-v2", "--bundle", "<bundle>", *args])
+        try:
+            out = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                 encoding="utf-8", errors="replace", env=self.env,
+                                 timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as err:
+            raise HarnessError(f"`{shown}` did not finish within {timeout:g}s") from err
+        with (self.logs / "ouro-v2-cli.log").open("a", encoding="utf-8") as transcript:
+            transcript.write(f"$ {shown}\n{out.stdout}{out.stderr}[exit {out.returncode}]\n")
+        try:
+            parsed = json.loads(out.stdout)
+        except ValueError:
+            parsed = None
+        return out.returncode, parsed, out.stdout
+
     def deliver(self, guid: str, text: str, thread_originator: Optional[str] = None,
                 attachments: Optional[List[Dict[str, Any]]] = None) -> int:
         """The friend sends a message: BlueBubbles shows it and posts the webhook to the sense."""
@@ -1135,10 +1269,15 @@ class World:
 
     def redeliver(self, guid: str) -> int:
         """BlueBubbles posts a message's webhook again, as it does when it never saw a 200."""
-        secret = urllib.parse.quote(self.webhook_secret)
+        return self.post_webhook(self.webhooks[guid])
+
+    def post_webhook(self, payload: Dict[str, Any], secret: Optional[str] = None) -> int:
+        """Posts a webhook to the sense as BlueBubbles does: with the world's secret, or with
+        `secret`, as a server still set up with an old one would. Returns the HTTP status."""
+        token = urllib.parse.quote(self.webhook_secret if secret is None else secret)
         status, _ = http_request(
-            "POST", f"http://127.0.0.1:{self.webhook_port}/bluebubbles-webhook?secret={secret}",
-            self.webhooks[guid], timeout=30)
+            "POST", f"http://127.0.0.1:{self.webhook_port}/bluebubbles-webhook?secret={token}",
+            payload, timeout=30)
         return status
 
     def visible_reply(self, inbound_guid: str) -> str:
@@ -1304,6 +1443,88 @@ def truncated_bubbles(texts: List[str], full: str) -> List[str]:
         t for t in texts
         if norm(t) != whole and (t.rstrip().endswith("(") or whole.startswith(norm(t)))
     ]
+
+
+def turn_context_block(text: str) -> Optional[str]:
+    """The harness's `<turn_context>` block a user turn's text opens with, or None."""
+    if not text.startswith(TURN_CONTEXT_OPEN):
+        return None
+    end = text.find(TURN_CONTEXT_CLOSE)
+    return text[:end + len(TURN_CONTEXT_CLOSE)] if end >= 0 else None
+
+
+def evidence_line(block: Optional[str], name: str) -> Optional[str]:
+    """The value of a turn-context block's `name: value` line, or None."""
+    for line in (block or "").splitlines():
+        if line.startswith(f"{name}:"):
+            return line[len(name) + 1:].strip()
+    return None
+
+
+def byte_summary(data: Optional[Any]) -> str:
+    """`<n> bytes, sha256 <first 12>` of bytes or text (as UTF-8), for a check's detail."""
+    if data is None:
+        return "nothing"
+    raw = data.encode() if isinstance(data, str) else bytes(data)
+    return f"{len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()[:12]}"
+
+
+def first_difference(a: str, b: str, context: int = 40) -> str:
+    """Where two texts' UTF-8 bytes first differ, with a little of each from there."""
+    x, y = a.encode(), b.encode()
+    at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+    if at == len(x) == len(y):
+        return "identical"
+    return f"byte {at}: {x[at:at + context]!r} vs {y[at:at + context]!r}"
+
+
+def text_values(value: Any, path: str = "") -> List[Tuple[str, str]]:
+    """Every string inside a JSON value, with its path (`a.b[0]`)."""
+    if isinstance(value, str):
+        return [(path, value)]
+    if isinstance(value, dict):
+        return [hit for key, item in value.items()
+                for hit in text_values(item, f"{path}.{key}" if path else str(key))]
+    if isinstance(value, list):
+        return [hit for i, item in enumerate(value) for hit in text_values(item, f"{path}[{i}]")]
+    return []
+
+
+def scorecard_text(card: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """The strings in a self-healing scorecard beyond its own labels (schema, state-db word and
+    breach codes): a counts-only scorecard has none."""
+    return [(path, text) for path, text in text_values(card)
+            if path not in SELF_HEALING_LABELS and not path.startswith("breaches[")]
+
+
+def scorecard_counts(card: Dict[str, Any]) -> Dict[str, Any]:
+    """The self-healing scorecard's headline numbers (None where it has none)."""
+
+    def at(*keys: str) -> Any:
+        value: Any = card
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+
+    return {
+        "incomplete_turns": at("incomplete_turns", "count"),
+        "turns_from_senses": at("incomplete_turns", "from_senses"),
+        "stuck_turns": at("incomplete_turns", "stuck"),
+        "abandoned_turns": at("incomplete_turns", "abandoned"),
+        "unresolved_sends": at("unresolved_outbound_sends", "count"),
+        "stuck_sends": at("unresolved_outbound_sends", "stuck"),
+        "unconfirmed_sends": at("unresolved_outbound_sends", "unconfirmed"),
+        "rejected_webhooks": at("rejected_webhooks"),
+        "repeated_habit_failures": at("repeated_habit_failures", "count"),
+        "longest_habit_failure_streak": at("repeated_habit_failures", "longest_streak"),
+        "healthy": at("healthy"),
+        "breaches": at("breaches"),
+    }
+
+
+def is_count(value: Any, expected: int) -> bool:
+    """Whether a JSON value is the number `expected` (not null, and not a boolean)."""
+    return type(value) is int and value == expected
 
 
 # --------------------------------------------------------------------------------------------
@@ -1748,6 +1969,310 @@ def scenario_h(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_i(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("I", TITLES["I"])
+    # The owner asks at the CLI; the agent texts the friend a screenshot with `send_message`.
+    owner_ask = "Please send Alex a screenshot of tomorrow's train times."
+    caption = "Here are tomorrow's train times."
+    owner_done = "Done: I sent Alex the screenshot of the train times."
+    png = synthetic_png(9, 16, (30, 90, 200))  # a phone screenshot's shape, in miniature
+    expected = {"name": SCREENSHOT_NAME, "mime": "image/png", "bytes": len(png),
+                "sha256": hashlib.sha256(png).hexdigest()}
+    with World("I", ctx) as w:
+        shot = w.bundle / "screenshots" / SCREENSHOT_NAME
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        shot.write_bytes(png)
+        w.model.add_rule("screenshot", when_user_says(owner_ask), Reply(
+            tool_name="send_message",
+            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": caption,
+                       "attachments": [{"path": str(shot)}]}))
+        w.model.add_rule("sent", when_tool_returned(), Reply(text=owner_done))
+        w.start()
+        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
+            "message": owner_ask, "trust": "family"}, timeout=60)
+        landed = wait_until(lambda: w.bb.agent_bubbles_with(caption), 10)
+        time.sleep(GRACE_SECONDS)
+        uploads = w.bb.calls_where("POST", r"/api/v1/message/attachment")
+        upload = uploads[0] if len(uploads) == 1 else {}
+        form = upload.get("body") if isinstance(upload.get("body"), dict) else {}
+        fields, files = form.get("fields") or {}, form.get("files") or []
+        part = files[0] if len(files) == 1 else {}
+        with w.bb.lock:
+            received = w.bb.uploads.get(upload.get("seq", 0))
+        agent = [b for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
+        sees = [(b["kind"], b["text"]) for b in agent]
+        guids = [b["guid"] for b in agent]
+        results = w.model.requests_where(when_tool_returned())
+        receipt = _tool_result(results[-1].final_text()) if results else {}
+        attached = receipt.get("attachments")
+        r.metrics.update({
+            "owner_turn_status": owner_status,
+            "uploads": len(uploads),
+            "upload": {"status": upload.get("status"), "fields": fields,
+                       "files": [{k: f.get(k) for k in ("field", "filename", "content_type",
+                                                        "bytes", "sha256")} for f in files]},
+            "recipient_sees": sees,
+            "receipt": {k: receipt.get(k) for k in ("delivered", "sense", "session_record",
+                                                    "attachments", "error") if k in receipt},
+        })
+        r.check("screenshot_uploaded_once",
+                owner_status == 200 and len(uploads) == 1 and upload.get("authorized")
+                and upload.get("status") == 200 and len(files) == 1,
+                f"the owner's turn answered {owner_status}; {len(uploads)} attachment upload(s) "
+                f"reached BlueBubbles" + (f", answered {upload.get('status')} with "
+                                          f"{len(files)} file part(s)" if upload else ""))
+        exact = received == png and part.get("content_type") == "image/png" \
+            and part.get("filename") == SCREENSHOT_NAME and fields.get("name") == SCREENSHOT_NAME \
+            and fields.get("chatGuid") == CHAT_GUID
+        r.check("exact_png_bytes", exact,
+                f"BlueBubbles got the screenshot byte for byte ({byte_summary(received)}) as "
+                f"{SCREENSHOT_NAME}, image/png, for the friend's chat" if exact
+                else f"BlueBubbles got {byte_summary(received)} named "
+                     f"{part.get('filename')!r} ({part.get('content_type')!r}) for chat "
+                     f"{fields.get('chatGuid')!r}; the screenshot is {byte_summary(png)}")
+        want = [("attachment", f"[attachment {SCREENSHOT_NAME}]"), ("text", caption)]
+        r.check("screenshot_then_caption", landed and sees == want,
+                "the friend sees the screenshot, then its caption" if landed and sees == want
+                else f"the friend sees {sees!r}")
+        named = isinstance(attached, list) and len(attached) == 1 and isinstance(attached[0], dict) \
+            and all(attached[0].get(k) == v for k, v in expected.items())
+        valid = receipt.get("delivered") is True and receipt.get("sense") == "imessage" \
+            and receipt.get("conversation_id") == CHAT_GUID and receipt.get("message_id") in guids \
+            and receipt.get("session_record") == "recorded" and named
+        r.check("receipt_names_the_screenshot", valid,
+                "send_message's receipt says delivered and recorded, names the friend's message, "
+                "and lists the screenshot's name, type, size and digest" if valid
+                else f"send_message returned {json.dumps(receipt)[:400]}")
+    return r
+
+
+def scenario_j(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("J", TITLES["J"])
+    m1, a1 = "Which platform does the 8:15 train leave from?", "The 8:15 leaves from platform 4."
+    m2, a2 = "Is it running on time today?", "Yes, the 8:15 is running on time today."
+    with World("J", ctx) as w:
+        w.model.add_rule("platform", when_user_ends_with(m1), Reply(text=a1))
+        w.model.add_rule("on-time", when_user_ends_with(m2), Reply(text=a2))
+        w.start()
+        w.deliver("li-j-1", m1)
+        ok1 = w.wait_reply("li-j-1", a1)
+        w.wait_turn_settled(imessage_turn_key("li-j-1"))
+        # The evidence is stamped to the second, so the next turn's evidence is different.
+        time.sleep(TURN_CONTEXT_TICK_SECONDS)
+        w.deliver("li-j-2", m2)
+        ok2 = w.wait_reply("li-j-2", a2)
+        asked1 = w.model.requests_where(when_user_ends_with(m1))
+        asked2 = w.model.requests_where(when_user_ends_with(m2))
+        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
+        system1, system2 = first.sent_system(), second.sent_system()
+        # What the system prompt says (the bytes above are JSON, with every quote escaped).
+        says = "\n".join(message_text(m) for m in second.messages if m.get("role") == "system")
+        tools1, tools2 = first.sent().get("tools", ""), second.sent().get("tools", "")
+        sent1, sent2 = first.sent_messages(), second.sent_messages()
+        context1 = turn_context_block(first.final_text())
+        context2 = turn_context_block(second.final_text())
+        times = [evidence_line(context1, "time_utc"), evidence_line(context2, "time_utc")]
+        resent = bool(sent1) and sent2[:len(sent1)] == sent1
+        reply = json.loads(sent2[len(sent1)]) if resent and len(sent2) == len(sent1) + 2 else {}
+        reply = reply if isinstance(reply, dict) else {}
+        reused = [tools2] + sent1 if resent and tools1 == tools2 else []
+        r.metrics.update({
+            "system_prompt": byte_summary(system2),
+            "tools": byte_summary(tools2),
+            "turn_2_prompt_bytes": sum(len(p.encode()) for p in [tools2] + sent2),
+            "turn_2_bytes_unchanged_from_turn_1": sum(len(p.encode()) for p in reused),
+            "time_utc": times,
+            "messages_sent": [len(sent1), len(sent2)],
+        })
+        r.check("both_turns_answered", ok1 and ok2 and len(asked1) == 1 and len(asked2) == 1,
+                f"answered: first={ok1} second={ok2}; the model ran {len(asked1)} and "
+                f"{len(asked2)} time(s)")
+        # Without this the next check would pass without having tested anything.
+        moved = bool(context1 and context2) and context1 != context2
+        r.check("turn_context_moved", moved,
+                f"each turn's evidence differs (time_utc {times[0]} then {times[1]})" if moved
+                else f"the turns' evidence did not differ: {context1!r} then {context2!r}")
+        same_system = bool(system1) and system1 == system2
+        r.check("system_byte_identical", same_system,
+                f"turn 2's system prompt is turn 1's, byte for byte ({byte_summary(system2)})"
+                if same_system else "no system prompt was sent" if not system1
+                else f"the system prompt changed at {first_difference(system1, system2)}")
+        same_tools = bool(tools1) and tools1 == tools2
+        r.check("tools_byte_identical", same_tools,
+                f"turn 2's tools are turn 1's, byte for byte ({byte_summary(tools2)})"
+                if same_tools else "no tools were sent" if not tools1
+                else f"the tools changed at {first_difference(tools1, tools2)}")
+        follows = resent and reply.get("role") == "assistant" and message_text(reply) == a1
+        r.check("earlier_turn_resent_byte_identical", follows,
+                f"turn 2's prompt opens with turn 1's {len(sent1)} message(s), byte for byte, "
+                "then the agent's reply" if follows
+                else f"turn 2's prompt does not open with turn 1's {len(sent1)} message(s) "
+                     "byte for byte" if not resent
+                else f"after turn 1's messages, turn 2's prompt has {len(sent2) - len(sent1)} "
+                     f"message(s), the first {message_text(reply)[:80]!r}")
+        rides = second.final_role() == "user" and second.final_text().endswith(m2) \
+            and bool(times[1]) and bool(evidence_line(context2, "sender")) \
+            and evidence_line(context2, "sense") == "imessage" \
+            and evidence_line(context2, "trust") == "Family" \
+            and bool(says) and TURN_CONTEXT_OPEN not in says and "time_utc:" not in says
+        r.check("context_rides_on_current_turn", rides,
+                "the turn's time, sense, sender and trust lead the friend's new message, and none "
+                "of it is in the system prompt" if rides
+                else f"turn 2's message opens {second.final_text()[:160]!r}; its system prompt "
+                     f"{'holds' if 'time_utc:' in says else 'does not hold'} a time_utc line")
+    return r
+
+
+def _doctor(w: World) -> Dict[str, Any]:
+    """Runs `ouro-v2 doctor --json` as the owner would, while the world runs: its exit code, its
+    output, its `data` and its self-healing scorecard ({} when either is missing)."""
+    began = time.monotonic()
+    code, out, text = w.run_cli("doctor", "--json")
+    data = out.get("data") if isinstance(out, dict) else None
+    data = data if isinstance(data, dict) else {}
+    card = data.get("self_healing")
+    return {"exit": code, "text": text, "data": data, "card": card if isinstance(card, dict) else {},
+            "seconds": round(time.monotonic() - began, 2)}
+
+
+def scenario_k(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("K", TITLES["K"])
+    ask = "Can you check whether the 8:15 train is delayed tomorrow?"
+    answer = "The 8:15 train is on time tomorrow, and I will tell you if that changes."
+    key = imessage_turn_key("li-k-1")
+    stale = f"stale-{os.urandom(6).hex()}"
+    model_hold, send_hold = threading.Event(), threading.Event()
+    runs: Dict[str, Dict[str, Any]] = {}
+    with World("K", ctx, habits={f"{HABIT_ID}.md": HABIT_FILE}) as w:
+        _script_habit(w)
+        w.model.add_rule("train", when_user_says(ask), Reply(text=answer, hold=model_hold))
+        try:
+            w.start()
+            # 1. The habit, due at startup, runs to the end: the habit counter has a run to judge.
+            wait_until(lambda: w.habit_receipts(HABIT_ID), 60, 0.25)
+            habit_settled = wait_until(lambda: w.habit_turn_status(HABIT_ID) == "completed",
+                                       SETTLE_SECONDS)
+            # 2. A webhook signed with an old secret: the sense refuses it, the doctor counts it.
+            refused = w.post_webhook({"type": "new-message", "data": {"guid": "li-k-0"}}, stale)
+            runs["stale_webhook"] = _doctor(w)
+            # Restarting sense-imessage, as after fixing BlueBubbles' secret, clears its count.
+            w.stop_sense()
+            w.start_sense()
+            w.bb.hold_sends = send_hold
+            w.deliver("li-k-1", ask)
+            # 3. Mid-turn, the model call held: the doctor counts the turn, and flags nothing.
+            asked = wait_until(lambda: w.model.asked(ask), 30)
+            runs["mid_turn"] = _doctor(w)
+            requests = w.model.asked(ask)
+            model_held = len(requests) == 1 and not requests[0].answered
+            model_hold.set()
+            # 4. Mid-send, the answer in flight to BlueBubbles: the doctor counts the send.
+            sending = wait_until(lambda: w.bb.text_sends_of(answer), 30)
+            runs["mid_send"] = _doctor(w)
+            in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
+        finally:
+            model_hold.set()
+            send_hold.set()
+        # 5. The reply lands and the turn settles: the doctor finds nothing left to repair.
+        replied = w.wait_reply("li-k-1", answer, 30)
+        settled = w.wait_turn_settled(key)
+        time.sleep(GRACE_SECONDS)
+        runs["end"] = _doctor(w)
+        bubbles = w.bb.agent_bubbles_after("li-k-1")
+        receipts = w.habit_receipts(HABIT_ID)
+        habit = receipts[-1].get("outcome") if receipts else None
+        counts = {name: scorecard_counts(run["card"]) for name, run in runs.items()}
+        end, card = counts["end"], runs["end"]["card"]
+        imessage = (card.get("senses") or {}).get("imessage") or {}
+        secrets = (w.webhook_secret, stale, w.password_file.read_text().strip())
+        words = [s for s in (ask, answer, FRIEND_HANDLE) + secrets
+                 if any(s in run["text"] for run in runs.values())]
+        prose = [(name, hit) for name, run in runs.items() for hit in scorecard_text(run["card"])]
+        r.metrics.update({
+            "doctor": counts,
+            "doctor_exit": {name: run["exit"] for name, run in runs.items()},
+            "doctor_seconds": {name: run["seconds"] for name, run in runs.items()},
+            "stale_webhook_status": refused,
+            "bluebubbles_send_while_counted": in_flight,
+            "habit_outcome": habit,
+            "turn": w.turn(key),
+            "answer_sends": [(s["status"], s["attempts"]) for s in w.answer_sends(key)],
+        })
+        stale_counts = counts["stale_webhook"]
+        counted = refused == 401 and is_count(stale_counts["rejected_webhooks"], 1) \
+            and stale_counts["healthy"] is False
+        r.check("counted_rejected_webhook", counted,
+                "the sense refused the webhook signed with an old secret, and the doctor counted "
+                "it and reported the world unhealthy" if counted
+                else f"the sense answered HTTP {refused}; the doctor then counted "
+                     f"{stale_counts['rejected_webhooks']!r} rejected webhook(s), healthy "
+                     f"{stale_counts['healthy']!r}")
+        # Without the next two the zeros at the end would pass without having tested anything.
+        mid = counts["mid_turn"]
+        turn_counted = asked and model_held and is_count(mid["incomplete_turns"], 1) \
+            and is_count(mid["turns_from_senses"], 1) and is_count(mid["stuck_turns"], 0) \
+            and mid["breaches"] == []
+        r.check("counted_turn_mid_flight", turn_counted,
+                "with the model call held, the doctor counted 1 incomplete turn from a sense, "
+                "none stuck, and flagged nothing" if turn_counted
+                else f"with the model call held (asked: {asked}, still held: {model_held}) the "
+                     f"doctor counted {mid['incomplete_turns']!r} incomplete turn(s), "
+                     f"{mid['turns_from_senses']!r} from senses, {mid['stuck_turns']!r} stuck, "
+                     f"breaches {mid['breaches']!r}")
+        mid = counts["mid_send"]
+        send_counted = sending and in_flight == ["holding"] \
+            and is_count(mid["unresolved_sends"], 1) and is_count(mid["stuck_sends"], 0) \
+            and mid["breaches"] == []
+        r.check("counted_send_mid_flight", send_counted,
+                "with the answer in flight to BlueBubbles, the doctor counted 1 send without a "
+                "receipt, none stuck, and flagged nothing" if send_counted
+                else f"with the answer's send {in_flight} at BlueBubbles, the doctor counted "
+                     f"{mid['unresolved_sends']!r} unresolved send(s), {mid['stuck_sends']!r} "
+                     f"stuck, breaches {mid['breaches']!r}")
+        schemas = {name: run["card"].get("schema") for name, run in runs.items()}
+        counts_only = all(s == SELF_HEALING_SCHEMA for s in schemas.values()) and not prose \
+            and not words
+        r.check("scorecard_is_counts_only", counts_only,
+                f"each of the {len(runs)} doctor runs had a {SELF_HEALING_SCHEMA} scorecard of "
+                "counts, and none showed the conversation's words or the world's secrets"
+                if counts_only
+                else f"scorecard schemas {schemas}; text in the scorecard {prose[:4]}; the doctor "
+                     f"showed {len(words)} of the conversation's words or the world's secrets")
+        r.check("reply_delivered_and_settled", replied and settled and len(bubbles) == 1,
+                f"the friend got {len(bubbles)} message(s)"
+                + ("" if replied else ", never the whole reply")
+                + (", and the turn completed" if settled
+                   else f"; the turn is {w.turn_status(key)!r}"))
+        r.check("no_incomplete_turns",
+                is_count(end["incomplete_turns"], 0) and is_count(end["abandoned_turns"], 0),
+                f"{end['incomplete_turns']!r} incomplete and {end['abandoned_turns']!r} "
+                "abandoned turn(s)")
+        r.check("no_unresolved_sends",
+                is_count(end["unresolved_sends"], 0) and is_count(end["unconfirmed_sends"], 0),
+                f"{end['unresolved_sends']!r} send(s) without a receipt and "
+                f"{end['unconfirmed_sends']!r} unconfirmed")
+        probed = imessage.get("probed") is True and imessage.get("reachable") is True
+        r.check("no_rejected_webhooks", is_count(end["rejected_webhooks"], 0) and probed,
+                f"{end['rejected_webhooks']!r} rejected webhook(s), read from sense-imessage "
+                f"(probed: {imessage.get('probed')!r}, reachable: {imessage.get('reachable')!r})")
+        r.check("no_repeated_habit_failures",
+                is_count(end["repeated_habit_failures"], 0)
+                and is_count(end["longest_habit_failure_streak"], 0)
+                and habit_settled and habit == "completed",
+                f"{end['repeated_habit_failures']!r} habit(s) failing repeatedly (longest streak "
+                f"{end['longest_habit_failure_streak']!r}), after a habit run that ended "
+                f"{habit!r}")
+        clean = end["healthy"] is True and end["breaches"] == [] and runs["end"]["exit"] == 0 \
+            and runs["end"]["data"].get("ok") is True and card.get("state_db") == "present"
+        r.check("nothing_to_repair", clean,
+                "doctor exited 0: healthy, no breaches, state/ouro.db read" if clean
+                else f"doctor exited {runs['end']['exit']}: healthy {end['healthy']!r}, breaches "
+                     f"{end['breaches']!r}, state db {card.get('state_db')!r}, ok "
+                     f"{runs['end']['data'].get('ok')!r}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -1771,6 +2296,9 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "F": scenario_f,
     "G": scenario_g,
     "H": scenario_h,
+    "I": scenario_i,
+    "J": scenario_j,
+    "K": scenario_k,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -1781,6 +2309,9 @@ TITLES = {
     "F": "A Family-trust habit runs a shell command cleanly and records a receipt",
     "G": "A sense connecting mid-habit never fails the habit",
     "H": "Another sense reconnecting mid-turn never repeats an iMessage reply",
+    "I": "A screenshot sent with send_message reaches the friend byte for byte",
+    "J": "The next turn resends the system prompt byte for byte, so the prompt cache holds",
+    "K": "The doctor counts work in flight, then finds nothing left to repair",
 }
 
 
