@@ -1,0 +1,889 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Durable decisions: a pending approval or choice card outlives a restart, and a turn that
+//! answered one is replayed from the decision its first attempt recorded. After a provider
+//! outage the approved step has run exactly once and the person gets the real answer, never
+//! "I did nothing"; a pick on a card sent before a restart reaches the model once the provider
+//! is back. Every test runs on a manual clock and polls replays by hand.
+
+mod common;
+
+use common::*;
+use ouro_arc::{ArcStore, TurnStatus};
+use ouro_core::exec::{
+    CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    SeqRng, StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
+};
+use ouro_core::hooks::Hooks;
+use ouro_core::message::{ContentBlock as Block, Effect, Message, ToolDescriptor};
+use ouro_core::policy::{ApprovalAnswer, PolicyEngine};
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::{MemorySink, NullSink, TelemetryEvent};
+use ouro_core::turn::{
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_observed,
+    run_turn_observed,
+};
+use ouro_sense_host::compose::{ChoiceOption, choice_card};
+use ouro_sense_host::friends::StaticFriends;
+use ouro_sense_host::host::{ChoiceCard, Host, HostParts};
+use ouro_sense_host::runner::{
+    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner,
+};
+use ouro_sense_sdk::*;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const START_MS: u64 = 1_000_000;
+const OUTAGE_NOTICE: &str = "I can't reach my model right now, so I haven't answered yet. I'll pick this up when it's back; /pause still works.";
+
+// ---- a host that restarts on its own database ----------------------------------------------
+
+/// A host on the bundle in `dir`, as a daemon starts one: a fresh store handle on the same
+/// database, a manual clock, and replays only when the test polls.
+fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+    std::fs::create_dir_all(dir.join("staging")).unwrap();
+    let store = ArcStore::open_bundle(dir).unwrap();
+    let mut cfg = config(dir);
+    cfg.outage_replay.tick = None;
+    let sink = Arc::new(MemorySink::default());
+    let host = Host::new(HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![friend(
+            "alice",
+            Trust::Family,
+            "chat-dm",
+            "alice-ext",
+        )])),
+        runner,
+        clock: clock.clone(),
+        telemetry: sink.clone(),
+    });
+    Rig {
+        // The bundle outlives every host on it, so the test owns its folder, not the rig.
+        dir: tempfile::tempdir().unwrap(),
+        host,
+        store,
+        sink,
+    }
+}
+
+fn connected_with(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    (client, rec)
+}
+
+fn connected(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
+    connected_with(rig, text_caps())
+}
+
+/// Stops the host and its sense, as a crash or a restart does.
+fn stop(rig: Rig, client: SenseClient) {
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+fn dm(key: &str, text: &str) -> InboundParams {
+    inbound("chat-dm", "c1", "alice-ext", key, text)
+}
+
+/// The turn key of the message `key` sent with [`dm`].
+fn turn_key(key: &str) -> String {
+    format!("chat:chat-dm:{key}")
+}
+
+fn turn(rig: &Rig, key: &str) -> (TurnStatus, u32) {
+    let t = rig.store.turn_attempt(&turn_key(key)).unwrap().unwrap();
+    (t.status, t.attempts)
+}
+
+/// The idempotency keys of everything sent, in order.
+fn keys(rec: &Recorder) -> Vec<String> {
+    rec.outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.idempotency_key.clone())
+        .collect()
+}
+
+fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
+    rig.sink
+        .events()
+        .into_iter()
+        .filter(|e| e.component == "sense_host" && e.name == name)
+        .collect()
+}
+
+fn attr<'a>(e: &'a TelemetryEvent, name: &str) -> &'a Value {
+    e.attrs.get(name).unwrap_or(&Value::Null)
+}
+
+/// No message the person got says the host dropped their answer or gave up on the turn.
+fn assert_nothing_dropped(rec: &Recorder) {
+    for text in rec.texts() {
+        for dropped in ["did nothing", "isn't current", "couldn't finish"] {
+            assert!(!text.contains(dropped), "{text}");
+        }
+    }
+}
+
+// ---- the daemon's turn loop, with a model that goes down -----------------------------------
+
+/// A model the test takes down and brings back. Asked to ship, it calls `deploy`. Handed the
+/// deploy's result, or told the deploy was approved and ran, it answers with that result.
+/// Anything else it asks about, as a model does with a bare "1" and nothing to say what it
+/// answers.
+#[derive(Default)]
+struct ShipModel {
+    down: AtomicBool,
+    /// The text of the newest message in each request that reached it.
+    asked: Mutex<Vec<String>>,
+}
+
+impl ShipModel {
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+}
+
+impl ModelExecutor for ShipModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        _cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ModelError::Unavailable("provider unreachable".into()));
+        }
+        // Empty when the newest message holds only the deploy's result.
+        let newest = request
+            .messages
+            .last()
+            .map(Message::text)
+            .unwrap_or_default();
+        self.asked.lock().unwrap().push(newest.clone());
+        if newest.starts_with("ship") {
+            let call = Block::tool_use("call-ship", "deploy", json!({"release": "v7"}));
+            return Ok(Box::new(
+                vec![
+                    Ok(ModelEvent::Block(call)),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+                .into_iter(),
+            ));
+        }
+        let result = request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            });
+        let reply = match result {
+            Some(result) if newest.is_empty() || newest.starts_with("[approved earlier") => {
+                format!("Shipped: {result}")
+            }
+            _ => format!("What should I do with \"{newest}\"?"),
+        };
+        Ok(Box::new(
+            vec![
+                Ok(ModelEvent::TextDelta(reply)),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+/// A deploy that needs approval, counting the times it really ran.
+#[derive(Default)]
+struct DeployTool {
+    runs: AtomicUsize,
+}
+
+impl ToolExecutor for DeployTool {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        if !ctx.approved {
+            return ToolOutcome::error("refused: not approved");
+        }
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let release = call.input["release"].as_str().unwrap_or("unknown");
+        ToolOutcome::ok(format!("deployed {release}, run {run}"))
+    }
+}
+
+/// The `ouro_core` turn loop with the daemon's approval boundary: checkpoints single-use in the
+/// host's own store, each session's history saved after every completed step, and a failed
+/// model call leaving the history as last saved.
+struct CoreRunner {
+    store: ArcStore,
+    model: ShipModel,
+    tool: DeployTool,
+    clock: Arc<ManualClock>,
+    rng: SeqRng,
+    histories: Mutex<HashMap<String, Vec<Message>>>,
+    resumes: AtomicUsize,
+}
+
+impl CoreRunner {
+    fn new(store: ArcStore, clock: Arc<ManualClock>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            model: ShipModel::default(),
+            tool: DeployTool::default(),
+            clock,
+            rng: SeqRng::default(),
+            histories: Mutex::new(HashMap::new()),
+            resumes: AtomicUsize::new(0),
+        })
+    }
+
+    fn tool_runs(&self) -> usize {
+        self.tool.runs.load(Ordering::SeqCst)
+    }
+
+    fn resumes(&self) -> usize {
+        self.resumes.load(Ordering::SeqCst)
+    }
+
+    fn save(&self, session: &str, history: &[Message]) {
+        self.histories
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), history.to_vec());
+    }
+
+    fn drive(
+        &self,
+        session: &str,
+        trust: Trust,
+        cancel: &CancelToken,
+        step: impl FnOnce(
+            &TurnDeps,
+            &TurnConfig,
+            &mut Vec<Message>,
+            TurnObserver<'_>,
+        ) -> Result<TurnOutcome, TurnError>,
+    ) -> TurnReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: &self.model,
+            tools: &self.tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", session, "outward", "test-model");
+        cfg.trust = trust;
+        let mut history = self
+            .histories
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_default();
+        let mut checkpoint = |h: &[Message]| self.save(session, h);
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut checkpoint),
+        };
+        match step(&deps, &cfg, &mut history, observer) {
+            Ok(outcome) => {
+                self.save(session, &history);
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        }
+    }
+}
+
+impl TurnRunner for CoreRunner {
+    fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        let user = Message::user_text(req.text.clone());
+        self.drive(
+            &req.session_id,
+            req.sender.effective,
+            &req.cancel,
+            |d, c, h, o| run_turn_observed(d, c, h, user, o),
+        )
+    }
+
+    fn resume(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> TurnReply {
+        self.resumes.fetch_add(1, Ordering::SeqCst);
+        let answer = ApprovalAnswer {
+            checkpoint_id: decision.checkpoint_id.clone(),
+            digest: decision.digest.clone(),
+            approved: decision.approved,
+            actor_trust: decision.actor_trust,
+        };
+        self.drive(session_id, decision.actor_trust, cancel, |d, c, h, o| {
+            resume_turn_observed(d, c, h, &answer, o)
+        })
+    }
+}
+
+/// How the person approves the deploy.
+enum Approve {
+    /// Presses the card's Approve button.
+    Button,
+    /// Types `1`.
+    Typed,
+}
+
+/// The deploy is approved as the model goes down, so it runs and the reply after it fails;
+/// the provider is back when the replay's wait is over.
+fn approve_through_an_outage(how: Approve) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = CoreRunner::new(store, clock.clone());
+    let rig = host_on(dir.path(), &clock, runner.clone());
+    let caps = Capabilities {
+        composed_ui: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected_with(&rig, caps);
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
+    assert_eq!(card.body, "Run `deploy`");
+    assert_eq!(runner.tool_runs(), 0);
+
+    runner.model.set_down(true);
+    let answer = match how {
+        Approve::Button => {
+            let mut press = dm("m2", "");
+            press.content_blocks = vec![ContentBlock::ApprovalAnswer {
+                request_id: card.actions[0].id.clone(),
+                digest: card.actions[0].approval_digest.clone().unwrap(),
+                decision: Decision::Granted,
+            }];
+            press
+        }
+        Approve::Typed => dm("m2", "1"),
+    };
+    client.send_inbound(&answer).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runner.tool_runs(), 1);
+    assert_eq!(turn(&rig, "m2"), (TurnStatus::Pending, 1));
+    assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
+
+    runner.model.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        runner.tool_runs(),
+        1,
+        "the approved deploy ran exactly once"
+    );
+    assert_eq!(rec.texts().len(), 3, "{:?}", rec.texts());
+    assert_eq!(
+        rec.texts()[2],
+        "Shipped: deployed v7, run 1",
+        "the real resumed answer"
+    );
+    assert_nothing_dropped(&rec);
+    assert_eq!(
+        runner.resumes(),
+        1,
+        "a spent approval is never resumed again"
+    );
+    assert_eq!(
+        keys(&rec),
+        vec![
+            format!("out:{}:1", turn_key("m1")),
+            format!("notice:{}:1:1", turn_key("m2")),
+            format!("out:{}:1", turn_key("m2")),
+        ]
+    );
+    assert_eq!(turn(&rig, "m2"), (TurnStatus::Completed, 2));
+    // The model was told what had been decided, after the deploy's result in its history.
+    let asked = runner.model.asked.lock().unwrap().clone();
+    assert!(
+        asked
+            .last()
+            .unwrap()
+            .starts_with("[approved earlier: Run `deploy`. It ran, as above,"),
+        "{asked:?}"
+    );
+    let replayed = host_events(&rig, "decision_replayed");
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(attr(&replayed[0], "kind"), "approval");
+    assert_eq!(attr(&replayed[0], "how"), "carry_on");
+    stop(rig, client);
+}
+
+#[test]
+fn an_approved_step_runs_once_and_its_real_answer_arrives_after_an_outage() {
+    approve_through_an_outage(Approve::Button);
+}
+
+#[test]
+fn a_typed_approval_cut_off_by_an_outage_runs_once_and_answers() {
+    approve_through_an_outage(Approve::Typed);
+}
+
+// ---- a model that answers with what it was told --------------------------------------------
+
+/// A model the test takes down and brings back, keeping the text of every turn that reached it.
+#[derive(Default)]
+struct Provider {
+    down: AtomicBool,
+    heard: Mutex<Vec<String>>,
+}
+
+impl Provider {
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    fn heard(&self) -> Vec<String> {
+        self.heard.lock().unwrap().clone()
+    }
+
+    fn runner(self: &Arc<Self>) -> Arc<FnRunner> {
+        let provider = Arc::clone(self);
+        FnRunner::new(move |req, _| {
+            provider.heard.lock().unwrap().push(req.text.clone());
+            if provider.down.load(Ordering::SeqCst) {
+                return TurnReply::Failed {
+                    retryable: true,
+                    outage: true,
+                    detail: "provider unreachable".into(),
+                };
+            }
+            TurnReply::Text(format!("answer: {}", req.text))
+        })
+    }
+}
+
+fn which_name() -> ChoiceCard {
+    ChoiceCard {
+        code: None,
+        title: "Slugger asks: Which name ships?".into(),
+        prompt: String::new(),
+        options: vec![
+            ChoiceOption::new("ouro", "Ouro", "Ship as Ouro."),
+            ChoiceOption::new("serpent", "Serpent", "Ship as Serpent."),
+        ],
+    }
+}
+
+#[test]
+fn a_pick_on_a_card_sent_before_a_restart_reaches_the_model_once_after_an_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(Provider::default());
+    let first = host_on(dir.path(), &clock, provider.runner());
+    let (client, rec) = connected(&first);
+    let sent = first
+        .host
+        .send_choice_card("chat", "c1", &which_name(), "card-1")
+        .unwrap();
+    assert_eq!(sent.choice.code, "Q1");
+    assert!(rec.texts()[0].starts_with("Q1"), "{:?}", rec.texts());
+
+    // The host stops, and a new one starts on the same database.
+    stop(first, client);
+    let second = host_on(dir.path(), &clock, provider.runner());
+    let (client, rec) = connected(&second);
+
+    // The person picks option 2 while the model is down.
+    provider.set_down(true);
+    client.send_inbound(&dm("m1", "2")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(turn(&second, "m1"), (TurnStatus::Pending, 1));
+    assert_eq!(rec.texts(), vec![OUTAGE_NOTICE]);
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(second.host.poll_outage_replays(), 1);
+    assert!(second.host.wait_idle(T));
+
+    let pick = "[picked on your choice card Q1 \"Slugger asks: Which name ships?\": 2 Serpent \
+                (id \"serpent\") \u{2014} Ship as Serpent.]\n2";
+    assert_eq!(
+        provider.heard(),
+        vec![pick, pick],
+        "both attempts carry the pick"
+    );
+    assert_eq!(
+        rec.texts(),
+        vec![OUTAGE_NOTICE.to_string(), format!("answer: {pick}")]
+    );
+    assert_eq!(
+        keys(&rec),
+        vec![
+            format!("notice:{}:1:1", turn_key("m1")),
+            format!("out:{}:1", turn_key("m1")),
+        ]
+    );
+    assert_eq!(turn(&second, "m1"), (TurnStatus::Completed, 2));
+    let restored = host_events(&second, "decisions_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(attr(&restored[0], "choices"), 1);
+    assert_eq!(attr(&restored[0], "approvals"), 0);
+    assert_eq!(host_events(&second, "choice_card_answered").len(), 1);
+    assert!(host_events(&second, "choice_card_answered_again").is_empty());
+    let replayed = host_events(&second, "decision_replayed");
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(attr(&replayed[0], "kind"), "choice");
+
+    // The card stays answered across the next restart: a second press picks nothing.
+    stop(second, client);
+    let third = host_on(dir.path(), &clock, provider.runner());
+    let (client, rec) = connected(&third);
+    client.send_inbound(&dm("m2", "Q1 1")).unwrap();
+    assert!(third.host.wait_idle(T));
+    assert_eq!(
+        provider.heard().last().unwrap(),
+        "[your choice card Q1 was already answered (2 Serpent), so this picked nothing]\nQ1 1"
+    );
+    assert_eq!(rec.texts().len(), 1);
+    stop(third, client);
+}
+
+// ---- approvals across restarts, crashes and denials ----------------------------------------
+
+/// A runner whose turns ask to run `deploy`, and whose resumes say what was decided.
+fn approval_runner() -> Arc<FnRunner> {
+    let mut r = FnRunner::new(|_, _| TurnReply::NeedsApproval(deploy_prompt()));
+    Arc::get_mut(&mut r).unwrap().resume =
+        Box::new(|d: &ApprovalDecision| TurnReply::Text(format!("approved={}", d.approved)));
+    r
+}
+
+fn deploy_prompt() -> ApprovalPrompt {
+    ApprovalPrompt {
+        checkpoint_id: "cp1".into(),
+        digest: "dig1".into(),
+        summary: "Run `deploy`".into(),
+        min_trust: Trust::Friend,
+        expires_at_ms: START_MS + 15 * 60 * 1000,
+    }
+}
+
+#[test]
+fn a_pending_approval_still_answers_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let first = host_on(dir.path(), &clock, approval_runner());
+    let (client, rec) = connected(&first);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert!(rec.texts()[0].contains("Reply 1 to Approve"));
+
+    stop(first, client);
+    let second = host_on(dir.path(), &clock, approval_runner());
+    let (client, rec) = connected(&second);
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(rec.texts(), vec!["approved=true"]);
+    let restored = host_events(&second, "decisions_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(attr(&restored[0], "approvals"), 1);
+
+    // Answered, it stays answered: the next host has nothing to open again.
+    stop(second, client);
+    let third = host_on(dir.path(), &clock, approval_runner());
+    assert!(host_events(&third, "decisions_restored").is_empty());
+    third.host.shutdown();
+}
+
+#[test]
+fn an_expired_approval_is_not_opened_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let first = host_on(dir.path(), &clock, approval_runner());
+    let (client, _rec) = connected(&first);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(first.host.wait_idle(T));
+
+    stop(first, client);
+    clock.advance(15 * 60 * 1000);
+    let second = host_on(dir.path(), &clock, approval_runner());
+    let restored = host_events(&second, "decisions_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(attr(&restored[0], "approvals"), 0);
+    assert_eq!(attr(&restored[0], "settled"), 1);
+    second.host.shutdown();
+
+    // Settled once, it is not read again.
+    let third = host_on(dir.path(), &clock, approval_runner());
+    assert!(host_events(&third, "decisions_restored").is_empty());
+    third.host.shutdown();
+}
+
+#[test]
+fn a_crash_while_resuming_resumes_again_when_the_turn_is_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let mut runner = FnRunner::new(|_, _| TurnReply::NeedsApproval(deploy_prompt()));
+    let counted = resumes.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |d: &ApprovalDecision| {
+        // The first resume dies before it returns, as a crashing daemon does.
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("the daemon died while resuming");
+        }
+        TurnReply::Text(format!("approved={}", d.approved))
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Pending, 1));
+
+    // The sense comes back, and its reconnect recovers the turn.
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    let (client, rec) = connected(&rig);
+    wait_for("the recovered turn", || {
+        turn(&rig, "a2").0 == TurnStatus::Completed
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(resumes.load(Ordering::SeqCst), 2);
+    assert_eq!(rec.texts(), vec!["approved=true"]);
+    let replayed = host_events(&rig, "decision_replayed");
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(attr(&replayed[0], "how"), "resume");
+    stop(rig, client);
+}
+
+#[test]
+fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut runner = FnRunner::new(|req, _| {
+        if req.text.starts_with('[') {
+            return TurnReply::Text(req.text.clone());
+        }
+        TurnReply::NeedsApproval(deploy_prompt())
+    });
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Failed {
+        retryable: true,
+        outage: true,
+        detail: "provider unreachable".into(),
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("a2", "2")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
+
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rec.texts()[2],
+        "[denied earlier: Run `deploy`. It did not run, and you were cut off before you \
+         finished replying: finish now.]"
+    );
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Completed, 2));
+    stop(rig, client);
+}
+
+// ---- what a restart reads ------------------------------------------------------------------
+
+/// Writes card `id` as an earlier host would have kept it.
+fn seed_card(store: &ArcStore, id: u64, card: Value) {
+    store
+        .save_side_effect_payload(&format!("decisions:card:{id}"), &card)
+        .unwrap();
+}
+
+/// The approval card the host sends for [`deploy_prompt`].
+fn approval_ui() -> Value {
+    let action = |id: &str, label: &str, style| UiAction {
+        id: id.into(),
+        label: label.into(),
+        style,
+        approval_digest: Some("dig1".into()),
+    };
+    serde_json::to_value(ComposedUi {
+        title: "Approval needed".into(),
+        body: "Run `deploy`".into(),
+        facts: vec![UiFact {
+            label: "Needs".into(),
+            value: "Friend trust or higher".into(),
+        }],
+        actions: vec![
+            action("approve", "Approve", UiStyle::Primary),
+            action("deny", "Deny", UiStyle::Destructive),
+        ],
+    })
+    .unwrap()
+}
+
+/// A runner that echoes each turn and says what each resume decided.
+fn echo_and_resume() -> Arc<FnRunner> {
+    let mut r = echo_runner();
+    Arc::get_mut(&mut r).unwrap().resume =
+        Box::new(|d: &ApprovalDecision| TurnReply::Text(format!("approved={}", d.approved)));
+    r
+}
+
+fn seeded_approval(conversation: &str, checkpoint: &str, expires_at_ms: u64) -> Value {
+    json!({
+        "kind": "approval",
+        "conversation": conversation,
+        "session_id": conversation,
+        "out_key": "out:chat:chat-dm:old:1",
+        "checkpoint_id": checkpoint,
+        "digest": "dig1",
+        "summary": "Run `deploy`",
+        "min_trust": "friend",
+        "expires_at_ms": expires_at_ms,
+        "ui": approval_ui(),
+    })
+}
+
+#[test]
+fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let live = START_MS + 60_000;
+    let card_ui = serde_json::to_value(
+        choice_card(
+            "Q1",
+            "Slugger asks: Which name ships?",
+            "",
+            &[
+                ChoiceOption::new("ouro", "Ouro", "Ship as Ouro."),
+                ChoiceOption::new("serpent", "Serpent", "Ship as Serpent."),
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    store.incr_counter("decisions:opened", 8).unwrap();
+    // 1: a card no host can read.
+    seed_card(&store, 1, json!({"kind": "letter"}));
+    // 2: an approval that expired while no host ran.
+    seed_card(&store, 2, seeded_approval("chat-dm:c1", "cp-old", START_MS));
+    // 3 and 4: two approvals open in one conversation, where only the newer still counts.
+    seed_card(
+        &store,
+        3,
+        seeded_approval("chat-dm:c1", "cp-replaced", live),
+    );
+    seed_card(&store, 4, seeded_approval("chat-dm:c1", "cp1", live));
+    // 5: a choice card whose card no longer reads back as one.
+    seed_card(
+        &store,
+        5,
+        json!({"kind": "choice", "conversation": "chat-dm:c2", "key": "k5", "ui": approval_ui(), "open_until_ms": live}),
+    );
+    // 6: a number given out to a card never written.
+    // 7: a choice card already settled.
+    seed_card(
+        &store,
+        7,
+        json!({"kind": "choice", "conversation": "chat-dm:c2", "key": "k7", "ui": card_ui, "open_until_ms": live}),
+    );
+    store
+        .save_side_effect_payload("decisions:closed:7", &json!({"reason": "closed"}))
+        .unwrap();
+    // 8: a choice card answered with its first option.
+    seed_card(
+        &store,
+        8,
+        json!({"kind": "choice", "conversation": "chat-dm:c1", "key": "k8", "ui": card_ui, "open_until_ms": live}),
+    );
+    store
+        .save_side_effect_payload("decisions:picked:8", &json!({"number": 1}))
+        .unwrap();
+
+    let rig = host_on(dir.path(), &clock, echo_and_resume());
+    let restored = host_events(&rig, "decisions_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(attr(&restored[0], "approvals"), 1);
+    assert_eq!(attr(&restored[0], "choices"), 1);
+    assert_eq!(attr(&restored[0], "settled"), 4);
+    let reason = |id: u64| {
+        rig.store
+            .side_effect_payload(&format!("decisions:closed:{id}"))
+            .unwrap()
+            .map(|v| v["reason"].clone())
+    };
+    assert_eq!(reason(1), Some(json!("unreadable")));
+    assert_eq!(reason(2), Some(json!("expired")));
+    assert_eq!(reason(3), Some(json!("replaced")));
+    assert_eq!(reason(5), Some(json!("unreadable")));
+    assert_eq!(reason(4), None);
+    // Everything before the first card still open is settled, and not read again.
+    assert_eq!(rig.store.counter("decisions:settled").unwrap(), 3);
+
+    // The answered card stays answered, and the newer approval still answers.
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("a1", "Q1 2")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rec.texts(),
+        vec![
+            "echo: [your choice card Q1 was already answered (1 Ouro), so this picked nothing]\nQ1 2"
+        ]
+    );
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1], "approved=true");
+    assert_eq!(reason(4), Some(json!("answered")));
+    stop(rig, client);
+}
