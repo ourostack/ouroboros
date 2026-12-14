@@ -254,6 +254,10 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
         if (text) process.stderr.write(`${text}\n`)
       })
       onTestFinished(() => diagnostics.dispose())
+      // Runs before this call's own teardown ends the session, so a test ending mid-wait reports the state it ended in.
+      cleanups.push(() => {
+        if (!settled && report === null) report = diagnostics.report("test ended during the mark wait")
+      })
       try {
         openai.send({ type: "response.created", response: { id: responseId } })
         diagnostics.mark("response.created sent")
