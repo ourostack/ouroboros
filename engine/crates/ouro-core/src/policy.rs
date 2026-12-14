@@ -156,10 +156,20 @@ pub struct ApprovalCheckpoint {
     /// after this checkpoint was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_message: Option<Message>,
+    /// Zero-based index in session `history` of this checkpoint's originating assistant
+    /// message (`history.len() - 1` when appended before executing its tool calls, preserved
+    /// across same-assistant successor checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_index: Option<usize>,
     /// Predecessor checkpoint ID when this checkpoint was created while resuming an earlier
     /// approval in the same turn, enabling deterministic dual-checkpoint recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor_id: Option<String>,
+    /// Authoritative disposition of the predecessor checkpoint (`predecessor_id`) captured
+    /// from the raw tool-executor outcome before any `PostToolUse` hook mutated model-visible
+    /// `is_error`, enabling truthful dual-checkpoint crash recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_disposition: Option<ApprovalDisposition>,
 }
 
 impl ApprovalCheckpoint {
@@ -189,7 +199,9 @@ impl ApprovalCheckpoint {
             completed,
             stage: ApprovalStage::Pending,
             assistant_message: None,
+            assistant_message_index: None,
             predecessor_id: None,
+            predecessor_disposition: None,
         }
     }
 

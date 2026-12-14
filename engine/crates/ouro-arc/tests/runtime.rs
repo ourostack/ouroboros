@@ -1447,3 +1447,206 @@ fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserv
         Some(ApprovalDisposition::Executed)
     );
 }
+
+#[test]
+fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() {
+    use rusqlite::Connection;
+
+    // 1. Existing legacy/unidentified row (`approval == None`) MUST remain immutable:
+    //    a later write with an approval identity cannot overwrite payload OR attach identity.
+    let b = bundle();
+    let s = store_in(b.path());
+    s.save_side_effect_payload("legacy-key", &json!({"text": "card A"}))
+        .unwrap();
+    let initial = s
+        .side_effect_payload_with_approval("legacy-key")
+        .unwrap()
+        .expect("legacy payload stored");
+    assert_eq!(initial.payload, json!({"text": "card A"}));
+    assert_eq!(initial.approval, None);
+
+    let attached = s
+        .save_side_effect_payload_with_approval(
+            "legacy-key",
+            &json!({"text": "card B"}),
+            Some(("cp-b", "dig-b")),
+        )
+        .unwrap();
+    assert!(
+        !attached,
+        "must not insert or attach identity onto an already-existing payload row"
+    );
+    let after_attempt = s
+        .side_effect_payload_with_approval("legacy-key")
+        .unwrap()
+        .expect("legacy payload preserved");
+    assert_eq!(after_attempt.payload, json!({"text": "card A"}));
+    assert_eq!(
+        after_attempt.approval, None,
+        "legacy row's NULL approval identity must stay immutable"
+    );
+
+    // 2. Atomic write-once approval row preserves BOTH payload AND (checkpoint_id, digest).
+    let inserted = s
+        .save_side_effect_payload_with_approval(
+            "card-a-key",
+            &json!({"text": "card A"}),
+            Some(("cp-a", "dig-a")),
+        )
+        .unwrap();
+    assert!(inserted);
+    let overwritten = s
+        .save_side_effect_payload_with_approval(
+            "card-a-key",
+            &json!({"text": "card B"}),
+            Some(("cp-b", "dig-b")),
+        )
+        .unwrap();
+    assert!(!overwritten);
+    s.save_side_effect_payload("card-a-key", &json!({"text": "card C"}))
+        .unwrap();
+    let stored_a = s
+        .side_effect_payload_with_approval("card-a-key")
+        .unwrap()
+        .expect("card A stored");
+    assert_eq!(stored_a.payload, json!({"text": "card A"}));
+    assert_eq!(
+        stored_a.approval,
+        Some(SideEffectApprovalIdentity {
+            checkpoint_id: "cp-a".into(),
+            digest: "dig-a".into(),
+        })
+    );
+
+    // 3. Upgrading a pre-v4 database preserves legacy `side_effect_payloads` rows with
+    //    `approval == None` and still refuses attaching a replacement approval identity.
+    let v3_bundle = bundle();
+    let db_path = bundle_db_path(v3_bundle.path());
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE side_effect_payloads (
+                 idempotency_key TEXT PRIMARY KEY,
+                 payload TEXT NOT NULL CHECK (json_valid(payload))
+             );
+             INSERT INTO side_effect_payloads (idempotency_key, payload)
+             VALUES ('out:legacy:1', '{\"text\":\"legacy text-only card A\"}');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+    let upgraded = ArcStore::open(&db_path).unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), SCHEMA_VERSION);
+    let legacy = upgraded
+        .side_effect_payload_with_approval("out:legacy:1")
+        .unwrap()
+        .expect("v3 row survives upgrade");
+    assert_eq!(legacy.payload, json!({"text": "legacy text-only card A"}));
+    assert_eq!(legacy.approval, None);
+    assert!(
+        !upgraded
+            .save_side_effect_payload_with_approval(
+                "out:legacy:1",
+                &json!({"text": "replacement card B"}),
+                Some(("cp-b", "dig-b")),
+            )
+            .unwrap()
+    );
+    let still_legacy = upgraded
+        .side_effect_payload_with_approval("out:legacy:1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_legacy.payload,
+        json!({"text": "legacy text-only card A"})
+    );
+    assert_eq!(still_legacy.approval, None);
+}
+
+#[test]
+fn concurrent_sqlite_snapshot_read_never_observes_torn_checkpoint_and_disposition() {
+    use ouro_core::policy::ApprovalDisposition;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let b = bundle();
+    let store_writer = store_in(b.path());
+    let store_reader = store_in(b.path());
+
+    // Unknown IDs cleanly return (None, None).
+    assert_eq!(
+        store_reader
+            .get_approval_checkpoint_and_disposition("appr-never-existed")
+            .unwrap(),
+        (None, None)
+    );
+
+    for round in 0..60u64 {
+        let expected_disp = if round.is_multiple_of(2) {
+            ApprovalDisposition::Failed
+        } else {
+            ApprovalDisposition::InterruptedUnknown
+        };
+        let mut cp = checkpoint(round * 10);
+        cp.id = format!("appr-snap-round-{round}");
+        store_writer.put(&cp).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_done = Arc::new(AtomicBool::new(false));
+
+        let sw = store_writer.clone();
+        let bw = Arc::clone(&barrier);
+        let wd = Arc::clone(&writer_done);
+        let wid = cp.id.clone();
+        let writer = std::thread::spawn(move || {
+            bw.wait();
+            sw.retire_approval_with_disposition(&wid, expected_disp)
+                .unwrap();
+            wd.store(true, Ordering::SeqCst);
+        });
+
+        let sr = store_reader.clone();
+        let br = Arc::clone(&barrier);
+        let rd = Arc::clone(&writer_done);
+        let rid = cp.id.clone();
+        let reader = std::thread::spawn(move || {
+            br.wait();
+            let mut saw_retired = false;
+            loop {
+                let (cp_opt, disp_opt) = sr.get_approval_checkpoint_and_disposition(&rid).unwrap();
+                match (cp_opt, disp_opt) {
+                    (Some(observed_cp), None) => {
+                        assert_eq!(observed_cp.id, rid);
+                    }
+                    (None, Some(observed_disp)) => {
+                        assert_eq!(observed_disp, expected_disp);
+                        saw_retired = true;
+                        break;
+                    }
+                    (None, None) => {
+                        panic!(
+                            "round {round}: single-transaction snapshot read observed torn (None, None) during atomic retirement"
+                        );
+                    }
+                    (Some(_), Some(_)) => {
+                        panic!(
+                            "round {round}: single-transaction snapshot read observed both checkpoint and disposition simultaneously"
+                        );
+                    }
+                }
+                if rd.load(Ordering::SeqCst) {
+                    let final_snap = sr.get_approval_checkpoint_and_disposition(&rid).unwrap();
+                    assert_eq!(final_snap, (None, Some(expected_disp)));
+                    saw_retired = true;
+                    break;
+                }
+            }
+            assert!(saw_retired);
+        });
+
+        writer.join().unwrap();
+        reader.join().unwrap();
+    }
+}

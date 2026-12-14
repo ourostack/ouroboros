@@ -525,6 +525,16 @@ impl ArcStore {
         Ok(out)
     }
 
+    /// Runs a read-only `f` in one `DEFERRED` transaction so all queries inside `f` observe
+    /// the exact same SQLite WAL snapshot without taking a write lock.
+    pub(crate) fn read_transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let out = f(&Tx { conn: &tx })?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn put_record(&self, kind: &str, id: &str, body: &Value) -> Result<u64> {
         self.transaction(|tx| tx.put_record(kind, id, body))
     }

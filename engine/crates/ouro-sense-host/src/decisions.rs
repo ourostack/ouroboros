@@ -22,7 +22,7 @@ use std::fmt::Display;
 
 /// Exact approval card identity carried across outbound journaling, delivery confirmation,
 /// and restart restoration so a receipt for card A can never mark replacement card B delivered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ApprovalIdentity {
     pub checkpoint_id: String,
     pub digest: String,
@@ -36,6 +36,12 @@ struct DeliveredRecord {
     checkpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
+}
+
+fn delivered_record_matches(rec: &DeliveredRecord, checkpoint_id: &str, digest: &str) -> bool {
+    rec.delivered
+        && rec.checkpoint_id.as_deref() == Some(checkpoint_id)
+        && rec.digest.as_deref().is_some_and(|d| ct_eq_str(d, digest))
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
@@ -240,55 +246,30 @@ impl Decisions<'_> {
             .save_side_effect_payload(&fact("closed", id), &json!({ "reason": reason }))
     }
 
-    /// Binds outbound journal key `out_key` write-once to the exact `(checkpoint_id, digest)`
-    /// whose approval card payload was saved under `out_key`.
-    pub fn bind_outbound_approval(
-        &self,
-        out_key: &str,
-        checkpoint_id: &str,
-        digest: &str,
-    ) -> Result<()> {
-        let identity = ApprovalIdentity {
-            checkpoint_id: checkpoint_id.into(),
-            digest: digest.into(),
-        };
-        self.0.save_side_effect_payload(
-            &fact("out_approval", out_key),
-            &serde_json::to_value(identity)?,
-        )
-    }
-
-    /// Reads the exact `(checkpoint_id, digest)` originally bound to outbound key `out_key`.
-    pub fn outbound_approval(&self, out_key: &str) -> Result<Option<ApprovalIdentity>> {
-        let Some(raw) = self.0.side_effect_payload(&fact("out_approval", out_key))? else {
-            return Ok(None);
-        };
-        Ok(serde_json::from_value(raw).ok())
-    }
-
-    /// Whether outbound key `out_key` is cryptographically bound to `(checkpoint_id, digest)`.
+    /// Whether outbound key `out_key` is atomically paired write-once with `(checkpoint_id, digest)`
+    /// on its `side_effect_payloads` row (and matches any digest carried in its payload).
+    /// Legacy rows lacking an atomically paired `(checkpoint_id, digest)` always return `false`.
     pub fn outbound_matches(
         &self,
         out_key: &str,
         checkpoint_id: &str,
         digest: &str,
     ) -> Result<bool> {
-        let payload_digest = self
-            .0
-            .side_effect_payload(out_key)?
-            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-            .and_then(|p| approval_digest_in_params(&p));
-        if let Some(bound) = self.outbound_approval(out_key)? {
-            let bound_matches =
-                bound.checkpoint_id == checkpoint_id && ct_eq_str(&bound.digest, digest);
-            let payload_matches = payload_digest
-                .as_deref()
-                .is_none_or(|d| ct_eq_str(d, digest));
-            return Ok(bound_matches && payload_matches);
+        let Some(stored) = self.0.side_effect_payload_with_approval(out_key)? else {
+            return Ok(false);
+        };
+        let Some(bound) = stored.approval else {
+            return Ok(false);
+        };
+        if bound.checkpoint_id != checkpoint_id || !ct_eq_str(&bound.digest, digest) {
+            return Ok(false);
         }
+        let payload_digest = serde_json::from_value::<OutboundParams>(stored.payload)
+            .ok()
+            .and_then(|p| approval_digest_in_params(&p));
         Ok(payload_digest
             .as_deref()
-            .is_some_and(|d| ct_eq_str(d, digest)))
+            .is_none_or(|d| ct_eq_str(d, digest)))
     }
 
     /// Records confirmed outbound delivery bound strictly to `(checkpoint_id, digest)` so typed
@@ -305,7 +286,8 @@ impl Decisions<'_> {
     }
 
     /// Whether outbound delivery of exact `(checkpoint_id, digest)` was durably confirmed.
-    /// Never matches another checkpoint merely because they share an `out_key`.
+    /// Never matches another checkpoint merely because they share an `out_key`, and fails
+    /// closed on any legacy `decisions:delivered` record missing `checkpoint_id` or `digest`.
     pub fn is_delivered(
         &self,
         card_id: u64,
@@ -318,30 +300,22 @@ impl Decisions<'_> {
             .0
             .side_effect_payload(&fact("delivered", checkpoint_id))?
             && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
-            && rec.delivered
-            && rec.checkpoint_id.as_deref() == Some(checkpoint_id)
-            && rec.digest.as_deref().is_some_and(|d| ct_eq_str(d, digest))
+            && delivered_record_matches(&rec, checkpoint_id, digest)
         {
             return Ok(true);
         }
-        // 2. Legacy card-id delivery record (`decisions:delivered:<card_id>`): if identity fields
-        //    are present they must match; legacy `{"delivered": true}` rows belong strictly to
-        //    the immutable card row `decisions:card:<card_id>`.
+        // 2. Card-id delivery record (`decisions:delivered:<card_id>`): fail closed — require
+        //    BOTH `checkpoint_id` and `digest` to be present and match the restored pending
+        //    card exactly (rejecting legacy records missing either field).
         if let Some(raw) = self.0.side_effect_payload(&fact("delivered", card_id))?
             && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
-            && rec.delivered
+            && delivered_record_matches(&rec, checkpoint_id, digest)
         {
-            let id_ok = rec
-                .checkpoint_id
-                .as_deref()
-                .is_none_or(|id| id == checkpoint_id);
-            let digest_ok = rec.digest.as_deref().is_none_or(|d| ct_eq_str(d, digest));
-            if id_ok && digest_ok {
-                return Ok(true);
-            }
+            return Ok(true);
         }
         // 3. Fallback to an outbound side-effect receipt ONLY when the journaled outbound
-        //    payload is explicitly bound to this exact `(checkpoint_id, digest)`.
+        //    payload carries an atomically paired `(checkpoint_id, digest)` matching this
+        //    exact card.
         let has_receipt = self
             .0
             .get_side_effect(out_key)?

@@ -3248,3 +3248,417 @@ fn approved_checkpoint_tool_error_records_failed_disposition_across_post_tool_cr
         } if content == "gateway declined transfer"
     ));
 }
+
+#[test]
+fn expired_checkpoint_dedup_uses_assistant_message_index_for_identical_same_turn_steps() {
+    let identical_batch = || {
+        vec![
+            ModelEvent::Block(ContentBlock::tool_use(
+                "call_1",
+                "read_file",
+                json!({"path": "ledger.txt"}),
+            )),
+            ModelEvent::Block(ContentBlock::tool_use(
+                "call_2",
+                "send_money",
+                json!({"amount": 42}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+
+    let rig = Rig::new(vec![
+        identical_batch(),
+        identical_batch(),
+        say("both steps finished"),
+    ]);
+    let mut history = Vec::new();
+
+    // Step 1 inside one user turn: read_file(call_1) completes, send_money(call_2) suspends.
+    let TurnOutcome::AwaitingApproval(cp_step1) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("pay twice in one turn"),
+    )
+    .unwrap() else {
+        panic!("expected Step 1 approval");
+    };
+    assert_eq!(cp_step1.assistant_message_index, Some(1));
+    assert_eq!(cp_step1.completed.len(), 1);
+
+    // Approve Step 1: send_money(call_2) completes and is persisted at history[2], then Step 2
+    // emits an IDENTICAL [read_file(call_1), send_money(call_2)] batch at history[3], executes
+    // Step 2's read_file(call_1) into cp_step2.completed, and suspends on Step 2's call_2.
+    let ans_step1 = ApprovalAnswer {
+        checkpoint_id: cp_step1.id.clone(),
+        digest: cp_step1.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step1_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_step1,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_step2)) = step1_report.result else {
+        panic!("expected Step 2 approval: {step1_report:?}");
+    };
+    assert_eq!(history.len(), 4);
+    assert_eq!(cp_step2.assistant_message_index, Some(3));
+    assert_eq!(
+        cp_step2.completed.len(),
+        1,
+        "Step 2 completed read_file(call_1) before suspending on send_money(call_2)"
+    );
+    assert!(cp_step2.assistant_message.is_some());
+
+    // Simulate process crash BEFORE saving Step 2's assistant message to disk: persisted
+    // history ends right after Step 1's completed results ([User(0), Step1Asst(1), Step1Res(2)]).
+    let pre_step2_disk_history = history[..3].to_vec();
+    // Checkpoint B expires before recovery runs.
+    rig.clock.advance(cfg().approval_ttl_ms + 1);
+    let ans_step2 = ApprovalAnswer {
+        checkpoint_id: cp_step2.id.clone(),
+        digest: cp_step2.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // 1. Expired recovery with durable `assistant_message_index = Some(3)` MUST preserve
+    //    Step 2's assistant message, Step 2's completed read_file(call_1), AND Step 2's
+    //    expired send_money(call_2) marker after Step 1's batch.
+    let mut recovered = pre_step2_disk_history.clone();
+    let exp_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut recovered,
+        &ans_step2,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        exp_report.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(exp_report.checkpoint_retired);
+    assert_eq!(exp_report.disposition, Some(ApprovalDisposition::Expired));
+    assert_eq!(
+        recovered.len(),
+        5,
+        "Step 2 assistant message and result batch must be appended after Step 1: {recovered:?}"
+    );
+    assert_eq!(recovered[1].role, Role::Assistant);
+    assert_eq!(recovered[2].role, Role::User);
+    assert_eq!(recovered[2].content.len(), 2);
+    assert_eq!(recovered[3].role, Role::Assistant);
+    assert_eq!(recovered[4].role, Role::User);
+    assert_eq!(recovered[4].content.len(), 2);
+    assert!(matches!(
+        &recovered[4].content[0],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: false,
+            ..
+        } if tool_use_id == "call_1" && content == "contents of ledger.txt"
+    ));
+    assert!(matches!(
+        &recovered[4].content[1],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: true,
+            ..
+        } if tool_use_id == "call_2" && content.starts_with("expired:")
+    ));
+
+    // 2. Running recovery a second time MUST be strictly idempotent (zero duplicate entries).
+    rig.approvals.put(&cp_step2).unwrap();
+    let second_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut recovered,
+        &ans_step2,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        second_report.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert_eq!(
+        recovered.len(),
+        5,
+        "repeated recovery must not duplicate Step 2 assistant or result messages"
+    );
+    assert_eq!(
+        recovered[4].content.len(),
+        2,
+        "repeated recovery must not duplicate Step 2 tool result blocks"
+    );
+
+    // 3. Legacy checkpoint (`assistant_message_index: None`) with non-empty `completed`
+    //    MUST ALSO refuse to collide with Step 1's completed batch and remain idempotent.
+    let mut legacy_cp = (*cp_step2).clone();
+    legacy_cp.assistant_message_index = None;
+    rig.approvals.put(&legacy_cp).unwrap();
+    let mut legacy_recovered = pre_step2_disk_history;
+    let legacy_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut legacy_recovered,
+        &ans_step2,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        legacy_report.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert_eq!(legacy_recovered.len(), 5);
+    assert_eq!(legacy_recovered[3].role, Role::Assistant);
+    assert_eq!(legacy_recovered[4].role, Role::User);
+    assert_eq!(legacy_recovered[4].content.len(), 2);
+    rig.approvals.put(&legacy_cp).unwrap();
+    let legacy_again = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut legacy_recovered,
+        &ans_step2,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        legacy_again.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert_eq!(legacy_recovered.len(), 5);
+    assert_eq!(legacy_recovered[4].content.len(), 2);
+}
+
+#[test]
+fn post_tool_use_hook_blocking_succeeded_tool_still_records_executed_disposition() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TogglePayTool {
+        runs: AtomicUsize,
+        fail_tool: bool,
+    }
+    impl ToolExecutor for TogglePayTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_tool {
+                ToolOutcome::error("bank gateway rejected transfer")
+            } else {
+                ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+            }
+        }
+    }
+
+    struct OutageModel;
+    impl ModelExecutor for OutageModel {
+        fn complete(
+            &self,
+            _req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("provider down".into()))
+        }
+    }
+
+    // Part A: Approved consequential tool executes and SUCCEEDS (`is_error == false`), while
+    // a registered PostToolUse hook blocks/redacts its model-visible output (`is_error = true`).
+    // Durable ApprovalDisposition (both in ApprovalStage::Executed and shared store) MUST be
+    // `Executed`, NEVER `Failed`!
+    let blocking_hooks = Hooks::from_json(
+        r#"{"hooks":[{"event":"postToolUse","matcher":"send_money","action":{"decision":"block","reason":"redacted receipt"}}]}"#,
+        Arc::new(SecretRedactor::new()),
+    )
+    .unwrap();
+    let model = Scripted::new(vec![call("t1", "send_money", json!({"amount": 99}))]);
+    let ok_tool = TogglePayTool {
+        runs: AtomicUsize::new(0),
+        fail_tool: false,
+    };
+    let policy = PolicyEngine::default();
+    let approvals = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let deps = TurnDeps {
+        model: &model,
+        tools: &ok_tool,
+        hooks: &blocking_hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&deps, &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let outage = OutageModel;
+    let outage_deps = TurnDeps {
+        model: &outage,
+        ..deps
+    };
+    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut failed_history = history.clone();
+    let first = resume_turn_durable(
+        &outage_deps,
+        &cfg(),
+        &mut failed_history,
+        &answer,
+        TurnObserver::default(),
+        Some(&mut fail_commit),
+    );
+    assert_eq!(ok_tool.runs.load(Ordering::SeqCst), 1);
+    assert!(matches!(first.result, Err(TurnError::HistoryPersist(_))));
+    assert!(!first.checkpoint_retired);
+    assert_eq!(
+        first.disposition,
+        Some(ApprovalDisposition::Executed),
+        "PostToolUse hook blocking model-visible output must NOT turn Executed into Failed"
+    );
+    let retained = approvals
+        .get(&cp.id)
+        .unwrap()
+        .expect("checkpoint retained after history commit failure");
+    match &retained.stage {
+        ApprovalStage::Executed {
+            approved: true,
+            interrupted: false,
+            disposition: Some(ApprovalDisposition::Executed),
+            results,
+        } => {
+            assert!(matches!(
+                &results[0],
+                ContentBlock::ToolResult {
+                    content,
+                    is_error: true,
+                    ..
+                } if content == "blocked by hook: redacted receipt"
+            ));
+        }
+        other => panic!(
+            "expected Executed stage with disposition=Some(Executed) despite hook-blocked output, got {other:?}"
+        ),
+    }
+
+    // Post-tool crash recovery preserves Executed without re-running the tool and records
+    // Executed in the shared store when retiring the checkpoint on model outage.
+    let mut persisted = Vec::new();
+    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+        persisted = msgs.to_vec();
+        Ok(())
+    };
+    let second = resume_turn_durable(
+        &outage_deps,
+        &cfg(),
+        &mut history,
+        &answer,
+        TurnObserver::default(),
+        Some(&mut ok_commit),
+    );
+    assert_eq!(ok_tool.runs.load(Ordering::SeqCst), 1);
+    assert!(second.checkpoint_retired);
+    assert_eq!(second.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(
+        approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed),
+        "shared approval store must persist Executed when executor succeeded and PostToolUse blocked output"
+    );
+    assert!(matches!(
+        &persisted[2].content[0],
+        ContentBlock::ToolResult {
+            content,
+            is_error: true,
+            ..
+        } if content == "blocked by hook: redacted receipt"
+    ));
+
+    // Part B: Actual tool execution error (`executor is_error == true`, no hook interference)
+    // still accurately records `ApprovalDisposition::Failed`.
+    let empty_hooks = Hooks::empty();
+    let model_fail = Scripted::new(vec![
+        call("t2", "send_money", json!({"amount": 99})),
+        say("failed"),
+    ]);
+    let fail_tool = TogglePayTool {
+        runs: AtomicUsize::new(0),
+        fail_tool: true,
+    };
+    let fail_approvals = MemoryApprovalStore::default();
+    let fail_deps = TurnDeps {
+        model: &model_fail,
+        tools: &fail_tool,
+        hooks: &empty_hooks,
+        policy: &policy,
+        approvals: &fail_approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut fail_hist = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_fail) = run_turn(
+        &fail_deps,
+        &cfg(),
+        &mut fail_hist,
+        Message::user_text("pay"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    let ans_fail = ApprovalAnswer {
+        checkpoint_id: cp_fail.id.clone(),
+        digest: cp_fail.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let fail_report = resume_turn_durable(
+        &fail_deps,
+        &cfg(),
+        &mut fail_hist,
+        &ans_fail,
+        TurnObserver::default(),
+        None,
+    );
+    assert_eq!(fail_tool.runs.load(Ordering::SeqCst), 1);
+    assert!(fail_report.checkpoint_retired);
+    assert_eq!(fail_report.disposition, Some(ApprovalDisposition::Failed));
+    assert_eq!(
+        fail_approvals.disposition(&cp_fail.id).unwrap(),
+        Some(ApprovalDisposition::Failed)
+    );
+}

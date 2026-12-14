@@ -32,7 +32,9 @@ mod schema;
 mod store;
 mod util;
 
-pub use backoff::{BackoffDecision, BackoffPolicy};
+pub use backoff::{
+    BackoffDecision, BackoffPolicy, SideEffectApprovalIdentity, StoredSideEffectPayload,
+};
 pub use backup::{
     BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt,
 };

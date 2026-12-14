@@ -29,7 +29,9 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
-use crate::runner::{ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner};
+use crate::runner::{
+    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner, is_unknown_approval_reply,
+};
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
@@ -37,7 +39,7 @@ use ouro_arc::{
     TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
-use ouro_core::policy::{ApprovalStage, ApprovalStore};
+use ouro_core::policy::ApprovalStage;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
@@ -1700,7 +1702,7 @@ impl Host {
             &ctx.job.key,
             &Resuming {
                 checkpoint_in_store,
-                prior_approvals,
+                prior_approvals: prior_approvals.clone(),
             },
         ) {
             self.decision_store_failed("resuming", &e);
@@ -1724,19 +1726,31 @@ impl Host {
             &cancel,
         );
         self.close_mailbox(ck);
-        // Never mark the approval spent if its checkpoint is still retained in ArcStore
-        // (e.g., because history persistence or CAS failed before retiring the checkpoint).
-        let still_in_store = checkpoint_in_store
-            && ApprovalStore::get(&self.inner.store, &approved.checkpoint_id)
-                .ok()
-                .flatten()
-                .is_some();
-        let shared_disp = self
+        // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
+        // transaction so a concurrent retirement cannot be torn across two reads.
+        let (cp_after, shared_disp) = match self
             .inner
             .store
-            .approval_disposition(&approved.checkpoint_id)
-            .ok()
-            .flatten();
+            .get_approval_checkpoint_and_disposition(&approved.checkpoint_id)
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.emit(
+                    "decision_store_failed",
+                    Level::Error,
+                    &[
+                        ("step", json!("post_resume_checkpoint_disposition")),
+                        ("error", json!(e.to_string())),
+                    ],
+                );
+                (None, None)
+            }
+        };
+        // Never mark the approval spent if its checkpoint is still retained in ArcStore
+        // (e.g., because history persistence or CAS failed before retiring the checkpoint).
+        let still_in_store = cp_after.is_some();
+        let unknown_checkpoint =
+            resumed.checkpoint_unknown || is_unknown_approval_reply(&resumed.reply);
         if (resumed.checkpoint_retired || shared_disp.is_some()) && !still_in_store {
             // Shared ArcStore disposition is strictly authoritative over local runner reports.
             let effective_disp = shared_disp.or(resumed.disposition).or_else(|| {
@@ -1747,6 +1761,40 @@ impl Host {
             if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
                 self.decision_store_failed("resumed", &e);
             }
+        }
+        // Concurrent retirement reconciliation: if `resume` returned `Unknown` because an
+        // independent process atomically retired the checkpoint after our pre-check and before
+        // `resume` ran, reconcile against the authoritative shared disposition in `ArcStore`
+        // instead of failing the turn with a non-retryable `Unknown` error.
+        if !cancel.is_cancelled()
+            && unknown_checkpoint
+            && !still_in_store
+            && let Some(shared) = shared_disp
+        {
+            let resolved = ResumedDisposition::from(shared);
+            if let Some(prompt) =
+                self.successor_approval_prompt(approved, Some(prior_approvals.as_slice()))
+            {
+                self.emit(
+                    "decision_replayed",
+                    Level::Info,
+                    &[
+                        ("kind", json!("approval")),
+                        ("how", json!("reconciled_next_approval")),
+                    ],
+                );
+                return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+            }
+            self.emit(
+                "decision_replayed",
+                Level::Info,
+                &[
+                    ("kind", json!("approval")),
+                    ("how", json!("reconciled_unknown")),
+                ],
+            );
+            let note = carry_on_note(approved, Some(resolved));
+            return self.run_model(ctx, ck, &approved.session_id, note, Vec::new());
         }
         self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
     }
@@ -1794,40 +1842,28 @@ impl Host {
                 return false;
             }
         };
-        let shared_disposition = match self
+        // Single-transaction WAL snapshot read of BOTH the checkpoint and its shared
+        // disposition so an atomic retirement by another process can never be observed as
+        // `(checkpoint=None, disposition=None)`.
+        let (checkpoint_opt, shared_disposition) = match self
             .inner
             .store
-            .approval_disposition(&approved.checkpoint_id)
+            .get_approval_checkpoint_and_disposition(&approved.checkpoint_id)
         {
-            Ok(d) => d.map(ResumedDisposition::from),
+            Ok((cp, d)) => (cp, d.map(ResumedDisposition::from)),
             Err(e) => {
                 self.emit(
                     "decision_store_failed",
                     Level::Error,
                     &[
-                        ("step", json!("replay_disposition")),
+                        ("step", json!("replay_checkpoint_disposition")),
                         ("error", json!(e.to_string())),
                     ],
                 );
                 return false;
             }
         };
-        let checkpoint_still_in_store =
-            match ApprovalStore::get(&self.inner.store, &approved.checkpoint_id) {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(e) => {
-                    self.emit(
-                        "decision_store_failed",
-                        Level::Error,
-                        &[
-                            ("step", json!("replay_checkpoint")),
-                            ("error", json!(e.to_string())),
-                        ],
-                    );
-                    return false;
-                }
-            };
+        let checkpoint_still_in_store = checkpoint_opt.is_some();
         let spent_by_shared = shared_disposition.is_some() && !checkpoint_still_in_store;
         let spent_in_flight = !resumed
             && !spent_by_shared
@@ -2569,14 +2605,25 @@ impl Host {
             .binding(&ctx.link.sense_id)
             .is_some_and(|b| b.idempotent_outbound);
         let store = &self.inner.store;
-        if store.save_side_effect_payload(key, &payload).is_err() {
-            return false;
-        }
+        // Atomically persist `(payload, approval_checkpoint_id, approval_digest)` write-once
+        // in one SQLite row. If `key` already exists (including a legacy row with NULL
+        // approval identity), both its payload and identity remain immutable.
+        let inserted = match store.save_side_effect_payload_with_approval(
+            key,
+            &payload,
+            approval
+                .as_ref()
+                .map(|ident| (ident.checkpoint_id.as_str(), ident.digest.as_str())),
+        ) {
+            Ok(inserted) => inserted,
+            Err(_) => return false,
+        };
         if let Some(ref ident) = approval
-            && self
+            && !inserted
+            && !self
                 .decisions()
-                .bind_outbound_approval(key, &ident.checkpoint_id, &ident.digest)
-                .is_err()
+                .outbound_matches(key, &ident.checkpoint_id, &ident.digest)
+                .unwrap_or(false)
         {
             return false;
         }
@@ -2628,28 +2675,36 @@ impl Host {
         }
     }
 
-    /// Resolves the exact `(checkpoint_id, digest)` carried by a journaled outbound approval card
-    /// payload before retrying it, verifying any digest carried in `params.composed_ui`.
+    /// Resolves the exact `(checkpoint_id, digest)` atomically paired write-once with a
+    /// journaled outbound approval card payload before retrying it, verifying any digest
+    /// carried in `params.composed_ui`. Legacy rows lacking an atomically paired identity
+    /// return `None` and NEVER mark any pending approval card delivered.
     fn outbound_approval_identity(
         &self,
         key: &str,
         params: &OutboundParams,
     ) -> Option<ApprovalIdentity> {
+        let stored = self
+            .inner
+            .store
+            .side_effect_payload_with_approval(key)
+            .ok()
+            .flatten()?;
+        let bound = stored.approval?;
         let payload_digest = approval_digest_in_params(params);
-        if let Some(bound) = self.decisions().outbound_approval(key).ok().flatten() {
-            let matches_payload = payload_digest
-                .as_deref()
-                .is_none_or(|d| ct_eq_bytes(d.as_bytes(), bound.digest.as_bytes()));
-            return matches_payload.then_some(bound);
-        }
-        let digest = payload_digest?;
-        lock(&self.inner.approvals)
-            .values()
-            .find(|pending| ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes()))
-            .map(|pending| ApprovalIdentity {
-                checkpoint_id: pending.prompt.checkpoint_id.clone(),
-                digest: pending.prompt.digest.clone(),
-            })
+        let stored_digest = serde_json::from_value::<OutboundParams>(stored.payload)
+            .ok()
+            .and_then(|p| approval_digest_in_params(&p));
+        let matches_params = payload_digest
+            .as_deref()
+            .is_none_or(|d| ct_eq_bytes(d.as_bytes(), bound.digest.as_bytes()));
+        let matches_stored = stored_digest
+            .as_deref()
+            .is_none_or(|d| ct_eq_bytes(d.as_bytes(), bound.digest.as_bytes()));
+        (matches_params && matches_stored).then_some(ApprovalIdentity {
+            checkpoint_id: bound.checkpoint_id,
+            digest: bound.digest,
+        })
     }
 
     fn send_journaled(
@@ -2661,9 +2716,14 @@ impl Host {
     ) -> bool {
         let host = self.clone();
         let out_key = key.to_string();
+        let payload_digest = approval_digest_in_params(params);
         match link.request_with_on_ok(method::OUTBOUND, params, SEND_TIMEOUT, move |v| {
             let _ = host.inner.store.record_receipt(&out_key, v, host.now());
-            if let Some(identity) = approval {
+            if let Some(identity) = approval
+                && payload_digest
+                    .as_deref()
+                    .is_none_or(|d| ct_eq_bytes(d.as_bytes(), identity.digest.as_bytes()))
+            {
                 host.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
             }
         }) {
@@ -3000,11 +3060,20 @@ impl Host {
     }
 
     /// Queues a turn recovery handed back to run again, and returns whether it did. A turn
-    /// whose answer already landed (perhaps through a same-key retry) is completed instead:
-    /// running it again would send a second answer. A turn whose approval card outbound
-    /// delivery is still unresolved in the side-effect journal is NEVER replayed to mint a
-    /// replacement checkpoint under the same outbound key.
+    /// with ANY unresolved outbound answer delivery in the side-effect journal (whether it
+    /// carries an explicit approval identity or is a legacy unidentified outbound entry that
+    /// could be a text-only approval card) is NEVER replayed to mint a replacement checkpoint
+    /// under an occupied outbound key. A turn whose answer already landed (perhaps through a
+    /// same-key retry) is completed instead.
     fn replay(&self, job: Job) -> bool {
+        if self.has_unresolved_approval_outbound(&job.key) {
+            self.emit(
+                "turn_replay_deferred_approval_outbound",
+                Level::Info,
+                &[("key", json!(job.key))],
+            );
+            return false;
+        }
         if self.answered(&job.key) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
@@ -3014,49 +3083,30 @@ impl Host {
             );
             return false;
         }
-        if self.has_unresolved_approval_outbound(&job.key) {
-            self.emit(
-                "turn_replay_deferred_approval_outbound",
-                Level::Info,
-                &[("key", json!(job.key))],
-            );
-            return false;
-        }
         self.enqueue(job);
         true
     }
 
-    /// Whether any answer key `out:<turn>:<n>` for `turn_key` holds an unsettled approval card
-    /// outbound delivery (without a receipt and not cleared).
+    /// Whether any answer key `out:<turn>:<n>` for `turn_key` holds an unsettled outbound
+    /// delivery (without a receipt and not cleared). Fails closed on store read errors and
+    /// defers replay for BOTH identified approval cards AND any legacy/unidentified pending
+    /// outbound entry so replay can never regenerate a replacement approval card over an
+    /// unresolved outbound attempt.
     fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
         let store = &self.inner.store;
-        (1u32..)
-            .map_while(|n| {
-                let key = answer_key(turn_key, n);
-                let rec = store.get_side_effect(&key).ok().flatten()?;
-                Some((key, rec))
-            })
-            .any(|(key, rec)| {
-                if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
-                    return false;
+        for n in 1u32.. {
+            let key = answer_key(turn_key, n);
+            match store.get_side_effect(&key) {
+                Ok(Some(rec)) => {
+                    if rec.receipt.is_none() && rec.status != SideEffectStatus::Cleared {
+                        return true;
+                    }
                 }
-                if self
-                    .decisions()
-                    .outbound_approval(&key)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return true;
-                }
-                store
-                    .side_effect_payload(&key)
-                    .ok()
-                    .flatten()
-                    .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-                    .and_then(|p| approval_digest_in_params(&p))
-                    .is_some()
-            })
+                Ok(None) => break,
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// Replays the turns whose outage wait is over, through the senses that brought them, and

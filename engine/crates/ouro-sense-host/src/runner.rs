@@ -8,7 +8,7 @@ use ouro_core::exec::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::Message;
-use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
 use ouro_core::turn::{
@@ -77,6 +77,21 @@ pub struct ResumeReply {
     /// history-persistence failure or CAS conflict), the host retains recovery state instead
     /// of marking the approval spent.
     pub checkpoint_retired: bool,
+    /// True when `resume` failed specifically with `ApprovalError::Unknown` (the checkpoint
+    /// was already retired, for instance by a concurrent independent process).
+    pub checkpoint_unknown: bool,
+}
+
+/// Whether `reply` represents a non-retryable `ApprovalError::Unknown` failure from `resume`.
+pub fn is_unknown_approval_reply(reply: &TurnReply) -> bool {
+    matches!(
+        reply,
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail,
+        } if detail.contains("unknown or already-used approval")
+    )
 }
 
 /// Runs a turn for the host. The host steers and cancels a running turn through the
@@ -103,10 +118,13 @@ pub trait TurnRunner: Send + Sync {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> ResumeReply {
+        let reply = self.resume(session_id, decision, cancel);
+        let checkpoint_unknown = is_unknown_approval_reply(&reply);
         ResumeReply {
-            reply: self.resume(session_id, decision, cancel),
+            reply,
             disposition: None,
-            checkpoint_retired: true,
+            checkpoint_retired: !checkpoint_unknown,
+            checkpoint_unknown,
         }
     }
 }
@@ -301,10 +319,15 @@ impl TurnRunner for CoreTurnRunner {
             history.truncate(before);
         }
         self.keep(session_id, history);
+        let checkpoint_unknown = matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::Unknown(_)))
+        );
         ResumeReply {
             reply: Self::map_result(report.result),
             disposition: report.disposition,
             checkpoint_retired: report.checkpoint_retired,
+            checkpoint_unknown,
         }
     }
 }

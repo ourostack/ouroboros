@@ -130,17 +130,54 @@ impl ArcStore {
     }
 }
 
+/// Exact approval card identity atomically paired write-once with a journaled side-effect
+/// payload so a legacy or pre-existing payload row can never have a later checkpoint's
+/// identity attached to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideEffectApprovalIdentity {
+    pub checkpoint_id: String,
+    pub digest: String,
+}
+
+/// A journaled side-effect payload together with its atomically paired approval identity,
+/// if the original write-once insert was for an approval card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSideEffectPayload {
+    pub payload: serde_json::Value,
+    pub approval: Option<SideEffectApprovalIdentity>,
+}
+
 impl ArcStore {
     /// Keeps the exact payload of a journaled side effect for same-key retry after a crash.
     pub fn save_side_effect_payload(&self, key: &str, payload: &serde_json::Value) -> Result<()> {
+        let _ = self.save_side_effect_payload_with_approval(key, payload, None)?;
+        Ok(())
+    }
+
+    /// Atomically persists `(payload, approval_checkpoint_id, approval_digest)` write-once
+    /// under `key` in a single `INSERT ... ON CONFLICT DO NOTHING` statement. If a row for
+    /// `key` already exists (including a legacy row with `NULL` approval columns), both its
+    /// payload and its approval identity remain strictly immutable and `Ok(false)` is returned.
+    pub fn save_side_effect_payload_with_approval(
+        &self,
+        key: &str,
+        payload: &serde_json::Value,
+        approval: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let body = serde_json::to_string(payload)?;
+        let (checkpoint_id, digest) = match approval {
+            Some((cp, dig)) => (Some(cp), Some(dig)),
+            None => (None, None),
+        };
         self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+            let n = tx.conn().execute(
+                "INSERT INTO side_effect_payloads \
+                 (idempotency_key, payload, approval_checkpoint_id, approval_digest) \
+                 VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body],
+                params![key, body, checkpoint_id, digest],
             )?;
-            Ok(())
+            Ok(n == 1)
         })
     }
 
@@ -157,5 +194,41 @@ impl ArcStore {
         })?;
         raw.map(|s| serde_json::from_str(&s).map_err(Into::into))
             .transpose()
+    }
+
+    /// Reads both the stored payload and its atomically paired `(checkpoint_id, digest)`
+    /// approval identity from `side_effect_payloads` in a single row lookup.
+    pub fn side_effect_payload_with_approval(
+        &self,
+        key: &str,
+    ) -> Result<Option<StoredSideEffectPayload>> {
+        let row: Option<(String, Option<String>, Option<String>)> =
+            self.read_transaction(|tx| {
+                Ok(tx
+                    .conn()
+                    .query_row(
+                        "SELECT payload, approval_checkpoint_id, approval_digest \
+                     FROM side_effect_payloads WHERE idempotency_key = ?1",
+                        params![key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?)
+            })?;
+        row.map(|(raw, cp, dig)| {
+            let payload = serde_json::from_str(&raw)?;
+            let approval = match (cp, dig) {
+                (Some(checkpoint_id), Some(digest))
+                    if !checkpoint_id.is_empty() && !digest.is_empty() =>
+                {
+                    Some(SideEffectApprovalIdentity {
+                        checkpoint_id,
+                        digest,
+                    })
+                }
+                _ => None,
+            };
+            Ok(StoredSideEffectPayload { payload, approval })
+        })
+        .transpose()
     }
 }
