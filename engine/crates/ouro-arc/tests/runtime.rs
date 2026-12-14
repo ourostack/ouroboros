@@ -817,8 +817,8 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
 
         fn retire_many_with_dispositions(
             &self,
-            entries: &[(&str, ouro_core::policy::ApprovalDisposition)],
-        ) -> std::result::Result<(), ApprovalError> {
+            entries: &[(&str, u64, ouro_core::policy::ApprovalDisposition)],
+        ) -> std::result::Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
     }
@@ -1978,9 +1978,19 @@ fn retire_approval_checkpoints_atomic_commits_all_or_rolls_back_all() {
         )
         .unwrap();
     }
+    let gen_a = s
+        .get_approval_with_generation(&cp_a.id)
+        .unwrap()
+        .unwrap()
+        .generation;
+    let gen_b = s
+        .get_approval_with_generation(&cp_b.id)
+        .unwrap()
+        .unwrap()
+        .generation;
     let failed = s.retire_approval_checkpoints_atomic(&[
-        (cp_b.id.as_str(), ApprovalDisposition::Expired),
-        (cp_a.id.as_str(), ApprovalDisposition::Executed),
+        (cp_b.id.as_str(), gen_b, ApprovalDisposition::Expired),
+        (cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed),
     ]);
     assert!(failed.is_err(), "trigger must abort atomic multi-retire");
     let (b_after_fail, b_disp_after_fail) =
@@ -2003,17 +2013,150 @@ fn retire_approval_checkpoints_atomic_commits_all_or_rolls_back_all() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch("DROP TRIGGER fail_retire_a;").unwrap();
     }
-    s.retire_approval_checkpoints_atomic(&[
-        (cp_b.id.as_str(), ApprovalDisposition::Expired),
-        (cp_a.id.as_str(), ApprovalDisposition::Executed),
-    ])
-    .unwrap();
+    assert!(
+        s.retire_approval_checkpoints_atomic(&[
+            (cp_b.id.as_str(), gen_b, ApprovalDisposition::Expired),
+            (cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed),
+        ])
+        .unwrap()
+    );
     assert_eq!(
         s.get_approval_checkpoint_and_disposition(&cp_b.id).unwrap(),
         (None, Some(ApprovalDisposition::Expired))
     );
     assert_eq!(
         s.get_approval_checkpoint_and_disposition(&cp_a.id).unwrap(),
+        (None, Some(ApprovalDisposition::Executed))
+    );
+}
+
+#[test]
+fn retire_approval_checkpoints_atomic_rolls_back_on_concurrent_generation_mismatch() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
+
+    let b = bundle();
+    let store_p1 = store_in(b.path());
+    let store_p2 = store_in(b.path());
+
+    let mut cp_a = checkpoint(1_000);
+    cp_a.id = "appr-gen-a".into();
+    cp_a.stage = ApprovalStage::executing_unowned(true);
+    let mut cp_b = checkpoint(2_000);
+    cp_b.id = "appr-gen-b".into();
+    cp_b.predecessor_id = Some(cp_a.id.clone());
+    cp_b.predecessor_disposition = Some(ApprovalDisposition::Executed);
+    store_p1.put(&cp_a).unwrap();
+    store_p1.put(&cp_b).unwrap();
+
+    // Process 1 reads (A, gen_A) and (B, gen_B) on connection 1.
+    let seen_a = store_p1
+        .get_approval_with_generation(&cp_a.id)
+        .unwrap()
+        .unwrap();
+    let seen_b = store_p1
+        .get_approval_with_generation(&cp_b.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen_a.generation, 1);
+    assert_eq!(seen_b.generation, 1);
+
+    // Process 2 advances B's generation (Pending -> Executing) on connection 2 before Process 1
+    // runs atomic dual retirement.
+    let mut live_b = seen_b.checkpoint.clone();
+    live_b.stage = ApprovalStage::executing(true, std::process::id(), "host-2", "claim-p2", 99_999);
+    assert!(
+        store_p2
+            .compare_and_swap_approval(seen_b.generation, &live_b)
+            .unwrap()
+    );
+
+    // Process 1 attempts generation-checked dual retirement (A listed FIRST so A's delete +
+    // disposition write run inside the tx before B fails `generation = ?2` -> full rollback!).
+    let retired_a_first = store_p1
+        .retire_approval_checkpoints_atomic(&[
+            (
+                cp_a.id.as_str(),
+                seen_a.generation,
+                ApprovalDisposition::Executed,
+            ),
+            (
+                cp_b.id.as_str(),
+                seen_b.generation,
+                ApprovalDisposition::Expired,
+            ),
+        ])
+        .unwrap();
+    assert!(
+        !retired_a_first,
+        "stale B generation must return Ok(false) and roll back entire IMMEDIATE transaction"
+    );
+
+    // Verify reverse order also fails cleanly without partial mutations.
+    let retired_b_first = store_p1
+        .retire_approval_checkpoints_atomic(&[
+            (
+                cp_b.id.as_str(),
+                seen_b.generation,
+                ApprovalDisposition::Expired,
+            ),
+            (
+                cp_a.id.as_str(),
+                seen_a.generation,
+                ApprovalDisposition::Executed,
+            ),
+        ])
+        .unwrap();
+    assert!(!retired_b_first);
+
+    // NEITHER A nor B deleted, ZERO dispositions written, and B stays live Executing at gen 2.
+    let a_after = store_p2
+        .get_approval_with_generation(&cp_a.id)
+        .unwrap()
+        .expect("predecessor A must remain intact after rolled-back multi-retire");
+    let b_after = store_p2
+        .get_approval_with_generation(&cp_b.id)
+        .unwrap()
+        .expect("Process 2's live Executing B must NOT be deleted by Process 1");
+    assert_eq!(a_after.generation, 1);
+    assert_eq!(b_after.generation, 2);
+    assert!(matches!(
+        b_after.checkpoint.stage,
+        ApprovalStage::Executing {
+            approved: true,
+            ref claim_id,
+            ..
+        } if claim_id == "claim-p2"
+    ));
+    assert_eq!(store_p2.approval_disposition(&cp_a.id).unwrap(), None);
+    assert_eq!(store_p2.approval_disposition(&cp_b.id).unwrap(), None);
+
+    // Process 2's completion CAS (Executing -> Executed at generation 2) STILL succeeds!
+    let mut executed_b = b_after.checkpoint.clone();
+    executed_b.stage = ApprovalStage::Executed {
+        approved: true,
+        results: vec![],
+        interrupted: false,
+        disposition: Some(ApprovalDisposition::Executed),
+    };
+    assert!(
+        store_p2
+            .compare_and_swap_approval(b_after.generation, &executed_b)
+            .unwrap(),
+        "Process 2's Executing -> Executed completion CAS must still succeed"
+    );
+    assert!(
+        store_p2
+            .retire_approval_if_generation_with_disposition(
+                &cp_b.id,
+                b_after.generation + 1,
+                ApprovalDisposition::Executed,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store_p2
+            .get_approval_checkpoint_and_disposition(&cp_b.id)
+            .unwrap(),
         (None, Some(ApprovalDisposition::Executed))
     );
 }

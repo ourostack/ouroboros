@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// `SHA-256(canonical_json({bundle_id, session_id, tool_id, canonical_args, nonce}))`.
@@ -67,6 +67,11 @@ pub enum ApprovalStage {
     /// Waiting for an approver's answer; the gated tool has not started.
     #[default]
     Pending,
+    /// Expiry ownership has been reserved via atomic CAS before persisting history and
+    /// retiring the expired checkpoint (and any retained predecessor). Strictly
+    /// non-executable: can never be approved or executed, and crashes in this stage
+    /// resume the idempotent expiry preservation and atomic retirement path cleanly.
+    Expiring,
     /// The approved (or denied) step is currently executing; never start it a second time.
     /// Carries cross-process ownership and lease metadata so competing processes never treat
     /// a live in-flight execution as a crash. Legacy blobs lacking lease fields deserialize
@@ -102,6 +107,10 @@ pub enum ApprovalStage {
 impl ApprovalStage {
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
+    }
+
+    pub fn is_expiring(&self) -> bool {
+        matches!(self, Self::Expiring)
     }
 
     /// Constructs an unowned/expired `Executing` stage (matching legacy pre-lease rows).
@@ -325,17 +334,42 @@ pub trait ApprovalStore: Send + Sync {
         Ok(removed)
     }
 
-    /// Atomically persists all `(checkpoint_id, disposition)` records and deletes all listed
-    /// checkpoints in a single transaction so linked multi-checkpoint retirements (such as an
-    /// expired successor and its predecessor) can never leave an intermediate partial state.
+    /// Atomically deletes every listed checkpoint iff EVERY checkpoint's stored generation
+    /// equals its `expected_generation`, and persists all `(checkpoint_id, disposition)`
+    /// records in a single transaction so linked multi-checkpoint retirements (such as an
+    /// expired successor and its predecessor) can never clobber a concurrent claimant or leave
+    /// an intermediate partial state. Returns `Ok(false)` (rolling back all mutations) if any
+    /// checkpoint is missing or has a different generation.
     fn retire_many_with_dispositions(
         &self,
-        entries: &[(&str, ApprovalDisposition)],
-    ) -> Result<(), ApprovalError> {
-        for &(id, disposition) in entries {
-            self.retire_with_disposition(id, disposition)?;
+        entries: &[(&str, u64, ApprovalDisposition)],
+    ) -> Result<bool, ApprovalError> {
+        if entries.is_empty() {
+            return Ok(true);
         }
-        Ok(())
+        let mut seen = HashSet::with_capacity(entries.len());
+        for &(id, expected_generation, _) in entries {
+            if id.is_empty() {
+                return Err(ApprovalError::Store(
+                    "checkpoint id must not be empty".into(),
+                ));
+            }
+            if !seen.insert(id) {
+                return Ok(false);
+            }
+            let matches = self
+                .get_with_generation(id)?
+                .is_some_and(|s| s.generation == expected_generation);
+            if !matches {
+                return Ok(false);
+            }
+        }
+        for &(id, expected_generation, disposition) in entries {
+            if !self.retire_if_generation_with_disposition(id, expected_generation, disposition)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -473,8 +507,11 @@ impl ApprovalStore for MemoryApprovalStore {
 
     fn retire_many_with_dispositions(
         &self,
-        entries: &[(&str, ApprovalDisposition)],
-    ) -> Result<(), ApprovalError> {
+        entries: &[(&str, u64, ApprovalDisposition)],
+    ) -> Result<bool, ApprovalError> {
+        if entries.is_empty() {
+            return Ok(true);
+        }
         let mut approvals = self
             .approvals
             .lock()
@@ -483,11 +520,28 @@ impl ApprovalStore for MemoryApprovalStore {
             .dispositions
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
-        for &(id, disposition) in entries {
-            dispositions.entry(id.to_string()).or_insert(disposition);
-            approvals.remove(id);
+        let mut seen = HashSet::with_capacity(entries.len());
+        for &(id, expected_generation, _) in entries {
+            if id.is_empty() {
+                return Err(ApprovalError::Store(
+                    "checkpoint id must not be empty".into(),
+                ));
+            }
+            if !seen.insert(id) {
+                return Ok(false);
+            }
+            let matches = approvals
+                .get(id)
+                .is_some_and(|existing| existing.generation == expected_generation);
+            if !matches {
+                return Ok(false);
+            }
         }
-        Ok(())
+        for &(id, _, disposition) in entries {
+            approvals.remove(id);
+            dispositions.entry(id.to_string()).or_insert(disposition);
+        }
+        Ok(true)
     }
 }
 
@@ -534,6 +588,9 @@ pub fn peek_answer_with_generation(
         .get_with_generation(&answer.checkpoint_id)?
         .ok_or_else(|| ApprovalError::Unknown(answer.checkpoint_id.clone()))?;
     let checkpoint = &stored.checkpoint;
+    if checkpoint.stage.is_expiring() {
+        return Err(ApprovalError::Expired);
+    }
     if checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms {
         let removed = store.retire_if_generation_with_disposition(
             &checkpoint.id,

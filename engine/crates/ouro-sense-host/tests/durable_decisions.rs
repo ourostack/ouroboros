@@ -5087,8 +5087,8 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
         }
         fn retire_many_with_dispositions(
             &self,
-            entries: &[(&str, ApprovalDisposition)],
-        ) -> Result<(), ApprovalError> {
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
     }
