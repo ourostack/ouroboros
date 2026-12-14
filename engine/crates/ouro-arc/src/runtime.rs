@@ -152,6 +152,57 @@ impl ArcStore {
         Ok(Some(serde_json::from_value(val)?))
     }
 
+    /// Reads both the stored [`ApprovalCheckpoint`] and the authoritative shared
+    /// [`ApprovalDisposition`] for `id` inside a single SQLite WAL read-snapshot transaction so
+    /// a concurrent atomic [`Self::retire_approval_with_disposition`] can never be torn into
+    /// `(None, None)`.
+    pub fn get_approval_checkpoint_and_disposition(
+        &self,
+        id: &str,
+    ) -> Result<(Option<ApprovalCheckpoint>, Option<ApprovalDisposition>)> {
+        let disp_key = approval_disposition_key(id);
+        self.read_transaction(|tx| {
+            let body: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM approvals WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let checkpoint = body
+                .map(|raw| {
+                    serde_json::from_str::<ApprovalCheckpoint>(&raw).map_err(|e| {
+                        ArcError::CorruptRow {
+                            table: "approvals".into(),
+                            id: id.into(),
+                            detail: e.to_string(),
+                        }
+                    })
+                })
+                .transpose()?;
+            let disp_raw: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT payload FROM side_effect_payloads WHERE idempotency_key = ?1",
+                    params![disp_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let disposition = disp_raw
+                .map(|raw| -> Result<Option<ApprovalDisposition>> {
+                    let v: serde_json::Value = serde_json::from_str(&raw)?;
+                    let Some(val) = v.get("disposition").cloned() else {
+                        return Ok(None);
+                    };
+                    Ok(Some(serde_json::from_value(val)?))
+                })
+                .transpose()?
+                .flatten();
+            Ok((checkpoint, disposition))
+        })
+    }
+
     /// Atomically persists `disposition` for `id` and deletes the approval checkpoint in a single
     /// `IMMEDIATE` SQLite transaction so no crash window exists between recording the shared
     /// disposition and retiring the checkpoint.

@@ -159,6 +159,12 @@ impl TurnRunner for DaemonTurnRunner {
             Arc::clone(&self.model),
             cancel.clone(),
         );
+        let checkpoint_unknown = matches!(
+            outcome.result,
+            Err(crate::DaemonError::Turn(
+                ouro_core::turn::TurnError::Approval(ouro_core::policy::ApprovalError::Unknown(_))
+            ))
+        );
         let reply = match outcome.result {
             Ok(report) => reply_from_report(report),
             Err(err) => reply_from_error(err),
@@ -167,6 +173,7 @@ impl TurnRunner for DaemonTurnRunner {
             reply,
             disposition: outcome.disposition,
             checkpoint_retired: outcome.checkpoint_retired,
+            checkpoint_unknown,
         }
     }
 }

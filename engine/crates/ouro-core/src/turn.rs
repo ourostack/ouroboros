@@ -605,6 +605,7 @@ pub fn run_turn_observed(
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
+        predecessor_disposition: None,
     };
     let outcome = drive(deps, cfg, history, &mut usage, &mut dctx)?;
     deps.telemetry
@@ -916,13 +917,16 @@ pub fn resume_turn_durable_with_liveness(
                     }
                 });
                 let mut breaker = LoopBreaker::new(cfg.breaker.clone());
+                let assistant_message_index = history.len().checked_sub(1);
                 let batch = CallBatch {
                     calls: &calls,
                     start: checkpoint.call_index,
                     results: checkpoint.completed.clone(),
                     forced: Some((checkpoint.tool_call.clone(), answer.approved)),
                     assistant_message: history.last(),
+                    assistant_message_index,
                     predecessor_id: Some(checkpoint.id.as_str()),
+                    predecessor_disposition: None,
                 };
                 process_calls(deps, cfg, batch, &mut breaker)
             });
@@ -1110,12 +1114,14 @@ pub fn resume_turn_durable_with_liveness(
                 deps.clock.now_ms(),
             ) {
                 Ok(Successor::Live(successor)) => {
-                    let disp = derive_successor_predecessor_disposition(
-                        approved,
-                        &successor.completed,
-                        history,
-                        &checkpoint,
-                    );
+                    let disp = successor.predecessor_disposition.unwrap_or_else(|| {
+                        derive_successor_predecessor_disposition(
+                            approved,
+                            &successor.completed,
+                            history,
+                            &checkpoint,
+                        )
+                    });
                     return finish_dual_checkpoint_recovery(
                         deps,
                         cfg,
@@ -1130,12 +1136,14 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
                 Ok(Successor::Expired(successor)) => {
-                    let disp = derive_successor_predecessor_disposition(
-                        approved,
-                        &successor.completed,
-                        history,
-                        &checkpoint,
-                    );
+                    let disp = successor.predecessor_disposition.unwrap_or_else(|| {
+                        derive_successor_predecessor_disposition(
+                            approved,
+                            &successor.completed,
+                            history,
+                            &checkpoint,
+                        )
+                    });
                     return finish_expired_dual_checkpoint_recovery(
                         deps,
                         cfg,
@@ -1373,6 +1381,7 @@ pub fn resume_turn_durable_with_liveness(
         observer: &mut observer,
         commit_history: &mut commit_history,
         predecessor_id: Some(checkpoint.id.as_str()),
+        predecessor_disposition: Some(disposition),
     };
     match drive(deps, cfg, history, &mut usage, &mut dctx) {
         Ok(outcome) => {
@@ -1454,8 +1463,8 @@ fn find_successor(
 /// Preserves all completed predecessor tool results carried on an expired checkpoint into
 /// `history`, restoring its originating assistant tool-call message idempotently if missing
 /// and appending only the missing results belonging to THAT originating assistant message's
-/// immediate result batch (never suppressing current-turn results because an earlier turn
-/// reused the same response-local tool-call ID such as `call_1` / `call_2`).
+/// immediate contiguous result batch (never suppressing results because an earlier turn or an
+/// earlier assistant step in the same turn emitted identical tool calls).
 fn preserve_expired_checkpoint_in_history(
     expired: &ApprovalCheckpoint,
     history: &mut Vec<Message>,
@@ -1465,19 +1474,31 @@ fn preserve_expired_checkpoint_in_history(
     while batch_start > turn_start && is_tool_result_message(&history[batch_start - 1]) {
         batch_start -= 1;
     }
-    let originating_idx = if batch_start > turn_start
+    let originating_idx = if let Some(idx) = expired.assistant_message_index {
+        // Durable index binding: check ONLY `history.get(idx)` so an unpersisted step with
+        // identical tool calls can never match an earlier assistant message at `< idx`.
+        history
+            .get(idx)
+            .is_some_and(|msg| assistant_matches_checkpoint(msg, expired))
+            .then_some(idx)
+    } else if batch_start > turn_start
         && assistant_matches_checkpoint(&history[batch_start - 1], expired)
     {
-        let batch = &history[batch_start..];
-        // An earlier step in the same turn happened to emit identical tool calls and already
-        // produced a non-expired result for this call ID; the successor's assistant message
-        // was not yet persisted before the crash.
-        let prior_step_collision = !batch.is_empty()
-            && batch_has_tool_result(batch, &expired.tool_call.id)
-            && !batch_has_expired_tool_result(batch, &expired.tool_call.id)
-            && expired.predecessor_id.is_some()
-            && expired.completed.is_empty();
-        (!prior_step_collision).then_some(batch_start - 1)
+        let candidate_idx = batch_start - 1;
+        let batch = contiguous_result_batch(history, candidate_idx);
+        let has_later_message = candidate_idx + 1 + batch.len() < history.len();
+        let full_results_then_later =
+            has_later_message && batch_has_all_tool_results(&history[candidate_idx], batch);
+        // Legacy checkpoint without `assistant_message_index`: an earlier step in the same
+        // turn emitted identical tool calls and already produced a non-expired result for
+        // this call ID (or already has a full set of results followed by a later message).
+        // Never suppress this expired checkpoint's results against that earlier step,
+        // regardless of whether `expired.completed` is empty or non-empty.
+        let prior_step_collision = full_results_then_later
+            || (!batch.is_empty()
+                && batch_has_tool_result(batch, &expired.tool_call.id)
+                && !batch_has_expired_tool_result(batch, &expired.tool_call.id));
+        (!prior_step_collision).then_some(candidate_idx)
     } else {
         None
     };
@@ -1490,7 +1511,7 @@ fn preserve_expired_checkpoint_in_history(
                 history.len() - 1
             } else {
                 let tail_batch = &history[batch_start..];
-                if batch_has_tool_result(tail_batch, &expired.tool_call.id) {
+                if batch_has_expired_tool_result(tail_batch, &expired.tool_call.id) {
                     return;
                 }
                 let mut results = expired.completed.clone();
@@ -1526,7 +1547,11 @@ fn preserve_expired_checkpoint_in_history(
         );
     }
 
-    let batch = &history[orig_idx + 1..];
+    // Scan ONLY the contiguous tool-result entries immediately following `orig_idx`
+    // (stopping at any non-tool message).
+    let batch_len = contiguous_result_batch(history, orig_idx).len();
+    let batch_end = orig_idx + 1 + batch_len;
+    let batch = &history[orig_idx + 1..batch_end];
     let missing: Vec<ContentBlock> = desired
         .into_iter()
         .filter(|block| match block {
@@ -1539,13 +1564,10 @@ fn preserve_expired_checkpoint_in_history(
     if missing.is_empty() {
         return;
     }
-    if !batch.is_empty()
-        && let Some(last) = history.last_mut()
-        && last.role == Role::User
-    {
-        last.content.extend(missing);
+    if batch_len > 0 {
+        history[batch_end - 1].content.extend(missing);
     } else {
-        history.push(Message::user(missing));
+        history.insert(batch_end, Message::user(missing));
     }
 }
 
@@ -1569,6 +1591,7 @@ fn finish_dual_checkpoint_recovery(
         disposition,
     } = recovery;
     if let Some(msg) = successor.assistant_message.as_ref()
+        && originating_assistant_index(history, &successor).is_none()
         && history.last().is_some_and(|m| m.role == Role::User)
     {
         history.push(msg.clone());
@@ -1702,22 +1725,67 @@ fn batch_has_expired_tool_result(batch: &[Message], call_id: &str) -> bool {
     })
 }
 
+/// Returns the contiguous tool-result slice immediately following `assistant_idx`
+/// (stopping at any non-tool-result message).
+fn contiguous_result_batch(history: &[Message], assistant_idx: usize) -> &[Message] {
+    let start = assistant_idx + 1;
+    let mut end = start;
+    while end < history.len() && is_tool_result_message(&history[end]) {
+        end += 1;
+    }
+    &history[start..end]
+}
+
+fn batch_has_all_tool_results(assistant_msg: &Message, batch: &[Message]) -> bool {
+    let Ok(calls) = message_tool_calls(assistant_msg) else {
+        return false;
+    };
+    !calls.is_empty() && calls.iter().all(|c| batch_has_tool_result(batch, &c.id))
+}
+
+/// Locates `cp`'s originating assistant message index in `history`.
+///
+/// When `cp.assistant_message_index` is `Some(idx)`, checks ONLY `history.get(idx)` so an
+/// unpersisted later step with identical tool calls can never match an earlier assistant
+/// message at `< idx`. For legacy checkpoints (`None`), scans backward inside the current turn
+/// while refusing to match an earlier assistant message that already has a full set of tool
+/// results followed by a later message (except permitting the turn's final non-tool assistant
+/// reply during non-Pending recovery).
+fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> Option<usize> {
+    if let Some(idx) = cp.assistant_message_index {
+        return history
+            .get(idx)
+            .is_some_and(|msg| assistant_matches_checkpoint(msg, cp))
+            .then_some(idx);
+    }
+    let turn_start = current_turn_start(history);
+    for idx in (turn_start..history.len()).rev() {
+        if !assistant_matches_checkpoint(&history[idx], cp) {
+            continue;
+        }
+        let batch = contiguous_result_batch(history, idx);
+        let batch_end = idx + 1 + batch.len();
+        if batch_end < history.len() && batch_has_all_tool_results(&history[idx], batch) {
+            let only_final_reply_follows = batch_end + 1 == history.len()
+                && history[batch_end].role == Role::Assistant
+                && !history[batch_end].has_tool_use();
+            if cp.stage.is_pending() || !only_final_reply_follows {
+                continue;
+            }
+        }
+        return Some(idx);
+    }
+    None
+}
+
 /// Returns the contiguous tool-result batch immediately following `cp`'s originating assistant
 /// message inside the current turn, if that assistant message is present in `history`.
 fn current_turn_result_batch<'a>(
     history: &'a [Message],
     cp: &ApprovalCheckpoint,
 ) -> Option<&'a [Message]> {
-    let turn_start = current_turn_start(history);
-    let slice = &history[turn_start..];
-    let idx = slice
-        .iter()
-        .rposition(|msg| assistant_matches_checkpoint(msg, cp))?;
-    let mut end = idx + 1;
-    while end < slice.len() && is_tool_result_message(&slice[end]) {
-        end += 1;
-    }
-    Some(&slice[idx + 1..end])
+    let idx = originating_assistant_index(history, cp)?;
+    Some(contiguous_result_batch(history, idx))
 }
 
 fn current_turn_has_tool_result_for(history: &[Message], cp: &ApprovalCheckpoint) -> bool {
@@ -1726,10 +1794,7 @@ fn current_turn_has_tool_result_for(history: &[Message], cp: &ApprovalCheckpoint
 }
 
 fn current_turn_has_assistant_for(history: &[Message], cp: &ApprovalCheckpoint) -> bool {
-    let turn_start = current_turn_start(history);
-    history[turn_start..]
-        .iter()
-        .any(|msg| assistant_matches_checkpoint(msg, cp))
+    originating_assistant_index(history, cp).is_some()
 }
 
 fn disposition_from_blocks(
@@ -1877,7 +1942,11 @@ fn prepare_pending_calls(
     history: &[Message],
     checkpoint: &ApprovalCheckpoint,
 ) -> Result<(Vec<ToolCall>, bool), TurnError> {
-    if let Ok(calls) = pending_calls(history)
+    let tail_matches_index = checkpoint
+        .assistant_message_index
+        .is_none_or(|idx| history.len() == idx + 1);
+    if tail_matches_index
+        && let Ok(calls) = pending_calls(history)
         && calls.get(checkpoint.call_index).map(|c| &c.id) == Some(&checkpoint.tool_call.id)
     {
         return Ok((calls, false));
@@ -1978,6 +2047,7 @@ struct DriveContext<'a, 'b, 'c> {
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
+    predecessor_disposition: Option<ApprovalDisposition>,
 }
 
 fn drive(
@@ -2141,13 +2211,16 @@ fn drive(
         continuing = false;
         continued.clear();
         history.push(message);
+        let assistant_message_index = history.len() - 1;
         let batch = CallBatch {
             calls: &calls,
             start: 0,
             results: Vec::new(),
             forced: None,
             assistant_message: history.last(),
+            assistant_message_index: Some(assistant_message_index),
             predecessor_id: dctx.predecessor_id,
+            predecessor_disposition: dctx.predecessor_disposition,
         };
         match process_calls(deps, cfg, batch, &mut breaker).step {
             Step::Done(results) | Step::Steered(results) => {
@@ -2366,7 +2439,9 @@ struct CallBatch<'a> {
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
     assistant_message: Option<&'a Message>,
+    assistant_message_index: Option<usize>,
     predecessor_id: Option<&'a str>,
+    predecessor_disposition: Option<ApprovalDisposition>,
 }
 
 struct CallStep {
@@ -2395,7 +2470,9 @@ fn process_calls(
         mut results,
         mut forced,
         assistant_message,
+        assistant_message_index,
         predecessor_id,
+        predecessor_disposition,
     } = batch;
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
@@ -2490,15 +2567,15 @@ fn process_calls(
                 results.push(skip(&member.call, "cancelled"));
                 continue;
             };
+            // Capture the raw tool-executor outcome BEFORE `PostToolUse` hooks can block or
+            // redact model-visible output and mutate `is_error = true`: a succeeded side effect
+            // whose output was redacted by a hook still executed and MUST record `Executed`.
+            let raw_executor_failed = out.is_error;
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             if is_forced_member && let Some(approved) = group_forced {
-                let settled_is_error = matches!(
-                    results.last(),
-                    Some(ContentBlock::ToolResult { is_error: true, .. })
-                );
                 forced_disposition = Some(if !approved {
                     ApprovalDisposition::Denied
-                } else if settled_is_error {
+                } else if raw_executor_failed {
                     ApprovalDisposition::Failed
                 } else {
                     ApprovalDisposition::Executed
@@ -2538,7 +2615,9 @@ fn process_calls(
             results.clone(),
         );
         cp.assistant_message = assistant_message.cloned();
+        cp.assistant_message_index = assistant_message_index;
         cp.predecessor_id = predecessor_id.map(str::to_string);
+        cp.predecessor_disposition = forced_disposition.or(predecessor_disposition);
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
             let content = settle(deps, cfg, &call, out, &[], &mut results);

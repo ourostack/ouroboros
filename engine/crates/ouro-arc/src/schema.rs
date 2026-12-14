@@ -182,16 +182,46 @@ fn migration_3() -> String {
         .to_string()
 }
 
+/// Atomically pairs optional approval card identity `(approval_checkpoint_id, approval_digest)`
+/// write-once on each `side_effect_payloads` row so an existing or legacy payload can never
+/// have a later checkpoint's identity attached to it.
+fn migration_4() -> String {
+    "CREATE TABLE IF NOT EXISTS side_effect_payloads (
+        idempotency_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL CHECK (json_valid(payload))
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub(crate) fn migrations() -> Vec<String> {
-    vec![migration_1(), migration_2(), migration_3()]
+    vec![migration_1(), migration_2(), migration_3(), migration_4()]
 }
 
 pub(crate) fn read_version(conn: &Connection) -> Result<u32> {
     let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     Ok(u32::try_from(v).unwrap_or(0))
+}
+
+fn ensure_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+) -> Result<()> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !columns.iter().any(|c| c == column) {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {sql_type};"
+        ))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -204,9 +234,19 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     }
     let all = migrations();
     for (idx, sql) in all.iter().enumerate().skip(found as usize) {
+        let version = idx + 1;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {}", idx + 1))?;
+        if version == 4 {
+            ensure_column(
+                &tx,
+                "side_effect_payloads",
+                "approval_checkpoint_id",
+                "TEXT",
+            )?;
+            ensure_column(&tx, "side_effect_payloads", "approval_digest", "TEXT")?;
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
         tx.commit()?;
     }
     Ok(())
