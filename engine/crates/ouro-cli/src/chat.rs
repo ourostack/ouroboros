@@ -2,13 +2,16 @@
 //!
 //! The chat talks to a running `ouro-daemon` over its bearer-authenticated loopback Control API
 //! (`ControlClient`) when one is up, or runs turns itself on an in-process [`Daemon`]. In a
-//! terminal it reads keys itself: in-process replies stream in as the model writes them, tool
-//! calls show as they run, a line under each turn says what it cost, Ctrl-C stops the turn and
-//! keeps the chat, and a message typed while a turn runs steers it. Piped, it reads whole lines
-//! and prints only replies and command output, so scripts can rely on what it writes.
+//! terminal it reads keys itself: replies stream in as the model writes them, tool calls show
+//! as they run, a line under each turn says what it cost, Ctrl-C stops the turn and keeps the
+//! chat, and a message typed while a turn runs steers it. Piped, it reads whole lines and prints
+//! only replies and command output, so scripts can rely on what it writes.
 //!
 //! Next to a live daemon the chat never opens the daemon's state itself: turns, approvals,
 //! `/compact` and `/reflect` go through the Control API, so it cannot race the daemon's locks.
+//! A turn streams from `POST /v1/turns/stream`, and Ctrl-C stops it with
+//! `POST /v1/turns/{session}/cancel`. A daemon that predates them answers each turn whole, and
+//! Ctrl-C then only stops the chat waiting for it.
 
 #[path = "chat_render.rs"]
 mod render;
@@ -24,6 +27,7 @@ use ouro_core::{
     CancelToken, ContentBlock, DEFAULT_MAX_TOKENS, Effort, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, Trust, estimate_tokens,
 };
+use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{ControlClient, Daemon, TurnRequest, imessage_health};
 use ouro_mind::{ContextBudget, LaneName};
@@ -708,6 +712,11 @@ enum Event {
         end: ToolEnd,
         took: Option<Duration>,
     },
+    /// The daemon took a turn: streamed, or, when it predates streamed turns, to answer whole.
+    Sent {
+        seq: u64,
+        streamed: bool,
+    },
     /// A turn (or an approval's resumed turn) ended: its report, or why it failed.
     Done {
         seq: u64,
@@ -952,6 +961,88 @@ impl Iterator for Narrated {
         }
         item
     }
+}
+
+// ---- The daemon's turns ---------------------------------------------------------------------------
+
+/// What the daemon beside the chat does with a turn, as far as the chat has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonTurns {
+    /// No turn has gone to it yet; the chat expects a stream.
+    Unknown,
+    /// It streams turns (`POST /v1/turns/stream`) and stops one when asked.
+    Streamed,
+    /// It predates streamed turns: each answers whole, and Ctrl-C only stops the chat waiting.
+    Whole,
+}
+
+/// Runs a turn in the daemon beside the chat. The daemon streams it, so the chat sees its reply
+/// text and tool calls as they come; a daemon that predates streamed turns runs it the old way
+/// and answers when it ends. `streams` is false once the daemon has shown it predates them, so
+/// the turn goes the old way at once.
+fn daemon_turn(
+    client: &ControlClient,
+    seq: u64,
+    tx: &Sender<Event>,
+    session: &str,
+    body: Value,
+    streams: bool,
+) -> Result<Value, String> {
+    let opened = if streams {
+        let mut streamed = body.clone();
+        streamed["session"] = json!(session);
+        client.stream_turn(&streamed)?
+    } else {
+        TurnStream::Unsupported
+    };
+    let events = match opened {
+        TurnStream::Events(events) => events,
+        TurnStream::Unsupported => {
+            let _ = tx.send(Event::Sent {
+                seq,
+                streamed: false,
+            });
+            return client.post_message(session, &body);
+        }
+    };
+    let _ = tx.send(Event::Sent {
+        seq,
+        streamed: true,
+    });
+    let text = |data: &Value, key: &str| data[key].as_str().unwrap_or_default().to_string();
+    for event in events {
+        let TurnStreamEvent { event, data } = event?;
+        let told = match event.as_str() {
+            "delta" => Event::Delta {
+                seq,
+                text: text(&data, "text"),
+            },
+            "tool_start" => Event::ToolStarted {
+                seq,
+                id: text(&data, "id"),
+                name: text(&data, "name"),
+                input: data["input"].clone(),
+            },
+            "tool_end" => Event::ToolFinished {
+                seq,
+                id: text(&data, "id"),
+                end: if data["ok"] == json!(true) {
+                    ToolEnd::Ok
+                } else {
+                    ToolEnd::Failed(text(&data, "error"))
+                },
+                took: data["took_ms"].as_u64().map(Duration::from_millis),
+            },
+            "done" => return Ok(data),
+            "error" => {
+                let why = data.pointer("/error/message").and_then(Value::as_str);
+                return Err(why.unwrap_or("the turn failed").to_string());
+            }
+            _ => continue,
+        };
+        let _ = tx.send(told);
+    }
+    Err("the daemon's stream ended before the turn did".into())
 }
 
 // ---- What the chat writes ---------------------------------------------------------------------
@@ -1242,8 +1333,12 @@ struct Running {
     tools: Vec<ToolRow>,
     /// Every tool the turn called, by name.
     called: Vec<String>,
-    /// Ctrl-C asked an in-process turn to stop.
+    /// Ctrl-C asked the turn to stop.
     stopping: bool,
+    /// The daemon has the turn: its stream is open, or it answers whole.
+    taken: bool,
+    /// Ctrl-C came before the daemon had the turn, so it is asked to stop it once it has.
+    stop_when_taken: bool,
     /// Guidance sent to the turn while it ran, in order.
     steered: Vec<String>,
     /// Keys typed before the job started wait for the prompt rather than steer it.
@@ -1290,6 +1385,8 @@ struct Chat<'e> {
     queue: VecDeque<String>,
     /// Daemon turns the chat stopped waiting for: their replies still print when they land.
     detached: HashMap<u64, Job>,
+    /// Whether the daemon beside the chat streams turns and stops them when asked.
+    daemon_turns: DaemonTurns,
     /// Ctrl-D came while a job ran: the chat leaves once what is queued has run.
     leaving: bool,
     frame: usize,
@@ -1351,6 +1448,7 @@ impl<'e> Chat<'e> {
             seq: 0,
             queue: VecDeque::new(),
             detached: HashMap::new(),
+            daemon_turns: DaemonTurns::Unknown,
             leaving: false,
             frame: 0,
         }
@@ -1677,6 +1775,8 @@ impl<'e> Chat<'e> {
             tools: Vec::new(),
             called: Vec::new(),
             stopping: false,
+            taken: false,
+            stop_when_taken: false,
             steered: Vec::new(),
             hold_keys,
         };
@@ -1737,18 +1837,23 @@ impl<'e> Chat<'e> {
             }
             (ChatBackend::Live { client, .. }, _) => {
                 let client = client.clone();
-                // Not scoped: Ctrl-C stops waiting for a daemon turn, and leaving the chat must
-                // not wait for the daemon to finish it.
+                let streams = self.daemon_turns != DaemonTurns::Whole;
+                // Not scoped: Ctrl-C stops waiting for a turn the daemon cannot stop, and
+                // leaving the chat must not wait for the daemon to finish one.
                 thread::spawn(move || {
-                    let done = DoneGuard::new(seq, tx);
+                    let done = DoneGuard::new(seq, tx.clone());
                     let result = match job {
-                        Job::Turn { session, message } => client.post_message(
+                        Job::Turn { session, message } => daemon_turn(
+                            &client,
+                            seq,
+                            &tx,
                             &session,
-                            &json!({
+                            json!({
                                 "message": message,
                                 "lane": lane.as_str(),
                                 "trust": trust_str(trust),
                             }),
+                            streams,
                         ),
                         Job::Decide {
                             session,
@@ -1833,6 +1938,22 @@ impl<'e> Chat<'e> {
                         }
                     }
                 }
+                Event::Sent { seq, streamed } => {
+                    self.daemon_turns = if streamed {
+                        DaemonTurns::Streamed
+                    } else {
+                        DaemonTurns::Whole
+                    };
+                    if seq == run.seq {
+                        run.taken = true;
+                        if run.stop_when_taken
+                            && let Some(waited) = self.stop_taken(run)
+                        {
+                            return waited;
+                        }
+                        self.draw_status(run, false);
+                    }
+                }
                 Event::Keys(bytes) => {
                     if let Some(waited) = self.turn_keys(&bytes, run) {
                         return waited;
@@ -1842,6 +1963,12 @@ impl<'e> Chat<'e> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether Ctrl-C can only stop the chat waiting for a turn: the daemon beside it predates
+    /// stopping turns.
+    fn waits_only(&self) -> bool {
+        matches!(self.backend, ChatBackend::Live { .. }) && self.daemon_turns == DaemonTurns::Whole
     }
 
     /// The spinner line under a running job, with whatever is being typed.
@@ -1857,9 +1984,12 @@ impl<'e> Chat<'e> {
             self.out.break_line();
         }
         let live = matches!(self.backend, ChatBackend::Live { .. });
+        // An approval's resumed turn, or any turn of a daemon that predates streamed turns,
+        // shows nothing until it ends.
+        let whole = live && (self.waits_only() || matches!(run.job, Job::Decide { .. }));
         let label = if run.stopping {
             "stopping"
-        } else if live {
+        } else if whole {
             "waiting for the daemon"
         } else if !run.tools.is_empty() {
             "running tools"
@@ -1868,7 +1998,7 @@ impl<'e> Chat<'e> {
         };
         let spin = spinner(self.frame, label, run.started.elapsed());
         let rendered = if k.editor.is_empty() {
-            let hint = if live {
+            let hint = if self.waits_only() {
                 "Ctrl-C stops waiting; type to steer"
             } else {
                 "Ctrl-C stops it; type to steer"
@@ -1935,13 +2065,10 @@ impl<'e> Chat<'e> {
             // Ctrl-D on an empty line: leave, once this job ends rather than in the middle of it.
             Some(Edit::Eof) if !self.leaving => {
                 self.leaving = true;
-                let hint = match self.backend {
-                    ChatBackend::Live { .. } => {
-                        "(leaving when this turn ends; Ctrl-C stops waiting for it now)"
-                    }
-                    ChatBackend::Local { .. } => {
-                        "(leaving when this turn ends; Ctrl-C stops it now)"
-                    }
+                let hint = if self.waits_only() {
+                    "(leaving when this turn ends; Ctrl-C stops waiting for it now)"
+                } else {
+                    "(leaving when this turn ends; Ctrl-C stops it now)"
                 };
                 let hint = self.out.paint.dim(hint);
                 self.out.chrome(&hint);
@@ -1991,27 +2118,92 @@ impl<'e> Chat<'e> {
         None
     }
 
-    /// Ctrl-C while a job runs: an in-process turn is cancelled; a daemon turn is left to
+    /// Ctrl-C (or `/cancel`) while a job runs: the turn is asked to stop, in process or in the
+    /// daemon, and ends at its current step. A daemon turn the daemon cannot stop is left to
     /// finish while the chat stops waiting for it.
     fn stop(&mut self, run: &mut Running) -> Option<Waited> {
-        match self.backend {
-            ChatBackend::Live { .. } => Some(Waited::Detached),
-            ChatBackend::Local { .. } => {
-                if run.stopping {
-                    let hint = self
-                        .out
-                        .paint
-                        .dim("(still stopping: the turn ends as soon as its current step lets go)");
-                    self.out.chrome(&hint);
-                } else {
-                    run.stopping = true;
+        // A daemon that has not taken the turn yet cannot stop it, and if it never does, a
+        // second Ctrl-C must still get the person out.
+        if self.waits_only() || run.stop_when_taken {
+            return Some(Waited::Detached);
+        }
+        if run.stopping {
+            let hint = self
+                .out
+                .paint
+                .dim("(still stopping: the turn ends as soon as its current step lets go)");
+            self.out.chrome(&hint);
+        } else {
+            match self.backend {
+                ChatBackend::Local { .. } => {
                     if let Some(narrator) = &self.narrator {
                         narrator.cancel(run.seq);
                     }
                 }
-                self.draw_status(run, false);
-                None
+                ChatBackend::Live { .. } if matches!(run.job, Job::Turn { .. }) && !run.taken => {
+                    run.stop_when_taken = true;
+                }
+                ChatBackend::Live { client, .. } => {
+                    if let Err(why) = self.ask_daemon_to_stop(client, run.job.session()) {
+                        if let Some(why) = why {
+                            self.out.quiet(&format!("↳ {why}"));
+                        }
+                        return Some(Waited::Detached);
+                    }
+                }
             }
+            run.stopping = true;
+        }
+        self.draw_status(run, false);
+        None
+    }
+
+    /// The daemon took a turn that Ctrl-C already asked to stop: it stops it now, or, when it
+    /// cannot, the chat stops waiting for it.
+    fn stop_taken(&mut self, run: &mut Running) -> Option<Waited> {
+        run.stop_when_taken = false;
+        let ChatBackend::Live { client, .. } = self.backend else {
+            return None;
+        };
+        if self.waits_only() {
+            return Some(Waited::Detached);
+        }
+        match self.ask_daemon_to_stop(client, run.job.session()) {
+            Ok(()) => None,
+            Err(why) => {
+                if let Some(why) = why {
+                    self.out.quiet(&format!("↳ {why}"));
+                }
+                Some(Waited::Detached)
+            }
+        }
+    }
+
+    /// Asks the daemon to stop the turn running in `session`. `Err` says why it will not stop
+    /// (nothing, when the daemon predates stopping turns), so the chat stops waiting instead.
+    fn ask_daemon_to_stop(
+        &mut self,
+        client: &ControlClient,
+        session: &str,
+    ) -> Result<(), Option<String>> {
+        let path = format!("/v1/turns/{}/cancel", encode_segment(session));
+        match client.post(&path, &json!({})) {
+            Ok((code, v)) if (200..300).contains(&code) && v["cancelled"] == json!(true) => Ok(()),
+            Ok((code, v)) if (200..300).contains(&code) => {
+                let why = v["summary"].as_str().unwrap_or("it found no turn to stop");
+                Err(Some(format!("the daemon did not stop this turn: {why}")))
+            }
+            Ok((code, v)) if not_found(code, &v) => {
+                self.daemon_turns = DaemonTurns::Whole;
+                Err(None)
+            }
+            Ok((code, v)) => Err(Some(format!(
+                "the daemon did not stop this turn: {}",
+                http_error(code, &v)
+            ))),
+            Err(e) => Err(Some(format!(
+                "could not ask the daemon to stop this turn: {e}"
+            ))),
         }
     }
 
@@ -2511,14 +2703,14 @@ impl<'e> Chat<'e> {
 
     /// What Ctrl-C does to a turn in flight, for this backend and keyboard.
     fn interrupt_hint(&self) -> &'static str {
-        match (self.backend, self.keys_mode()) {
-            (ChatBackend::Local { .. }, true) => {
-                "While a turn runs, Ctrl-C stops it and keeps this chat open; a message typed then steers it."
-            }
-            (ChatBackend::Live { .. }, true) => {
+        match self.keys_mode() {
+            true if self.waits_only() => {
                 "While a turn runs, Ctrl-C stops waiting for it (the daemon still finishes it and saves the reply to this session); a message typed then steers it."
             }
-            (_, false) => "Each message runs to completion before the next line is read.",
+            true => {
+                "While a turn runs, Ctrl-C stops it and keeps this chat open; a message typed then steers it."
+            }
+            false => "Each message runs to completion before the next line is read.",
         }
     }
 
