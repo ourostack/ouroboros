@@ -272,13 +272,59 @@ pub(crate) fn build_body_with_limit(
     Ok(body)
 }
 
+/// A finished `function_call` item, held until the response ends: only `response.completed`
+/// says the call belongs to a whole response (a dropped connection may never finish it, and an
+/// incomplete response may have cut the call short).
+struct HeldCall {
+    id: String,
+    name: String,
+    input: Result<Value, String>,
+    status: Option<String>,
+}
+
 #[derive(Default)]
 pub struct ResponsesDecoder {
-    saw_call: bool,
+    calls: Vec<HeldCall>,
     done: bool,
 }
 
 impl ResponsesDecoder {
+    /// The held calls that are safe to run. A call the response itself marks `incomplete` never
+    /// runs. In a completed response every other call runs, and arguments that are not JSON
+    /// fail it; in an incomplete one (`max_output_tokens`) only calls marked `completed` whose
+    /// arguments parse run, and an incomplete response stopped for any other reason runs none.
+    fn release_calls(
+        &mut self,
+        incomplete: Option<&StopReason>,
+    ) -> Result<Vec<ModelEvent>, ModelError> {
+        let mut out = Vec::new();
+        for call in std::mem::take(&mut self.calls) {
+            let status = call.status.as_deref();
+            let whole = match incomplete {
+                None => status != Some("incomplete"),
+                Some(stop) => *stop == StopReason::MaxTokens && status == Some("completed"),
+            };
+            if !whole {
+                continue;
+            }
+            match call.input {
+                Ok(input) => out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                    id: call.id,
+                    name: call.name,
+                    input,
+                })),
+                Err(_) if incomplete.is_some() => {}
+                Err(e) => {
+                    return Err(ModelError::Invalid(format!(
+                        "tool `{}` arguments are not JSON: {e}",
+                        call.name
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn terminal(&mut self, response: &Value, stop: StopReason) -> Vec<ModelEvent> {
         self.done = true;
         let u = &response["usage"];
@@ -328,34 +374,30 @@ impl Decoder for ResponsesDecoder {
             "response.output_item.done" => {
                 let item = &v["item"];
                 if item["type"] == "function_call" {
-                    let name = item["name"].as_str().unwrap_or_default();
                     let args = item["arguments"].as_str().unwrap_or_default();
                     let input = if args.trim().is_empty() {
-                        json!({})
+                        Ok(json!({}))
                     } else {
-                        serde_json::from_str(args).map_err(|e| {
-                            ModelError::Invalid(format!(
-                                "tool `{name}` arguments are not JSON: {e}"
-                            ))
-                        })?
+                        serde_json::from_str(args).map_err(|e| e.to_string())
                     };
                     let id = item["call_id"]
                         .as_str()
                         .or_else(|| item["id"].as_str())
                         .unwrap_or_default();
-                    self.saw_call = true;
-                    out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                    self.calls.push(HeldCall {
                         id: id.to_string(),
-                        name: name.to_string(),
+                        name: item["name"].as_str().unwrap_or_default().to_string(),
                         input,
-                    }));
+                        status: item["status"].as_str().map(str::to_string),
+                    });
                 }
             }
             "response.completed" => {
-                let stop = if self.saw_call {
-                    StopReason::ToolUse
-                } else {
+                out.extend(self.release_calls(None)?);
+                let stop = if out.is_empty() {
                     StopReason::EndTurn
+                } else {
+                    StopReason::ToolUse
                 };
                 out.extend(self.terminal(&v["response"], stop));
             }
@@ -364,6 +406,7 @@ impl Decoder for ResponsesDecoder {
                     Some("max_output_tokens") | None => StopReason::MaxTokens,
                     Some(other) => StopReason::Other(other.to_string()),
                 };
+                out.extend(self.release_calls(Some(&stop))?);
                 out.extend(self.terminal(&v["response"], stop));
             }
             "response.failed" => {
@@ -391,6 +434,7 @@ impl Decoder for ResponsesDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
+        // A dropped connection: the held calls are discarded, never run from a partial response.
         Err(ModelError::Unavailable(
             "stream ended before response.completed".into(),
         ))

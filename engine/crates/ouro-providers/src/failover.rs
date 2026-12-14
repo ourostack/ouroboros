@@ -71,7 +71,11 @@ impl AccountPool {
 
     /// Cools an account down for `retry_after_ms` (or the pool default); returns the end time.
     pub fn cool_down(&self, index: usize, retry_after_ms: Option<u64>) -> Option<u64> {
-        let until = self.clock.now_ms() + retry_after_ms.unwrap_or(self.default_cooldown_ms);
+        // Saturating: a huge `Retry-After` parks the account "forever", never wraps to "now".
+        let until = self
+            .clock
+            .now_ms()
+            .saturating_add(retry_after_ms.unwrap_or(self.default_cooldown_ms));
         let mut s = lock(&self.state);
         let slot = s.until_ms.get_mut(index)?;
         *slot = (*slot).max(until);

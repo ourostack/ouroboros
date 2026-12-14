@@ -10,6 +10,7 @@ pub mod factory;
 pub mod failover;
 pub mod media;
 pub mod responses;
+pub mod retry;
 pub mod sse;
 pub mod transport;
 pub mod wire;
@@ -29,9 +30,16 @@ pub use copilot::{
 pub use factory::{BuildContext, ProviderSettings, build_executor};
 pub use failover::{AccountPool, FailoverChain, FailoverEntry, FailoverTransition, PooledExecutor};
 pub use responses::{OpenAiResponsesProvider, ResponsesConfig};
+pub use retry::{
+    GiveUpReason, RecordingSleeper, RetryDecision, RetryPolicy, RetryingExecutor, Sleeper,
+    ThreadSleeper,
+};
 pub use sse::{SseEvent, SseParser, SseReader};
 pub use transport::{
     FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport, TransportConfig,
     TransportError, UreqTransport,
 };
-pub use wire::{map_http_error, quota_retry_after_ms};
+pub use wire::{
+    MAX_RETRY_AFTER_MS, map_http_error, map_http_error_at, parse_http_date_ms,
+    quota_retry_after_ms, retry_after_hint_ms, retry_after_ms_at,
+};
