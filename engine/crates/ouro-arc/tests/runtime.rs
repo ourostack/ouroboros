@@ -650,7 +650,8 @@ fn concurrent_sqlite_connections_cas_pending_to_executing_allows_exactly_one_win
     let store_b = store_in(b.path());
 
     for round in 0..10u64 {
-        let cp = checkpoint(round * 10);
+        let mut cp = checkpoint(round * 10);
+        cp.id = format!("appr-cas-round-{round}");
         store_a.put(&cp).unwrap();
 
         let seen_a = store_a
