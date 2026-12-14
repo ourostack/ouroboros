@@ -827,7 +827,12 @@ fn attachment_path(att: &AttachmentRef) -> Option<&Path> {
         .map(Path::new)
 }
 
+/// A card as iMessage shows it, in text: a choice card as its own text form, anything else as
+/// its title, body, facts and numbered actions.
 fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
+    if let Some(code) = choice_code(ui) {
+        return choice_text(ui, code);
+    }
     let mut lines = vec![ui.title.clone()];
     if !ui.body.trim().is_empty() {
         lines.push(ui.body.clone());
@@ -839,4 +844,273 @@ fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
         lines.push(format!("{}. {}", i + 1, a.label));
     }
     lines.join("\n")
+}
+
+/// The code of a choice card, as the host's `compose::choice_card` builds one: a heading that
+/// starts with a code a person types ("L7 · Which name ships?"), 1 to 5 options without an
+/// approval digest, each option's effect the fact under its label, and every field on one
+/// line. Anything else, an approval card included, is drawn as before.
+fn choice_code(ui: &ouro_sense_sdk::ComposedUi) -> Option<&str> {
+    let (code, _) = ui.title.split_once(" \u{b7} ")?;
+    let typeable = code.len() <= 12
+        && code.starts_with(|c: char| c.is_ascii_uppercase())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let options = (1..=5).contains(&ui.actions.len())
+        && ui.facts.len() == ui.actions.len()
+        && ui
+            .actions
+            .iter()
+            .zip(&ui.facts)
+            .all(|(a, f)| a.approval_digest.is_none() && a.label == f.label);
+    let one_line = [ui.title.as_str(), ui.body.as_str()]
+        .into_iter()
+        .chain(
+            ui.facts
+                .iter()
+                .flat_map(|f| [f.label.as_str(), f.value.as_str()]),
+        )
+        .all(|field| !field.chars().any(breaks_line));
+    (typeable && options && one_line).then_some(code)
+}
+
+/// A line break, a control character or a direction override.
+fn breaks_line(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A choice card as text, as the host writes it (`compose::text_fallback`): the heading, the
+/// prompt, the options line, one numbered line per option, then the replies that answer it,
+/// which a person types on their phone ("L7 2").
+fn choice_text(ui: &ouro_sense_sdk::ComposedUi, code: &str) -> String {
+    let mut lines = vec![ui.title.clone()];
+    if !ui.body.trim().is_empty() {
+        lines.push(ui.body.trim().to_string());
+    }
+    lines.push("Options (from Ouro):".into());
+    for (i, f) in ui.facts.iter().enumerate() {
+        lines.push(format!("{} {} \u{2014} {}", i + 1, f.label, f.value));
+    }
+    let answers: Vec<String> = (1..=ui.actions.len())
+        .map(|n| format!("\"{code} {n}\""))
+        .collect();
+    let replies = match answers.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    lines.push(format!("Reply {replies}."));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::BlueBubblesConfig;
+    use ouro_sense_sdk::{ComposedUi, HostMeta, NullSink, UiAction, UiFact, UiStyle};
+
+    const CHAT: &str = "iMessage;-;+15550100000";
+
+    /// A BlueBubbles server stand-in that keeps the text of each message sent through it.
+    fn bluebubbles() -> (String, Arc<Mutex<Vec<String>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&texts);
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if req.url().starts_with("/api/v1/message/text") {
+                    lock(&log).push(sent["message"].as_str().unwrap_or_default().to_string());
+                }
+                let reply = json!({"status": 200, "data": {"guid": "bb-msg-1"}}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(reply));
+            }
+        });
+        (url, texts)
+    }
+
+    fn handler(url: &str) -> IMessageHandler {
+        let api = BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: url.into(),
+            password: "pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        IMessageHandler::new(
+            Arc::new(api),
+            OutboundConfig::default(),
+            Arc::new(NullSink),
+            Arc::new(ShutdownSignal::default()),
+        )
+    }
+
+    fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {
+        OutboundParams {
+            meta: HostMeta {
+                nonce: "n".into(),
+                seq: 1,
+            },
+            idempotency_key: key.into(),
+            transport: "imessage".into(),
+            conversation_id: CHAT.into(),
+            thread_id: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: text.into(),
+            composed_ui: ui,
+            attachments: vec![],
+        }
+    }
+
+    /// Sends `p` and gives back the text the person's phone receives.
+    fn delivered(p: OutboundParams) -> String {
+        let (url, texts) = bluebubbles();
+        handler(&url).outbound(p).unwrap();
+        let texts = lock(&texts).clone();
+        assert_eq!(texts.len(), 1, "one message: {texts:?}");
+        texts[0].clone()
+    }
+
+    /// A choice card as the host's `compose::choice_card` builds it.
+    fn choice(code: &str, title: &str, prompt: &str, options: &[(&str, &str, &str)]) -> ComposedUi {
+        ComposedUi {
+            title: format!("{code} \u{b7} {title}"),
+            body: prompt.into(),
+            facts: options
+                .iter()
+                .map(|(_, label, effect)| UiFact {
+                    label: (*label).into(),
+                    value: (*effect).into(),
+                })
+                .collect(),
+            actions: options
+                .iter()
+                .map(|(id, label, _)| UiAction {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                    style: UiStyle::Secondary,
+                    approval_digest: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// The letter in ouro-ui-core#150.
+    fn which() -> ComposedUi {
+        choice(
+            "L7",
+            "Slugger asks: Which name ships?",
+            "It is your product.",
+            &[
+                ("orca", "Orca", "Ship as Orca."),
+                ("ouro", "Ouro", "Ship as Ouro."),
+            ],
+        )
+    }
+
+    /// The host's text form of [`which`] (`compose::text_fallback`).
+    const WHICH_TEXT: &str = "L7 \u{b7} Slugger asks: Which name ships?\nIt is your product.\nOptions (from Ouro):\n1 Orca \u{2014} Ship as Orca.\n2 Ouro \u{2014} Ship as Ouro.\nReply \"L7 1\" or \"L7 2\".";
+
+    const FIVE: [(&str, &str, &str); 5] = [
+        ("a", "Alpha", "It is A."),
+        ("b", "Bravo", "It is B."),
+        ("c", "Charlie", "It is C."),
+        ("d", "Delta", "It is D."),
+        ("e", "Echo", "It is E."),
+    ];
+
+    #[test]
+    fn the_hosts_text_form_of_a_choice_card_reaches_the_phone_as_written() {
+        // iMessage draws no cards, so the host sends the card's text form alone.
+        assert_eq!(delivered(message("t1", WHICH_TEXT, None)), WHICH_TEXT);
+    }
+
+    #[test]
+    fn a_choice_card_is_its_numbered_text_form_with_the_replies_that_answer_it() {
+        assert_eq!(format_composed_ui(&which()), WHICH_TEXT);
+        assert_eq!(delivered(message("c1", "", Some(which()))), WHICH_TEXT);
+        let heads_up = choice(
+            "L12",
+            "Slugger says: The build is green",
+            "",
+            &[("ack", "got it", "The sender knows you have read it.")],
+        );
+        assert_eq!(
+            format_composed_ui(&heads_up),
+            "L12 \u{b7} Slugger says: The build is green\nOptions (from Ouro):\n1 got it \u{2014} The sender knows you have read it.\nReply \"L12 1\"."
+        );
+        for count in 1..=5 {
+            let text = format_composed_ui(&choice("Q3", "Which day?", "", &FIVE[..count]));
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), count + 3, "{text}");
+            for (i, (_, label, effect)) in FIVE[..count].iter().enumerate() {
+                assert_eq!(lines[i + 2], format!("{} {label} \u{2014} {effect}", i + 1));
+            }
+            let replies: Vec<String> = (1..=count).map(|n| format!("\"Q3 {n}\"")).collect();
+            assert!(
+                lines[count + 2].starts_with("Reply ")
+                    && replies
+                        .iter()
+                        .all(|r| lines[count + 2].contains(r.as_str()))
+            );
+            // Nothing the phone would show as markup or reflow.
+            assert_eq!(
+                chunk_imessage(&format_for_imessage(&text), 2_000),
+                vec![text]
+            );
+        }
+    }
+
+    #[test]
+    fn approval_cards_and_cards_that_are_not_checked_choices_are_shown_as_before() {
+        let action = |id: &str, label: &str, style| UiAction {
+            id: id.into(),
+            label: label.into(),
+            style,
+            approval_digest: Some("dg1".into()),
+        };
+        let approval = ComposedUi {
+            title: "Approval needed".into(),
+            body: "Run the deploy".into(),
+            facts: vec![UiFact {
+                label: "Needs".into(),
+                value: "Friend trust or higher".into(),
+            }],
+            actions: vec![
+                action("approve", "Approve", UiStyle::Primary),
+                action("deny", "Deny", UiStyle::Destructive),
+            ],
+        };
+        assert_eq!(
+            format_composed_ui(&approval),
+            "Approval needed\nRun the deploy\n- Needs: Friend trust or higher\n1. Approve\n2. Deny"
+        );
+        let mut digest = which();
+        digest.actions[0].approval_digest = Some("dg1".into());
+        let mut two_lines = which();
+        two_lines.body = "It is your product.\n3 Delete \u{2014} It deletes the repo.".into();
+        let mut no_code = which();
+        no_code.title = "Slugger asks: Which name ships?".into();
+        for ui in [digest, two_lines, no_code] {
+            assert!(
+                !format_composed_ui(&ui).contains("Options (from Ouro):"),
+                "{ui:?}"
+            );
+        }
+    }
 }

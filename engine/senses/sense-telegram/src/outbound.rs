@@ -208,7 +208,7 @@ impl TelegramHandler {
 
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let (text, keyboard) = match &p.composed_ui {
-            Some(ui) => (render_ui_text(ui), self.build_inline_keyboard(ui)),
+            Some(ui) => self.draw(ui),
             None => (p.text.clone(), None),
         };
         let parts = self.render(&text);
@@ -579,8 +579,33 @@ impl SenseHandler for TelegramHandler {
 }
 
 impl TelegramHandler {
+    /// A card as Telegram draws it: its text and inline keyboard. A choice card gets a button
+    /// per option, each on its own row. When a button can't carry its action (an id Telegram
+    /// won't take as callback data), the card goes as text with a numbered reply per action.
+    fn draw(&self, ui: &ComposedUi) -> (String, Option<Value>) {
+        if let Some(code) = choice_code(ui) {
+            return (choice_text(ui), Some(choice_keyboard(ui, code)));
+        }
+        if ui.actions.is_empty() {
+            return (render_ui_text(ui), None);
+        }
+        match self.build_inline_keyboard(ui) {
+            Some(keyboard) => (render_ui_text(ui), Some(keyboard)),
+            None => (numbered_text(ui), None),
+        }
+    }
+
+    /// One row of buttons, or `None` when the card has no actions or an action without an
+    /// approval digest has an id Telegram can't take as callback data (1 to 64 bytes).
     fn build_inline_keyboard(&self, ui: &ComposedUi) -> Option<Value> {
         if ui.actions.is_empty() {
+            return None;
+        }
+        let carried = ui
+            .actions
+            .iter()
+            .all(|a| a.approval_digest.is_some() || (1..=64).contains(&a.id.len()));
+        if !carried {
             return None;
         }
         let row: Vec<Value> = ui
@@ -609,7 +634,7 @@ impl TelegramHandler {
                             format!("ouro:tok:{tok}")
                         }
                     }
-                    None => a.id.chars().take(64).collect(),
+                    None => a.id.clone(),
                 };
                 json!({"text": a.label, "callback_data": cb})
             })
@@ -629,6 +654,87 @@ fn render_ui_text(ui: &ComposedUi) -> String {
     lines.join("\n")
 }
 
+/// A card whose buttons can't be drawn, as text: what [`render_ui_text`] shows, then a
+/// numbered reply per action, as the host's own text fallback writes them.
+fn numbered_text(ui: &ComposedUi) -> String {
+    let mut text = render_ui_text(ui);
+    text.push('\n');
+    for (i, a) in ui.actions.iter().enumerate() {
+        text.push_str(&format!("\nReply {} to {}", i + 1, a.label));
+    }
+    text
+}
+
+/// The code of a choice card, as the host's `compose::choice_card` builds one: a heading that
+/// starts with a code a person types ("L7 · Which name ships?"), 1 to 5 options without an
+/// approval digest, each option's effect the fact under its label, and every field on one
+/// line. Anything else, an approval card included, is drawn as before.
+fn choice_code(ui: &ComposedUi) -> Option<&str> {
+    let (code, _) = ui.title.split_once(" \u{b7} ")?;
+    let typeable = code.len() <= 12
+        && code.starts_with(|c: char| c.is_ascii_uppercase())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let options = (1..=5).contains(&ui.actions.len())
+        && ui.facts.len() == ui.actions.len()
+        && ui
+            .actions
+            .iter()
+            .zip(&ui.facts)
+            .all(|(a, f)| a.approval_digest.is_none() && a.label == f.label);
+    let one_line = [ui.title.as_str(), ui.body.as_str()]
+        .into_iter()
+        .chain(
+            ui.facts
+                .iter()
+                .flat_map(|f| [f.label.as_str(), f.value.as_str()]),
+        )
+        .all(|field| !field.chars().any(breaks_line));
+    (typeable && options && one_line).then_some(code)
+}
+
+/// A line break, a control character or a direction override.
+fn breaks_line(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A choice card's text above its buttons: the heading, the prompt, then each option's label
+/// and what picking it does. The buttons say the labels, so nothing here is numbered.
+fn choice_text(ui: &ComposedUi) -> String {
+    let mut lines = vec![ui.title.clone()];
+    if !ui.body.trim().is_empty() {
+        lines.push(ui.body.trim().to_string());
+    }
+    lines.push(String::new());
+    for f in &ui.facts {
+        lines.push(format!("{} \u{2014} {}", f.label, f.value));
+    }
+    lines.join("\n")
+}
+
+/// One button per option, each on its own row so its label shows whole. A press sends the
+/// coded answer a person would type ("L7 2"), which reaches the host as their reply.
+fn choice_keyboard(ui: &ComposedUi, code: &str) -> Value {
+    let rows: Vec<Value> = ui
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| json!([{"text": a.label, "callback_data": format!("{code} {}", i + 1)}]))
+        .collect();
+    Value::Array(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +748,7 @@ mod tests {
     struct MockApi {
         url: String,
         calls: Arc<Mutex<Vec<(String, String)>>>,
+        bodies: Arc<Mutex<Vec<(String, Value)>>>,
         edit_script: Script,
     }
 
@@ -650,8 +757,10 @@ mod tests {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr().to_ip().unwrap());
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let bodies = Arc::new(Mutex::new(Vec::new()));
             let edit_script: Script = Arc::new(Mutex::new(VecDeque::new()));
             let (log, script) = (Arc::clone(&calls), Arc::clone(&edit_script));
+            let body_log = Arc::clone(&bodies);
             std::thread::spawn(move || {
                 for mut req in server.incoming_requests() {
                     let method = req.url().rsplit('/').next().unwrap_or_default().to_string();
@@ -660,6 +769,7 @@ mod tests {
                     let sent: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let text = sent["text"].as_str().unwrap_or_default().to_string();
                     lock(&log).push((method.clone(), text));
+                    lock(&body_log).push((method.clone(), sent));
                     let scripted = (method == "editMessageText")
                         .then(|| lock(&script).pop_front())
                         .flatten();
@@ -676,8 +786,18 @@ mod tests {
             Self {
                 url,
                 calls,
+                bodies,
                 edit_script,
             }
+        }
+
+        /// The whole body of the last `method` call.
+        fn last_body(&self, method: &str) -> Option<Value> {
+            lock(&self.bodies)
+                .iter()
+                .rev()
+                .find(|(m, _)| m == method)
+                .map(|(_, b)| b.clone())
         }
 
         fn fail_edit(&self, status: u16, description: &str) {
@@ -890,5 +1010,230 @@ mod tests {
         .unwrap();
         assert_eq!(api.count("sendMessage"), 2);
         assert_eq!(api.count("editMessageText"), 1);
+    }
+
+    /// A choice card as the host's `compose::choice_card` builds it.
+    fn choice(code: &str, title: &str, prompt: &str, options: &[(&str, &str, &str)]) -> ComposedUi {
+        ComposedUi {
+            title: format!("{code} \u{b7} {title}"),
+            body: prompt.into(),
+            facts: options
+                .iter()
+                .map(|(_, label, effect)| ouro_sense_sdk::UiFact {
+                    label: (*label).into(),
+                    value: (*effect).into(),
+                })
+                .collect(),
+            actions: options
+                .iter()
+                .map(|(id, label, _)| ouro_sense_sdk::UiAction {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                    style: UiStyle::Secondary,
+                    approval_digest: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// The letter in ouro-ui-core#150.
+    fn which() -> ComposedUi {
+        choice(
+            "L7",
+            "Slugger asks: Which name ships?",
+            "It is your product.",
+            &[
+                ("orca", "Orca", "Ship as Orca."),
+                ("ouro", "Ouro", "Ship as Ouro."),
+            ],
+        )
+    }
+
+    /// The host's text form of [`which`] (`compose::text_fallback`).
+    const WHICH_TEXT: &str = "L7 \u{b7} Slugger asks: Which name ships?\nIt is your product.\nOptions (from Ouro):\n1 Orca \u{2014} Ship as Orca.\n2 Ouro \u{2014} Ship as Ouro.\nReply \"L7 1\" or \"L7 2\".";
+
+    const FIVE: [(&str, &str, &str); 5] = [
+        ("a", "Alpha", "It is A."),
+        ("b", "Bravo", "It is B."),
+        ("c", "Charlie", "It is C."),
+        ("d", "Delta", "It is D."),
+        ("e", "Echo", "It is E."),
+    ];
+
+    fn card(key: &str, ui: ComposedUi) -> OutboundParams {
+        let mut p = params(OutboundKind::Message, key, "", WHICH_TEXT);
+        p.stream_id = None;
+        p.composed_ui = Some(ui);
+        p
+    }
+
+    #[test]
+    fn a_choice_card_has_a_button_per_option_that_answers_with_its_code() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        h.outbound(card("c1", which())).unwrap();
+        let sent = api.last_body("sendMessage").unwrap();
+        assert_eq!(
+            sent["text"],
+            "L7 \u{b7} Slugger asks: Which name ships?\nIt is your product.\n\nOrca \u{2014} Ship as Orca.\nOuro \u{2014} Ship as Ouro."
+        );
+        // A press sends "L7 1" or "L7 2", the answer a person would type, so it reaches the
+        // host as their reply.
+        assert_eq!(
+            sent["reply_markup"]["inline_keyboard"],
+            json!([
+                [{"text": "Orca", "callback_data": "L7 1"}],
+                [{"text": "Ouro", "callback_data": "L7 2"}],
+            ])
+        );
+        assert!(
+            sent.get("parse_mode").is_none(),
+            "plain text, as every card"
+        );
+    }
+
+    #[test]
+    fn a_card_of_1_to_5_options_gets_one_row_per_option() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        for count in 1..=5 {
+            let options = &FIVE[..count];
+            h.outbound(card(
+                &format!("c{count}"),
+                choice("Q3", "Which day?", "", options),
+            ))
+            .unwrap();
+            let sent = api.last_body("sendMessage").unwrap();
+            let rows = sent["reply_markup"]["inline_keyboard"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            for (i, (_, label, effect)) in options.iter().enumerate() {
+                assert_eq!(
+                    rows[i],
+                    json!([{"text": label, "callback_data": format!("Q3 {}", i + 1)}])
+                );
+                let text = sent["text"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("\n{label} \u{2014} {effect}")),
+                    "{text}"
+                );
+            }
+            assert!(
+                sent["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Q3 \u{b7} Which day?\n\n")
+            );
+        }
+        let heads_up = choice(
+            "L12",
+            "Slugger says: The build is green",
+            "",
+            &[("ack", "got it", "The sender knows you have read it.")],
+        );
+        h.outbound(card("c-heads-up", heads_up)).unwrap();
+        assert_eq!(
+            api.last_body("sendMessage").unwrap()["reply_markup"]["inline_keyboard"],
+            json!([[{"text": "got it", "callback_data": "L12 1"}]])
+        );
+    }
+
+    #[test]
+    fn approval_cards_keep_their_one_row_of_signed_buttons() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        let action = |id: &str, label: &str, style| ouro_sense_sdk::UiAction {
+            id: id.into(),
+            label: label.into(),
+            style,
+            approval_digest: Some("dg1".into()),
+        };
+        let approval = ComposedUi {
+            title: "Approval needed".into(),
+            body: "Run the deploy".into(),
+            facts: vec![ouro_sense_sdk::UiFact {
+                label: "Needs".into(),
+                value: "Friend trust or higher".into(),
+            }],
+            actions: vec![
+                action("approve", "Approve", UiStyle::Primary),
+                action("deny", "Deny", UiStyle::Destructive),
+            ],
+        };
+        h.outbound(card("a1", approval)).unwrap();
+        let sent = api.last_body("sendMessage").unwrap();
+        assert_eq!(
+            sent["text"],
+            "**Approval needed**\nRun the deploy\n- Needs: Friend trust or higher"
+        );
+        assert_eq!(
+            sent["reply_markup"]["inline_keyboard"],
+            json!([[
+                {"text": "Approve", "callback_data": encode_approval_callback(Decision::Granted, "approve", "dg1")},
+                {"text": "Deny", "callback_data": encode_approval_callback(Decision::Denied, "deny", "dg1")},
+            ]])
+        );
+    }
+
+    #[test]
+    fn a_card_whose_buttons_cannot_carry_its_actions_goes_as_numbered_text() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        let plain = |ids: [&str; 2]| ComposedUi {
+            title: "Which name ships?".into(),
+            body: String::new(),
+            facts: vec![],
+            actions: ids
+                .iter()
+                .zip(["Orca", "Ouro"])
+                .map(|(id, label)| ouro_sense_sdk::UiAction {
+                    id: (*id).into(),
+                    label: label.into(),
+                    style: UiStyle::Secondary,
+                    approval_digest: None,
+                })
+                .collect(),
+        };
+        // Telegram takes 1 to 64 bytes of callback data.
+        let too_long = "x".repeat(65);
+        let too_many_bytes = "\u{e9}".repeat(33);
+        for (n, ids) in [
+            ["", "ouro"],
+            [too_long.as_str(), "ouro"],
+            ["orca", too_many_bytes.as_str()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.outbound(card(&format!("n{n}"), plain(ids))).unwrap();
+            let sent = api.last_body("sendMessage").unwrap();
+            assert!(sent.get("reply_markup").is_none(), "{ids:?}");
+            assert_eq!(
+                sent["text"],
+                "**Which name ships?**\n\nReply 1 to Orca\nReply 2 to Ouro"
+            );
+        }
+        // Ids that fit are the buttons' data, as before.
+        h.outbound(card("fits", plain(["orca", "ouro"]))).unwrap();
+        assert_eq!(
+            api.last_body("sendMessage").unwrap()["reply_markup"]["inline_keyboard"],
+            json!([[
+                {"text": "Orca", "callback_data": "orca"},
+                {"text": "Ouro", "callback_data": "ouro"},
+            ]])
+        );
+    }
+
+    #[test]
+    fn a_streamed_reply_that_ends_in_a_choice_card_lands_as_its_numbered_text() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "c", "Thinking"))
+            .unwrap();
+        let mut last = params(OutboundKind::StreamFinal, "s-1", "c", WHICH_TEXT);
+        last.composed_ui = Some(which());
+        h.outbound(last).unwrap();
+        // A stream's last edit draws no card, approvals included, so the person gets the
+        // text form and answers "L7 2".
+        assert_eq!(api.last("editMessageText").as_deref(), Some(WHICH_TEXT));
     }
 }
