@@ -592,10 +592,19 @@ struct HeldTool {
     input: Result<Value, String>,
 }
 
+/// Everything from the first tool call on, held in arrival order until the message ends, so
+/// text or thinking that follows a call still comes after it.
+enum Held {
+    Tool(HeldTool),
+    Event(ModelEvent),
+}
+
 #[derive(Default)]
 pub struct AnthropicDecoder {
     blocks: BTreeMap<u64, Partial>,
-    tools: Vec<HeldTool>,
+    held: Vec<Held>,
+    /// A tool call has started: what the message sends from here on is held with it.
+    holding: bool,
     last_index: Option<u64>,
     usage: Usage,
     stop: Option<StopReason>,
@@ -603,11 +612,11 @@ pub struct AnthropicDecoder {
 }
 
 impl AnthropicDecoder {
-    /// Ends the message: releases the held tool calls that are safe to run, then usage and the
-    /// stop reason. A `max_tokens` stop drops the call that was cut (the last block) and any
-    /// call whose arguments do not parse; a refusal drops every call. Otherwise a tool block
-    /// left open, or arguments that are not JSON, fail the response instead of running a
-    /// partial call.
+    /// Ends the message: releases what was held, in order (the tool calls that are safe to run
+    /// and the output that followed them), then usage and the stop reason. A `max_tokens` stop
+    /// drops the call that was cut (the last block) and any call whose arguments do not parse;
+    /// a refusal drops every call. Otherwise a tool block left open, or arguments that are not
+    /// JSON, fail the response instead of running a partial call.
     fn finish_events(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.done = true;
         let stop = self.stop.take().unwrap_or(StopReason::EndTurn);
@@ -623,7 +632,14 @@ impl AnthropicDecoder {
             ));
         }
         let mut out = Vec::new();
-        for tool in std::mem::take(&mut self.tools) {
+        for item in std::mem::take(&mut self.held) {
+            let tool = match item {
+                Held::Event(event) => {
+                    out.push(event);
+                    continue;
+                }
+                Held::Tool(tool) => tool,
+            };
             if refused || (truncated && Some(tool.index) == self.last_index) {
                 continue;
             }
@@ -701,11 +717,14 @@ impl Decoder for AnthropicDecoder {
                         }
                         Partial::Text
                     }
-                    "tool_use" => Partial::Tool {
-                        id: cb["id"].as_str().unwrap_or_default().to_string(),
-                        name: cb["name"].as_str().unwrap_or_default().to_string(),
-                        json: String::new(),
-                    },
+                    "tool_use" => {
+                        self.holding = true;
+                        Partial::Tool {
+                            id: cb["id"].as_str().unwrap_or_default().to_string(),
+                            name: cb["name"].as_str().unwrap_or_default().to_string(),
+                            json: String::new(),
+                        }
+                    }
                     "thinking" => Partial::Thinking {
                         text: cb["thinking"].as_str().unwrap_or_default().to_string(),
                         signature: String::new(),
@@ -754,12 +773,12 @@ impl Decoder for AnthropicDecoder {
                     } else {
                         serde_json::from_str(&json).map_err(|e| e.to_string())
                     };
-                    self.tools.push(HeldTool {
+                    self.held.push(Held::Tool(HeldTool {
                         index,
                         id,
                         name,
                         input,
-                    });
+                    }));
                 }
                 Some(Partial::Thinking { text, signature }) => {
                     out.push(ModelEvent::Block(ContentBlock::Thinking {
@@ -785,13 +804,17 @@ impl Decoder for AnthropicDecoder {
             }
             _ => {}
         }
+        // Once a tool call has started, what follows waits with it and keeps its place.
+        if self.holding && !self.done {
+            self.held.extend(out.drain(..).map(Held::Event));
+        }
         Ok(out)
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         // `message_delta` carried the stop reason, so every block had closed: only the bare
-        // `message_stop` went missing. Anything earlier is a dropped connection, and the held
-        // tool calls are discarded with it.
+        // `message_stop` went missing. Anything earlier is a dropped connection, and the tool
+        // calls held, with what followed them, are discarded with it.
         if self.stop.is_some() {
             return self.finish_events();
         }

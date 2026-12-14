@@ -282,23 +282,40 @@ struct HeldCall {
     status: Option<String>,
 }
 
+/// Everything from the first function call on, held in arrival order until the response ends,
+/// so text that follows a call still comes after it.
+enum Held {
+    Call(HeldCall),
+    Event(ModelEvent),
+}
+
 #[derive(Default)]
 pub struct ResponsesDecoder {
-    calls: Vec<HeldCall>,
+    held: Vec<Held>,
+    /// A function call has started: what the response sends from here on is held with it.
+    holding: bool,
     done: bool,
 }
 
 impl ResponsesDecoder {
-    /// The held calls that are safe to run. A call the response itself marks `incomplete` never
-    /// runs. In a completed response every other call runs, and arguments that are not JSON
-    /// fail it; in an incomplete one (`max_output_tokens`) only calls marked `completed` whose
-    /// arguments parse run, and an incomplete response stopped for any other reason runs none.
+    /// Releases what was held, in order: the calls that are safe to run and the output that
+    /// followed them. A call the response itself marks `incomplete` never runs. In a completed
+    /// response every other call runs, and arguments that are not JSON fail it; in an
+    /// incomplete one (`max_output_tokens`) only calls marked `completed` whose arguments parse
+    /// run, and an incomplete response stopped for any other reason runs none.
     fn release_calls(
         &mut self,
         incomplete: Option<&StopReason>,
     ) -> Result<Vec<ModelEvent>, ModelError> {
         let mut out = Vec::new();
-        for call in std::mem::take(&mut self.calls) {
+        for item in std::mem::take(&mut self.held) {
+            let call = match item {
+                Held::Event(event) => {
+                    out.push(event);
+                    continue;
+                }
+                Held::Call(call) => call,
+            };
             let status = call.status.as_deref();
             let whole = match incomplete {
                 None => status != Some("incomplete"),
@@ -371,9 +388,15 @@ impl Decoder for ResponsesDecoder {
                     out.push(ModelEvent::ThinkingDelta(d.to_string()));
                 }
             }
+            "response.output_item.added" => {
+                if v["item"]["type"] == "function_call" {
+                    self.holding = true;
+                }
+            }
             "response.output_item.done" => {
                 let item = &v["item"];
                 if item["type"] == "function_call" {
+                    self.holding = true;
                     let args = item["arguments"].as_str().unwrap_or_default();
                     let input = if args.trim().is_empty() {
                         Ok(json!({}))
@@ -384,20 +407,23 @@ impl Decoder for ResponsesDecoder {
                         .as_str()
                         .or_else(|| item["id"].as_str())
                         .unwrap_or_default();
-                    self.calls.push(HeldCall {
+                    self.held.push(Held::Call(HeldCall {
                         id: id.to_string(),
                         name: item["name"].as_str().unwrap_or_default().to_string(),
                         input,
                         status: item["status"].as_str().map(str::to_string),
-                    });
+                    }));
                 }
             }
             "response.completed" => {
                 out.extend(self.release_calls(None)?);
-                let stop = if out.is_empty() {
-                    StopReason::EndTurn
-                } else {
+                let ran_a_call = out
+                    .iter()
+                    .any(|e| matches!(e, ModelEvent::Block(ContentBlock::ToolUse { .. })));
+                let stop = if ran_a_call {
                     StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
                 };
                 out.extend(self.terminal(&v["response"], stop));
             }
@@ -430,11 +456,16 @@ impl Decoder for ResponsesDecoder {
             }
             _ => {}
         }
+        // Once a function call has started, what follows waits with it and keeps its place.
+        if self.holding && !self.done {
+            self.held.extend(out.drain(..).map(Held::Event));
+        }
         Ok(out)
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
-        // A dropped connection: the held calls are discarded, never run from a partial response.
+        // A dropped connection: the held calls, and what followed them, are discarded, never
+        // run from a partial response.
         Err(ModelError::Unavailable(
             "stream ended before response.completed".into(),
         ))

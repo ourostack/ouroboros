@@ -8,8 +8,8 @@ mod common;
 
 use common::*;
 use ouro_core::exec::{
-    CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, SeqRng,
-    StopReason, ThinkingConfig,
+    CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelResponse, SeqRng, StopReason, ThinkingConfig, collect_response_streaming,
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::MemorySink;
@@ -1114,6 +1114,85 @@ fn responses_release_only_whole_calls() {
             "content_filter".into()
         )))
     );
+}
+
+/// What the turn loop makes of a stream: the response, and the text it streamed to the person
+/// (`collect_response_streaming` stops streaming once a tool call arrives).
+fn collected(exec: &dyn ModelExecutor, r: &ModelRequest) -> (ModelResponse, String) {
+    let stream = exec.complete(r, &CancelToken::new()).unwrap();
+    let mut streamed = String::new();
+    let response = collect_response_streaming(stream, |d| streamed.push_str(d)).unwrap();
+    (response, streamed)
+}
+
+#[test]
+fn text_after_a_held_tool_call_keeps_its_place() {
+    let expected = vec![
+        ContentBlock::text("Checking."),
+        ContentBlock::tool_use("call_1", "shell", json!({"cmd":"ls"})),
+        ContentBlock::text("Then I'll report."),
+    ];
+
+    // Anthropic: text, a tool call, then more text in the same message.
+    let mut ev = vec![msg_start()];
+    ev.extend(text_block(0, "Checking."));
+    ev.push(tool_start(1, "call_1", "shell"));
+    ev.push(tool_json(1, r#"{"cmd":"ls"}"#));
+    ev.push(block_stop(1));
+    ev.extend(text_block(2, "Then I'll report."));
+    ev.extend([msg_delta("tool_use"), msg_stop()]);
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&sse(&ev)));
+    let (response, streamed) = collected(&anthropic(&t), &req("claude-opus-4-7"));
+    assert_eq!(response.blocks, expected);
+    assert_eq!(response.stop, StopReason::ToolUse);
+    assert_eq!(
+        streamed, "Checking.",
+        "text after a tool call is not streamed"
+    );
+    // Dropped after the call: neither the call nor the text after it is released.
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&sse(&ev[..ev.len() - 3])));
+    let (got, error) = drain(&anthropic(&t), &req("claude-opus-4-7"));
+    assert_eq!(text_of(&got), "Checking.");
+    assert_dropped(&got, error, "anthropic, text after a call");
+
+    // Responses, with and without the `output_item.added` that opens the call.
+    let added = json!({"type":"response.output_item.added",
+                       "item":{"type":"function_call","call_id":"call_1","name":"shell"}});
+    for opened in [true, false] {
+        let mut ev = vec![r_text("Checking.")];
+        if opened {
+            ev.push(added.clone());
+        }
+        ev.extend([
+            r_call("call_1", r#"{"cmd":"ls"}"#, Some("completed")),
+            r_text("Then I'll report."),
+            r_completed(),
+        ]);
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::sse(&sse(&ev)));
+        let (response, streamed) = collected(&responses(&t), &req("gpt-5"));
+        assert_eq!(response.blocks, expected, "opened: {opened}");
+        assert_eq!(response.stop, StopReason::ToolUse);
+        assert_eq!(streamed, "Checking.");
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::sse(&sse(&ev[..ev.len() - 1])));
+        let (got, error) = drain(&responses(&t), &req("gpt-5"));
+        assert_eq!(text_of(&got), "Checking.");
+        assert_dropped(&got, error, "responses, text after a call");
+    }
+    // A call that never ran leaves only its text, and the turn ends rather than waiting on it.
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&sse(&[
+        r_call("call_1", r#"{"cmd""#, Some("incomplete")),
+        r_text("Nothing to run."),
+        r_completed(),
+    ])));
+    let got = events(&responses(&t), &req("gpt-5"));
+    assert!(tool_calls(&got).is_empty());
+    assert_eq!(text_of(&got), "Nothing to run.");
+    assert_eq!(got.last(), Some(&ModelEvent::Stop(StopReason::EndTurn)));
 }
 
 #[test]
