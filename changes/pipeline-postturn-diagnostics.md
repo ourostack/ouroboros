@@ -1,0 +1,1 @@
+- Test diagnostics only: when a `pipeline.test.ts` checkpoint test fails or times out, it now prints how far the turn got and how long each step took, with the number of disk flushes (`fsyncSync`) and their total time. It records no paths or message text. Passing tests print nothing, and no limit, assertion or runtime behavior changed.
