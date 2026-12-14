@@ -13,6 +13,7 @@ import re
 import socket
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -403,6 +404,13 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(r.all_texts()[-1], "now")
         self.assertEqual(r.image_urls(), ["data:image/png;base64,AAA"])
 
+    def test_system_text_is_what_the_system_messages_say(self) -> None:
+        r = self.request([{"role": "system", "content": 'be "brief"'},
+                          {"role": "user", "content": "hi"},
+                          {"role": "system", "content": [{"type": "text", "text": "and kind"}]}])
+        self.assertEqual(r.system_text(), 'be "brief"\nand kind')
+        self.assertEqual(self.request([{"role": "user", "content": "hi"}]).system_text(), "")
+
     def test_matchers_look_at_the_final_message_only(self) -> None:
         r = self.request([{"role": "user", "content": "plan?"},
                           {"role": "tool", "content": '{"stdout": "ok-token"}'}])
@@ -556,6 +564,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
+        self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -573,6 +582,89 @@ class HelperTests(unittest.TestCase):
 
     def test_imessage_turn_keys_follow_the_hosts_scheme(self) -> None:
         self.assertEqual(li.imessage_turn_key("li-b-1"), "imessage:imessage:bb:new-message:li-b-1")
+        self.assertEqual(li.imessage_reaction_key("li-m-tap-1"),
+                         "imessage:imessage:bb:reaction:li-m-tap-1")
+
+    def test_a_heart_tapback_is_a_message_of_its_own_on_the_agents_message(self) -> None:
+        loved = li.heart_tapback("t-1", "bb-out-2", "Dinner at 6pm.")
+        data = loved["data"]
+        self.assertEqual(loved["type"], "new-message")
+        self.assertEqual((data["guid"], data["text"], data["isFromMe"]),
+                         ("t-1", "Loved “Dinner at 6pm.”", False))
+        self.assertEqual((data["associatedMessageGuid"], data["associatedMessageType"],
+                          data["associatedMessageText"]), ("p:0/bb-out-2", 2000, "Dinner at 6pm."))
+        self.assertEqual((data["handle"], data["chats"]), (
+            {"address": li.FRIEND_HANDLE},
+            [{"guid": li.CHAT_GUID, "participants": [{"address": li.FRIEND_HANDLE}]}]))
+        taken_back = li.heart_tapback("t-2", "bb-out-2", "Dinner at 6pm.", removed=True)["data"]
+        self.assertEqual((taken_back["text"], taken_back["associatedMessageType"]),
+                         ("Removed a heart from “Dinner at 6pm.”", 3000))
+        self.assertEqual(li.friend_message("g-1", "hi")["guid"], "g-1")
+
+    def test_markdown_left_and_the_calls_that_show_the_friend_something(self) -> None:
+        self.assertEqual(li.markup_left("### Plan\n**Dinner** is in [Docs](https://x.test)"),
+                         ["#", "**", "]("])
+        self.assertEqual(li.markup_left("Plan\nDinner is in Docs (https://x.test)"), [])
+        calls = [{"method": "GET", "path": "/api/v1/server/info"},
+                 {"method": "POST", "path": "/api/v1/message/text"},
+                 {"method": "POST", "path": "/api/v1/message/bb-out-1/edit"},
+                 {"method": "POST", "path": "/api/v1/message/react"},
+                 {"method": "POST", "path": "/api/v1/chat/c-1/typing"},
+                 {"method": "DELETE", "path": "/api/v1/chat/c-1/typing"},
+                 {"method": "GET", "path": "/api/v1/attachment/a-1/download"}]
+        self.assertEqual([c["path"] for c in li.reply_calls(calls)],
+                         [c["path"] for c in calls[1:6]])
+        self.assertEqual(li.reply_calls([]), [])
+
+    def test_read_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "records.jsonl"
+            self.assertEqual(li.read_jsonl(path), [])
+            path.write_text('{"event": "turnStart"}\n\nnot json\n[2]\n')
+            self.assertEqual(li.read_jsonl(path), [{"event": "turnStart"}, "not json", [2]])
+
+    def test_quiet_hours_status_follows_the_daemons_arithmetic(self) -> None:
+        day, hour = 86_400_000, 3_600_000
+        midnight = 20_000 * day
+
+        def ends(at: int, start: int = 22, end: int = 7, offset: int = 0) -> Optional[int]:
+            status = li.quiet_hours_status(start, end, offset, at)
+            self.assertEqual(status["active"], status["ends_at_ms"] is not None)
+            return status["ends_at_ms"]
+
+        self.assertEqual(li.quiet_hours_status(22, 7, 0, midnight + 23 * hour), {
+            "start_hour": 22, "end_hour": 7, "utc_offset_minutes": 0, "active": True,
+            "ends_at_ms": midnight + day + 7 * hour})
+        self.assertEqual(ends(midnight + 22 * hour), midnight + day + 7 * hour)
+        self.assertEqual(ends(midnight + 3 * hour), midnight + 7 * hour)
+        self.assertIsNone(ends(midnight + 7 * hour))
+        self.assertIsNone(ends(midnight + 12 * hour))
+        self.assertEqual(ends(midnight + 10 * hour, 9, 17), midnight + 17 * hour)
+        self.assertIsNone(ends(midnight + 17 * hour, 9, 17))
+        self.assertIsNone(ends(midnight + 8 * hour, 9, 17))
+        # UTC-8: 06:00 UTC is 22:00 the evening before, so the hours end at 07:00 local, 15:00 UTC.
+        self.assertEqual(ends(midnight + 6 * hour, offset=-480), midnight + 15 * hour)
+
+    def test_the_scheduler_block_is_quiet_hours_in_utc_and_idle_reflection(self) -> None:
+        self.assertEqual(li.scheduler_block(), {
+            "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": 0},
+            "autoReflectIdleMinutes": 15})
+        self.assertEqual(li.scheduler_block(24)["quietHours"]["startHour"], 24)
+
+    def test_the_hooks_record_what_they_are_handed_and_the_start_hook_adds_the_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hooks = li.lived_in_hooks(Path(tmp))["hooks"]
+            self.assertEqual([(h["event"], h["matcher"]) for h in hooks],
+                             [("turnStart", "imessage"), ("turnEnd", "imessage")])
+            for hook, name, says in ((hooks[0], "turn-start.jsonl", li.HOOK_NOTE + "\n"),
+                                     (hooks[1], "turn-end.jsonl", "")):
+                action = hook["action"]
+                for n in (1, 2):
+                    ran = subprocess.run([action["command"], *action["args"]],
+                                         input=json.dumps({"n": n}), capture_output=True,
+                                         text=True, timeout=10, check=True)
+                    self.assertEqual(ran.stdout, says)
+                self.assertEqual(li.read_jsonl(Path(tmp) / name), [{"n": 1}, {"n": 2}])
 
     def test_extra_senses_are_enabled_only_when_asked(self) -> None:
         self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
@@ -661,6 +753,25 @@ class HelperTests(unittest.TestCase):
         empty = self.world_with_db("")
         self.assertIsNone(empty.turn(key))
         self.assertEqual(empty.answer_sends(key), [])
+
+    def test_what_a_sense_handed_the_daemon_comes_from_the_inbound_journal(self) -> None:
+        payload = {"sense_id": "imessage", "key": "k-1", "params": {"content_blocks": []}}
+        world = self.world_with_db(
+            "CREATE TABLE inbound_journal (idempotency_key TEXT, payload TEXT);"
+            f"INSERT INTO inbound_journal VALUES ('k-1', '{json.dumps(payload)}'),"
+            " ('k-2', 'not json'), ('k-3', '[1]');")
+        self.assertEqual(world.inbound("k-1"), payload)
+        for key in ("k-2", "k-3", "never"):
+            with self.subTest(key=key):
+                self.assertIsNone(world.inbound(key))
+        self.assertIsNone(self.world_with_db("").inbound("k-1"))
+
+    def test_an_agent_setting_is_written_into_agent_json(self) -> None:
+        world = self.world_with_db("")
+        world.set_agent_setting("scheduler", li.scheduler_block())
+        agent = json.loads((world.bundle / "agent.json").read_text())
+        self.assertEqual(agent["scheduler"], li.scheduler_block())
+        self.assertEqual(agent["name"], li.AGENT_NAME)
 
     def test_a_turn_is_settled_once_the_journal_completes_it(self) -> None:
         world = self.world_with_db(self.JOURNAL)
@@ -814,9 +925,11 @@ class WorldDoorTests(unittest.TestCase):
         world.webhooks["g-1"] = {"type": "new-message", "data": {"guid": "g-1"}}
         self.assertEqual(world.redeliver("g-1"), 200)
         self.assertEqual(world.post_webhook({"type": "x"}, "stale-1"), 401)
+        self.assertEqual(world.webhook_answer({"type": "y"}), (200, {}))
         self.assertEqual(catcher.seen, [
             (f"/bluebubbles-webhook?secret={world.webhook_secret}", world.webhooks["g-1"]),
-            ("/bluebubbles-webhook?secret=stale-1", {"type": "x"})])
+            ("/bluebubbles-webhook?secret=stale-1", {"type": "x"}),
+            (f"/bluebubbles-webhook?secret={world.webhook_secret}", {"type": "y"})])
 
 
 class ScorecardTests(unittest.TestCase):
