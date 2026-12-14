@@ -5403,7 +5403,7 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
             .unwrap();
         drop(cli_store);
 
-        clock.advance(15_000);
+        clock.advance(60_000);
         assert_eq!(rig.host.poll_outage_replays(), 1);
         wait_for("replayed after live owner retired", || {
             turn(&rig, "m-live-owner").0 == TurnStatus::Completed
@@ -5591,7 +5591,7 @@ fn transient_snapshot_read_error_after_unknown_or_already_claimed_retries_cleanl
         assert!(runner.heard.lock().unwrap().is_empty());
 
         // Subsequent retry when snapshot is readable reconciles cleanly and completes!
-        clock.advance(15_000);
+        clock.advance(60_000);
         assert_eq!(rig.host.poll_outage_replays(), 1);
         wait_for(
             "retry after transient snapshot read failure completes",
