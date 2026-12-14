@@ -24,8 +24,8 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -267,9 +267,15 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     }
 }
 
-fn active_claims() -> &'static Mutex<HashSet<String>> {
-    static CLAIMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+fn active_claims() -> &'static Mutex<HashMap<String, usize>> {
+    static CLAIMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
     CLAIMS.get_or_init(Mutex::default)
+}
+
+fn next_claim_id(rng: &dyn Rng) -> String {
+    static NEXT_CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("claim-{seq}-{}", random_hex(rng, 8))
 }
 
 fn is_claim_active_in_process(claim_id: &str) -> bool {
@@ -277,7 +283,10 @@ fn is_claim_active_in_process(claim_id: &str) -> bool {
         && active_claims()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(claim_id)
+            .get(claim_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
 }
 
 struct ActiveClaimGuard {
@@ -286,20 +295,26 @@ struct ActiveClaimGuard {
 
 impl ActiveClaimGuard {
     fn enter(claim_id: String) -> Self {
-        active_claims()
+        let mut claims = active_claims()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(claim_id.clone());
+            .unwrap_or_else(PoisonError::into_inner);
+        *claims.entry(claim_id.clone()).or_insert(0) += 1;
         Self { claim_id }
     }
 }
 
 impl Drop for ActiveClaimGuard {
     fn drop(&mut self) {
-        active_claims()
+        let mut claims = active_claims()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.claim_id);
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = claims.get_mut(&self.claim_id) {
+            if *count <= 1 {
+                claims.remove(&self.claim_id);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -747,7 +762,7 @@ pub fn resume_turn_durable_with_liveness(
             };
             let owner_pid = std::process::id();
             let owner_host = local_host_id().to_string();
-            let claim_id = format!("claim-{}", random_hex(deps.rng, 8));
+            let claim_id = next_claim_id(deps.rng);
             let lease_ms = cfg.execution_lease_ms.max(100);
             let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
             let _claim_guard = ActiveClaimGuard::enter(claim_id.clone());
