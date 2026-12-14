@@ -69,9 +69,22 @@ pub enum ApprovalStage {
     Pending,
     /// Expiry ownership has been reserved via atomic CAS before persisting history and
     /// retiring the expired checkpoint (and any retained predecessor). Strictly
-    /// non-executable: can never be approved or executed, and crashes in this stage
-    /// resume the idempotent expiry preservation and atomic retirement path cleanly.
-    Expiring,
+    /// non-executable: can never be approved or executed. Carries cross-process ownership
+    /// and lease metadata so competing processes never concurrently mutate or commit
+    /// session history while a live owner is finishing expiry; dead owners or expired
+    /// leases can be taken over atomically via `Expiring -> Expiring` CAS. Legacy unit
+    /// blobs (`{"stage":"expiring"}`) deserialize with zeros/empty strings and are treated
+    /// as unowned/expired.
+    Expiring {
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        owner_pid: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        owner_host: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        claim_id: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        lease_expires_at_ms: u64,
+    },
     /// The approved (or denied) step is currently executing; never start it a second time.
     /// Carries cross-process ownership and lease metadata so competing processes never treat
     /// a live in-flight execution as a crash. Legacy blobs lacking lease fields deserialize
@@ -110,7 +123,32 @@ impl ApprovalStage {
     }
 
     pub fn is_expiring(&self) -> bool {
-        matches!(self, Self::Expiring)
+        matches!(self, Self::Expiring { .. })
+    }
+
+    /// Constructs an unowned/expired `Expiring` stage (matching legacy pre-owner rows).
+    pub fn expiring_unowned() -> Self {
+        Self::Expiring {
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: String::new(),
+            lease_expires_at_ms: 0,
+        }
+    }
+
+    /// Constructs a lease-owned `Expiring` stage for a live claimant process.
+    pub fn expiring(
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+    ) -> Self {
+        Self::Expiring {
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+        }
     }
 
     /// Constructs an unowned/expired `Executing` stage (matching legacy pre-lease rows).
@@ -151,6 +189,10 @@ pub struct ApprovalCheckpoint {
     pub tool_call: ToolCall,
     pub nonce: String,
     pub digest: String,
+    /// Creation timestamp in ms recorded alongside `expires_at_ms` for causal ordering.
+    /// Legacy blobs lacking this field deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
     pub expires_at_ms: u64,
     pub min_approver_trust: Trust,
     /// Index of the suspended call within the assistant message's tool uses.
@@ -208,7 +250,8 @@ impl ApprovalCheckpoint {
             tool_call: call.clone(),
             nonce,
             digest,
-            expires_at_ms: now_ms + ttl_ms,
+            created_at_ms: Some(now_ms),
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
             min_approver_trust: Trust::Friend,
             call_index,
             completed,
@@ -336,62 +379,44 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Atomically deletes every listed checkpoint iff EVERY checkpoint's stored generation
     /// equals its `expected_generation`, and persists all `(checkpoint_id, disposition)`
-    /// records in a single transaction so linked multi-checkpoint retirements (such as an
-    /// expired successor and its predecessor) can never clobber a concurrent claimant or leave
-    /// an intermediate partial state. Returns `Ok(false)` (rolling back all mutations) if any
-    /// checkpoint is missing or has a different generation.
+    /// records in a single all-or-nothing transaction (or under a single store lock) so linked
+    /// multi-checkpoint retirements (such as an expired successor and its predecessor) can
+    /// never clobber a concurrent claimant or leave an intermediate partial state.
+    ///
+    /// Implementations MUST guarantee all-or-nothing atomicity across all entries: if any
+    /// checkpoint is missing, duplicated, or has a generation different from
+    /// `expected_generation`, no checkpoint may be deleted and no disposition may be written,
+    /// and the method must return `Ok(false)`.
     fn retire_many_with_dispositions(
         &self,
         entries: &[(&str, u64, ApprovalDisposition)],
-    ) -> Result<bool, ApprovalError> {
-        if entries.is_empty() {
-            return Ok(true);
-        }
-        let mut seen = HashSet::with_capacity(entries.len());
-        for &(id, expected_generation, _) in entries {
-            if id.is_empty() {
-                return Err(ApprovalError::Store(
-                    "checkpoint id must not be empty".into(),
-                ));
-            }
-            if !seen.insert(id) {
-                return Ok(false);
-            }
-            let matches = self
-                .get_with_generation(id)?
-                .is_some_and(|s| s.generation == expected_generation);
-            if !matches {
-                return Ok(false);
-            }
-        }
-        for &(id, expected_generation, disposition) in entries {
-            if !self.retire_if_generation_with_disposition(id, expected_generation, disposition)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
+    ) -> Result<bool, ApprovalError>;
+}
+
+#[derive(Default)]
+struct MemoryApprovalState {
+    approvals: HashMap<String, StoredApproval>,
+    dispositions: HashMap<String, ApprovalDisposition>,
 }
 
 #[derive(Default)]
 pub struct MemoryApprovalStore {
-    approvals: Mutex<HashMap<String, StoredApproval>>,
-    dispositions: Mutex<HashMap<String, ApprovalDisposition>>,
+    state: Mutex<MemoryApprovalState>,
 }
 
 impl ApprovalStore for MemoryApprovalStore {
     fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
         let mut guard = self
-            .approvals
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
-        match guard.get_mut(&c.id) {
+        match guard.approvals.get_mut(&c.id) {
             Some(existing) => {
                 existing.checkpoint = c.clone();
                 existing.generation = existing.generation.saturating_add(1);
             }
             None => {
-                guard.insert(
+                guard.approvals.insert(
                     c.id.clone(),
                     StoredApproval {
                         checkpoint: c.clone(),
@@ -409,9 +434,10 @@ impl ApprovalStore for MemoryApprovalStore {
 
     fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
         Ok(self
-            .approvals
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
+            .approvals
             .get(id)
             .cloned())
     }
@@ -422,10 +448,10 @@ impl ApprovalStore for MemoryApprovalStore {
         updated: &ApprovalCheckpoint,
     ) -> Result<bool, ApprovalError> {
         let mut guard = self
-            .approvals
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
-        let Some(existing) = guard.get_mut(&updated.id) else {
+        let Some(existing) = guard.approvals.get_mut(&updated.id) else {
             return Ok(false);
         };
         if existing.generation != expected_generation {
@@ -442,14 +468,15 @@ impl ApprovalStore for MemoryApprovalStore {
         expected_generation: u64,
     ) -> Result<bool, ApprovalError> {
         let mut guard = self
-            .approvals
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         if guard
+            .approvals
             .get(id)
             .is_some_and(|existing| existing.generation == expected_generation)
         {
-            guard.remove(id);
+            guard.approvals.remove(id);
             Ok(true)
         } else {
             Ok(false)
@@ -458,10 +485,11 @@ impl ApprovalStore for MemoryApprovalStore {
 
     fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
         let guard = self
-            .approvals
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         let mut out: Vec<ApprovalCheckpoint> = guard
+            .approvals
             .values()
             .filter(|s| s.checkpoint.session_id == session_id)
             .map(|s| s.checkpoint.clone())
@@ -471,9 +499,10 @@ impl ApprovalStore for MemoryApprovalStore {
     }
 
     fn remove(&self, id: &str) -> Result<(), ApprovalError> {
-        self.approvals
+        self.state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
+            .approvals
             .remove(id);
         Ok(())
     }
@@ -484,10 +513,11 @@ impl ApprovalStore for MemoryApprovalStore {
         disposition: ApprovalDisposition,
     ) -> Result<(), ApprovalError> {
         let mut guard = self
-            .dispositions
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         guard
+            .dispositions
             .entry(checkpoint_id.to_string())
             .or_insert(disposition);
         Ok(())
@@ -498,11 +528,38 @@ impl ApprovalStore for MemoryApprovalStore {
         checkpoint_id: &str,
     ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
         Ok(self
-            .dispositions
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
+            .dispositions
             .get(checkpoint_id)
             .copied())
+    }
+
+    fn retire_with_disposition(
+        &self,
+        id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<(), ApprovalError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        guard
+            .dispositions
+            .entry(id.to_string())
+            .or_insert(disposition);
+        guard.approvals.remove(id);
+        Ok(())
+    }
+
+    fn retire_if_generation_with_disposition(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+    ) -> Result<bool, ApprovalError> {
+        self.retire_many_with_dispositions(&[(id, expected_generation, disposition)])
     }
 
     fn retire_many_with_dispositions(
@@ -512,12 +569,8 @@ impl ApprovalStore for MemoryApprovalStore {
         if entries.is_empty() {
             return Ok(true);
         }
-        let mut approvals = self
-            .approvals
-            .lock()
-            .map_err(|e| ApprovalError::Store(e.to_string()))?;
-        let mut dispositions = self
-            .dispositions
+        let mut guard = self
+            .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         let mut seen = HashSet::with_capacity(entries.len());
@@ -530,7 +583,8 @@ impl ApprovalStore for MemoryApprovalStore {
             if !seen.insert(id) {
                 return Ok(false);
             }
-            let matches = approvals
+            let matches = guard
+                .approvals
                 .get(id)
                 .is_some_and(|existing| existing.generation == expected_generation);
             if !matches {
@@ -538,8 +592,11 @@ impl ApprovalStore for MemoryApprovalStore {
             }
         }
         for &(id, _, disposition) in entries {
-            approvals.remove(id);
-            dispositions.entry(id.to_string()).or_insert(disposition);
+            guard.approvals.remove(id);
+            guard
+                .dispositions
+                .entry(id.to_string())
+                .or_insert(disposition);
         }
         Ok(true)
     }

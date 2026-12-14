@@ -1746,6 +1746,13 @@ fn resume_turn_cas_rejects_losing_concurrent_claimant_without_double_execution()
         ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
             self.inner.disposition(checkpoint_id)
         }
+
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
+        }
     }
 
     let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 50}))]);
@@ -2764,6 +2771,12 @@ fn heartbeat_renewal_retries_transient_store_errors_and_continues_renewing() {
             checkpoint_id: &str,
         ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
             self.inner.disposition(checkpoint_id)
+        }
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
         }
     }
 
@@ -4088,9 +4101,16 @@ fn expired_dual_checkpoint_with_hook_blocked_predecessor_retires_both_atomically
     let batches = crash_approvals.retire_many_batches.lock().unwrap().clone();
     assert_eq!(batches.len(), 2);
     assert_eq!(
-        batches[1],
+        batches[0],
         vec![
             (cp_b.id.clone(), 2, ApprovalDisposition::Expired),
+            (cp_a.id.clone(), 1, ApprovalDisposition::Executed),
+        ]
+    );
+    assert_eq!(
+        batches[1],
+        vec![
+            (cp_b.id.clone(), 3, ApprovalDisposition::Expired),
             (cp_a.id.clone(), 1, ApprovalDisposition::Executed),
         ]
     );
@@ -4431,9 +4451,16 @@ fn direct_expiry_of_successor_retires_stale_hook_blocked_predecessor_atomically_
     let batches = crash_approvals.retire_many_batches.lock().unwrap().clone();
     assert_eq!(batches.len(), 2);
     assert_eq!(
-        batches[1],
+        batches[0],
         vec![
             (cp_b.id.clone(), 2, ApprovalDisposition::Expired),
+            (cp_a.id.clone(), 1, ApprovalDisposition::Executed),
+        ]
+    );
+    assert_eq!(
+        batches[1],
+        vec![
+            (cp_b.id.clone(), 3, ApprovalDisposition::Expired),
             (cp_a.id.clone(), 1, ApprovalDisposition::Executed),
         ]
     );
@@ -5042,10 +5069,18 @@ fn expiry_reserves_expiring_ownership_blocks_concurrent_claim_and_recovers_crash
         .get_with_generation(&cp_b.id)
         .unwrap()
         .expect("B must remain in Expiring stage after commit_history crash");
-    assert_eq!(
+    assert!(matches!(
         stored_b_after_crash.checkpoint.stage,
-        ApprovalStage::Expiring
-    );
+        ApprovalStage::Expiring {
+            owner_pid,
+            ref owner_host,
+            ref claim_id,
+            lease_expires_at_ms,
+        } if owner_pid == std::process::id()
+            && owner_host == local_host_id()
+            && !claim_id.is_empty()
+            && lease_expires_at_ms > clock.now_ms()
+    ));
     assert_eq!(stored_b_after_crash.generation, 2);
     assert!(crash_store.get(&cp_a.id).unwrap().is_some());
     assert_eq!(crash_store.disposition(&cp_b.id).unwrap(), None);
@@ -5785,4 +5820,1077 @@ fn legacy_missing_step2_crash_after_pending_to_executing_cas_recovers_interrupte
             ..
         } if tool_use_id == "call_2" && content.starts_with("interrupted:")
     ));
+}
+
+#[test]
+fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Legacy unit Expiring JSON (`{"stage":"expiring"}`) deserializes cleanly as unowned/expired.
+    let legacy_expiring: ApprovalStage = serde_json::from_str(r#"{"stage":"expiring"}"#).unwrap();
+    assert!(legacy_expiring.is_expiring());
+    assert_eq!(legacy_expiring, ApprovalStage::expiring_unowned());
+    assert!(!is_execution_owner_live_default(&legacy_expiring, 1_000));
+
+    struct PayAndReadTools(AtomicUsize);
+    impl ToolExecutor for PayAndReadTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("read_file", "read", json!({}))
+                    .with_effect(Effect::Read, false),
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            match call.name.as_str() {
+                "read_file" => ToolOutcome::ok(format!("read {}", call.input["path"])),
+                "send_money" => {
+                    if !ctx.approved {
+                        return ToolOutcome::error("not approved");
+                    }
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+                }
+                other => ToolOutcome::error(format!("unknown tool {other}")),
+            }
+        }
+    }
+
+    // Part 1: Dual-checkpoint expiry (B + dead predecessor A).
+    // Process 1 reserves Pending -> Expiring(live_owner) and pauses inside commit_history while
+    // holding ActiveClaimGuard; Process 2 (direct expiry on B) and Process 3 (recovery via
+    // predecessor A) MUST both fail immediately with AlreadyClaimed and invoke commit_history 0 times!
+    let two_calls = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-a",
+            "send_money",
+            json!({"amount": 10}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-b",
+            "send_money",
+            json!({"amount": 20}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let setup_model = Scripted::new(vec![two_calls, say("done")]);
+    let setup_tools = PayAndReadTools(AtomicUsize::new(0));
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let setup_store = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let setup_deps = TurnDeps {
+        model: &setup_model,
+        tools: &setup_tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &setup_store,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&setup_deps, &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &setup_deps,
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected successor B: {step_a:?}");
+    };
+    let mut dead_a = (*cp_a).clone();
+    dead_a.stage = ApprovalStage::executing_unowned(true);
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let expired_now = 1_000 + cfg().approval_ttl_ms + 1;
+    let shared_store = Arc::new(MemoryApprovalStore::default());
+    shared_store.put(&dead_a).unwrap();
+    shared_store.put(&cp_b).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let p1_commits = Arc::new(AtomicUsize::new(0));
+
+    let p1_store = Arc::clone(&shared_store);
+    let p1_commits_ref = Arc::clone(&p1_commits);
+    let mut p1_history = history.clone();
+    let p1_ans_b = ans_b.clone();
+    let p1 = std::thread::spawn(move || {
+        let model = Scripted::new(vec![]);
+        let tools = PayAndReadTools(AtomicUsize::new(0));
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let sink = MemorySink::default();
+        let redactor = SecretRedactor::new();
+        let clock = ManualClock::new(expired_now);
+        let rng = SeqRng::default();
+        let cancel = CancelToken::new();
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: p1_store.as_ref(),
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Process 1 commit_history release signal");
+            p1_commits_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut p1_history,
+            &p1_ans_b,
+            TurnObserver::default(),
+            Some(&mut commit),
+            &|_| false,
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Process 1 reserved Pending -> Expiring and reached commit_history");
+
+    let mid_b = shared_store
+        .get_with_generation(&cp_b.id)
+        .unwrap()
+        .expect("B must be in Expiring stage while Process 1 pauses before commit_history");
+    assert_eq!(mid_b.generation, 2);
+    assert!(matches!(
+        mid_b.checkpoint.stage,
+        ApprovalStage::Expiring {
+            owner_pid,
+            ref owner_host,
+            ref claim_id,
+            lease_expires_at_ms,
+        } if owner_pid == std::process::id()
+            && owner_host == local_host_id()
+            && !claim_id.is_empty()
+            && lease_expires_at_ms > expired_now
+    ));
+    assert!(is_execution_owner_live_default(
+        &mid_b.checkpoint.stage,
+        expired_now
+    ));
+
+    let race_clock = ManualClock::new(expired_now);
+    let race_deps = TurnDeps {
+        approvals: shared_store.as_ref(),
+        clock: &race_clock,
+        ..setup_deps
+    };
+
+    // Process 2 attempts direct expired recovery on B while Process 1 holds live Expiring.
+    let p2_commits = AtomicUsize::new(0);
+    let mut p2_commit = |_msgs: &[Message]| -> Result<(), String> {
+        p2_commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let mut p2_history = history.clone();
+    let p2_report = resume_turn_durable_with_liveness(
+        &race_deps,
+        &cfg(),
+        &mut p2_history,
+        &ans_b,
+        TurnObserver::default(),
+        Some(&mut p2_commit),
+        &|_| false,
+    );
+    assert!(matches!(
+        p2_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id
+    ));
+    assert!(!p2_report.checkpoint_retired);
+    assert_eq!(p2_report.disposition, None);
+    assert_eq!(
+        p2_commits.load(Ordering::SeqCst),
+        0,
+        "Process 2 must invoke commit_history ZERO times while Process 1 holds live Expiring"
+    );
+    assert_eq!(
+        p2_history, history,
+        "Process 2 must leave history untouched"
+    );
+
+    // Process 3 attempts dual-expired recovery via predecessor A while Process 1 holds live Expiring on B.
+    let p3_commits = AtomicUsize::new(0);
+    let mut p3_commit = |_msgs: &[Message]| -> Result<(), String> {
+        p3_commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let mut p3_history = history.clone();
+    let p3_report = resume_turn_durable_with_liveness(
+        &race_deps,
+        &cfg(),
+        &mut p3_history,
+        &ans_a,
+        TurnObserver::default(),
+        Some(&mut p3_commit),
+        &|_| false,
+    );
+    assert!(matches!(
+        p3_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id
+    ));
+    assert!(!p3_report.checkpoint_retired);
+    assert_eq!(p3_report.disposition, None);
+    assert_eq!(
+        p3_commits.load(Ordering::SeqCst),
+        0,
+        "Process 3 via predecessor A must invoke commit_history ZERO times while Process 1 holds live Expiring on B"
+    );
+    assert_eq!(
+        p3_history, history,
+        "Process 3 must leave history untouched"
+    );
+
+    // Neither B nor A was mutated or retired by Process 2 or Process 3.
+    assert_eq!(
+        shared_store
+            .get_with_generation(&cp_b.id)
+            .unwrap()
+            .unwrap()
+            .generation,
+        2
+    );
+    assert_eq!(
+        shared_store
+            .get_with_generation(&cp_a.id)
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(shared_store.disposition(&cp_b.id).unwrap(), None);
+    assert_eq!(shared_store.disposition(&cp_a.id).unwrap(), None);
+
+    // Release Process 1: finishes commit_history once and atomically retires BOTH B and A cleanly.
+    let _ = release_tx.send(());
+    let p1_report = p1.join().unwrap();
+    assert!(matches!(
+        p1_report.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(p1_report.checkpoint_retired);
+    assert_eq!(p1_report.disposition, Some(ApprovalDisposition::Expired));
+    assert_eq!(p1_commits.load(Ordering::SeqCst), 1);
+    assert!(shared_store.get(&cp_b.id).unwrap().is_none());
+    assert!(shared_store.get(&cp_a.id).unwrap().is_none());
+    assert_eq!(
+        shared_store.disposition(&cp_b.id).unwrap(),
+        Some(ApprovalDisposition::Expired)
+    );
+    assert_eq!(
+        shared_store.disposition(&cp_a.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+
+    // Part 2: Standalone single-checkpoint expiry path with completed read result.
+    let read_then_pay = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-r",
+            "read_file",
+            json!({"path": "memo.txt"}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-p",
+            "send_money",
+            json!({"amount": 30}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let solo_model = Scripted::new(vec![read_then_pay]);
+    let solo_store = Arc::new(MemoryApprovalStore::default());
+    let solo_clock = ManualClock::new(1_000);
+    let solo_deps = TurnDeps {
+        model: &solo_model,
+        approvals: solo_store.as_ref(),
+        clock: &solo_clock,
+        ..setup_deps
+    };
+    let mut solo_history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_c) = run_turn(
+        &solo_deps,
+        &cfg(),
+        &mut solo_history,
+        Message::user_text("read and pay"),
+    )
+    .unwrap() else {
+        panic!("expected standalone approval C");
+    };
+    assert!(!cp_c.completed.is_empty());
+    let ans_c = ApprovalAnswer {
+        checkpoint_id: cp_c.id.clone(),
+        digest: cp_c.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let (solo_entered_tx, solo_entered_rx) = mpsc::channel();
+    let (solo_release_tx, solo_release_rx) = mpsc::channel();
+    let solo_p1_commits = Arc::new(AtomicUsize::new(0));
+    let solo_p1_store = Arc::clone(&solo_store);
+    let solo_p1_commits_ref = Arc::clone(&solo_p1_commits);
+    let mut solo_p1_history = solo_history.clone();
+    let solo_p1_ans = ans_c.clone();
+    let solo_p1 = std::thread::spawn(move || {
+        let model = Scripted::new(vec![]);
+        let tools = PayAndReadTools(AtomicUsize::new(0));
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let sink = MemorySink::default();
+        let redactor = SecretRedactor::new();
+        let clock = ManualClock::new(expired_now);
+        let rng = SeqRng::default();
+        let cancel = CancelToken::new();
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: solo_p1_store.as_ref(),
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let _ = solo_entered_tx.send(());
+            solo_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("standalone Process 1 commit_history release signal");
+            solo_p1_commits_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut solo_p1_history,
+            &solo_p1_ans,
+            TurnObserver::default(),
+            Some(&mut commit),
+            &|_| false,
+        )
+    });
+
+    solo_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("standalone Process 1 reserved Pending -> Expiring");
+
+    let solo_p2_commits = AtomicUsize::new(0);
+    let mut solo_p2_commit = |_msgs: &[Message]| -> Result<(), String> {
+        solo_p2_commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let mut solo_p2_history = solo_history.clone();
+    let solo_race_deps = TurnDeps {
+        approvals: solo_store.as_ref(),
+        clock: &race_clock,
+        ..setup_deps
+    };
+    let solo_p2_report = resume_turn_durable_with_liveness(
+        &solo_race_deps,
+        &cfg(),
+        &mut solo_p2_history,
+        &ans_c,
+        TurnObserver::default(),
+        Some(&mut solo_p2_commit),
+        &|_| false,
+    );
+    assert!(matches!(
+        solo_p2_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_c.id
+    ));
+    assert!(!solo_p2_report.checkpoint_retired);
+    assert_eq!(solo_p2_report.disposition, None);
+    assert_eq!(solo_p2_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(solo_p2_history, solo_history);
+
+    let _ = solo_release_tx.send(());
+    let solo_p1_report = solo_p1.join().unwrap();
+    assert!(matches!(
+        solo_p1_report.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(solo_p1_report.checkpoint_retired);
+    assert_eq!(
+        solo_p1_report.disposition,
+        Some(ApprovalDisposition::Expired)
+    );
+    assert_eq!(solo_p1_commits.load(Ordering::SeqCst), 1);
+    assert!(solo_store.get(&cp_c.id).unwrap().is_none());
+    assert_eq!(
+        solo_store.disposition(&cp_c.id).unwrap(),
+        Some(ApprovalDisposition::Expired)
+    );
+}
+
+#[test]
+fn concurrent_dead_expiring_takeover_allows_single_history_writer() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BarrierDeadExpiringStore {
+        inner: Arc<MemoryApprovalStore>,
+        target_id: String,
+        barrier: Arc<Barrier>,
+        synced: Arc<AtomicUsize>,
+    }
+
+    impl ApprovalStore for BarrierDeadExpiringStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+        fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+        fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
+            let res = self.inner.get_with_generation(id)?;
+            if id == self.target_id
+                && res
+                    .as_ref()
+                    .is_some_and(|s| s.checkpoint.stage.is_expiring())
+                && self.synced.fetch_add(1, Ordering::SeqCst) < 2
+            {
+                // Synchronize both crash-recovering processes after reading the dead Expiring
+                // row at generation 1 and BEFORE either executes its Expiring -> Expiring CAS.
+                self.barrier.wait();
+            }
+            Ok(res)
+        }
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+        fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+        fn remove(&self, id: &str) -> Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+            self.inner.disposition(checkpoint_id)
+        }
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
+        }
+    }
+
+    struct PayTool(AtomicUsize);
+    impl ToolExecutor for PayTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+        }
+    }
+
+    let two_calls = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-a",
+            "send_money",
+            json!({"amount": 10}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-b",
+            "send_money",
+            json!({"amount": 20}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let setup_model = Scripted::new(vec![two_calls, say("done")]);
+    let setup_tool = PayTool(AtomicUsize::new(0));
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let setup_store = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let setup_deps = TurnDeps {
+        model: &setup_model,
+        tools: &setup_tool,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &setup_store,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&setup_deps, &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &setup_deps,
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected successor B: {step_a:?}");
+    };
+
+    let expired_now = 1_000 + cfg().approval_ttl_ms + 1;
+    let dead_pid = std::process::id().wrapping_add(90_000).max(2);
+    let mut dead_a = (*cp_a).clone();
+    dead_a.stage = ApprovalStage::executing_unowned(true);
+    let mut dead_expiring_b = (*cp_b).clone();
+    dead_expiring_b.stage = ApprovalStage::expiring(
+        dead_pid,
+        local_host_id(),
+        "crashed-expiring-owner",
+        expired_now + 60_000,
+    );
+
+    let shared_store = Arc::new(MemoryApprovalStore::default());
+    shared_store.put(&dead_a).unwrap();
+    shared_store.put(&dead_expiring_b).unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let synced = Arc::new(AtomicUsize::new(0));
+    let total_commits = Arc::new(AtomicUsize::new(0));
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let spawn_recoverer = || {
+        let store = BarrierDeadExpiringStore {
+            inner: Arc::clone(&shared_store),
+            target_id: cp_b.id.clone(),
+            barrier: Arc::clone(&barrier),
+            synced: Arc::clone(&synced),
+        };
+        let total = Arc::clone(&total_commits);
+        let ans = ans_b.clone();
+        let mut h = history.clone();
+        std::thread::spawn(move || {
+            let model = Scripted::new(vec![]);
+            let tool = PayTool(AtomicUsize::new(0));
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let sink = MemorySink::default();
+            let redactor = SecretRedactor::new();
+            let clock = ManualClock::new(expired_now);
+            let rng = SeqRng::default();
+            let cancel = CancelToken::new();
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tool,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: &store,
+                telemetry: &sink,
+                redactor: &redactor,
+                clock: &clock,
+                rng: &rng,
+                cancel: &cancel,
+            };
+            let local_commits = AtomicUsize::new(0);
+            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+                local_commits.fetch_add(1, Ordering::SeqCst);
+                total.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let report = resume_turn_durable_with_liveness(
+                &deps,
+                &cfg(),
+                &mut h,
+                &ans,
+                TurnObserver::default(),
+                Some(&mut commit),
+                &|_| false,
+            );
+            (report, local_commits.load(Ordering::SeqCst), h)
+        })
+    };
+
+    let t1 = spawn_recoverer();
+    let t2 = spawn_recoverer();
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+
+    let mut winners = 0usize;
+    let mut losers = 0usize;
+    for (report, commits, final_h) in [r1, r2] {
+        match report.result {
+            Err(TurnError::Approval(ApprovalError::Expired)) => {
+                winners += 1;
+                assert!(report.checkpoint_retired);
+                assert_eq!(report.disposition, Some(ApprovalDisposition::Expired));
+                assert_eq!(commits, 1, "winning takeover must commit history once");
+                assert_eq!(final_h.len(), 3);
+            }
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id => {
+                losers += 1;
+                assert!(!report.checkpoint_retired);
+                assert_eq!(report.disposition, None);
+                assert_eq!(
+                    commits, 0,
+                    "losing dead-Expiring takeover must call commit_history ZERO times"
+                );
+                assert_eq!(
+                    final_h, history,
+                    "losing dead-Expiring takeover must leave history untouched"
+                );
+            }
+            other => panic!("unexpected dead-Expiring takeover race result: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1, "strictly one recoverer must win takeover CAS");
+    assert_eq!(losers, 1, "strictly one recoverer must lose takeover CAS");
+    assert_eq!(
+        total_commits.load(Ordering::SeqCst),
+        1,
+        "commit_history must be called strictly once across both racing recoverers"
+    );
+    assert!(shared_store.get(&cp_b.id).unwrap().is_none());
+    assert!(shared_store.get(&cp_a.id).unwrap().is_none());
+    assert_eq!(
+        shared_store.disposition(&cp_b.id).unwrap(),
+        Some(ApprovalDisposition::Expired)
+    );
+    assert_eq!(
+        shared_store.disposition(&cp_a.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+}
+
+#[test]
+fn legacy_predecessor_order_uses_current_turn_history_and_created_at_never_expires_at() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type RetireBatch = Vec<(String, u64, ApprovalDisposition)>;
+
+    struct AtomicRetireSpyStore {
+        inner: MemoryApprovalStore,
+        forbid_single_retire: AtomicBool,
+        retire_many_batches: Mutex<Vec<RetireBatch>>,
+    }
+
+    impl ApprovalStore for AtomicRetireSpyStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+        fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+        fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
+            self.inner.get_with_generation(id)
+        }
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+        fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+        fn remove(&self, id: &str) -> Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+            self.inner.disposition(checkpoint_id)
+        }
+        fn retire_with_disposition(
+            &self,
+            id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            assert!(
+                !self.forbid_single_retire.load(Ordering::SeqCst),
+                "legacy predecessor with longer TTL must not fall through to single retire({id})"
+            );
+            self.inner.retire_with_disposition(id, disposition)
+        }
+        fn retire_if_generation_with_disposition(
+            &self,
+            id: &str,
+            expected_generation: u64,
+            disposition: ApprovalDisposition,
+        ) -> Result<bool, ApprovalError> {
+            assert!(
+                !self.forbid_single_retire.load(Ordering::SeqCst),
+                "legacy predecessor with longer TTL must not fall through to single retire_if_generation({id})"
+            );
+            self.inner
+                .retire_if_generation_with_disposition(id, expected_generation, disposition)
+        }
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
+            self.retire_many_batches.lock().unwrap().push(
+                entries
+                    .iter()
+                    .map(|&(id, expected_gen, d)| (id.to_string(), expected_gen, d))
+                    .collect(),
+            );
+            self.inner.retire_many_with_dispositions(entries)
+        }
+    }
+
+    struct MixedTools {
+        pay_runs: AtomicUsize,
+        read_runs: AtomicUsize,
+    }
+
+    impl ToolExecutor for MixedTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("read_file", "read", json!({}))
+                    .with_effect(Effect::Read, false),
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            match call.name.as_str() {
+                "read_file" => {
+                    self.read_runs.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(format!("contents of {}", call.input["path"]))
+                }
+                "send_money" => {
+                    if !ctx.approved {
+                        return ToolOutcome::error("not approved");
+                    }
+                    self.pay_runs.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+                }
+                other => ToolOutcome::error(format!("unknown tool {other}")),
+            }
+        }
+    }
+
+    // Step 1: A created at t=1_000 with a 15-minute TTL (expires_at_ms = 901_000); PostToolUse
+    // hook blocks its output (is_error = true) after A succeeds.
+    // Step 2: intermediate completed read-only batch runs.
+    // Step 3: B created 1 minute later at t=61_000 with a 1-minute TTL (expires_at_ms = 121_000),
+    // so A.expires_at_ms > B.expires_at_ms even though history proves A strictly preceded B!
+    let step1 = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-a",
+            "send_money",
+            json!({"amount": 11}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let step2_intermediate = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-mid",
+            "read_file",
+            json!({"path": "audit.log"}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let step3 = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-b",
+            "send_money",
+            json!({"amount": 22}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+
+    let hooks = Hooks::from_json(
+        r#"{"hooks":[{"event":"postToolUse","matcher":"send_money","action":{"decision":"block","reason":"redacted receipt"}}]}"#,
+        Arc::new(SecretRedactor::new()),
+    )
+    .unwrap();
+    let model = Scripted::new(vec![step1, step2_intermediate, step3, say("done")]);
+    let tools = MixedTools {
+        pay_runs: AtomicUsize::new(0),
+        read_runs: AtomicUsize::new(0),
+    };
+    let policy = PolicyEngine::default();
+    let setup_approvals = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let setup_deps = TurnDeps {
+        model: &model,
+        tools: &tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &setup_approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut cfg_a = cfg();
+    cfg_a.approval_ttl_ms = 15 * 60 * 1_000;
+    let mut cfg_b = cfg();
+    cfg_b.approval_ttl_ms = 60 * 1_000;
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) = run_turn(
+        &setup_deps,
+        &cfg_a,
+        &mut history,
+        Message::user_text("pay, read, pay with shorter ttl"),
+    )
+    .unwrap() else {
+        panic!("expected Step 1 approval A");
+    };
+    assert_eq!(cp_a.created_at_ms, Some(1_000));
+    assert_eq!(cp_a.expires_at_ms, 1_000 + 15 * 60 * 1_000);
+
+    clock.advance(60 * 1_000);
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let resumed_a = resume_turn_durable(
+        &setup_deps,
+        &cfg_b,
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = resumed_a.result else {
+        panic!("expected Step 3 successor approval B: {resumed_a:?}");
+    };
+    assert_eq!(tools.pay_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(tools.read_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(cp_b.created_at_ms, Some(61_000));
+    assert_eq!(cp_b.expires_at_ms, 61_000 + 60 * 1_000);
+    assert!(
+        cp_a.expires_at_ms > cp_b.expires_at_ms,
+        "test precondition: A's 15m TTL must outlive B's 1m TTL ({} > {})",
+        cp_a.expires_at_ms,
+        cp_b.expires_at_ms
+    );
+    assert_eq!(
+        cp_b.predecessor_disposition,
+        Some(ApprovalDisposition::Executed)
+    );
+
+    // Advance past BOTH expiries so A and B are both expired.
+    clock.advance(15 * 60 * 1_000);
+    assert!(clock.now_ms() >= cp_a.expires_at_ms && clock.now_ms() >= cp_b.expires_at_ms);
+
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    for (label, keep_indices, drop_b_assistant) in [
+        ("legacy_with_indices", true, false),
+        ("legacy_without_indices", false, false),
+        ("legacy_unpersisted_b_assistant", false, true),
+    ] {
+        let mut legacy_a = (*cp_a).clone();
+        legacy_a.stage = ApprovalStage::executing_unowned(true);
+        legacy_a.assistant_message_id = None;
+        legacy_a.created_at_ms = None;
+        if let Some(msg) = legacy_a.assistant_message.as_mut() {
+            msg.id = None;
+        }
+        let mut legacy_b = (*cp_b).clone();
+        legacy_b.predecessor_id = None;
+        legacy_b.assistant_message_id = None;
+        legacy_b.created_at_ms = None;
+        if let Some(msg) = legacy_b.assistant_message.as_mut() {
+            msg.id = None;
+        }
+        if !keep_indices {
+            legacy_a.assistant_message_index = None;
+            legacy_b.assistant_message_index = None;
+        }
+        assert!(legacy_a.expires_at_ms > legacy_b.expires_at_ms, "{label}");
+
+        let spy = AtomicRetireSpyStore {
+            inner: MemoryApprovalStore::default(),
+            forbid_single_retire: AtomicBool::new(true),
+            retire_many_batches: Mutex::new(Vec::new()),
+        };
+        spy.put(&legacy_a).unwrap();
+        spy.put(&legacy_b).unwrap();
+        let spy_deps = TurnDeps {
+            approvals: &spy,
+            ..setup_deps
+        };
+
+        let mut h_exp = history.clone();
+        if drop_b_assistant {
+            h_exp.pop();
+        }
+        // Directly call `resume_turn` targeting B.
+        let res = resume_turn(&spy_deps, &cfg_b, &mut h_exp, &ans_b);
+        assert!(
+            matches!(res, Err(TurnError::Approval(ApprovalError::Expired))),
+            "{label}: expected Expired, got {res:?}"
+        );
+        assert!(
+            spy.get(&cp_b.id).unwrap().is_none(),
+            "{label}: successor B must be retired"
+        );
+        assert!(
+            spy.get(&cp_a.id).unwrap().is_none(),
+            "{label}: predecessor A with longer TTL (A.expires_at_ms > B.expires_at_ms) must NOT be stranded"
+        );
+        assert_eq!(
+            spy.disposition(&cp_b.id).unwrap(),
+            Some(ApprovalDisposition::Expired),
+            "{label}"
+        );
+        assert_eq!(
+            spy.disposition(&cp_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed),
+            "{label}: A must retire with Executed (NOT Failed from PostToolUse block)"
+        );
+        let batches = spy.retire_many_batches.lock().unwrap().clone();
+        assert_eq!(
+            batches,
+            vec![vec![
+                (cp_b.id.clone(), 2, ApprovalDisposition::Expired),
+                (cp_a.id.clone(), 1, ApprovalDisposition::Executed),
+            ]],
+            "{label}: BOTH (B, Expired) and (A, Executed) must retire atomically in ONE generation-checked tx"
+        );
+        assert_eq!(tools.pay_runs.load(Ordering::SeqCst), 1, "{label}");
+    }
+
+    // When `created_at_ms` is present on both checkpoints, a candidate with a strictly later
+    // `created_at_ms` is rejected even if its history matches, whereas `A.created_at_ms <= B.created_at_ms`
+    // with `A.expires_at_ms > B.expires_at_ms` is accepted!
+    let mut future_created_a = (*cp_a).clone();
+    future_created_a.stage = ApprovalStage::executing_unowned(true);
+    future_created_a.created_at_ms = Some(cp_b.created_at_ms.unwrap() + 1);
+    let mut b_with_created = (*cp_b).clone();
+    b_with_created.predecessor_id = None;
+    let guard_store = MemoryApprovalStore::default();
+    guard_store.put(&future_created_a).unwrap();
+    guard_store.put(&b_with_created).unwrap();
+    let guard_deps = TurnDeps {
+        approvals: &guard_store,
+        ..setup_deps
+    };
+    let mut h_guard = history;
+    let guard_res = resume_turn(&guard_deps, &cfg_b, &mut h_guard, &ans_b);
+    assert!(matches!(
+        guard_res,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(guard_store.get(&cp_b.id).unwrap().is_none());
+    assert!(
+        guard_store.get(&cp_a.id).unwrap().is_some(),
+        "candidate with A.created_at_ms > B.created_at_ms must not be retired as B's predecessor"
+    );
 }

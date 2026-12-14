@@ -332,15 +332,16 @@ impl Drop for HeartbeatStop<'_> {
     }
 }
 
-/// Returns `true` when an [`ApprovalStage::Executing`] checkpoint's owning execution is still
-/// live, meaning competing processes MUST NOT enter crash recovery.
+/// Returns `true` when an [`ApprovalStage::Executing`] or [`ApprovalStage::Expiring`]
+/// checkpoint's owning claimant is still live, meaning competing processes MUST NOT enter crash
+/// recovery or concurrently mutate session history.
 ///
 /// Positive local liveness is checked BEFORE lease expiry: an active in-process claim guard or
 /// a demonstrably live same-host `owner_pid` is never superseded merely because a lease
 /// timestamp passed (e.g. during transient SQLite busy contention). Conversely, a dead
 /// same-host `owner_pid` allows immediate crash recovery without waiting for lease expiry.
 /// Lease expiry governs only remote-host owners (whose PID cannot be probed locally) and legacy
-/// unowned `Executing` rows.
+/// unowned `Executing`/`Expiring` rows.
 pub fn is_execution_owner_live(
     owner_pid: u32,
     owner_host: &str,
@@ -374,6 +375,12 @@ pub fn is_execution_owner_live_default(stage: &ApprovalStage, now_ms: u64) -> bo
             claim_id,
             lease_expires_at_ms,
             ..
+        }
+        | ApprovalStage::Expiring {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
         } => is_execution_owner_live(
             *owner_pid,
             owner_host,
@@ -383,7 +390,7 @@ pub fn is_execution_owner_live_default(stage: &ApprovalStage, now_ms: u64) -> bo
             local_host_id(),
             &is_os_pid_alive,
         ),
-        ApprovalStage::Pending | ApprovalStage::Expiring | ApprovalStage::Executed { .. } => false,
+        ApprovalStage::Pending | ApprovalStage::Executed { .. } => false,
     }
 }
 
@@ -764,29 +771,21 @@ pub fn resume_turn_durable_with_liveness(
                     TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
                 );
             }
-            // Reserve expiry ownership via atomic CAS BEFORE mutating or committing history so
-            // a concurrent Pending -> Executing claim on B cannot be clobbered.
-            if checkpoint.stage.is_pending() {
-                match cas_checkpoint_stage(
-                    deps.approvals,
-                    &checkpoint,
-                    generation,
-                    ApprovalStage::Expiring,
-                ) {
-                    Ok(true) => {
-                        checkpoint.stage = ApprovalStage::Expiring;
-                        generation = generation.saturating_add(1);
-                    }
-                    Ok(false) => {
-                        return ResumeReport::failed(
-                            None,
-                            false,
-                            TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
-                        );
-                    }
-                    Err(err) => return ResumeReport::failed(None, false, err),
-                }
-            }
+            // Reserve exclusive expiry ownership via atomic CAS BEFORE mutating or committing
+            // history so neither a concurrent Pending -> Executing claim nor a competing
+            // Expiring writer can race on session history.
+            let expiring = match reserve_expiring_ownership(
+                deps,
+                cfg,
+                &mut checkpoint,
+                generation,
+                now_ms,
+                pid_alive,
+            ) {
+                Ok(reserved) => reserved,
+                Err(err) => return ResumeReport::failed(None, false, err),
+            };
+            generation = expiring.generation;
             let pred_disp = resolve_predecessor_disposition(&checkpoint, &predecessor, history);
             if let ApprovalStage::Executed { results, .. } = &predecessor.stage
                 && !predecessor_has_tool_result_in_current_turn(history, &predecessor, &checkpoint)
@@ -805,14 +804,16 @@ pub fn resume_turn_durable_with_liveness(
             }
             // Atomically write BOTH dispositions AND delete BOTH checkpoints iff EVERY
             // checkpoint still matches its observed generation.
-            match deps.approvals.retire_many_with_dispositions(&[
+            let retired = deps.approvals.retire_many_with_dispositions(&[
                 (
                     checkpoint.id.as_str(),
                     generation,
                     ApprovalDisposition::Expired,
                 ),
                 (predecessor.id.as_str(), pred_generation, pred_disp),
-            ]) {
+            ]);
+            drop(expiring);
+            match retired {
                 Ok(true) => {}
                 Ok(false) => {
                     return ResumeReport::failed(
@@ -845,36 +846,28 @@ pub fn resume_turn_durable_with_liveness(
                 TurnError::Approval(ApprovalError::Expired),
             );
         }
-        // Reserve expiry ownership via atomic CAS BEFORE mutating or committing history so a
-        // concurrent Pending -> Executing claim cannot race with expiry preservation.
-        if checkpoint.stage.is_pending() {
-            match cas_checkpoint_stage(
-                deps.approvals,
-                &checkpoint,
-                generation,
-                ApprovalStage::Expiring,
-            ) {
-                Ok(true) => {
-                    checkpoint.stage = ApprovalStage::Expiring;
-                    generation = generation.saturating_add(1);
-                }
-                Ok(false) => {
-                    return ResumeReport::failed(
-                        None,
-                        false,
-                        TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
-                    );
-                }
-                Err(err) => return ResumeReport::failed(None, false, err),
-            }
-        }
+        // Reserve exclusive expiry ownership via atomic CAS BEFORE mutating or committing
+        // history so neither a concurrent Pending -> Executing claim nor a competing Expiring
+        // writer can race with expiry preservation.
+        let expiring = match reserve_expiring_ownership(
+            deps,
+            cfg,
+            &mut checkpoint,
+            generation,
+            now_ms,
+            pid_alive,
+        ) {
+            Ok(reserved) => reserved,
+            Err(err) => return ResumeReport::failed(None, false, err),
+        };
+        generation = expiring.generation;
         if !checkpoint.completed.is_empty() {
             preserve_expired_checkpoint_in_history(&checkpoint, history);
             if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
                 return ResumeReport::failed(Some(ApprovalDisposition::Expired), false, err);
             }
         }
-        return match deps.approvals.retire_if_generation_with_disposition(
+        let report = match deps.approvals.retire_if_generation_with_disposition(
             &checkpoint.id,
             generation,
             ApprovalDisposition::Expired,
@@ -891,6 +884,8 @@ pub fn resume_turn_durable_with_liveness(
             ),
             Err(err) => ResumeReport::failed(Some(ApprovalDisposition::Expired), false, err.into()),
         };
+        drop(expiring);
+        return report;
     }
     if let Err(err) = validate_answer_against_checkpoint(answer, &checkpoint) {
         return ResumeReport::failed(None, false, err.into());
@@ -908,7 +903,7 @@ pub fn resume_turn_durable_with_liveness(
     let mut usage = Usage::default();
     let disposition: ApprovalDisposition;
     match checkpoint.stage.clone() {
-        ApprovalStage::Expiring => {
+        ApprovalStage::Expiring { .. } => {
             return ResumeReport::failed(None, false, TurnError::Approval(ApprovalError::Expired));
         }
         ApprovalStage::Pending => {
@@ -1355,6 +1350,7 @@ pub fn resume_turn_durable_with_liveness(
                         history,
                         &mut observer,
                         &mut commit_history,
+                        pid_alive,
                     );
                 }
                 Ok(Successor::None) => {}
@@ -1526,6 +1522,7 @@ pub fn resume_turn_durable_with_liveness(
                         history,
                         &mut observer,
                         &mut commit_history,
+                        pid_alive,
                     );
                 }
                 Ok(Successor::None) => {}
@@ -1637,6 +1634,84 @@ fn commit_step(
     Ok(())
 }
 
+struct ExpiringReservation {
+    generation: u64,
+    _claim_guard: ActiveClaimGuard,
+}
+
+/// Atomically reserves exclusive recoverable [`ApprovalStage::Expiring`] ownership on
+/// `checkpoint` before mutating or committing session history.
+///
+/// - `Pending`: CAS `Pending -> Expiring(this_owner)` and hold an in-process
+///   [`ActiveClaimGuard`] until retirement completes.
+/// - `Expiring(existing_owner)`: if `existing_owner` is live, immediately fails with
+///   [`ApprovalError::AlreadyClaimed`] without touching history; if dead or expired, requires
+///   winning an atomic `Expiring(old_gen) -> Expiring(this_owner, new_gen)` takeover CAS
+///   before touching history so strictly one recoverer writes history.
+fn reserve_expiring_ownership(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    checkpoint: &mut ApprovalCheckpoint,
+    generation: u64,
+    now_ms: u64,
+    pid_alive: PidLiveness<'_>,
+) -> Result<ExpiringReservation, TurnError> {
+    match &checkpoint.stage {
+        ApprovalStage::Pending => {}
+        ApprovalStage::Expiring {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+        } => {
+            if is_execution_owner_live(
+                *owner_pid,
+                owner_host,
+                claim_id,
+                *lease_expires_at_ms,
+                now_ms,
+                local_host_id(),
+                pid_alive,
+            ) {
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_expiry_in_progress", Level::Warn)
+                        .attr("approval_id", checkpoint.id.as_str())
+                        .attr("owner_pid", *owner_pid)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+                return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+                    checkpoint.id.clone(),
+                )));
+            }
+        }
+        ApprovalStage::Executing { .. } | ApprovalStage::Executed { .. } => {
+            return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+                checkpoint.id.clone(),
+            )));
+        }
+    }
+    let owner_pid = std::process::id();
+    let owner_host = local_host_id().to_string();
+    let claim_id = next_claim_id(deps.rng);
+    let lease_ms = cfg.execution_lease_ms.max(100);
+    let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let next_stage = ApprovalStage::expiring(owner_pid, owner_host, claim_id, lease_expires_at_ms);
+    match cas_checkpoint_stage(deps.approvals, checkpoint, generation, next_stage.clone()) {
+        Ok(true) => {
+            checkpoint.stage = next_stage;
+            Ok(ExpiringReservation {
+                generation: generation.saturating_add(1),
+                _claim_guard: claim_guard,
+            })
+        }
+        Ok(false) => Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+            checkpoint.id.clone(),
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
 fn cas_checkpoint_stage(
     store: &dyn ApprovalStore,
     checkpoint: &ApprovalCheckpoint,
@@ -1700,6 +1775,29 @@ fn blocks_have_tool_result(blocks: &[ContentBlock], call_id: &str) -> bool {
     })
 }
 
+fn precedes_in_same_assistant_batch(
+    assistant_msg: Option<&Message>,
+    cand: &ApprovalCheckpoint,
+    successor: &ApprovalCheckpoint,
+) -> bool {
+    if cand.tool_call.id == successor.tool_call.id {
+        return false;
+    }
+    if blocks_have_tool_result(&successor.completed, &cand.tool_call.id) {
+        return true;
+    }
+    if cand.call_index < successor.call_index {
+        return true;
+    }
+    assistant_msg
+        .and_then(|m| message_tool_calls(m).ok())
+        .is_some_and(|calls| {
+            let pos_a = calls.iter().position(|c| c.id == cand.tool_call.id);
+            let pos_b = calls.iter().position(|c| c.id == successor.tool_call.id);
+            matches!((pos_a, pos_b), (Some(a), Some(b)) if a < b)
+        })
+}
+
 /// Resolves `cand`'s originating assistant message index anywhere inside the full current user
 /// turn (`turn_start..`) causally preceding `successor`, even when one or more intermediate
 /// completed tool batches ran between `cand` and `successor`.
@@ -1718,7 +1816,12 @@ fn predecessor_assistant_index_in_current_turn(
             && match succ_idx {
                 Some(s_idx) => {
                     cand_idx < s_idx
-                        || (cand_idx == s_idx && cand.call_index < successor.call_index)
+                        || (cand_idx == s_idx
+                            && precedes_in_same_assistant_batch(
+                                history.get(cand_idx),
+                                cand,
+                                successor,
+                            ))
                 }
                 None => cand_idx < history.len(),
             }
@@ -1727,7 +1830,9 @@ fn predecessor_assistant_index_in_current_turn(
         if !valid_pos(cand_idx) || !assistant_matches_checkpoint(&history[cand_idx], cand) {
             return false;
         }
-        if succ_idx == Some(cand_idx) && cand.call_index < successor.call_index {
+        if succ_idx == Some(cand_idx)
+            && precedes_in_same_assistant_batch(history.get(cand_idx), cand, successor)
+        {
             return true;
         }
         batch_has_tool_result(
@@ -1773,54 +1878,123 @@ fn predecessor_has_tool_result_in_current_turn(
     )
 }
 
-fn is_same_turn_predecessor(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PredecessorRank {
+    same_batch: bool,
+    history_index: Option<usize>,
+    call_index: usize,
+    created_at_ms: Option<u64>,
+}
+
+/// Determines whether `cand` causally preceded `successor` in the current turn and returns its
+/// causal proximity rank (higher is causally nearer to `successor`).
+///
+/// Causal ordering is derived strictly from current-turn history position, same-batch call
+/// order / `successor.completed`, and `created_at_ms` when present on both checkpoints —
+/// NEVER from configurable `expires_at_ms`.
+fn predecessor_causal_rank(
     cand: &ApprovalCheckpoint,
     successor: &ApprovalCheckpoint,
     history: &[Message],
-) -> bool {
-    let same_step_id = successor.assistant_message_id.is_some()
-        && cand.assistant_message_id == successor.assistant_message_id;
-    let same_step_idx = successor.assistant_message_id.is_none()
-        && cand.assistant_message_id.is_none()
-        && successor.assistant_message_index.is_some()
-        && cand.assistant_message_index == successor.assistant_message_index
-        && cand
-            .assistant_message
-            .as_ref()
-            .is_some_and(|a| successor.assistant_message.as_ref().is_some_and(|b| a == b));
-    if (same_step_id || same_step_idx) && cand.call_index < successor.call_index {
-        return true;
+) -> Option<PredecessorRank> {
+    if !is_executed_or_executing(&cand.stage) {
+        return None;
     }
-    let step_ids_compatible = match (
-        cand.assistant_message_id.as_deref(),
-        successor.assistant_message_id.as_deref(),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
-    let assistant_msgs_compatible = match (
-        cand.assistant_message.as_ref(),
-        successor.assistant_message.as_ref(),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
-    if cand.call_index < successor.call_index
-        && step_ids_compatible
-        && assistant_msgs_compatible
-        && blocks_have_tool_result(&successor.completed, &cand.tool_call.id)
+    if let (Some(cand_created), Some(succ_created)) = (cand.created_at_ms, successor.created_at_ms)
+        && cand_created > succ_created
     {
-        return true;
+        return None;
     }
-    is_executed_or_executing(&cand.stage)
-        && predecessor_assistant_index_in_current_turn(history, cand, successor).is_some()
+    let hist_idx = predecessor_assistant_index_in_current_turn(history, cand, successor);
+    let succ_idx = originating_assistant_index(history, successor);
+    if let (Some(c_idx), Some(s_idx)) = (hist_idx, succ_idx)
+        && c_idx == s_idx
+        && precedes_in_same_assistant_batch(history.get(c_idx), cand, successor)
+    {
+        return Some(PredecessorRank {
+            same_batch: true,
+            history_index: Some(c_idx),
+            call_index: cand.call_index,
+            created_at_ms: cand.created_at_ms,
+        });
+    }
+    let same_batch_allowed = succ_idx
+        .and_then(|s_idx| history.get(s_idx))
+        .is_none_or(|msg| assistant_matches_checkpoint(msg, cand));
+    if same_batch_allowed {
+        let same_step_id = successor.assistant_message_id.is_some()
+            && cand.assistant_message_id == successor.assistant_message_id;
+        let same_step_idx = successor.assistant_message_id.is_none()
+            && cand.assistant_message_id.is_none()
+            && successor.assistant_message_index.is_some()
+            && cand.assistant_message_index == successor.assistant_message_index
+            && cand
+                .assistant_message
+                .as_ref()
+                .is_some_and(|a| successor.assistant_message.as_ref().is_some_and(|b| a == b));
+        let batch_msg = succ_idx
+            .and_then(|idx| history.get(idx))
+            .or(successor.assistant_message.as_ref())
+            .or(cand.assistant_message.as_ref());
+        if (same_step_id || same_step_idx)
+            && precedes_in_same_assistant_batch(batch_msg, cand, successor)
+        {
+            return Some(PredecessorRank {
+                same_batch: true,
+                history_index: hist_idx,
+                call_index: cand.call_index,
+                created_at_ms: cand.created_at_ms,
+            });
+        }
+        let step_ids_compatible = match (
+            cand.assistant_message_id.as_deref(),
+            successor.assistant_message_id.as_deref(),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let step_indices_compatible = match (
+            cand.assistant_message_index,
+            successor.assistant_message_index,
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let assistant_msgs_compatible = match (
+            cand.assistant_message.as_ref(),
+            successor.assistant_message.as_ref(),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if step_ids_compatible
+            && step_indices_compatible
+            && assistant_msgs_compatible
+            && blocks_have_tool_result(&successor.completed, &cand.tool_call.id)
+            && precedes_in_same_assistant_batch(batch_msg, cand, successor)
+        {
+            return Some(PredecessorRank {
+                same_batch: true,
+                history_index: hist_idx,
+                call_index: cand.call_index,
+                created_at_ms: cand.created_at_ms,
+            });
+        }
+    }
+    hist_idx.map(|idx| PredecessorRank {
+        same_batch: false,
+        history_index: Some(idx),
+        call_index: cand.call_index,
+        created_at_ms: cand.created_at_ms,
+    })
 }
 
 /// Locates any retained predecessor checkpoint A left on disk when successor checkpoint B is
 /// targeted directly (for example via delayed CLI or control-API expiry), returning both the
 /// checkpoint and its store generation for generation-checked atomic dual retirement. Uses B's
 /// explicit `predecessor_id` when present, and falls back to scanning session checkpoints
-/// across the full current user turn (`turn_start..`) for legacy pre-upgrade checkpoints.
+/// across the full current user turn (`turn_start..`) ordered strictly by causal proximity
+/// (never `expires_at_ms`) for legacy pre-upgrade checkpoints.
 fn find_retained_predecessor(
     store: &dyn ApprovalStore,
     session_id: &str,
@@ -1836,15 +2010,22 @@ fn find_retained_predecessor(
                 && is_executed_or_executing(&stored.checkpoint.stage)
         }));
     }
-    let all = store.list_session(session_id)?;
-    for cand in all.into_iter().rev() {
-        if cand.id != successor.id
-            && cand.expires_at_ms <= successor.expires_at_ms
-            && is_executed_or_executing(&cand.stage)
-            && is_same_turn_predecessor(&cand, successor, history)
-            && let Some(stored) = store.get_with_generation(&cand.id)?
+    let mut candidates: Vec<(PredecessorRank, String)> = store
+        .list_session(session_id)?
+        .into_iter()
+        .filter_map(|cand| {
+            if cand.id == successor.id {
+                return None;
+            }
+            let rank = predecessor_causal_rank(&cand, successor, history)?;
+            Some((rank, cand.id))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.cmp(a));
+    for (_, cand_id) in candidates {
+        if let Some(stored) = store.get_with_generation(&cand_id)?
             && stored.checkpoint.session_id == session_id
-            && is_executed_or_executing(&stored.checkpoint.stage)
+            && predecessor_causal_rank(&stored.checkpoint, successor, history).is_some()
         {
             return Ok(Some(stored));
         }
@@ -1890,7 +2071,7 @@ fn resolve_predecessor_disposition(
         ApprovalStage::Executing { approved, .. } => {
             derive_successor_predecessor_disposition(*approved, successor, history, predecessor)
         }
-        ApprovalStage::Pending | ApprovalStage::Expiring => ApprovalDisposition::Executed,
+        ApprovalStage::Pending | ApprovalStage::Expiring { .. } => ApprovalDisposition::Executed,
     }
 }
 
@@ -2081,6 +2262,7 @@ fn finish_expired_dual_checkpoint_recovery(
     history: &mut Vec<Message>,
     observer: &mut TurnObserver<'_>,
     commit_history: &mut Option<OnHistoryCommit<'_>>,
+    pid_alive: PidLiveness<'_>,
 ) -> ResumeReport {
     let DualExpiredRecovery {
         predecessor,
@@ -2090,25 +2272,22 @@ fn finish_expired_dual_checkpoint_recovery(
         disposition,
     } = recovery;
     let mut succ_cp = successor.checkpoint;
-    let mut succ_gen = successor.generation;
-    // Reserve expiry ownership on successor B via atomic CAS BEFORE mutating or committing
-    // history so a concurrent Pending -> Executing claimant on B cannot be clobbered.
-    if succ_cp.stage.is_pending() {
-        match cas_checkpoint_stage(deps.approvals, &succ_cp, succ_gen, ApprovalStage::Expiring) {
-            Ok(true) => {
-                succ_cp.stage = ApprovalStage::Expiring;
-                succ_gen = succ_gen.saturating_add(1);
-            }
-            Ok(false) => {
-                return ResumeReport::failed(
-                    None,
-                    false,
-                    TurnError::Approval(ApprovalError::AlreadyClaimed(succ_cp.id)),
-                );
-            }
-            Err(err) => return ResumeReport::failed(None, false, err),
-        }
-    }
+    let succ_gen = successor.generation;
+    // Reserve exclusive expiry ownership on successor B via atomic CAS BEFORE mutating or
+    // committing history so neither a concurrent Pending -> Executing claimant nor a competing
+    // Expiring writer on B can race on session history.
+    let expiring = match reserve_expiring_ownership(
+        deps,
+        cfg,
+        &mut succ_cp,
+        succ_gen,
+        deps.clock.now_ms(),
+        pid_alive,
+    ) {
+        Ok(reserved) => reserved,
+        Err(err) => return ResumeReport::failed(None, false, err),
+    };
+    let succ_gen = expiring.generation;
     if let Some(results) = predecessor_results
         && !predecessor_has_tool_result_in_current_turn(history, predecessor, &succ_cp)
         && let Ok((_, needs_restore)) = prepare_pending_calls(history, predecessor)
@@ -2126,10 +2305,12 @@ fn finish_expired_dual_checkpoint_recovery(
     }
     // Atomically write BOTH dispositions AND delete BOTH checkpoints iff EVERY checkpoint
     // still matches its observed generation.
-    match deps.approvals.retire_many_with_dispositions(&[
+    let retired = deps.approvals.retire_many_with_dispositions(&[
         (succ_cp.id.as_str(), succ_gen, ApprovalDisposition::Expired),
         (predecessor.id.as_str(), predecessor_generation, disposition),
-    ]) {
+    ]);
+    drop(expiring);
+    match retired {
         Ok(true) => {}
         Ok(false) => {
             return ResumeReport::failed(
