@@ -970,6 +970,50 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
             }
         }
+        ("POST", ["v1", "sessions", id, "compact"]) => {
+            let session = percent_decode(id);
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let lane = match parse_lane_opt(
+                body.get("lane").and_then(Value::as_str),
+                state.default_lane,
+            ) {
+                Ok(l) => l,
+                Err(r) => return r,
+            };
+            let trust = match parse_trust_opt(body.get("trust").and_then(Value::as_str)) {
+                Ok(t) => t,
+                Err(r) => return r,
+            };
+            // The lane's own model writes the summary, inside the session's lock, so a
+            // compaction never races a turn of the same session.
+            let model = state.lanes.executor(lane);
+            match state
+                .daemon
+                .compact_session(&session, lane, trust, Some(model.as_ref()))
+            {
+                Ok(data) => {
+                    state.events.publish(
+                        "session_compacted",
+                        json!({
+                            "session": data["session"],
+                            "compacted": data["compacted"],
+                            "mode": data["mode"],
+                            "before_messages": data["before_messages"],
+                            "after_messages": data["after_messages"],
+                        }),
+                        state.daemon.clock().now_ms(),
+                    );
+                    HttpResp::json(200, "OK", &data)
+                }
+                Err(e @ (DaemonError::BundleNotReady(_) | DaemonError::LaneIncomplete(_))) => {
+                    HttpResp::err(409, "Conflict", e.code(), &e.to_string())
+                }
+                Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+            }
+        }
         ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
             Ok(data) => HttpResp::json(200, "OK", &data),
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
@@ -1590,6 +1634,27 @@ impl ControlClient {
         expect_200(self.post_turn(
             &format!("/v1/sessions/{}/reflect", percent_encode_segment(session)),
             &json!({}),
+        ))
+    }
+
+    /// Compacts `session` in the daemon, under its lock, with `lane`'s model
+    /// (`POST /v1/sessions/{id}/compact`): messages and tokens before and after, `mode`
+    /// (`none`, `model`, `mechanical` or `partial`) and `why` a summary is mechanical.
+    pub fn compact_session(
+        &self,
+        session: &str,
+        lane: LaneName,
+        trust: Trust,
+    ) -> std::result::Result<Value, String> {
+        let trust = match trust {
+            Trust::Stranger => "stranger",
+            Trust::Acquaintance => "acquaintance",
+            Trust::Friend => "friend",
+            Trust::Family => "family",
+        };
+        expect_200(self.post_turn(
+            &format!("/v1/sessions/{}/compact", percent_encode_segment(session)),
+            &json!({"lane": lane.as_str(), "trust": trust}),
         ))
     }
 

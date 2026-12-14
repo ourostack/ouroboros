@@ -12,11 +12,15 @@
 //!   to `psyche/TACIT.md` for lessons family keeps repeating, and, rarely, to `psyche/LORE.md`.
 //!
 //! Every claim carries its provenance: the session, the turn and the words as written. Turns are
-//! message positions in the session (`first_turn` numbers `messages[0]`). Times come only from
-//! the harness's `<turn_context>` blocks, never from text anyone wrote. Turns an episode already
-//! covers are not distilled again and content already remembered is recognized by its
-//! fingerprint, so reflecting twice never remembers anything twice.
+//! stable sequence numbers (`first_turn` numbers `messages[0]`): each message is the turn after
+//! the one before it and a compaction summary stands for every turn it replaced
+//! ([`crate::compaction::message_turns`]), so compacting a session never renumbers the turns
+//! after it. Times come only from the harness's `<turn_context>` blocks, never from text anyone
+//! wrote. Turns an episode already covers are not distilled again and content already remembered
+//! is recognized by its fingerprint, so reflecting twice never remembers anything twice, and a
+//! turn said after a compaction is always new.
 
+use crate::compaction::message_turns;
 use crate::extract::{
     ActiveWorkFrame, active_work_frame, defuse_work_frame_markers, extract_obligation_ids,
     strip_work_frames,
@@ -90,7 +94,9 @@ impl KnownPerson {
 pub struct ReflectionWindow<'a> {
     /// The session the messages belong to. Episodes and promises cite it; it must not be empty.
     pub session_id: &'a str,
-    /// The session's turn number of `messages[0]`: turns are message positions in the session.
+    /// The session's turn number of `messages[0]`. Later messages count on from it, a
+    /// compaction summary counting every turn it replaced: pass 0 with a session's whole saved
+    /// history and every turn keeps its number however often the session was compacted.
     pub first_turn: u64,
     pub messages: &'a [Message],
     /// The work frame as of the last message (a compaction pass's `work_frame`), when the caller
@@ -1828,6 +1834,9 @@ fn is_code_outcome(o: &VerifiedOutcome) -> bool {
 
 struct Ctx<'a> {
     w: ReflectionWindow<'a>,
+    /// The turns each message stands for, `(first, last)`: one turn, or every turn a compaction
+    /// summary replaced. Strictly increasing.
+    spans: Vec<(u64, u64)>,
     views: Vec<TurnView<'a>>,
     /// Tool calls in the window: id -> (tool name, input).
     calls: BTreeMap<&'a str, (&'a str, &'a Value)>,
@@ -1842,6 +1851,16 @@ struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     fn new(w: ReflectionWindow<'a>) -> Self {
+        // [`analyze`] refuses a window whose turns overflow; elsewhere such a window numbers
+        // what it can.
+        let spans = message_turns(w.first_turn, w.messages).unwrap_or_else(|| {
+            (0..w.messages.len() as u64)
+                .map(|i| {
+                    let turn = w.first_turn.saturating_add(i);
+                    (turn, turn)
+                })
+                .collect()
+        });
         let mut calls = BTreeMap::new();
         let mut results = BTreeMap::new();
         for b in w.messages.iter().flat_map(|m| m.content.iter()) {
@@ -1862,6 +1881,7 @@ impl<'a> Ctx<'a> {
         let mut ctx = Self {
             views: turn_views(&w),
             w,
+            spans,
             calls,
             results,
             roster: Roster::new(w.known_people),
@@ -1873,18 +1893,34 @@ impl<'a> Ctx<'a> {
         ctx
     }
 
-    /// The session turn of message `i`. [`analyze`] refuses windows whose turns overflow.
+    /// The session turn of message `i`: the first one it stands for.
     fn turn(&self, i: usize) -> u64 {
-        self.w.first_turn.saturating_add(i as u64)
+        self.spans[i].0
     }
 
+    /// The last session turn message `i` stands for: past [`Ctx::turn`] only for a summary.
+    fn last_turn(&self, i: usize) -> u64 {
+        self.spans[i].1
+    }
+
+    /// The message that stands for `turn`.
     fn index_of(&self, turn: u64) -> Option<usize> {
-        let i = usize::try_from(turn.checked_sub(self.w.first_turn)?).ok()?;
-        (i < self.views.len()).then_some(i)
+        let i = self.spans.partition_point(|s| s.1 < turn);
+        self.spans.get(i).filter(|s| s.0 <= turn).map(|_| i)
     }
 
+    /// The messages standing for any of `turns`, as indices `(first, last)`; `None` unless the
+    /// window holds every one of `turns`.
     fn range(&self, turns: TurnRange) -> Option<(usize, usize)> {
-        let (a, b) = (self.index_of(turns.first)?, self.index_of(turns.last)?);
+        let (first, last) = (self.spans.first()?.0, self.spans.last()?.1);
+        if turns.first > turns.last || turns.first < first || turns.last > last {
+            return None;
+        }
+        let a = self.spans.partition_point(|s| s.1 < turns.first);
+        let b = self
+            .spans
+            .partition_point(|s| s.0 <= turns.last)
+            .checked_sub(1)?;
         (a <= b).then_some((a, b))
     }
 
@@ -2116,12 +2152,9 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The deterministic draft of messages `a..=b`.
-    fn draft(&self, a: usize, b: usize, fingerprint: String) -> EpisodeDraft {
-        let turns = TurnRange {
-            first: self.turn(a),
-            last: self.turn(b),
-        };
+    /// The deterministic draft of messages `a..=b`, covering `turns` of them: all of theirs,
+    /// except where a summary at either end also stands for turns another episode covers.
+    fn draft(&self, a: usize, b: usize, turns: TurnRange, fingerprint: String) -> EpisodeDraft {
         let live: Vec<Message> = self.w.messages[a..=b]
             .iter()
             .filter(|m| {
@@ -2397,26 +2430,23 @@ fn analyze<'a>(
             "session_id is empty; episodes and promises must cite their session".into(),
         ));
     }
-    let n = w.messages.len() as u64;
-    let last = w
-        .first_turn
-        .checked_add(n.saturating_sub(1))
-        .ok_or_else(|| {
-            ReflectionError::InvalidWindow(format!(
-                "first_turn {} with {n} messages overflows the turn counter",
-                w.first_turn
-            ))
-        })?;
+    let n = w.messages.len();
+    if message_turns(w.first_turn, w.messages).is_none() {
+        return Err(ReflectionError::InvalidWindow(format!(
+            "first_turn {} with {n} messages overflows the turn counter",
+            w.first_turn
+        )));
+    }
     let ctx = Ctx::new(w);
     let mut skipped = Vec::new();
     let mut drafts = Vec::new();
-    if n == 0 {
+    let Some(&(_, last)) = ctx.spans.last() else {
         return Ok(Analysis {
             ctx,
             drafts,
             skipped,
         });
-    }
+    };
     let mut covered = Vec::new();
     let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
     for e in existing {
@@ -2440,23 +2470,26 @@ fn analyze<'a>(
     }
     skipped.sort_by_key(|s| s.turns);
     let runs = uncovered(w.first_turn, last, &covered);
-    for (a, b) in runs
-        .into_iter()
-        .filter_map(|(first, last)| ctx.range(TurnRange { first, last }))
-    {
+    for (run, (a, b)) in runs.into_iter().filter_map(|(first, last)| {
+        let run = TurnRange { first, last };
+        ctx.range(run).map(|ab| (run, ab))
+    }) {
+        // A summary at either end may also stand for turns an episode covers: the draft claims
+        // only the run's.
+        let turns = TurnRange {
+            first: run.first.max(ctx.turn(a)),
+            last: run.last.min(ctx.last_turn(b)),
+        };
         let print = fingerprint(&w.messages[a..=b]);
         if let Some(existing_id) = fingerprints.get(&print) {
             skipped.push(Skipped {
-                turns: TurnRange {
-                    first: ctx.turn(a),
-                    last: ctx.turn(b),
-                },
+                turns,
                 reason: SkipReason::SameContent,
                 existing_id: Some(existing_id.clone()),
             });
             continue;
         }
-        let draft = ctx.draft(a, b, print.clone());
+        let draft = ctx.draft(a, b, turns, print.clone());
         fingerprints.insert(print, draft.id.clone());
         drafts.push(draft);
     }
@@ -2580,13 +2613,13 @@ impl Ctx<'_> {
         header
     }
 
-    /// Messages `a..=b` as the reflection request shows them.
-    fn render(&self, a: usize, b: usize, frame: &ActiveWorkFrame) -> String {
+    /// Messages `a..=b`, standing for `turns`, as the reflection request shows them.
+    fn render(&self, a: usize, b: usize, turns: TurnRange, frame: &ActiveWorkFrame) -> String {
         let mut out = format!(
             "Session {}, turns {} to {}.\n",
             clean(self.w.session_id),
-            self.turn(a),
-            self.turn(b)
+            turns.first,
+            turns.last
         );
         let frame_text = frame.render(FRAME_RENDER_BYTES);
         if !frame_text.is_empty() {
@@ -2670,7 +2703,7 @@ fn request_in(
     let (a, b) = ctx
         .range(draft.turns)
         .ok_or(ReflectionFallback::DraftNotInWindow)?;
-    let text = ctx.render(a, b, &ctx.frame_at(b));
+    let text = ctx.render(a, b, draft.turns, &ctx.frame_at(b));
     if text.len().div_ceil(4) > config.max_input_tokens {
         return Err(ReflectionFallback::InputTooLarge);
     }
@@ -3962,6 +3995,136 @@ mod tests {
     use super::*;
 
     const NOON: u64 = 1_765_454_400_000; // 2025-12-11T12:00:00Z, a Thursday
+
+    /// Reflects `history` as a whole session and keeps what it stores in `store`.
+    fn reflect_into(store: &mut Vec<EpisodeRecord>, history: &[Message]) -> Reflection {
+        let window = ReflectionWindow::new("chat:sam", 0, history, NOON);
+        let reflection = reflect(&window, store, &ReflectionConfig::default()).unwrap();
+        store.extend(reflection.episodes.iter().map(EpisodeDraft::to_record));
+        reflection
+    }
+
+    #[test]
+    fn a_promise_made_after_a_compaction_is_new_and_reflected_exactly_once() {
+        use crate::budget::ContextBudget;
+        use crate::compaction::{CompactionConfig, CompactionContext, Compactor};
+        use crate::testing::{RecordingTools, ScriptedModel, tool_context};
+        use crate::transcript::MemoryTranscriptSink;
+
+        let mut history = Vec::new();
+        for i in 0..10 {
+            history.push(Message::user_text(format!(
+                "Question {i} about the venue. {}",
+                "Some context. ".repeat(30)
+            )));
+            history.push(Message::assistant_text(format!(
+                "Answer {i}. I'll send the venue list by Friday. {}",
+                "Some detail. ".repeat(30)
+            )));
+        }
+        let mut store = Vec::new();
+        let first = reflect_into(&mut store, &history);
+        assert_eq!(first.episodes.len(), 1);
+        assert_eq!(first.episodes[0].turns, TurnRange { first: 0, last: 19 });
+
+        // The provider is down, so the compaction is mechanical and makes no call.
+        let model = ScriptedModel::failing(ModelError::Unavailable("down".into()));
+        let tools = RecordingTools::new(&[]);
+        let mut config =
+            CompactionConfig::new("outward", "m", ContextBudget::new(1_200, 0.5, 0.9, 0));
+        config.summary_max_tokens = 100;
+        let compactor = Compactor::new(&model, &tools, config);
+        let tool_ctx = tool_context();
+        let sink = MemoryTranscriptSink::new();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let observe = |session: &[Message]| seen.borrow_mut().push(session.len());
+        let mut ctx = CompactionContext::new(&tool_ctx, &sink);
+        ctx.on_compact = Some(&observe);
+        let report = compactor.compact(&mut history, &ctx).unwrap();
+        assert!(!report.passes.is_empty(), "{report:?}");
+        assert_eq!(
+            seen.into_inner(),
+            vec![20],
+            "the hook sees the whole session first"
+        );
+        assert!(history.len() < 20);
+        // The turns left after the summary keep their numbers.
+        let turns = message_turns(0, &history).unwrap();
+        assert_eq!(turns.last(), Some(&(19, 19)));
+        assert_eq!(turns[0].0, 0);
+
+        history.push(Message::user_text("Can you also book the room?"));
+        history.push(Message::assistant_text("I'll book the room by Monday."));
+        let second = reflect_into(&mut store, &history);
+        assert_eq!(second.episodes.len(), 1, "{:?}", second.skipped);
+        assert_eq!(
+            second.episodes[0].turns,
+            TurnRange {
+                first: 20,
+                last: 21
+            }
+        );
+        let promises: Vec<(&str, u64)> = second
+            .promises
+            .iter()
+            .map(|p| (p.quoted_snippet.as_str(), p.turn_index))
+            .collect();
+        assert_eq!(promises, vec![("I'll book the room by Monday.", 21)]);
+        assert!(
+            second
+                .skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::AlreadyReflected),
+            "{:?}",
+            second.skipped
+        );
+
+        let third = reflect_into(&mut store, &history);
+        assert!(third.episodes.is_empty(), "{:?}", third.episodes);
+        assert!(third.promises.is_empty());
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn turns_map_to_the_messages_that_stand_for_them() {
+        let messages = vec![
+            Message::user(vec![ContentBlock::CompactionSummary {
+                kind: ouro_core::CompactionKind::Llm,
+                model: None,
+                text: "[LLM COMPACTION SUMMARY of 3 messages, turns 0-9]".into(),
+            }]),
+            Message::user_text("hello"),
+            Message::user(vec![ContentBlock::CompactionSummary {
+                kind: ouro_core::CompactionKind::Llm,
+                model: None,
+                text: "[LLM COMPACTION SUMMARY of 3 messages, turns 20-25]".into(),
+            }]),
+            Message::assistant_text("hi"),
+        ];
+        let ctx = Ctx::new(ReflectionWindow::new("s", 0, &messages, NOON));
+        assert_eq!((ctx.turn(0), ctx.last_turn(0)), (0, 9));
+        assert_eq!((ctx.turn(3), ctx.last_turn(3)), (26, 26));
+        assert_eq!(ctx.index_of(4), Some(0));
+        assert_eq!(ctx.index_of(10), Some(1));
+        assert_eq!(
+            ctx.index_of(15),
+            None,
+            "no message stands for a turn in the gap"
+        );
+        assert_eq!(ctx.index_of(27), None);
+        let range = |first, last| ctx.range(TurnRange { first, last });
+        assert_eq!(range(5, 10), Some((0, 1)));
+        assert_eq!(range(11, 19), None, "the gap holds no message");
+        assert_eq!(range(12, 22), Some((2, 2)));
+        assert_eq!(range(0, 26), Some((0, 3)));
+        assert_eq!(range(0, 27), None, "the window does not hold turn 27");
+        assert_eq!(range(3, 2), None);
+        let empty = Ctx::new(ReflectionWindow::new("s", 0, &[], NOON));
+        assert_eq!(empty.range(TurnRange { first: 0, last: 0 }), None);
+        // A window whose turns overflow still numbers what it can.
+        let overflowing = Ctx::new(ReflectionWindow::new("s", u64::MAX, &messages, NOON));
+        assert_eq!(overflowing.turn(3), u64::MAX);
+    }
 
     #[test]
     fn due_phrases_resolve_from_the_turn_time() {
