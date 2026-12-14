@@ -1801,8 +1801,10 @@ fn resume_turn_cas_rejects_losing_concurrent_claimant_without_double_execution()
         })
     };
 
-    let r1 = spawn_one().join().unwrap();
-    let r2 = spawn_one().join().unwrap();
+    let t1 = spawn_one();
+    let t2 = spawn_one();
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
     let mut winners = 0usize;
     let mut conflicts = 0usize;
     for r in [r1, r2] {

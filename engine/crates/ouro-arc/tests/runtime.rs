@@ -907,8 +907,10 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
         })
     };
 
-    let r1 = spawn_claimant(store_a).join().unwrap();
-    let r2 = spawn_claimant(store_b).join().unwrap();
+    let t1 = spawn_claimant(store_a);
+    let t2 = spawn_claimant(store_b);
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
 
     let mut winners = 0usize;
     let mut conflicts = 0usize;

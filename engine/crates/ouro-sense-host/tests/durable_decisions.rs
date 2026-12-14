@@ -1517,6 +1517,19 @@ impl ChainModel {
         })
     }
 
+    fn signal_and_wait_hold(&self) {
+        {
+            let (m, cv) = &self.entered;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (m, cv) = &self.release;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
     fn wait_entered(&self) {
         let (m, cv) = &self.entered;
         let mut g = m.lock().unwrap();
@@ -1550,25 +1563,7 @@ impl ModelExecutor for ChainModel {
             .as_deref()
             .is_some_and(|prefix| newest.starts_with(prefix));
         if should_hold {
-            {
-                let (m, cv) = &self.entered;
-                *m.lock().unwrap() = true;
-                cv.notify_all();
-            }
-            let (m, cv) = &self.release;
-            let mut g = m.lock().unwrap();
-            while !*g {
-                g = cv.wait(g).unwrap();
-            }
-        }
-        if newest.starts_with("status") {
-            return Ok(Box::new(
-                vec![
-                    Ok(ModelEvent::TextDelta("still waiting on A".into())),
-                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
-                ]
-                .into_iter(),
-            ));
+            self.signal_and_wait_hold();
         }
         let has_a = request.messages.iter().any(|m| {
             m.content.iter().any(
@@ -1710,6 +1705,12 @@ impl ChainDiskRunner {
 
 impl TurnRunner for ChainDiskRunner {
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        if req.text == "hold" {
+            // Hold the conversation worker without mutating session history so queued replies
+            // arrive deterministically while the pending approval card remains open.
+            self.model.signal_and_wait_hold();
+            return TurnReply::Silent;
+        }
         let hooks = Hooks::empty();
         let policy = PolicyEngine::default();
         let redactor = SecretRedactor::new();
@@ -1897,7 +1898,7 @@ fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
-    let model = ChainModel::new(Some("status"));
+    let model = ChainModel::new(None);
     let tools = Arc::new(ChainTools::default());
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let runner = ChainDiskRunner::new(store, sessions, model.clone(), tools.clone(), clock.clone());
@@ -1914,8 +1915,8 @@ fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
     );
     let cp_a_id = rig.store.list_approvals(None).unwrap()[0].id.clone();
 
-    // Hold the worker on a benign message while Card A stays open, then queue TWO `"1"` replies.
-    client.send_inbound(&dm("m-hold", "status")).unwrap();
+    // Hold the worker without mutating history while Card A stays open, then queue TWO `"1"` replies.
+    client.send_inbound(&dm("m-hold", "hold")).unwrap();
     model.wait_entered();
     client.send_inbound(&dm("m2", "1")).unwrap();
     client.send_inbound(&dm("m3", "1")).unwrap();

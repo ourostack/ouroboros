@@ -1,0 +1,1 @@
+- Fixed test-harness synchronization in the v2 approval-durability concurrency and queued-reply regression tests so both racing CAS threads spawn before joining and the queued-reply test holds the conversation worker without mutating session history.
