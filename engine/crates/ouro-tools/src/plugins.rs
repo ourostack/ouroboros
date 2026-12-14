@@ -56,6 +56,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use ouro_core::hooks::{HookConfigError, Hooks};
+use ouro_core::redact::SecretRedactor;
+use std::sync::Arc;
+
 use crate::skills::{Skill, Source, load_skills_dir};
 
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -114,6 +118,8 @@ pub enum PluginError {
     Git { message: String },
     #[error("lockfile: {reason}")]
     Lockfile { reason: String },
+    #[error("invalid hooks file {}: {reason}", path.display())]
+    InvalidHooks { path: PathBuf, reason: String },
 }
 
 impl PluginError {
@@ -541,6 +547,33 @@ pub fn load_plugin(root: &Path) -> Result<Plugin, PluginError> {
         hooks,
         contract,
     })
+}
+
+/// Reads the hooks file `plugin` declares: `Ok(None)` when it declares none, or the file has
+/// no `hooks`. Its commands run in the plugin root, which `OURO_PLUGIN_ROOT` and
+/// `CLAUDE_PLUGIN_ROOT` also name, so a Claude Code plugin's `${CLAUDE_PLUGIN_ROOT}/...`
+/// commands work as written. Each run is labelled `plugin:<name>`.
+pub fn load_hooks(
+    plugin: &Plugin,
+    redactor: Arc<SecretRedactor>,
+) -> Result<Option<Hooks>, PluginError> {
+    let Some(path) = &plugin.hooks else {
+        return Ok(None);
+    };
+    let bad = |reason: String| PluginError::InvalidHooks {
+        path: path.clone(),
+        reason,
+    };
+    let bytes = read_limited(path, MAX_MANIFEST_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|_| bad("not UTF-8".into()))?;
+    let file: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if file.as_object().is_some_and(|f| !f.contains_key("hooks")) {
+        return Ok(None);
+    }
+    let label = format!("plugin:{}", plugin.name);
+    Hooks::from_json_in(&text, &plugin.root, &label, redactor)
+        .map(Some)
+        .map_err(|HookConfigError::Invalid(why)| bad(why))
 }
 
 fn valid_contract(contract: &str) -> bool {
