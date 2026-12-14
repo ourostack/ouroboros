@@ -15,9 +15,11 @@
 //! - A server that comes back may list its tools differently, so a call is checked against the
 //!   tool list of the connection it is sent on, read with that connection. Ouro sends nothing
 //!   for a tool the server no longer offers, for arguments that don't fit the tool's input
-//!   schema there (required arguments and top-level types), or for a tool that now needs
-//!   approval the call doesn't have, and runs a call again only when the tool was and still is
-//!   marked read-only or idempotent. The error says what changed and what to do next.
+//!   schema there (recursively checking types, `enum`, `const`, `required`, `properties`,
+//!   `additionalProperties`, array `items`/`minItems`/`maxItems`, `allOf`/`anyOf`/`oneOf`, and
+//!   local `$ref` up to a safe depth cap), or for a tool that now needs approval the call doesn't
+//!   have, and runs a call again only when the tool was and still is marked read-only or
+//!   idempotent. The error says what changed and what to do next.
 //! - `status_snapshot()` and `diagnostics()` check each stdio process as they read, so status
 //!   never calls an exited server connected, and report `restarts`, `last_error`, the process id
 //!   and the end of a stopped server's stderr.
@@ -749,6 +751,20 @@ fn normalize_input_schema(schema: &Value) -> Value {
     }
 }
 
+/// Maximum nesting depth for recursive JSON Schema validation so hostile or cyclic schemas
+/// cannot stack-overflow the daemon.
+const MAX_SCHEMA_DEPTH: usize = 32;
+/// Maximum validation visits per call so hostile combinator DAGs cannot stall the daemon.
+const MAX_VALIDATION_STEPS: usize = 16_384;
+/// Maximum distinct problems reported for a single tool call so error replies stay bounded.
+const MAX_VALIDATION_PROBLEMS: usize = 32;
+/// Maximum serialized bytes for a single value rendered in a schema error message.
+const MAX_VALUE_PREVIEW_BYTES: usize = 120;
+/// Maximum enum candidates rendered verbatim in an error message before eliding the rest.
+const MAX_ENUM_PREVIEW_ITEMS: usize = 16;
+/// Maximum combinator branch errors summarized inline in an `anyOf`/`oneOf` error message.
+const MAX_COMBINATOR_PREVIEW_BRANCHES: usize = 4;
+
 /// What a JSON value is, for a message: "a string", "an integer", "null".
 fn json_kind(value: &Value) -> &'static str {
     match value {
@@ -767,8 +783,16 @@ fn has_type(value: &Value, ty: &str) -> Option<bool> {
     Some(match ty {
         "string" => value.is_string(),
         "number" => value.is_number(),
-        // JSON Schema counts 2.0 as an integer.
-        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        // JSON Schema counts exact whole floats like 2.0 as integers, as well as i64/u64.
+        "integer" => match value {
+            Value::Number(n) => {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
+            _ => false,
+        },
         "boolean" => value.is_boolean(),
         "object" => value.is_object(),
         "array" => value.is_array(),
@@ -786,60 +810,557 @@ fn type_phrase(ty: &str) -> String {
     }
 }
 
-/// Why `args` don't fit `schema`, a tool's input schema, one clause each; empty when they
-/// fit. It checks what a mistaken or stale call gets wrong: that the arguments are an object,
-/// that every required argument is there (null counts as missing), and that each top-level
-/// argument has a type its schema allows. A null optional argument, a type this doesn't know,
-/// nested values and other keywords are left to the server.
-fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
-    let Some(given) = args.as_object() else {
-        return vec![format!(
-            "the arguments must be an object, not {}",
-            json_kind(args)
-        )];
-    };
-    let mut problems = Vec::new();
-    let missing: Vec<String> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|k| given.get(*k).is_none_or(Value::is_null))
-        .map(|k| format!("`{k}`"))
-        .collect();
-    match missing.as_slice() {
-        [] => {}
-        [one] => problems.push(format!("missing required argument {one}")),
-        all => problems.push(format!("missing required arguments {}", all.join(", "))),
+fn int_eq_f64(i: i64, f: f64) -> bool {
+    // 2^63 is the exact first f64 above i64::MAX (`i64::MAX as f64` rounds up to 2^63).
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    f.is_finite()
+        && f.fract() == 0.0
+        && ((i64::MIN as f64)..TWO_POW_63).contains(&f)
+        && (f as i64) == i
+}
+
+fn uint_eq_f64(u: u64, f: f64) -> bool {
+    // 2^64 is the exact first f64 above u64::MAX (`u64::MAX as f64` rounds up to 2^64).
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    f.is_finite() && f.fract() == 0.0 && (0.0..TWO_POW_64).contains(&f) && (f as u64) == u
+}
+
+/// Mathematical JSON Schema equality for numbers (`1` equals `1.0`, `-0.0` equals `0`), without
+/// losing precision on large 64-bit integers.
+fn json_number_eq(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    match (x.is_f64(), y.is_f64()) {
+        (false, false) => x == y,
+        (true, true) => match (x.as_f64(), y.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+        (false, true) => y.as_f64().is_some_and(|f| {
+            x.as_i64().map_or_else(
+                || x.as_u64().is_some_and(|u| uint_eq_f64(u, f)),
+                |i| int_eq_f64(i, f),
+            )
+        }),
+        (true, false) => x.as_f64().is_some_and(|f| {
+            y.as_i64().map_or_else(
+                || y.as_u64().is_some_and(|u| uint_eq_f64(u, f)),
+                |i| int_eq_f64(i, f),
+            )
+        }),
     }
-    let properties = schema.get("properties").and_then(Value::as_object);
-    for (name, value) in given {
-        // A null reads as not given: missing above when it is required, fine otherwise.
-        if value.is_null() {
-            continue;
+}
+
+/// JSON Schema equality for `enum` and `const`, bounded by `remaining_depth` so deeply nested
+/// values cannot overflow the stack.
+fn json_schema_eq(a: &Value, b: &Value, remaining_depth: usize) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => json_number_eq(x, y),
+        (Value::Array(xs), Value::Array(ys)) => {
+            remaining_depth > 0
+                && xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| json_schema_eq(x, y, remaining_depth - 1))
         }
-        let Some(declared) = properties
-            .and_then(|p| p.get(name))
-            .and_then(|p| p.get("type"))
-        else {
-            continue;
-        };
-        let types: Vec<&str> = match declared {
-            Value::String(ty) => vec![ty.as_str()],
-            Value::Array(tys) => tys.iter().filter_map(Value::as_str).collect(),
-            _ => continue,
-        };
-        let fits: Option<Vec<bool>> = types.iter().map(|ty| has_type(value, ty)).collect();
-        if fits.is_some_and(|fits| !fits.is_empty() && !fits.contains(&true)) {
-            let allowed: Vec<String> = types.iter().map(|ty| type_phrase(ty)).collect();
-            problems.push(format!(
-                "`{name}` must be {}, not {}",
+        (Value::Object(xs), Value::Object(ys)) => {
+            remaining_depth > 0
+                && xs.len() == ys.len()
+                && xs.iter().all(|(k, v)| {
+                    ys.get(k)
+                        .is_some_and(|w| json_schema_eq(v, w, remaining_depth - 1))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_dot_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        _ => false,
+    }
+}
+
+fn child_property_path(parent: &str, key: &str) -> String {
+    if is_dot_key(key) {
+        format!("{parent}.{key}")
+    } else {
+        let quoted = serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"));
+        format!("{parent}[{quoted}]")
+    }
+}
+
+fn format_json_preview(value: &Value) -> String {
+    let mut rendered = serde_json::to_string(value).unwrap_or_else(|_| json_kind(value).into());
+    if rendered.len() > MAX_VALUE_PREVIEW_BYTES {
+        let mut cut = MAX_VALUE_PREVIEW_BYTES;
+        while cut > 0 && !rendered.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        rendered.truncate(cut);
+        rendered.push('…');
+    }
+    rendered
+}
+
+fn format_enum_preview(allowed: &[Value]) -> String {
+    let mut items: Vec<String> = allowed
+        .iter()
+        .take(MAX_ENUM_PREVIEW_ITEMS)
+        .map(format_json_preview)
+        .collect();
+    if allowed.len() > MAX_ENUM_PREVIEW_ITEMS {
+        items.push(format!(
+            "... ({} more)",
+            allowed.len() - MAX_ENUM_PREVIEW_ITEMS
+        ));
+    }
+    format!("[{}]", items.join(", "))
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    if reference == "#" {
+        return Some(root);
+    }
+    let ptr = reference.strip_prefix('#')?;
+    if !ptr.starts_with('/') {
+        return None;
+    }
+    root.pointer(ptr)
+}
+
+fn push_problem(problems: &mut Vec<String>, message: String) {
+    if problems.len() < MAX_VALIDATION_PROBLEMS {
+        problems.push(message);
+    }
+}
+
+fn strip_path_prefix(path: &str, message: &str) -> String {
+    let prefix = format!("{path}: ");
+    message.strip_prefix(&prefix).unwrap_or(message).to_string()
+}
+
+fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec<String>) {
+    let types: Vec<&str> = match declared {
+        Value::String(ty) => vec![ty.as_str()],
+        Value::Array(tys) => {
+            let Some(parsed): Option<Vec<&str>> = tys.iter().map(Value::as_str).collect() else {
+                return;
+            };
+            parsed
+        }
+        _ => return,
+    };
+    let fits: Option<Vec<bool>> = types.iter().map(|ty| has_type(value, ty)).collect();
+    if fits.is_some_and(|fits| !fits.is_empty() && !fits.contains(&true)) {
+        let allowed: Vec<String> = types.iter().map(|ty| type_phrase(ty)).collect();
+        push_problem(
+            problems,
+            format!(
+                "{path}: expected {}, got {}",
                 allowed.join(" or "),
                 json_kind(value)
-            ));
+            ),
+        );
+    }
+}
+
+struct SchemaValidator<'a> {
+    root: &'a Value,
+    steps: usize,
+    budget_exceeded: bool,
+}
+
+impl<'a> SchemaValidator<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            root,
+            steps: 0,
+            budget_exceeded: false,
         }
     }
+
+    fn validate(
+        &mut self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        if problems.len() >= MAX_VALIDATION_PROBLEMS || self.budget_exceeded {
+            return;
+        }
+        if depth > MAX_SCHEMA_DEPTH {
+            push_problem(
+                problems,
+                format!("{path}: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"),
+            );
+            return;
+        }
+        if self.steps >= MAX_VALIDATION_STEPS {
+            self.budget_exceeded = true;
+            push_problem(
+                problems,
+                format!(
+                    "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
+                ),
+            );
+            return;
+        }
+        self.steps += 1;
+
+        let map = match schema {
+            Value::Bool(true) => return,
+            Value::Bool(false) => {
+                push_problem(problems, format!("{path}: value is not allowed by schema"));
+                return;
+            }
+            Value::Object(map) => map,
+            _ => return,
+        };
+
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str)
+            && let Some(target) = resolve_local_ref(self.root, reference)
+        {
+            self.validate(target, value, path, depth + 1, problems);
+        }
+
+        if let Some(declared) = map.get("type") {
+            validate_type(declared, value, path, problems);
+        }
+
+        if let Some(expected) = map.get("const")
+            && !json_schema_eq(value, expected, MAX_SCHEMA_DEPTH)
+        {
+            push_problem(
+                problems,
+                format!(
+                    "{path}: expected {}, got {}",
+                    format_json_preview(expected),
+                    format_json_preview(value)
+                ),
+            );
+        }
+
+        if let Some(allowed) = map.get("enum").and_then(Value::as_array)
+            && !allowed
+                .iter()
+                .any(|candidate| json_schema_eq(value, candidate, MAX_SCHEMA_DEPTH))
+        {
+            push_problem(
+                problems,
+                format!(
+                    "{path}: expected one of {}, got {}",
+                    format_enum_preview(allowed),
+                    format_json_preview(value)
+                ),
+            );
+        }
+
+        if let Some(given) = value.as_object() {
+            self.validate_object(map, given, path, depth, problems);
+        }
+
+        if let Some(elements) = value.as_array() {
+            self.validate_array(map, elements, path, depth, problems);
+        }
+
+        if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
+            for branch in branches {
+                self.validate(branch, value, path, depth + 1, problems);
+            }
+        }
+
+        if let Some(branches) = map.get("anyOf").and_then(Value::as_array)
+            && !branches.is_empty()
+        {
+            self.validate_any_of(branches, value, path, depth, problems);
+        }
+
+        if let Some(branches) = map.get("oneOf").and_then(Value::as_array)
+            && !branches.is_empty()
+        {
+            self.validate_one_of(branches, value, path, depth, problems);
+        }
+    }
+
+    fn validate_object(
+        &mut self,
+        schema: &serde_json::Map<String, Value>,
+        given: &serde_json::Map<String, Value>,
+        path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !given.contains_key(key) {
+                    let child_path = child_property_path(path, key);
+                    push_problem(problems, format!("{child_path}: missing required field"));
+                }
+            }
+        }
+
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let additional = schema.get("additionalProperties");
+        for (key, val) in given {
+            if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                return;
+            }
+            let child_path = child_property_path(path, key);
+            if let Some(prop_schema) = properties.and_then(|p| p.get(key)) {
+                self.validate(prop_schema, val, &child_path, depth + 1, problems);
+            } else if let Some(add_schema) = additional {
+                match add_schema {
+                    Value::Bool(false) => {
+                        push_problem(
+                            problems,
+                            format!("{child_path}: unexpected additional property"),
+                        );
+                    }
+                    Value::Bool(true) => {}
+                    Value::Object(_) => {
+                        self.validate(add_schema, val, &child_path, depth + 1, problems);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn validate_array(
+        &mut self,
+        schema: &serde_json::Map<String, Value>,
+        elements: &[Value],
+        path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+            && (elements.len() as u64) < min
+        {
+            let noun = if min == 1 { "item" } else { "items" };
+            push_problem(
+                problems,
+                format!(
+                    "{path}: expected at least {min} {noun}, got {}",
+                    elements.len()
+                ),
+            );
+        }
+
+        if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+            && (elements.len() as u64) > max
+        {
+            let noun = if max == 1 { "item" } else { "items" };
+            push_problem(
+                problems,
+                format!(
+                    "{path}: expected at most {max} {noun}, got {}",
+                    elements.len()
+                ),
+            );
+        }
+
+        if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
+            let rest_schema = schema.get("items");
+            for (i, elem) in elements.iter().enumerate() {
+                if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                    return;
+                }
+                let item_path = format!("{path}[{i}]");
+                if let Some(prefix_schema) = prefix_items.get(i) {
+                    self.validate(prefix_schema, elem, &item_path, depth + 1, problems);
+                } else if let Some(rest) = rest_schema {
+                    self.validate_additional_item(rest, elem, &item_path, depth, problems);
+                }
+            }
+            return;
+        }
+
+        let Some(items) = schema.get("items") else {
+            return;
+        };
+        match items {
+            Value::Array(tuple_schemas) => {
+                let additional_items = schema.get("additionalItems");
+                for (i, elem) in elements.iter().enumerate() {
+                    if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                        return;
+                    }
+                    let item_path = format!("{path}[{i}]");
+                    if let Some(tuple_schema) = tuple_schemas.get(i) {
+                        self.validate(tuple_schema, elem, &item_path, depth + 1, problems);
+                    } else if let Some(extra) = additional_items {
+                        self.validate_additional_item(extra, elem, &item_path, depth, problems);
+                    }
+                }
+            }
+            Value::Object(_) | Value::Bool(_) => {
+                for (i, elem) in elements.iter().enumerate() {
+                    if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                        return;
+                    }
+                    let item_path = format!("{path}[{i}]");
+                    self.validate(items, elem, &item_path, depth + 1, problems);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_additional_item(
+        &mut self,
+        schema: &Value,
+        elem: &Value,
+        item_path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        match schema {
+            Value::Bool(false) => {
+                push_problem(problems, format!("{item_path}: unexpected additional item"));
+            }
+            Value::Bool(true) => {}
+            Value::Object(_) => self.validate(schema, elem, item_path, depth + 1, problems),
+            _ => {}
+        }
+    }
+
+    fn validate_any_of(
+        &mut self,
+        branches: &[Value],
+        value: &Value,
+        path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        if branches.len() == 1 {
+            self.validate(&branches[0], value, path, depth + 1, problems);
+            return;
+        }
+        let mut branch_errors: Vec<String> = Vec::new();
+        for branch in branches {
+            let mut sub = Vec::new();
+            self.validate(branch, value, path, depth + 1, &mut sub);
+            if self.budget_exceeded {
+                push_problem(
+                    problems,
+                    format!(
+                        "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
+                    ),
+                );
+                return;
+            }
+            if sub.is_empty() {
+                return;
+            }
+            if branch_errors.len() < MAX_COMBINATOR_PREVIEW_BRANCHES
+                && let Some(first) = sub.into_iter().next()
+            {
+                branch_errors.push(strip_path_prefix(path, &first));
+            }
+        }
+        let suffix = if branches.len() > MAX_COMBINATOR_PREVIEW_BRANCHES {
+            format!(
+                "; or {} more",
+                branches.len() - MAX_COMBINATOR_PREVIEW_BRANCHES
+            )
+        } else {
+            String::new()
+        };
+        push_problem(
+            problems,
+            format!(
+                "{path}: did not match any allowed schema ({}{suffix})",
+                branch_errors.join("; or ")
+            ),
+        );
+    }
+
+    fn validate_one_of(
+        &mut self,
+        branches: &[Value],
+        value: &Value,
+        path: &str,
+        depth: usize,
+        problems: &mut Vec<String>,
+    ) {
+        if branches.len() == 1 {
+            self.validate(&branches[0], value, path, depth + 1, problems);
+            return;
+        }
+        let mut matched = 0usize;
+        let mut branch_errors: Vec<String> = Vec::new();
+        for branch in branches {
+            let mut sub = Vec::new();
+            self.validate(branch, value, path, depth + 1, &mut sub);
+            if self.budget_exceeded {
+                push_problem(
+                    problems,
+                    format!(
+                        "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
+                    ),
+                );
+                return;
+            }
+            if sub.is_empty() {
+                matched += 1;
+                continue;
+            }
+            if branch_errors.len() < MAX_COMBINATOR_PREVIEW_BRANCHES
+                && let Some(first) = sub.into_iter().next()
+            {
+                branch_errors.push(strip_path_prefix(path, &first));
+            }
+        }
+        if matched == 1 {
+            return;
+        }
+        if matched > 1 {
+            push_problem(
+                problems,
+                format!("{path}: matched {matched} schemas in oneOf, expected exactly 1"),
+            );
+            return;
+        }
+        let suffix = if branches.len() > MAX_COMBINATOR_PREVIEW_BRANCHES {
+            format!(
+                "; or {} more",
+                branches.len() - MAX_COMBINATOR_PREVIEW_BRANCHES
+            )
+        } else {
+            String::new()
+        };
+        push_problem(
+            problems,
+            format!(
+                "{path}: did not match any schema in oneOf ({}{suffix})",
+                branch_errors.join("; or ")
+            ),
+        );
+    }
+}
+
+/// Why `args` don't fit `schema`, a tool's input schema, one pinpoint clause each; empty when
+/// they fit. Recursively validates JSON Schema `type`, `enum`, `const`, object `required` /
+/// `properties` / `additionalProperties`, array `items` / `prefixItems` / `minItems` / `maxItems`,
+/// `allOf` / `anyOf` / `oneOf`, boolean schemas, and local `#/...` `$ref`s up to
+/// [`MAX_SCHEMA_DEPTH`].
+fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
+    if !args.is_object() {
+        return vec![format!("$: expected an object, got {}", json_kind(args))];
+    }
+    let mut problems = Vec::new();
+    let mut validator = SchemaValidator::new(schema);
+    validator.validate(schema, args, "$", 0, &mut problems);
     problems
 }
 
@@ -2154,8 +2675,8 @@ mod tests {
             },
             "required": ["id", "count"],
         });
-        // Integers may be written 2.0, a null optional argument reads as not given, and
-        // types this doesn't know, untyped properties and undeclared names pass.
+        // Integers may be written 2.0, a nullable field accepts null, and types this doesn't
+        // know, untyped properties and undeclared names pass when additionalProperties is open.
         let fits = json!({
             "id": "a", "count": 2.0, "ratio": 1, "flag": true, "tags": [], "meta": {},
             "note": null, "free": 1, "custom": 1, "mixed": 1, "empty": 1, "odd": 1, "extra": 1,
@@ -2163,11 +2684,14 @@ mod tests {
         assert_eq!(argument_problems(&schema, &fits), Vec::<String>::new());
         assert_eq!(
             argument_problems(&schema, &json!({"id": "a"})),
-            ["missing required argument `count`"]
+            ["$.count: missing required field"]
         );
         assert_eq!(
             argument_problems(&schema, &json!({"id": null})),
-            ["missing required arguments `id`, `count`"]
+            [
+                "$.count: missing required field",
+                "$.id: expected a string, got null"
+            ]
         );
         let wrong = json!({
             "id": 7, "count": 2.5, "ratio": "x", "flag": "yes", "tags": {}, "meta": [],
@@ -2178,29 +2702,268 @@ mod tests {
         assert_eq!(
             problems,
             [
-                "`count` must be an integer, not a number",
-                "`flag` must be a boolean, not a string",
-                "`id` must be a string, not an integer",
-                "`meta` must be an object, not an array",
-                "`note` must be a string or null, not a boolean",
-                "`ratio` must be a number, not a string",
-                "`tags` must be an array, not an object",
+                "$.count: expected an integer, got a number",
+                "$.flag: expected a boolean, got a string",
+                "$.id: expected a string, got an integer",
+                "$.meta: expected an object, got an array",
+                "$.note: expected a string or null, got a boolean",
+                "$.ratio: expected a number, got a string",
+                "$.tags: expected an array, got an object",
             ]
         );
         assert_eq!(
             argument_problems(&json!({"type": "object"}), &json!([1])),
-            ["the arguments must be an object, not an array"]
+            ["$: expected an object, got an array"]
         );
         assert_eq!(
             argument_problems(&json!({"type": "object"}), &json!("go")),
-            ["the arguments must be an object, not a string"]
+            ["$: expected an object, got a string"]
         );
         assert_eq!(
             argument_problems(&json!({"type": "object"}), &Value::Null),
-            ["the arguments must be an object, not null"]
+            ["$: expected an object, got null"]
         );
         // With no `required` or `properties`, any object fits.
         assert!(argument_problems(&json!({"type": "object"}), &json!({"x": 1})).is_empty());
+    }
+
+    #[test]
+    fn recursive_validation_checks_enum_const_nested_objects_and_additional_properties() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "apiVersion": {"const": "v2"},
+                "revision": {"const": 1},
+                "filter": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["fast", "strict"]},
+                        "a.b": {"type": "boolean"},
+                    },
+                    "required": ["mode"],
+                    "additionalProperties": false,
+                },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "timeout": {"type": "integer"},
+                    },
+                    "required": ["timeout"],
+                },
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "required": ["filter", "options"],
+            "additionalProperties": false,
+        });
+
+        // 1.0 matches `const: 1` per JSON Schema numeric equality.
+        let valid = json!({
+            "apiVersion": "v2",
+            "revision": 1.0,
+            "filter": {"mode": "fast", "a.b": true},
+            "options": {"timeout": 30},
+            "labels": {"env": "prod"},
+        });
+        assert_eq!(argument_problems(&schema, &valid), Vec::<String>::new());
+
+        let invalid = json!({
+            "apiVersion": "v1",
+            "revision": 2,
+            "filter": {"mode": "turbo", "a.b": "yes", "legacy": 1},
+            "options": {},
+            "labels": {"env": 42},
+            "extra": true,
+        });
+        let problems = argument_problems(&schema, &invalid);
+        assert_eq!(
+            problems,
+            [
+                "$.apiVersion: expected \"v2\", got \"v1\"",
+                "$.extra: unexpected additional property",
+                "$.filter[\"a.b\"]: expected a boolean, got a string",
+                "$.filter.legacy: unexpected additional property",
+                "$.filter.mode: expected one of [\"fast\", \"strict\"], got \"turbo\"",
+                "$.labels.env: expected a string, got an integer",
+                "$.options.timeout: missing required field",
+                "$.revision: expected 1, got 2",
+            ]
+        );
+
+        // Large integer vs rounded float does not falsely match in const/enum.
+        let big = (1_i64 << 53) + 1;
+        let rounded = json!((1_i64 << 53) as f64);
+        let big_schema = json!({
+            "type": "object",
+            "properties": {"id": {"const": big}},
+        });
+        assert!(argument_problems(&big_schema, &json!({"id": big})).is_empty());
+        assert_eq!(
+            argument_problems(&big_schema, &json!({"id": rounded})),
+            [format!("$.id: expected {big}, got {rounded}")]
+        );
+    }
+
+    #[test]
+    fn recursive_validation_checks_arrays_combinators_and_local_refs() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {
+                "Tag": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "additionalProperties": false,
+                }
+            },
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 1,
+                    "maxItems": 2,
+                },
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                    "items": false,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/Tag"},
+                },
+                "cursor": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                },
+                "target": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"id": {"type": "integer"}},
+                            "required": ["id"],
+                            "additionalProperties": false,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"slug": {"type": "string"}},
+                            "required": ["slug"],
+                            "additionalProperties": false,
+                        }
+                    ]
+                },
+                "bounded": {
+                    "allOf": [
+                        {"type": "object", "required": ["a"]},
+                        {"type": "object", "properties": {"a": {"type": "integer"}}},
+                    ]
+                },
+            },
+        });
+
+        let ok = json!({
+            "ids": [1, 2],
+            "pair": ["k", 7],
+            "tags": [{"name": "p1"}],
+            "cursor": null,
+            "target": {"slug": "home"},
+            "bounded": {"a": 5},
+        });
+        assert_eq!(argument_problems(&schema, &ok), Vec::<String>::new());
+
+        let bad = json!({
+            "ids": [],
+            "pair": ["k", "bad", "extra"],
+            "tags": [{"unknown": 1}],
+            "cursor": 99,
+            "target": {"id": 1, "slug": "both"},
+            "bounded": {"a": "nope"},
+        });
+        let problems = argument_problems(&schema, &bad);
+        assert_eq!(
+            problems,
+            [
+                "$.bounded.a: expected an integer, got a string",
+                "$.cursor: did not match any allowed schema (expected a string, got an integer; or expected null, got an integer)",
+                "$.ids: expected at least 1 item, got 0",
+                "$.pair[1]: expected an integer, got a string",
+                "$.pair[2]: unexpected additional item",
+                "$.tags[0].name: missing required field",
+                "$.tags[0].unknown: unexpected additional property",
+                "$.target: did not match any schema in oneOf ($.target.slug: unexpected additional property; or $.target.id: unexpected additional property)",
+            ]
+        );
+
+        assert_eq!(
+            argument_problems(&schema, &json!({"ids": [1, 2, 3]})),
+            ["$.ids: expected at most 2 items, got 3"]
+        );
+
+        // `oneOf` rejects values matching more than one branch.
+        let overlap = json!({
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [{"type": "number"}, {"type": "integer"}]}
+            }
+        });
+        assert_eq!(
+            argument_problems(&overlap, &json!({"x": 4})),
+            ["$.x: matched 2 schemas in oneOf, expected exactly 1"]
+        );
+    }
+
+    #[test]
+    fn recursive_validation_caps_depth_and_hostile_cyclic_or_exponential_schemas() {
+        // 40-level deep object schema + value fails closed cleanly at MAX_SCHEMA_DEPTH.
+        let mut deep_schema = json!({"type": "integer"});
+        let mut deep_value = json!(1);
+        for _ in 0..40 {
+            deep_schema = json!({"type": "object", "properties": {"n": deep_schema}});
+            deep_value = json!({"n": deep_value});
+        }
+        let problems = argument_problems(&deep_schema, &deep_value);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("exceeded maximum depth"),
+            "{problems:?}"
+        );
+
+        // Self-referential `$ref` cycle fails closed without stack overflow.
+        let cyclic = json!({
+            "$defs": {"Loop": {"$ref": "#/$defs/Loop"}},
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/Loop"}},
+        });
+        let problems = argument_problems(&cyclic, &json!({"x": 1}));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("exceeded maximum depth"),
+            "{problems:?}"
+        );
+
+        // Exponential combinator DAG (depth 22 <= MAX_SCHEMA_DEPTH, 3^10 = 59,049 leaves) hits
+        // MAX_VALIDATION_STEPS cleanly and quickly.
+        let mut defs = serde_json::Map::new();
+        defs.insert("L0".into(), json!({"type": "string"}));
+        for i in 1..=10 {
+            let prev = format!("#/$defs/L{}", i - 1);
+            defs.insert(
+                format!("L{i}"),
+                json!({"anyOf": [{"$ref": prev}, {"$ref": prev}, {"$ref": prev}]}),
+            );
+        }
+        let bomb = json!({
+            "$defs": defs,
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/L10"}},
+        });
+        let problems = argument_problems(&bomb, &json!({"x": 42}));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("exceeded maximum work"),
+            "{problems:?}"
+        );
     }
 
     #[test]
@@ -2253,7 +3016,7 @@ mod tests {
         assert_eq!(
             recheck(&planned, Some(stricter.clone()), &args, false),
             Err(Breach::Arguments(vec![
-                "missing required argument `version`".into()
+                "$.version: missing required field".into()
             ]))
         );
         assert_eq!(
@@ -2278,8 +3041,8 @@ mod tests {
             false,
         ));
         let arguments = Breach::Arguments(vec![
-            "missing required argument `version`".into(),
-            "`id` must be a string, not an integer".into(),
+            "$.version: missing required field".into(),
+            "$.id: expected a string, got an integer".into(),
         ]);
 
         assert_eq!(
@@ -2304,7 +3067,7 @@ mod tests {
         );
         assert_eq!(
             not_sent("mcp__mock__read_item", "mock", restart, None, &arguments),
-            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: missing required argument `version`; `id` must be a string, not an integer. Its tools changed when Ouro restarted it. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
+            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: $.version: missing required field; $.id: expected a string, got an integer. Its tools changed when Ouro restarted it. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
         );
 
         let head = "`mcp__mock__x` may not have finished, because the `mock` MCP server stopped during the call: the connection closed.";
@@ -2323,7 +3086,7 @@ mod tests {
         assert_eq!(
             not_run_again(head, "mcp__mock__x", restart, &arguments),
             format!(
-                "{head} Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__mock__x` takes: missing required argument `version`; `id` must be a string, not an integer. Check whether it took effect before you call it again with arguments that fit its new input schema."
+                "{head} Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__mock__x` takes: $.version: missing required field; $.id: expected a string, got an integer. Check whether it took effect before you call it again with arguments that fit its new input schema."
             )
         );
     }
