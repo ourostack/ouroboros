@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import * as atomicFile from "../../../heart/atomic-file"
 import * as mcp from "../../../repertoire/mcp-manager"
@@ -107,6 +107,108 @@ function twilioSocket() {
   return { socket, sent, onSend, marks: () => sent.filter((event) => event.event === "mark").map((event) => (event.mark as { name: string }).name) }
 }
 
+/** Speech-note writes started by any case and not yet settled, so a report can say whether an earlier case's write was still running. */
+let unsettledSpeechNoteWrites = 0
+
+type RealtimeSessionInternals = Record<string, unknown> & {
+  closed: boolean
+  streamSid: string | null
+  pendingAudioSendCount: number
+  audioClearGeneration: number
+}
+
+/**
+ * Where a reply's first mark got to, for a mark wait that fails: fixed labels, counts and elapsed milliseconds only,
+ * never event contents or what was written. It watches one call's session, utterance journal and Twilio socket while
+ * the wait runs, and puts each back when the wait settles or the test ends, whichever comes first.
+ */
+function replyMarkDiagnostics(
+  session: TwilioOpenAIRealtimeMediaStreamSession,
+  journal: ReturnType<typeof voiceUtterances>,
+  twilio: ReturnType<typeof twilioSocket>,
+  responseId: string,
+) {
+  const startedAt = performance.now()
+  const timeline: string[] = []
+  const writes = { started: 0, settled: 0, rejected: 0 }
+  const earlierUnsettledWrites = unsettledSpeechNoteWrites
+  let active = true
+  const mark = (label: string): void => {
+    if (active) timeline.push(`${label} +${Math.round(performance.now() - startedAt)}ms`)
+  }
+  const internals = session as unknown as RealtimeSessionInternals
+  const wrapped: string[] = []
+  const wrap = (name: string, after: (event: Record<string, unknown>) => string): void => {
+    // Leave a method another double already replaced alone.
+    if (Object.hasOwn(internals, name)) return
+    const original = internals[name] as (...args: unknown[]) => unknown
+    internals[name] = function (this: unknown, ...args: unknown[]) {
+      try {
+        return original.apply(this, args)
+      } finally {
+        mark(after(args[0] as Record<string, unknown>))
+      }
+    }
+    wrapped.push(name)
+  }
+  wrap("noteRealtimeResponseCreated", (event) =>
+    (event.response as { id?: unknown } | undefined)?.id === responseId ? "response.created handled" : "another response.created handled")
+  wrap("handleOpenAIAudioDelta", (event) => {
+    if (event.response_id !== responseId) return "another reply's audio delta handled"
+    return internals.pendingAudioSendCount > 0 ? "audio delta handled, held for the speech note" : "audio delta handled, sent at once"
+  })
+
+  const originalMarkSpokeAsync = journal.markSpokeAsync
+  const markSpokeAsync: typeof originalMarkSpokeAsync = function (this: unknown, ...args) {
+    const write = originalMarkSpokeAsync.apply(this, args)
+    writes.started += 1
+    unsettledSpeechNoteWrites += 1
+    mark("speech note write started")
+    // A side chain: the caller still gets this same promise, fulfilment or rejection unchanged.
+    write.then(() => {
+      unsettledSpeechNoteWrites -= 1
+      writes.settled += 1
+      mark("speech note write settled")
+    }, () => {
+      unsettledSpeechNoteWrites -= 1
+      writes.rejected += 1
+      mark("speech note write rejected")
+    })
+    return write
+  }
+  journal.markSpokeAsync = markSpokeAsync
+
+  const onTwilioSend = (event: Record<string, unknown>): void => {
+    if (event.event === "media" || event.event === "mark" || event.event === "clear") mark(`${event.event} sent to Twilio`)
+  }
+  twilio.onSend.push(onTwilioSend)
+
+  return {
+    mark,
+    wrapped: () => [...wrapped],
+    report(reason: string): string {
+      const state = [
+        `session closed: ${internals.closed}`,
+        `stream started: ${Boolean(internals.streamSid)}`,
+        `audio sends waiting: ${internals.pendingAudioSendCount}`,
+        `clears: ${internals.audioClearGeneration}`,
+        `marks sent: ${twilio.marks().length}`,
+        `speech note writes started/settled/rejected/pending: ${writes.started}/${writes.settled}/${writes.rejected}/${writes.started - writes.settled - writes.rejected}`,
+        `earlier cases' writes unsettled at start: ${earlierUnsettledWrites}`,
+      ]
+      return [`reply mark diagnostics (${reason}) at +${Math.round(performance.now() - startedAt)}ms:`, ...timeline.map((entry) => `  ${entry}`), ...state.map((entry) => `  ${entry}`)].join("\n")
+    },
+    dispose(): void {
+      if (!active) return
+      active = false
+      for (const name of wrapped.splice(0)) delete internals[name]
+      if (journal.markSpokeAsync === markSpokeAsync) journal.markSpokeAsync = originalMarkSpokeAsync
+      const listener = twilio.onSend.indexOf(onTwilioSend)
+      if (listener >= 0) twilio.onSend.splice(listener, 1)
+    },
+  }
+}
+
 /** A Realtime phone call over a Media Stream, past its greeting. */
 async function realtimeCall(call: { initialAudio?: string } = {}) {
   const openai = await fakeOpenAI()
@@ -127,8 +229,11 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
   await vi.waitFor(() => expect(twilio.marks()).toHaveLength(1))
   session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: twilio.marks()[0] } }))
   const journal = voiceUtterances(outputDir)
+  let lastReplyReport: string | null = null
   return {
     openai, twilio, session, outputDir, journal,
+    /** What the last reply's failed mark wait saw, or null when it got its mark. */
+    replyReport: () => lastReplyReport,
     /** The caller says something, and the call asks OpenAI for a reply to it. */
     async callerSays(itemId: string) {
       const before = openai.creates().length
@@ -139,9 +244,30 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
     /** OpenAI starts a reply and sends some of its audio, which the call passes to Twilio with a mark. */
     async replies(responseId: string) {
       const marks = twilio.marks().length
-      openai.send({ type: "response.created", response: { id: responseId } })
-      openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
-      await vi.waitFor(() => expect(twilio.marks()).toHaveLength(marks + 1))
+      const diagnostics = replyMarkDiagnostics(session, journal, twilio, responseId)
+      let settled = false
+      let report: string | null = null
+      lastReplyReport = null
+      // A failing wait reports where its mark got to; a test timeout mid-wait reports what was seen by then.
+      onTestFailed(() => {
+        const text = report ?? (settled ? null : diagnostics.report("test failed during the mark wait"))
+        if (text) process.stderr.write(`${text}\n`)
+      })
+      onTestFinished(() => diagnostics.dispose())
+      try {
+        openai.send({ type: "response.created", response: { id: responseId } })
+        diagnostics.mark("response.created sent")
+        openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
+        diagnostics.mark("audio delta sent")
+        await vi.waitFor(() => expect(twilio.marks()).toHaveLength(marks + 1))
+      } catch (error) {
+        report = diagnostics.report("mark wait rejected")
+        lastReplyReport = report
+        throw error
+      } finally {
+        settled = true
+        diagnostics.dispose()
+      }
       return twilio.marks().at(-1)!
     },
   }
@@ -404,6 +530,84 @@ describe("OpenAI Realtime utterance outcomes", () => {
     release.resolve()
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(call.twilio.sent.filter((event) => event.event === "media")).toHaveLength(beforeMedia)
+  })
+
+  describe("reply mark diagnostics", () => {
+    it("reports where a reply's first mark stopped, keeps the wait's own error, and puts the call back", async () => {
+      const call = await realtimeCall()
+      await call.callerSays("item-1")
+      const markSpokeAsync = call.journal.markSpokeAsync
+      // Withhold the speech note so the mark cannot go; this checks the report, it does not reproduce a CI failure.
+      const realWrite = atomicFile.writeJsonAtomic
+      const release = Promise.withResolvers<void>()
+      vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+        await release.promise
+        return realWrite(filePath, value)
+      })
+      try {
+        const error = await call.replies("resp-1").catch((caught: unknown) => caught)
+        expect(String(error)).toContain("expected [ 'rt-1' ] to have a length of 2 but got 1")
+        const report = call.replyReport()!
+        const order = [
+          "response.created sent", "audio delta sent", "response.created handled",
+          "speech note write started", "audio delta handled, held for the speech note",
+        ].map((label) => report.indexOf(label))
+        expect(order.every((at) => at > 0)).toBe(true)
+        expect(order).toEqual([...order].sort((a, b) => a - b))
+        expect(report).toContain("speech note writes started/settled/rejected/pending: 1/0/0/1")
+        expect(report).toContain("session closed: false")
+        expect(report).not.toContain("sent to Twilio")
+        expect(report).not.toContain(AUDIO)
+        expect(report).not.toContain("weather")
+        expect(Object.hasOwn(call.session, "handleOpenAIAudioDelta")).toBe(false)
+        expect(Object.hasOwn(call.session, "noteRealtimeResponseCreated")).toBe(false)
+        expect(call.journal.markSpokeAsync).toBe(markSpokeAsync)
+      } finally {
+        release.resolve()
+      }
+      // The withheld write lands inside this case, so nothing is left running into the next one.
+      await vi.waitFor(() => expect(call.twilio.marks()).toHaveLength(2))
+    })
+
+    it("says nothing when the mark arrives", async () => {
+      const call = await realtimeCall()
+      await call.callerSays("item-1")
+      const stderr = vi.spyOn(process.stderr, "write")
+      await call.replies("resp-1")
+      expect(call.replyReport()).toBeNull()
+      expect(stderr.mock.calls.some(([text]) => String(text).includes("reply mark diagnostics"))).toBe(false)
+      expect(call.journal.get("realtime-CAone-item-1")).toMatchObject({ spoke: true })
+      expect(Object.hasOwn(call.session, "handleOpenAIAudioDelta")).toBe(false)
+    })
+
+    it("hands back the speech note write's own promise and puts back whatever was there before", async () => {
+      const call = await realtimeCall()
+      const realMarkSpokeAsync = call.journal.markSpokeAsync
+      const failure = new Error("write failed")
+      const written = Promise.reject(failure)
+      written.catch(() => undefined)
+      const stub = vi.fn(() => written)
+      call.journal.markSpokeAsync = stub
+      const otherDouble = vi.fn()
+      Object.assign(call.session, { handleOpenAIAudioDelta: otherDouble })
+      const diagnostics = replyMarkDiagnostics(call.session, call.journal, call.twilio, "resp-1")
+      try {
+        expect(diagnostics.wrapped()).toEqual(["noteRealtimeResponseCreated"])
+        expect((call.session as unknown as Record<string, unknown>).handleOpenAIAudioDelta).toBe(otherDouble)
+        const returned = call.journal.markSpokeAsync("realtime-CAone-item-1")
+        expect(returned).toBe(written)
+        await expect(returned).rejects.toBe(failure)
+        expect(stub).toHaveBeenCalledWith("realtime-CAone-item-1")
+        await vi.waitFor(() => expect(diagnostics.report("check")).toContain("speech note writes started/settled/rejected/pending: 1/0/1/0"))
+      } finally {
+        diagnostics.dispose()
+      }
+      expect(call.journal.markSpokeAsync).toBe(stub)
+      expect((call.session as unknown as Record<string, unknown>).handleOpenAIAudioDelta).toBe(otherDouble)
+      expect(Object.hasOwn(call.session, "noteRealtimeResponseCreated")).toBe(false)
+      delete (call.session as unknown as Record<string, unknown>).handleOpenAIAudioDelta
+      call.journal.markSpokeAsync = realMarkSpokeAsync
+    })
   })
 })
 
