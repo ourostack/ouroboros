@@ -814,6 +814,13 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
             self.inner
                 .retire_if_generation_with_disposition(id, expected_generation, disposition)
         }
+
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, ouro_core::policy::ApprovalDisposition)],
+        ) -> std::result::Result<(), ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
+        }
     }
 
     struct DeployModel;
@@ -1672,4 +1679,341 @@ fn concurrent_sqlite_snapshot_read_never_observes_torn_checkpoint_and_dispositio
         writer.join().unwrap();
         reader.join().unwrap();
     }
+}
+
+#[test]
+fn begin_side_effect_with_payload_is_atomic_rejects_conflicts_and_rolls_back_on_error() {
+    use rusqlite::Connection;
+
+    let b = bundle();
+    let s = store_in(b.path());
+    let db_path = bundle_db_path(b.path());
+
+    // 1. Fresh approval key commits BOTH side_effect_payloads and side_effect_journal atomically.
+    let payload_a = json!({"text": "approve A"});
+    let start_a = s
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:t1:1",
+                action: "sense.outbound",
+                digest: "dig-payload-a",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload_a,
+            Some(("cp-a", "dig-a")),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        start_a,
+        SideEffectWithPayloadOutcome::Started {
+            attempt: 1,
+            payload_inserted: true,
+            ref stored,
+        } if stored.payload == payload_a
+            && stored.approval()
+                == Some(&SideEffectApprovalIdentity {
+                    checkpoint_id: "cp-a".into(),
+                    digest: "dig-a".into(),
+                })
+    ));
+    let (rec_a, stored_a) = s.get_side_effect_and_payload("out:t1:1").unwrap();
+    assert!(rec_a.is_some());
+    assert!(stored_a.is_some());
+
+    // 2. Same approval key + digest returns Existing with authoritative stored payload.
+    let again_a = s
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:t1:1",
+                action: "sense.outbound",
+                digest: "dig-payload-a",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload_a,
+            Some(("cp-a", "dig-a")),
+            1_001,
+        )
+        .unwrap();
+    assert!(matches!(
+        again_a,
+        SideEffectWithPayloadOutcome::Existing {
+            stored: Some(_),
+            ..
+        }
+    ));
+
+    // 3. Universal conflict rejection: NonApproval or replacement Approval B under A's key
+    //    MUST return PayloadConflict without mutating either table.
+    let text_conflict = s
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:t1:1",
+                action: "sense.outbound",
+                digest: "dig-text",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "ordinary text"}),
+            None,
+            1_002,
+        )
+        .unwrap();
+    assert!(matches!(
+        text_conflict,
+        SideEffectWithPayloadOutcome::PayloadConflict {
+            existing_record: Some(_),
+            ..
+        }
+    ));
+    let b_conflict = s
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:t1:1",
+                action: "sense.outbound",
+                digest: "dig-b-payload",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "approve B"}),
+            Some(("cp-b", "dig-b")),
+            1_003,
+        )
+        .unwrap();
+    assert!(matches!(
+        b_conflict,
+        SideEffectWithPayloadOutcome::PayloadConflict { .. }
+    ));
+
+    // 4. Pre-existing orphan Approval payload (NO journal row) + incoming NonApproval MUST
+    //    return PayloadConflict and NEVER create a side_effect_journal row!
+    assert!(
+        s.save_side_effect_payload_with_approval(
+            "out:orphan-a:1",
+            &json!({"text": "orphan card A"}),
+            Some(("cp-orphan", "dig-orphan")),
+        )
+        .unwrap()
+    );
+    let orphan_conflict = s
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:orphan-a:1",
+                action: "sense.outbound",
+                digest: "dig-ordinary",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "ordinary text"}),
+            None,
+            1_004,
+        )
+        .unwrap();
+    assert!(matches!(
+        orphan_conflict,
+        SideEffectWithPayloadOutcome::PayloadConflict {
+            existing_record: None,
+            ..
+        }
+    ));
+    assert!(
+        s.get_side_effect("out:orphan-a:1").unwrap().is_none(),
+        "conflict against orphan approval payload must NEVER insert a side_effect_journal row"
+    );
+
+    // 5. Orphan LegacyUnknown payload + incoming NonApproval -> PayloadConflict, no journal row.
+    s.save_side_effect_payload("out:orphan-legacy:1", &json!({"text": "legacy card"}))
+        .unwrap();
+    assert!(matches!(
+        s.begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:orphan-legacy:1",
+                action: "sense.outbound",
+                digest: "dig-ordinary",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "ordinary text"}),
+            None,
+            1_005,
+        )
+        .unwrap(),
+        SideEffectWithPayloadOutcome::PayloadConflict {
+            existing_record: None,
+            ..
+        }
+    ));
+    assert!(s.get_side_effect("out:orphan-legacy:1").unwrap().is_none());
+
+    // 6. Existing NonApproval payload + incoming Approval -> PayloadConflict.
+    assert!(matches!(
+        s.begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:plain:1",
+                action: "sense.outbound",
+                digest: "dig-plain",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "plain reply"}),
+            None,
+            1_006,
+        )
+        .unwrap(),
+        SideEffectWithPayloadOutcome::Started { .. }
+    ));
+    assert!(matches!(
+        s.begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:plain:1",
+                action: "sense.outbound",
+                digest: "dig-card",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "card"}),
+            Some(("cp-x", "dig-x")),
+            1_007,
+        )
+        .unwrap(),
+        SideEffectWithPayloadOutcome::PayloadConflict { .. }
+    ));
+
+    // 7. Transaction rollback proof: if inserting side_effect_journal fails mid-transaction,
+    //    the side_effect_payloads insert MUST ALSO roll back (zero orphan payload!).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_se_journal_insert
+             BEFORE INSERT ON side_effect_journal
+             WHEN NEW.idempotency_key = 'out:rollback:1'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated journal write failure');
+             END;",
+        )
+        .unwrap();
+    }
+    let failed = s.begin_side_effect_with_payload(
+        &SideEffectAttempt {
+            idempotency_key: "out:rollback:1",
+            action: "sense.outbound",
+            digest: "dig-rollback",
+            supports_idempotency: true,
+            can_reconcile: false,
+        },
+        &json!({"text": "approval that failed"}),
+        Some(("cp-rb", "dig-rb")),
+        1_008,
+    );
+    assert!(failed.is_err(), "trigger must abort transaction");
+    assert_eq!(
+        s.get_side_effect_and_payload("out:rollback:1").unwrap(),
+        (None, None),
+        "failed transaction must roll back BOTH side_effect_payloads and side_effect_journal"
+    );
+
+    // After removing the fault trigger, the retry commits both rows cleanly.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_se_journal_insert;")
+            .unwrap();
+    }
+    assert!(matches!(
+        s.begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:rollback:1",
+                action: "sense.outbound",
+                digest: "dig-rollback",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"text": "approval that succeeded"}),
+            Some(("cp-rb", "dig-rb")),
+            1_009,
+        )
+        .unwrap(),
+        SideEffectWithPayloadOutcome::Started {
+            attempt: 1,
+            payload_inserted: true,
+            ..
+        }
+    ));
+    let (rec_rb, stored_rb) = s.get_side_effect_and_payload("out:rollback:1").unwrap();
+    assert!(rec_rb.is_some());
+    assert!(stored_rb.is_some());
+}
+
+#[test]
+fn retire_approval_checkpoints_atomic_commits_all_or_rolls_back_all() {
+    use ouro_core::policy::ApprovalDisposition;
+    use rusqlite::Connection;
+
+    let b = bundle();
+    let s = store_in(b.path());
+    let db_path = bundle_db_path(b.path());
+
+    let mut cp_a = checkpoint(1_000);
+    cp_a.id = "appr-atomic-a".into();
+    let mut cp_b = checkpoint(2_000);
+    cp_b.id = "appr-atomic-b".into();
+    cp_b.predecessor_id = Some(cp_a.id.clone());
+    cp_b.predecessor_disposition = Some(ApprovalDisposition::Executed);
+    s.put(&cp_a).unwrap();
+    s.put(&cp_b).unwrap();
+
+    // 1. Abort on the SECOND checkpoint deletion (A) AFTER B's disposition and deletion ran
+    //    inside the same transaction: SQLite MUST roll back ALL changes so B is never deleted
+    //    while A remains (preserving B.predecessor_disposition!).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_retire_a
+             BEFORE DELETE ON approvals
+             WHEN OLD.id = 'appr-atomic-a'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated crash retiring predecessor A');
+             END;",
+        )
+        .unwrap();
+    }
+    let failed = s.retire_approval_checkpoints_atomic(&[
+        (cp_b.id.as_str(), ApprovalDisposition::Expired),
+        (cp_a.id.as_str(), ApprovalDisposition::Executed),
+    ]);
+    assert!(failed.is_err(), "trigger must abort atomic multi-retire");
+    let (b_after_fail, b_disp_after_fail) =
+        s.get_approval_checkpoint_and_disposition(&cp_b.id).unwrap();
+    let (a_after_fail, a_disp_after_fail) =
+        s.get_approval_checkpoint_and_disposition(&cp_a.id).unwrap();
+    assert_eq!(
+        b_after_fail
+            .as_ref()
+            .and_then(|c| c.predecessor_disposition),
+        Some(ApprovalDisposition::Executed),
+        "successor B and its predecessor_disposition must survive rolled-back multi-retire"
+    );
+    assert!(a_after_fail.is_some(), "predecessor A must remain");
+    assert_eq!(b_disp_after_fail, None, "B disposition must roll back");
+    assert_eq!(a_disp_after_fail, None, "A disposition must roll back");
+
+    // 2. Without the fault, BOTH dispositions commit and BOTH checkpoints delete atomically.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_retire_a;").unwrap();
+    }
+    s.retire_approval_checkpoints_atomic(&[
+        (cp_b.id.as_str(), ApprovalDisposition::Expired),
+        (cp_a.id.as_str(), ApprovalDisposition::Executed),
+    ])
+    .unwrap();
+    assert_eq!(
+        s.get_approval_checkpoint_and_disposition(&cp_b.id).unwrap(),
+        (None, Some(ApprovalDisposition::Expired))
+    );
+    assert_eq!(
+        s.get_approval_checkpoint_and_disposition(&cp_a.id).unwrap(),
+        (None, Some(ApprovalDisposition::Executed))
+    );
 }

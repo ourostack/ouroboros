@@ -4327,6 +4327,7 @@ mod tests {
             [Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::text("ok"), block],
+                id: None,
             }]
         };
         let plain = fingerprint(&[Message::assistant_text("ok")]);

@@ -417,6 +417,10 @@ impl TurnRunner for CoreRunner {
             report.result,
             Err(TurnError::Approval(ApprovalError::Unknown(_)))
         );
+        let checkpoint_already_claimed = matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+        );
         let reply = match report.result {
             Ok(outcome) => {
                 self.save(session_id, &history);
@@ -457,6 +461,7 @@ impl TurnRunner for CoreRunner {
             disposition: report.disposition,
             checkpoint_retired: report.checkpoint_retired,
             checkpoint_unknown,
+            checkpoint_already_claimed,
         }
     }
 }
@@ -1869,6 +1874,10 @@ impl TurnRunner for ChainDiskRunner {
             report.result,
             Err(TurnError::Approval(ApprovalError::Unknown(_)))
         );
+        let checkpoint_already_claimed = matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+        );
         let reply = match report.result {
             Ok(outcome) => {
                 self.save(session_id, &history);
@@ -1909,6 +1918,7 @@ impl TurnRunner for ChainDiskRunner {
             disposition: report.disposition,
             checkpoint_retired: report.checkpoint_retired,
             checkpoint_unknown,
+            checkpoint_already_claimed,
         }
     }
 }
@@ -2326,6 +2336,10 @@ impl TurnRunner for TruthfulDiskRunner {
             report.result,
             Err(TurnError::Approval(ApprovalError::Unknown(_)))
         );
+        let checkpoint_already_claimed = matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+        );
         let reply = match report.result {
             Ok(outcome) => match outcome {
                 TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
@@ -2363,6 +2377,7 @@ impl TurnRunner for TruthfulDiskRunner {
             disposition: report.disposition,
             checkpoint_retired: report.checkpoint_retired,
             checkpoint_unknown,
+            checkpoint_already_claimed,
         }
     }
 }
@@ -3669,6 +3684,10 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
                 report.result,
                 Err(TurnError::Approval(ApprovalError::Unknown(_)))
             );
+            let checkpoint_already_claimed = matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+            );
             let reply = match report.result {
                 Ok(TurnOutcome::Completed { text, .. }) => TurnReply::Text(text),
                 Ok(other) => TurnReply::Failed {
@@ -3692,6 +3711,7 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
                 disposition: report.disposition,
                 checkpoint_retired: report.checkpoint_retired,
                 checkpoint_unknown,
+                checkpoint_already_claimed,
             }
         }
     }
@@ -4192,6 +4212,10 @@ fn concurrent_retirement_yielding_unknown_reconciles_against_shared_disposition(
                 report.result,
                 Err(TurnError::Approval(ApprovalError::Unknown(_)))
             );
+            let checkpoint_already_claimed = matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+            );
             assert!(
                 checkpoint_unknown,
                 "expected Unknown from concurrently retired checkpoint, got {:?}",
@@ -4215,6 +4239,7 @@ fn concurrent_retirement_yielding_unknown_reconciles_against_shared_disposition(
                 disposition: report.disposition,
                 checkpoint_retired: report.checkpoint_retired,
                 checkpoint_unknown,
+                checkpoint_already_claimed,
             }
         }
     }
@@ -4478,6 +4503,10 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
                 report.result,
                 Err(TurnError::Approval(ApprovalError::Unknown(_)))
             );
+            let checkpoint_already_claimed = matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+            );
             let reply = match report.result {
                 Ok(TurnOutcome::Completed { text, .. }) => TurnReply::Text(text),
                 Ok(other) => TurnReply::Failed {
@@ -4501,6 +4530,7 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
                 disposition: report.disposition,
                 checkpoint_retired: report.checkpoint_retired,
                 checkpoint_unknown,
+                checkpoint_already_claimed,
             }
         }
     }
@@ -4568,4 +4598,1017 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
         "succeeded tool must NEVER replay as Failed: {replay_prompt}"
     );
     stop(rig, client);
+}
+
+#[test]
+fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatched_receipt_digest()
+{
+    use ouro_core::policy::StoredApproval;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let seed_store = ArcStore::open_bundle(dir.path()).unwrap();
+
+    let call_a = ToolCall {
+        id: "call-orphan-a".into(),
+        name: "deploy".into(),
+        input: json!({"release": "v9"}),
+    };
+    let cp_a = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "testagent",
+        "chat-dm:c1",
+        &call_a,
+        START_MS,
+        15 * 60 * 1000,
+        0,
+        Vec::new(),
+    );
+    seed_store.put(&cp_a).unwrap();
+
+    // Seed an incomplete turn `m-orphan` with an ORPHAN `side_effect_payloads` row for
+    // Approval A and NO `side_effect_journal` row (pre-upgrade / mid-crash state).
+    let orphan_key = turn_key("m-orphan");
+    let orphan_out_key = format!("out:{orphan_key}:1");
+    let orphan_params = dm("m-orphan", "ship v9");
+    seed_store
+        .record_inbound(
+            &InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &orphan_key,
+                payload: &json!({
+                    "sense_id": "chat",
+                    "key": orphan_key,
+                    "params": orphan_params,
+                    "bound_approval": null,
+                }),
+            },
+            START_MS,
+        )
+        .unwrap();
+    seed_store.begin_turn(&orphan_key, 5, START_MS).unwrap();
+    seed_store
+        .fail_turn(&orphan_key, "crashed between payload and journal", 5)
+        .unwrap();
+
+    let card_a_outbound = OutboundParams {
+        meta: ouro_sense_host::link::SenseLink::blank_meta(),
+        idempotency_key: orphan_out_key.clone(),
+        transport: "chat-dm".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Approval needed: Run `deploy`".into(),
+        composed_ui: None,
+        attachments: Vec::new(),
+    };
+    let card_a_payload = serde_json::to_value(&card_a_outbound).unwrap();
+    assert!(
+        seed_store
+            .save_side_effect_payload_with_approval(
+                &orphan_out_key,
+                &card_a_payload,
+                Some((&cp_a.id, &cp_a.digest)),
+            )
+            .unwrap()
+    );
+    assert!(
+        seed_store
+            .get_side_effect(&orphan_out_key)
+            .unwrap()
+            .is_none(),
+        "precondition: no side_effect_journal row exists for orphan payload"
+    );
+
+    // Seed open approval card 1 pointing at cp_a + orphan_out_key.
+    seed_store.incr_counter("decisions:opened", 1).unwrap();
+    seed_card(
+        &seed_store,
+        1,
+        json!({
+            "kind": "approval",
+            "conversation": "chat-dm:c1",
+            "session_id": "chat-dm:c1",
+            "out_key": orphan_out_key,
+            "checkpoint_id": cp_a.id,
+            "digest": cp_a.digest,
+            "summary": "Run `deploy`",
+            "min_trust": "friend",
+            "expires_at_ms": cp_a.expires_at_ms,
+            "ui": approval_ui(),
+        }),
+    );
+
+    // Also pre-seed an orphan Approval payload under `m-nonapproval-conflict`'s outbound key
+    // to exercise universal payload conflict rejection on live `deliver_keyed`.
+    let text_conflict_key = turn_key("m-nonapproval-conflict");
+    let text_conflict_out = format!("out:{text_conflict_key}:1");
+    assert!(
+        seed_store
+            .save_side_effect_payload_with_approval(
+                &text_conflict_out,
+                &card_a_payload,
+                Some((&cp_a.id, &cp_a.digest)),
+            )
+            .unwrap()
+    );
+    drop(seed_store);
+
+    // 1. Replay protection MUST defer replay of `m-orphan` even with NO journal row!
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_c = Arc::clone(&runs);
+    let mut runner = echo_runner();
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(move |_| {
+        runs_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("ordinary text that must not reuse approval key".into())
+    });
+
+    let first = host_on_with_attempts(dir.path(), &clock, runner, 5);
+    let (client, rec) = connected(&first);
+    wait_for("orphan payload defers replay", || {
+        !host_events(&first, "turn_replay_deferred_approval_outbound").is_empty()
+    });
+    assert!(first.host.wait_idle(T));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "orphan approval payload must defer replay without re-invoking the model"
+    );
+    assert!(rec.texts().is_empty());
+    assert!(
+        first
+            .store
+            .get_side_effect(&orphan_out_key)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2a. Attempting a NonApproval text send under an Approval-occupied key MUST be rejected
+    //     by the universal conflict check: never send ordinary text, never create a journal row!
+    client
+        .send_inbound(&dm("m-nonapproval-conflict", "say hi"))
+        .unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(
+        rec.texts().is_empty(),
+        "NonApproval delivery under Approval-occupied key must NEVER send on the wire: {:?}",
+        rec.texts()
+    );
+    assert!(
+        first
+            .store
+            .get_side_effect(&text_conflict_out)
+            .unwrap()
+            .is_none(),
+        "NonApproval conflict must NEVER insert a side_effect_journal row or receipt"
+    );
+    let preserved = first
+        .store
+        .side_effect_payload_with_approval(&text_conflict_out)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.approval().map(|a| a.checkpoint_id.as_str()),
+        Some(cp_a.id.as_str())
+    );
+    stop(first, client);
+
+    // 2b. Reverse direction (isolated store): attempting an Approval delivery under a
+    //     NonApproval-occupied key MUST also be rejected without sending or writing a journal row!
+    {
+        let dir_rev = tempfile::tempdir().unwrap();
+        let rev_store = ArcStore::open_bundle(dir_rev.path()).unwrap();
+        let appr_conflict_key = turn_key("m-approval-conflict");
+        let appr_conflict_out = format!("out:{appr_conflict_key}:1");
+        assert!(
+            rev_store
+                .save_side_effect_payload_with_approval(
+                    &appr_conflict_out,
+                    &json!({"text": "already plain text"}),
+                    None,
+                )
+                .unwrap()
+        );
+        drop(rev_store);
+
+        let cp_id_c = cp_a.id.clone();
+        let cp_dig_c = cp_a.digest.clone();
+        let mut runner_rev = echo_runner();
+        Arc::get_mut(&mut runner_rev).unwrap().run = Box::new(move |_| {
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: cp_id_c.clone(),
+                digest: cp_dig_c.clone(),
+                summary: "Run `deploy`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms: START_MS + 60_000,
+            })
+        });
+        let rig_rev = host_on(dir_rev.path(), &clock, runner_rev);
+        let (client_rev, rec_rev) = connected(&rig_rev);
+        client_rev
+            .send_inbound(&dm("m-approval-conflict", "try-card-on-plain-key"))
+            .unwrap();
+        assert!(rig_rev.host.wait_idle(T));
+        assert!(
+            rec_rev.texts().is_empty(),
+            "Approval delivery under NonApproval-occupied key must NEVER send on the wire: {:?}",
+            rec_rev.texts()
+        );
+        assert!(
+            rig_rev
+                .store
+                .get_side_effect(&appr_conflict_out)
+                .unwrap()
+                .is_none(),
+            "Approval conflict against NonApproval key must NEVER insert a side_effect_journal row"
+        );
+        stop(rig_rev, client_rev);
+    }
+
+    // 3. Even if a journal receipt exists under A's key whose payload digest does NOT match
+    //    A's stored approval payload digest, restart restore MUST NOT credit A as delivered!
+    let corrupt_store = ArcStore::open_bundle(dir.path()).unwrap();
+    corrupt_store
+        .begin_side_effect(
+            &SideEffectAttempt {
+                idempotency_key: &orphan_out_key,
+                action: "sense.outbound",
+                digest: "wrong-digest-from-unrelated-text",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            START_MS + 10,
+        )
+        .unwrap();
+    corrupt_store
+        .record_receipt(
+            &orphan_out_key,
+            &json!({"external_message_id": "ext-wrong"}),
+            START_MS + 11,
+        )
+        .unwrap();
+    drop(corrupt_store);
+
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_c = Arc::clone(&resumes);
+    let mut runner2 = echo_runner();
+    Arc::get_mut(&mut runner2).unwrap().resume = Box::new(move |_| {
+        resumes_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("must not approve unseen A".into())
+    });
+    let second = host_on(dir.path(), &clock, runner2);
+    let (client, rec) = connected(&second);
+    client.send_inbound(&dm("m-try-approve-a", "1")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        0,
+        "mismatched journal receipt digest must NEVER credit unseen approval A as delivered"
+    );
+    assert!(
+        rec.texts()
+            .last()
+            .unwrap()
+            .contains("hasn't been delivered yet"),
+        "expected undelivered refusal for mismatched receipt digest, got {:?}",
+        rec.texts()
+    );
+    let cp_still_pending: Option<StoredApproval> =
+        second.store.get_approval_with_generation(&cp_a.id).unwrap();
+    assert!(
+        cp_still_pending.is_some_and(|s| s.checkpoint.stage.is_pending()),
+        "Card A must remain pending after refused typed approval"
+    );
+    stop(second, client);
+
+    // 4. Positive control: a fresh card whose journal receipt digest DOES match the canonical
+    //    SHA-256 digest of its stored approval payload IS restored as delivered on restart.
+    let dir_ok = tempfile::tempdir().unwrap();
+    let ok_store = ArcStore::open_bundle(dir_ok.path()).unwrap();
+    ok_store.put(&cp_a).unwrap();
+    let ok_out_key = "out:chat:chat-dm:m-ok:1";
+    let ok_outbound = OutboundParams {
+        meta: ouro_sense_host::link::SenseLink::blank_meta(),
+        idempotency_key: ok_out_key.into(),
+        transport: "chat-dm".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Approval needed: Run `deploy`".into(),
+        composed_ui: None,
+        attachments: Vec::new(),
+    };
+    let ok_payload = serde_json::to_value(&ok_outbound).unwrap();
+    let ok_digest: String = Sha256::digest(ouro_sense_sdk::canonical_json(&ok_payload).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(matches!(
+        ok_store
+            .begin_side_effect_with_payload(
+                &SideEffectAttempt {
+                    idempotency_key: ok_out_key,
+                    action: "sense.outbound",
+                    digest: &ok_digest,
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                &ok_payload,
+                Some((&cp_a.id, &cp_a.digest)),
+                START_MS,
+            )
+            .unwrap(),
+        ouro_arc::SideEffectWithPayloadOutcome::Started { .. }
+    ));
+    ok_store
+        .record_receipt(
+            ok_out_key,
+            &json!({"external_message_id": "ext-ok"}),
+            START_MS + 1,
+        )
+        .unwrap();
+    ok_store.incr_counter("decisions:opened", 1).unwrap();
+    seed_card(
+        &ok_store,
+        1,
+        json!({
+            "kind": "approval",
+            "conversation": "chat-dm:c1",
+            "session_id": "chat-dm:c1",
+            "out_key": ok_out_key,
+            "checkpoint_id": cp_a.id,
+            "digest": cp_a.digest,
+            "summary": "Run `deploy`",
+            "min_trust": "friend",
+            "expires_at_ms": cp_a.expires_at_ms,
+            "ui": approval_ui(),
+        }),
+    );
+    drop(ok_store);
+
+    let ok_resumes = Arc::new(AtomicUsize::new(0));
+    let ok_resumes_c = Arc::clone(&ok_resumes);
+    let mut runner_ok = echo_runner();
+    Arc::get_mut(&mut runner_ok).unwrap().resume = Box::new(move |_| {
+        ok_resumes_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("approved with verified receipt".into())
+    });
+    let rig_ok = host_on(dir_ok.path(), &clock, runner_ok);
+    let (client_ok, rec_ok) = connected(&rig_ok);
+    client_ok
+        .send_inbound(&dm("m-approve-verified", "1"))
+        .unwrap();
+    assert!(rig_ok.host.wait_idle(T));
+    assert_eq!(ok_resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rec_ok.texts().last().unwrap(),
+        "approved with verified receipt"
+    );
+    stop(rig_ok, client_ok);
+}
+
+#[test]
+fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disposition() {
+    use ouro_core::policy::StoredApproval;
+
+    enum RaceAction {
+        RetireWith(ApprovalDisposition),
+        ClaimLiveExecuting,
+    }
+
+    struct CasRaceApprovalStore {
+        inner: ArcStore,
+        bundle_dir: PathBuf,
+        action: RaceAction,
+        now_ms: u64,
+        raced: AtomicBool,
+    }
+
+    impl ApprovalStore for CasRaceApprovalStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+        fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+        fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
+            let stored = self.inner.get_with_generation(id)?;
+            if let Some(ref s) = stored
+                && s.checkpoint.stage.is_pending()
+                && !self.raced.swap(true, Ordering::SeqCst)
+            {
+                // Independent CLI wins AFTER core read Pending at generation 1 and BEFORE core's
+                // Pending -> Executing CAS, causing `resume_turn_durable` to return AlreadyClaimed!
+                let cli_store = ArcStore::open_bundle(&self.bundle_dir).unwrap();
+                match self.action {
+                    RaceAction::RetireWith(disp) => {
+                        cli_store
+                            .retire_approval_with_disposition(id, disp)
+                            .unwrap();
+                    }
+                    RaceAction::ClaimLiveExecuting => {
+                        let mut claimed = s.checkpoint.clone();
+                        claimed.stage = ApprovalStage::executing(
+                            true,
+                            std::process::id(),
+                            ouro_core::turn::local_host_id(),
+                            "cli-live-claim",
+                            self.now_ms + 90_000,
+                        );
+                        assert!(
+                            cli_store
+                                .compare_and_swap_approval(s.generation, &claimed)
+                                .unwrap()
+                        );
+                    }
+                }
+            }
+            Ok(stored)
+        }
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+        fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+        fn remove(&self, id: &str) -> Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+            self.inner.disposition(checkpoint_id)
+        }
+        fn retire_with_disposition(
+            &self,
+            id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.retire_with_disposition(id, disposition)
+        }
+        fn retire_if_generation_with_disposition(
+            &self,
+            id: &str,
+            expected_generation: u64,
+            disposition: ApprovalDisposition,
+        ) -> Result<bool, ApprovalError> {
+            self.inner
+                .retire_if_generation_with_disposition(id, expected_generation, disposition)
+        }
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, ApprovalDisposition)],
+        ) -> Result<(), ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
+        }
+    }
+
+    struct AlreadyClaimedRunner {
+        bundle_dir: PathBuf,
+        store: ArcStore,
+        action: RaceAction,
+        clock: Arc<ManualClock>,
+        rng: SeqRng,
+        resumes: AtomicUsize,
+        heard: Mutex<Vec<String>>,
+    }
+
+    impl TurnRunner for AlreadyClaimedRunner {
+        fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+            self.heard.lock().unwrap().push(req.text.clone());
+            TurnReply::Text(format!("reconciled: {}", req.text))
+        }
+
+        fn resume(
+            &self,
+            session_id: &str,
+            decision: &ApprovalDecision,
+            cancel: &CancelToken,
+        ) -> TurnReply {
+            self.resume_with_disposition(session_id, decision, cancel)
+                .reply
+        }
+
+        fn resume_with_disposition(
+            &self,
+            session_id: &str,
+            decision: &ApprovalDecision,
+            cancel: &CancelToken,
+        ) -> ResumeReply {
+            self.resumes.fetch_add(1, Ordering::SeqCst);
+            let race_store = CasRaceApprovalStore {
+                inner: self.store.clone(),
+                bundle_dir: self.bundle_dir.clone(),
+                action: match self.action {
+                    RaceAction::RetireWith(d) => RaceAction::RetireWith(d),
+                    RaceAction::ClaimLiveExecuting => RaceAction::ClaimLiveExecuting,
+                },
+                now_ms: self.clock.now_ms(),
+                raced: AtomicBool::new(false),
+            };
+            let model = ShipModel::default();
+            let tool = DeployTool::default();
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let redactor = SecretRedactor::new();
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tool,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: &race_store,
+                telemetry: &NullSink,
+                redactor: &redactor,
+                clock: self.clock.as_ref(),
+                rng: &self.rng,
+                cancel,
+            };
+            let mut cfg = TurnConfig::new("testagent", session_id, "outward", "test-model");
+            cfg.trust = decision.actor_trust;
+            let answer = ApprovalAnswer {
+                checkpoint_id: decision.checkpoint_id.clone(),
+                digest: decision.digest.clone(),
+                approved: decision.approved,
+                actor_trust: decision.actor_trust,
+            };
+            let mut history = vec![
+                Message::user_text("ship"),
+                Message::assistant(vec![Block::tool_use(
+                    "call-cas-race",
+                    "deploy",
+                    json!({"release": "v8"}),
+                )]),
+            ];
+            let report = resume_turn_durable(
+                &deps,
+                &cfg,
+                &mut history,
+                &answer,
+                TurnObserver::default(),
+                None,
+            );
+            let checkpoint_unknown = matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::Unknown(_)))
+            );
+            let checkpoint_already_claimed = matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+            );
+            assert!(
+                checkpoint_already_claimed,
+                "expected AlreadyClaimed from CAS race, got {:?}",
+                report.result
+            );
+            let reply = match report.result {
+                Ok(TurnOutcome::Completed { text, .. }) => TurnReply::Text(text),
+                Ok(other) => TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: format!("{other:?}"),
+                },
+                Err(e) => TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: e.to_string(),
+                },
+            };
+            ResumeReply {
+                reply,
+                disposition: report.disposition,
+                checkpoint_retired: report.checkpoint_retired,
+                checkpoint_unknown,
+                checkpoint_already_claimed,
+            }
+        }
+    }
+
+    // Part A: Concurrent CLI retirement between core read and claim CAS yields AlreadyClaimed
+    // with shared disposition `Failed` / `InterruptedUnknown` and NO local markers -> host
+    // reconciles cleanly against shared disposition (never terminates turn as fatal error!).
+    for (expected_disp, expected_json, expected_phrase) in [
+        (ApprovalDisposition::Failed, "failed", "ran and failed"),
+        (
+            ApprovalDisposition::InterruptedUnknown,
+            "interrupted_unknown",
+            "outcome is unknown",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let seed_store = ArcStore::open_bundle(dir.path()).unwrap();
+
+        let call = ToolCall {
+            id: "call-cas-race".into(),
+            name: "deploy".into(),
+            input: json!({"release": "v8"}),
+        };
+        let cp = ApprovalCheckpoint::new(
+            &SeqRng::default(),
+            "testagent",
+            "chat-dm:c1",
+            &call,
+            START_MS,
+            15 * 60 * 1000,
+            0,
+            Vec::new(),
+        );
+        seed_store.put(&cp).unwrap();
+
+        let key = turn_key("m-cas-race");
+        let params = dm("m-cas-race", "1");
+        seed_store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "chat-dm",
+                    idempotency_key: &key,
+                    payload: &json!({
+                        "sense_id": "chat",
+                        "key": key,
+                        "params": params,
+                        "bound_approval": null,
+                    }),
+                },
+                START_MS,
+            )
+            .unwrap();
+        seed_store.begin_turn(&key, 5, START_MS).unwrap();
+        seed_store.fail_turn(&key, "interrupted", 5).unwrap();
+        seed_store
+            .save_side_effect_payload(
+                &format!("decisions:turn:{key}"),
+                &json!({
+                    "kind": "approval",
+                    "session_id": "chat-dm:c1",
+                    "checkpoint_id": cp.id,
+                    "digest": cp.digest,
+                    "approved": true,
+                    "actor_trust": "family",
+                    "summary": "Run `deploy`",
+                }),
+            )
+            .unwrap();
+        drop(seed_store);
+
+        let runner_store = ArcStore::open_bundle(dir.path()).unwrap();
+        let runner = Arc::new(AlreadyClaimedRunner {
+            bundle_dir: dir.path().to_path_buf(),
+            store: runner_store,
+            action: RaceAction::RetireWith(expected_disp),
+            clock: clock.clone(),
+            rng: SeqRng::default(),
+            resumes: AtomicUsize::new(0),
+            heard: Mutex::new(Vec::new()),
+        });
+        let rig = host_on(dir.path(), &clock, runner.clone());
+        let (client, rec) = connected(&rig);
+        wait_for("AlreadyClaimed reconciled cleanly", || {
+            turn(&rig, "m-cas-race").0 == TurnStatus::Completed
+        });
+        assert!(rig.host.wait_idle(T));
+
+        assert_eq!(runner.resumes.load(Ordering::SeqCst), 1);
+        assert_nothing_dropped(&rec);
+        let replayed = host_events(&rig, "decision_replayed");
+        assert!(
+            replayed
+                .iter()
+                .any(|e| attr(e, "how") == "reconciled_already_claimed"),
+            "expected reconciled_already_claimed event, got {replayed:?}"
+        );
+        let local_resumed = rig
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{key}"))
+            .unwrap()
+            .expect("reconciliation backfills local decisions:resumed from shared ArcStore");
+        assert_eq!(local_resumed["disposition"], json!(expected_json));
+        let heard = runner.heard.lock().unwrap().clone();
+        let prompt = heard
+            .last()
+            .expect("reconciled carry-on prompt reached model");
+        assert!(!prompt.contains("It ran, as above"), "{prompt}");
+        assert!(prompt.contains(expected_phrase), "{prompt}");
+        stop(rig, client);
+    }
+
+    // Part B: Live owner genuinely holding `Executing` (`(Some(cp), None)` snapshot) -> host
+    // classifies `AlreadyClaimed` as RETRYABLE (never terminal failure!), and reconciles
+    // cleanly on replay once the live owner finishes and retires the checkpoint.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let seed_store = ArcStore::open_bundle(dir.path()).unwrap();
+
+        let call = ToolCall {
+            id: "call-cas-race".into(),
+            name: "deploy".into(),
+            input: json!({"release": "v8"}),
+        };
+        let cp = ApprovalCheckpoint::new(
+            &SeqRng::default(),
+            "testagent",
+            "chat-dm:c1",
+            &call,
+            START_MS,
+            15 * 60 * 1000,
+            0,
+            Vec::new(),
+        );
+        seed_store.put(&cp).unwrap();
+
+        let key = turn_key("m-live-owner");
+        let params = dm("m-live-owner", "1");
+        seed_store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "chat-dm",
+                    idempotency_key: &key,
+                    payload: &json!({
+                        "sense_id": "chat",
+                        "key": key,
+                        "params": params,
+                        "bound_approval": null,
+                    }),
+                },
+                START_MS,
+            )
+            .unwrap();
+        seed_store.begin_turn(&key, 5, START_MS).unwrap();
+        seed_store.fail_turn(&key, "interrupted", 5).unwrap();
+        seed_store
+            .save_side_effect_payload(
+                &format!("decisions:turn:{key}"),
+                &json!({
+                    "kind": "approval",
+                    "session_id": "chat-dm:c1",
+                    "checkpoint_id": cp.id,
+                    "digest": cp.digest,
+                    "approved": true,
+                    "actor_trust": "family",
+                    "summary": "Run `deploy`",
+                }),
+            )
+            .unwrap();
+        drop(seed_store);
+
+        let runner_store = ArcStore::open_bundle(dir.path()).unwrap();
+        let runner = Arc::new(AlreadyClaimedRunner {
+            bundle_dir: dir.path().to_path_buf(),
+            store: runner_store,
+            action: RaceAction::ClaimLiveExecuting,
+            clock: clock.clone(),
+            rng: SeqRng::default(),
+            resumes: AtomicUsize::new(0),
+            heard: Mutex::new(Vec::new()),
+        });
+        let rig = host_on_with_attempts(dir.path(), &clock, runner.clone(), 5);
+        let (client, rec) = connected(&rig);
+        wait_for("live-owner AlreadyClaimed booked retryable", || {
+            runner.resumes.load(Ordering::SeqCst) == 1 && rig.host.wait_idle(T)
+        });
+        assert_eq!(
+            turn(&rig, "m-live-owner").0,
+            TurnStatus::Pending,
+            "live owner holding Executing must keep turn Pending (retryable), never fatal Completed"
+        );
+        assert!(runner.heard.lock().unwrap().is_empty());
+
+        // Live owner finishes and retires the checkpoint with Failed.
+        let cli_store = ArcStore::open_bundle(dir.path()).unwrap();
+        cli_store
+            .retire_approval_with_disposition(&cp.id, ApprovalDisposition::Failed)
+            .unwrap();
+        drop(cli_store);
+
+        clock.advance(15_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        wait_for("replayed after live owner retired", || {
+            turn(&rig, "m-live-owner").0 == TurnStatus::Completed
+        });
+        assert!(rig.host.wait_idle(T));
+        assert_nothing_dropped(&rec);
+        let heard = runner.heard.lock().unwrap().clone();
+        let prompt = heard.last().expect("carry-on prompt reached model");
+        assert!(prompt.contains("ran and failed"), "{prompt}");
+        assert!(!prompt.contains("It ran, as above"), "{prompt}");
+        stop(rig, client);
+    }
+}
+
+#[test]
+fn transient_snapshot_read_error_after_unknown_or_already_claimed_retries_cleanly() {
+    struct SnapshotFailRunner {
+        bundle_dir: PathBuf,
+        host_store: ArcStore,
+        yield_already_claimed: bool,
+        resumes: AtomicUsize,
+        heard: Mutex<Vec<String>>,
+    }
+
+    impl TurnRunner for SnapshotFailRunner {
+        fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+            self.heard.lock().unwrap().push(req.text.clone());
+            TurnReply::Text(format!("recovered: {}", req.text))
+        }
+
+        fn resume(
+            &self,
+            session_id: &str,
+            decision: &ApprovalDecision,
+            cancel: &CancelToken,
+        ) -> TurnReply {
+            self.resume_with_disposition(session_id, decision, cancel)
+                .reply
+        }
+
+        fn resume_with_disposition(
+            &self,
+            _session_id: &str,
+            decision: &ApprovalDecision,
+            _cancel: &CancelToken,
+        ) -> ResumeReply {
+            self.resumes.fetch_add(1, Ordering::SeqCst);
+            let cli_store = ArcStore::open_bundle(&self.bundle_dir).unwrap();
+            cli_store
+                .retire_approval_with_disposition(
+                    &decision.checkpoint_id,
+                    ApprovalDisposition::Failed,
+                )
+                .unwrap();
+            // Inject ONE transient SQLite BUSY failure for host's post-resume
+            // `get_approval_checkpoint_and_disposition` snapshot read!
+            self.host_store.fail_next_approval_snapshot_reads(1);
+            let err = if self.yield_already_claimed {
+                ApprovalError::AlreadyClaimed(decision.checkpoint_id.clone())
+            } else {
+                ApprovalError::Unknown(decision.checkpoint_id.clone())
+            };
+            ResumeReply {
+                reply: TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: err.to_string(),
+                },
+                disposition: None,
+                checkpoint_retired: false,
+                checkpoint_unknown: !self.yield_already_claimed,
+                checkpoint_already_claimed: self.yield_already_claimed,
+            }
+        }
+    }
+
+    for (label, yield_already_claimed) in [("unknown", false), ("already_claimed", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let seed_store = ArcStore::open_bundle(dir.path()).unwrap();
+
+        let call = ToolCall {
+            id: format!("call-snap-{label}"),
+            name: "deploy".into(),
+            input: json!({"release": "v10"}),
+        };
+        let cp = ApprovalCheckpoint::new(
+            &SeqRng::default(),
+            "testagent",
+            "chat-dm:c1",
+            &call,
+            START_MS,
+            15 * 60 * 1000,
+            0,
+            Vec::new(),
+        );
+        seed_store.put(&cp).unwrap();
+
+        let msg_id = format!("m-snap-{label}");
+        let key = turn_key(&msg_id);
+        let params = dm(&msg_id, "1");
+        seed_store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "chat-dm",
+                    idempotency_key: &key,
+                    payload: &json!({
+                        "sense_id": "chat",
+                        "key": key,
+                        "params": params,
+                        "bound_approval": null,
+                    }),
+                },
+                START_MS,
+            )
+            .unwrap();
+        seed_store.begin_turn(&key, 5, START_MS).unwrap();
+        seed_store.fail_turn(&key, "interrupted", 5).unwrap();
+        seed_store
+            .save_side_effect_payload(
+                &format!("decisions:turn:{key}"),
+                &json!({
+                    "kind": "approval",
+                    "session_id": "chat-dm:c1",
+                    "checkpoint_id": cp.id,
+                    "digest": cp.digest,
+                    "approved": true,
+                    "actor_trust": "family",
+                    "summary": "Run `deploy`",
+                }),
+            )
+            .unwrap();
+        drop(seed_store);
+
+        std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+        let shared_host_store = ArcStore::open_bundle(dir.path()).unwrap();
+        let runner = Arc::new(SnapshotFailRunner {
+            bundle_dir: dir.path().to_path_buf(),
+            host_store: shared_host_store.clone(),
+            yield_already_claimed,
+            resumes: AtomicUsize::new(0),
+            heard: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(MemorySink::default());
+        let mut host_cfg = config(dir.path());
+        host_cfg.outage_replay.tick = None;
+        host_cfg.max_turn_attempts = 5;
+        let host = Host::new(HostParts {
+            config: host_cfg,
+            store: shared_host_store.clone(),
+            friends: Arc::new(StaticFriends(vec![friend(
+                "alice",
+                Trust::Family,
+                "chat-dm",
+                "alice-ext",
+            )])),
+            runner: runner.clone(),
+            telemetry: sink.clone(),
+            clock: clock.clone(),
+        });
+        let rig = Rig {
+            dir: tempfile::tempdir().unwrap(),
+            host,
+            store: shared_host_store,
+            sink,
+        };
+        let (client, rec) = connected(&rig);
+        wait_for("transient snapshot read error booked retryable", || {
+            runner.resumes.load(Ordering::SeqCst) == 1 && rig.host.wait_idle(T)
+        });
+
+        // Must NOT settle the turn as a terminal non-retryable failure!
+        assert_eq!(
+            turn(&rig, &msg_id).0,
+            TurnStatus::Pending,
+            "{label}: transient snapshot read failure must leave turn Pending (retryable), never Completed"
+        );
+        let store_failures = host_events(&rig, "decision_store_failed");
+        assert!(
+            store_failures
+                .iter()
+                .any(|e| attr(e, "step") == "post_resume_checkpoint_disposition"),
+            "{label}: expected decision_store_failed(post_resume_checkpoint_disposition), got {store_failures:?}"
+        );
+        assert!(runner.heard.lock().unwrap().is_empty());
+
+        // Subsequent retry when snapshot is readable reconciles cleanly and completes!
+        clock.advance(15_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        wait_for(
+            "retry after transient snapshot read failure completes",
+            || turn(&rig, &msg_id).0 == TurnStatus::Completed,
+        );
+        assert!(rig.host.wait_idle(T));
+        assert_nothing_dropped(&rec);
+
+        let heard = runner.heard.lock().unwrap().clone();
+        let prompt = heard
+            .last()
+            .expect("reconciled carry-on prompt reached model on retry");
+        assert!(
+            prompt.contains("ran and failed"),
+            "{label}: expected truthful Failed carry-on prompt on retry, got {prompt}"
+        );
+        assert!(!prompt.contains("It ran, as above"), "{label}: {prompt}");
+        stop(rig, client);
+    }
 }

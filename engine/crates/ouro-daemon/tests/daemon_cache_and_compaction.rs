@@ -908,3 +908,214 @@ fn only_a_record_that_hashes_to_its_file_name_names_a_session() {
         "../session-ids/forged-0123abcd"
     );
 }
+
+#[test]
+fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
+    use ouro_arc::ArcStore;
+    use ouro_core::policy::{ApprovalAnswer, ApprovalError};
+    use ouro_core::turn::TurnError;
+    use ouro_core::{Effect, Role};
+    use ouro_daemon::DaemonError;
+    use std::sync::atomic::AtomicUsize;
+
+    struct ReadAndPayTools {
+        pay_runs: Arc<AtomicUsize>,
+    }
+
+    impl ToolExecutor for ReadAndPayTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("read_ledger", "read ledger", json!({"type": "object"}))
+                    .with_effect(Effect::Read, false),
+                ToolDescriptor::new("send_money", "send money", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            match call.name.as_str() {
+                "read_ledger" => ToolOutcome::ok("ledger-balance-42"),
+                "send_money" => {
+                    if !ctx.approved {
+                        return ToolOutcome::error("not approved");
+                    }
+                    self.pay_runs.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok("wired-42")
+                }
+                other => ToolOutcome::error(format!("unknown tool {other}")),
+            }
+        }
+    }
+
+    let read_then_pay = || {
+        stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "call-read",
+                "read_ledger",
+                json!({}),
+            ))),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "call-pay",
+                "send_money",
+                json!({"amount": 42}),
+            ))),
+            Ok(ModelEvent::Usage(usage(900, 12, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ])
+    };
+
+    // Part A: Mid-turn overflow compaction shifts the 5-message history prefix to 2 messages
+    // BEFORE the model emits [read_ledger, send_money], so raw index is 5 while persisted
+    // history places the assistant message at index 2. Normal resume MUST succeed cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        seed_history(&root, "ledger", &earlier_turns(4_000));
+        let (d, _) = daemon(&root);
+        let pay_runs = Arc::new(AtomicUsize::new(0));
+        let d = d.with_tools(Box::new(ReadAndPayTools {
+            pay_runs: Arc::clone(&pay_runs),
+        }));
+        let model = Scripted::new(move |n, _| match n {
+            0 => Err(overflow()),
+            1 => read_then_pay(),
+            _ => reply("Transfer complete.", usage(900, 12, 0, 0)),
+        });
+
+        let report = d
+            .run_turn(
+                &turn("ledger", "Read the ledger and wire 42.", "k-compact-a"),
+                model.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(report.status, "awaiting_approval");
+        assert_eq!(report.mid_loop_compactions, 1);
+        assert_eq!(report.overflow_retries, 1);
+
+        let saved = saved_history(&root, "ledger");
+        assert_eq!(
+            saved.len(),
+            3,
+            "compacted history must hold [Summary, User, Assistant]"
+        );
+        assert_eq!(saved[2].role, Role::Assistant);
+        let step_id = saved[2]
+            .id
+            .clone()
+            .expect("compacted assistant tail must preserve its durable step id");
+
+        let arc = ArcStore::open_bundle(&root).unwrap();
+        let cps = arc.list_session_approvals("ledger").unwrap();
+        assert_eq!(cps.len(), 1);
+        let cp = &cps[0];
+        assert_eq!(cp.assistant_message_index, Some(5));
+        assert_eq!(cp.assistant_message_id.as_deref(), Some(step_id.as_str()));
+        drop(arc);
+
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resumed = d
+            .resume(&turn("ledger", "", "k-resume-a"), &answer, model.as_ref())
+            .expect("approval resume must succeed after mid-turn prefix compaction");
+        assert_completed(&resumed);
+        assert_eq!(resumed.text, "Transfer complete.");
+        assert_eq!(pay_runs.load(Ordering::SeqCst), 1);
+
+        let after = saved_history(&root, "ledger");
+        assert_eq!(after.len(), 5, "{after:?}");
+        assert_eq!(
+            after
+                .iter()
+                .filter(|m| m.id.as_deref() == Some(step_id.as_str()))
+                .count(),
+            1,
+            "assistant message must not be duplicated during compacted resume"
+        );
+    }
+
+    // Part B: Same mid-turn compaction + approval suspend, then checkpoint expires before
+    // resume -> expiry recovery finds the assistant message at compacted index 2 and preserves
+    // read_ledger's completed output + send_money's expired marker WITHOUT duplicating the
+    // assistant message!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        seed_history(&root, "ledger", &earlier_turns(4_000));
+        let (d, clock) = daemon(&root);
+        let pay_runs = Arc::new(AtomicUsize::new(0));
+        let d = d.with_tools(Box::new(ReadAndPayTools {
+            pay_runs: Arc::clone(&pay_runs),
+        }));
+        let model = Scripted::new(move |n, _| match n {
+            0 => Err(overflow()),
+            1 => read_then_pay(),
+            _ => reply("unreachable", usage(10, 10, 0, 0)),
+        });
+
+        let report = d
+            .run_turn(
+                &turn("ledger", "Read the ledger and wire 42.", "k-compact-b"),
+                model.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(report.status, "awaiting_approval");
+
+        let saved_before = saved_history(&root, "ledger");
+        assert_eq!(saved_before.len(), 3);
+        let step_id = saved_before[2].id.clone().unwrap();
+
+        let arc = ArcStore::open_bundle(&root).unwrap();
+        let cp = arc.list_session_approvals("ledger").unwrap().remove(0);
+        assert_eq!(cp.assistant_message_index, Some(5));
+        assert_eq!(cp.assistant_message_id.as_deref(), Some(step_id.as_str()));
+        drop(arc);
+
+        clock.advance(cp.expires_at_ms.saturating_sub(NEW_YEAR_MS) + 1);
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let err = d
+            .resume(&turn("ledger", "", "k-expire-b"), &answer, model.as_ref())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DaemonError::Turn(TurnError::Approval(ApprovalError::Expired))
+        ));
+        assert_eq!(pay_runs.load(Ordering::SeqCst), 0);
+
+        let saved_after = saved_history(&root, "ledger");
+        assert_eq!(
+            saved_after.len(),
+            4,
+            "expired recovery must attach results after compacted index 2 without duplicating assistant message: {saved_after:?}"
+        );
+        assert_eq!(saved_after[2].id.as_deref(), Some(step_id.as_str()));
+        assert_eq!(saved_after[3].role, Role::User);
+        assert_eq!(saved_after[3].content.len(), 2);
+        assert!(matches!(
+            &saved_after[3].content[0],
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if tool_use_id == "call-read" && content == "ledger-balance-42"
+        ));
+        assert!(matches!(
+            &saved_after[3].content[1],
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: true,
+                ..
+            } if tool_use_id == "call-pay" && content.starts_with("expired:")
+        ));
+    }
+}

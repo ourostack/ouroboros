@@ -80,6 +80,21 @@ pub struct ResumeReply {
     /// True when `resume` failed specifically with `ApprovalError::Unknown` (the checkpoint
     /// was already retired, for instance by a concurrent independent process).
     pub checkpoint_unknown: bool,
+    /// True when `resume` failed specifically with `ApprovalError::AlreadyClaimed` (for
+    /// example a CAS race against a concurrent independent process that either holds a live
+    /// `Executing` claim or retired the checkpoint after core's pre-check read).
+    pub checkpoint_already_claimed: bool,
+}
+
+impl ResumeReply {
+    /// Whether this reply represents an `Unknown` or `AlreadyClaimed` approval contention
+    /// error that the host must reconcile against a fresh single-transaction snapshot of
+    /// `(checkpoint, shared_disposition)`.
+    pub fn is_reconcilable(&self) -> bool {
+        self.checkpoint_unknown
+            || self.checkpoint_already_claimed
+            || is_reconcilable_approval_reply(&self.reply)
+    }
 }
 
 /// Whether `reply` represents a non-retryable `ApprovalError::Unknown` failure from `resume`.
@@ -92,6 +107,24 @@ pub fn is_unknown_approval_reply(reply: &TurnReply) -> bool {
             detail,
         } if detail.contains("unknown or already-used approval")
     )
+}
+
+/// Whether `reply` represents a non-retryable `ApprovalError::AlreadyClaimed` failure from `resume`.
+pub fn is_already_claimed_approval_reply(reply: &TurnReply) -> bool {
+    matches!(
+        reply,
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail,
+        } if detail.contains("is already claimed or in progress")
+    )
+}
+
+/// Whether `reply` represents an `Unknown` or `AlreadyClaimed` approval failure that must be
+/// reconciled against a fresh single-transaction snapshot of `(checkpoint, shared_disposition)`.
+pub fn is_reconcilable_approval_reply(reply: &TurnReply) -> bool {
+    is_unknown_approval_reply(reply) || is_already_claimed_approval_reply(reply)
 }
 
 /// Runs a turn for the host. The host steers and cancels a running turn through the
@@ -120,11 +153,13 @@ pub trait TurnRunner: Send + Sync {
     ) -> ResumeReply {
         let reply = self.resume(session_id, decision, cancel);
         let checkpoint_unknown = is_unknown_approval_reply(&reply);
+        let checkpoint_already_claimed = is_already_claimed_approval_reply(&reply);
         ResumeReply {
             reply,
             disposition: None,
-            checkpoint_retired: !checkpoint_unknown,
+            checkpoint_retired: !(checkpoint_unknown || checkpoint_already_claimed),
             checkpoint_unknown,
+            checkpoint_already_claimed,
         }
     }
 }
@@ -323,11 +358,16 @@ impl TurnRunner for CoreTurnRunner {
             report.result,
             Err(TurnError::Approval(ApprovalError::Unknown(_)))
         );
+        let checkpoint_already_claimed = matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+        );
         ResumeReply {
             reply: Self::map_result(report.result),
             disposition: report.disposition,
             checkpoint_retired: report.checkpoint_retired,
             checkpoint_unknown,
+            checkpoint_already_claimed,
         }
     }
 }

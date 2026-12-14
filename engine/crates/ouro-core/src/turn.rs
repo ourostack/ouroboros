@@ -795,7 +795,7 @@ pub fn resume_turn_durable_with_liveness(
                 );
             }
             generation = generation.saturating_add(1);
-            if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+            if needs_restore && let Some(msg) = checkpoint_assistant_message(&checkpoint) {
                 history.push(msg);
             }
             deps.telemetry.emit(
@@ -918,12 +918,17 @@ pub fn resume_turn_durable_with_liveness(
                 });
                 let mut breaker = LoopBreaker::new(cfg.breaker.clone());
                 let assistant_message_index = history.len().checked_sub(1);
+                let assistant_message_id = history
+                    .last()
+                    .and_then(|m| m.id.as_deref())
+                    .or(checkpoint.assistant_message_id.as_deref());
                 let batch = CallBatch {
                     calls: &calls,
                     start: checkpoint.call_index,
                     results: checkpoint.completed.clone(),
                     forced: Some((checkpoint.tool_call.clone(), answer.approved)),
                     assistant_message: history.last(),
+                    assistant_message_id,
                     assistant_message_index,
                     predecessor_id: Some(checkpoint.id.as_str()),
                     predecessor_disposition: None,
@@ -1233,7 +1238,7 @@ pub fn resume_turn_durable_with_liveness(
                     }
                     Err(err) => return ResumeReport::failed(Some(disposition), false, err),
                 }
-                if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                if needs_restore && let Some(msg) = checkpoint_assistant_message(&checkpoint) {
                     history.push(msg);
                 }
                 history.push(Message::user(results));
@@ -1281,7 +1286,9 @@ pub fn resume_turn_durable_with_liveness(
                     if !current_turn_has_tool_result_for(history, &checkpoint)
                         && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
                     {
-                        if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                        if needs_restore
+                            && let Some(msg) = checkpoint_assistant_message(&checkpoint)
+                        {
                             history.push(msg);
                         }
                         history.push(Message::user(results));
@@ -1303,7 +1310,9 @@ pub fn resume_turn_durable_with_liveness(
                     if !current_turn_has_tool_result_for(history, &checkpoint)
                         && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
                     {
-                        if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                        if needs_restore
+                            && let Some(msg) = checkpoint_assistant_message(&checkpoint)
+                        {
                             history.push(msg);
                         }
                         history.push(Message::user(results));
@@ -1352,7 +1361,7 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
             } else if let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint) {
-                if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                if needs_restore && let Some(msg) = checkpoint_assistant_message(&checkpoint) {
                     history.push(msg);
                 }
                 history.push(Message::user(results));
@@ -1460,6 +1469,14 @@ fn find_successor(
     Ok(Successor::Live(cp))
 }
 
+fn checkpoint_assistant_message(cp: &ApprovalCheckpoint) -> Option<Message> {
+    let mut msg = cp.assistant_message.clone()?;
+    if msg.id.is_none() {
+        msg.id = cp.assistant_message_id.clone();
+    }
+    Some(msg)
+}
+
 /// Preserves all completed predecessor tool results carried on an expired checkpoint into
 /// `history`, restoring its originating assistant tool-call message idempotently if missing
 /// and appending only the missing results belonging to THAT originating assistant message's
@@ -1474,9 +1491,16 @@ fn preserve_expired_checkpoint_in_history(
     while batch_start > turn_start && is_tool_result_message(&history[batch_start - 1]) {
         batch_start -= 1;
     }
-    let originating_idx = if let Some(idx) = expired.assistant_message_index {
-        // Durable index binding: check ONLY `history.get(idx)` so an unpersisted step with
-        // identical tool calls can never match an earlier assistant message at `< idx`.
+    let originating_idx = if let Some(target_id) = expired.assistant_message_id.as_deref() {
+        // Compaction-proof & collision-proof durable step ID binding: find the exact
+        // originating assistant message anywhere in `history` even if mid-turn prefix
+        // compaction shifted its absolute index, while never matching an earlier identical
+        // same-turn step carrying a distinct step ID.
+        history.iter().rposition(|msg| {
+            msg.id.as_deref() == Some(target_id) && assistant_matches_checkpoint(msg, expired)
+        })
+    } else if let Some(idx) = expired.assistant_message_index {
+        // Secondary fallback for legacy checkpoints lacking `assistant_message_id`.
         history
             .get(idx)
             .is_some_and(|msg| assistant_matches_checkpoint(msg, expired))
@@ -1489,11 +1513,11 @@ fn preserve_expired_checkpoint_in_history(
         let has_later_message = candidate_idx + 1 + batch.len() < history.len();
         let full_results_then_later =
             has_later_message && batch_has_all_tool_results(&history[candidate_idx], batch);
-        // Legacy checkpoint without `assistant_message_index`: an earlier step in the same
-        // turn emitted identical tool calls and already produced a non-expired result for
-        // this call ID (or already has a full set of results followed by a later message).
-        // Never suppress this expired checkpoint's results against that earlier step,
-        // regardless of whether `expired.completed` is empty or non-empty.
+        // Legacy checkpoint without `assistant_message_id` or `assistant_message_index`: an
+        // earlier step in the same turn emitted identical tool calls and already produced a
+        // non-expired result for this call ID (or already has a full set of results followed
+        // by a later message). Never suppress this expired checkpoint's results against that
+        // earlier step, regardless of whether `expired.completed` is empty or non-empty.
         let prior_step_collision = full_results_then_later
             || (!batch.is_empty()
                 && batch_has_tool_result(batch, &expired.tool_call.id)
@@ -1506,8 +1530,8 @@ fn preserve_expired_checkpoint_in_history(
     let orig_idx = match originating_idx {
         Some(idx) => idx,
         None => {
-            if let Some(msg) = expired.assistant_message.as_ref() {
-                history.push(msg.clone());
+            if let Some(msg) = checkpoint_assistant_message(expired) {
+                history.push(msg);
                 history.len() - 1
             } else {
                 let tail_batch = &history[batch_start..];
@@ -1590,11 +1614,11 @@ fn finish_dual_checkpoint_recovery(
         successor,
         disposition,
     } = recovery;
-    if let Some(msg) = successor.assistant_message.as_ref()
+    if let Some(msg) = checkpoint_assistant_message(&successor)
         && originating_assistant_index(history, &successor).is_none()
         && history.last().is_some_and(|m| m.role == Role::User)
     {
-        history.push(msg.clone());
+        history.push(msg);
     }
     if let Err(err) = commit_step(history, observer, commit_history) {
         return ResumeReport::failed(Some(disposition), false, err);
@@ -1636,16 +1660,13 @@ fn finish_expired_dual_checkpoint_recovery(
     if let Err(err) = commit_step(history, observer, commit_history) {
         return ResumeReport::failed(Some(disposition), false, err);
     }
-    if let Err(err) = deps
-        .approvals
-        .retire_with_disposition(&successor.id, ApprovalDisposition::Expired)
-    {
-        return ResumeReport::failed(Some(disposition), false, err.into());
-    }
-    if let Err(err) = deps
-        .approvals
-        .retire_with_disposition(&predecessor.id, disposition)
-    {
+    // Atomically write BOTH dispositions AND delete BOTH checkpoints in ONE transaction so a
+    // crash can never retire successor B (which carries predecessor's raw disposition) while
+    // leaving predecessor A behind to fall back to a hook-mutated `is_error` result.
+    if let Err(err) = deps.approvals.retire_many_with_dispositions(&[
+        (successor.id.as_str(), ApprovalDisposition::Expired),
+        (predecessor.id.as_str(), disposition),
+    ]) {
         return ResumeReport::failed(Some(disposition), false, err.into());
     }
     deps.telemetry.emit(
@@ -1745,13 +1766,17 @@ fn batch_has_all_tool_results(assistant_msg: &Message, batch: &[Message]) -> boo
 
 /// Locates `cp`'s originating assistant message index in `history`.
 ///
-/// When `cp.assistant_message_index` is `Some(idx)`, checks ONLY `history.get(idx)` so an
-/// unpersisted later step with identical tool calls can never match an earlier assistant
-/// message at `< idx`. For legacy checkpoints (`None`), scans backward inside the current turn
-/// while refusing to match an earlier assistant message that already has a full set of tool
-/// results followed by a later message (except permitting the turn's final non-tool assistant
-/// reply during non-Pending recovery).
+/// When `cp.assistant_message_id` is `Some(target_id)`, finds the exact assistant message
+/// carrying `id == target_id` anywhere in `history` (surviving mid-turn prefix compaction
+/// that shifts absolute indices, while never colliding with an earlier identical same-turn
+/// step). Falls back to `cp.assistant_message_index` for legacy checkpoints lacking
+/// `assistant_message_id`, and finally to current-turn backward scanning when both are `None`.
 fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> Option<usize> {
+    if let Some(target_id) = cp.assistant_message_id.as_deref() {
+        return history.iter().rposition(|msg| {
+            msg.id.as_deref() == Some(target_id) && assistant_matches_checkpoint(msg, cp)
+        });
+    }
     if let Some(idx) = cp.assistant_message_index {
         return history
             .get(idx)
@@ -1942,10 +1967,16 @@ fn prepare_pending_calls(
     history: &[Message],
     checkpoint: &ApprovalCheckpoint,
 ) -> Result<(Vec<ToolCall>, bool), TurnError> {
-    let tail_matches_index = checkpoint
-        .assistant_message_index
-        .is_none_or(|idx| history.len() == idx + 1);
-    if tail_matches_index
+    let tail_matches = if let Some(target_id) = checkpoint.assistant_message_id.as_deref() {
+        history
+            .last()
+            .is_some_and(|last| last.id.as_deref() == Some(target_id))
+    } else {
+        checkpoint
+            .assistant_message_index
+            .is_none_or(|idx| history.len() == idx + 1)
+    };
+    if tail_matches
         && let Ok(calls) = pending_calls(history)
         && calls.get(checkpoint.call_index).map(|c| &c.id) == Some(&checkpoint.tool_call.id)
     {
@@ -2139,7 +2170,10 @@ fn drive(
         );
         let stop = response.stop.clone();
         let text = response.text();
-        let message = response.into_message();
+        let mut message = response.into_message();
+        if message.id.is_none() {
+            message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
+        }
         let calls: Vec<ToolCall> = message
             .tool_uses()
             .into_iter()
@@ -2212,12 +2246,14 @@ fn drive(
         continued.clear();
         history.push(message);
         let assistant_message_index = history.len() - 1;
+        let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
             calls: &calls,
             start: 0,
             results: Vec::new(),
             forced: None,
             assistant_message: history.last(),
+            assistant_message_id,
             assistant_message_index: Some(assistant_message_index),
             predecessor_id: dctx.predecessor_id,
             predecessor_disposition: dctx.predecessor_disposition,
@@ -2439,6 +2475,7 @@ struct CallBatch<'a> {
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
     assistant_message: Option<&'a Message>,
+    assistant_message_id: Option<&'a str>,
     assistant_message_index: Option<usize>,
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
@@ -2470,6 +2507,7 @@ fn process_calls(
         mut results,
         mut forced,
         assistant_message,
+        assistant_message_id,
         assistant_message_index,
         predecessor_id,
         predecessor_disposition,
@@ -2615,6 +2653,9 @@ fn process_calls(
             results.clone(),
         );
         cp.assistant_message = assistant_message.cloned();
+        cp.assistant_message_id = assistant_message_id
+            .map(str::to_string)
+            .or_else(|| assistant_message.and_then(|m| m.id.clone()));
         cp.assistant_message_index = assistant_message_index;
         cp.predecessor_id = predecessor_id.map(str::to_string);
         cp.predecessor_disposition = forced_disposition.or(predecessor_disposition);

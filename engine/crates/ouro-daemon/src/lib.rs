@@ -1576,6 +1576,7 @@ fn write_media_compacted_history(
                 .iter()
                 .filter_map(|b| compact_media_block(bundle_root, b, true, &mut dropped))
                 .collect(),
+            id: m.id.clone(),
         })
         .collect();
     for reason in dropped {

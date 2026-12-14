@@ -146,6 +146,11 @@ impl ContentBlock {
 pub struct Message {
     pub role: Role,
     pub content: Vec<ContentBlock>,
+    /// Optional durable internal step identifier stamped on assistant messages so suspended
+    /// approval checkpoints bind to their exact originating assistant message across mid-turn
+    /// prefix compaction that shifts absolute array indices. Never sent on provider wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Message {
@@ -153,6 +158,7 @@ impl Message {
         Self {
             role: Role::User,
             content: vec![ContentBlock::text(text)],
+            id: None,
         }
     }
 
@@ -160,6 +166,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content: vec![ContentBlock::text(text)],
+            id: None,
         }
     }
 
@@ -167,6 +174,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content,
+            id: None,
         }
     }
 
@@ -174,7 +182,13 @@ impl Message {
         Self {
             role: Role::User,
             content,
+            id: None,
         }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Concatenated text blocks.
@@ -254,6 +268,7 @@ pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
                 .filter(|b| !b.is_thinking())
                 .cloned()
                 .collect(),
+            id: m.id.clone(),
         })
         .filter(|m| !m.content.is_empty())
         .collect()

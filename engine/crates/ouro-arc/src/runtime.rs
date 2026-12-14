@@ -125,6 +125,14 @@ impl ApprovalStore for ArcStore {
         self.retire_approval_if_generation_with_disposition(id, expected_generation, disposition)
             .map_err(store_err)
     }
+
+    fn retire_many_with_dispositions(
+        &self,
+        entries: &[(&str, ApprovalDisposition)],
+    ) -> std::result::Result<(), ApprovalError> {
+        self.retire_approval_checkpoints_atomic(entries)
+            .map_err(store_err)
+    }
 }
 
 impl ArcStore {
@@ -160,6 +168,12 @@ impl ArcStore {
         &self,
         id: &str,
     ) -> Result<(Option<ApprovalCheckpoint>, Option<ApprovalDisposition>)> {
+        if self.consume_snapshot_read_failure() {
+            return Err(ArcError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("simulated transient approval snapshot read failure".into()),
+            )));
+        }
         let disp_key = approval_disposition_key(id);
         self.read_transaction(|tx| {
             let body: Option<String> = tx
@@ -211,16 +225,46 @@ impl ArcStore {
         id: &str,
         disposition: ApprovalDisposition,
     ) -> Result<()> {
-        let key = approval_disposition_key(id);
-        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+        self.retire_approval_checkpoints_atomic(&[(id, disposition)])
+    }
+
+    /// Atomically persists all `(checkpoint_id, disposition)` records and deletes all listed
+    /// approval checkpoints inside ONE single SQLite `IMMEDIATE` transaction. If any write or
+    /// delete fails, the entire transaction rolls back so no partial intermediate retirement
+    /// state can ever exist across linked checkpoints (for example an expired successor B and
+    /// its predecessor A).
+    pub fn retire_approval_checkpoints_atomic(
+        &self,
+        entries: &[(&str, ApprovalDisposition)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let prepared: Vec<(&str, String, String)> = entries
+            .iter()
+            .map(|&(id, disposition)| {
+                if id.is_empty() {
+                    return Err(ArcError::Invalid {
+                        what: "approval checkpoint id",
+                        detail: "checkpoint id must not be empty".into(),
+                    });
+                }
+                let key = approval_disposition_key(id);
+                let body =
+                    serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+                Ok((id, key, body))
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                 ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body],
-            )?;
-            tx.conn()
-                .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+            for (id, key, body) in &prepared {
+                tx.conn().execute(
+                    "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+                     ON CONFLICT(idempotency_key) DO NOTHING",
+                    params![key, body],
+                )?;
+                tx.conn()
+                    .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+            }
             Ok(())
         })
     }

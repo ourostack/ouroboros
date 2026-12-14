@@ -11,7 +11,7 @@
 use super::{PendingApproval, PendingChoice};
 use crate::compose;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::{ArcStore, Result};
+use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::{ComposedUi, OutboundParams};
@@ -39,7 +39,9 @@ struct DeliveredRecord {
 }
 
 fn delivered_record_matches(rec: &DeliveredRecord, checkpoint_id: &str, digest: &str) -> bool {
-    rec.delivered
+    !checkpoint_id.is_empty()
+        && !digest.is_empty()
+        && rec.delivered
         && rec.checkpoint_id.as_deref() == Some(checkpoint_id)
         && rec.digest.as_deref().is_some_and(|d| ct_eq_str(d, digest))
 }
@@ -69,6 +71,46 @@ pub(super) fn approval_digest_in_params(params: &OutboundParams) -> Option<Strin
         Some(first.to_string())
     } else {
         None
+    }
+}
+
+/// Whether a stored outbound payload carries any `approval_digest` on its composed UI actions.
+pub(super) fn payload_carries_approval_digest(payload: &serde_json::Value) -> bool {
+    let Ok(params) = serde_json::from_value::<OutboundParams>(payload.clone()) else {
+        return false;
+    };
+    params.composed_ui.as_ref().is_some_and(|ui| {
+        ui.actions
+            .iter()
+            .any(|action| action.approval_digest.is_some())
+    })
+}
+
+/// Whether `stored` is atomically paired write-once with exact `(checkpoint_id, digest)` AND
+/// parses as a valid `OutboundParams` whose composed UI approval digest (if any) matches
+/// `digest`. Legacy/non-approval/corrupt rows always fail closed (`false`).
+pub(super) fn stored_payload_matches_approval(
+    stored: &StoredSideEffectPayload,
+    checkpoint_id: &str,
+    digest: &str,
+) -> bool {
+    if checkpoint_id.is_empty() || digest.is_empty() {
+        return false;
+    }
+    let Some(bound) = stored.approval() else {
+        return false;
+    };
+    if bound.checkpoint_id != checkpoint_id || !ct_eq_str(&bound.digest, digest) {
+        return false;
+    }
+    let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone()) else {
+        return false;
+    };
+    match params.composed_ui.as_ref() {
+        None => true,
+        Some(_) => approval_digest_in_params(&params)
+            .as_deref()
+            .is_some_and(|d| ct_eq_str(d, digest)),
     }
 }
 
@@ -246,32 +288,6 @@ impl Decisions<'_> {
             .save_side_effect_payload(&fact("closed", id), &json!({ "reason": reason }))
     }
 
-    /// Whether outbound key `out_key` is atomically paired write-once with `(checkpoint_id, digest)`
-    /// on its `side_effect_payloads` row (and matches any digest carried in its payload).
-    /// Legacy rows lacking an atomically paired `(checkpoint_id, digest)` always return `false`.
-    pub fn outbound_matches(
-        &self,
-        out_key: &str,
-        checkpoint_id: &str,
-        digest: &str,
-    ) -> Result<bool> {
-        let Some(stored) = self.0.side_effect_payload_with_approval(out_key)? else {
-            return Ok(false);
-        };
-        let Some(bound) = stored.approval() else {
-            return Ok(false);
-        };
-        if bound.checkpoint_id != checkpoint_id || !ct_eq_str(&bound.digest, digest) {
-            return Ok(false);
-        }
-        let payload_digest = serde_json::from_value::<OutboundParams>(stored.payload)
-            .ok()
-            .and_then(|p| approval_digest_in_params(&p));
-        Ok(payload_digest
-            .as_deref()
-            .is_none_or(|d| ct_eq_str(d, digest)))
-    }
-
     /// Records confirmed outbound delivery bound strictly to `(checkpoint_id, digest)` so typed
     /// replies may bind only to that exact card (including across restarts).
     pub fn mark_delivered(&self, checkpoint_id: &str, digest: &str) -> Result<()> {
@@ -286,8 +302,10 @@ impl Decisions<'_> {
     }
 
     /// Whether outbound delivery of exact `(checkpoint_id, digest)` was durably confirmed.
-    /// Never matches another checkpoint merely because they share an `out_key`, and fails
-    /// closed on any legacy `decisions:delivered` record missing `checkpoint_id` or `digest`.
+    /// Never matches another checkpoint merely because they share an `out_key`, fails closed
+    /// on any legacy `decisions:delivered` record missing `checkpoint_id` or `digest`, and
+    /// requires the receipt fallback's journal digest to match the stored approval payload's
+    /// canonical SHA-256 digest.
     pub fn is_delivered(
         &self,
         card_id: u64,
@@ -313,17 +331,22 @@ impl Decisions<'_> {
         {
             return Ok(true);
         }
-        // 3. Fallback to an outbound side-effect receipt ONLY when the journaled outbound
-        //    payload carries an atomically paired `(checkpoint_id, digest)` matching this
-        //    exact card.
-        let has_receipt = self
-            .0
-            .get_side_effect(out_key)?
-            .is_some_and(|rec| rec.receipt.is_some());
-        if !has_receipt {
+        // 3. Fallback to an outbound side-effect receipt ONLY when:
+        //    - the single-snapshot read observes BOTH a receipted journal row (with a
+        //      non-empty payload digest) AND an atomically paired stored approval payload,
+        //    - the stored payload conclusively matches this exact `(checkpoint_id, digest)`,
+        //    - AND the journal receipt's payload digest matches `digest_of(&stored.payload)`.
+        let (Some(rec), Some(stored)) = self.0.get_side_effect_and_payload(out_key)? else {
+            return Ok(false);
+        };
+        if rec.receipt.is_none() || rec.digest.is_empty() {
             return Ok(false);
         }
-        self.outbound_matches(out_key, checkpoint_id, digest)
+        if !stored_payload_matches_approval(&stored, checkpoint_id, digest) {
+            return Ok(false);
+        }
+        let expected_payload_digest = super::digest_of(&stored.payload);
+        Ok(ct_eq_str(&rec.digest, &expected_payload_digest))
     }
 
     /// Records the option picked on choice card `id`.
