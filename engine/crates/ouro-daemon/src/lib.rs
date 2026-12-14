@@ -2324,8 +2324,8 @@ impl Daemon {
         self
     }
 
-    /// The bundle as of the latest turn: edits to its files are picked up as each turn starts
-    /// ([`Daemon::refresh_bundle`]).
+    /// The bundle as of the latest turn or scheduler tick: edits to its files are picked up as
+    /// each one starts ([`Daemon::refresh_bundle`]).
     pub fn bundle(&self) -> &Bundle {
         &self.versions.latest().bundle
     }
@@ -2488,7 +2488,10 @@ impl Daemon {
         Ok(state)
     }
 
-    /// Copies the bundle's valid `habits/*.md` definitions into the store the scheduler reads.
+    /// Copies the bundle's valid `habits/*.md` definitions into the store the scheduler reads, and
+    /// retires each habit synced from a file that is gone or no longer defines a habit
+    /// ([`scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
+    /// stay as they are.
     fn sync_habit_store(&self, store: &ArcStore, bundle: &Bundle) {
         let habits: Vec<HabitInput> = bundle
             .habits
@@ -2503,7 +2506,7 @@ impl Daemon {
                 body: h.body.clone(),
             })
             .collect();
-        if let Err(e) = store.sync_habits(&habits) {
+        let failed = |e: ouro_arc::ArcError| {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -2513,6 +2516,26 @@ impl Daemon {
                 )
                 .attr("error", e.to_string()),
             );
+        };
+        let receipt = match store.sync_habits(&habits) {
+            Ok(receipt) => receipt,
+            Err(e) => return failed(e),
+        };
+        let retired = scheduler::retire_removed_habits(store, &habits, &receipt.skipped)
+            .unwrap_or_else(|e| {
+                failed(e);
+                Vec::new()
+            });
+        for habit in &retired {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "habit_retired", Level::Info, self.clock.now_ms())
+                    .attr("habit_id", habit.id.as_str())
+                    .attr("source", habit.source.as_str())
+                    .attr("reason", habit.reason),
+            );
+        }
+        if receipt.inserted + receipt.updated > 0 || !retired.is_empty() {
+            self.mark_snapshots_dirty();
         }
     }
 
@@ -4066,11 +4089,13 @@ impl Daemon {
         Ok((hooks, skipped))
     }
 
-    /// Picks up edits to the bundle's files before a turn ([`ouro_mind::bundle::BundleWatcher`]):
-    /// the reloaded bundle serves this turn and the ones after it, and edited habits reach the
-    /// scheduler's store. An edit that does not load leaves the bundle as it was, with a
-    /// `bundle_reload_rejected` warning in its diagnostics, and the agent keeps running.
-    fn refresh_bundle(&self) {
+    /// Picks up edits to the bundle's files before a turn, and before the scheduler chooses what
+    /// is due ([`ouro_mind::bundle::BundleWatcher`]): the reloaded bundle serves what comes after
+    /// it, and edited habits reach the scheduler's store, where a habit whose file was removed is
+    /// retired. Costs a directory listing and a `stat` per watched file when nothing changed. An
+    /// edit that does not load leaves the bundle as it was, with a `bundle_reload_rejected`
+    /// warning in its diagnostics, and the agent keeps running.
+    pub(crate) fn refresh_bundle(&self) {
         let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.versions.latest();
         let now = self.clock.now_ms();
