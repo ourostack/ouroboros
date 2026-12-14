@@ -924,7 +924,7 @@ let raw_stars = \"**keep inside code**\";
     assert!(formatted.contains("Deploy Summary"));
     assert!(formatted.contains("Status: green on prod_east_1 (2 * 3 * 4 checks)"));
     assert!(
-        formatted.contains("Release PR #42: https://github.com/ourostack/ouroboros/pull/42"),
+        formatted.contains("Release PR #42 (https://github.com/ourostack/ouroboros/pull/42)"),
         "markdown link should format cleanly for mobile tapping:\n{formatted}"
     );
     assert!(formatted.contains("- Env: prod, Result: ok"));

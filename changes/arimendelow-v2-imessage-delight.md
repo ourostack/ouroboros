@@ -1,0 +1,7 @@
+iMessage replies on the v2 engine read cleanly on a phone. Bold, italic, heading and code markers come off; a link reads as `label (url)`, or just the URL when the label only repeats it; lists keep their indentation; a table becomes one line per row, such as `- Env: prod, Result: ok`; and a code block keeps every line and indent. Text that only looks like markup, such as `snake_case` or `2*3*4`, stays as written, and a heading such as "Learning C#" keeps its `#`.
+
+A long iMessage reply splits where a reader expects: at a paragraph break, then a line break, then the end of a sentence (where "Dr." or "e.g." doesn't count as one), then a space. A split never cuts a URL or an emoji in half, and the last message keeps enough words to read on its own. When the engine retries a long reply after one part failed to send, the sense sends only the parts still missing, as long as it has kept running since the first try.
+
+An emoji tapback, which iOS 18 lets people send with any emoji, now reaches the agent as a reaction showing its emoji, as the six classic tapbacks do. Taking back any tapback is ignored, and a tapback that BlueBubbles reports twice, first as new and then as updated, is recorded once.
+
+The iMessage typing indicator now clears as soon as a send fails, instead of staying up until the turn ends. If clearing it fails for a reason that can pass, such as BlueBubbles being briefly unreachable, the sense tries again with backoff, up to four attempts in all, and a keepalive refresh that crosses the clear no longer brings the indicator back.
