@@ -7,6 +7,7 @@ use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
@@ -773,6 +774,89 @@ fn parse_trust_opt(v: Option<&str>) -> std::result::Result<Trust, HttpResp> {
     }
 }
 
+/// `keep` from a `POST /v1/backup` body (an empty body, `{}` or `{"keep": null}` means
+/// [`DEFAULT_BACKUP_KEEP`]). Any other field is refused: a mistyped `keep` must not quietly
+/// fall back to the default and remove backups the caller meant to keep.
+fn parse_backup_keep(body: &Value) -> std::result::Result<usize, HttpResp> {
+    let Some(fields) = body.as_object() else {
+        return Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "invalid_body",
+            &format!(
+                "the body must be a JSON object such as {{\"keep\": {DEFAULT_BACKUP_KEEP}}}, or empty"
+            ),
+        ));
+    };
+    if let Some(other) = fields.keys().find(|k| k.as_str() != "keep") {
+        return Err(HttpResp::err(
+            400,
+            "Bad Request",
+            "invalid_body",
+            &format!("unknown field `{other}`; the only field is `keep`"),
+        ));
+    }
+    match fields.get("keep") {
+        None | Some(Value::Null) => Ok(DEFAULT_BACKUP_KEEP),
+        Some(keep) => keep
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=MAX_BACKUP_KEEP).contains(n))
+            .ok_or_else(|| {
+                HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "invalid_keep",
+                    &format!(
+                        "`keep` must be a whole number from 1 to {MAX_BACKUP_KEEP}: how many \
+                         backups to keep, the new one included; leave it out to keep \
+                         {DEFAULT_BACKUP_KEEP}"
+                    ),
+                )
+            }),
+    }
+}
+
+/// The `POST /v1/backup` reply: the receipt (`path`, `bytes`, `sha256`, `integrity_ok`,
+/// `created_at_ms`, `keep`, `pruned`, and `prune_errors` when a removal failed), `ok`, and a
+/// one-line `summary` naming the backup by its path in the bundle.
+fn backup_reply(
+    bundle_root: &Path,
+    receipt: &OnlineBackupReceipt,
+) -> std::result::Result<Value, DaemonError> {
+    let mut reply = serde_json::to_value(receipt)
+        .map_err(|e| DaemonError::ControlApi(format!("backup receipt: {e}")))?;
+    let backup = &receipt.backup;
+    let root = std::path::absolute(bundle_root).unwrap_or_else(|_| bundle_root.to_path_buf());
+    let shown = backup.path.strip_prefix(&root).unwrap_or(&backup.path);
+    let removed = match receipt.pruned.len() {
+        0 => "none removed".to_string(),
+        1 => "removed 1 old file".to_string(),
+        n => format!("removed {n} old files"),
+    };
+    let backups = if receipt.keep == 1 {
+        "backup"
+    } else {
+        "backups"
+    };
+    let mut summary = format!(
+        "Backed up the live database to {}: {} bytes, integrity check ok. Keeps up to {} \
+         {backups}; {removed}.",
+        shown.display(),
+        backup.bytes,
+        receipt.keep
+    );
+    if !receipt.prune_errors.is_empty() {
+        summary.push_str(&format!(
+            " Could not remove {}; see `prune_errors`.",
+            receipt.prune_errors.len()
+        ));
+    }
+    reply["ok"] = json!(true);
+    reply["summary"] = json!(summary);
+    Ok(reply)
+}
+
 fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
     let segs: Vec<&str> = req
         .path
@@ -1024,6 +1108,62 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     HttpResp::err(409, "Conflict", e.code(), &e.to_string())
                 }
                 Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
+            }
+        }
+        ("POST", ["v1", "backup"]) => {
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let keep = match parse_backup_keep(&body) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            // A read-only copy beside the store's own connection: turns, senses and the
+            // scheduler keep writing while it runs.
+            let now_ms = state.daemon.clock().now_ms();
+            let made = state
+                .daemon
+                .arc_store()
+                .and_then(|store| Ok(store.online_backup_at(keep, now_ms)?))
+                .and_then(|receipt| {
+                    let reply = backup_reply(state.daemon.bundle().root(), &receipt)?;
+                    Ok((receipt, reply))
+                });
+            match made {
+                Ok((receipt, reply)) => {
+                    state.daemon.telemetry_sink().emit(
+                        TelemetryEvent::new("control_api", "backup_created", Level::Info, now_ms)
+                            .attr("bytes", receipt.backup.bytes)
+                            .attr("keep", receipt.keep)
+                            .attr("pruned", receipt.pruned.len())
+                            .attr("prune_errors", receipt.prune_errors.len()),
+                    );
+                    state.events.publish(
+                        "backup_created",
+                        json!({
+                            "path": reply["path"],
+                            "bytes": receipt.backup.bytes,
+                            "sha256": receipt.backup.sha256,
+                            "keep": receipt.keep,
+                            "pruned": receipt.pruned.len(),
+                        }),
+                        now_ms,
+                    );
+                    HttpResp::json(200, "OK", &reply)
+                }
+                Err(e) => {
+                    state.daemon.telemetry_sink().emit(
+                        TelemetryEvent::new("control_api", "backup_failed", Level::Error, now_ms)
+                            .attr("error", e.to_string()),
+                    );
+                    HttpResp::err(
+                        500,
+                        "Internal Server Error",
+                        "backup_failed",
+                        &e.to_string(),
+                    )
+                }
             }
         }
         ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
@@ -1670,6 +1810,15 @@ impl ControlClient {
         ))
     }
 
+    /// Backs up the live database while the daemon keeps running (`POST /v1/backup`): a
+    /// verified copy at `state/backups/ouro-<UTC time>.db`, keeping the newest `keep` backups
+    /// (default 7, at most 100). Returns the receipt: `path`, `bytes`, `sha256`, `integrity_ok`,
+    /// `created_at_ms`, `keep`, `pruned` and a one-line `summary`.
+    pub fn backup(&self, keep: Option<usize>) -> std::result::Result<Value, String> {
+        let body = keep.map_or_else(|| json!({}), |keep| json!({"keep": keep}));
+        expect_200(self.post_turn("/v1/backup", &body))
+    }
+
     pub fn obligations(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/obligations"))
     }
@@ -1759,5 +1908,331 @@ fn expect_200(
             .and_then(Value::as_str)
             .unwrap_or("request failed");
         Err(format!("HTTP {status}: {msg}"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::SyntheticModel;
+    use ouro_arc::{ArcStore, BackupReceipt, KIND_CARES};
+    use ouro_core::ManualClock;
+    use sha2::Sha256;
+    use std::fs;
+
+    /// 2026-12-14T10:30:00.123Z.
+    const T0: u64 = 1_797_244_200_123;
+    const DAY: u64 = 86_400_000;
+    const FIRST: &str = "ouro-20261214T103000.123Z.db";
+    const SECOND: &str = "ouro-20261215T103000.123Z.db";
+
+    fn write_bundle(root: &Path) {
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"},
+                "senses": {"cli": {"enabled": true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("psyche").join("SOUL.md"), "I keep promises.").unwrap();
+    }
+
+    /// A daemon on a fresh bundle at `T0`, with one care, serving the Control API.
+    fn serve(dir: &Path) -> (PathBuf, Arc<ManualClock>, Arc<Daemon>, ControlServer) {
+        let root = dir.join("keeper.ouro");
+        write_bundle(&root);
+        let clock = Arc::new(ManualClock::new(T0));
+        let daemon = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
+        );
+        daemon
+            .arc_store()
+            .unwrap()
+            .put_record(
+                KIND_CARES,
+                "care-1",
+                &json!({"title": "Keep Tuesdays free"}),
+            )
+            .unwrap();
+        let server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig {
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        (root, clock, daemon, server)
+    }
+
+    fn backups(root: &Path) -> PathBuf {
+        root.join("state").join("backups")
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn sha256_hex(path: &Path) -> String {
+        Sha256::digest(fs::read(path).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The next `backup_created` frame on the event bus.
+    fn next_backup_event(rx: &mpsc::Receiver<String>) -> Value {
+        loop {
+            let frame: Value =
+                serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+            if frame["type"] == "backup_created" {
+                return frame;
+            }
+        }
+    }
+
+    #[test]
+    fn post_backup_writes_a_verified_copy_under_state_backups_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, clock, daemon, mut server) = serve(dir.path());
+        let (_, events) = server.events().subscribe();
+        let client = server.client();
+
+        let reply = client.backup(None).unwrap();
+        let first = std::path::absolute(backups(&root).join(FIRST)).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["path"], json!(first));
+        let bytes = fs::metadata(&first).unwrap().len();
+        assert!(bytes > 0);
+        assert_eq!(reply["bytes"], bytes);
+        assert_eq!(reply["sha256"], sha256_hex(&first));
+        assert_eq!(reply["integrity_ok"], true);
+        assert_eq!(reply["created_at_ms"], T0);
+        assert_eq!(reply["keep"], DEFAULT_BACKUP_KEEP);
+        assert_eq!(reply["pruned"], json!([]));
+        assert!(reply.get("prune_errors").is_none());
+        let shown = Path::new("state").join("backups").join(FIRST);
+        assert_eq!(
+            reply["summary"],
+            format!(
+                "Backed up the live database to {}: {bytes} bytes, integrity check ok. Keeps \
+                 up to 7 backups; none removed.",
+                shown.display()
+            )
+        );
+        assert_eq!(names(&backups(&root)), [FIRST]);
+
+        // The copy opens on its own and holds what the daemon had written.
+        let scratch = tempfile::tempdir().unwrap();
+        let restored = scratch.path().join("ouro.db");
+        fs::copy(&first, &restored).unwrap();
+        let store = ArcStore::open(&restored).unwrap();
+        assert!(store.get_record(KIND_CARES, "care-1").unwrap().is_some());
+
+        let event = next_backup_event(&events);
+        assert_eq!(event["ts_ms"], T0);
+        assert_eq!(
+            event["data"],
+            json!({
+                "path": first,
+                "bytes": bytes,
+                "sha256": reply["sha256"],
+                "keep": DEFAULT_BACKUP_KEEP,
+                "pruned": 0,
+            })
+        );
+        let created: Vec<_> = daemon
+            .telemetry()
+            .into_iter()
+            .filter(|e| e.name == "backup_created")
+            .collect();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].component, "control_api");
+        assert_eq!(created[0].level, Level::Info);
+        assert_eq!(created[0].attrs["bytes"], bytes);
+        assert_eq!(created[0].attrs["pruned"], 0);
+
+        // A day later, keeping one: the new backup replaces the first.
+        clock.advance(DAY);
+        let reply = client.backup(Some(1)).unwrap();
+        let second = std::path::absolute(backups(&root).join(SECOND)).unwrap();
+        assert_eq!(reply["path"], json!(second));
+        assert_eq!(reply["keep"], 1);
+        assert_eq!(reply["pruned"], json!([first]));
+        assert!(
+            reply["summary"]
+                .as_str()
+                .unwrap()
+                .ends_with("Keeps up to 1 backup; removed 1 old file."),
+            "{}",
+            reply["summary"]
+        );
+        assert_eq!(names(&backups(&root)), [SECOND]);
+        assert_eq!(next_backup_event(&events)["data"]["pruned"], 1);
+
+        // `null` asks for the default.
+        clock.advance(DAY);
+        let (status, reply) = client.post("/v1/backup", &json!({"keep": null})).unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["keep"], DEFAULT_BACKUP_KEEP);
+        server.shutdown();
+    }
+
+    #[test]
+    fn post_backup_refuses_a_bad_keep_or_body_before_writing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _clock, _daemon, mut server) = serve(dir.path());
+        let client = server.client();
+        let bad_keep = [
+            json!({"keep": 0}),
+            json!({"keep": MAX_BACKUP_KEEP + 1}),
+            json!({"keep": -1}),
+            json!({"keep": 2.5}),
+            json!({"keep": "7"}),
+        ];
+        for body in bad_keep {
+            let (status, reply) = client.post("/v1/backup", &body).unwrap();
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["error"]["code"], "invalid_keep", "{body}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains("from 1 to 100"), "{message}");
+            assert!(message.contains("leave it out to keep 7"), "{message}");
+        }
+        for (body, says) in [
+            (json!({"kep": 30}), "unknown field `kep`"),
+            (
+                json!({"keep": 3, "dest": "/tmp/x.db"}),
+                "unknown field `dest`",
+            ),
+            (json!([7]), "must be a JSON object"),
+            (json!(7), "must be a JSON object"),
+        ] {
+            let (status, reply) = client.post("/v1/backup", &body).unwrap();
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(reply["error"]["code"], "invalid_body", "{body}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(says), "{message}");
+        }
+        assert!(!backups(&root).exists());
+        server.shutdown();
+    }
+
+    #[test]
+    fn post_backup_needs_the_bearer_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _clock, _daemon, mut server) = serve(dir.path());
+        for token in ["", "not-the-token"] {
+            let (status, reply) = ControlClient::new(server.base_url(), token)
+                .post("/v1/backup", &json!({}))
+                .unwrap();
+            assert_eq!(status, 401);
+            assert_eq!(reply["error"]["code"], "unauthorized");
+        }
+        assert!(!backups(&root).exists());
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_failed_backup_is_a_500_with_the_reason_and_an_error_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _clock, daemon, mut server) = serve(dir.path());
+        // A file where the backups folder goes.
+        fs::write(backups(&root), "in the way").unwrap();
+
+        let (status, reply) = server.client().post("/v1/backup", &json!({})).unwrap();
+        assert_eq!(status, 500, "{reply}");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], "backup_failed");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("backups"), "{message}");
+        let failed: Vec<_> = daemon
+            .telemetry()
+            .into_iter()
+            .filter(|e| e.name == "backup_failed")
+            .collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].level, Level::Error);
+        assert_eq!(failed[0].attrs["error"], message);
+        assert_eq!(fs::read_to_string(backups(&root)).unwrap(), "in the way");
+        server.shutdown();
+    }
+
+    fn receipt(pruned: Vec<PathBuf>, prune_errors: Vec<String>) -> OnlineBackupReceipt {
+        OnlineBackupReceipt {
+            backup: BackupReceipt {
+                path: std::path::absolute("bundle/state/backups")
+                    .unwrap()
+                    .join(FIRST),
+                bytes: 4096,
+                sha256: "0".repeat(64),
+                integrity_ok: true,
+                created_at_ms: T0,
+            },
+            keep: 3,
+            pruned,
+            prune_errors,
+        }
+    }
+
+    #[test]
+    fn the_reply_summary_counts_what_was_removed_and_what_could_not_be() {
+        let shown = Path::new("state").join("backups").join(FIRST);
+        let old = |n: u8| PathBuf::from(format!("old-{n}.db"));
+        let reply = backup_reply(
+            Path::new("bundle"),
+            &receipt(
+                vec![old(1), old(2)],
+                vec!["could not remove old-3.db: permission denied".into()],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            reply["summary"],
+            format!(
+                "Backed up the live database to {}: 4096 bytes, integrity check ok. Keeps up \
+                 to 3 backups; removed 2 old files. Could not remove 1; see `prune_errors`.",
+                shown.display()
+            )
+        );
+        assert_eq!(
+            reply["prune_errors"],
+            json!(["could not remove old-3.db: permission denied"])
+        );
+
+        // A bundle the backup is not inside is named by the backup's full path.
+        let elsewhere = backup_reply(Path::new("/nowhere/else"), &receipt(vec![], vec![])).unwrap();
+        let summary = elsewhere["summary"].as_str().unwrap();
+        assert!(
+            summary.contains(&receipt(vec![], vec![]).backup.path.display().to_string()),
+            "{summary}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_receipt_that_is_not_utf8_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut odd = receipt(vec![], vec![]);
+        odd.pruned = vec![PathBuf::from(std::ffi::OsStr::from_bytes(b"old-\xff.db"))];
+        let err = backup_reply(Path::new("bundle"), &odd).unwrap_err();
+        assert_eq!(err.code(), "control_api_error");
+        assert!(err.to_string().contains("backup receipt"), "{err}");
     }
 }
