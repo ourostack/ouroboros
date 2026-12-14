@@ -3,6 +3,11 @@
 //! tapback reactions, and attachment delivery. The sense does not advertise streaming edits;
 //! if a host streams anyway, edits are throttled, a failed edit is retried a bounded number of
 //! times with backoff, and then the stream is dropped rather than retried forever.
+//!
+//! The typing indicator never outlives the work it shows. A send ends it whether the send lands
+//! or fails, and so does the host's stop at the end of a turn, reply or not. A clear BlueBubbles
+//! fails is retried by the upkeep loop with backoff, and a keepalive refresh that crosses a stop
+//! in flight is cleared again once it lands.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
 use crate::format::{chunk_imessage, format_for_imessage};
@@ -31,6 +36,10 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub const MAX_FLUSH_ATTEMPTS: u32 = 3;
 /// Backoff before the first retry of a failed final; it doubles with each failure.
 pub const FLUSH_RETRY_BASE_MS: u64 = 1_000;
+/// Attempts, in all, to clear a typing indicator before it is left to BlueBubbles.
+pub const MAX_TYPING_CLEAR_ATTEMPTS: u32 = 4;
+/// Backoff before the first retry of a failed typing clear; it doubles with each failure.
+pub const TYPING_CLEAR_RETRY_BASE_MS: u64 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
@@ -129,6 +138,19 @@ struct Typing {
     started_ms: u64,
 }
 
+/// A typing clear BlueBubbles failed, owed until it lands or its attempts run out.
+struct PendingClear {
+    attempts: u32,
+    retry_at_ms: u64,
+}
+
+/// Typing per chat: the indicators being kept up, and the clears still owed.
+#[derive(Default)]
+struct TypingBook {
+    active: HashMap<String, Typing>,
+    clears: HashMap<String, PendingClear>,
+}
+
 pub struct IMessageHandler {
     api: Arc<BlueBubblesApi>,
     cfg: OutboundConfig,
@@ -138,7 +160,7 @@ pub struct IMessageHandler {
     replies: Mutex<ReplyMap>,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
-    typing: Mutex<HashMap<String, Typing>>,
+    typing: Mutex<TypingBook>,
 }
 
 impl IMessageHandler {
@@ -157,7 +179,7 @@ impl IMessageHandler {
             replies: Mutex::new(ReplyMap::new(4096)),
             receipts: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
-            typing: Mutex::new(HashMap::new()),
+            typing: Mutex::new(TypingBook::default()),
         }
     }
 
@@ -178,26 +200,75 @@ impl IMessageHandler {
     /// Stops any active typing keepalive for one chat and notifies BlueBubbles to clear the
     /// typing indicator when it was active.
     pub fn stop_typing(&self, chat_guid: &str) {
-        if let Some(mut t) = lock(&self.typing).remove(chat_guid) {
-            t.keep.stop();
-            let _ = self.api.set_typing(chat_guid, false);
+        if self.take_typing(chat_guid) {
+            self.clear_typing(chat_guid, now_ms());
         }
     }
 
     /// Stops all active typing keepalives and sends BlueBubbles stop-typing calls for every
     /// active chat (used on pause, disconnect, and shutdown).
     pub fn stop_all_typing(&self) {
-        let active: Vec<String> = {
-            let mut typing = lock(&self.typing);
-            let chats: Vec<String> = typing.keys().cloned().collect();
-            for t in typing.values_mut() {
-                t.keep.stop();
-            }
-            typing.clear();
-            chats
-        };
+        let active: Vec<String> = lock(&self.typing)
+            .active
+            .drain()
+            .map(|(chat, _)| chat)
+            .collect();
+        let now = now_ms();
         for chat in active {
-            let _ = self.api.set_typing(&chat, false);
+            self.clear_typing(&chat, now);
+        }
+    }
+
+    /// Stops a chat's typing keepalive; returns whether one was running.
+    fn take_typing(&self, chat_guid: &str) -> bool {
+        lock(&self.typing).active.remove(chat_guid).is_some()
+    }
+
+    /// Clears a chat's typing indicator. A clear that fails for a reason that can pass is owed,
+    /// and the upkeep loop retries it with backoff, so a failed call doesn't leave "..." on the
+    /// person's screen.
+    fn clear_typing(&self, chat_guid: &str, now: u64) {
+        let result = self.api.set_typing(chat_guid, false);
+        let mut book = lock(&self.typing);
+        let Err(e) = result else {
+            book.clears.remove(chat_guid);
+            return;
+        };
+        if book.active.contains_key(chat_guid) {
+            // Typing started again meanwhile: there is nothing to clear.
+            book.clears.remove(chat_guid);
+            return;
+        }
+        let attempts = book.clears.get(chat_guid).map_or(0, |c| c.attempts) + 1;
+        let retry = e.code == code::RETRYABLE && attempts < MAX_TYPING_CLEAR_ATTEMPTS;
+        if retry {
+            let backoff = TYPING_CLEAR_RETRY_BASE_MS << (attempts - 1).min(16);
+            book.clears.insert(
+                chat_guid.to_string(),
+                PendingClear {
+                    attempts,
+                    retry_at_ms: now.saturating_add(backoff),
+                },
+            );
+        } else {
+            book.clears.remove(chat_guid);
+        }
+        drop(book);
+        let name = if retry {
+            "typing_clear_failed"
+        } else {
+            "typing_clear_abandoned"
+        };
+        self.emit(name, Level::Warn, &e.message);
+    }
+
+    /// Sends a typing indicator. If the chat stopped typing while the call was in flight, the
+    /// stop's clear may have landed first, so the indicator is cleared again.
+    fn show_typing(&self, chat_guid: &str, now: u64) {
+        let _ = self.api.set_typing(chat_guid, true);
+        let still_typing = lock(&self.typing).active.contains_key(chat_guid);
+        if !still_typing {
+            self.clear_typing(chat_guid, now);
         }
     }
 
@@ -321,19 +392,33 @@ impl IMessageHandler {
         let mut first_guid = att_guid.unwrap_or_default();
         if has_text {
             for (idx, part) in parts.iter().enumerate() {
-                let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
-                let guid = self.api.send_text(
-                    &p.conversation_id,
-                    part,
-                    if idx == 0 { reply_to.as_deref() } else { None },
-                    &temp_guid,
-                )?;
+                // A long reply goes out in parts. Each one sent is remembered under the
+                // message's key, so the host's retry after a later part fails sends only the rest.
+                let progress_key = format!("{}:part:{idx}", p.idempotency_key);
+                let sent = lock(&self.receipts)
+                    .get(&progress_key)
+                    .map(|r| r.external_message_id.clone());
+                let guid = match sent {
+                    Some(guid) => guid,
+                    None => {
+                        let temp_guid = format!("ouro:{}:{idx}", p.idempotency_key);
+                        let guid = self.api.send_text(
+                            &p.conversation_id,
+                            part,
+                            if idx == 0 { reply_to.as_deref() } else { None },
+                            &temp_guid,
+                        )?;
+                        if parts.len() > 1 {
+                            self.record_receipt(&progress_key, &guid);
+                        }
+                        guid
+                    }
+                };
                 if idx == 0 {
                     first_guid = guid;
                 }
             }
         }
-        self.stop_typing(&p.conversation_id);
         Ok(self.record_receipt(&p.idempotency_key, &first_guid))
     }
 
@@ -362,7 +447,6 @@ impl IMessageHandler {
         let guid =
             self.api
                 .send_text(&p.conversation_id, &first, reply_to.as_deref(), &temp_guid)?;
-        self.stop_typing(&p.conversation_id);
         let stream = Stream {
             chat_guid: p.conversation_id.clone(),
             reply_to,
@@ -457,7 +541,6 @@ impl IMessageHandler {
         s.settled = true;
         let guid = s.message_guid.clone();
         drop(s);
-        self.stop_typing(&p.conversation_id);
         self.forget_stream(sid, &stream);
         Ok(self.record_receipt(&p.idempotency_key, &guid))
     }
@@ -539,29 +622,36 @@ impl IMessageHandler {
         for (sid, stream) in forget {
             self.forget_stream(&sid, &stream);
         }
-        let (expired, due) = {
-            let mut typing = lock(&self.typing);
-            let expired: Vec<String> = typing
+        let (clear, due) = {
+            let mut book = lock(&self.typing);
+            let TypingBook { active, clears } = &mut *book;
+            let mut clear: Vec<String> = active
                 .iter()
                 .filter(|(_, t)| now.saturating_sub(t.started_ms) > self.cfg.typing_max_ms)
                 .map(|(chat, _)| chat.clone())
                 .collect();
-            for chat in &expired {
-                if let Some(mut t) = typing.remove(chat) {
-                    t.keep.stop();
-                }
+            for chat in &clear {
+                active.remove(chat);
             }
-            let due: Vec<String> = typing
+            // A chat typing again owes no clear; the rest are retried once their backoff ends.
+            clears.retain(|chat, _| !active.contains_key(chat));
+            clear.extend(
+                clears
+                    .iter()
+                    .filter(|(_, c)| now >= c.retry_at_ms)
+                    .map(|(chat, _)| chat.clone()),
+            );
+            let due: Vec<String> = active
                 .iter_mut()
                 .filter_map(|(chat, t)| t.keep.tick(now).then(|| chat.clone()))
                 .collect();
-            (expired, due)
+            (clear, due)
         };
-        for chat in expired {
-            let _ = self.api.set_typing(&chat, false);
+        for chat in clear {
+            self.clear_typing(&chat, now);
         }
         for chat in due {
-            let _ = self.api.set_typing(&chat, true);
+            self.show_typing(&chat, now);
         }
     }
 
@@ -587,12 +677,19 @@ impl SenseHandler for IMessageHandler {
         if opens_new && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
         }
-        match p.kind {
+        // A send ends the chat's typing indicator whether it lands or fails. The keepalive
+        // stops first, so no refresh goes out while the send is in flight.
+        let was_typing = self.take_typing(&p.conversation_id);
+        let result = match p.kind {
             OutboundKind::Message => self.send_message(&p),
             OutboundKind::StreamStart => self.stream_start(&p),
             OutboundKind::StreamUpdate => self.stream_update(&p),
             OutboundKind::StreamFinal => self.stream_final(&p),
+        };
+        if was_typing {
+            self.clear_typing(&p.conversation_id, now_ms());
         }
+        result
     }
 
     fn typing(&self, p: TypingParams) {
@@ -604,20 +701,24 @@ impl SenseHandler for IMessageHandler {
                 let now = now_ms();
                 let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
                 keep.tick(now);
-                lock(&self.typing).insert(
-                    p.conversation_id.clone(),
-                    Typing {
-                        keep,
-                        started_ms: now,
-                    },
-                );
-                let _ = self.api.set_typing(&p.conversation_id, true);
+                {
+                    let mut book = lock(&self.typing);
+                    book.clears.remove(&p.conversation_id);
+                    book.active.insert(
+                        p.conversation_id.clone(),
+                        Typing {
+                            keep,
+                            started_ms: now,
+                        },
+                    );
+                }
+                self.show_typing(&p.conversation_id, now);
             }
             TypingState::Stop => {
-                if let Some(mut t) = lock(&self.typing).remove(&p.conversation_id) {
-                    t.keep.stop();
-                }
-                let _ = self.api.set_typing(&p.conversation_id, false);
+                // Sent even when no keepalive runs here, so a turn that ends without a reply
+                // always clears the indicator.
+                self.take_typing(&p.conversation_id);
+                self.clear_typing(&p.conversation_id, now_ms());
             }
         }
     }
