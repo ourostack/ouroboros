@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import struct
@@ -661,6 +662,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
         self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
         self.assertEqual(li.parse_scenarios(["r,q", "P"]), ["P", "Q", "R"])
+        self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -767,10 +769,16 @@ class HelperTests(unittest.TestCase):
         senses = li.agent_json(1, (li.SECOND_SENSE,))["senses"]
         self.assertEqual(senses[li.SECOND_SENSE], {"enabled": True})
         self.assertEqual(senses["imessage"], {"enabled": True, "port": 1})
+        self.assertNotIn(li.A2A_SENSE, senses)
+        a2a = li.agent_json(1, a2a_port=4242)["senses"]
+        self.assertEqual(a2a[li.A2A_SENSE], {"enabled": True, "listen": "127.0.0.1:4242"})
+        self.assertNotIn(li.SECOND_SENSE, a2a)
         with tempfile.TemporaryDirectory() as tmp:
-            root = li.write_synthetic_bundle(Path(tmp), 7, extra_senses=(li.SECOND_SENSE,))
+            root = li.write_synthetic_bundle(Path(tmp), 7, extra_senses=(li.SECOND_SENSE,),
+                                             a2a_port=4242)
             agent = json.loads((root / "agent.json").read_text())
             self.assertTrue(agent["senses"][li.SECOND_SENSE]["enabled"])
+            self.assertEqual(agent["senses"][li.A2A_SENSE]["listen"], "127.0.0.1:4242")
 
     def test_wait_until(self) -> None:
         self.assertTrue(li.wait_until(lambda: True, 0))
@@ -979,7 +987,7 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(li.HarnessError) as caught:
                 li.resolve_bin_dir(tmp)
         message = str(caught.exception)
-        self.assertIn("lacks sense-imessage, sense-ahp", message)
+        self.assertIn("lacks sense-imessage, sense-ahp, sense-a2a", message)
         self.assertIn(li.BUILD_COMMAND, message)
 
     def test_tool_results_parse_from_json_or_embedded_json(self) -> None:
@@ -1070,6 +1078,90 @@ class HelperTests(unittest.TestCase):
                          ["state_dir_missing", "habit_frontmatter_missing"])
         self.assertEqual(li.diagnostic_codes({}), [])
         self.assertEqual(li.diagnostic_codes({"diagnostics": None}), [])
+
+    def test_cli_data_dicts_and_telemetry(self) -> None:
+        self.assertEqual(li.cli_data({"ok": True, "data": {"count": 1}}), {"count": 1})
+        for out in (None, [], {"data": 3}, {"data": None}, {}):
+            with self.subTest(out=out):
+                self.assertEqual(li.cli_data(out), {})
+        self.assertEqual(li.dicts([{"a": 1}, 2, "x", None, {"b": 2}]), [{"a": 1}, {"b": 2}])
+        self.assertEqual(li.dicts({"a": 1}), [])
+        self.assertEqual(li.dicts(None), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sense-a2a.log"
+            self.assertEqual(li.telemetry(log, "identity_custody"), [])
+            log.write_text('{"name": "identity_custody", "attrs": {"store": "plaintext-file"}}\n'
+                           "a line that is not JSON\n"
+                           '{"name": "peers_loaded", "attrs": {"count": 0}}\n'
+                           '{"name": "identity_custody", "attrs": 3}\n[1]\n')
+            self.assertEqual(li.telemetry(log, "identity_custody"), [{"store": "plaintext-file"}, {}])
+
+    def test_a_planted_key_is_new_each_run_and_shaped_like_an_anthropic_key(self) -> None:
+        first, second = li.planted_key(), li.planted_key()
+        self.assertRegex(first, r"^sk-ant-[0-9a-f]{24}$")
+        self.assertNotEqual(first, second)
+        self.assertIn("{key}", li.PROMISE_ASK)
+        self.assertEqual(li.REDACTED_KEY, "[REDACTED:anthropic]")
+
+    def test_shown_secrets_names_each_secret_a_text_shows(self) -> None:
+        secrets = {"control token": "ctl-123", "a2a sense token": "a2a-456", "empty": ""}
+        self.assertEqual(li.shown_secrets("ok: ctl-123 and a2a-456", secrets),
+                         ["control token", "a2a sense token"])
+        self.assertEqual(li.shown_secrets("ctl-12 a2a", secrets), [])
+        self.assertEqual(li.shown_secrets("", secrets), [])
+
+    def test_the_session_id_and_the_backup_name_are_the_daemons(self) -> None:
+        self.assertEqual(li.IMESSAGE_SESSION, "imessage:iMessage;-;+12025550143")
+        self.assertTrue(li.BACKUP_NAME.fullmatch("ouro-20261214T100458.640Z.db"))
+        for name in ("ouro-20261214T100458Z.db", "ouro-20261214T100458.640Z.db-wal",
+                     "ouro.db", "../ouro-20261214T100458.640Z.db"):
+            with self.subTest(name=name):
+                self.assertIsNone(li.BACKUP_NAME.fullmatch(name))
+
+    TURN_JOURNALS = (
+        "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT, attempts INTEGER);"
+        "CREATE TABLE inbound_journal (idempotency_key TEXT, payload TEXT);"
+        "CREATE TABLE side_effect_journal (idempotency_key TEXT, status TEXT);"
+        "INSERT INTO turn_attempts VALUES ('k-1', 'completed', 1), ('k-10', 'running', 2);"
+        "INSERT INTO inbound_journal VALUES ('k-1', '{}'), ('k-10', '{}'), ('k-10', '{}');"
+        "INSERT INTO side_effect_journal VALUES ('out:k-1:2', 'attempted'),"
+        " ('out:k-1:1', 'receipt'), ('out:k-10:1', 'unknown'), ('notice:k-1:1', 'receipt');")
+    TURN_ROWS = {"k-1": {"turn": ["completed", 1], "inbound": 1, "sends": ["receipt", "attempted"]},
+                 "k-10": {"turn": ["running", 2], "inbound": 2, "sends": ["unknown"]},
+                 "never": {"turn": None, "inbound": 0, "sends": []}}
+
+    def test_journal_rows_are_a_turns_row_its_messages_and_its_answers_sends(self) -> None:
+        con = sqlite3.connect(":memory:")
+        con.executescript(self.TURN_JOURNALS)
+        for key, rows in self.TURN_ROWS.items():
+            with self.subTest(key=key):
+                self.assertEqual(li.journal_rows(con, key), rows)
+        con.close()
+        world = self.world_with_db(self.TURN_JOURNALS)
+        self.assertEqual(world.journals(list(self.TURN_ROWS)), self.TURN_ROWS)
+
+    def test_a_snapshot_is_read_read_only_and_left_exactly_as_it_was(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # A name with a space and a `#`, which a SQLite URI must escape.
+            path = Path(tmp) / "copy #1.db"
+            con = sqlite3.connect(str(path))
+            con.executescript(self.TURN_JOURNALS)
+            con.close()
+            before = li.sha256_file(path)
+            snap = li.read_snapshot(path, list(self.TURN_ROWS))
+            self.assertEqual(snap, {"integrity": ["ok"],
+                                    "tables": ["inbound_journal", "side_effect_journal",
+                                               "turn_attempts"],
+                                    "journals": self.TURN_ROWS})
+            self.assertEqual(li.sha256_file(path), before)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["copy #1.db"])
+            self.assertIn("error", li.read_snapshot(Path(tmp) / "missing.db", ["k-1"]))
+            junk = Path(tmp) / "junk.db"
+            junk.write_bytes(b"not a database" * 100)
+            self.assertIn("error", li.read_snapshot(junk, ["k-1"]))
+            empty = Path(tmp) / "empty.db"
+            sqlite3.connect(str(empty)).close()
+            self.assertIn("no such table", li.read_snapshot(empty, ["k-1"])["error"])
 
 
 class McpServerTests(unittest.TestCase):
@@ -1246,6 +1338,229 @@ class WorldDoorTests(unittest.TestCase):
             (f"/bluebubbles-webhook?secret={world.webhook_secret}", {"type": "y"})])
 
 
+
+class _HealthCatcher:
+    """Answers `GET /health` like sense-a2a: 403 to a request that came through a proxy."""
+
+    def __init__(self) -> None:
+        self.seen: List[Tuple[str, str, Optional[str]]] = []
+
+    def handle(self, h: Any, method: str) -> None:
+        proxied = h.headers.get("X-Forwarded-For")
+        self.seen.append((method, h.path, proxied))
+        h.send_json(403 if proxied else 200, {"ok": not proxied})
+
+
+class _Security:
+    """Stands in for macOS's `security`: records each call and answers from `answers`, keyed by
+    the subcommand (exit 0 with no output otherwise)."""
+
+    def __init__(self, **answers: Tuple[int, str, str]) -> None:
+        self.answers = {name.replace("_", "-"): answer for name, answer in answers.items()}
+        self.calls: List[Tuple[str, ...]] = []
+
+    def __call__(self, *args: str) -> Tuple[int, str, str]:
+        self.calls.append(args)
+        return self.answers.get(args[0], (0, "", ""))
+
+
+class A2aWorldTests(unittest.TestCase):
+    """Scenario U's doors into a world: sense-a2a's key store, its start and its listener."""
+
+    def world(self, a2a: bool = True, sense_a2a: str = "exec /bin/sleep 30\n") -> li.World:
+        """A world whose daemon never starts; its `sense-a2a` is the shell `sense_a2a`."""
+        bin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(bin_dir.cleanup)
+        fake = Path(bin_dir.name) / "sense-a2a"
+        fake.write_text("#!/bin/sh\n" + sense_a2a)
+        fake.chmod(0o755)
+        world = li.World("t", li.Context(Path(bin_dir.name)), a2a=a2a).__enter__()
+        self.addCleanup(world.__exit__, None, None, None)
+        return world
+
+    def mint_token(self, world: li.World) -> Path:
+        tokens = world.state / "sense-tokens"
+        tokens.mkdir(parents=True, exist_ok=True)
+        token = tokens / f"{li.A2A_SENSE}.token"
+        token.write_text("a2a-token\n")
+        return token
+
+    def test_a_world_lists_every_secret_it_holds(self) -> None:
+        world = self.world()
+        self.assertEqual(json.loads(world.credential_file.read_text())["token"], li.PROVIDER_TOKEN)
+        found = world.secrets()
+        self.assertEqual(set(found), {"BlueBubbles password", "webhook secret", "provider token"})
+        self.assertTrue(found["BlueBubbles password"].startswith("bb-pass-"))
+        self.assertEqual(found["webhook secret"], world.webhook_secret)
+        self.mint_token(world)
+        (world.state / "sense-tokens" / "imessage.token").write_text("imessage-token\n")
+        (world.state / "sense-tokens" / "README").write_text("not a token")
+        (world.state / "daemon.json").write_text(json.dumps({"token": "control-token", "pid": 1}))
+        found = world.secrets()
+        self.assertEqual({name: found[name] for name in found if name.endswith(" token")},
+                         {"provider token": li.PROVIDER_TOKEN, "control token": "control-token",
+                          "a2a sense token": "a2a-token", "imessage sense token": "imessage-token"})
+
+    def test_off_macos_the_key_store_is_a_key_folder_with_no_secret_tool(self) -> None:
+        world = self.world()
+        with mock.patch.object(li.sys, "platform", "linux"):
+            flags, env = world.a2a_key_store()
+        self.assertEqual(flags, ["--plaintext-key-dir", str(world.a2a_key_dir)])
+        self.assertEqual(env["HOME"], str(world.home))
+        self.assertEqual(env["PATH"], str(world.root / "no-keychain-tools"))
+        self.assertEqual(list(Path(env["PATH"]).iterdir()), [])
+        self.assertIsNone(shutil.which("secret-tool", path=env["PATH"]))
+        self.assertNotEqual(world.env["PATH"], env["PATH"])
+        self.assertIsNone(world.keychain)
+
+    def test_on_macos_the_key_store_is_the_worlds_own_keychain(self) -> None:
+        world = self.world()
+        with mock.patch.object(li.sys, "platform", "darwin"), \
+                mock.patch.object(world, "make_keychain") as made:
+            flags, env = world.a2a_key_store()
+        made.assert_called_once_with()
+        self.assertEqual(flags, ["--keychain-service", li.A2A_KEYCHAIN_SERVICE])
+        self.assertIs(env, world.env)
+
+    def test_security_runs_in_the_worlds_environment(self) -> None:
+        world = self.world()
+        fake = world.root / "security"
+        fake.write_text('#!/bin/sh\necho "  $HOME $*  "\necho " no such keychain " >&2\nexit 7\n')
+        fake.chmod(0o755)
+        with mock.patch.object(li, "SECURITY", str(fake)):
+            self.assertEqual(world.security("default-keychain"),
+                             (7, f"{world.home} default-keychain", "no such keychain"))
+
+    def test_the_keychain_is_made_in_the_worlds_home_and_deleted_after(self) -> None:
+        world = self.world()
+        path = world.home / "Library" / "Keychains" / "login.keychain-db"
+        security = _Security(default_keychain=(0, f'"{path}"', ""))
+        with mock.patch.object(world, "security", security):
+            world.make_keychain()
+            world.make_keychain()
+            self.assertEqual(world.keychain, path)
+            self.assertTrue(path.parent.is_dir())
+            [create, settings, default] = security.calls
+            self.assertEqual((create[0], create[1], create[3]), ("create-keychain", "-p", str(path)))
+            self.assertRegex(create[2], r"^[0-9a-f]{32}$")
+            self.assertEqual(settings, ("set-keychain-settings", str(path)))
+            self.assertEqual(default, ("default-keychain",))
+            world.delete_keychain()
+            world.delete_keychain()
+        self.assertEqual(security.calls[3:], [("delete-keychain", str(path))])
+        self.assertIsNone(world.keychain)
+
+    def test_the_keychain_is_used_only_when_it_is_the_worlds_default(self) -> None:
+        cases = {
+            "another": (dict(default_keychain=(0, '"/Users/someone/Library/Keychains/'
+                                                  'login.keychain-db"', "")),
+                        "it names '/Users/someone/Library/Keychains/login.keychain-db'"),
+            "none": (dict(default_keychain=(50, "", "A default keychain could not be found.")),
+                     "it names 'A default keychain could not be found.'"),
+            "settings": (dict(set_keychain_settings=(1, "", "not allowed")),
+                         "could not keep the world's keychain unlocked (security exit 1): "
+                         "not allowed"),
+        }
+        for name, (answers, says) in cases.items():
+            with self.subTest(name=name):
+                world = self.world()
+                path = world.home / "Library" / "Keychains" / "login.keychain-db"
+                security = _Security(**answers)
+                with mock.patch.object(world, "security", security):
+                    with self.assertRaises(li.HarnessError) as caught:
+                        world.make_keychain()
+                    self.assertIn(says, str(caught.exception))
+                    # What it made is the world's, so it is deleted all the same.
+                    self.assertEqual(world.keychain, path)
+                    world.delete_keychain()
+                self.assertEqual(security.calls[-1], ("delete-keychain", str(path)))
+        world = self.world()
+        security = _Security(create_keychain=(48, "", "A keychain with the same name already "
+                                                       "exists."))
+        with mock.patch.object(world, "security", security):
+            with self.assertRaises(li.HarnessError) as caught:
+                world.make_keychain()
+        self.assertEqual(str(caught.exception), "could not make the world's keychain (security "
+                                                "exit 48): A keychain with the same name "
+                                                "already exists.")
+        self.assertIsNone(world.keychain)
+        self.assertEqual(len(security.calls), 1)
+
+    def test_the_seed_is_read_from_the_worlds_store(self) -> None:
+        world = self.world()
+        self.assertIsNone(world.a2a_seed())
+        world.a2a_key_dir.mkdir()
+        key = world.a2a_key_dir / f"{li.AGENT_NAME}.json"
+        key.write_text(json.dumps({"version": 1, "did": "did:key:z6Mk", "seed": "c2VlZA"}))
+        self.assertEqual(world.a2a_seed(), "c2VlZA")
+        for text in ("not json", "[1]", '{"seed": ""}', '{"seed": 3}', "{}"):
+            with self.subTest(text=text):
+                key.write_text(text)
+                self.assertIsNone(world.a2a_seed())
+        world.keychain = world.home / "Library" / "Keychains" / "login.keychain-db"
+        security = _Security(find_generic_password=(0, "c2VlZA", ""))
+        with mock.patch.object(world, "security", security):
+            self.assertEqual(world.a2a_seed(), "c2VlZA")
+            security.answers["find-generic-password"] = (44, "", "could not be found")
+            self.assertIsNone(world.a2a_seed())
+            world.delete_keychain()
+        self.assertEqual(security.calls[0], ("find-generic-password", "-s",
+                                             li.A2A_KEYCHAIN_SERVICE, "-a", li.AGENT_NAME, "-w"))
+
+    def test_sense_a2a_needs_its_port_and_its_token(self) -> None:
+        with self.assertRaisesRegex(li.HarnessError, "agent.json has no a2a sense"):
+            self.world(a2a=False).start_a2a_sense()
+        self.assertIsNone(self.world(a2a=False).a2a_port)
+        with self.assertRaisesRegex(li.HarnessError, "did not mint the a2a sense token"):
+            self.world().start_a2a_sense()
+
+    def test_sense_a2a_starts_on_the_worlds_socket_port_and_key_store(self) -> None:
+        world = self.world(sense_a2a='{ printf "%s\\n" "$@"; printf "PATH=%s\\nHOME=%s\\nEND\\n" '
+                                     '"$PATH" "$HOME"; } > "$0.seen"\nexec /bin/sleep 30\n')
+        token = self.mint_token(world)
+        with mock.patch.object(li.sys, "platform", "linux"), \
+                mock.patch.object(world, "sense_connected", return_value=True):
+            world.start_a2a_sense(timeout=5)
+        seen = world.ctx.bin_dir / "sense-a2a.seen"
+        self.assertTrue(li.wait_until(lambda: seen.is_file()
+                                      and seen.read_text().endswith("END\n"), 10))
+        self.assertEqual(seen.read_text().splitlines(), [
+            "--sense-socket", str(world.state / "sense.sock"), "--token-file", str(token),
+            "--agent-name", li.AGENT_NAME, "--listen", f"127.0.0.1:{world.a2a_port}",
+            "--public-url", f"http://127.0.0.1:{world.a2a_port}",
+            "--seen-dir", str(world.state / "senses" / li.A2A_SENSE / "seen"),
+            "--plaintext-key-dir", str(world.a2a_key_dir),
+            f"PATH={world.root / 'no-keychain-tools'}", f"HOME={world.home}", "END"])
+        proc = world.a2a
+        self.assertIsNone(proc.poll())
+        world.stop_a2a_sense()
+        self.assertIsNone(world.a2a)
+        self.assertIsNotNone(proc.poll())
+        world.stop_a2a_sense()
+
+    def test_a_sense_a2a_that_exits_is_named_with_its_output(self) -> None:
+        world = self.world(sense_a2a='echo "sense-a2a: no key store" >&2\nexit 2\n')
+        self.mint_token(world)
+        with mock.patch.object(li.sys, "platform", "linux"), \
+                mock.patch.object(world, "sense_connected", return_value=False):
+            with self.assertRaises(li.HarnessError) as caught:
+                world.start_a2a_sense(timeout=5)
+        self.assertEqual(str(caught.exception), "sense-a2a exited:\nsense-a2a: no key store")
+
+    def test_a2a_get_reads_the_listener_over_loopback(self) -> None:
+        world = self.world()
+        catcher = _HealthCatcher()
+        server = li.LoopbackServer(catcher)
+        server.start()
+        self.addCleanup(server.stop)
+        world.a2a_port = server.port
+        self.assertEqual(world.a2a_get("/health"), (200, {"ok": True}))
+        self.assertEqual(world.a2a_get("/health", {"X-Forwarded-For": li.PROXIED_FROM}),
+                         (403, {"ok": False}))
+        self.assertEqual(catcher.seen, [("GET", "/health", None),
+                                        ("GET", "/health", li.PROXIED_FROM)])
+
+
 class ScorecardTests(unittest.TestCase):
     def result(self, sid: str, *checks: bool, error: Optional[str] = None) -> li.ScenarioResult:
         r = li.ScenarioResult(sid, f"scenario {sid}", error=error)
@@ -1314,8 +1629,8 @@ class ScorecardTests(unittest.TestCase):
         text = li.markdown_summary(card)
         self.assertTrue(text.startswith(
             "### Lived-in release gate: FAILED (1/3 scenarios, strict mode)\n"))
-        self.assertIn("`ouro-v2` abc123abc123, `sense-imessage` def456def456, `sense-ahp` ?"
-                      " (ouro-v2 v2-test)", text)
+        self.assertIn("`ouro-v2` abc123abc123, `sense-imessage` def456def456, `sense-ahp` ?,"
+                      " `sense-a2a` ? (ouro-v2 v2-test)", text)
         self.assertIn("\nFirst starts, before any scenario: `ouro-v2` 31.2s; failed: sense-ahp never"
                       " connected:\n", text)
         self.assertIn("| A | scenario A | pass |", text)
@@ -1387,14 +1702,22 @@ class ScorecardTests(unittest.TestCase):
         def recorder(name: str) -> Any:
             return lambda world, timeout: started.append((name, timeout, world.label))
 
+        def a2a(world: li.World, timeout: float) -> None:
+            agent = json.loads((world.bundle / "agent.json").read_text())
+            listen = agent["senses"][li.A2A_SENSE]["listen"]
+            self.assertEqual(listen, f"127.0.0.1:{world.a2a_port}")
+            started.append(("sense-a2a", timeout, world.label))
+
+        names = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a")
         with mock.patch.object(li.World, "start_daemon", recorder("ouro-v2")), \
                 mock.patch.object(li.World, "start_sense", recorder("sense-imessage")), \
                 mock.patch.object(li.World, "start_second_sense", recorder("sense-ahp")), \
+                mock.patch.object(li.World, "start_a2a_sense", a2a), \
                 mock.patch.object(li, "log") as logged:
             seconds = li.warm_up(li.Context(Path(".")))
-        self.assertEqual(started, [(name, li.FIRST_START_SECONDS, "warm-up")
-                                   for name in ("ouro-v2", "sense-imessage", "sense-ahp")])
-        self.assertEqual(list(seconds), ["ouro-v2", "sense-imessage", "sense-ahp"])
+        self.assertEqual(started, [(name, li.FIRST_START_SECONDS, "warm-up") for name in names])
+        self.assertEqual(list(seconds), list(names))
+        self.assertEqual(tuple(names), li.BINARIES)
         self.assertTrue(all(isinstance(v, float) and v >= 0 for v in seconds.values()))
         self.assertTrue(logged.call_args[0][0].startswith("first starts: ouro-v2 "))
         self.assertGreater(li.FIRST_START_SECONDS, li.START_SECONDS)
