@@ -3,8 +3,8 @@
 use crate::error::{McpError, Result};
 use crate::util::lock;
 use serde_json::Value;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 pub trait Transport: Send + Sync {
     /// Delivers one JSON-RPC message. Responses and server-initiated messages arrive on the
@@ -17,7 +17,44 @@ pub trait Transport: Send + Sync {
     fn reset_session(&self) {}
     /// Called after the handshake; HTTP opens its server-initiated message stream here.
     fn start_listener(&self) {}
+    /// Why the server can no longer be reached, or `None` while it may still be. A stdio
+    /// server says its process exited, and how; asking reaps the process.
+    fn gone(&self) -> Option<String> {
+        None
+    }
     fn close(&self);
+}
+
+/// A transport its maker shares with the [`Client`](super::Client), so the maker can still
+/// read it afterwards: a stdio server's process id, exit status and stderr.
+impl<T: Transport + ?Sized> Transport for Arc<T> {
+    fn send(&self, message: &Value) -> Result<()> {
+        (**self).send(message)
+    }
+
+    fn take_inbound(&self) -> Option<Receiver<Value>> {
+        (**self).take_inbound()
+    }
+
+    fn set_protocol_version(&self, version: &str) {
+        (**self).set_protocol_version(version);
+    }
+
+    fn reset_session(&self) {
+        (**self).reset_session();
+    }
+
+    fn start_listener(&self) {
+        (**self).start_listener();
+    }
+
+    fn gone(&self) -> Option<String> {
+        (**self).gone()
+    }
+
+    fn close(&self) {
+        (**self).close();
+    }
 }
 
 /// In-memory duplex transport, paired with a [`ChannelPeer`] that plays the server.
@@ -82,5 +119,22 @@ mod tests {
         t.close();
         assert_eq!(t.send(&json!(1)), Err(McpError::Closed));
         assert!(peer.from_client.recv().is_err());
+    }
+
+    #[test]
+    fn a_shared_transport_is_still_the_same_transport() {
+        let (t, peer) = ChannelTransport::pair();
+        let shared = Arc::new(t);
+        let handle: Box<dyn Transport> = Box::new(Arc::clone(&shared));
+        handle.set_protocol_version("2025-11-25");
+        handle.reset_session();
+        handle.start_listener();
+        assert_eq!(handle.gone(), None);
+        handle.send(&json!({"a": 1})).unwrap();
+        assert_eq!(peer.from_client.recv().unwrap(), json!({"a": 1}));
+        assert!(handle.take_inbound().is_some());
+        assert!(shared.take_inbound().is_none());
+        handle.close();
+        assert_eq!(shared.send(&json!(1)), Err(McpError::Closed));
     }
 }

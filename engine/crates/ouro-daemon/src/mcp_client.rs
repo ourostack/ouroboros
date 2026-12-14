@@ -6,6 +6,15 @@
 //!   entry declares `url`).
 //! - Lazy, parallel, resilient startup: spawn errors, missing required vault references, and
 //!   handshake timeouts record non-blocking diagnostics (`mcp_diagnostics`) and never crash boot.
+//! - Restarts a server that stopped: a call to one of its tools that finds its stdio process
+//!   exited, its connection closed or its HTTP endpoint unreachable reaps what is left, starts
+//!   the server again and handshakes, under a [`RestartPolicy`] (by default at most 3 restarts a
+//!   minute, 2 seconds apart) so a broken server never becomes a loop of spawns. A call the
+//!   server died during runs again only when its tool is read-only or idempotent; otherwise the
+//!   error says what happened and that the server is back.
+//! - `status_snapshot()` and `diagnostics()` check each stdio process as they read, so status
+//!   never calls an exited server connected, and report `restarts`, `last_error`, the process id
+//!   and the end of a stopped server's stderr.
 //! - Resolves `vault:<item>/<field>` (required) and `vault?:<item>/<field>` (optional, omitted if
 //!   missing) env/header values via [`CredentialManager`], registering every resolved secret with
 //!   [`SecretRedactor`].
@@ -17,19 +26,25 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use ouro_mcp::{
-    Client, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions, StdioTransport,
-    Tool, Transport,
+    Client, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions, McpError,
+    StdioTransport, Tool, ToolResult, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
+/// How long to wait for a stopped server's stderr to end before reading it. The wait ends as
+/// soon as it does, which is at once for a process that has exited, unless a process it
+/// started still holds the stream open.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
+/// How much of a stopped server's stderr is kept: its last lines, up to this many bytes.
+const MAX_STDERR_EXCERPT: usize = 1024;
 
 fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -135,20 +150,252 @@ pub fn classify_tool_effect(tool: &Tool, require_approval: bool) -> (Effect, boo
     }
 }
 
+/// When Ouro restarts an MCP server that stopped: at most `max_restarts` times in any `window`,
+/// each at least `backoff` after the one before. A server that keeps failing stays down until
+/// its oldest restart leaves the window, so a broken server can't become a loop of process
+/// spawns. `max_restarts: 0` turns automatic restarts off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    pub backoff: Duration,
+    pub max_restarts: u32,
+    pub window: Duration,
+}
+
+impl Default for RestartPolicy {
+    /// Up to 3 restarts a minute, at least 2 seconds apart.
+    fn default() -> Self {
+        Self {
+            backoff: Duration::from_secs(2),
+            max_restarts: 3,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Whether a server may be restarted now, under its [`RestartPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Go,
+    /// Allowed once this much more time has passed since the last restart.
+    Wait(Duration),
+    /// The window's restarts are used up; one is allowed again after this long.
+    Capped(Duration),
+    /// The policy allows no restarts.
+    Off,
+}
+
+/// `recent` holds the times of past restarts, oldest first.
+fn restart_gate(recent: &VecDeque<Instant>, now: Instant, policy: &RestartPolicy) -> Gate {
+    if policy.max_restarts == 0 {
+        return Gate::Off;
+    }
+    let in_window: Vec<Instant> = recent
+        .iter()
+        .copied()
+        .filter(|t| now.saturating_duration_since(*t) < policy.window)
+        .collect();
+    let max = policy.max_restarts as usize;
+    if in_window.len() >= max {
+        // Allowed again once enough of them leave the window to bring the count under `max`.
+        let pivot = in_window.get(in_window.len() - max).copied().unwrap_or(now);
+        return Gate::Capped(
+            policy
+                .window
+                .saturating_sub(now.saturating_duration_since(pivot)),
+        );
+    }
+    match in_window.last() {
+        Some(last) if now.saturating_duration_since(*last) < policy.backoff => {
+            Gate::Wait(policy.backoff - now.saturating_duration_since(*last))
+        }
+        _ => Gate::Go,
+    }
+}
+
+/// A duration for people: whole seconds rounded up, or milliseconds under a second.
+fn human_duration(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{}ms", d.as_millis().max(1))
+    } else {
+        format!("{}s", d.as_secs() + u64::from(d.subsec_nanos() > 0))
+    }
+}
+
+/// The end of a server's stderr: its last lines, at most [`MAX_STDERR_EXCERPT`] bytes, or
+/// `None` when it wrote nothing.
+fn stderr_excerpt(tail: &str) -> Option<String> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return None;
+    }
+    if tail.len() <= MAX_STDERR_EXCERPT {
+        return Some(tail.to_string());
+    }
+    let mut cut = tail.len() - MAX_STDERR_EXCERPT;
+    while !tail.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let rest = &tail[cut..];
+    // Start at a whole line when the excerpt holds more than one.
+    let rest = rest.split_once('\n').map_or(rest, |(_, whole)| whole);
+    Some(rest.trim().to_string())
+}
+
 enum ServerState {
+    /// Not started: servers start on first use.
     Pending,
     Connected {
         client: Arc<Client>,
-        tools: Vec<Tool>,
+        /// A stdio server's transport, kept to read its process id, exit status and stderr.
+        stdio: Option<Arc<StdioTransport>>,
     },
-    Failed {
-        error: String,
-    },
+    /// Not running: it stopped, or it could not be started. `last_error` says why.
+    Down,
+}
+
+/// What `status_snapshot` calls a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Not started yet.
+    Configured,
+    Connected,
+    /// Stopped; the next call to one of its tools restarts it.
+    Down,
+    /// Won't be restarted by a call now: it never started (so it has no tools to call), its
+    /// restarts are used up for the window, or automatic restarts are off.
+    Failed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Configured => "configured",
+            Status::Connected => "connected",
+            Status::Down => "down",
+            Status::Failed => "failed",
+        }
+    }
+}
+
+/// A server as it is right now.
+struct ServerView {
+    status: Status,
+    /// Why it isn't connected.
+    error: Option<String>,
+    /// The latest failure, current or past.
+    last_error: Option<String>,
+    /// The end of its stderr, when it isn't connected.
+    stderr: Option<String>,
+    pid: Option<u32>,
+    /// Whether a call could restart it now; only for a server that has run.
+    gate: Option<Gate>,
 }
 
 struct ServerSlot {
     entry: McpServerEntry,
     state: ServerState,
+    /// Tools from the server's last good connection. They stay listed while it is down: calling
+    /// one is what restarts it, and the model's tool list doesn't change under it.
+    tools: Vec<Tool>,
+    /// Restarts since the daemon started, failed ones included.
+    restarts: u32,
+    /// When the restarts inside the policy window happened, oldest first.
+    recent_restarts: VecDeque<Instant>,
+    /// The last failure: an exit, a dropped connection or a failed start. While the server is
+    /// down, this is why.
+    last_error: Option<String>,
+    /// The end of what the server wrote to stderr before that failure.
+    last_stderr: Option<String>,
+}
+
+impl ServerSlot {
+    fn new(entry: McpServerEntry) -> Self {
+        Self {
+            entry,
+            state: ServerState::Pending,
+            tools: Vec::new(),
+            restarts: 0,
+            recent_restarts: VecDeque::new(),
+            last_error: None,
+            last_stderr: None,
+        }
+    }
+
+    fn transport_kind(&self) -> &'static str {
+        match &self.entry.transport {
+            McpEntryTransport::Stdio { .. } => "stdio",
+            McpEntryTransport::Http { .. } => "http",
+        }
+    }
+
+    /// Records a failure and leaves the server down.
+    fn fail(&mut self, error: String, stderr: Option<String>) {
+        self.state = ServerState::Down;
+        self.last_error = Some(error);
+        self.last_stderr = stderr;
+    }
+
+    /// Spends one restart.
+    fn spend_restart(&mut self, now: Instant, window: Duration) {
+        self.recent_restarts
+            .retain(|t| now.saturating_duration_since(*t) < window);
+        self.recent_restarts.push_back(now);
+        self.restarts = self.restarts.saturating_add(1);
+    }
+
+    /// Reads the server's state without changing it. Checking a stdio process reaps it if it
+    /// has exited, so an exited server reads as down and never lingers as a zombie.
+    fn view(&self, now: Instant, policy: &RestartPolicy) -> ServerView {
+        let down = |error: String, stderr: Option<String>| {
+            // Only a server that has run has tools, and calling one is what restarts it.
+            let gate =
+                (!self.tools.is_empty()).then(|| restart_gate(&self.recent_restarts, now, policy));
+            let status = match gate {
+                Some(Gate::Go | Gate::Wait(_)) => Status::Down,
+                _ => Status::Failed,
+            };
+            ServerView {
+                status,
+                error: Some(error.clone()),
+                last_error: Some(error),
+                stderr,
+                pid: None,
+                gate,
+            }
+        };
+        match &self.state {
+            ServerState::Pending => ServerView {
+                status: Status::Configured,
+                error: None,
+                last_error: self.last_error.clone(),
+                stderr: None,
+                pid: None,
+                gate: None,
+            },
+            ServerState::Connected { client, stdio } => match client.gone() {
+                None => ServerView {
+                    status: Status::Connected,
+                    error: None,
+                    last_error: self.last_error.clone(),
+                    stderr: None,
+                    pid: stdio.as_ref().map(|s| s.pid()),
+                    gate: None,
+                },
+                Some(reason) => down(
+                    reason,
+                    stdio
+                        .as_ref()
+                        .and_then(|s| stderr_excerpt(&s.stderr_tail())),
+                ),
+            },
+            ServerState::Down => down(
+                self.last_error
+                    .clone()
+                    .unwrap_or_else(|| "it stopped".into()),
+                self.last_stderr.clone(),
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -156,14 +403,39 @@ struct ToolRoute {
     server_idx: usize,
     original_tool: String,
     input_schema: Value,
+    /// Read-only or idempotent: safe to run again when the server died during the call.
+    repeatable: bool,
 }
 
 struct InnerState {
     attempted: bool,
+    /// `close` ran: nothing starts again.
+    closed: bool,
     slots: Vec<ServerSlot>,
     routes: HashMap<String, ToolRoute>,
     config_diagnostics: Vec<String>,
     runtime_diagnostics: Vec<String>,
+}
+
+impl InnerState {
+    /// Routes every listed tool to its server, including the tools of a server that is down.
+    fn rebuild_routes(&mut self) {
+        let mut routes = HashMap::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            for tool in &slot.tools {
+                routes.insert(
+                    exposed_name(&slot.entry.name, &tool.name),
+                    ToolRoute {
+                        server_idx: idx,
+                        original_tool: tool.name.clone(),
+                        input_schema: normalize_input_schema(&tool.input_schema),
+                        repeatable: tool.read_only_hint() || tool.idempotent_hint(),
+                    },
+                );
+            }
+        }
+        self.routes = routes;
+    }
 }
 
 /// Manages configured `agent.json` `mcpServers` and exposes discovered tools as
@@ -173,7 +445,11 @@ pub struct McpClientTools {
     credentials: Arc<CredentialManager>,
     redactor: Arc<SecretRedactor>,
     timeout: Duration,
+    restart_policy: RestartPolicy,
     connect_lock: Mutex<()>,
+    /// One per server, held while checking and restarting it, so calls that find it down at
+    /// the same moment restart it once.
+    restart_locks: Vec<Mutex<()>>,
     inner: Mutex<InnerState>,
 }
 
@@ -468,9 +744,44 @@ fn tool_description(server: &str, tool: &Tool) -> String {
     )
 }
 
+/// A server that started and listed its tools.
+struct Connection {
+    client: Arc<Client>,
+    stdio: Option<Arc<StdioTransport>>,
+    tools: Vec<Tool>,
+}
+
+/// Why a server didn't start (redacted), with the end of its stderr when it wrote any.
+struct StartFailure {
+    error: String,
+    stderr: Option<String>,
+    /// Its process exited during startup, so starting it again may work.
+    crashed: bool,
+}
+
+impl StartFailure {
+    fn plain(error: String) -> Self {
+        Self {
+            error,
+            stderr: None,
+            crashed: false,
+        }
+    }
+}
+
 struct ConnectOutcome {
-    result: Result<(Arc<Client>, Vec<Tool>), String>,
+    result: Result<Connection, StartFailure>,
     notes: Vec<String>,
+}
+
+/// A server's first start, with the restarts it took when its process exited during startup.
+struct BootOutcome {
+    result: Result<Connection, StartFailure>,
+    notes: Vec<String>,
+    restarts: u32,
+    recent_restarts: VecDeque<Instant>,
+    /// The last failed start, when a restart after it worked.
+    recovered_from: Option<StartFailure>,
 }
 
 fn connect_entry(
@@ -481,63 +792,55 @@ fn connect_entry(
     timeout: Duration,
 ) -> ConnectOutcome {
     let mut notes = Vec::new();
-    let transport: Box<dyn Transport> = match &entry.transport {
+    let result = open_connection(
+        bundle_root,
+        entry,
+        credentials,
+        redactor,
+        timeout,
+        &mut notes,
+    );
+    ConnectOutcome { result, notes }
+}
+
+fn open_connection(
+    bundle_root: &Path,
+    entry: &McpServerEntry,
+    credentials: &CredentialManager,
+    redactor: &SecretRedactor,
+    timeout: Duration,
+    notes: &mut Vec<String>,
+) -> Result<Connection, StartFailure> {
+    let (transport, stdio): (Box<dyn Transport>, Option<Arc<StdioTransport>>) = match &entry
+        .transport
+    {
         McpEntryTransport::Stdio {
             command,
             args,
             env,
             cwd,
         } => {
-            let resolved_env =
-                match resolve_kv_pairs(&entry.name, env, credentials, redactor, &mut notes) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        return ConnectOutcome {
-                            result: Err(err),
-                            notes,
-                        };
-                    }
-                };
-            let resolved_cwd =
-                match resolve_stdio_cwd(bundle_root, cwd.as_deref(), user_home_dir().as_deref()) {
-                    Ok(dir) => dir,
-                    Err(err) => {
-                        return ConnectOutcome {
-                            result: Err(err),
-                            notes,
-                        };
-                    }
-                };
-            match StdioTransport::spawn(command, args, &resolved_env, Some(resolved_cwd.as_path()))
-            {
-                Ok(t) => Box::new(t),
-                Err(e) => {
-                    return ConnectOutcome {
-                        result: Err(redactor.redact(&e.to_string())),
-                        notes,
-                    };
-                }
-            }
+            let env = resolve_kv_pairs(&entry.name, env, credentials, redactor, notes)
+                .map_err(StartFailure::plain)?;
+            let cwd = resolve_stdio_cwd(bundle_root, cwd.as_deref(), user_home_dir().as_deref())
+                .map_err(StartFailure::plain)?;
+            let stdio = StdioTransport::spawn(command, args, &env, Some(cwd.as_path()))
+                .map_err(|e| StartFailure::plain(redactor.redact(&e.to_string())))?;
+            let stdio = Arc::new(stdio);
+            (Box::new(Arc::clone(&stdio)), Some(stdio))
         }
         McpEntryTransport::Http { url, headers } => {
-            let resolved_headers =
-                match resolve_kv_pairs(&entry.name, headers, credentials, redactor, &mut notes) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        return ConnectOutcome {
-                            result: Err(err),
-                            notes,
-                        };
-                    }
-                };
-            Box::new(HttpTransport::new(
+            let headers = resolve_kv_pairs(&entry.name, headers, credentials, redactor, notes)
+                .map_err(StartFailure::plain)?;
+            let http = HttpTransport::new(
                 url,
                 HttpTransportOptions {
-                    headers: resolved_headers,
+                    headers,
                     read_timeout: timeout,
                     ..HttpTransportOptions::default()
                 },
-            ))
+            );
+            (Box::new(http), None)
         }
     };
 
@@ -547,28 +850,155 @@ fn connect_entry(
         request_timeout: timeout,
         roots: Vec::new(),
     };
-    let client = match Client::connect(transport, Arc::new(DefaultHandler), options) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            return ConnectOutcome {
-                result: Err(redactor.redact(&e.to_string())),
-                notes,
-            };
-        }
-    };
-    match client.tools() {
-        Ok(tools) => ConnectOutcome {
-            result: Ok((client, tools)),
-            notes,
-        },
-        Err(e) => {
-            client.close();
-            ConnectOutcome {
-                result: Err(redactor.redact(&e.to_string())),
-                notes,
+    let started = Client::connect(transport, Arc::new(DefaultHandler), options)
+        .map(Arc::new)
+        .and_then(|client| match client.tools() {
+            Ok(tools) => Ok((client, tools)),
+            Err(e) => {
+                client.close();
+                Err(e)
             }
+        });
+    match started {
+        Ok((client, tools)) => Ok(Connection {
+            client,
+            stdio,
+            tools,
+        }),
+        Err(e) => Err(start_failure(&e, stdio.as_deref(), redactor)),
+    }
+}
+
+/// Why a server failed to start. A stdio server whose connection closed during startup has
+/// usually exited, so this says how, with the end of its stderr.
+fn start_failure(
+    error: &McpError,
+    stdio: Option<&StdioTransport>,
+    redactor: &SecretRedactor,
+) -> StartFailure {
+    let Some(stdio) = stdio else {
+        return StartFailure::plain(redactor.redact(&error.to_string()));
+    };
+    // The failed handshake has usually closed it already; closing again is harmless and makes
+    // sure the process is stopped and reaped.
+    stdio.close();
+    let exited = match error {
+        McpError::Closed => stdio.exit_status(),
+        _ => None,
+    };
+    let text = match exited {
+        Some(status) => format!("the server process exited during startup ({status})"),
+        None => error.to_string(),
+    };
+    StartFailure {
+        error: redactor.redact(&text),
+        stderr: stderr_excerpt(&stdio.final_stderr_tail(STDERR_GRACE)).map(|s| redactor.redact(&s)),
+        crashed: exited.is_some(),
+    }
+}
+
+/// Closes a dead connection, which stops what is left of its process and reaps it. Returns why
+/// it stopped, preferring how the process exited, and the end of its stderr (both redacted).
+fn retire(
+    client: &Client,
+    stdio: Option<&StdioTransport>,
+    reason: String,
+    redactor: &SecretRedactor,
+) -> (String, Option<String>) {
+    client.close();
+    let Some(stdio) = stdio else {
+        return (redactor.redact(&reason), None);
+    };
+    let reason = stdio.exit_status().map_or(reason, |status| {
+        format!("the server process exited ({status})")
+    });
+    let stderr =
+        stderr_excerpt(&stdio.final_stderr_tail(STDERR_GRACE)).map(|s| redactor.redact(&s));
+    (redactor.redact(&reason), stderr)
+}
+
+/// Why a failed call means the server is gone, or `None` when the failure came from a server
+/// that is still there (an error it sent, a timeout, a refusal).
+fn lost_connection(client: &Client, error: &McpError) -> Option<String> {
+    matches!(
+        error,
+        McpError::Closed | McpError::Io(_) | McpError::Transport(_)
+    )
+    .then(|| client.gone().unwrap_or_else(|| error.to_string()))
+}
+
+/// The last line a server wrote to stderr, shortened for a one-line diagnostic.
+fn last_stderr_line(stderr: &str) -> Option<String> {
+    const MAX: usize = 300;
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    if line.len() <= MAX {
+        return Some(line.to_string());
+    }
+    let mut cut = MAX;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Some(format!("{}…", &line[..cut]))
+}
+
+fn times(n: u32) -> String {
+    if n == 1 {
+        "once".into()
+    } else {
+        format!("{n} times")
+    }
+}
+
+/// How Ouro brings a server back: it restarts a stdio server's process and reconnects to an
+/// HTTP server.
+#[derive(Clone, Copy)]
+struct Revival {
+    /// "restart" or "reconnect to".
+    act: &'static str,
+    /// "restarted" or "reconnected to".
+    done: &'static str,
+    /// What the server lost when it came back.
+    lost: &'static str,
+}
+
+impl Revival {
+    fn of(entry: &McpServerEntry) -> Self {
+        match entry.transport {
+            McpEntryTransport::Stdio { .. } => Self {
+                act: "restart",
+                done: "restarted",
+                lost: "Anything it held in memory, such as open pages or sessions, is gone.",
+            },
+            McpEntryTransport::Http { .. } => Self {
+                act: "reconnect to",
+                done: "reconnected to",
+                lost: "This is a new MCP session, so anything tied to the old one is gone.",
+            },
         }
     }
+}
+
+/// A connection a call just saw fail, with why.
+struct Lost<'a> {
+    client: &'a Arc<Client>,
+    reason: String,
+}
+
+/// A connection to call on. `restarted_because` is set when getting it took a restart, and
+/// says why the server had been down.
+struct Live {
+    client: Arc<Client>,
+    restarted_because: Option<String>,
+}
+
+/// No connection: why the server is down, and what Ouro did about it.
+struct NotLive {
+    down: String,
+    outcome: String,
 }
 
 impl McpClientTools {
@@ -596,21 +1026,19 @@ impl McpClientTools {
         credentials: Arc<CredentialManager>,
         redactor: Arc<SecretRedactor>,
     ) -> Self {
-        let slots = entries
-            .into_iter()
-            .map(|entry| ServerSlot {
-                entry,
-                state: ServerState::Pending,
-            })
-            .collect();
+        let restart_locks = entries.iter().map(|_| Mutex::new(())).collect();
+        let slots = entries.into_iter().map(ServerSlot::new).collect();
         Self {
             bundle_root: bundle_root.into(),
             credentials,
             redactor,
             timeout: DEFAULT_CONNECT_TIMEOUT,
+            restart_policy: RestartPolicy::default(),
             connect_lock: Mutex::new(()),
+            restart_locks,
             inner: Mutex::new(InnerState {
                 attempted: false,
+                closed: false,
                 slots,
                 routes: HashMap::new(),
                 config_diagnostics,
@@ -624,20 +1052,27 @@ impl McpClientTools {
         self
     }
 
+    /// Replaces the default [`RestartPolicy`] (3 restarts a minute, 2 seconds apart).
+    pub fn with_restart_policy(mut self, policy: RestartPolicy) -> Self {
+        self.restart_policy = policy;
+        self
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn configured_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .slots
-            .len()
+        self.lock_inner().slots.len()
     }
 
     /// Connects all configured MCP servers in parallel on first call. Failures are captured in
-    /// `diagnostics()` and never crash the caller.
+    /// `diagnostics()` and never crash the caller. A stdio server whose process exits during
+    /// startup is started again under the restart policy, then left down at its cap.
     pub fn ensure_connected(&self) {
         {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.attempted || guard.slots.is_empty() {
+            let guard = self.lock_inner();
+            if guard.attempted || guard.closed || guard.slots.is_empty() {
                 return;
             }
         }
@@ -646,172 +1081,482 @@ impl McpClientTools {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let entries: Vec<McpServerEntry> = {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.attempted || guard.slots.is_empty() {
+            let guard = self.lock_inner();
+            if guard.attempted || guard.closed || guard.slots.is_empty() {
                 return;
             }
             guard.slots.iter().map(|s| s.entry.clone()).collect()
         };
 
-        let bundle_root = &self.bundle_root;
-        let credentials = self.credentials.as_ref();
-        let redactor = self.redactor.as_ref();
-        let timeout = self.timeout;
-
-        let outcomes: Vec<ConnectOutcome> = std::thread::scope(|scope| {
+        let outcomes: Vec<BootOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = entries
                 .iter()
-                .map(|entry| {
-                    scope.spawn(move || {
-                        connect_entry(bundle_root, entry, credentials, redactor, timeout)
-                    })
-                })
+                .map(|entry| scope.spawn(move || self.start_at_boot(entry)))
                 .collect();
             handles
                 .into_iter()
                 .map(|h| match h.join() {
                     Ok(res) => res,
-                    Err(_) => ConnectOutcome {
-                        result: Err("MCP server connection thread failed".into()),
+                    Err(_) => BootOutcome {
+                        result: Err(StartFailure::plain(
+                            "MCP server connection thread failed".into(),
+                        )),
                         notes: Vec::new(),
+                        restarts: 0,
+                        recent_restarts: VecDeque::new(),
+                        recovered_from: None,
                     },
                 })
                 .collect()
         });
 
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.attempted {
+        let mut guard = self.lock_inner();
+        if guard.attempted || guard.closed {
+            drop(guard);
             for outcome in outcomes {
-                if let Ok((client, _)) = outcome.result {
-                    client.close();
+                if let Ok(conn) = outcome.result {
+                    conn.client.close();
                 }
             }
             return;
         }
-        let mut routes = HashMap::new();
         let mut runtime_diags = Vec::new();
-
         for (idx, outcome) in outcomes.into_iter().enumerate() {
             runtime_diags.extend(outcome.notes);
             let Some(slot) = guard.slots.get_mut(idx) else {
                 continue;
             };
+            slot.restarts = outcome.restarts;
+            slot.recent_restarts = outcome.recent_restarts;
             match outcome.result {
-                Ok((client, tools)) => {
-                    for tool in &tools {
-                        let full_name = exposed_name(&slot.entry.name, &tool.name);
-                        let schema = normalize_input_schema(&tool.input_schema);
-                        routes.insert(
-                            full_name,
-                            ToolRoute {
-                                server_idx: idx,
-                                original_tool: tool.name.clone(),
-                                input_schema: schema,
-                            },
-                        );
+                Ok(conn) => {
+                    if let Some(failure) = outcome.recovered_from {
+                        slot.last_error = Some(failure.error);
+                        slot.last_stderr = failure.stderr;
                     }
-                    slot.state = ServerState::Connected { client, tools };
+                    slot.tools = conn.tools;
+                    slot.state = ServerState::Connected {
+                        client: conn.client,
+                        stdio: conn.stdio,
+                    };
                 }
-                Err(error) => {
-                    let msg = self
-                        .redactor
-                        .redact(&format!("mcpServers.{}: {error}", slot.entry.name));
-                    runtime_diags.push(msg.clone());
-                    slot.state = ServerState::Failed { error: msg };
+                Err(failure) => {
+                    let mut line = format!("mcpServers.{}: {}", slot.entry.name, failure.error);
+                    if outcome.restarts > 0 {
+                        line.push_str(&format!(
+                            ". Ouro restarted it {} and every start failed, so it stays down until the daemon restarts",
+                            times(outcome.restarts)
+                        ));
+                    }
+                    if let Some(last) = failure.stderr.as_deref().and_then(last_stderr_line) {
+                        line.push_str(&format!(". Its stderr ended with: {last}"));
+                    }
+                    runtime_diags.push(self.redactor.redact(&line));
+                    slot.fail(failure.error, failure.stderr);
                 }
             }
         }
-        guard.routes = routes;
+        guard.rebuild_routes();
         guard.runtime_diagnostics = runtime_diags;
         guard.attempted = true;
     }
 
-    /// Returns all non-blocking configuration and connection diagnostics (redacted).
-    pub fn diagnostics(&self) -> Vec<String> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
+    /// Starts a server for the first time. A stdio server whose process exits during startup
+    /// is started again under the restart policy, so one that crashes on every start stops at
+    /// the policy's cap instead of looping.
+    fn start_at_boot(&self, entry: &McpServerEntry) -> BootOutcome {
+        let first = connect_entry(
+            &self.bundle_root,
+            entry,
+            &self.credentials,
+            &self.redactor,
+            self.timeout,
+        );
+        let mut result = first.result;
+        let mut recent_restarts = VecDeque::new();
+        let mut restarts = 0u32;
+        let mut recovered_from = None;
+        while matches!(&result, Err(failure) if failure.crashed) {
+            let now = Instant::now();
+            match restart_gate(&recent_restarts, now, &self.restart_policy) {
+                Gate::Go => {}
+                Gate::Wait(delay) => {
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                Gate::Capped(_) | Gate::Off => break,
+            }
+            if self.lock_inner().closed {
+                break;
+            }
+            recent_restarts.push_back(now);
+            restarts += 1;
+            // Vault notes were reported by the first start.
+            let next = connect_entry(
+                &self.bundle_root,
+                entry,
+                &self.credentials,
+                &self.redactor,
+                self.timeout,
+            );
+            recovered_from = std::mem::replace(&mut result, next.result).err();
+        }
+        BootOutcome {
+            recovered_from: result.is_ok().then_some(recovered_from).flatten(),
+            result,
+            notes: first.notes,
+            restarts,
+            recent_restarts,
+        }
+    }
+
+    /// A connection to server `idx` that is up. When the server is down (its process exited,
+    /// its connection closed, or `lost` is the connection a call just saw fail), this retires
+    /// the dead connection, reaping its process, and starts the server again once if the
+    /// restart policy allows, first waiting out the backoff.
+    fn live_client(&self, idx: usize, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
+        let shut_down = || NotLive {
+            down: "Ouro shut its MCP servers down".into(),
+            outcome: String::new(),
+        };
+        let Some(restart_lock) = self.restart_locks.get(idx) else {
+            return Err(shut_down());
+        };
+        // Calls that find the server down at the same moment restart it once, one after another.
+        let _restarting = restart_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // Use the connection if it is up; otherwise take it out to retire it.
+        let retiring = {
+            let mut inner = self.lock_inner();
+            if inner.closed {
+                return Err(shut_down());
+            }
+            let Some(slot) = inner.slots.get_mut(idx) else {
+                return Err(shut_down());
+            };
+            match std::mem::replace(&mut slot.state, ServerState::Down) {
+                ServerState::Connected { client, stdio } => {
+                    let failed_here = lost
+                        .as_ref()
+                        .is_some_and(|l| Arc::ptr_eq(l.client, &client));
+                    match client.gone() {
+                        None if !failed_here => {
+                            let live = Arc::clone(&client);
+                            slot.state = ServerState::Connected { client, stdio };
+                            return Ok(Live {
+                                client: live,
+                                restarted_because: None,
+                            });
+                        }
+                        gone => {
+                            let reason = gone
+                                .or_else(|| lost.as_ref().map(|l| l.reason.clone()))
+                                .unwrap_or_else(|| "the connection failed".into());
+                            Some((client, stdio, reason))
+                        }
+                    }
+                }
+                other => {
+                    slot.state = other;
+                    None
+                }
+            }
+        };
+        if let Some((client, stdio, reason)) = retiring {
+            // Closing waits briefly for the process, so it runs outside the state lock.
+            let (reason, stderr) = retire(&client, stdio.as_deref(), reason, &self.redactor);
+            if let Some(slot) = self.lock_inner().slots.get_mut(idx) {
+                slot.fail(reason, stderr);
+            }
+        }
+
+        // Start it again if the policy allows, waiting out the backoff first.
+        let (entry, down) = loop {
+            let (gate, entry, down) = {
+                let mut inner = self.lock_inner();
+                if inner.closed {
+                    return Err(shut_down());
+                }
+                let Some(slot) = inner.slots.get_mut(idx) else {
+                    return Err(shut_down());
+                };
+                let now = Instant::now();
+                let gate = restart_gate(&slot.recent_restarts, now, &self.restart_policy);
+                if gate == Gate::Go {
+                    slot.spend_restart(now, self.restart_policy.window);
+                }
+                let down = slot
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "it stopped".into());
+                (gate, slot.entry.clone(), down)
+            };
+            match gate {
+                Gate::Go => break (entry, down),
+                Gate::Wait(delay) => std::thread::sleep(delay),
+                Gate::Capped(after) => {
+                    return Err(NotLive {
+                        down,
+                        outcome: self.capped_text(Revival::of(&entry), after),
+                    });
+                }
+                Gate::Off => {
+                    return Err(NotLive {
+                        down,
+                        outcome: "Automatic restarts are off for it.".into(),
+                    });
+                }
+            }
+        };
+
+        // Vault notes were reported when the server first started, so a restart drops them.
+        let outcome = connect_entry(
+            &self.bundle_root,
+            &entry,
+            &self.credentials,
+            &self.redactor,
+            self.timeout,
+        );
+        let revival = Revival::of(&entry);
+        let mut inner = self.lock_inner();
+        match outcome.result {
+            Ok(conn) => {
+                if inner.closed {
+                    drop(inner);
+                    conn.client.close();
+                    return Err(shut_down());
+                }
+                let Some(slot) = inner.slots.get_mut(idx) else {
+                    return Err(shut_down());
+                };
+                slot.tools = conn.tools;
+                slot.state = ServerState::Connected {
+                    client: Arc::clone(&conn.client),
+                    stdio: conn.stdio,
+                };
+                // The restarted server may list different tools.
+                inner.rebuild_routes();
+                Ok(Live {
+                    client: conn.client,
+                    restarted_because: Some(down),
+                })
+            }
+            Err(failure) => {
+                let next = match inner.slots.get_mut(idx) {
+                    Some(slot) => {
+                        slot.fail(failure.error.clone(), failure.stderr.clone());
+                        match restart_gate(
+                            &slot.recent_restarts,
+                            Instant::now(),
+                            &self.restart_policy,
+                        ) {
+                            Gate::Capped(after) => self.capped_text(revival, after),
+                            _ => "The next call to one of its tools will try again.".into(),
+                        }
+                    }
+                    None => String::new(),
+                };
+                let mut outcome = format!(
+                    "Ouro tried to {} it, and that failed: {}. {next}",
+                    revival.act, failure.error
+                );
+                if let Some(stderr) = failure.stderr {
+                    outcome.push_str(&format!("\nIts stderr ended with:\n{stderr}"));
+                }
+                Err(NotLive { down, outcome })
+            }
+        }
+    }
+
+    /// What happens next for a server whose restarts are used up for now.
+    fn capped_text(&self, revival: Revival, after: Duration) -> String {
+        format!(
+            "Ouro has {} it {} in the last {}, the most it allows; a call after {} will {} it.",
+            revival.done,
+            times(self.restart_policy.max_restarts),
+            human_duration(self.restart_policy.window),
+            human_duration(after),
+            revival.act
+        )
+    }
+
+    /// The health line for a server that has run: why it is down and what happens next, or how
+    /// often it has come back. `None` for a server that never had trouble.
+    fn health_line(&self, slot: &ServerSlot, view: &ServerView) -> Option<String> {
+        let name = &slot.entry.name;
+        let revival = Revival::of(&slot.entry);
+        let error = view.error.as_deref().unwrap_or("it stopped");
+        let stderr = view
+            .stderr
+            .as_deref()
+            .and_then(last_stderr_line)
+            .map(|last| format!(" Its stderr ended with: {last}"))
+            .unwrap_or_default();
+        match (view.status, view.gate) {
+            (Status::Connected, _) if slot.restarts > 0 => Some(format!(
+                "mcpServers.{name}: Ouro has {} it {} since the daemon started; the last failure: {}",
+                revival.done,
+                times(slot.restarts),
+                view.last_error.as_deref().unwrap_or("unknown")
+            )),
+            (Status::Down, _) => Some(format!(
+                "mcpServers.{name}: down: {error}. The next call to one of its tools will {} it.{stderr}",
+                revival.act
+            )),
+            (Status::Failed, Some(Gate::Capped(after))) => Some(format!(
+                "mcpServers.{name}: down: {error}. {}{stderr}",
+                self.capped_text(revival, after)
+            )),
+            (Status::Failed, Some(Gate::Off)) => Some(format!(
+                "mcpServers.{name}: down: {error}. Automatic restarts are off for it.{stderr}"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Configuration and startup diagnostics, then a line for each server that has run and is
+    /// down or has been restarted (all redacted).
+    fn diagnostics_from(&self, inner: &InnerState, views: &[ServerView]) -> Vec<String> {
+        // A server that never started is covered by its startup diagnostic.
+        let health = inner
+            .slots
+            .iter()
+            .zip(views)
+            .filter(|(slot, _)| !slot.tools.is_empty())
+            .filter_map(|(slot, view)| self.health_line(slot, view));
+        inner
             .config_diagnostics
             .iter()
-            .chain(guard.runtime_diagnostics.iter())
-            .map(|d| self.redactor.redact(d))
+            .chain(inner.runtime_diagnostics.iter())
+            .cloned()
+            .chain(health)
+            .map(|d| self.redactor.redact(&d))
             .collect()
     }
 
-    /// Returns a safe read-only JSON status snapshot without triggering cold process spawns.
-    pub fn status_snapshot(&self) -> Value {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut connected_count = 0usize;
-        let mut failed_count = 0usize;
-        let mut servers = Vec::with_capacity(guard.slots.len());
-        for slot in &guard.slots {
-            let transport_kind = match &slot.entry.transport {
-                McpEntryTransport::Stdio { .. } => "stdio",
-                McpEntryTransport::Http { .. } => "http",
-            };
-            match &slot.state {
-                ServerState::Pending => {
-                    servers.push(json!({
-                        "name": slot.entry.name,
-                        "transport": transport_kind,
-                        "status": "configured",
-                        "connected": false,
-                        "tools_count": 0,
-                    }));
-                }
-                ServerState::Connected { tools, .. } => {
-                    connected_count += 1;
-                    let names: Vec<String> = tools
-                        .iter()
-                        .map(|t| exposed_name(&slot.entry.name, &t.name))
-                        .collect();
-                    servers.push(json!({
-                        "name": slot.entry.name,
-                        "transport": transport_kind,
-                        "status": "connected",
-                        "connected": true,
-                        "tools_count": names.len(),
-                        "tools": names,
-                    }));
-                }
-                ServerState::Failed { error } => {
-                    failed_count += 1;
-                    servers.push(json!({
-                        "name": slot.entry.name,
-                        "transport": transport_kind,
-                        "status": "failed",
-                        "connected": false,
-                        "tools_count": 0,
-                        "error": self.redactor.redact(error),
-                    }));
-                }
-            }
-        }
-        let diagnostics: Vec<String> = guard
-            .config_diagnostics
+    fn views(&self, inner: &InnerState) -> Vec<ServerView> {
+        let now = Instant::now();
+        inner
+            .slots
             .iter()
-            .chain(guard.runtime_diagnostics.iter())
-            .map(|d| self.redactor.redact(d))
+            .map(|slot| slot.view(now, &self.restart_policy))
+            .collect()
+    }
+
+    /// Returns all non-blocking configuration, connection and health diagnostics (redacted).
+    /// Reading checks each stdio server's process, so a server that exited shows up here.
+    pub fn diagnostics(&self) -> Vec<String> {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        self.diagnostics_from(&guard, &views)
+    }
+
+    /// Returns a safe read-only JSON status snapshot without triggering cold process spawns.
+    /// It checks each stdio server's process as it reads, so a server whose process exited
+    /// reads `"connected": false`, with the exit as its `error`.
+    pub fn status_snapshot(&self) -> Value {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        let count = |status: Status| views.iter().filter(|v| v.status == status).count();
+        let servers: Vec<Value> = guard
+            .slots
+            .iter()
+            .zip(&views)
+            .map(|(slot, view)| {
+                let names: Vec<String> = slot
+                    .tools
+                    .iter()
+                    .map(|t| exposed_name(&slot.entry.name, &t.name))
+                    .collect();
+                let mut server = json!({
+                    "name": slot.entry.name,
+                    "transport": slot.transport_kind(),
+                    "status": view.status.as_str(),
+                    "connected": view.status == Status::Connected,
+                    "tools_count": names.len(),
+                    "restarts": slot.restarts,
+                    "last_error": view.last_error.as_deref().map(|e| self.redactor.redact(e)),
+                });
+                if !names.is_empty() {
+                    server["tools"] = json!(names);
+                }
+                if let Some(error) = &view.error {
+                    server["error"] = json!(self.redactor.redact(error));
+                }
+                if let Some(pid) = view.pid {
+                    server["pid"] = json!(pid);
+                }
+                if let Some(stderr) = &view.stderr {
+                    server["stderr"] = json!(self.redactor.redact(stderr));
+                }
+                if let Some(Gate::Capped(after)) = view.gate {
+                    server["restart_after_secs"] =
+                        json!(after.as_secs() + u64::from(after.subsec_nanos() > 0));
+                }
+                server
+            })
             .collect();
         json!({
             "configured": guard.slots.len(),
-            "connected": connected_count,
-            "failed": failed_count,
+            "connected": count(Status::Connected),
+            "down": count(Status::Down),
+            "failed": count(Status::Failed),
             "attempted": guard.attempted,
             "servers": servers,
-            "diagnostics": diagnostics,
+            "diagnostics": self.diagnostics_from(&guard, &views),
         })
     }
 
-    /// Cleanly terminates all connected MCP server child processes.
+    /// Cleanly terminates all connected MCP server child processes. Nothing starts again.
     pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for slot in &mut guard.slots {
-            if let ServerState::Connected { client, .. } = &slot.state {
-                client.close();
-            }
-            slot.state = ServerState::Pending;
+        let clients: Vec<Arc<Client>> = {
+            let mut guard = self.lock_inner();
+            guard.closed = true;
+            guard.routes.clear();
+            guard
+                .slots
+                .iter_mut()
+                .filter_map(|slot| {
+                    slot.tools.clear();
+                    match std::mem::replace(&mut slot.state, ServerState::Pending) {
+                        ServerState::Connected { client, .. } => Some(client),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        // Closing waits briefly for each process, so it runs outside the state lock.
+        for client in clients {
+            client.close();
         }
-        guard.routes.clear();
+    }
+
+    fn failure(&self, message: &str) -> ToolOutcome {
+        ToolOutcome::error(self.redactor.redact(message))
+    }
+
+    /// A tool result as the model sees it: redacted, capped, with `note` after it.
+    fn outcome(&self, result: &ToolResult, note: Option<String>) -> ToolOutcome {
+        let mut text = self.redactor.redact(&result.text());
+        if text.len() > MAX_MCP_OUTPUT_BYTES {
+            let mut cut = MAX_MCP_OUTPUT_BYTES;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push_str("\n[MCP output truncated]");
+        }
+        if let Some(note) = note {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&self.redactor.redact(&note));
+        }
+        ToolOutcome {
+            content: text,
+            is_error: result.is_error,
+            media: Vec::new(),
+        }
     }
 }
 
@@ -824,13 +1569,11 @@ impl Drop for McpClientTools {
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.lock_inner();
         let mut out = Vec::new();
+        // A server that is down keeps its tools listed: calling one is what restarts it.
         for slot in &guard.slots {
-            let ServerState::Connected { tools, .. } = &slot.state else {
-                continue;
-            };
-            for tool in tools {
+            for tool in &slot.tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
                 out.push(
@@ -854,17 +1597,18 @@ impl ToolExecutor for McpClientTools {
             ));
         }
         self.ensure_connected();
-        let resolved: Option<(Arc<Client>, ToolRoute)> = {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = {
+            let guard = self.lock_inner();
             guard.routes.get(&call.name).and_then(|route| {
                 let slot = guard.slots.get(route.server_idx)?;
-                let ServerState::Connected { client, .. } = &slot.state else {
-                    return None;
-                };
-                Some((Arc::clone(client), route.clone()))
+                Some((
+                    route.clone(),
+                    slot.entry.name.clone(),
+                    Revival::of(&slot.entry),
+                ))
             })
         };
-        let Some((client, route)) = resolved else {
+        let Some((route, server, revival)) = found else {
             return ToolOutcome::error(format!("unknown or disconnected MCP tool `{}`", call.name));
         };
         let missing = missing_required(&route.input_schema, &call.input);
@@ -880,27 +1624,71 @@ impl ToolExecutor for McpClientTools {
         } else {
             call.input.clone()
         };
-        match client.call_tool(&route.original_tool, args) {
+
+        let first = match self.live_client(route.server_idx, None) {
+            Ok(live) => live,
+            Err(not) => {
+                return self.failure(&format!(
+                    "`{}` did not run because the `{server}` MCP server is down: {}. {}",
+                    call.name, not.down, not.outcome
+                ));
+            }
+        };
+        let lost = match first.client.call_tool(&route.original_tool, args.clone()) {
             Ok(result) => {
-                let mut text = self.redactor.redact(&result.text());
-                if text.len() > MAX_MCP_OUTPUT_BYTES {
-                    let mut cut = MAX_MCP_OUTPUT_BYTES;
-                    while cut > 0 && !text.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    text.truncate(cut);
-                    text.push_str("\n[MCP output truncated]");
-                }
-                ToolOutcome {
-                    content: text,
-                    is_error: result.is_error,
-                    media: Vec::new(),
-                }
+                let note = first.restarted_because.map(|why| {
+                    format!(
+                        "[Ouro {} the `{server}` MCP server for this call because it was down: {why}. {}]",
+                        revival.done, revival.lost
+                    )
+                });
+                return self.outcome(&result, note);
             }
-            Err(e) => {
-                let msg = self.redactor.redact(&format!("MCP call failed: {e}"));
-                ToolOutcome::error(msg)
-            }
+            Err(e) => match lost_connection(&first.client, &e) {
+                Some(reason) => reason,
+                None => return self.failure(&format!("MCP call failed: {e}")),
+            },
+        };
+
+        // The server stopped while the call was running, so whether the call took effect is
+        // unknown: it runs again only when the tool says repeating it is safe.
+        let second = self.live_client(
+            route.server_idx,
+            Some(Lost {
+                client: &first.client,
+                reason: lost.clone(),
+            }),
+        );
+        let why = match &second {
+            Ok(live) => live.restarted_because.clone().unwrap_or(lost),
+            Err(not) => not.down.clone(),
+        };
+        let head = format!(
+            "`{}` may not have finished, because the `{server}` MCP server stopped during the call: {why}.",
+            call.name
+        );
+        let second = match second {
+            Ok(live) => live,
+            Err(not) => return self.failure(&format!("{head} {}", not.outcome)),
+        };
+        if !route.repeatable {
+            return self.failure(&format!(
+                "{head} Ouro {} it and it is running again, but did not run the call again, because `{}` is not marked read-only or idempotent. Check whether it took effect before you call it again.",
+                revival.done, call.name
+            ));
+        }
+        match second.client.call_tool(&route.original_tool, args) {
+            Ok(result) => self.outcome(
+                &result,
+                Some(format!(
+                    "[The `{server}` MCP server stopped during this call: {why}. Ouro {} it and ran the call again, which is safe because `{}` is marked read-only or idempotent. {}]",
+                    revival.done, call.name, revival.lost
+                )),
+            ),
+            Err(e) => self.failure(&format!(
+                "{head} Ouro {} it and ran the call again, and that failed too: {e}",
+                revival.done
+            )),
         }
     }
 }
@@ -939,5 +1727,88 @@ mod tests {
         );
         assert!(resolve_stdio_cwd(&bundle, Some(Path::new("~other/mcp")), Some(&home)).is_err());
         assert!(resolve_stdio_cwd(&bundle, Some(Path::new("~/code/mcp")), None).is_err());
+    }
+
+    #[test]
+    fn restart_gate_spaces_restarts_and_caps_them_per_window() {
+        let policy = RestartPolicy {
+            backoff: Duration::from_secs(2),
+            max_restarts: 3,
+            window: Duration::from_secs(60),
+        };
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut recent = VecDeque::new();
+        assert_eq!(restart_gate(&recent, t0, &policy), Gate::Go);
+
+        recent.push_back(t0);
+        assert_eq!(
+            restart_gate(&recent, t0 + Duration::from_millis(500), &policy),
+            Gate::Wait(Duration::from_millis(1500))
+        );
+        assert_eq!(restart_gate(&recent, at(2), &policy), Gate::Go);
+
+        recent.push_back(at(2));
+        recent.push_back(at(4));
+        // Three restarts inside the window: no more until the oldest leaves it.
+        assert_eq!(
+            restart_gate(&recent, at(10), &policy),
+            Gate::Capped(Duration::from_secs(50))
+        );
+        assert_eq!(restart_gate(&recent, at(60), &policy), Gate::Go);
+
+        let off = RestartPolicy {
+            max_restarts: 0,
+            ..policy
+        };
+        assert_eq!(restart_gate(&VecDeque::new(), t0, &off), Gate::Off);
+    }
+
+    #[test]
+    fn spending_a_restart_forgets_the_ones_outside_the_window() {
+        let mut slot = ServerSlot::new(McpServerEntry {
+            name: "mock".into(),
+            transport: McpEntryTransport::Stdio {
+                command: "mock".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd: None,
+            },
+            require_approval: false,
+        });
+        let window = Duration::from_secs(60);
+        let t0 = Instant::now();
+        slot.spend_restart(t0, window);
+        slot.spend_restart(t0 + Duration::from_secs(30), window);
+        slot.spend_restart(t0 + Duration::from_secs(61), window);
+        assert_eq!(slot.restarts, 3);
+        assert_eq!(slot.recent_restarts.len(), 2);
+    }
+
+    #[test]
+    fn durations_counts_and_stderr_read_well() {
+        assert_eq!(human_duration(Duration::ZERO), "1ms");
+        assert_eq!(human_duration(Duration::from_millis(250)), "250ms");
+        assert_eq!(human_duration(Duration::from_millis(1500)), "2s");
+        assert_eq!(human_duration(Duration::from_secs(60)), "60s");
+        assert_eq!(times(1), "once");
+        assert_eq!(times(3), "3 times");
+
+        assert_eq!(stderr_excerpt(" \n "), None);
+        assert_eq!(
+            stderr_excerpt("starting\nboom\n").as_deref(),
+            Some("starting\nboom")
+        );
+        let long: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let excerpt = stderr_excerpt(&long).unwrap();
+        assert!(excerpt.len() <= MAX_STDERR_EXCERPT, "{}", excerpt.len());
+        assert!(excerpt.starts_with("line "), "{excerpt}");
+        assert!(excerpt.ends_with("line 399"), "{excerpt}");
+
+        assert_eq!(last_stderr_line("a\nb\n\n").as_deref(), Some("b"));
+        assert_eq!(last_stderr_line(" \n"), None);
+        let wide = "é".repeat(400);
+        let line = last_stderr_line(&wide).unwrap();
+        assert!(line.ends_with('…') && line.len() <= 304, "{}", line.len());
     }
 }

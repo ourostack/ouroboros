@@ -37,6 +37,11 @@ impl Tool {
     pub fn destructive_hint(&self) -> bool {
         self.hint("destructiveHint")
     }
+
+    /// Calling it again with the same arguments changes nothing more.
+    pub fn idempotent_hint(&self) -> bool {
+        self.hint("idempotentHint")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -205,5 +210,12 @@ mod tests {
         .unwrap();
         assert!(t.read_only_hint());
         assert!(!t.destructive_hint());
+        assert!(!t.idempotent_hint());
+        let idempotent: Tool = serde_json::from_value(json!({
+            "name": "t", "annotations": {"idempotentHint": true}
+        }))
+        .unwrap();
+        assert!(idempotent.idempotent_hint());
+        assert!(!idempotent.read_only_hint());
     }
 }

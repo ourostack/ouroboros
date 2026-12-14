@@ -155,6 +155,17 @@ impl Client {
         lock(&self.inner.server).protocol_version.clone()
     }
 
+    /// Why the server can no longer be reached, or `None` while it may still be: a stdio
+    /// server's process exited (asking reaps it), or the connection closed.
+    pub fn gone(&self) -> Option<String> {
+        self.inner.transport.gone().or_else(|| {
+            self.inner
+                .closed
+                .load(Ordering::SeqCst)
+                .then(|| "the connection closed".to_string())
+        })
+    }
+
     pub fn events(&self) -> Receiver<ClientEvent> {
         let (tx, rx) = channel();
         lock(&self.inner.subscribers).push(tx);
