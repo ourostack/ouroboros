@@ -141,11 +141,11 @@ pub(super) struct Resuming {
 pub(super) enum ResumedDisposition {
     Executed,
     Denied,
-    #[serde(other)]
-    InterruptedUnknown,
     Expired,
     Failed,
     Cancelled,
+    #[serde(other)]
+    InterruptedUnknown,
 }
 
 impl From<ApprovalDisposition> for ResumedDisposition {
