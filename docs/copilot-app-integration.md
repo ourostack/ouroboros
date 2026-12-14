@@ -45,6 +45,7 @@ flowchart LR
 | `--token-file <path>` | The token the daemon issued for the `ahp` sense. |
 | `--listen 127.0.0.1:<port>` | Where the app connects. Loopback only; the default picks a free port. |
 | `--state-file <path>` | Keeps sessions, chats and finished turns across restarts. Without it, nothing is saved. |
+| `--staging-dir <path>` | Where files attached to prompts are staged for the daemon, which accepts them only under `<bundle>/state/senses/`. Without it: `<bundle>/state/senses/ahp-staging` for a state file in `<bundle>/state/senses/ahp/`, else `ahp-staging` beside the state file. |
 | `--working-dir <path>` | A working directory to show on the primary session. Repeat for more than one. |
 
 The sense accepts only loopback callers: a request whose `Host` or `Origin` header names another machine is refused. It asks the app for no token, so any program running on this machine can connect to the port.
@@ -94,7 +95,9 @@ Without `listen` it reports `ahp_health_unconfigured` instead, because `sense-ah
 
 **Stop works mid-turn.** Stopping a turn tells the daemon at once, and the daemon stops the model and its tools. A new prompt sent right after a stop reaches the daemon after the stop, and any late text from the stopped turn is dropped.
 
-**Messages queue.** A message sent while a turn runs waits in the queue, which the app can reorder; queued messages start in the order shown. A steering message skips that queue: it reaches the daemon at once and runs as the next turn, right after the one running now, which it does not change.
+**Messages queue, and steering changes the running turn.** A message sent while a turn runs waits in the queue, which the app can reorder; queued messages start in the order shown. A steering message skips that queue: plain text from the person the turn is answering reaches the running turn before its next model step, and anything else (an attachment, another client, a turn already ending) runs as the next turn. It stays the chat's pending steering message until the daemon takes it. If the daemon cannot take it in time, the running turn shows a notice naming it, and it runs as the next turn; sending it again tries at once, and a refusal for good removes it and says why. A steering message sent while the chat is idle starts a turn.
+
+**Attached files reach Ouroboros.** Files attached inline to a prompt are staged (see `--staging-dir`) and reach the model, up to 10 files of 25 MiB each, and a prompt can be a picture alone. A file's type comes from its bytes where they show it, and a type the daemon does not accept is refused. Attachments sent as links are not fetched; the model reads a line naming each attachment it did not get.
 
 **History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
 
@@ -110,6 +113,8 @@ ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro --trust family
 
 `--trust` sets the trust level the client's prompts run at (default `friend`), and `--lane` picks the provider lane (default `outward`).
 
+- **Each session works in the folder its client opened.** `session/new` resolves `cwd` to the real folder it names, and the session's file and shell tools work there, never in the agent's bundle. It refuses a `cwd` that is missing or not a folder, the root of the filesystem, or inside the bundle's `state/` folder, and its reply's `_meta.ouro` names the folder and the MCP servers the session took.
+- **The client's MCP servers join the session.** Each server the client declares in `mcpServers` starts in the session's folder, and its tools join as `mcp__<name>__<tool>`; its destructive tools ask the client first. A server whose name one of the agent's own MCP servers already uses, or whose `env` or `headers` name the agent's vault, is refused. Sessions share only the bundle: each has its own tools, MCP servers and conversation, and their turns can run at once.
 - **Replies stream** as `agent_message_chunk` updates, and the end of the turn adds only text not yet sent.
 - **`session/cancel` stops the turn's model and tools**, and the prompt answers `cancelled`. No more text is sent after the cancel.
 - **Approvals show the tool call first.** The client gets a `tool_call` with the tool's name and input, then a permission request for it. Allowing it moves the call to `in_progress`, then `completed`; rejecting it marks it `failed` with "Not approved", and the tool does not run. If the client cancels instead of answering, the tool does not run, and the session's next prompt declines the approval before the turn starts, so the conversation carries on.
@@ -134,3 +139,5 @@ ACP defines `refusal` as a turn whose prompt is left out of everything the agent
 - **Loopback `ws://` only.** `wss://` is not implemented, and non-loopback addresses are refused.
 - **No replay log.** A reconnecting app gets fresh snapshots of the sessions and chats it was subscribed to instead of the actions it missed.
 - **A stop can race a reply.** A reply the daemon began before the stop reached it can still arrive, as a separate turn.
+- **A sense restart drops what is waiting.** Queued and pending steering messages are not kept, and a turn still running when the sense stops is saved as cancelled (a crash loses it).
+- **Staged files stay.** Files staged for attachments are not cleaned up; a file sent again reuses its staged copy.
