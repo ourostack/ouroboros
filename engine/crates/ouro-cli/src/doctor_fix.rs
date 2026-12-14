@@ -1,0 +1,962 @@
+//! `ouro-v2 doctor --fix`: the bundle-hygiene repairs that are safe to make without asking, and a
+//! receipt of each one.
+//!
+//! Each repair is small, repeatable and keeps every byte that was there:
+//! - create a missing `state/media` or `state/senses` folder, private to this user;
+//! - on Unix, take group and other access off those folders, the `state/sense-tokens` folder and
+//!   each token in it (0700 folders, 0600 tokens), without reading a token;
+//! - put a minimal frontmatter block (`title`, `status: paused`) in front of a habit file that has
+//!   none, so the loader reads it as a habit that does not run until someone turns it on.
+//!
+//! Everything else doctor finds stays as it is and is listed in `skipped_manual`, with who repairs
+//! it and why `--fix` did not: findings that are a person's to repair, and files this module
+//! cannot edit without guessing (links, notes that are not habits, text that is not UTF-8,
+//! read-only files, a `---` block the loader cannot read). Credentials, token contents and
+//! `state/ouro.db` are never read or written. The same scan adds its findings to plain
+//! `ouro-v2 doctor`, so the report names each problem `--fix` repairs.
+
+use crate::ExecResult;
+use crate::ax::{
+    AxErrorShape, AxRef, EXIT_ERROR, NextStep, OutcomeBuilder, OutcomeState, Postcondition,
+    TOOL_NAME, next_step,
+};
+use ouro_arc::is_operational_habit_file;
+use ouro_daemon::{Daemon, imessage_health};
+use ouro_mind::diagnostics::codes::HABIT_FRONTMATTER_MISSING;
+use ouro_mind::{Diagnostic, RepairActor, Severity};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const STATE_DIR_MISSING: &str = "state_dir_missing";
+const STATE_DIR_PERMISSIONS_LOOSE: &str = "state_dir_permissions_loose";
+const STATE_DIR_NOT_A_DIRECTORY: &str = "state_dir_not_a_directory";
+const STATE_DIR_UNREADABLE: &str = "state_dir_unreadable";
+const SENSE_TOKEN_PERMISSIONS_LOOSE: &str = "sense_token_permissions_loose";
+
+/// The codes this module repairs or explains path by path; `skipped_manual` lists every other
+/// finding as it is.
+const HANDLED: [&str; 6] = [
+    HABIT_FRONTMATTER_MISSING,
+    STATE_DIR_MISSING,
+    STATE_DIR_PERMISSIONS_LOOSE,
+    STATE_DIR_NOT_A_DIRECTORY,
+    STATE_DIR_UNREADABLE,
+    SENSE_TOKEN_PERMISSIONS_LOOSE,
+];
+
+/// The folders under `state/` that senses save the owner's media and staged files into.
+const PRIVATE_DIRS: [&str; 2] = ["state/media", "state/senses"];
+/// Where the daemon keeps each sense's bearer token.
+#[cfg(unix)]
+const TOKENS_DIR: &str = "state/sense-tokens";
+#[cfg(unix)]
+const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const TOKEN_MODE: u32 = 0o600;
+/// How a folder `--fix` creates is made private, in words.
+const CREATED_MODE: &str = if cfg!(unix) { " with mode 0700" } else { "" };
+
+/// What one repair does to the disk.
+enum Action {
+    /// Create a missing folder, private to this user.
+    CreateDir,
+    /// Replace a mode that lets other users in with a private one.
+    #[cfg(unix)]
+    Chmod { from: u32, to: u32 },
+    /// Write `bytes`, a frontmatter block and then every one of the `original` bytes, over a
+    /// habit file that still holds `original`.
+    AddFrontmatter {
+        file: String,
+        title: String,
+        original: Vec<u8>,
+        bytes: Vec<u8>,
+    },
+}
+
+/// A repair `--fix` makes, for the finding `code` at `path` (bundle-relative, `/`-joined).
+struct Repair {
+    code: &'static str,
+    path: String,
+    action: Action,
+}
+
+impl Repair {
+    fn to_json(&self) -> Value {
+        let mut entry = json!({"code": self.code, "path": self.path});
+        match &self.action {
+            Action::CreateDir => {
+                entry["action"] = json!("create_dir");
+                if cfg!(unix) {
+                    entry["mode"] = json!("0700");
+                }
+            }
+            #[cfg(unix)]
+            Action::Chmod { from, to } => {
+                entry["action"] = json!("chmod");
+                entry["from"] = json!(octal(*from));
+                entry["to"] = json!(octal(*to));
+            }
+            Action::AddFrontmatter {
+                title, original, ..
+            } => {
+                entry["action"] = json!("add_frontmatter");
+                entry["title"] = json!(title);
+                entry["status"] = json!("paused");
+                entry["bytes_kept"] = json!(original.len());
+            }
+        }
+        entry
+    }
+
+    /// One line saying what this repair will do, or did.
+    fn describe(&self, done: bool) -> String {
+        let path = &self.path;
+        match &self.action {
+            Action::CreateDir if done => format!("created {path}{CREATED_MODE}"),
+            Action::CreateDir => format!("create {path}{CREATED_MODE}"),
+            #[cfg(unix)]
+            Action::Chmod { from, to } => {
+                let was = if done { "was" } else { "now" };
+                format!("set {path} to {} ({was} {})", octal(*to), octal(*from))
+            }
+            Action::AddFrontmatter { title, .. } => {
+                let verb = if done { "added" } else { "add" };
+                format!("{verb} frontmatter to {path} (title {title:?}, status: paused)")
+            }
+        }
+    }
+}
+
+/// A finding at `path` that `--fix` leaves for an agent or a person, and why.
+struct Skipped {
+    path: String,
+    finding: Diagnostic,
+    why: &'static str,
+}
+
+/// What one look at the bundle found.
+#[derive(Default)]
+struct Scan {
+    /// Findings the bundle loader does not report itself, for doctor's `diagnostics`.
+    diagnostics: Vec<Diagnostic>,
+    repairs: Vec<Repair>,
+    skipped: Vec<Skipped>,
+}
+
+impl Scan {
+    fn of(root: &Path) -> Self {
+        let mut scan = Self::default();
+        for rel in PRIVATE_DIRS {
+            scan.private_dir(root, rel);
+        }
+        #[cfg(unix)]
+        scan.sense_tokens(root);
+        scan.habits(root);
+        scan
+    }
+
+    fn finding(&mut self, severity: Severity, code: &'static str, message: String, repair: String) {
+        let finding = Diagnostic::new(severity, code, message, RepairActor::AgentRunnable, repair);
+        self.diagnostics.push(finding);
+    }
+
+    fn private_dir(&mut self, root: &Path, rel: &'static str) {
+        let path = under(root, rel);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.finding(
+                    Severity::Info,
+                    STATE_DIR_MISSING,
+                    format!(
+                        "{rel} does not exist yet, so the first sense to save a file there creates it with default permissions"
+                    ),
+                    format!("Run `{TOOL_NAME} doctor --fix` to create it now{CREATED_MODE}."),
+                );
+                self.repairs.push(Repair {
+                    code: STATE_DIR_MISSING,
+                    path: rel.to_string(),
+                    action: Action::CreateDir,
+                });
+                return;
+            }
+            Err(e) => {
+                let finding = Diagnostic::new(
+                    Severity::Warning,
+                    STATE_DIR_UNREADABLE,
+                    format!("{rel} cannot be checked: {e}"),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "Check who owns state/ and its permissions, then run `{TOOL_NAME} doctor` again."
+                    ),
+                );
+                self.diagnostics.push(finding.clone());
+                self.skipped.push(Skipped {
+                    path: rel.to_string(),
+                    finding,
+                    why: "`--fix` cannot see what is there, so it changes nothing",
+                });
+                return;
+            }
+        };
+        if meta.is_dir() {
+            #[cfg(unix)]
+            if let Some(from) = loose(&meta) {
+                self.finding(
+                    Severity::Info,
+                    STATE_DIR_PERMISSIONS_LOOSE,
+                    format!(
+                        "{rel} has mode {}, so other users on this machine can open the files senses save there",
+                        octal(from)
+                    ),
+                    format!("Run `{TOOL_NAME} doctor --fix` to set it to 0700."),
+                );
+                self.repairs.push(Repair {
+                    code: STATE_DIR_PERMISSIONS_LOOSE,
+                    path: rel.to_string(),
+                    action: Action::Chmod { from, to: DIR_MODE },
+                });
+            }
+            return;
+        }
+        if meta.file_type().is_symlink() && path.is_dir() {
+            // A link to a folder kept elsewhere is the owner's choice; `--fix` never follows it.
+            return;
+        }
+        let finding = Diagnostic::new(
+            Severity::Warning,
+            STATE_DIR_NOT_A_DIRECTORY,
+            format!("{rel} is not a folder, so senses cannot save files there"),
+            RepairActor::AgentRunnable,
+            format!(
+                "Look at what {rel} holds and move it aside, then run `{TOOL_NAME} doctor --fix` to create the folder."
+            ),
+        );
+        self.diagnostics.push(finding.clone());
+        self.skipped.push(Skipped {
+            path: rel.to_string(),
+            finding,
+            why: "something else is in the folder's place, and moving it could lose what it holds",
+        });
+    }
+
+    #[cfg(unix)]
+    fn sense_tokens(&mut self, root: &Path) {
+        let dir = under(root, TOKENS_DIR);
+        // No folder means no tokens yet; a link or a file there is not a folder to tighten.
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        if let Some(from) = loose(&meta) {
+            self.finding(
+                Severity::Warning,
+                SENSE_TOKEN_PERMISSIONS_LOOSE,
+                format!(
+                    "{TOKENS_DIR} has mode {}, so other users on this machine can list the sense tokens in it",
+                    octal(from)
+                ),
+                format!("Run `{TOOL_NAME} doctor --fix` to set it to 0700."),
+            );
+            self.repairs.push(Repair {
+                code: SENSE_TOKEN_PERMISSIONS_LOOSE,
+                path: TOKENS_DIR.to_string(),
+                action: Action::Chmod { from, to: DIR_MODE },
+            });
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut tokens: Vec<(String, u32)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                // Only plain files are tokens: a mode change through a link would land elsewhere.
+                let meta = fs::symlink_metadata(entry.path()).ok()?;
+                let from = loose(&meta).filter(|_| meta.is_file())?;
+                Some((name, from))
+            })
+            .collect();
+        tokens.sort();
+        for (name, from) in tokens {
+            let rel = format!("{TOKENS_DIR}/{name}");
+            self.finding(
+                Severity::Warning,
+                SENSE_TOKEN_PERMISSIONS_LOOSE,
+                format!(
+                    "{rel} has mode {}, so other users on this machine can read this sense token and act as the sense",
+                    octal(from)
+                ),
+                format!("Run `{TOOL_NAME} doctor --fix` to set it to 0600."),
+            );
+            self.repairs.push(Repair {
+                code: SENSE_TOKEN_PERMISSIONS_LOOSE,
+                path: rel,
+                action: Action::Chmod {
+                    from,
+                    to: TOKEN_MODE,
+                },
+            });
+        }
+    }
+
+    /// The `habits/*.md` files the loader reads without frontmatter: the ones doctor reports as
+    /// `habit_frontmatter_missing`, which the loader adds itself.
+    fn habits(&mut self, root: &Path) {
+        let Ok(entries) = fs::read_dir(root.join("habits")) else {
+            return;
+        };
+        let mut files: Vec<(String, PathBuf, fs::FileType)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                Some((
+                    e.file_name().into_string().ok()?,
+                    e.path(),
+                    e.file_type().ok()?,
+                ))
+            })
+            .filter(|(name, _, kind)| !kind.is_dir() && name.ends_with(".md"))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path, kind) in files {
+            self.habit(&name, &path, kind);
+        }
+    }
+
+    fn habit(&mut self, name: &str, path: &Path, kind: fs::FileType) {
+        // A file the loader cannot read stops the bundle from loading, and doctor says so.
+        let Ok(original) = fs::read(path) else {
+            return;
+        };
+        if loader_reads_frontmatter(&String::from_utf8_lossy(&original)) {
+            return;
+        }
+        let rel = format!("habits/{name}");
+        if kind.is_symlink() {
+            return self.skip_habit(
+                rel,
+                "it is a link, and `--fix` edits only plain files inside habits/",
+                format!(
+                    "Add frontmatter to the file habits/{name} links to, or replace the link with that file."
+                ),
+            );
+        }
+        if is_operational_habit_file(name) {
+            return self.skip_habit(
+                rel,
+                "it is notes, not a habit (the scheduler never runs it), so it needs no frontmatter",
+                "Leave it as it is, or move it out of habits/ to clear this warning.".to_string(),
+            );
+        }
+        let Ok(text) = std::str::from_utf8(&original) else {
+            return self.skip_habit(
+                rel,
+                "it is not UTF-8 text, and UTF-8 frontmatter in front of it could garble it",
+                format!("Save habits/{name} as UTF-8, then run `{TOOL_NAME} doctor --fix`."),
+            );
+        };
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let first = body.lines().find(|line| !line.trim().is_empty());
+        if first.is_some_and(|line| line.trim() == "---") {
+            return self.skip_habit(
+                rel,
+                "it starts with a `---` block the loader cannot read, and frontmatter in front of it would hide what that block meant",
+                format!(
+                    "Close or remove the `---` block at the top of habits/{name}, so the file starts with its frontmatter."
+                ),
+            );
+        }
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.permissions().readonly()) {
+            return self.skip_habit(
+                rel,
+                "it is read-only, and `--fix` does not override that",
+                format!(
+                    "Make habits/{name} writable if it is meant to run, then run `{TOOL_NAME} doctor --fix`."
+                ),
+            );
+        }
+        let stem = name.strip_suffix(".md").unwrap_or(name);
+        let (title, quoted) = first_heading(body)
+            .and_then(|heading| quote(&heading).map(|q| (heading, Some(q))))
+            .unwrap_or_else(|| (stem.to_string(), quote(stem)));
+        let newline = match text.find('\n') {
+            Some(end) if text[..end].ends_with('\r') => "\r\n",
+            _ => "\n",
+        };
+        // The loader takes the title from the file name when there is no `title` line.
+        let title_line = quoted
+            .map(|q| format!("title: {q}{newline}"))
+            .unwrap_or_default();
+        let block = format!("---{newline}{title_line}status: paused{newline}---{newline}");
+        let bom = text.len() - body.len();
+        let bytes = [&original[..bom], block.as_bytes(), &original[bom..]].concat();
+        self.repairs.push(Repair {
+            code: HABIT_FRONTMATTER_MISSING,
+            path: rel,
+            action: Action::AddFrontmatter {
+                file: name.to_string(),
+                title,
+                original,
+                bytes,
+            },
+        });
+    }
+
+    fn skip_habit(&mut self, path: String, why: &'static str, repair: String) {
+        let finding = Diagnostic::new(
+            Severity::Warning,
+            HABIT_FRONTMATTER_MISSING,
+            format!("{path} has no frontmatter the bundle loader can read"),
+            RepairActor::AgentRunnable,
+            repair,
+        );
+        self.skipped.push(Skipped { path, finding, why });
+    }
+
+    fn still_needs(&self, path: &str) -> bool {
+        self.repairs.iter().any(|r| r.path == path)
+    }
+}
+
+/// Whether the bundle loader finds frontmatter in `text`: the rule of `split_frontmatter` in
+/// `ouro-mind`'s `bundle.rs`, whose failures doctor reports as `habit_frontmatter_missing`.
+fn loader_reads_frontmatter(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split_inclusive('\n');
+    lines.next().is_some_and(|first| first.trim_end() == "---")
+        && lines.any(|line| line.trim_end() == "---")
+}
+
+/// The text of the first level-1 `#` heading outside fenced and indented code, with its spaces
+/// collapsed and any closing `#`s dropped; `None` when there is none.
+fn first_heading(markdown: &str) -> Option<String> {
+    let mut fence: Option<(char, usize)> = None;
+    for line in markdown.lines() {
+        let text = line.trim_start_matches(' ');
+        let indented = line.len() - text.len() > 3;
+        let run = |mark: char| text.chars().take_while(|c| *c == mark).count();
+        if let Some((mark, len)) = fence {
+            if !indented && run(mark) >= len && text.trim_start_matches(mark).trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indented {
+            continue;
+        }
+        if let Some(mark) = ['`', '~'].into_iter().find(|m| run(*m) >= 3) {
+            fence = Some((mark, run(mark)));
+            continue;
+        }
+        let Some(rest) = text.strip_prefix('#') else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let mut words: Vec<&str> = rest.split_whitespace().collect();
+        if words.last().is_some_and(|w| w.chars().all(|c| c == '#')) {
+            words.pop();
+        }
+        if !words.is_empty() {
+            return Some(words.join(" "));
+        }
+    }
+    None
+}
+
+/// `title` as a quoted YAML scalar that the v1 and v2 frontmatter readers, which strip one pair
+/// of quotes and read no escapes, return unchanged; `None` when no quoting does that.
+fn quote(title: &str) -> Option<String> {
+    if title.chars().any(char::is_control) {
+        None
+    } else if !title.contains('\'') {
+        Some(format!("'{title}'"))
+    } else if !title.contains(['"', '\\']) {
+        Some(format!("\"{title}\""))
+    } else {
+        None
+    }
+}
+
+/// The mode of `meta` when group or other users have any access to it.
+#[cfg(unix)]
+fn loose(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+#[cfg(unix)]
+fn octal(mode: u32) -> String {
+    format!("{mode:04o}")
+}
+
+fn under(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+fn apply(root: &Path, repair: &Repair) -> io::Result<()> {
+    let path = under(root, &repair.path);
+    match &repair.action {
+        Action::CreateDir => create_private_dir(&path),
+        #[cfg(unix)]
+        Action::Chmod { to, .. } => set_mode(&path, *to),
+        Action::AddFrontmatter {
+            original, bytes, ..
+        } => replace_file(&path, original, bytes),
+    }
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, DIR_MODE);
+    builder.create(path)?;
+    // The umask can take bits off the mode `create` asked for: setting it again makes it exact.
+    #[cfg(unix)]
+    set_mode(path, DIR_MODE)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "it is now a link, and `--fix` does not follow links",
+        ));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Writes `bytes` over the file at `path` if it still holds `original`, through a temporary file
+/// beside it and a rename, so the file is never half-written, and with the original's permissions.
+fn replace_file(path: &Path, original: &[u8], bytes: &[u8]) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || fs::read(path)? != original {
+        return Err(io::Error::other(
+            "it changed while `--fix` ran, so nothing was written",
+        ));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.doctor-fix.tmp"));
+    let written = write_then_rename(&temp, path, bytes, meta.permissions());
+    if written.is_err() {
+        // Best effort: the temporary file is ours, and the original is untouched either way.
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+fn write_then_rename(
+    temp: &Path,
+    path: &Path,
+    bytes: &[u8],
+    permissions: fs::Permissions,
+) -> io::Result<()> {
+    let mut file = fs::File::create(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::set_permissions(temp, permissions)?;
+    fs::rename(temp, path)
+}
+
+/// Adds the hygiene findings the bundle loader does not report to a doctor report and recounts
+/// its summary. Returns how many repairs `--fix` would make.
+pub(crate) fn extend_doctor(daemon: &Daemon, report: &mut Value) -> usize {
+    let scan = Scan::of(daemon.bundle().root());
+    add_findings(report, &scan.diagnostics);
+    scan.repairs.len()
+}
+
+fn add_findings(report: &mut Value, findings: &[Diagnostic]) {
+    let Some(obj) = report.as_object_mut() else {
+        return;
+    };
+    let list = obj.entry("diagnostics").or_insert_with(|| json!([]));
+    let Some(list) = list.as_array_mut() else {
+        return;
+    };
+    list.extend(findings.iter().map(|d| json!(d)));
+    let count = |severity: &str| list.iter().filter(|d| d["severity"] == severity).count();
+    let counts = [
+        ("error", count("error")),
+        ("warning", count("warning")),
+        ("info", count("info")),
+    ];
+    if let Some(summary) = obj
+        .entry("summary")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    {
+        for (severity, n) in counts {
+            summary.insert(severity.to_string(), json!(n));
+        }
+    }
+}
+
+/// Every warning and error in `report` that `--fix` leaves: the scan's own, path by path, then
+/// each other finding as doctor reported it, with why `--fix` did not repair it.
+fn skipped_manual(scan: &Scan, report: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = scan
+        .skipped
+        .iter()
+        .map(|s| {
+            json!({
+                "path": s.path,
+                "code": s.finding.code,
+                "severity": s.finding.severity,
+                "actor": s.finding.actor,
+                "message": s.finding.message,
+                "repair": s.finding.repair,
+                "why": s.why,
+            })
+        })
+        .collect();
+    let findings = report["diagnostics"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    for d in findings {
+        let severity = d["severity"].as_str().unwrap_or_default();
+        let code = d["code"].as_str().unwrap_or_default();
+        if !matches!(severity, "warning" | "error") || HANDLED.contains(&code) {
+            continue;
+        }
+        let actor = d["actor"].as_str().unwrap_or("agent-runnable");
+        let why = match actor {
+            "human-required" => "human-required: only a person can make this repair",
+            "human-choice" => "human-choice: this repair is a person's decision",
+            _ => "`--fix` makes only the bundle-hygiene repairs, and this finding needs its own",
+        };
+        out.push(json!({
+            "code": code,
+            "severity": severity,
+            "actor": actor,
+            "message": d["message"],
+            "repair": d["repair"],
+            "why": why,
+        }));
+    }
+    out
+}
+
+fn skipped_lines(skipped: &[Value]) -> Vec<String> {
+    if skipped.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("left as it is ({}):", skipped.len())];
+    for s in skipped {
+        let why = s["why"].as_str().unwrap_or_default();
+        let line = match s["path"].as_str() {
+            Some(path) => format!("  {path}: {why}."),
+            None => {
+                let code = s["code"].as_str().unwrap_or_default();
+                let message = s["message"].as_str().unwrap_or_default();
+                format!("  {code}: {message} ({why}).")
+            }
+        };
+        match s["repair"].as_str().filter(|r| !r.is_empty()) {
+            Some(repair) => lines.push(format!("{line} Fix: {repair}")),
+            None => lines.push(line),
+        }
+    }
+    lines
+}
+
+fn repairs_count(n: usize) -> String {
+    if n == 1 {
+        "1 repair".to_string()
+    } else {
+        format!("{n} repairs")
+    }
+}
+
+/// `n` safe repairs, in words, for plain doctor's pointer to `--fix`.
+pub(crate) fn safe_repairs(n: usize) -> String {
+    if n == 1 {
+        "1 safe repair".to_string()
+    } else {
+        format!("{n} safe repairs")
+    }
+}
+
+fn left_note(skipped: &[Value]) -> String {
+    match skipped.len() {
+        0 => String::new(),
+        1 => "; 1 finding left for you or a person".to_string(),
+        n => format!("; {n} findings left for you or a person"),
+    }
+}
+
+fn doctor_report(daemon: &Daemon, scan: &Scan) -> Value {
+    let mut data = daemon.doctor();
+    imessage_health::extend_doctor(daemon, &mut data);
+    add_findings(&mut data, &scan.diagnostics);
+    data
+}
+
+fn outcome_for(agent: String, mut out: OutcomeBuilder, text: Vec<String>) -> ExecResult {
+    out.target = Some(AxRef {
+        kind: "bundle".into(),
+        id: agent,
+        name: None,
+    });
+    ExecResult::Outcome {
+        outcome: Box::new(out),
+        text: text.join("\n"),
+    }
+}
+
+/// `ouro-v2 doctor --fix`, or with `dry_run` the plan for it, which writes nothing.
+pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
+    let root = daemon.bundle().root().to_path_buf();
+    let scan = Scan::of(&root);
+    if dry_run {
+        return plan(daemon, agent, &scan);
+    }
+
+    let mut applied: Vec<&Repair> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    for repair in &scan.repairs {
+        match apply(&root, repair) {
+            Ok(()) => applied.push(repair),
+            Err(e) => failed.push(failure(repair, &e.to_string())),
+        }
+    }
+    let writes = applied.len();
+
+    // Check each repair against the disk and the loader, not against what was meant to happen.
+    let after = Scan::of(&root);
+    let reloaded = match Daemon::open(&root) {
+        Ok(daemon) => daemon,
+        Err(e) => {
+            let out = crate::daemon_error_outcome(
+                "doctor",
+                &e,
+                "agent-runnable",
+                &format!("run `{TOOL_NAME} doctor --json` to see what stops the bundle loading"),
+            );
+            let text = format!("{TOOL_NAME}: the bundle no longer loads: {e}");
+            return outcome_for(agent, out, vec![text]);
+        }
+    };
+    let loads_paused = |file: &str| {
+        reloaded.bundle().habits.iter().any(|h| {
+            h.file == file && h.status.as_deref() == Some("paused") && !h.frontmatter.is_empty()
+        })
+    };
+    applied.retain(|repair| {
+        let held = match &repair.action {
+            Action::AddFrontmatter { file, .. } => loads_paused(file),
+            _ => !after.still_needs(&repair.path),
+        };
+        if !held {
+            failed.push(failure(repair, "written, but doctor still finds it"));
+        }
+        held
+    });
+
+    let data_report = doctor_report(&reloaded, &after);
+    let skipped = skipped_manual(&after, &data_report);
+    let ok = data_report["ok"] == json!(true);
+    let mut data = data_report;
+    data["fix"] = json!({
+        "dry_run": false,
+        "writes": writes,
+        "applied": applied.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        "planned": [],
+        "failed": failed,
+        "skipped_manual": skipped,
+    });
+
+    let mut text = Vec::new();
+    let mut out = if let Some(first) = failed.first() {
+        let path = first["path"].as_str().unwrap_or_default().to_string();
+        let mut out = OutcomeBuilder::failed(
+            "doctor",
+            AxErrorShape {
+                code: "fix_failed".into(),
+                exit: EXIT_ERROR,
+                thing: path.clone(),
+                problem: format!(
+                    "{} of {} repairs did not take: {}",
+                    failed.len(),
+                    scan.repairs.len(),
+                    first["error"].as_str().unwrap_or_default()
+                ),
+                fix: Some(format!(
+                    "check who owns {path} and whether it can be written, then run `{TOOL_NAME} doctor --fix` again"
+                )),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: Some(json!({"failed": failed})),
+            },
+        );
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(false),
+            how: "re-scanned each repaired path after writing it: these repairs did not take"
+                .into(),
+        };
+        text.push(out.summary.clone());
+        out
+    } else {
+        let summary = if applied.is_empty() {
+            format!("nothing to fix{}", left_note(&skipped))
+        } else {
+            format!(
+                "made {}{}",
+                repairs_count(applied.len()),
+                left_note(&skipped)
+            )
+        };
+        let mut out = OutcomeBuilder::done("doctor", &summary);
+        out.findings = !ok;
+        out.postcondition = Postcondition {
+            checked: true,
+            holds: Some(true),
+            how: if applied.is_empty() {
+                "scanned state/media, state/senses, state/sense-tokens and habits/: nothing needed a repair".into()
+            } else {
+                "re-scanned each repaired path after writing it and reloaded the bundle: none still needs its repair, and the loader reads each repaired habit as paused".into()
+            },
+        };
+        text.push(summary);
+        out
+    };
+    text.extend(applied.iter().map(|r| format!("  {}", r.describe(true))));
+    text.extend(skipped_lines(&skipped));
+    out.next = if skipped.is_empty() {
+        vec![next_step(
+            format!("{TOOL_NAME} bundle inspect --json"),
+            "inspect the bundle's lanes and files",
+        )]
+    } else {
+        vec![next_step(
+            format!("{TOOL_NAME} doctor --json"),
+            "see each finding left, with who repairs it",
+        )]
+    };
+    out.data = Some(data);
+    outcome_for(agent, out, text)
+}
+
+fn failure(repair: &Repair, error: &str) -> Value {
+    let mut entry = repair.to_json();
+    entry["error"] = json!(error);
+    entry
+}
+
+fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
+    let mut data = doctor_report(daemon, scan);
+    let skipped = skipped_manual(scan, &data);
+    let ok = data["ok"] == json!(true);
+    let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
+    data["fix"] = json!({
+        "dry_run": true,
+        "writes": 0,
+        "applied": [],
+        "planned": planned,
+        "failed": [],
+        "skipped_manual": skipped,
+    });
+    let n = scan.repairs.len();
+    let left = left_note(&skipped);
+    let (summary, head) = if n == 0 {
+        (
+            format!("dry run: nothing to fix{left}"),
+            format!("nothing to fix (dry run){left}"),
+        )
+    } else {
+        (
+            format!("dry run: would make {}{left}", repairs_count(n)),
+            format!(
+                "would make {} (dry run: nothing was written){left}",
+                repairs_count(n)
+            ),
+        )
+    };
+    let mut out = OutcomeBuilder::done("doctor", &summary);
+    out.state = OutcomeState::Planned;
+    out.findings = !ok;
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "dry run: planned each repair from a scan of state/ and habits/ and wrote nothing"
+            .into(),
+    };
+    out.next = if n == 0 {
+        vec![next_step(
+            format!("{TOOL_NAME} doctor --json"),
+            "see each finding, with who repairs it",
+        )]
+    } else {
+        vec![NextStep {
+            command: format!("{TOOL_NAME} doctor --fix --json"),
+            why: format!("make the {} listed in data.fix.planned", repairs_count(n)),
+        }]
+    };
+    out.data = Some(data);
+    let mut text = vec![head];
+    text.extend(
+        scan.repairs
+            .iter()
+            .map(|r| format!("  {}", r.describe(false))),
+    );
+    text.extend(skipped_lines(&skipped));
+    outcome_for(agent, out, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_heading, loader_reads_frontmatter, quote};
+
+    #[test]
+    fn the_title_is_the_first_level_one_heading_outside_code() {
+        let cases = [
+            ("# Plain\n", Some("Plain")),
+            ("#tag line\n## Second\n# Real one\n", Some("Real one")),
+            ("~~~\n# in a tilde fence\n~~~\n# After\n", Some("After")),
+            ("````\n```\n# still fenced\n````\n# Out\n", Some("Out")),
+            (
+                "    # indented code\n   # three spaces is a heading\n",
+                Some("three spaces is a heading"),
+            ),
+            ("# #\n#\n# C# notes #\n", Some("C# notes")),
+            ("```\n# never closed\n", None),
+            ("No heading at all.\n", None),
+        ];
+        for (markdown, want) in cases {
+            assert_eq!(first_heading(markdown).as_deref(), want, "{markdown:?}");
+        }
+    }
+
+    #[test]
+    fn titles_are_quoted_so_both_readers_return_them_unchanged() {
+        assert_eq!(quote("Plain: yes").as_deref(), Some("'Plain: yes'"));
+        assert_eq!(quote("It's").as_deref(), Some("\"It's\""));
+        assert_eq!(quote("It's \"both\""), None);
+        assert_eq!(quote("It's a back\\slash"), None);
+        assert_eq!(quote("bell\u{7}"), None);
+    }
+
+    #[test]
+    fn frontmatter_is_found_by_the_loader_rule() {
+        assert!(loader_reads_frontmatter("---\n---\n"));
+        assert!(loader_reads_frontmatter(
+            "\u{feff}---\r\ntitle: x\r\n---\r\nbody"
+        ));
+        assert!(loader_reads_frontmatter("--- \ntitle: x\n---"));
+        assert!(!loader_reads_frontmatter("---\ntitle: x\n"));
+        assert!(!loader_reads_frontmatter("\n---\ntitle: x\n---\n"));
+        assert!(!loader_reads_frontmatter(""));
+    }
+}

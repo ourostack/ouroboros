@@ -12,6 +12,7 @@
 mod acp;
 pub mod ax;
 pub mod chat;
+mod doctor_fix;
 mod serve;
 pub mod updater;
 
@@ -230,12 +231,22 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "doctor",
         aliases: &[],
-        summary: "Check the bundle, lanes, plugins, sandbox, live senses, and stuck runtime work and name who repairs each finding",
+        summary: "Check the bundle, lanes, plugins, sandbox, live senses, and stuck runtime work and name who repairs each finding; --fix makes the safe bundle-hygiene repairs",
         effect: AxEffect::Private,
-        read_only: true,
+        read_only: false,
         protocol: false,
-        flags: &[BUNDLE],
-        refusals: &["bundle_unreadable"],
+        flags: &[
+            BUNDLE,
+            Flag::bool_opt(
+                "fix",
+                "Make the safe bundle-hygiene repairs: create state/media and state/senses, make them and the sense tokens private (Unix), and add paused frontmatter to habit files that have none; data.fix lists each repair and every finding left",
+            ),
+            Flag::bool_opt(
+                "dry-run",
+                "With --fix: list the repairs it would make in data.fix.planned and write nothing",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "fix_failed"],
         example: "ouro-v2 doctor --json",
     },
     Command {
@@ -570,7 +581,7 @@ fn command_manifest(c: &Command) -> Value {
         "whoSees": c.effect.who_sees(),
         "readOnly": c.read_only,
         "needsWhy": false,
-        "dryRun": false,
+        "dryRun": c.flags.iter().any(|f| f.name == "dry-run"),
         "runs": true,
         "summary": c.summary,
         "usage": command_usage(c),
@@ -2385,6 +2396,17 @@ fn execute(
         });
     }
 
+    if p.command == "doctor" && has(p, "dry-run") && !has(p, "fix") {
+        return Err(Usage {
+            thing: "--dry-run".into(),
+            problem: "--dry-run previews --fix, which was not given".into(),
+            fix: format!(
+                "run `{TOOL_NAME} doctor --fix --dry-run` to see the repairs, or drop --dry-run"
+            ),
+            valid: vec!["--fix".into(), "--fix --dry-run".into()],
+        });
+    }
+
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let bundle_dir = match resolve_bundle_dir(p) {
@@ -2567,9 +2589,11 @@ fn execute(
         }
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
+        "doctor" if has(p, "fix") => doctor_fix::run(&daemon, agent, has(p, "dry-run")),
         "doctor" => {
             let mut data = daemon.doctor();
             imessage_health::extend_doctor(&daemon, &mut data);
+            let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let ok = data["ok"] == json!(true);
             let summary = if ok {
                 "no problems found".to_string()
@@ -2595,6 +2619,14 @@ fn execute(
                 }
                 lines.join("\n")
             };
+            let text = if repairs > 0 {
+                format!(
+                    "{text}\n  {} ready: `{TOOL_NAME} doctor --fix --dry-run` lists them, `{TOOL_NAME} doctor --fix` makes them",
+                    doctor_fix::safe_repairs(repairs)
+                )
+            } else {
+                text
+            };
             let mut out = OutcomeBuilder::done("doctor", &summary);
             out.target = Some(AxRef {
                 kind: "bundle".into(),
@@ -2605,7 +2637,7 @@ fn execute(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "completed bundle manifest, provider lane, plugin, sense health (sense-imessage and sense-ahp /health), sandbox, and runtime self-healing (stuck turns, unresolved sends, failing habits) checks"
+                how: "completed bundle manifest, provider lane, plugin, sense health (sense-imessage and sense-ahp /health), sandbox, runtime self-healing (stuck turns, unresolved sends, failing habits), and state folder and sense-token permission checks"
                     .into(),
             };
             out.data = Some(data);
@@ -2613,6 +2645,18 @@ fn execute(
                 format!("{TOOL_NAME} bundle inspect --json"),
                 "inspect the bundle's lanes and files",
             )];
+            if repairs > 0 {
+                out.next.insert(
+                    0,
+                    next_step(
+                        format!("{TOOL_NAME} doctor --fix --dry-run --json"),
+                        format!(
+                            "see the {} `doctor --fix` would make, without writing",
+                            doctor_fix::safe_repairs(repairs)
+                        ),
+                    ),
+                );
+            }
             ExecResult::Outcome {
                 outcome: Box::new(out),
                 text,
