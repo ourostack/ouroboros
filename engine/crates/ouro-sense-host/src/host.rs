@@ -37,7 +37,7 @@ use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectStatus,
-    SideEffectWithPayloadOutcome, TurnRecovery, TurnStart, TurnStatus,
+    SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::policy::ApprovalStage;
@@ -153,6 +153,11 @@ enum IngressApprovalContext {
     NoneOpen,
     /// This exact approval card was outstanding when this inbound message arrived.
     Open(InboundApprovalBinding),
+}
+
+struct PlannedRetry {
+    key: String,
+    expected_digest: String,
 }
 
 struct Job {
@@ -2749,20 +2754,26 @@ impl Host {
     }
 
     /// Resolves the exact `(checkpoint_id, digest)` atomically paired write-once with a
-    /// journaled outbound approval card payload before retrying it, verifying any digest
-    /// carried in `params.composed_ui`. Legacy rows lacking an atomically paired identity
-    /// return `None` and NEVER mark any pending approval card delivered.
+    /// journaled outbound approval card payload before retrying it, verifying BOTH that the
+    /// journal row's digest matches the canonical SHA-256 digest of the stored payload AND
+    /// any digest carried in `params.composed_ui`. Legacy or mismatched rows return `None`
+    /// and NEVER mark any pending approval card delivered.
     fn outbound_approval_identity(
         &self,
         key: &str,
         params: &OutboundParams,
     ) -> Option<ApprovalIdentity> {
-        let stored = self
-            .inner
-            .store
-            .side_effect_payload_with_approval(key)
-            .ok()
-            .flatten()?;
+        let (Some(rec), Some(stored)) = self.inner.store.get_side_effect_and_payload(key).ok()?
+        else {
+            return None;
+        };
+        if rec.digest.is_empty() {
+            return None;
+        }
+        let stored_digest = digest_of(&stored.payload);
+        if !ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes()) {
+            return None;
+        }
         let bound = stored.approval()?.clone();
         if !stored_payload_matches_approval(&stored, &bound.checkpoint_id, &bound.digest) {
             return None;
@@ -2777,6 +2788,29 @@ impl Host {
             checkpoint_id: bound.checkpoint_id,
             digest: bound.digest,
         })
+    }
+
+    /// Verifies in a single SQLite read-snapshot that `key` holds BOTH a receipted
+    /// `side_effect_journal` row and a stored approval payload for `(checkpoint_id, digest)`
+    /// whose canonical SHA-256 digest matches `side_effect_journal.digest`.
+    fn verified_delivered_approval_pair(
+        &self,
+        key: &str,
+        checkpoint_id: &str,
+        digest: &str,
+    ) -> bool {
+        let Ok((Some(rec), Some(stored))) = self.inner.store.get_side_effect_and_payload(key)
+        else {
+            return false;
+        };
+        if rec.receipt.is_none() || rec.digest.is_empty() {
+            return false;
+        }
+        if !stored_payload_matches_approval(&stored, checkpoint_id, digest) {
+            return false;
+        }
+        let stored_digest = digest_of(&stored.payload);
+        ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes())
     }
 
     fn send_journaled(
@@ -2795,6 +2829,11 @@ impl Host {
                 && payload_digest
                     .as_deref()
                     .is_none_or(|d| ct_eq_bytes(d.as_bytes(), identity.digest.as_bytes()))
+                && host.verified_delivered_approval_pair(
+                    &out_key,
+                    &identity.checkpoint_id,
+                    &identity.digest,
+                )
             {
                 host.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
             }
@@ -3045,21 +3084,63 @@ impl Host {
         self.execute_recovery(link, retries, replays);
     }
 
-    fn plan_recovery(&self, sense_id: &str) -> (Vec<(String, OutboundParams)>, Vec<Job>) {
+    /// Verifies in a single SQLite read-snapshot that `key` holds an `attempted`
+    /// `side_effect_journal` row whose non-empty digest matches BOTH `expected_digest` AND
+    /// the canonical SHA-256 digest of the paired `side_effect_payloads` row.
+    fn verified_side_effect_retry_pair(
+        &self,
+        key: &str,
+        expected_digest: &str,
+    ) -> Option<StoredSideEffectPayload> {
+        if expected_digest.is_empty() {
+            return None;
+        }
+        let (Some(rec), Some(stored)) = self.inner.store.get_side_effect_and_payload(key).ok()?
+        else {
+            return None;
+        };
+        if rec.status != SideEffectStatus::Attempted || rec.digest.is_empty() {
+            return None;
+        }
+        if !ct_eq_bytes(rec.digest.as_bytes(), expected_digest.as_bytes()) {
+            return None;
+        }
+        let stored_digest = digest_of(&stored.payload);
+        if !ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes()) {
+            return None;
+        }
+        Some(stored)
+    }
+
+    fn plan_recovery(&self, sense_id: &str) -> (Vec<PlannedRetry>, Vec<Job>) {
         let store = &self.inner.store;
         let now = self.now();
         let mut retries = Vec::new();
         let mut replays = Vec::new();
         if let Ok(effects) = store.recover_side_effects(now) {
             for eff in effects {
-                let payload = store
-                    .side_effect_payload(&eff.idempotency_key)
-                    .ok()
-                    .flatten();
-                let params = payload
-                    .as_ref()
-                    .and_then(|v| serde_json::from_value::<OutboundParams>(v.clone()).ok());
-                let Some(params) = params else {
+                let (journal, stored) =
+                    match store.get_side_effect_and_payload(&eff.idempotency_key) {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            self.alert(
+                                "outbound_unknown",
+                                &eff.idempotency_key,
+                                "could not read journaled outbound payload pair; not resending",
+                            );
+                            continue;
+                        }
+                    };
+                let Some(stored) = stored else {
+                    self.alert(
+                        "outbound_unknown",
+                        &eff.idempotency_key,
+                        "no stored payload to resend",
+                    );
+                    continue;
+                };
+                let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone())
+                else {
                     self.alert(
                         "outbound_unknown",
                         &eff.idempotency_key,
@@ -3080,7 +3161,35 @@ impl Host {
                 }
                 match eff.decision {
                     RecoveryDecision::RetrySameKey => {
-                        retries.push((eff.idempotency_key, params));
+                        let Some(rec) = journal.as_ref() else {
+                            self.alert(
+                                "outbound_unknown",
+                                &eff.idempotency_key,
+                                "no journal record found for outbound retry",
+                            );
+                            continue;
+                        };
+                        if rec.status != SideEffectStatus::Attempted {
+                            continue;
+                        }
+                        let stored_digest = digest_of(&stored.payload);
+                        let digest_ok = !eff.digest.is_empty()
+                            && !rec.digest.is_empty()
+                            && ct_eq_bytes(rec.digest.as_bytes(), eff.digest.as_bytes())
+                            && ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes());
+                        if !digest_ok {
+                            let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
+                            self.alert(
+                                "outbound_digest_mismatch",
+                                &eff.idempotency_key,
+                                "journaled outbound digest does not match stored payload; quarantined without resending",
+                            );
+                            continue;
+                        }
+                        retries.push(PlannedRetry {
+                            key: eff.idempotency_key,
+                            expected_digest: eff.digest,
+                        });
                     }
                     RecoveryDecision::NeedsReconcile | RecoveryDecision::Unknown => {
                         self.alert(
@@ -3119,15 +3228,45 @@ impl Host {
     fn execute_recovery(
         &self,
         link: &Arc<SenseLink>,
-        retries: Vec<(String, OutboundParams)>,
+        retries: Vec<PlannedRetry>,
         replays: Vec<Job>,
     ) {
         let store = &self.inner.store;
         let now = self.now();
-        for (key, params) in retries {
-            if store.retry_with_same_key(&key, now).is_ok() {
-                let approval = self.outbound_approval_identity(&key, &params);
-                self.send_journaled(link, &key, &params, approval);
+        for retry in retries {
+            let Some(stored) =
+                self.verified_side_effect_retry_pair(&retry.key, &retry.expected_digest)
+            else {
+                if let Ok((Some(cur), Some(cur_stored))) =
+                    store.get_side_effect_and_payload(&retry.key)
+                    && cur.status == SideEffectStatus::Attempted
+                    && (cur.digest.is_empty()
+                        || !ct_eq_bytes(
+                            cur.digest.as_bytes(),
+                            digest_of(&cur_stored.payload).as_bytes(),
+                        ))
+                {
+                    let _ = store.quarantine_side_effect(&retry.key, now);
+                    self.alert(
+                        "outbound_digest_mismatch",
+                        &retry.key,
+                        "journaled outbound digest does not match stored payload; quarantined without resending",
+                    );
+                }
+                continue;
+            };
+            let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone())
+            else {
+                self.alert(
+                    "outbound_unknown",
+                    &retry.key,
+                    "no stored payload to resend",
+                );
+                continue;
+            };
+            if store.retry_with_same_key(&retry.key, now).is_ok() {
+                let approval = self.outbound_approval_identity(&retry.key, &params);
+                self.send_journaled(link, &retry.key, &params, approval);
             }
         }
         for job in replays {
