@@ -668,7 +668,7 @@ fn concurrent_sqlite_connections_cas_pending_to_executing_allows_exactly_one_win
         assert!(seen_b.checkpoint.stage.is_pending());
 
         let mut executing = cp.clone();
-        executing.stage = ApprovalStage::Executing { approved: true };
+        executing.stage = ApprovalStage::executing_unowned(true);
 
         let barrier = Arc::new(Barrier::new(2));
         let sa = store_a.clone();
@@ -703,7 +703,7 @@ fn concurrent_sqlite_connections_cas_pending_to_executing_allows_exactly_one_win
         assert_eq!(after.generation, 2);
         assert_eq!(
             after.checkpoint.stage,
-            ApprovalStage::Executing { approved: true }
+            ApprovalStage::executing_unowned(true)
         );
     }
 }
@@ -779,6 +779,40 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
 
         fn remove(&self, id: &str) -> std::result::Result<(), ApprovalError> {
             self.inner.remove(id)
+        }
+
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ouro_core::policy::ApprovalDisposition,
+        ) -> std::result::Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> std::result::Result<Option<ouro_core::policy::ApprovalDisposition>, ApprovalError>
+        {
+            self.inner.disposition(checkpoint_id)
+        }
+
+        fn retire_with_disposition(
+            &self,
+            id: &str,
+            disposition: ouro_core::policy::ApprovalDisposition,
+        ) -> std::result::Result<(), ApprovalError> {
+            self.inner.retire_with_disposition(id, disposition)
+        }
+
+        fn retire_if_generation_with_disposition(
+            &self,
+            id: &str,
+            expected_generation: u64,
+            disposition: ouro_core::policy::ApprovalDisposition,
+        ) -> std::result::Result<bool, ApprovalError> {
+            self.inner
+                .retire_if_generation_with_disposition(id, expected_generation, disposition)
         }
     }
 
@@ -938,5 +972,245 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
         runs.load(Ordering::SeqCst),
         1,
         "consequential tool must execute at most once across concurrent SQLite connections"
+    );
+}
+
+#[test]
+fn live_executing_owner_blocks_competing_sqlite_recovery_and_preserves_real_result() {
+    use ouro_core::exec::{
+        CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StopReason,
+        ToolContext, ToolExecutor, ToolOutcome,
+    };
+    use ouro_core::hooks::Hooks;
+    use ouro_core::message::{ContentBlock, Effect, Message, ToolDescriptor};
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage, PolicyEngine};
+    use ouro_core::redact::SecretRedactor;
+    use ouro_core::telemetry::NullSink;
+    use ouro_core::turn::{
+        TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
+        resume_turn_durable_with_liveness, run_turn,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    struct ResultModel;
+    impl ModelExecutor for ResultModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let result = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                });
+            let events = match result {
+                Some(r) => vec![
+                    Ok(ModelEvent::TextDelta(format!("result:{r}"))),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ],
+                None => vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "call-live",
+                        "deploy",
+                        json!({"release": "v2"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ],
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    struct HoldingDeploy {
+        runs: Arc<AtomicUsize>,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ToolExecutor for HoldingDeploy {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("deploy", "Deploy", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutcome::ok(format!("real-run-{n}"))
+        }
+    }
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let clock = ManualClock::new(10_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let redactor = SecretRedactor::new();
+    let setup_tool = HoldingDeploy {
+        runs: Arc::clone(&runs),
+        entered: Mutex::new(None),
+        release: Mutex::new(None),
+    };
+    let model = ResultModel;
+    let mut cfg = TurnConfig::new("bundle", "sess-live-owner", "outward", "test-model");
+    cfg.trust = Trust::Family;
+    let deps = TurnDeps {
+        model: &model,
+        tools: &setup_tool,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &store_a,
+        telemetry: &NullSink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&deps, &cfg, &mut history, Message::user_text("ship")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // Process 1 claims Pending -> Executing and pauses mid-flight inside the tool.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let p1_store = store_a.clone();
+    let p1_runs = Arc::clone(&runs);
+    let mut p1_history = history.clone();
+    let p1_answer = answer.clone();
+    let p1_cfg = cfg.clone();
+    let p1 = std::thread::spawn(move || {
+        let clock = ManualClock::new(10_000);
+        let rng = SeqRng::default();
+        let cancel = CancelToken::new();
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let tool = HoldingDeploy {
+            runs: p1_runs,
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        };
+        let model = ResultModel;
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &p1_store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        resume_turn_durable(
+            &deps,
+            &p1_cfg,
+            &mut p1_history,
+            &p1_answer,
+            TurnObserver::default(),
+            None,
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Process 1 entered tool execution");
+
+    let mid_flight = store_b
+        .get_approval_with_generation(&cp.id)
+        .unwrap()
+        .expect("checkpoint still in SQLite during live execution");
+    assert!(matches!(
+        mid_flight.checkpoint.stage,
+        ApprovalStage::Executing {
+            approved: true,
+            owner_pid,
+            lease_expires_at_ms,
+            ..
+        } if owner_pid == std::process::id() && lease_expires_at_ms > 10_000
+    ));
+
+    // Process 2 reads Executing on a second SQLite connection while Process 1 is alive:
+    // MUST refuse recovery with AlreadyClaimed without mutating or retiring the checkpoint.
+    let mut p2_history = history.clone();
+    let p2_deps = TurnDeps {
+        approvals: &store_b,
+        ..deps
+    };
+    let p2_report = resume_turn_durable_with_liveness(
+        &p2_deps,
+        &cfg,
+        &mut p2_history,
+        &answer,
+        TurnObserver::default(),
+        None,
+        &|_| true,
+    );
+    assert!(matches!(
+        p2_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+    ));
+    assert!(!p2_report.checkpoint_retired);
+    assert!(p2_report.disposition.is_none());
+    let still_executing = store_b
+        .get_approval_with_generation(&cp.id)
+        .unwrap()
+        .expect("Process 2 must NOT retire live Executing checkpoint");
+    assert_eq!(still_executing.generation, mid_flight.generation);
+    assert!(matches!(
+        still_executing.checkpoint.stage,
+        ApprovalStage::Executing { approved: true, .. }
+    ));
+    assert_eq!(store_b.approval_disposition(&cp.id).unwrap(), None);
+
+    // Release Process 1: it finishes execution, wins Executing -> Executed CAS, preserves its
+    // real tool result, records Executed in shared ArcStore, and retires the checkpoint cleanly.
+    let _ = release_tx.send(());
+    let p1_report = p1.join().unwrap();
+    assert!(
+        matches!(
+            p1_report.result,
+            Ok(TurnOutcome::Completed { ref text, .. }) if text == "result:real-run-1"
+        ),
+        "{p1_report:?}"
+    );
+    assert!(p1_report.checkpoint_retired);
+    assert_eq!(p1_report.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(store_a.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        store_a.approval_disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
     );
 }

@@ -28,6 +28,35 @@ pub fn approval_digest(
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Default lease duration (90 seconds) for an in-flight [`ApprovalStage::Executing`] claim.
+pub const DEFAULT_EXECUTION_LEASE_MS: u64 = 90_000;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Authoritative final outcome of an approval checkpoint, persisted in shared runtime storage
+/// keyed by `checkpoint_id` before any entry point retires the checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDisposition {
+    /// The approved tool call ran to completion and its result was committed to history.
+    Executed,
+    /// The tool call was denied by the approver and never ran.
+    Denied,
+    /// A prior attempt crashed while the approved tool was executing (or the outcome could not
+    /// be confirmed); its real-world outcome is unknown and must be verified rather than assumed.
+    InterruptedUnknown,
+    /// The approval checkpoint expired before the gated tool call ran.
+    Expired,
+    /// Approval resume failed before execution completed or could be confirmed.
+    Failed,
+}
+
 /// Durable progress of a suspended approval checkpoint across crash-restart boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
@@ -36,7 +65,20 @@ pub enum ApprovalStage {
     #[default]
     Pending,
     /// The approved (or denied) step is currently executing; never start it a second time.
-    Executing { approved: bool },
+    /// Carries cross-process ownership and lease metadata so competing processes never treat
+    /// a live in-flight execution as a crash. Legacy blobs lacking lease fields deserialize
+    /// with zeros/empty strings and are treated as unowned/expired.
+    Executing {
+        approved: bool,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        owner_pid: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        owner_host: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        claim_id: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        lease_expires_at_ms: u64,
+    },
     /// The approved (or denied) step finished and produced `results`; the post-tool reply may
     /// still need to finish before the checkpoint is removed.
     Executed {
@@ -52,6 +94,34 @@ pub enum ApprovalStage {
 impl ApprovalStage {
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
+    }
+
+    /// Constructs an unowned/expired `Executing` stage (matching legacy pre-lease rows).
+    pub fn executing_unowned(approved: bool) -> Self {
+        Self::Executing {
+            approved,
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: String::new(),
+            lease_expires_at_ms: 0,
+        }
+    }
+
+    /// Constructs a lease-owned `Executing` stage for a live claimant process.
+    pub fn executing(
+        approved: bool,
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+    ) -> Self {
+        Self::Executing {
+            approved,
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+        }
     }
 }
 
@@ -181,15 +251,64 @@ pub trait ApprovalStore: Send + Sync {
     fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError>;
     /// Single use: removing is what makes a nonce unreplayable.
     fn remove(&self, id: &str) -> Result<(), ApprovalError>;
+
+    /// Persists the authoritative final [`ApprovalDisposition`] for `checkpoint_id` in shared
+    /// storage (write-once: the first recorded disposition stands).
+    fn record_disposition(
+        &self,
+        checkpoint_id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<(), ApprovalError> {
+        let _ = (checkpoint_id, disposition);
+        Ok(())
+    }
+
+    /// Reads the authoritative final [`ApprovalDisposition`] recorded for `checkpoint_id`, if any.
+    fn disposition(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+        let _ = checkpoint_id;
+        Ok(None)
+    }
+
+    /// Durably records `disposition` for `id` BEFORE retiring (deleting) the checkpoint.
+    /// SQLite implementations commit both in a single atomic `IMMEDIATE` transaction.
+    fn retire_with_disposition(
+        &self,
+        id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<(), ApprovalError> {
+        self.record_disposition(id, disposition)?;
+        self.remove(id)
+    }
+
+    /// Conditionally deletes `id` iff its stored generation equals `expected_generation`,
+    /// durably recording `disposition` iff the deletion succeeded.
+    fn retire_if_generation_with_disposition(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+    ) -> Result<bool, ApprovalError> {
+        let removed = self.remove_if_generation(id, expected_generation)?;
+        if removed {
+            self.record_disposition(id, disposition)?;
+        }
+        Ok(removed)
+    }
 }
 
 #[derive(Default)]
-pub struct MemoryApprovalStore(Mutex<HashMap<String, StoredApproval>>);
+pub struct MemoryApprovalStore {
+    approvals: Mutex<HashMap<String, StoredApproval>>,
+    dispositions: Mutex<HashMap<String, ApprovalDisposition>>,
+}
 
 impl ApprovalStore for MemoryApprovalStore {
     fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
         let mut guard = self
-            .0
+            .approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         match guard.get_mut(&c.id) {
@@ -216,7 +335,7 @@ impl ApprovalStore for MemoryApprovalStore {
 
     fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
         Ok(self
-            .0
+            .approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
             .get(id)
@@ -229,7 +348,7 @@ impl ApprovalStore for MemoryApprovalStore {
         updated: &ApprovalCheckpoint,
     ) -> Result<bool, ApprovalError> {
         let mut guard = self
-            .0
+            .approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         let Some(existing) = guard.get_mut(&updated.id) else {
@@ -249,7 +368,7 @@ impl ApprovalStore for MemoryApprovalStore {
         expected_generation: u64,
     ) -> Result<bool, ApprovalError> {
         let mut guard = self
-            .0
+            .approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         if guard
@@ -265,7 +384,7 @@ impl ApprovalStore for MemoryApprovalStore {
 
     fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
         let guard = self
-            .0
+            .approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
         let mut out: Vec<ApprovalCheckpoint> = guard
@@ -278,11 +397,38 @@ impl ApprovalStore for MemoryApprovalStore {
     }
 
     fn remove(&self, id: &str) -> Result<(), ApprovalError> {
-        self.0
+        self.approvals
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
             .remove(id);
         Ok(())
+    }
+
+    fn record_disposition(
+        &self,
+        checkpoint_id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<(), ApprovalError> {
+        let mut guard = self
+            .dispositions
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        guard
+            .entry(checkpoint_id.to_string())
+            .or_insert(disposition);
+        Ok(())
+    }
+
+    fn disposition(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+        Ok(self
+            .dispositions
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?
+            .get(checkpoint_id)
+            .copied())
     }
 }
 
@@ -297,10 +443,28 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Validates exact digest and approver trust against `checkpoint` without touching the store.
+pub fn validate_answer_against_checkpoint(
+    answer: &ApprovalAnswer,
+    checkpoint: &ApprovalCheckpoint,
+) -> Result<(), ApprovalError> {
+    let recomputed = checkpoint.recompute_digest();
+    if !ct_eq(answer.digest.as_bytes(), checkpoint.digest.as_bytes())
+        || !ct_eq(recomputed.as_bytes(), checkpoint.digest.as_bytes())
+    {
+        return Err(ApprovalError::DigestMismatch);
+    }
+    if answer.actor_trust < checkpoint.min_approver_trust {
+        return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
+    }
+    Ok(())
+}
+
 /// Validates exact digest, expiry and approver trust without consuming the checkpoint, returning
 /// both the checkpoint and its store generation for atomic CAS transitions (expired pending
-/// checkpoints are removed conditionally on the observed generation). Once a checkpoint has moved
-/// past [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
+/// checkpoints are retired conditionally on the observed generation with
+/// [`ApprovalDisposition::Expired`]). Once a checkpoint has moved past
+/// [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
 /// losing the already-resolved step.
 pub fn peek_answer_with_generation(
     store: &dyn ApprovalStore,
@@ -312,22 +476,18 @@ pub fn peek_answer_with_generation(
         .ok_or_else(|| ApprovalError::Unknown(answer.checkpoint_id.clone()))?;
     let checkpoint = &stored.checkpoint;
     if checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms {
-        let removed = store.remove_if_generation(&checkpoint.id, stored.generation)?;
+        let removed = store.retire_if_generation_with_disposition(
+            &checkpoint.id,
+            stored.generation,
+            ApprovalDisposition::Expired,
+        )?;
         return if removed {
             Err(ApprovalError::Expired)
         } else {
             Err(ApprovalError::AlreadyClaimed(checkpoint.id.clone()))
         };
     }
-    let recomputed = checkpoint.recompute_digest();
-    if !ct_eq(answer.digest.as_bytes(), checkpoint.digest.as_bytes())
-        || !ct_eq(recomputed.as_bytes(), checkpoint.digest.as_bytes())
-    {
-        return Err(ApprovalError::DigestMismatch);
-    }
-    if answer.actor_trust < checkpoint.min_approver_trust {
-        return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
-    }
+    validate_answer_against_checkpoint(answer, checkpoint)?;
     Ok(stored)
 }
 

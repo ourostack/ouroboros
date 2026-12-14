@@ -3,8 +3,18 @@
 use crate::error::{ArcError, Result};
 use crate::store::ArcStore;
 use crate::util::{from_i64, to_i64};
-use ouro_core::policy::{ApprovalCheckpoint, ApprovalError, ApprovalStore, StoredApproval};
+use ouro_core::policy::{
+    ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
+};
 use rusqlite::{OptionalExtension, params};
+
+/// Key prefix in `side_effect_payloads` for authoritative shared approval dispositions keyed by
+/// `checkpoint_id` (machine-local runtime state, never exported into git).
+const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
+
+fn approval_disposition_key(checkpoint_id: &str) -> String {
+    format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
+}
 
 fn store_err(e: ArcError) -> ApprovalError {
     ApprovalError::Store(e.to_string())
@@ -80,9 +90,119 @@ impl ApprovalStore for ArcStore {
         })
         .map_err(store_err)
     }
+
+    fn record_disposition(
+        &self,
+        checkpoint_id: &str,
+        disposition: ApprovalDisposition,
+    ) -> std::result::Result<(), ApprovalError> {
+        self.record_approval_disposition(checkpoint_id, disposition)
+            .map_err(store_err)
+    }
+
+    fn disposition(
+        &self,
+        checkpoint_id: &str,
+    ) -> std::result::Result<Option<ApprovalDisposition>, ApprovalError> {
+        self.approval_disposition(checkpoint_id).map_err(store_err)
+    }
+
+    fn retire_with_disposition(
+        &self,
+        id: &str,
+        disposition: ApprovalDisposition,
+    ) -> std::result::Result<(), ApprovalError> {
+        self.retire_approval_with_disposition(id, disposition)
+            .map_err(store_err)
+    }
+
+    fn retire_if_generation_with_disposition(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.retire_approval_if_generation_with_disposition(id, expected_generation, disposition)
+            .map_err(store_err)
+    }
 }
 
 impl ArcStore {
+    /// Persists the authoritative final [`ApprovalDisposition`] for `checkpoint_id` into shared
+    /// machine-local runtime storage (`approval_disposition:<checkpoint_id>`). Write-once: the
+    /// first recorded disposition stands.
+    pub fn record_approval_disposition(
+        &self,
+        checkpoint_id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<()> {
+        let payload = serde_json::json!({ "disposition": disposition });
+        self.save_side_effect_payload(&approval_disposition_key(checkpoint_id), &payload)
+    }
+
+    /// Reads the authoritative final [`ApprovalDisposition`] for `checkpoint_id` from shared
+    /// machine-local runtime storage (`approval_disposition:<checkpoint_id>`).
+    pub fn approval_disposition(&self, checkpoint_id: &str) -> Result<Option<ApprovalDisposition>> {
+        let Some(raw) = self.side_effect_payload(&approval_disposition_key(checkpoint_id))? else {
+            return Ok(None);
+        };
+        let Some(val) = raw.get("disposition").cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(val)?))
+    }
+
+    /// Atomically persists `disposition` for `id` and deletes the approval checkpoint in a single
+    /// `IMMEDIATE` SQLite transaction so no crash window exists between recording the shared
+    /// disposition and retiring the checkpoint.
+    pub fn retire_approval_with_disposition(
+        &self,
+        id: &str,
+        disposition: ApprovalDisposition,
+    ) -> Result<()> {
+        let key = approval_disposition_key(id);
+        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+                params![key, body],
+            )?;
+            tx.conn()
+                .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// Atomically deletes `id` iff its stored generation equals `expected_generation`, and
+    /// persists `disposition` in the same `IMMEDIATE` transaction iff the deletion won.
+    pub fn retire_approval_if_generation_with_disposition(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        disposition: ApprovalDisposition,
+    ) -> Result<bool> {
+        let key = approval_disposition_key(id);
+        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+        let gen_i64 = to_i64(expected_generation, "generation")?;
+        self.transaction(|tx| {
+            let n = tx.conn().execute(
+                "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
+                params![id, gen_i64],
+            )?;
+            if n == 1 {
+                tx.conn().execute(
+                    "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+                     ON CONFLICT(idempotency_key) DO NOTHING",
+                    params![key, body],
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
     /// Reads an approval checkpoint together with its monotonic generation.
     pub fn get_approval_with_generation(&self, id: &str) -> Result<Option<StoredApproval>> {
         self.transaction(|tx| {

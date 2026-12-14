@@ -263,6 +263,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     let (client, rec) = connected(&rig, text_caps());
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
     wait_for("card text", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
     let out = rec.outbound.lock().unwrap()[0].clone();
     assert!(out.composed_ui.is_none());
     assert!(out.text.contains("Reply 1 to Approve") && out.text.contains("Reply 2 to Deny"));
@@ -279,6 +280,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     let (client, rec) = connected(&rig, caps);
     client.send_inbound(&dm("b1", "deploy it")).unwrap();
     wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
     let ui = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     assert_eq!(ui.actions[0].approval_digest.as_deref(), Some("dig1"));
     assert_eq!(ui.actions[1].style, ouro_sense_sdk::UiStyle::Destructive);
@@ -321,6 +323,7 @@ fn low_trust_cannot_approve() {
     let (client, rec) = connected(&rig, text_caps());
     client.send_inbound(&dm("l1", "deploy")).unwrap();
     wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
     // Same conversation, but the answer comes through the acquaintance-capped transport id.
     let mut p = inbound("chat-dm", "c1", "nobody", "l2", "1");
     p.sender_external_id = "nobody".into();

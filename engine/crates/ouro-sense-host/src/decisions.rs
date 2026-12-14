@@ -96,6 +96,8 @@ pub(super) enum ResumedDisposition {
     Executed,
     Denied,
     InterruptedUnknown,
+    Expired,
+    Failed,
 }
 
 impl From<ApprovalDisposition> for ResumedDisposition {
@@ -104,12 +106,15 @@ impl From<ApprovalDisposition> for ResumedDisposition {
             ApprovalDisposition::Executed => Self::Executed,
             ApprovalDisposition::Denied => Self::Denied,
             ApprovalDisposition::InterruptedUnknown => Self::InterruptedUnknown,
+            ApprovalDisposition::Expired => Self::Expired,
+            ApprovalDisposition::Failed => Self::Failed,
         }
     }
 }
 
 /// Persisted record for `decisions:resumed:<turn_key>`. Legacy `{}` rows deserialize with
-/// `disposition: None`, falling back to `Approved::approved`.
+/// `disposition: None`, which NEVER infers `Executed` for an approved step (fails safe to
+/// `InterruptedUnknown`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub(super) struct ResumedRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,7 +126,7 @@ impl ResumedRecord {
         let resolved = disposition
             .map(ResumedDisposition::from)
             .unwrap_or(if approved {
-                ResumedDisposition::Executed
+                ResumedDisposition::InterruptedUnknown
             } else {
                 ResumedDisposition::Denied
             });
@@ -184,6 +189,21 @@ impl Decisions<'_> {
     pub fn close(&self, id: u64, reason: &str) -> Result<()> {
         self.0
             .save_side_effect_payload(&fact("closed", id), &json!({ "reason": reason }))
+    }
+
+    /// Records confirmed outbound delivery of approval card `id` so typed replies may bind to it
+    /// (including across restarts).
+    pub fn mark_delivered(&self, id: u64) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("delivered", id), &json!({ "delivered": true }))
+    }
+
+    /// Whether outbound delivery of approval card `id` was durably confirmed.
+    pub fn is_delivered(&self, id: u64) -> Result<bool> {
+        Ok(self
+            .0
+            .side_effect_payload(&fact("delivered", id))?
+            .is_some())
     }
 
     /// Records the option picked on choice card `id`.
@@ -289,6 +309,11 @@ impl Decisions<'_> {
                     expires_at_ms,
                     ui,
                 }) if expires_at_ms > now_ms => {
+                    let delivered = self.is_delivered(id)?
+                        || self
+                            .0
+                            .get_side_effect(&out_key)?
+                            .is_some_and(|rec| rec.receipt.is_some());
                     let pending = PendingApproval {
                         id,
                         session_id,
@@ -301,6 +326,7 @@ impl Decisions<'_> {
                             expires_at_ms,
                         },
                         ui,
+                        delivered,
                     };
                     if let Some(older) = approvals.insert(conversation, pending) {
                         stale.push((older.id, "replaced"));

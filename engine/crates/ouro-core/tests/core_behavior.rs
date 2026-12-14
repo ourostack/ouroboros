@@ -1651,7 +1651,7 @@ fn resume_turn_does_not_rerun_tool_after_crash_during_executing_stage() {
     else {
         panic!("expected awaiting approval");
     };
-    cp.stage = ApprovalStage::Executing { approved: true };
+    cp.stage = ApprovalStage::executing_unowned(true);
     rig.approvals.put(&cp).unwrap();
 
     let answer = ApprovalAnswer {
@@ -1730,6 +1730,21 @@ fn resume_turn_cas_rejects_losing_concurrent_claimant_without_double_execution()
 
         fn remove(&self, id: &str) -> Result<(), ApprovalError> {
             self.inner.remove(id)
+        }
+
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+            self.inner.disposition(checkpoint_id)
         }
     }
 
@@ -1946,7 +1961,7 @@ fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoin
     else {
         panic!("expected awaiting approval");
     };
-    cp.stage = ApprovalStage::Executing { approved: true };
+    cp.stage = ApprovalStage::executing_unowned(true);
     rig.approvals.put(&cp).unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
@@ -2026,5 +2041,515 @@ fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoin
             is_error: true,
             ..
         } if content.contains("interrupted")
+    ));
+    assert_eq!(
+        rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+}
+
+#[test]
+fn executing_owner_liveness_blocks_live_remote_pid_and_recovers_dead_pid_or_expired_lease() {
+    assert!(is_os_pid_alive(std::process::id()));
+    assert!(!is_os_pid_alive(0));
+
+    // Legacy Executing JSON lacking lease fields deserializes cleanly as unowned/expired.
+    let legacy: ApprovalStage =
+        serde_json::from_str(r#"{"stage":"executing","approved":true}"#).unwrap();
+    assert!(!is_execution_owner_live_default(&legacy, 1_000));
+
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 25})),
+        say("verified after crash"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(mut cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let remote_pid = std::process::id().wrapping_add(100_000).max(2);
+    cp.stage = ApprovalStage::executing(
+        true,
+        remote_pid,
+        local_host_id(),
+        "remote-claim-1",
+        rig.clock.now_ms() + DEFAULT_EXECUTION_LEASE_MS,
+    );
+    rig.approvals.put(&cp).unwrap();
+    let gen_before = rig
+        .approvals
+        .get_with_generation(&cp.id)
+        .unwrap()
+        .unwrap()
+        .generation;
+
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // 1. Live remote PID + active lease: Process 2 MUST refuse recovery with AlreadyClaimed
+    // without mutating or retiring the checkpoint.
+    let mut live_history = history.clone();
+    let live_report = resume_turn_durable_with_liveness(
+        &rig.deps(),
+        &cfg(),
+        &mut live_history,
+        &answer,
+        TurnObserver::default(),
+        None,
+        &|pid| pid == remote_pid,
+    );
+    assert!(matches!(
+        live_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+    ));
+    assert!(!live_report.checkpoint_retired);
+    assert!(live_report.disposition.is_none());
+    let untouched = rig
+        .approvals
+        .get_with_generation(&cp.id)
+        .unwrap()
+        .expect("live Executing checkpoint must stay intact");
+    assert_eq!(untouched.generation, gen_before);
+    assert!(rig.approvals.disposition(&cp.id).unwrap().is_none());
+    assert!(rig.tools.log.lock().unwrap().is_empty());
+
+    // 2. Same remote PID is now dead (crashed before lease expiry): Process 2 DOES enter
+    // crash recovery, emits InterruptedUnknown without re-running the tool, and records the
+    // shared disposition before retiring.
+    let mut dead_history = history.clone();
+    let dead_report = resume_turn_durable_with_liveness(
+        &rig.deps(),
+        &cfg(),
+        &mut dead_history,
+        &answer,
+        TurnObserver::default(),
+        None,
+        &|_| false,
+    );
+    assert!(matches!(
+        dead_report.result,
+        Ok(TurnOutcome::Completed { ref text, .. }) if text == "verified after crash"
+    ));
+    assert!(dead_report.checkpoint_retired);
+    assert_eq!(
+        dead_report.disposition,
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+    assert!(rig.tools.log.lock().unwrap().is_empty());
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+
+    // 3. Even if the owner PID reports alive (or lives on another host), once the lease expires
+    // Process 2 enters crash recovery cleanly without re-executing the tool.
+    let rig2 = Rig::new(vec![
+        call("t2", "send_money", json!({"amount": 40})),
+        say("recovered after lease expiry"),
+    ]);
+    let mut h2 = Vec::new();
+    let TurnOutcome::AwaitingApproval(mut cp2) =
+        run_turn(&rig2.deps(), &cfg(), &mut h2, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    cp2.stage = ApprovalStage::executing(
+        true,
+        remote_pid,
+        "other-host.local",
+        "remote-claim-2",
+        rig2.clock.now_ms() + DEFAULT_EXECUTION_LEASE_MS,
+    );
+    rig2.approvals.put(&cp2).unwrap();
+    let ans2 = ApprovalAnswer {
+        checkpoint_id: cp2.id.clone(),
+        digest: cp2.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // Before expiry: remote host lease blocks recovery.
+    let before_exp = resume_turn_durable_with_liveness(
+        &rig2.deps(),
+        &cfg(),
+        &mut h2.clone(),
+        &ans2,
+        TurnObserver::default(),
+        None,
+        &|_| false,
+    );
+    assert!(matches!(
+        before_exp.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+    ));
+    // After expiry: recovery proceeds cleanly.
+    rig2.clock.advance(DEFAULT_EXECUTION_LEASE_MS);
+    let after_exp = resume_turn_durable_with_liveness(
+        &rig2.deps(),
+        &cfg(),
+        &mut h2,
+        &ans2,
+        TurnObserver::default(),
+        None,
+        &|_| true,
+    );
+    assert!(matches!(
+        after_exp.result,
+        Ok(TurnOutcome::Completed { ref text, .. }) if text == "recovered after lease expiry"
+    ));
+    assert!(after_exp.checkpoint_retired);
+    assert_eq!(
+        after_exp.disposition,
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+    assert!(rig2.tools.log.lock().unwrap().is_empty());
+    assert_eq!(
+        rig2.approvals.disposition(&cp2.id).unwrap(),
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+}
+
+#[test]
+fn executing_lease_heartbeat_renews_lease_and_preserves_completion_cas() {
+    struct SlowTool {
+        clock: Arc<ManualClock>,
+    }
+
+    impl ToolExecutor for SlowTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.clock.advance(100);
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            ToolOutcome::ok(format!("slow-sent {}", call.input["amount"]))
+        }
+    }
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let model = Scripted::new(vec![
+        call("t1", "send_money", json!({"amount": 99})),
+        say("slow payment complete"),
+    ]);
+    let tool = SlowTool {
+        clock: Arc::clone(&clock),
+    };
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let approvals = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tool,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: clock.as_ref(),
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut turn_cfg = cfg();
+    turn_cfg.execution_lease_ms = 150;
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &deps,
+        &turn_cfg,
+        &mut history,
+        Message::user_text("pay slow"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    let ans = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let report = resume_turn_durable(
+        &deps,
+        &turn_cfg,
+        &mut history,
+        &ans,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            report.result,
+            Ok(TurnOutcome::Completed { ref text, .. }) if text == "slow payment complete"
+        ),
+        "completion CAS must stay synchronized with heartbeat lease renewals: {report:?}"
+    );
+    assert!(report.checkpoint_retired);
+    assert_eq!(report.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(
+        approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+}
+
+#[test]
+fn expired_dual_checkpoint_recovery_preserves_completed_predecessor_evidence_and_retries_on_history_fail()
+ {
+    // One assistant message containing TWO gated tool calls (A then B).
+    let two_calls = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-a",
+            "send_money",
+            json!({"amount": 11}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-b",
+            "send_money",
+            json!({"amount": 22}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let rig = Rig::new(vec![two_calls, say("done")]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("pay both"),
+    )
+    .unwrap() else {
+        panic!("expected approval for A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // Approve A: A runs once and suspends on B, storing A's real result inside B.completed.
+    let resume_a = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = resume_a.result else {
+        panic!("expected successor approval B: {resume_a:?}");
+    };
+    assert_eq!(rig.tools.log.lock().unwrap().len(), 1);
+    assert_eq!(cp_b.predecessor_id.as_deref(), Some(cp_a.id.as_str()));
+    assert_eq!(cp_b.completed.len(), 1);
+
+    // Simulate a dual-checkpoint crash right after B was persisted and BEFORE A was retired
+    // (and before the assistant message or A's tool result reached persisted history).
+    let mut stale_a = (*cp_a).clone();
+    stale_a.stage = ApprovalStage::executing_unowned(true);
+    rig.approvals.put(&stale_a).unwrap();
+    assert!(rig.approvals.get(&cp_a.id).unwrap().is_some());
+    assert!(rig.approvals.get(&cp_b.id).unwrap().is_some());
+
+    // Advance clock past B's 15-minute expiry.
+    rig.clock.advance(cfg().approval_ttl_ms + 1);
+
+    // 1. Failing commit_history MUST retain BOTH B and A (never destroy A's completed evidence).
+    let pre_crash_disk_history = vec![Message::user_text("pay both")];
+    let mut failed_history = pre_crash_disk_history.clone();
+    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let failed_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut failed_history,
+        &ans_a,
+        TurnObserver::default(),
+        Some(&mut fail_commit),
+    );
+    assert!(matches!(
+        failed_report.result,
+        Err(TurnError::HistoryPersist(_))
+    ));
+    assert!(!failed_report.checkpoint_retired);
+    assert!(
+        rig.approvals.get(&cp_b.id).unwrap().is_some(),
+        "expired successor B must NOT be deleted when commit_history fails"
+    );
+    assert!(
+        rig.approvals.get(&cp_a.id).unwrap().is_some(),
+        "predecessor A must NOT be deleted when commit_history fails"
+    );
+
+    // 2. Succeeding commit_history durably preserves A's real completed output AND records B
+    // as expired/skipped, without re-executing A, then cleanly retires both checkpoints.
+    let mut persisted: Vec<Message> = Vec::new();
+    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+        persisted = msgs.to_vec();
+        Ok(())
+    };
+    let mut recovered_history = pre_crash_disk_history;
+    let recovered = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut recovered_history,
+        &ans_a,
+        TurnObserver::default(),
+        Some(&mut ok_commit),
+    );
+    assert!(matches!(
+        recovered.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(recovered.checkpoint_retired);
+    assert_eq!(recovered.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(
+        rig.tools.log.lock().unwrap().len(),
+        1,
+        "predecessor A must NOT be re-executed during expired dual-checkpoint recovery"
+    );
+    assert!(rig.approvals.get(&cp_b.id).unwrap().is_none());
+    assert!(rig.approvals.get(&cp_a.id).unwrap().is_none());
+    assert_eq!(
+        rig.approvals.disposition(&cp_b.id).unwrap(),
+        Some(ApprovalDisposition::Expired)
+    );
+    assert_eq!(
+        rig.approvals.disposition(&cp_a.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+
+    // Persisted history has [User("pay both"), Assistant([call-a, call-b]), User([res-a, exp-b])].
+    assert_eq!(persisted.len(), 3, "{persisted:?}");
+    assert_eq!(persisted[1].role, Role::Assistant);
+    assert_eq!(persisted[2].role, Role::User);
+    assert_eq!(persisted[2].content.len(), 2);
+    assert!(matches!(
+        &persisted[2].content[0],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: false,
+            ..
+        } if tool_use_id == "call-a" && content == "sent 11"
+    ));
+    assert!(matches!(
+        &persisted[2].content[1],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: true,
+            ..
+        } if tool_use_id == "call-b" && content.contains("expired")
+    ));
+}
+
+#[test]
+fn expired_single_checkpoint_with_completed_results_preserves_evidence_before_deletion() {
+    let read_then_pay = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-read",
+            "read_file",
+            json!({"path": "ledger.txt"}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "call-pay",
+            "send_money",
+            json!({"amount": 33}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let rig = Rig::new(vec![read_then_pay]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("read and pay"),
+    )
+    .unwrap() else {
+        panic!("expected approval");
+    };
+    assert_eq!(cp.completed.len(), 1);
+    let ans = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    rig.clock.advance(cfg().approval_ttl_ms + 1);
+
+    // Failing commit_history retains the expired checkpoint so completed read output isn't lost.
+    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("io error".into()) };
+    let failed = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history.clone(),
+        &ans,
+        TurnObserver::default(),
+        Some(&mut fail_commit),
+    );
+    assert!(matches!(failed.result, Err(TurnError::HistoryPersist(_))));
+    assert!(!failed.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+
+    // Succeeding commit_history preserves the earlier completed result, records Expired, and retires.
+    let mut persisted = Vec::new();
+    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+        persisted = msgs.to_vec();
+        Ok(())
+    };
+    let expired = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans,
+        TurnObserver::default(),
+        Some(&mut ok_commit),
+    );
+    assert!(matches!(
+        expired.result,
+        Err(TurnError::Approval(ApprovalError::Expired))
+    ));
+    assert!(expired.checkpoint_retired);
+    assert_eq!(expired.disposition, Some(ApprovalDisposition::Expired));
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Expired)
+    );
+    assert_eq!(persisted.len(), 3, "{persisted:?}");
+    assert!(matches!(
+        &persisted[2].content[0],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: false,
+            ..
+        } if tool_use_id == "call-read" && content.contains("ledger.txt")
+    ));
+    assert!(matches!(
+        &persisted[2].content[1],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: true,
+            ..
+        } if tool_use_id == "call-pay" && content.contains("expired")
     ));
 }
