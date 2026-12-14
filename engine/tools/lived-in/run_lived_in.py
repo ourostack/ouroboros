@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Lived-in release gate: a synthetic week in an agent's life, run against the real binaries.
 
-Launches the compiled `ouro-v2` daemon, `sense-imessage` and (for the cross-sense scenario)
-`sense-ahp` against a throwaway synthetic bundle (`synthetic-slugger.ouro`, zero real data) with
-its real SQLite WAL store, a loopback BlueBubbles server that records every call the sense makes
-and can inject faults, a loopback OpenAI-compatible model server that streams scripted replies
-(or rate-limits, or drops a stream mid-tool-call) and records every prompt, byte for byte, and a
-synthetic stdio MCP server that crashes after its first call. Each scenario checks what the
-recipient would actually see, what the model was actually shown, and what the owner's own
-`ouro-v2` commands report about the world and repair in it.
+Launches the compiled `ouro-v2` daemon, `sense-imessage`, `sense-ahp` (for the cross-sense
+scenario) and `sense-a2a` (for the agent-to-agent health scenario) against a throwaway synthetic
+bundle (`synthetic-slugger.ouro`, zero real data) with its real SQLite WAL store, a loopback
+BlueBubbles server that records every call the sense makes and can inject faults, a loopback
+OpenAI-compatible model server that streams scripted replies (or rate-limits, or drops a stream
+mid-tool-call) and records every prompt, byte for byte, and a synthetic stdio MCP server that
+crashes after its first call. Each scenario checks what the recipient would actually see, what the
+model was actually shown, and what the owner's own `ouro-v2` commands report about the world,
+remember from it, copy of it and repair in it.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|...|U[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -50,7 +51,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
-BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp")
+BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a")
 BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
 
@@ -64,7 +65,10 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "Q", "R")
+                "Q", "R", "S", "T", "U")
+# The provider token in the world's credential file: the fake model ignores it, but no command,
+# report or reply may ever show it.
+PROVIDER_TOKEN = "lived-in-synthetic-token"
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -162,6 +166,33 @@ CHOICE_PICKED = ('[picked on your choice card Q1 "Which train on Friday?": '
 NOTE_HABIT = "# Water the plants\nEvery few days, check the soil — not the leaves.\n"
 NOTE_TITLE = "Water the plants"
 FIX_CODES = ("state_dir_missing", "sense_token_permissions_loose", "habit_frontmatter_missing")
+# Scenario S: the friend's request, with an API key pasted in by mistake (`{key}`, made up at run
+# time by `planted_key`, so no key-shaped text sits in the repository), and the agent's promise,
+# which reflection's deterministic extractor keeps as an agent commitment due Friday. What the
+# owner's commands print shows the key as the redactor writes it (`ouro_core::redact`).
+PROMISE_ASK = "Can you send me the coffee order summary? The vendor key is {key}"
+PROMISE = "I'll send you the coffee order summary by Friday."
+REDACTED_KEY = "[REDACTED:anthropic]"
+# The conversation's canonical session id, `<sense>:<chat>`, which `ouro-v2 sessions` lists
+# (its history file is named by a stand-in, as the id holds characters a file name cannot).
+IMESSAGE_SESSION = f"imessage:{CHAT_GUID}"
+# Scenario T: `POST /v1/backup` writes `state/backups/ouro-<UTC time to the ms>Z.db` and keeps
+# this many by default (`ouro_arc::backup`).
+BACKUP_NAME = re.compile(r"ouro-\d{8}T\d{6}\.\d{3}Z\.db")
+BACKUP_KEEP = 7
+# Scenario U: the agent-to-agent sense. sense-a2a keeps its signing key in the OS keychain, or,
+# on a machine with none, in files only this OS user can read (`--plaintext-key-dir`). The gate
+# never touches this machine's real keychain: on macOS it makes a throwaway login keychain in the
+# world's own HOME, which `/usr/bin/security` then uses as its default, under a service name no
+# real install uses; elsewhere sense-a2a runs on a PATH with no `secret-tool`, so it finds no
+# Secret Service and keeps its key in the world's key folder.
+A2A_SENSE = "a2a"
+A2A_KEYCHAIN_SERVICE = "bot.ouro.lived-in"
+SECURITY = "/usr/bin/security"
+# A documentation address (TEST-NET-3) for the proxy header of a request from elsewhere.
+PROXIED_FROM = "203.0.113.9"
+# What `ouro-v2 doctor` exits with when it has findings (`EXIT_FINDINGS`, `ouro_cli::ax`).
+DOCTOR_FINDINGS_EXIT = 3
 
 
 class HarnessError(Exception):
@@ -1042,13 +1073,18 @@ class ModelMock:
 # --------------------------------------------------------------------------------------------
 
 
-def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = ()) -> Dict[str, Any]:
+def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = (),
+               a2a_port: Optional[int] = None) -> Dict[str, Any]:
     senses: Dict[str, Any] = {
         "cli": {"enabled": True},
         "imessage": {"enabled": True, "port": webhook_port},
     }
     for sense in extra_senses:
         senses[sense] = {"enabled": True}
+    if a2a_port is not None:
+        # sense-a2a has no default port, so the owner names the address it listens on, where
+        # `ouro-v2 doctor` reads its loopback /health.
+        senses[A2A_SENSE] = {"enabled": True, "listen": f"127.0.0.1:{a2a_port}"}
     return {
         "name": AGENT_NAME,
         "outward": {"provider": "github-copilot", "model": MODEL_ID},
@@ -1065,7 +1101,8 @@ def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = ()) -> Dict[st
 
 def write_synthetic_bundle(parent: Path, webhook_port: int,
                            habits: Optional[Dict[str, str]] = None,
-                           extra_senses: Tuple[str, ...] = ()) -> Path:
+                           extra_senses: Tuple[str, ...] = (),
+                           a2a_port: Optional[int] = None) -> Path:
     """Writes `synthetic-slugger.ouro`: an authentic bundle layout holding only invented data."""
     root = parent / f"{AGENT_NAME}.ouro"
     friend = {
@@ -1076,7 +1113,7 @@ def write_synthetic_bundle(parent: Path, webhook_port: int,
     }
     files = {
         ".gitignore": "state/\n",
-        "agent.json": json.dumps(agent_json(webhook_port, extra_senses), indent=2) + "\n",
+        "agent.json": json.dumps(agent_json(webhook_port, extra_senses, a2a_port), indent=2) + "\n",
         "bundle-meta.json": json.dumps({"engine": "rust-v2", "schemaRevision": 1}) + "\n",
         "psyche/SOUL.md": "# Soul\nKeep promises, verify before relaying, and protect continuity.\n",
         "psyche/IDENTITY.md": "# Identity\nSynthetic Slugger, an invented assistant used only by the "
@@ -1355,7 +1392,7 @@ def isolated_env(home: Path) -> Dict[str, str]:
 class World:
     def __init__(self, label: str, ctx: Context, edit_fault: Optional[str] = None,
                  habits: Optional[Dict[str, str]] = None,
-                 extra_senses: Tuple[str, ...] = ()) -> None:
+                 extra_senses: Tuple[str, ...] = (), a2a: bool = False) -> None:
         self.ctx = ctx
         self.label = label
         self.root = make_temp_root(label.lower())
@@ -1374,11 +1411,19 @@ class World:
         self.bb = BlueBubblesMock(password, edit_fault, ctx.edit_stall_s)
         self.model = ModelMock()
         self.webhook_port = free_port()
-        self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits, extra_senses)
+        # The loopback port sense-a2a listens on, named in agent.json; None without an a2a sense.
+        self.a2a_port = free_port() if a2a else None
+        self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits, extra_senses,
+                                             self.a2a_port)
         self.credential_file = secrets / "copilot-credential.json"
         self.daemon: Optional[subprocess.Popen] = None
         self.sense: Optional[subprocess.Popen] = None
         self.second: Optional[subprocess.Popen] = None
+        self.a2a: Optional[subprocess.Popen] = None
+        # sense-a2a's key store in this world: the throwaway keychain (macOS), once made, or
+        # the key folder (elsewhere). See `a2a_key_store`.
+        self.keychain: Optional[Path] = None
+        self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
@@ -1388,13 +1433,15 @@ class World:
         self.bb.start()
         self.model.start()
         self.credential_file.write_text(json.dumps(
-            {"token": "lived-in-synthetic-token", "base_url": self.model.url}) + "\n")
+            {"token": PROVIDER_TOKEN, "base_url": self.model.url}) + "\n")
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        self.stop_a2a_sense(wait=False)
         self.stop_second_sense(wait=False)
         self.stop_sense()
         self.stop_daemon()
+        self.delete_keychain()
         self.bb.stop()
         self.model.stop()
         if self.ctx.keep_artifacts or self.ctx.artifacts_dir:
@@ -1425,11 +1472,13 @@ class World:
     def _bin(self, name: str) -> str:
         return str(self.ctx.bin_dir / name)
 
-    def _spawn(self, name: str, args: List[str]) -> subprocess.Popen:
+    def _spawn(self, name: str, args: List[str],
+               env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
         log_file = (self.logs / f"{name}.log").open("ab")
         try:
             return subprocess.Popen([self._bin(name)] + args, stdin=subprocess.DEVNULL,
-                                    stdout=log_file, stderr=subprocess.STDOUT, env=self.env,
+                                    stdout=log_file, stderr=subprocess.STDOUT,
+                                    env=self.env if env is None else env,
                                     start_new_session=True)
         finally:
             log_file.close()
@@ -1509,6 +1558,110 @@ class World:
         if wait and self.daemon is not None and self.daemon.poll() is None:
             if not wait_until(lambda: self.sense_connected(SECOND_SENSE) is False, 15):
                 raise HarnessError("ouro-v2 still counts sense-ahp connected after it exited")
+
+    def start_a2a_sense(self, timeout: float = START_SECONDS) -> None:
+        """Starts `sense-a2a` on the daemon's socket, listening on the loopback port agent.json
+        names, with its signing key in this world's own store (`a2a_key_store`), and waits until
+        the daemon counts it connected."""
+        if self.a2a_port is None:
+            raise HarnessError("this world's agent.json has no a2a sense")
+        token = self.state / "sense-tokens" / f"{A2A_SENSE}.token"
+        if not token.exists():
+            raise HarnessError(f"ouro-v2 did not mint the {A2A_SENSE} sense token")
+        store, env = self.a2a_key_store()
+        self.a2a = self._spawn("sense-a2a", [
+            "--sense-socket", str(self.state / "sense.sock"),
+            "--token-file", str(token),
+            "--agent-name", AGENT_NAME,
+            "--listen", f"127.0.0.1:{self.a2a_port}",
+            "--public-url", f"http://127.0.0.1:{self.a2a_port}",
+            "--seen-dir", str(self.state / "senses" / A2A_SENSE / "seen"),
+            *store,
+        ], env)
+        if not wait_until(lambda: self._alive_and_connected(self.a2a, "sense-a2a", A2A_SENSE),
+                          timeout):
+            raise HarnessError(f"sense-a2a never connected:\n{self.log_tail('sense-a2a')}")
+
+    def stop_a2a_sense(self, wait: bool = True) -> None:
+        """Stops `sense-a2a`; with `wait`, also waits until the running daemon counts it gone."""
+        if self.a2a is None:
+            return
+        _terminate(self.a2a, 5)
+        self.a2a = None
+        if wait and self.daemon is not None and self.daemon.poll() is None:
+            if not wait_until(lambda: self.sense_connected(A2A_SENSE) is False, 15):
+                raise HarnessError("ouro-v2 still counts sense-a2a connected after it exited")
+
+    def a2a_key_store(self) -> Tuple[List[str], Dict[str, str]]:
+        """sense-a2a's key-store flags and environment in this world. On macOS, a throwaway
+        login keychain in the world's HOME (made on first use) under a service no real install
+        uses. Elsewhere, the world's key folder, with a PATH that has no `secret-tool`: sense-a2a
+        then finds no OS keychain, as on a server, and a desktop's real one is never used."""
+        if sys.platform == "darwin":
+            self.make_keychain()
+            return ["--keychain-service", A2A_KEYCHAIN_SERVICE], self.env
+        no_tools = self.root / "no-keychain-tools"
+        no_tools.mkdir(exist_ok=True)
+        return (["--plaintext-key-dir", str(self.a2a_key_dir)],
+                {**self.env, "PATH": str(no_tools)})
+
+    def security(self, *args: str) -> Tuple[int, str, str]:
+        """Runs macOS's `security` in the world's environment, whose HOME is the world's, so it
+        sees the world's keychain and never this machine's real one: exit code, stdout, stderr."""
+        out = subprocess.run([SECURITY, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", errors="replace", env=self.env, timeout=30,
+                             check=False)
+        return out.returncode, out.stdout.strip(), out.stderr.strip()
+
+    def make_keychain(self) -> None:
+        """Makes the world's throwaway login keychain, unlocked and never locking, and checks
+        that `security` in the world's environment now uses it as its default. If it does not,
+        the gate stops rather than let sense-a2a write to this machine's real keychain."""
+        if self.keychain is not None:
+            return
+        path = self.home / "Library" / "Keychains" / "login.keychain-db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        code, _, err = self.security("create-keychain", "-p", os.urandom(16).hex(), str(path))
+        if code != 0:
+            raise HarnessError(f"could not make the world's keychain (security exit {code}): {err}")
+        self.keychain = path
+        code, _, err = self.security("set-keychain-settings", str(path))
+        if code != 0:
+            raise HarnessError(f"could not keep the world's keychain unlocked (security exit "
+                               f"{code}): {err}")
+        code, out, err = self.security("default-keychain")
+        named = out.strip().strip('"')
+        if code != 0 or not named or Path(named).resolve() != path.resolve():
+            raise HarnessError("`security` does not use the world's keychain as its default "
+                               f"(it names {named or err!r}), so sense-a2a would write to this "
+                               "machine's real keychain; not starting it")
+
+    def delete_keychain(self) -> None:
+        """Deletes the world's throwaway keychain, if one was made, with its keys."""
+        if self.keychain is None:
+            return
+        try:
+            self.security("delete-keychain", str(self.keychain))
+        except (OSError, subprocess.SubprocessError) as err:
+            log(f"scenario {self.label}: could not delete the world's keychain: {err}")
+        self.keychain = None
+
+    def a2a_seed(self) -> Optional[str]:
+        """sense-a2a's signing seed as its store keeps it, so a check can tell it never shows;
+        None when there is none."""
+        if self.keychain is not None:
+            code, out, _ = self.security("find-generic-password", "-s", A2A_KEYCHAIN_SERVICE,
+                                         "-a", AGENT_NAME, "-w")
+            return out if code == 0 and out else None
+        try:
+            seed = json.loads((self.a2a_key_dir / f"{AGENT_NAME}.json").read_text()).get("seed")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return seed if isinstance(seed, str) and seed else None
+
+    def a2a_get(self, path: str, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Any]:
+        """`GET <path>` from sense-a2a's listener, over loopback: (status, parsed body)."""
+        return http_request("GET", f"http://127.0.0.1:{self.a2a_port}{path}", None, headers, 5)
 
     def _alive_and_connected(self, proc: Optional[subprocess.Popen], name: str,
                              sense_id: str) -> bool:
@@ -1716,6 +1869,77 @@ class World:
             if receipt.get("habit_id") == habit_id:
                 out.append(receipt)
         return sorted(out, key=lambda r: r.get("ran_at_ms", 0))
+
+    def journals(self, keys: List[str]) -> Dict[str, Dict[str, Any]]:
+        """What the live database's journals hold for each turn key (`journal_rows`)."""
+        con = sqlite3.connect(str(self.state / "ouro.db"), timeout=5)
+        try:
+            return {key: journal_rows(con, key) for key in keys}
+        finally:
+            con.close()
+
+    def secrets(self) -> Dict[str, str]:
+        """Every secret in this world, by what it is: BlueBubbles' password, the webhook secret,
+        the provider token, the daemon's control token and each sense token it minted. No
+        command, report or reply may ever show one."""
+        found = {"BlueBubbles password": self.password_file.read_text().strip(),
+                 "webhook secret": self.webhook_secret,
+                 "provider token": PROVIDER_TOKEN}
+        desc = self.descriptor() or {}
+        if isinstance(desc.get("token"), str):
+            found["control token"] = desc["token"]
+        tokens = self.state / "sense-tokens"
+        for path in sorted(tokens.glob("*.token")) if tokens.is_dir() else []:
+            found[f"{path.stem} sense token"] = path.read_text().strip()
+        return {name: value for name, value in found.items() if value}
+
+
+def journal_rows(con: sqlite3.Connection, key: str) -> Dict[str, Any]:
+    """What a database's journals hold for one turn: its turn journal row (`[status, attempts]`,
+    or None), how many inbound journal rows hold its message, and the status of each of its
+    answer's sends (`out:<turn>:<n>`), in order."""
+    turn = con.execute("SELECT status, attempts FROM turn_attempts WHERE inbound_key = ?",
+                       (key,)).fetchone()
+    inbound = con.execute("SELECT count(*) FROM inbound_journal WHERE idempotency_key = ?",
+                          (key,)).fetchone()[0]
+    sends = con.execute(
+        "SELECT status FROM side_effect_journal WHERE substr(idempotency_key, 1, ?) = ? "
+        "ORDER BY idempotency_key", (len(f"out:{key}:"), f"out:{key}:")).fetchall()
+    return {"turn": [str(turn[0]), int(turn[1])] if turn else None, "inbound": int(inbound),
+            "sends": [str(status) for (status,) in sends]}
+
+
+def read_snapshot(path: Path, keys: List[str]) -> Dict[str, Any]:
+    """Opens a copy of the database the way any SQLite reader can, read-only and as a file that
+    cannot change (so reading it writes nothing, not even a lock or WAL file beside it), and
+    returns its `integrity_check` lines, its tables, and its journals for each turn key. An
+    `error` says why it could not be read."""
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro&immutable=1"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error as err:
+        return {"error": f"{type(err).__name__}: {err}"}
+    try:
+        integrity = [str(row[0]) for row in con.execute("PRAGMA integrity_check")]
+        tables = sorted(str(name) for (name,) in con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"))
+        return {"integrity": integrity, "tables": tables,
+                "journals": {key: journal_rows(con, key) for key in keys}}
+    except sqlite3.Error as err:
+        return {"error": f"{type(err).__name__}: {err}"}
+    finally:
+        con.close()
+
+
+def planted_key() -> str:
+    """A made-up Anthropic-style API key, new for each run: the redactor knows its shape, and
+    nothing real has it."""
+    return "sk-ant-" + os.urandom(12).hex()
+
+
+def shown_secrets(text: str, secrets: Dict[str, str]) -> List[str]:
+    """The names of the `secrets` whose value appears in `text`."""
+    return [name for name, value in secrets.items() if value and value in text]
 
 
 def _terminate(proc: subprocess.Popen, timeout: float) -> None:
@@ -1972,6 +2196,23 @@ def frontmatter_over(text: bytes, body: bytes) -> Optional[List[str]]:
 def diagnostic_codes(data: Dict[str, Any]) -> List[str]:
     """The code of each diagnostic in `ouro-v2 doctor --json`'s `data`, in order."""
     return [str(d.get("code")) for d in data.get("diagnostics") or [] if isinstance(d, dict)]
+
+
+def cli_data(out: Any) -> Dict[str, Any]:
+    """The `data` of an `ouro-v2 ... --json` answer ({} when it has none)."""
+    data = out.get("data") if isinstance(out, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def dicts(value: Any) -> List[Dict[str, Any]]:
+    """The objects in a JSON list ([] when it is not a list)."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def telemetry(path: Path, name: str) -> List[Dict[str, Any]]:
+    """The `attrs` of each JSON telemetry line named `name` in a sense's log, in order."""
+    return [event.get("attrs") if isinstance(event.get("attrs"), dict) else {}
+            for event in read_jsonl(path) if isinstance(event, dict) and event.get("name") == name]
 
 
 # --------------------------------------------------------------------------------------------
@@ -3503,6 +3744,444 @@ def scenario_r(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_s(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("S", TITLES["S"])
+    key = planted_key()
+    ask = PROMISE_ASK.format(key=key)
+    follow = "Thanks! Will the coffee order summary come by Friday?"
+    follow_answer = "Yes, you will have it by Friday."
+    turn_key = imessage_turn_key("li-s-1")
+    runs: Dict[str, Dict[str, Any]] = {}
+    with World("S", ctx) as w:
+        w.model.add_rule("promise", when_user_ends_with(ask), Reply(text=PROMISE))
+        w.model.add_rule("follow-up", when_user_ends_with(follow), Reply(text=follow_answer))
+        w.start()
+        # 1. The friend asks, with a key pasted in by mistake, and the agent promises.
+        w.deliver("li-s-1", ask)
+        replied = w.wait_reply("li-s-1", PROMISE)
+        settled = w.wait_turn_settled(turn_key)
+        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-s-1")]
+
+        def owner(name: str, *args: str) -> Dict[str, Any]:
+            """Runs `ouro-v2 <args> --json` as the owner would, while the agent runs."""
+            code, out, text = w.run_cli(*args, "--json")
+            runs[name] = {"exit": code, "out": out if isinstance(out, dict) else {},
+                          "data": cli_data(out), "text": text}
+            return runs[name]
+
+        # 2. The owner finds the conversation, has the agent reflect on it, then looks up what
+        # it kept. Reflecting again must keep nothing twice.
+        listed = owner("sessions", "sessions")
+        shown = owner("show", "sessions", "--show", IMESSAGE_SESSION)
+        model_calls = len(w.model.requests)
+        reflected = owner("reflect", "reflect", IMESSAGE_SESSION)
+        again = owner("reflect_again", "reflect", IMESSAGE_SESSION)
+        model_calls = len(w.model.requests) - model_calls
+        promised = owner("obligations", "obligations")
+        found = owner("memory_search", "memory", "search", "coffee")
+        # 3. The friend writes again: the agent's next turn recalls what reflection kept.
+        w.deliver("li-s-2", follow)
+        answered = w.wait_reply("li-s-2", follow_answer)
+        asked = w.model.requests_where(when_user_ends_with(follow))
+        block = turn_context_block(asked[0].final_text()) if asked else None
+        secrets = {**w.secrets(), "pasted key": key}
+        transcript = (w.logs / "ouro-v2-cli.log").read_text(encoding="utf-8", errors="replace")
+        sessions = dicts(listed["data"].get("sessions"))
+        session = sessions[0] if len(sessions) == 1 else {}
+        messages = [(m.get("role"), m.get("text")) for m in dicts(shown["data"].get("messages"))]
+        data = reflected["data"]
+        promises = dicts(data.get("promises"))
+        promise = promises[0] if len(promises) == 1 else {}
+        due = promise.get("dueHint") if isinstance(promise.get("dueHint"), dict) else {}
+        counterparty = promise.get("counterparty") \
+            if isinstance(promise.get("counterparty"), dict) else {}
+        opened = data.get("obligations_opened") if isinstance(data.get("obligations_opened"),
+                                                              list) else []
+        saved = data.get("episodes_saved") if isinstance(data.get("episodes_saved"), list) else []
+        oid = opened[0] if len(opened) == 1 else None
+        eid = saved[0] if len(saved) == 1 else None
+        cite = f"[obligation:{oid} status=pending]"
+        obligations = dicts(promised["data"].get("obligations"))
+        obligation = obligations[0] if len(obligations) == 1 else {}
+        hits = dicts(found["data"].get("hits"))
+        episode = next((h for h in hits if eid is not None and h.get("id") == eid), {})
+        r.metrics.update({
+            "cli_exit": {name: run["exit"] for name, run in runs.items()},
+            "sessions_listed": [s.get("id") for s in sessions],
+            "promises_found": [p.get("quotedSnippet") for p in promises],
+            "obligations_opened": opened,
+            "episodes_saved": saved,
+            "model_calls_while_reflecting": model_calls,
+            "obligations_listed": [o.get("cite") for o in obligations],
+            "memory_hits": [h.get("cite") for h in hits],
+        })
+        r.check("promise_made", replied and settled and bubbles == [PROMISE],
+                "the friend asked for the summary with a key pasted in, got the agent's promise "
+                "once, and the turn completed" if replied and settled and bubbles == [PROMISE]
+                else f"the friend got {bubbles!r}; the turn is {w.turn_status(turn_key)!r}")
+        listed_ok = listed["exit"] == 0 and session.get("id") == IMESSAGE_SESSION \
+            and is_count(session.get("message_count"), 2) \
+            and session.get("last_role") == "assistant" and session.get("last_message") == PROMISE
+        shown_ok = shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
+            and len(messages) == 2 and messages[0][0] == "user" \
+            and str(messages[0][1]).endswith(PROMISE_ASK.format(key=REDACTED_KEY)) \
+            and messages[1] == ("assistant", PROMISE)
+        r.check("sessions_lists_the_conversation", listed_ok and shown_ok,
+                f"sessions --json listed one session, `{IMESSAGE_SESSION}` (its canonical id, "
+                "not its file's stand-in), with 2 messages ending in the promise; sessions --show "
+                f"showed the friend's message with the key as {REDACTED_KEY}"
+                if listed_ok and shown_ok
+                else f"sessions --json exited {listed['exit']} listing "
+                     f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
+                     f"showing {json.dumps(messages)[:400]}")
+        kept = reflected["exit"] == 0 and data.get("via") == "daemon" and model_calls == 0 \
+            and (reflected["out"].get("postcondition") or {}).get("holds") is True \
+            and promise.get("quotedSnippet") == PROMISE \
+            and promise.get("kind") == "agent_commitment" and promise.get("status") == "open" \
+            and promise.get("sessionId") == IMESSAGE_SESSION \
+            and is_count(promise.get("turnIndex"), 1) \
+            and counterparty.get("friendId") == FRIEND_ID and due.get("text") == "by Friday" \
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(due.get("resolved"))) is not None \
+            and oid is not None and promise.get("id") == oid and eid is not None
+        r.check("reflect_keeps_the_promise", kept,
+                "reflect --json ran in the live daemon with no model call and kept 1 promise, "
+                "quoting the agent exactly: an open agent commitment to the friend from turn 1 "
+                f"of `{IMESSAGE_SESSION}`, due `by Friday` ({due.get('resolved')}); it opened "
+                "1 obligation and saved 1 episode" if kept
+                else f"reflect --json exited {reflected['exit']} via {data.get('via')!r} after "
+                     f"{model_calls} model call(s), promises {json.dumps(promises)[:600]}, "
+                     f"opened {opened}, saved {saved}, postcondition "
+                     f"{json.dumps(reflected['out'].get('postcondition'))[:200]}")
+        skipped = dicts(again["data"].get("skipped"))
+        twice = again["exit"] == 0 and again["out"].get("summary") \
+            == f"reflected on session `{IMESSAGE_SESSION}`: nothing new to keep" \
+            and again["data"].get("promises") == [] \
+            and again["data"].get("obligations_opened") == [] \
+            and again["data"].get("episodes_saved") == [] and len(skipped) == 1 \
+            and skipped[0].get("reason") == "already_reflected" \
+            and eid is not None and skipped[0].get("existingId") == eid
+        r.check("reflect_keeps_nothing_twice", twice,
+                "a second reflect --json kept nothing new: it skipped the turns as already "
+                "reflected, in the episode the first saved" if twice
+                else f"a second reflect --json exited {again['exit']}: "
+                     f"{again['out'].get('summary')!r}, skipped {json.dumps(skipped)[:300]}, "
+                     f"opened {again['data'].get('obligations_opened')!r}")
+        listed_promise = promised["exit"] == 0 and is_count(promised["data"].get("count"), 1) \
+            and oid is not None and obligation.get("id") == oid and obligation.get("cite") == cite \
+            and obligation.get("title") == PROMISE and obligation.get("status") == "pending" \
+            and obligation.get("open") is True and obligation.get("friend_ids") == [FRIEND_ID] \
+            and obligation.get("lane") == "outward" and obligation.get("due") == due.get("resolved")
+        r.check("obligations_lists_it", listed_promise,
+                f"obligations --json listed 1 open promise, {cite}: the agent's words, pending, "
+                f"to {FRIEND_ID}, in the outward lane, due {obligation.get('due')}"
+                if listed_promise
+                else f"obligations --json exited {promised['exit']}, count "
+                     f"{promised['data'].get('count')!r}, listing "
+                     f"{json.dumps(obligations)[:600]}; expected {oid!r}")
+        episode_cite = str(episode.get("cite", ""))
+        searched = found["exit"] == 0 and cite in [h.get("cite") for h in hits] \
+            and episode_cite.startswith(f"[episode:{eid} ") \
+            and REDACTED_KEY in str(episode.get("title", "")) \
+            and episode.get("friend_ids") == [FRIEND_ID]
+        r.check("memory_search_finds_it", searched,
+                f"memory search coffee --json found the promise ({cite}) and the episode "
+                f"({episode_cite}), which shows the key as {REDACTED_KEY}" if searched
+                else f"memory search coffee --json exited {found['exit']} with hits "
+                     f"{json.dumps(hits)[:800]}")
+        recalled = answered and block is not None and oid is not None and cite in block \
+            and f"[episode:{eid} " in block and REDACTED_KEY in block and key not in block
+        r.check("next_turn_recalls_it", recalled,
+                "the friend's next message reached the model with the open promise and the "
+                f"episode in its turn context, the key shown there as {REDACTED_KEY}, and the "
+                "friend got the answer" if recalled
+                else f"answered: {answered}; the next turn's context was "
+                     f"{(block or '')[:900]!r}"
+                     + ("; it held the pasted key" if block and key in block else ""))
+        leaked = shown_secrets(transcript, secrets)
+        r.check("no_secret_shown", not leaked,
+                f"none of the {len(runs)} owner commands showed the pasted key or any of the "
+                f"world's {len(secrets) - 1} other secrets" if not leaked
+                else f"the owner's commands showed {', '.join(leaked)} (see logs/ouro-v2-cli.log)")
+    return r
+
+
+def scenario_t(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("T", TITLES["T"])
+    ask1, answer1 = "Did the plumber confirm for Tuesday?", "Yes, the plumber confirmed Tuesday at 10."
+    ask2, answer2 = "Can you find the receipt for the boiler service?", \
+        "Found it: the boiler service receipt is in your email from March."
+    key1, key2 = imessage_turn_key("li-t-1"), imessage_turn_key("li-t-2")
+    keys = [key1, key2]
+    hold = threading.Event()
+    with World("T", ctx) as w:
+        w.model.add_rule("plumber", when_user_ends_with(ask1), Reply(text=answer1))
+        w.model.add_rule("receipt", when_user_ends_with(ask2), Reply(text=answer2, hold=hold))
+        backups = w.state / "backups"
+
+        def listing() -> List[str]:
+            return sorted(p.name for p in backups.iterdir()) if backups.is_dir() else []
+
+        try:
+            w.start()
+            pid = w.daemon.pid if w.daemon is not None else None
+            # 1. A turn is answered and settles; the friend's next one is held at the model.
+            w.deliver("li-t-1", ask1)
+            replied1 = w.wait_reply("li-t-1", answer1)
+            settled1 = w.wait_turn_settled(key1)
+            w.deliver("li-t-2", ask2)
+            asked = wait_until(lambda: w.model.requests_where(when_user_ends_with(ask2)), 30)
+            running = wait_until(lambda: w.turn_status(key2) == "running", 10)
+            # 2. A caller without the daemon's control token asks for a backup.
+            desc = w.descriptor() or {}
+            refused, refusal = http_request("POST", f"http://{desc.get('addr')}/v1/backup", {},
+                                            None, 10)
+            unwritten = listing()
+            # 3. The owner backs up the live database while the turn is in flight.
+            live = w.journals(keys)
+            began = time.monotonic()
+            status, body = w.control("POST", "/v1/backup", {}, timeout=30)
+            seconds = round(time.monotonic() - began, 2)
+            requests = w.model.requests_where(when_user_ends_with(ask2))
+            held = asked and running and len(requests) == 1 and not requests[0].answered \
+                and w.turn_status(key2) == "running"
+            body = body if isinstance(body, dict) else {}
+            path = Path(str(body.get("path") or "")) if body.get("path") else None
+            on_disk = path is not None and path.is_file()
+            digest = sha256_file(path) if on_disk and path else None
+            size = path.stat().st_size if on_disk and path else None
+            # 4. Any SQLite reader can open the copy and check it.
+            snap = read_snapshot(path, keys) if on_disk and path else {"error": "no file"}
+        finally:
+            hold.set()
+        # 5. The held turn goes on: the agent never stopped to take the backup.
+        replied2 = w.wait_reply("li-t-2", answer2)
+        settled2 = w.wait_turn_settled(key2)
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid \
+            and (w.descriptor() or {}).get("pid") == pid
+        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-t-2")]
+        after = w.journals(keys)
+        later = read_snapshot(path, keys) if on_disk and path else {"error": "no file"}
+        digest_later = sha256_file(path) if on_disk and path else None
+        left = listing()
+        name = path.name if path else ""
+        r.metrics.update({
+            "unauthorized_status": refused,
+            "backup_status": status,
+            "backup_seconds": seconds,
+            "backup": {k: body.get(k) for k in ("bytes", "sha256", "integrity_ok", "keep",
+                                                "pruned")},
+            "backup_name": name,
+            "journals_live_at_backup": live,
+            "journals_in_snapshot": snap.get("journals"),
+            "journals_live_after": after,
+            "snapshot_integrity": snap.get("integrity"),
+        })
+        r.check("refused_without_the_token", refused == 401 and unwritten == [],
+                "a backup asked for without the daemon's control token was refused with 401 and "
+                "wrote nothing" if refused == 401 and unwritten == []
+                else f"without the control token the daemon answered HTTP {refused} "
+                     f"({json.dumps(refusal)[:200]}); state/backups then held {unwritten}")
+        in_folder = path is not None and path.parent.resolve() == backups.resolve() \
+            and BACKUP_NAME.fullmatch(name) is not None
+        taken = held and status == 200 and body.get("ok") is True \
+            and body.get("integrity_ok") is True and is_count(body.get("keep"), BACKUP_KEEP) \
+            and body.get("pruned") == [] and in_folder and on_disk
+        r.check("backup_taken_mid_turn", taken,
+                f"with the friend's turn running and its model call held, POST /v1/backup "
+                f"answered in {seconds}s: integrity check ok, state/backups/{name}, keeping "
+                f"{BACKUP_KEEP}, none removed" if taken
+                else f"with the turn held: {held} (asked: {asked}, running: {running}); POST "
+                     f"/v1/backup answered HTTP {status}: {json.dumps(body)[:500]}; the file is "
+                     f"{'on disk' if on_disk else 'missing'}")
+        matched = on_disk and isinstance(body.get("sha256"), str) and body.get("sha256") == digest \
+            and is_count(body.get("bytes"), size if isinstance(size, int) else -1) \
+            and f"state/backups/{name}" in str(body.get("summary", ""))
+        r.check("hash_and_size_match_the_file", matched,
+                f"the reported SHA-256 and size ({size} bytes) are the file's on disk, and the "
+                "summary names it in the bundle" if matched
+                else f"reported sha256 {body.get('sha256')!r} and {body.get('bytes')!r} bytes; "
+                     f"the file has {digest!r} and {size!r} bytes; summary "
+                     f"{body.get('summary')!r}")
+        needed = {"turn_attempts", "inbound_journal", "side_effect_journal"}
+        sound = snap.get("integrity") == ["ok"] and needed <= set(snap.get("tables") or [])
+        r.check("snapshot_passes_integrity_check", sound,
+                "Python's sqlite3 opened the copy read-only: PRAGMA integrity_check said ok, "
+                "and it has the turn, inbound and side-effect journals" if sound
+                else f"the copy read as {json.dumps(snap)[:600]}")
+        first, second = live.get(key1) or {}, live.get(key2) or {}
+        shaped = first.get("turn") == ["completed", 1] and first.get("inbound") == 1 \
+            and bool(first.get("sends")) and set(first.get("sends") or []) == {"receipt"} \
+            and second.get("turn") == ["running", 1] and second.get("inbound") == 1 \
+            and second.get("sends") == []
+        holds = replied1 and settled1 and shaped and snap.get("journals") == live
+        r.check("snapshot_holds_the_turns", holds,
+                "the copy's journals are the live ones at the backup: the answered turn "
+                "completed with its message and its answer's receipt, and the friend's turn in "
+                "flight, running, with its message and no send yet" if holds
+                else f"the first turn answered: {replied1}, settled: {settled1}; live journals "
+                     f"at the backup {json.dumps(live)}; the copy's "
+                     f"{json.dumps(snap.get('journals'))}")
+        landed = replied2 and settled2 and bubbles == [answer2] and same \
+            and (after.get(key2) or {}).get("turn") == ["completed", 1]
+        r.check("turn_lands_after_the_backup", landed,
+                "the held turn went on in the same ouro-v2 process: the friend got its answer "
+                "once and the turn completed" if landed
+                else f"the friend got {bubbles!r}; the turn is {w.turn_status(key2)!r}; the "
+                     f"daemon is {'the same' if same else 'not the same'} process")
+        kept = later == snap and digest_later == digest and left == [name] \
+            and (later.get("journals") or {}).get(key2, {}).get("turn") == ["running", 1]
+        r.check("snapshot_stays_as_taken", kept,
+                "after the turn completed, the copy still held it running, its bytes unchanged "
+                "by the reads, with nothing written beside it" if kept
+                else f"the copy now reads {json.dumps(later)[:400]}; sha256 "
+                     f"{digest_later!r} (was {digest!r}); state/backups holds {left}")
+    return r
+
+
+def scenario_u(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("U", TITLES["U"])
+    store = "macos-keychain" if sys.platform == "darwin" else "plaintext-file"
+    with World("U", ctx, a2a=True) as w:
+        url = f"http://127.0.0.1:{w.a2a_port}/health"
+        w.start()
+        minted = (w.state / "sense-tokens" / f"{A2A_SENSE}.token").is_file()
+        # 1. sense-a2a starts beside the daemon, making the agent's identity in the world's store.
+        w.start_a2a_sense()
+        connected = w.sense_connected(A2A_SENSE) is True
+        status, health = w.a2a_get("/health")
+        # A request that came through a proxy or tunnel is someone else's, even over loopback.
+        proxied_status, proxied = w.a2a_get("/health", {"X-Forwarded-For": PROXIED_FROM})
+        after_status, after = w.a2a_get("/health")
+        card_status, card = w.a2a_get("/.well-known/agent-card.json")
+        did = card.get("did") if isinstance(card, dict) else None
+        seed = w.a2a_seed()
+        # 2. The owner runs the doctor while it runs, after it stops, and once it is back.
+        up = _doctor(w)
+        w.stop_a2a_sense()
+        down = _doctor(w)
+        w.start_a2a_sense()
+        again = w.sense_connected(A2A_SENSE) is True
+        card_again = w.a2a_get("/.well-known/agent-card.json")[1]
+        back = _doctor(w)
+        custody = telemetry(w.logs / "sense-a2a.log", "identity_custody")
+        secrets = {**w.secrets(), "a2a signing seed": seed or "", "a2a DID": did or ""}
+        runs = {"running": up, "stopped": down, "restarted": back}
+        expected = {"probed": True, "reachable": True, "ok": True, "connected": True,
+                    "registered_peers": 0, "rejected_requests": 0,
+                    "consecutive_send_failures": 0}
+
+        def a2a_card(run: Dict[str, Any]) -> Any:
+            senses = run["card"].get("senses")
+            return senses.get(A2A_SENSE) if isinstance(senses, dict) else None
+
+        def a2a_findings(run: Dict[str, Any]) -> List[str]:
+            return [c for c in diagnostic_codes(run["data"]) if c.startswith("a2a_")]
+
+        r.metrics.update({
+            "health": health,
+            "health_status": status,
+            "proxied_status": proxied_status,
+            "key_store": [c.get("store") for c in custody],
+            "doctor_exit": {name: run["exit"] for name, run in runs.items()},
+            "doctor_a2a": {name: a2a_card(run) for name, run in runs.items()},
+            "doctor_a2a_findings": {name: a2a_findings(run) for name, run in runs.items()},
+        })
+        first = custody[0] if custody else {}
+        started = minted and connected and first.get("store") == store \
+            and first.get("created") is True and first.get("did") == did
+        r.check("a2a_sense_connected", started,
+                f"the daemon minted the a2a sense token, and sense-a2a made the agent's identity "
+                f"in the world's own {store} store and connected" if started
+                else f"token minted: {minted}; connected: {connected}; sense-a2a reported its "
+                     f"key as {json.dumps(first)[:400]}")
+        report = health if isinstance(health, dict) else {}
+        healthy = status == 200 and report.get("ok") is True and report.get("connected") is True \
+            and is_count(report.get("consecutive_send_failures"), 0) \
+            and is_count(report.get("rejected_requests"), 0) \
+            and is_count(report.get("registered_peers"), 0) and report.get("last_rejection") is None
+        r.check("health_ok_over_loopback", healthy,
+                f"GET {url} answered 200: ok, connected to the daemon, no failed sends and no "
+                "refused requests" if healthy
+                else f"GET {url} answered HTTP {status}: {json.dumps(health)[:400]}")
+        body = json.dumps(health)
+        leaked = shown_secrets(body, secrets) + (["a DID"] if "did:key:" in body else [])
+        bare = not leaked and seed is not None and isinstance(did, str) \
+            and did.startswith("did:key:") and card_status == 200
+        r.check("health_shows_no_keys", bare,
+                "the report holds no signing seed, no DID (the agent card publishes that), no "
+                "sense or control token and no other secret of the world" if bare
+                else f"the report showed {', '.join(leaked) or 'nothing'}; the seed was "
+                     f"{'found' if seed else 'not found'} in the world's store; the agent card "
+                     f"answered HTTP {card_status} with DID {did!r}")
+        problem = proxied.get("problem") if isinstance(proxied, dict) else None
+        refused = proxied_status == 403 and isinstance(problem, str) \
+            and "connected" not in proxied and after_status == 200 \
+            and is_count((after or {}).get("rejected_requests"), 0)
+        r.check("health_refuses_proxied_callers", refused,
+                f"with an X-Forwarded-For header, as through a proxy or tunnel, GET /health "
+                f"answered 403 ({problem}) with no report, and counted no refused delivery"
+                if refused
+                else f"with X-Forwarded-For, GET /health answered HTTP {proxied_status}: "
+                     f"{json.dumps(proxied)[:300]}; then HTTP {after_status}: "
+                     f"{json.dumps(after)[:300]}")
+        a2a = up["data"].get("a2a_health") if isinstance(up["data"].get("a2a_health"),
+                                                         dict) else {}
+        checked = {"check": "a2a_sense_health", "ok": True} in dicts(up["data"].get("checks"))
+        reading = up["exit"] == 0 and a2a.get("probed") is True \
+            and a2a.get("reachable") is True and a2a.get("url") == url and checked \
+            and up["card"].get("schema") == SELF_HEALING_SCHEMA and a2a_card(up) == expected \
+            and up["card"].get("healthy") is True and up["card"].get("breaches") == [] \
+            and not a2a_findings(up) and not scorecard_text(up["card"])
+        r.check("doctor_counts_it_reachable", reading,
+                f"doctor --json exited 0 having read {url}: its {SELF_HEALING_SCHEMA} scorecard "
+                f"has senses.a2a {json.dumps(expected)}, counts only, healthy, with no a2a "
+                "finding" if reading
+                else f"doctor --json exited {up['exit']}: a2a_health "
+                     f"{json.dumps(a2a)[:400]}, a2a_sense_health check {checked}, scorecard "
+                     f"senses.a2a {json.dumps(a2a_card(up))}, healthy "
+                     f"{up['card'].get('healthy')!r}, breaches {up['card'].get('breaches')!r}, "
+                     f"findings {a2a_findings(up)}, text {scorecard_text(up['card'])[:3]}")
+        named = [d for d in dicts(down["data"].get("diagnostics"))
+                 if d.get("code") == "a2a_sense_unreachable"]
+        warning = named[0] if len(named) == 1 else {}
+        repair = str(warning.get("repair", ""))
+        start = f"sense-a2a --sense-socket {w.state / 'sense.sock'}"
+        missed = down["exit"] == DOCTOR_FINDINGS_EXIT \
+            and a2a_card(down) == {"probed": True, "reachable": False} \
+            and "a2a_sense_unreachable" in (down["card"].get("breaches") or []) \
+            and down["card"].get("healthy") is False and warning.get("severity") == "warning" \
+            and warning.get("actor") == "agent-runnable" and start in repair \
+            and f"--listen 127.0.0.1:{w.a2a_port}" in repair
+        r.check("doctor_names_it_stopped", missed,
+                f"with sense-a2a stopped, doctor --json exited {DOCTOR_FINDINGS_EXIT}: senses.a2a "
+                "probed but not reachable, the breach a2a_sense_unreachable, and an "
+                "agent-runnable warning whose repair is the command that starts it on this "
+                "bundle's socket and port" if missed
+                else f"with sense-a2a stopped, doctor --json exited {down['exit']}: scorecard "
+                     f"senses.a2a {json.dumps(a2a_card(down))}, breaches "
+                     f"{down['card'].get('breaches')!r}, warning {json.dumps(warning)[:600]}")
+        second = custody[1] if len(custody) > 1 else {}
+        same = isinstance(card_again, dict) and card_again.get("did") == did \
+            and second.get("created") is False and second.get("did") == did
+        recovered = again and same and back["exit"] == 0 and a2a_card(back) == expected \
+            and back["card"].get("healthy") is True and not a2a_findings(back)
+        r.check("restart_keeps_its_identity", recovered,
+                "started again, sense-a2a reconnected with the key it kept (the same DID), and "
+                "doctor --json found it reachable and healthy again" if recovered
+                else f"connected again: {again}; DID then {did!r}, now "
+                     f"{(card_again or {}).get('did') if isinstance(card_again, dict) else None!r}"
+                     f"; second start reported {json.dumps(second)[:300]}; doctor exited "
+                     f"{back['exit']} with senses.a2a {json.dumps(a2a_card(back))} and findings "
+                     f"{a2a_findings(back)}")
+        shown = [(name, hit) for name, run in runs.items()
+                 for hit in shown_secrets(run["text"], secrets)]
+        r.check("doctor_shows_no_secrets", not shown,
+                f"none of the {len(runs)} doctor runs showed the a2a seed, the sense or control "
+                "tokens or another secret of the world" if not shown
+                else f"the doctor showed {shown} (see logs/ouro-v2-cli.log)")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -3536,6 +4215,9 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "P": scenario_p,
     "Q": scenario_q,
     "R": scenario_r,
+    "S": scenario_s,
+    "T": scenario_t,
+    "U": scenario_u,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -3556,6 +4238,9 @@ TITLES = {
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "Q": "A choice card reads cleanly on a phone, and a reply of `2` reaches the model as the pick",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
+    "S": "Reflection keeps a promise the owner's commands then find, with a pasted key redacted",
+    "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
+    "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
 }
 
 
@@ -3663,8 +4348,8 @@ def describe_build(bin_dir: Path) -> Dict[str, Any]:
 
 
 def warm_up(ctx: Context) -> Dict[str, Any]:
-    """Starts the daemon and both senses once, before any scenario, and returns how long each
-    first start took. A fresh machine can make a first start slow: on a macOS CI runner the first
+    """Starts the daemon and the three senses once, before any scenario, and returns how long
+    each first start took. A fresh machine can make a first start slow: on a macOS CI runner the first
     world once took 35s to come up, and every later one about a second. Measuring that here, with
     time to spare, keeps it out of the first scenario's start limits. A start that fails here is
     recorded under `error` and left for the scenarios to report."""
@@ -3673,9 +4358,10 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
         ("ouro-v2", lambda w: w.start_daemon(FIRST_START_SECONDS)),
         ("sense-imessage", lambda w: w.start_sense(FIRST_START_SECONDS)),
         (f"sense-{SECOND_SENSE}", lambda w: w.start_second_sense(FIRST_START_SECONDS)),
+        (f"sense-{A2A_SENSE}", lambda w: w.start_a2a_sense(FIRST_START_SECONDS)),
     )
     try:
-        with World("warm-up", ctx, extra_senses=(SECOND_SENSE,)) as w:
+        with World("warm-up", ctx, extra_senses=(SECOND_SENSE,), a2a=True) as w:
             for name, start in starts:
                 began = time.monotonic()
                 start(w)

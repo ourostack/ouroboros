@@ -4,7 +4,7 @@ name: rust-v2-sim
 # resource-budget telemetry (ouro-eval). Runs 16 seeds on PRs / merge_group and
 # the full 400-seed matrix on pushes to main. Beside it, the lived-in gate
 # (engine/tools/lived-in) runs a synthetic week in an agent's life against the real
-# ouro-v2, sense-imessage and sense-ahp binaries, strict, on every run.
+# ouro-v2, sense-imessage, sense-ahp and sense-a2a binaries, strict, on every run.
 
 on:
   pull_request:
@@ -121,7 +121,7 @@ jobs:
         run: python3 -m unittest discover -s tools/lived-in
 
       - name: Build the binaries the gate runs
-        run: cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp
+        run: cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a
 
       # Exits 1 when any scenario fails; the scorecard lands on the job's summary page.
       - name: Lived-in gate (strict)
