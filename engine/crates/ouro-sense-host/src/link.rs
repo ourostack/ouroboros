@@ -31,6 +31,13 @@ struct Writer {
     seq: u64,
 }
 
+type OnOkHook = Box<dyn FnOnce(&Value) + Send>;
+
+struct PendingRequest {
+    tx: Sender<Result<Value, RpcError>>,
+    on_ok: Option<OnOkHook>,
+}
+
 pub struct SenseLink {
     pub sense_id: String,
     pub capabilities: Capabilities,
@@ -39,7 +46,7 @@ pub struct SenseLink {
     writer: Mutex<Writer>,
     closer: Arc<dyn Fn() + Send + Sync>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Sender<Result<Value, RpcError>>>>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
     open: AtomicBool,
 }
 
@@ -124,9 +131,32 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
+        self.request_inner(method, params, timeout, None)
+    }
+
+    /// Sends a request like [`Self::request`], running `on_ok` synchronously on the connection
+    /// reader thread when a successful response arrives, BEFORE any subsequent inbound frame on
+    /// this connection is processed.
+    pub(crate) fn request_with_on_ok(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        timeout: Duration,
+        on_ok: impl FnOnce(&Value) + Send + 'static,
+    ) -> Result<Value, LinkError> {
+        self.request_inner(method, params, timeout, Some(Box::new(on_ok)))
+    }
+
+    fn request_inner(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        timeout: Duration,
+        on_ok: Option<OnOkHook>,
+    ) -> Result<Value, LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        lock(&self.pending).insert(id, tx);
+        lock(&self.pending).insert(id, PendingRequest { tx, on_ok });
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
         let method = method.to_string();
         if let Err(e) = self.send_stamped(
@@ -176,8 +206,14 @@ impl SenseLink {
     }
 
     pub(crate) fn complete(&self, id: u64, outcome: Result<Value, RpcError>) {
-        if let Some(tx) = lock(&self.pending).remove(&id) {
-            let _ = tx.send(outcome);
+        let pending = lock(&self.pending).remove(&id);
+        if let Some(mut pending) = pending {
+            if let Ok(ref value) = outcome
+                && let Some(on_ok) = pending.on_ok.take()
+            {
+                on_ok(value);
+            }
+            let _ = pending.tx.send(outcome);
         }
     }
 

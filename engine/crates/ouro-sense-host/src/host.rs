@@ -350,6 +350,9 @@ struct PendingApproval {
     out_key: String,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
+    /// True only once outbound delivery of the card has been confirmed (receipt recorded).
+    /// Typed replies cannot bind to or approve an undelivered card.
+    delivered: bool,
 }
 
 /// A choice card the agent sent into a conversation. It answers once, until [`CHOICE_OPEN_MS`]
@@ -881,6 +884,7 @@ impl Host {
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
         lock(&self.inner.approvals)
             .get(ck)
+            .filter(|pending| pending.delivered)
             .map(|pending| InboundApprovalBinding {
                 checkpoint_id: pending.prompt.checkpoint_id.clone(),
                 digest: pending.prompt.digest.clone(),
@@ -1186,14 +1190,31 @@ impl Host {
                     );
                 }
                 if let Some((pending, _)) = approval_match {
-                    // The message matches a typed approval reply for the active card, but
-                    // arrived before that card was open (bound to an earlier card or none).
-                    // Refuse cleanly and keep the active card pending.
+                    if pending.prompt.expires_at_ms <= self.now() {
+                        let mut approvals = lock(&self.inner.approvals);
+                        if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
+                            approvals.remove(&ck);
+                        }
+                        drop(approvals);
+                        self.settle_cards(&[pending.id], "expired");
+                        return self.deliver(
+                            ctx,
+                            OutboundKind::Message,
+                            None,
+                            "That approval expired, so I did nothing.",
+                            None,
+                        );
+                    }
+                    // The message matches a typed approval reply for the active card, but either
+                    // the card was never confirmed delivered, the journal entry lacked an
+                    // ingress-time binding (legacy fail-closed), or it arrived before this card
+                    // was open. Refuse cleanly and keep the active card pending.
                     self.emit(
                         "approval_binding_mismatch",
                         Level::Warn,
                         &[
                             ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
+                            ("delivered", json!(pending.delivered)),
                             (
                                 "bound_checkpoint_id",
                                 match &ctx.job.bound_approval {
@@ -1204,14 +1225,17 @@ impl Host {
                             ),
                         ],
                     );
-                    return self.deliver(
-                        ctx,
-                        OutboundKind::Message,
-                        None,
+                    let refusal = if !pending.delivered {
+                        "That approval card hasn't been delivered yet, so I left the request \
+                         waiting."
+                    } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
+                        "I couldn't verify which approval card your message was replying to, so I \
+                         left the current request waiting. Reply again to approve or deny it."
+                    } else {
                         "A newer approval card appeared after your message was sent, so I left it \
-                         waiting. Reply again to approve or deny the current request.",
-                        None,
-                    );
+                         waiting. Reply again to approve or deny the current request."
+                    };
+                    return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
                 }
                 if active_approval.is_none()
                     && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
@@ -1344,18 +1368,23 @@ impl Host {
             }
             TurnReply::NeedsApproval(prompt) => {
                 let ui = approval_card(&prompt);
+                let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 let mut pending = PendingApproval {
                     id: 0,
                     session_id: ctx.session_id.clone(),
-                    out_key: answer_key(&ctx.job.key, ctx.sent + 1),
+                    out_key,
                     prompt,
                     ui: ui.clone(),
+                    delivered: false,
                 };
-                // Kept before the card goes out, so an answer after a restart still finds it.
+                // Kept before the card goes out so digest-bound button replies and post-receipt
+                // recovery still find it, while typed replies remain ineligible until outbound
+                // delivery confirms success.
                 if let Err(e) = self.decisions().open_approval(ck, &mut pending) {
                     self.decision_store_failed("open", &e);
                     return false;
                 }
+                let card_id = pending.id;
                 let replaced = lock(&self.inner.approvals).insert(ck.to_string(), pending);
                 if let Some(old) = replaced {
                     self.settle_cards(&[old.id], "replaced");
@@ -1365,7 +1394,12 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
-                self.deliver(ctx, kind, stream_id, &compose::text_fallback(&ui), Some(ui))
+                let delivered =
+                    self.deliver(ctx, kind, stream_id, &compose::text_fallback(&ui), Some(ui));
+                if delivered {
+                    self.confirm_approval_delivered(ck, card_id);
+                }
+                delivered
             }
             TurnReply::Failed {
                 retryable,
@@ -1637,15 +1671,16 @@ impl Host {
         });
         let recovering_interrupted = !has_linked_successor
             && current_cp.is_some_and(|cp| {
-                matches!(
-                    cp.stage,
-                    ApprovalStage::Executing { approved: true }
-                        | ApprovalStage::Executed {
-                            approved: true,
-                            interrupted: true,
-                            ..
-                        }
-                )
+                !ouro_core::turn::is_execution_owner_live_default(&cp.stage, self.now())
+                    && matches!(
+                        cp.stage,
+                        ApprovalStage::Executing { approved: true, .. }
+                            | ApprovalStage::Executed {
+                                approved: true,
+                                interrupted: true,
+                                ..
+                            }
+                    )
             });
         let prior_approvals: Vec<String> = session_approvals.into_iter().map(|cp| cp.id).collect();
         if let Err(e) = self.decisions().mark_resuming(
@@ -1684,11 +1719,16 @@ impl Host {
                 .flatten()
                 .is_some();
         if resumed.checkpoint_retired && !still_in_store {
-            let effective_disp = if recovering_interrupted && resumed.disposition.is_none() {
-                Some(ouro_core::turn::ApprovalDisposition::InterruptedUnknown)
-            } else {
-                resumed.disposition
-            };
+            let shared_disp = self
+                .inner
+                .store
+                .approval_disposition(&approved.checkpoint_id)
+                .ok()
+                .flatten();
+            let effective_disp = resumed.disposition.or(shared_disp).or_else(|| {
+                recovering_interrupted
+                    .then_some(ouro_core::turn::ApprovalDisposition::InterruptedUnknown)
+            });
             let record = ResumedRecord::from_disposition(approved.approved, effective_disp);
             if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
                 self.decision_store_failed("resumed", &e);
@@ -1740,6 +1780,24 @@ impl Host {
                 return false;
             }
         };
+        let shared_disposition = match self
+            .inner
+            .store
+            .approval_disposition(&approved.checkpoint_id)
+        {
+            Ok(d) => d.map(ResumedDisposition::from),
+            Err(e) => {
+                self.emit(
+                    "decision_store_failed",
+                    Level::Error,
+                    &[
+                        ("step", json!("replay_disposition")),
+                        ("error", json!(e.to_string())),
+                    ],
+                );
+                return false;
+            }
+        };
         let spent_in_flight = if !resumed
             && let Some(r) = resuming.as_ref()
             && r.checkpoint_in_store
@@ -1762,22 +1820,25 @@ impl Host {
         } else {
             false
         };
+        // Never infer `Executed` when no explicit disposition is recorded (whether after
+        // cross-process recovery, a missing shared record, or a legacy empty `{}` `resumed`
+        // row): fail safe to `InterruptedUnknown` for approved steps.
+        let fail_safe = if was_interrupted || approved.approved {
+            ResumedDisposition::InterruptedUnknown
+        } else {
+            ResumedDisposition::Denied
+        };
         let disposition = if let Some(rec) = resumed_record {
-            rec.disposition
-                .or_else(|| was_interrupted.then_some(ResumedDisposition::InterruptedUnknown))
+            Some(rec.disposition.or(shared_disposition).unwrap_or(fail_safe))
         } else if spent_in_flight {
-            let d = if was_interrupted {
-                Some(ResumedDisposition::InterruptedUnknown)
-            } else if approved.approved {
-                Some(ResumedDisposition::Executed)
-            } else {
-                Some(ResumedDisposition::Denied)
+            let d = shared_disposition.unwrap_or(fail_safe);
+            let record = ResumedRecord {
+                disposition: Some(d),
             };
-            let record = ResumedRecord { disposition: d };
             if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
                 self.decision_store_failed("resumed", &e);
             }
-            d
+            Some(d)
         } else {
             None
         };
@@ -2191,6 +2252,7 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let answers_card = lock(&self.inner.approvals)
             .get(&ck)
+            .filter(|pending| pending.delivered)
             .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some())
             || self.choice_takes(&ck, &words);
         if answers_card {
@@ -2491,12 +2553,50 @@ impl Host {
         }
     }
 
-    fn send_journaled(&self, link: &SenseLink, key: &str, params: &OutboundParams) -> bool {
-        match link.request(method::OUTBOUND, params, SEND_TIMEOUT) {
-            Ok(v) => {
-                let _ = self.inner.store.record_receipt(key, &v, self.now());
+    fn confirm_approval_delivered(&self, ck: &str, card_id: u64) {
+        let updated = {
+            let mut approvals = lock(&self.inner.approvals);
+            if let Some(pending) = approvals.get_mut(ck)
+                && pending.id == card_id
+            {
+                pending.delivered = true;
                 true
+            } else {
+                false
             }
+        };
+        if updated && let Err(e) = self.decisions().mark_delivered(card_id) {
+            self.decision_store_failed("delivered", &e);
+        }
+    }
+
+    fn confirm_approval_delivered_by_out_key(&self, out_key: &str) {
+        let matched = {
+            let mut approvals = lock(&self.inner.approvals);
+            approvals.values_mut().find_map(|pending| {
+                if pending.out_key == out_key {
+                    pending.delivered = true;
+                    Some(pending.id)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(card_id) = matched
+            && let Err(e) = self.decisions().mark_delivered(card_id)
+        {
+            self.decision_store_failed("delivered", &e);
+        }
+    }
+
+    fn send_journaled(&self, link: &SenseLink, key: &str, params: &OutboundParams) -> bool {
+        let host = self.clone();
+        let out_key = key.to_string();
+        match link.request_with_on_ok(method::OUTBOUND, params, SEND_TIMEOUT, move |v| {
+            let _ = host.inner.store.record_receipt(&out_key, v, host.now());
+            host.confirm_approval_delivered_by_out_key(&out_key);
+        }) {
+            Ok(_) => true,
             Err(e) => {
                 self.emit(
                     "outbound_uncertain",
@@ -3182,9 +3282,13 @@ fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
 }
 
 fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
+    if !pending.delivered {
+        return false;
+    }
     match ctx {
-        IngressApprovalContext::Unrecorded => true,
-        IngressApprovalContext::NoneOpen => false,
+        // Legacy journal entries lacking `bound_approval` MUST fail closed so a queued
+        // unbound typed reply can never silently approve an unseen card on replay.
+        IngressApprovalContext::Unrecorded | IngressApprovalContext::NoneOpen => false,
         IngressApprovalContext::Open(bound) => {
             bound.checkpoint_id == pending.prompt.checkpoint_id
                 && ct_eq_bytes(bound.digest.as_bytes(), pending.prompt.digest.as_bytes())
@@ -3537,8 +3641,11 @@ fn read_choice_answer(
 /// The turn text that carries a session on after its approval was spent: what was decided,
 /// its truthful execution disposition, and that the reply to it was cut off.
 fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> String {
+    // Never infer `Executed` when disposition is absent: fail safe to `InterruptedUnknown` for
+    // approved steps so legacy or cross-process recoveries never tell the model it ran without
+    // durable confirmation.
     let effective = disposition.unwrap_or(if a.approved {
-        ResumedDisposition::Executed
+        ResumedDisposition::InterruptedUnknown
     } else {
         ResumedDisposition::Denied
     });
@@ -3554,10 +3661,20 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
             a.summary
         ),
         ResumedDisposition::InterruptedUnknown => format!(
-            "[approved earlier: {}. Execution was interrupted mid-flight by a crash, so its \
-             real-world outcome is unknown (see the interrupted tool result above). Do not \
-             assume it succeeded and do not blindly re-run it without checking state or \
-             confirming with the user; finish replying now.]",
+            "[approved earlier: {}. Execution was interrupted mid-flight or could not be \
+             confirmed, so its real-world outcome is unknown (see any interrupted tool result \
+             above). Do not assume it succeeded and do not blindly re-run it without checking \
+             state or confirming with the user; finish replying now.]",
+            a.summary
+        ),
+        ResumedDisposition::Expired => format!(
+            "[approval expired earlier: {}. It timed out before running, and you were cut off \
+             before you finished replying: inform the user and finish now.]",
+            a.summary
+        ),
+        ResumedDisposition::Failed => format!(
+            "[approved earlier: {}. Execution failed before completion could be confirmed. Do \
+             not assume it succeeded; check state or explain the failure and finish replying now.]",
             a.summary
         ),
     }

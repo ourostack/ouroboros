@@ -5323,7 +5323,7 @@ mod approval_durability_tests {
         // Simulate a crash mid-Executing in SQLite.
         let shared = daemon.ensure_state().unwrap();
         let mut cp = shared.arc.get(&cp_id).unwrap().unwrap();
-        cp.stage = ApprovalStage::Executing { approved: true };
+        cp.stage = ApprovalStage::executing_unowned(true);
         shared.arc.put(&cp).unwrap();
 
         let answer = ApprovalAnswer {

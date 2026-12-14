@@ -9,14 +9,16 @@
 mod common;
 
 use common::*;
-use ouro_arc::{ArcStore, TurnStatus};
+use ouro_arc::{ArcStore, InboundEvent, TurnStatus};
 use ouro_core::exec::{
     CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     SeqRng, StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{ContentBlock as Block, Effect, Message, ToolDescriptor};
-use ouro_core::policy::{ApprovalAnswer, ApprovalStage, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalDisposition, ApprovalStage, ApprovalStore, PolicyEngine,
+};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{MemorySink, NullSink, TelemetryEvent};
 use ouro_core::turn::{
@@ -908,6 +910,9 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
         seeded_approval("chat-dm:c1", "cp-replaced", live),
     );
     seed_card(&store, 4, seeded_approval("chat-dm:c1", "cp1", live));
+    store
+        .save_side_effect_payload("decisions:delivered:4", &json!({"delivered": true}))
+        .unwrap();
     // 5: a choice card whose card no longer reads back as one.
     seed_card(
         &store,
@@ -2375,10 +2380,10 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     assert!(first.host.wait_idle(T));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     let after_crash = ApprovalStore::get(&first.store, &cp_id).unwrap().unwrap();
-    assert_eq!(
+    assert!(matches!(
         after_crash.stage,
-        ApprovalStage::Executing { approved: true }
-    );
+        ApprovalStage::Executing { approved: true, .. }
+    ));
     assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
     stop(first, client);
 
@@ -2465,4 +2470,513 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
         "outage replay must explicitly state unknown/interrupted status: {replay_prompt}"
     );
     stop(second, client);
+}
+
+// ---- Final 4 audit regressions -------------------------------------------------------------
+
+fn connect_custom<H: SenseHandler + 'static>(
+    host: &Host,
+    sense: &str,
+    token: &str,
+    caps: Capabilities,
+    handler: Arc<H>,
+) -> SenseClient {
+    let h = host.clone();
+    let connector = move || -> std::io::Result<ouro_sense_sdk::transport::Connection> {
+        let (plugin_end, host_end) = ouro_sense_sdk::transport::duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut cfg = ClientConfig::new(sense, token, caps);
+    cfg.reconnect = ReconnectPolicy {
+        base: std::time::Duration::from_millis(10),
+        max: std::time::Duration::from_millis(40),
+    };
+    cfg.request_timeout = std::time::Duration::from_secs(3);
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector),
+        handler,
+        Arc::new(MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    client
+}
+
+#[test]
+fn legacy_unbound_journal_typed_reply_fails_closed_while_digest_button_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let caps = Capabilities {
+        composed_ui: true,
+        ..Capabilities::default()
+    };
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = DiskCoreRunner::new(
+        store1,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let first = host_on(dir.path(), &clock, runner1);
+    let (client, rec) = connected_with(&first, caps.clone());
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
+    let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    stop(first, client);
+
+    // Inject a legacy inbound journal entry WITHOUT a `bound_approval` field containing `"1"`.
+    let raw_store = ArcStore::open_bundle(dir.path()).unwrap();
+    let legacy_key = turn_key("m-legacy");
+    let legacy_params = dm("m-legacy", "1");
+    let legacy_payload = json!({
+        "sense_id": "chat",
+        "key": legacy_key,
+        "params": legacy_params,
+    });
+    raw_store
+        .record_inbound(
+            &InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &legacy_key,
+                payload: &legacy_payload,
+            },
+            START_MS + 100,
+        )
+        .unwrap();
+    drop(raw_store);
+
+    // Restart: recovery replays the legacy unbound `"1"` -> MUST fail closed and leave Card A Pending.
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = DiskCoreRunner::new(
+        store2,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let second = host_on(dir.path(), &clock, runner2);
+    let (client, rec) = connected_with(&second, caps);
+    wait_for("legacy unbound reply settled", || {
+        turn(&second, "m-legacy").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        0,
+        "legacy unbound typed \"1\" must NEVER approve an active card"
+    );
+    let still_pending = ApprovalStore::get(&second.store, &cp_id)
+        .unwrap()
+        .expect("active approval card must remain Pending after legacy unbound reply");
+    assert!(still_pending.stage.is_pending());
+    let mismatches = host_events(&second, "approval_binding_mismatch");
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(attr(&mismatches[0], "bound_checkpoint_id"), "unrecorded");
+
+    // Explicit digest-bound button press on the exact same card STILL succeeds cleanly.
+    let mut press = dm("m-btn", "");
+    press.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: card.actions[0].id.clone(),
+        digest: card.actions[0].approval_digest.clone().unwrap(),
+        decision: Decision::Granted,
+    }];
+    client.send_inbound(&press).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
+    assert_eq!(rec.texts().last().unwrap(), "Shipped: deployed v7, run 1");
+    stop(second, client);
+}
+
+struct FlakyApprovalCardSense {
+    fail_cards: AtomicBool,
+    outbound: Mutex<Vec<OutboundParams>>,
+}
+
+impl FlakyApprovalCardSense {
+    fn new(fail_cards: bool) -> Arc<Self> {
+        Arc::new(Self {
+            fail_cards: AtomicBool::new(fail_cards),
+            outbound: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.text.clone())
+            .collect()
+    }
+}
+
+impl SenseHandler for FlakyApprovalCardSense {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains("Reply 1 to Approve") {
+            return Err(RpcError::new(
+                -1,
+                "simulated outbound card delivery failure",
+            ));
+        }
+        self.outbound.lock().unwrap().push(p);
+        Ok(DeliveryReceipt {
+            external_message_id: "ext-flaky".into(),
+            delivered_at: 1,
+        })
+    }
+    fn typing(&self, _p: TypingParams) {}
+    fn pause(&self, _paused: bool) {}
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        ActionResult::ok(&r.request_id, json!({"done": true}))
+    }
+    fn cancel_action(&self, _id: &str) {}
+}
+
+#[test]
+fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = DiskCoreRunner::new(
+        store1,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let first = host_on(dir.path(), &clock, runner1);
+    let sense = FlakyApprovalCardSense::new(true);
+    let client = connect_custom(&first.host, "chat", "tok-chat", text_caps(), sense.clone());
+
+    // 1. Outbound delivery of approval card A fails.
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+    assert_eq!(turn(&first, "m1"), (TurnStatus::Pending, 1));
+    assert!(
+        first
+            .store
+            .side_effect_payload("decisions:delivered:1")
+            .unwrap()
+            .is_none(),
+        "failed outbound delivery must not mark the card delivered"
+    );
+    assert!(sense.texts().is_empty(), "{:?}", sense.texts());
+
+    // 2. Subsequent inbound `"1"` MUST NOT bind to or approve the undelivered card.
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        0,
+        "typed \"1\" must NEVER approve an undelivered card"
+    );
+    assert!(
+        ApprovalStore::get(&first.store, &cp_id)
+            .unwrap()
+            .is_some_and(|cp| cp.stage.is_pending()),
+        "checkpoint A must remain Pending while card A is undelivered"
+    );
+    let mismatches = host_events(&first, "approval_binding_mismatch");
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(attr(&mismatches[0], "delivered"), json!(false));
+    assert_eq!(attr(&mismatches[0], "bound_checkpoint_id"), Value::Null);
+    assert!(
+        sense
+            .texts()
+            .iter()
+            .any(|t| t.contains("hasn't been delivered yet")),
+        "{:?}",
+        sense.texts()
+    );
+
+    // 3. Also verify restore keeps an undelivered card ineligible for typed approval: seed a
+    // fresh undelivered card on a separate bundle and confirm a post-restart `"1"` fails closed.
+    let undelivered_dir = tempfile::tempdir().unwrap();
+    let undelivered_store = ArcStore::open_bundle(undelivered_dir.path()).unwrap();
+    undelivered_store
+        .incr_counter("decisions:opened", 1)
+        .unwrap();
+    seed_card(
+        &undelivered_store,
+        1,
+        seeded_approval("chat-dm:c1", "cp-undeliv", START_MS + 60_000),
+    );
+    drop(undelivered_store);
+    let restored_rig = host_on(undelivered_dir.path(), &clock, echo_and_resume());
+    let (rc, rrec) = connected(&restored_rig);
+    rc.send_inbound(&dm("u1", "1")).unwrap();
+    assert!(restored_rig.host.wait_idle(T));
+    assert!(
+        rrec.texts()
+            .iter()
+            .any(|t| t.contains("hasn't been delivered yet")),
+        "restored card without durable delivery must reject typed approval: {:?}",
+        rrec.texts()
+    );
+    stop(restored_rig, rc);
+
+    // 4. Now allow outbound delivery to succeed and restart/reconnect so recovery delivers Card A
+    // via same-key retry -> Card A becomes delivered -> a fresh `"1"` approves it cleanly.
+    stop(first, client);
+    sense.fail_cards.store(false, Ordering::SeqCst);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = DiskCoreRunner::new(
+        store2,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let second = host_on(dir.path(), &clock, runner2);
+    let client = connect_custom(&second.host, "chat", "tok-chat", text_caps(), sense.clone());
+    wait_for("card A delivered on recovery", || {
+        turn(&second, "m1").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+    assert!(
+        second
+            .store
+            .side_effect_payload("decisions:delivered:1")
+            .unwrap()
+            .is_some(),
+        "confirmed recovery delivery must persist decisions:delivered"
+    );
+
+    client.send_inbound(&dm("m3", "1")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
+    assert_eq!(sense.texts().last().unwrap(), "Shipped: deployed v7, run 1");
+    stop(second, client);
+}
+
+#[test]
+fn cross_process_cli_interrupted_recovery_persists_shared_disposition_for_sense_host_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = Arc::new(ShipModel::default());
+    let tool = Arc::new(CrashInToolDeploy {
+        runs: AtomicUsize::new(0),
+        crash_first: AtomicBool::new(true),
+    });
+
+    // 1. Sense-host approves deploy (records `decisions:resuming`), crashes mid-Executing.
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = Arc::new(TruthfulDiskRunner {
+        store: store1,
+        sessions_dir: sessions.clone(),
+        model: model.clone(),
+        tool: tool.clone(),
+        clock: clock.clone(),
+        rng: SeqRng::default(),
+        fail_history_save: AtomicBool::new(false),
+    });
+    let first = host_on_with_attempts(dir.path(), &clock, runner1.clone(), 5);
+    let (client, _rec) = connected(&first);
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp = first.store.list_approvals(None).unwrap()[0].clone();
+    let cp_id = cp.id.clone();
+
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:interrupted:{}", turn_key("m2")))
+            .unwrap()
+            .is_none(),
+        "sense-host local interrupted marker was never written"
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none()
+    );
+    stop(first, client);
+
+    // 2. Simulate an independent standalone CLI fallback process recovering the Executing
+    // checkpoint directly through `ouro_core::turn::resume_turn_durable` + `ArcStore` while the
+    // model is in outage — bypassing sense-host's local `decisions:interrupted` marker entirely!
+    model.set_down(true);
+    let cli_store = ArcStore::open_bundle(dir.path()).unwrap();
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let redactor = SecretRedactor::new();
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let cli_deps = TurnDeps {
+        model: model.as_ref(),
+        tools: tool.as_ref(),
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &cli_store,
+        telemetry: &NullSink,
+        redactor: &redactor,
+        clock: clock.as_ref(),
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut cli_cfg = TurnConfig::new("testagent", "chat-dm:c1", "outward", "test-model");
+    cli_cfg.trust = Trust::Family;
+    let cli_answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let mut cli_history = runner1.load("chat-dm:c1");
+    let mut cli_commit = |h: &[Message]| runner1.save("chat-dm:c1", h);
+    let cli_report = resume_turn_durable(
+        &cli_deps,
+        &cli_cfg,
+        &mut cli_history,
+        &cli_answer,
+        TurnObserver::default(),
+        Some(&mut cli_commit),
+    );
+    assert!(matches!(
+        cli_report.result,
+        Err(TurnError::Model(ModelError::Unavailable(_)))
+    ));
+    assert_eq!(
+        cli_report.disposition,
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+    assert!(cli_report.checkpoint_retired);
+    assert!(ApprovalStore::get(&cli_store, &cp_id).unwrap().is_none());
+    assert_eq!(
+        cli_store.approval_disposition(&cp_id).unwrap(),
+        Some(ApprovalDisposition::InterruptedUnknown),
+        "independent CLI recovery must persist shared ArcStore disposition keyed by checkpoint_id"
+    );
+    drop(cli_store);
+
+    // 3. Model comes back; sense-host restarts without any local `decisions:interrupted` marker
+    // and replays `m2` -> MUST read InterruptedUnknown from shared ArcStore and NEVER emit
+    // `"It ran, as above."`!
+    model.set_down(false);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = Arc::new(TruthfulDiskRunner {
+        store: store2,
+        sessions_dir: sessions,
+        model: model.clone(),
+        tool: tool.clone(),
+        clock: clock.clone(),
+        rng: SeqRng::default(),
+        fail_history_save: AtomicBool::new(false),
+    });
+    let second = host_on_with_attempts(dir.path(), &clock, runner2, 5);
+    let (client, _rec) = connected(&second);
+    wait_for("sense-host replay after CLI recovery", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let resumed_payload = second
+        .store
+        .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+        .unwrap()
+        .expect("sense-host persisted shared disposition into decisions:resumed");
+    assert_eq!(resumed_payload["disposition"], json!("interrupted_unknown"));
+    let asked = model.asked.lock().unwrap().clone();
+    let replay_prompt = asked.last().expect("replay prompt reached model");
+    assert!(
+        !replay_prompt.contains("It ran, as above"),
+        "cross-process interrupted recovery must NEVER emit \"It ran, as above\": {replay_prompt}"
+    );
+    assert!(
+        replay_prompt.contains("interrupted mid-flight")
+            && replay_prompt.contains("outcome is unknown"),
+        "{replay_prompt}"
+    );
+    stop(second, client);
+}
+
+#[test]
+fn legacy_empty_resumed_record_fails_safe_and_never_emits_it_ran_as_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let provider = Arc::new(Provider::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+
+    // Seed an incomplete turn (attempt 1 failed) with an approved decision and a legacy empty
+    // `decisions:resumed` `{}` row (and no shared `approval_disposition:<cp_id>`).
+    let key = turn_key("m-legacy-resumed");
+    let params = dm("m-legacy-resumed", "1");
+    store
+        .record_inbound(
+            &InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &json!({
+                    "sense_id": "chat",
+                    "key": key,
+                    "params": params,
+                    "bound_approval": null,
+                }),
+            },
+            START_MS,
+        )
+        .unwrap();
+    store.begin_turn(&key, 5, START_MS).unwrap();
+    store.fail_turn(&key, "provider unreachable", 5).unwrap();
+    store
+        .save_side_effect_payload(
+            &format!("decisions:turn:{key}"),
+            &json!({
+                "kind": "approval",
+                "session_id": "chat-dm:c1",
+                "checkpoint_id": "cp-legacy-empty",
+                "digest": "dig-legacy-empty",
+                "approved": true,
+                "actor_trust": "family",
+                "summary": "Run `deploy`",
+            }),
+        )
+        .unwrap();
+    store
+        .save_side_effect_payload(&format!("decisions:resumed:{key}"), &json!({}))
+        .unwrap();
+    drop(store);
+
+    let rig = host_on(dir.path(), &clock, provider.runner());
+    let (client, _rec) = connected(&rig);
+    wait_for("legacy empty resumed replay", || {
+        turn(&rig, "m-legacy-resumed").0 == TurnStatus::Completed
+    });
+    assert!(rig.host.wait_idle(T));
+
+    let heard = provider.heard();
+    let prompt = heard.last().expect("replay reached model");
+    assert!(
+        !prompt.contains("It ran, as above"),
+        "legacy empty resumed record must NEVER infer Executed: {prompt}"
+    );
+    assert!(
+        prompt.contains("outcome is unknown"),
+        "legacy empty resumed record must fail safe to unknown outcome: {prompt}"
+    );
+    stop(rig, client);
 }

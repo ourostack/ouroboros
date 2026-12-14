@@ -656,6 +656,7 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
 
     client.send_inbound(&dm("g1", "deploy it")).unwrap();
     wait_for("approval card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
     // While another turn runs, a "1" that asks to steer still answers the card: it waits.
     client.send_inbound(&dm("g2", "status?")).unwrap();
     gate.wait_reached(1);
