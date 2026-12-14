@@ -37,7 +37,7 @@ use ouro_arc::{
     RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
-use ouro_core::hooks::Hooks;
+use ouro_core::hooks::{HookRun, Hooks};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{
@@ -54,13 +54,14 @@ use ouro_core::{
     Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens, random_hex,
     sort_tool_descriptors,
 };
+use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::compaction::{FallbackReason, MidLoopTrigger};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::reflection::{PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped};
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
     Compactor, ContextBudget, Diagnostic, FileTranscriptSink, KnownPerson, LaneName, PsycheConfig,
-    PsycheReview, ReflectionConfig, ReflectionWindow, Severity, TranscriptSink,
+    PsycheReview, ReflectionConfig, ReflectionWindow, RepairActor, Severity, TranscriptSink,
     propose_psyche_updates, reflect,
 };
 use ouro_providers::wire::is_context_overflow;
@@ -69,8 +70,8 @@ use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use ouro_tools::JobManager;
-use ouro_tools::with_subagents;
+use ouro_tools::plugins::load_hooks;
+use ouro_tools::{JobManager, SkillTools, with_subagents};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -940,6 +941,105 @@ struct SharedState {
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
     base_tools: Arc<dyn ToolExecutor>,
+    /// The extensions `base_tools` were built with.
+    extensions: Arc<BundleExtensions>,
+}
+
+/// One version of the bundle the daemon has run on, with the extensions loaded from it.
+/// Versions form an append-only list that lives as long as the daemon, so [`Daemon::bundle`]
+/// can lend the newest as a plain reference. Each reload keeps the version before it in memory
+/// (a bundle is its text files, typically tens of kilobytes) until the daemon restarts.
+struct BundleVersion {
+    bundle: Bundle,
+    /// Shared with the version before when no skill changed.
+    extensions: Arc<BundleExtensions>,
+    /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
+    skill_tools: OnceLock<Arc<SkillTools>>,
+    next: OnceLock<Box<BundleVersion>>,
+}
+
+impl BundleVersion {
+    fn new(bundle: Bundle, extensions: Arc<BundleExtensions>) -> Self {
+        Self {
+            bundle,
+            extensions,
+            skill_tools: OnceLock::new(),
+            next: OnceLock::new(),
+        }
+    }
+
+    fn latest(&self) -> &BundleVersion {
+        let mut version = self;
+        while let Some(next) = version.next.get() {
+            version = next;
+        }
+        version
+    }
+
+    fn skill_tools(&self) -> Arc<SkillTools> {
+        let tools = self
+            .skill_tools
+            .get_or_init(|| Arc::new(SkillTools::new(Arc::new(self.extensions.skills.clone()))));
+        Arc::clone(tools)
+    }
+}
+
+/// The daemon's tools, with `list_skills` and `load_skill` answered from a bundle version
+/// newer than the one the tools were built with, so a skill added or edited while the daemon
+/// runs is listed and loads from the next turn on.
+struct LiveSkills {
+    tools: Arc<dyn ToolExecutor>,
+    skills: Arc<SkillTools>,
+}
+
+impl LiveSkills {
+    fn serves(call: &ouro_core::ToolCall) -> bool {
+        matches!(call.name.as_str(), "list_skills" | "load_skill")
+    }
+}
+
+impl ToolExecutor for LiveSkills {
+    fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
+        self.tools.descriptors()
+    }
+
+    fn execute(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
+        if Self::serves(call) {
+            return self.skills.execute(call, ctx);
+        }
+        self.tools.execute(call, ctx)
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ouro_core::ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ouro_core::ToolOutcome {
+        if Self::serves(call) {
+            return self.skills.execute(call, ctx);
+        }
+        self.tools.execute_cancellable(call, ctx, cancel)
+    }
+}
+
+/// The sense a turn came in on, as its turn context and its hooks name it.
+fn turn_sense(req: &TurnRequest) -> &str {
+    req.transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .unwrap_or("cli")
+}
+
+/// Reports what each hook a compaction ran did, as the turn loop reports its own hooks.
+fn emit_hook_runs(sink: &dyn TelemetrySink, clock: &dyn Clock, session: &str, runs: &[HookRun]) {
+    for run in runs {
+        sink.emit(
+            run.telemetry("daemon", clock.now_ms())
+                .attr("session_id", session),
+        );
+    }
 }
 
 /// Who holds a turn's [`CancelToken`], its mailbox: the holder steers the turn and settles the
@@ -1021,14 +1121,17 @@ impl Drop for OwnTurnListing<'_> {
 }
 
 pub struct Daemon {
-    bundle: Bundle,
+    /// The bundle versions the daemon has run on, oldest first; [`Daemon::bundle`] is the
+    /// newest.
+    versions: BundleVersion,
+    /// Notices edits to the bundle's files between turns ([`Daemon::refresh_bundle`]).
+    watcher: Mutex<BundleWatcher>,
     workspace_root: PathBuf,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<MemorySink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
-    extensions: BundleExtensions,
     credentials: Arc<CredentialManager>,
     mcp_tools: Arc<McpClientTools>,
     /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
@@ -1793,6 +1896,8 @@ struct CompactingExecutor<'a> {
     /// Called with the session before a compaction between steps summarizes it
     /// ([`CompactionContext::on_compact`]).
     on_compact: Option<ReflectFirst<'a>>,
+    /// The turn's `preCompact` hooks ([`CompactionContext::hooks`]).
+    hooks: Option<&'a Hooks>,
     state: Mutex<LoopState>,
 }
 
@@ -1815,8 +1920,15 @@ impl<'a> CompactingExecutor<'a> {
             clock,
             guard,
             on_compact: None,
+            hooks: None,
             state: Mutex::new(LoopState::default()),
         }
+    }
+
+    /// Runs the turn's `preCompact` hooks before each compaction between steps.
+    fn hooked(mut self, hooks: &'a Hooks) -> Self {
+        self.hooks = Some(hooks);
+        self
     }
 
     /// Hands each compaction between steps `on_compact` too
@@ -1871,7 +1983,17 @@ impl<'a> CompactingExecutor<'a> {
         ctx.overhead_tokens = overhead + session_media_estimate_gap(session);
         ctx.cancel = cancel.clone();
         ctx.on_compact = self.on_compact.map(|f| -> &dyn Fn(&[Message]) { f });
-        match self.compactor.compact_mid_loop(session, &ctx, trigger) {
+        ctx.hooks = self.hooks;
+        let result = self.compactor.compact_mid_loop(session, &ctx, trigger);
+        if let Ok(report) = &result {
+            emit_hook_runs(
+                self.sink,
+                self.clock,
+                &self.tool_ctx.session_id,
+                &report.hook_runs,
+            );
+        }
+        match result {
             Ok(report) if compaction_freed(&report) => {
                 self.sink.emit(
                     self.emit("mid_loop_compaction", Level::Info)
@@ -1889,11 +2011,14 @@ impl<'a> CompactingExecutor<'a> {
                 Ok(true)
             }
             Ok(report) => {
-                self.sink.emit(
-                    self.emit("mid_loop_compaction_skipped", Level::Info)
-                        .attr("trigger", trigger_name)
-                        .attr("tokens_before", report.tokens_before),
-                );
+                let mut skipped = self
+                    .emit("mid_loop_compaction_skipped", Level::Info)
+                    .attr("trigger", trigger_name)
+                    .attr("tokens_before", report.tokens_before);
+                if let Some(reason) = &report.skipped_by_hook {
+                    skipped = skipped.attr("blocked_by_hook", reason.as_str());
+                }
+                self.sink.emit(skipped);
                 Ok(false)
             }
             Err(CompactionError::Cancelled) => Err(ModelError::Cancelled),
@@ -2033,7 +2158,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = BundleExtensions::load(bundle.root());
+        let extensions = Arc::new(BundleExtensions::load(bundle.root()));
         let credentials = Arc::new(CredentialManager::new(
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
@@ -2044,13 +2169,13 @@ impl Daemon {
             Arc::clone(&redactor),
         ));
         Ok(Self {
-            bundle,
+            watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
+            versions: BundleVersion::new(bundle, extensions),
             workspace_root,
             clock,
             redactor,
             sink: Arc::new(MemorySink::default()),
             sandbox: OnceLock::new(),
-            extensions,
             credentials,
             mcp_tools,
             custom_tools: None,
@@ -2095,7 +2220,7 @@ impl Daemon {
             LaneName::Outward => LaneName::Inner,
             LaneName::Inner => LaneName::Outward,
         };
-        let agent = &self.bundle.agent;
+        let agent = self.running_agent();
         let other_executor: Option<Arc<dyn ModelExecutor>> = if !agent.lane(other).is_complete() {
             None
         } else if lanes_share_executor(agent) {
@@ -2178,7 +2303,7 @@ impl Daemon {
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
         self.credentials = Arc::clone(&credentials);
         self.mcp_tools = Arc::new(McpClientTools::from_bundle(
-            self.bundle.root(),
+            self.bundle().root(),
             credentials,
             Arc::clone(&self.redactor),
         ));
@@ -2199,8 +2324,10 @@ impl Daemon {
         self
     }
 
+    /// The bundle as of the latest turn: edits to its files are picked up as each turn starts
+    /// ([`Daemon::refresh_bundle`]).
     pub fn bundle(&self) -> &Bundle {
-        &self.bundle
+        &self.versions.latest().bundle
     }
 
     pub fn clock(&self) -> Arc<dyn Clock> {
@@ -2216,7 +2343,7 @@ impl Daemon {
     }
 
     pub fn extensions(&self) -> &BundleExtensions {
-        &self.extensions
+        &self.versions.latest().extensions
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
@@ -2233,7 +2360,7 @@ impl Daemon {
 
     fn runtime_introspection(&self) -> RuntimeIntrospection {
         let lane = |l: LaneName| {
-            let lane = self.bundle.agent.lane(l);
+            let lane = self.bundle().agent.lane(l);
             json!({
                 "provider": lane.provider,
                 "model": lane.model,
@@ -2241,7 +2368,7 @@ impl Daemon {
             })
         };
         let plugins: Vec<Value> = self
-            .extensions
+            .extensions()
             .plugins
             .iter()
             .map(|p| {
@@ -2254,26 +2381,26 @@ impl Daemon {
             })
             .collect();
         let configured_senses = self
-            .bundle
+            .bundle()
             .agent
             .senses
             .iter()
             .map(|(k, v)| (k.clone(), v.enabled))
             .collect();
         RuntimeIntrospection {
-            agent_name: self.bundle.agent.name.clone(),
+            agent_name: self.bundle().agent.name.clone(),
             lanes: json!({
                 "outward": lane(LaneName::Outward),
                 "inner": lane(LaneName::Inner),
             }),
             configured_senses,
             plugins,
-            plugin_diagnostics: self.extensions.plugin_diagnostics.clone(),
-            skill_count: self.extensions.skill_names().len(),
-            skill_notes: self.extensions.skill_notes.clone(),
-            habit_paid_turns_per_day: self.bundle.agent.habit_paid_turns_per_day,
+            plugin_diagnostics: self.extensions().plugin_diagnostics.clone(),
+            skill_count: self.extensions().skill_names().len(),
+            skill_notes: self.extensions().skill_notes.clone(),
+            habit_paid_turns_per_day: self.bundle().agent.habit_paid_turns_per_day,
             habits_owner: self
-                .bundle
+                .bundle()
                 .agent
                 .presence
                 .habits_owner()
@@ -2286,29 +2413,13 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(s);
         }
-        let arc = Arc::new(ArcStore::open_bundle(self.bundle.root())?);
-        // Sync valid `<bundle>/habits/*.md` definitions (skipping operational logs/scripts/ledgers)
-        // into SQLite `habits`, and refresh `bundle-meta.json` `runtimeVersion` non-destructively.
-        let habit_inputs: Vec<HabitInput> = self
-            .bundle
-            .habits
-            .iter()
-            .map(|h| HabitInput {
-                file: h.file.clone(),
-                title: h.title.clone(),
-                cadence: h.cadence.clone(),
-                last_run: h.last_run.clone(),
-                status: h.status.clone(),
-                frontmatter: h.frontmatter.clone(),
-                body: h.body.clone(),
-            })
-            .collect();
-        let _ = arc.sync_habits(&habit_inputs);
-        let _ = update_bundle_runtime_version(self.bundle.root(), ENGINE_VERSION);
+        let arc = Arc::new(ArcStore::open_bundle(self.bundle().root())?);
+        // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.
+        let _ = update_bundle_runtime_version(self.bundle().root(), ENGINE_VERSION);
 
         let exporter = Arc::new(DebouncedSnapshotExporter::new(
             (*arc).clone(),
-            self.bundle.root(),
+            self.bundle().root(),
             DEFAULT_SNAPSHOT_DEBOUNCE_MS,
             ExportOptions {
                 prune_stale: true,
@@ -2320,9 +2431,10 @@ impl Daemon {
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
         });
+        let extensions = Arc::clone(&self.versions.latest().extensions);
         let (built_tools, jobs) = build_base_tools_with_credentials(
             BaseToolsSpec {
-                bundle_root: self.bundle.root(),
+                bundle_root: self.bundle().root(),
                 workspace_root: &self.workspace_root,
                 store: Arc::clone(&arc),
                 sandbox: Arc::clone(self.sandbox()),
@@ -2330,11 +2442,11 @@ impl Daemon {
                 redactor: Arc::clone(&self.redactor),
                 on_arc_write: Some(on_write),
                 sense_host: Arc::clone(&self.sense_host),
-                skills: Arc::new(self.extensions.skills.clone()),
+                skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
-                shell_config: self.bundle.agent.shell.clone(),
+                shell_config: self.bundle().agent.shell.clone(),
                 extra: self.extra_tools.clone(),
             },
             Some(Arc::clone(&self.credentials)),
@@ -2344,7 +2456,7 @@ impl Daemon {
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
         let runner = Arc::new(LiveHabitRunner {
-            bundle: self.bundle.clone(),
+            bundle: self.bundle().clone(),
             store: Arc::clone(&arc),
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
@@ -2361,12 +2473,47 @@ impl Daemon {
             jobs,
             exporter,
             base_tools,
+            extensions,
         });
         let _ = self.state.set(shared);
         // Safe: either our set succeeded or a concurrent caller set it first.
-        self.state
+        let state = self
+            .state
             .get()
-            .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
+            .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))?;
+        // Under the watcher's lock, which `refresh_bundle` holds while it syncs a reload, so
+        // whichever of the two syncs runs second copies the newest habits.
+        let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_habit_store(&state.arc, self.bundle());
+        Ok(state)
+    }
+
+    /// Copies the bundle's valid `habits/*.md` definitions into the store the scheduler reads.
+    fn sync_habit_store(&self, store: &ArcStore, bundle: &Bundle) {
+        let habits: Vec<HabitInput> = bundle
+            .habits
+            .iter()
+            .map(|h| HabitInput {
+                file: h.file.clone(),
+                title: h.title.clone(),
+                cadence: h.cadence.clone(),
+                last_run: h.last_run.clone(),
+                status: h.status.clone(),
+                frontmatter: h.frontmatter.clone(),
+                body: h.body.clone(),
+            })
+            .collect();
+        if let Err(e) = store.sync_habits(&habits) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "habit_sync_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", e.to_string()),
+            );
+        }
     }
 
     pub fn arc_store(&self) -> Result<ArcStore> {
@@ -2397,6 +2544,7 @@ impl Daemon {
         trust: Trust,
         model: Option<&dyn ModelExecutor>,
     ) -> Result<Value> {
+        self.refresh_bundle();
         let model_name = self.lane_model(lane)?;
         let shared = self.ensure_state()?;
         let canonical = self.canonical_session(session);
@@ -2420,12 +2568,13 @@ impl Daemon {
                 "why": null,
                 "transcripts": [],
                 "work_frame": null,
+                "blocked_by_hook": null,
             }));
         }
         let fallback_model = SyntheticModel;
         let exec = SessionMediaExecutor::new(
             model.unwrap_or(&fallback_model),
-            self.bundle.root(),
+            self.bundle().root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
@@ -2436,19 +2585,28 @@ impl Daemon {
         cfg.flush_max_tokens = 256;
         let compactor = Compactor::new(&exec, shared.base_tools.as_ref(), cfg);
         let tool_ctx = ToolContext {
-            bundle_id: self.bundle.agent.name.clone(),
+            bundle_id: self.bundle().agent.name.clone(),
             session_id: session.into(),
             trust,
             approved: false,
             subagent_depth: 0,
         };
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
         let reflect_first = self.reflect_before_compaction(shared, session);
+        let hooks = self.hooks()?;
         let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
         ctx.provider_available = model.is_some();
         ctx.overhead_tokens = tight_window / 2;
         ctx.on_compact = reflect_first.as_ref().map(|f| -> &dyn Fn(&[Message]) { f });
+        ctx.hooks = Some(&hooks);
+        ctx.requested = true;
         let report = compactor.compact(&mut history, &ctx)?;
+        emit_hook_runs(
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            session,
+            &report.hook_runs,
+        );
         if report.triggered {
             self.save_history(session, &history)?;
         }
@@ -2483,6 +2641,7 @@ impl Daemon {
             "why": why,
             "transcripts": raw_turns,
             "work_frame": work_frame,
+            "blocked_by_hook": report.skipped_by_hook,
         }))
     }
 
@@ -2520,7 +2679,7 @@ impl Daemon {
         Reflector {
             arc: Arc::clone(&shared.arc),
             exporter: Arc::clone(&shared.exporter),
-            bundle_root: self.bundle.root().to_path_buf(),
+            bundle_root: self.bundle().root().to_path_buf(),
             clock: Arc::clone(&self.clock),
             sink: Arc::clone(&self.sink),
         }
@@ -2530,7 +2689,7 @@ impl Daemon {
     fn auto_reflector(&self, shared: &SharedState) -> Option<&AutoReflector> {
         let config = *self
             .auto_reflection
-            .get_or_init(|| AutoReflection::from_bundle(self.bundle.root()));
+            .get_or_init(|| AutoReflection::from_bundle(self.bundle().root()));
         if !config.enabled {
             return None;
         }
@@ -2586,7 +2745,7 @@ impl Daemon {
         let arc = self.arc_store()?;
         Ok(export_snapshots_with_options(
             &arc,
-            self.bundle.root(),
+            self.bundle().root(),
             options,
         )?)
     }
@@ -2606,7 +2765,7 @@ impl Daemon {
         let transport: Arc<dyn HttpTransport> =
             Arc::new(UreqTransport::new(&TransportConfig::default()));
         build_lane_executor(
-            &self.bundle.agent,
+            &self.bundle().agent,
             lane,
             &self.credentials,
             lookup,
@@ -2620,11 +2779,11 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(Some((*s.arc).clone()));
         }
-        let db = bundle_db_path(self.bundle.root());
+        let db = bundle_db_path(self.bundle().root());
         if !db.exists() {
             return Ok(None);
         }
-        Ok(Some(ArcStore::open_bundle(self.bundle.root())?))
+        Ok(Some(ArcStore::open_bundle(self.bundle().root())?))
     }
 
     pub fn is_paused(&self) -> bool {
@@ -2661,7 +2820,7 @@ impl Daemon {
     }
 
     pub fn inspect(&self) -> Value {
-        let b = &self.bundle;
+        let b = self.bundle();
         let lane = |l: LaneName| {
             let lane = b.agent.lane(l);
             json!({
@@ -2673,7 +2832,7 @@ impl Daemon {
                 "complete": lane.is_complete(),
             })
         };
-        let mut all_skills: Vec<String> = self.extensions.skill_names();
+        let mut all_skills: Vec<String> = self.extensions().skill_names();
         for s in &b.skills {
             if !all_skills.contains(&s.name) {
                 all_skills.push(s.name.clone());
@@ -2681,7 +2840,7 @@ impl Daemon {
         }
         all_skills.sort();
         let plugins: Vec<Value> = self
-            .extensions
+            .extensions()
             .plugins
             .iter()
             .map(|p| {
@@ -2718,7 +2877,7 @@ impl Daemon {
             None
         };
         let effective_host = sense_host.or(attached.as_ref());
-        let db = bundle_db_path(self.bundle.root());
+        let db = bundle_db_path(self.bundle().root());
         let mut records = serde_json::Map::new();
         let mut pending_approvals = 0usize;
         let mut running_jobs = 0usize;
@@ -2730,7 +2889,7 @@ impl Daemon {
             running_jobs = arc.list_jobs(Some(ouro_arc::JobStatus::Running))?.len();
         }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
-        let ready = !self.bundle.has_errors();
+        let ready = !self.bundle().has_errors();
         let paused = self.is_paused();
         let status_label = if !ready {
             "needs_attention"
@@ -2742,29 +2901,29 @@ impl Daemon {
         let message = if ready {
             format!(
                 "Agent `{}` is {status_label} ({pending_approvals} pending approval(s), {running_jobs} running job(s)).",
-                self.bundle.agent.name
+                self.bundle().agent.name
             )
         } else {
             format!(
                 "Agent `{}` has blocking bundle diagnostics; run doctor.",
-                self.bundle.agent.name
+                self.bundle().agent.name
             )
         };
         Ok(json!({
             "status": status_label,
             "message": message,
             "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
-            "agent": self.bundle.agent.name,
+            "agent": self.bundle().agent.name,
             "ready": ready,
             "paused": paused,
-            "diagnostics": counts(self.bundle.diagnostics()),
+            "diagnostics": counts(self.bundle().diagnostics()),
             "state": {"db_present": db.exists(), "records": records},
             "lanes_complete": {
-                "outward": self.bundle.agent.outward.is_complete(),
-                "inner": self.bundle.agent.inner.is_complete(),
+                "outward": self.bundle().agent.outward.is_complete(),
+                "inner": self.bundle().agent.inner.is_complete(),
             },
-            "skills_count": self.extensions.skill_names().len(),
-            "plugins_count": self.extensions.plugins.len(),
+            "skills_count": self.extensions().skill_names().len(),
+            "plugins_count": self.extensions().plugins.len(),
             "pending_approvals": pending_approvals,
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
@@ -2775,19 +2934,46 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
-        let mut diagnostics = self.bundle.diagnostics().to_vec();
-        let plugin_ok = self.extensions.plugin_diagnostics.is_empty();
+        let mut diagnostics = self.bundle().diagnostics().to_vec();
+        for lane in self.lanes_awaiting_restart() {
+            let lane = lane.as_str();
+            diagnostics.push(Diagnostic::new(
+                Severity::Warning,
+                "lane_change_needs_restart",
+                format!(
+                    "agent.json changed the `{lane}` lane, but turns run on the lanes the daemon started with until it restarts"
+                ),
+                RepairActor::AgentRunnable,
+                "Restart the daemon to run on the new lane settings.".to_string(),
+            ));
+        }
+        let plugin_ok = self.extensions().plugin_diagnostics.is_empty();
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
-            json!({"check": "outward_lane_complete", "ok": self.bundle.agent.outward.is_complete()}),
-            json!({"check": "inner_lane_complete", "ok": self.bundle.agent.inner.is_complete()}),
-            json!({"check": "no_blocking_diagnostics", "ok": !self.bundle.has_errors()}),
+            json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
+            json!({"check": "inner_lane_complete", "ok": self.bundle().agent.inner.is_complete()}),
+            json!({"check": "no_blocking_diagnostics", "ok": !self.bundle().has_errors()}),
             json!({"check": "plugins_and_skills_valid", "ok": plugin_ok}),
         ];
+        // What turns will run: a broken `hooks.json` stops every turn.
+        let hooks = match self.load_hooks() {
+            Ok((hooks, skipped)) => {
+                checks.push(json!({"check": "hooks_load", "ok": true}));
+                let skipped: Vec<Value> = skipped
+                    .into_iter()
+                    .map(|(plugin, error)| json!({"plugin": plugin, "error": error}))
+                    .collect();
+                json!({"count": hooks.len(), "notes": hooks.notes(), "skipped_plugins": skipped})
+            }
+            Err(e) => {
+                checks.push(json!({"check": "hooks_load", "ok": false}));
+                json!({"error": e.to_string()})
+            }
+        };
 
         let attached_host = self.sense_host();
         let imessage_report = imessage_health::check_bundle_imessage_health(
-            &self.bundle,
+            self.bundle(),
             attached_host.as_ref(),
             &self.redactor,
         );
@@ -2805,11 +2991,12 @@ impl Daemon {
             "ok": ok,
             "checks": checks,
             "diagnostics": diagnostics,
-            "plugin_diagnostics": self.extensions.plugin_diagnostics,
-            "skill_notes": self.extensions.skill_notes,
+            "plugin_diagnostics": self.extensions().plugin_diagnostics,
+            "skill_notes": self.extensions().skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
             "sandbox": self.sandbox().capabilities().to_json(),
             "summary": counts(&diagnostics),
+            "hooks": hooks,
         });
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
@@ -2819,13 +3006,13 @@ impl Daemon {
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {
         let arc = self.arc_store()?;
-        let receipt = import_v1_arc(self.bundle.root(), &arc)?;
+        let receipt = import_v1_arc(self.bundle().root(), &arc)?;
         self.mark_snapshots_dirty();
         Ok(receipt)
     }
 
     pub fn search(&self, query: &str) -> Value {
-        let tools = DaemonTools::new(self.bundle.root().to_path_buf(), Arc::clone(&self.clock))
+        let tools = DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))
             .with_redactor(Arc::clone(&self.redactor));
         tools.search(query)
     }
@@ -2921,7 +3108,7 @@ impl Daemon {
     /// Every saved conversation, each under its canonical session id: the id its turns run
     /// under, which a hashed file name only stands for.
     pub fn list_conversations(&self) -> Result<Value> {
-        let dir = self.bundle.root().join("state").join("sessions");
+        let dir = self.bundle().root().join("state").join("sessions");
         let mut conversations = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -2933,7 +3120,7 @@ impl Daemon {
                 let Some(name) = fname.strip_suffix(".history.json") else {
                     continue;
                 };
-                let id = recorded_session_id(self.bundle.root(), name)
+                let id = recorded_session_id(self.bundle().root(), name)
                     .unwrap_or_else(|| name.to_string());
                 let history: Vec<Message> = std::fs::read_to_string(&path)
                     .ok()
@@ -3013,7 +3200,7 @@ impl Daemon {
         sense_host: Option<&Host>,
     ) -> std::result::Result<Value, String> {
         let snap = ViewSnapshot {
-            agent: self.bundle.agent.name.clone(),
+            agent: self.bundle().agent.name.clone(),
             status: self
                 .status_with_host(sense_host)
                 .map_err(|e| e.to_string())?,
@@ -3086,7 +3273,7 @@ impl Daemon {
         lanes: Option<&LaneExecutorRegistry>,
         default_lane: LaneName,
     ) -> Result<Value> {
-        let agent = self.bundle.agent.name.clone();
+        let agent = self.bundle().agent.name.clone();
         match action {
             "pause" | "resume" => {
                 let paused = action == "pause";
@@ -3577,7 +3764,7 @@ impl Daemon {
             max_depth: 2,
         });
         let parent_ctx = ToolContext {
-            bundle_id: self.bundle.agent.name.clone(),
+            bundle_id: self.bundle().agent.name.clone(),
             session_id: parent_session.into(),
             trust,
             approved: false,
@@ -3611,7 +3798,7 @@ impl Daemon {
     /// id (`teams_x-1a2b3c4d` for `teams:x`). That name opens the same history, so it resolves
     /// here to the id its turns lock, record approvals and drain sends under.
     pub fn canonical_session<'s>(&self, session: &'s str) -> Cow<'s, str> {
-        match recorded_session_id(self.bundle.root(), session) {
+        match recorded_session_id(self.bundle().root(), session) {
             Some(id) => Cow::Owned(id),
             None => Cow::Borrowed(session),
         }
@@ -3632,7 +3819,7 @@ impl Daemon {
     /// they went out with `via` (see [`outbound_record`]).
     pub fn outbound_recorder(&self, via: &str) -> OutboundRecorder {
         OutboundRecorder::new(
-            self.bundle.root(),
+            self.bundle().root(),
             Arc::clone(&self.session_locks),
             Arc::clone(&self.clock),
             via,
@@ -3643,7 +3830,7 @@ impl Daemon {
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
-        if let Err(error) = outbound_record::drain_pending(self.bundle.root(), session) {
+        if let Err(error) = outbound_record::drain_pending(self.bundle().root(), session) {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -3779,7 +3966,7 @@ impl Daemon {
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
-        session_history_path(self.bundle.root(), session)
+        session_history_path(self.bundle().root(), session)
     }
 
     fn load_history(&self, session: &str) -> Result<Vec<Message>> {
@@ -3790,7 +3977,7 @@ impl Daemon {
     fn save_history(&self, session: &str, history: &[Message]) -> Result<()> {
         let path = self.history_path(session);
         persist_session_history(
-            self.bundle.root(),
+            self.bundle().root(),
             &path,
             history,
             session,
@@ -3834,21 +4021,133 @@ impl Daemon {
             .unwrap_or_default()
     }
 
+    /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
+    /// `hooks.json` stops the turn; a plugin hooks file that does not load is skipped with a
+    /// `plugin_hooks_skipped` warning.
     fn hooks(&self) -> Result<Hooks> {
-        let path = self.bundle.root().join("hooks.json");
-        match std::fs::read_to_string(&path) {
+        let (hooks, skipped) = self.load_hooks()?;
+        for (plugin, error) in skipped {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "plugin_hooks_skipped",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("plugin", plugin)
+                .attr("error", error),
+            );
+        }
+        Ok(hooks)
+    }
+
+    /// [`Daemon::hooks`], with the plugins whose hooks were skipped and why.
+    fn load_hooks(&self) -> Result<(Hooks, Vec<(String, String)>)> {
+        let path = self.bundle().root().join("hooks.json");
+        let mut hooks = match std::fs::read_to_string(&path) {
             Ok(text) => Hooks::from_json(&text, Arc::clone(&self.redactor))
-                .map_err(|e| DaemonError::Hooks(e.to_string())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Hooks::empty()),
-            Err(e) => Err(DaemonError::Hooks(format!(
-                "cannot read `{}`: {e}",
-                path.display()
-            ))),
+                .map_err(|e| DaemonError::Hooks(e.to_string()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Hooks::empty(),
+            Err(e) => {
+                return Err(DaemonError::Hooks(format!(
+                    "cannot read `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let mut skipped = Vec::new();
+        for plugin in &self.extensions().plugins {
+            match load_hooks(plugin, Arc::clone(&self.redactor)) {
+                Ok(Some(more)) => hooks.extend(more),
+                Ok(None) => {}
+                Err(e) => skipped.push((plugin.name.clone(), e.to_string())),
+            }
+        }
+        Ok((hooks, skipped))
+    }
+
+    /// Picks up edits to the bundle's files before a turn ([`ouro_mind::bundle::BundleWatcher`]):
+    /// the reloaded bundle serves this turn and the ones after it, and edited habits reach the
+    /// scheduler's store. An edit that does not load leaves the bundle as it was, with a
+    /// `bundle_reload_rejected` warning in its diagnostics, and the agent keeps running.
+    fn refresh_bundle(&self) {
+        let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        let latest = self.versions.latest();
+        let now = self.clock.now_ms();
+        let extensions = match watcher.check() {
+            BundleReload::Unchanged => return,
+            BundleReload::Unreadable(why) => {
+                self.sink.emit(
+                    TelemetryEvent::new("daemon", "bundle_unreadable", Level::Warn, now)
+                        .attr("error", why),
+                );
+                return;
+            }
+            BundleReload::Reloaded { changed } => {
+                self.sink.emit(
+                    TelemetryEvent::new("daemon", "bundle_reloaded", Level::Info, now)
+                        .attr("changed", changed.join(", ")),
+                );
+                if changed.iter().any(|path| path.starts_with("habits/"))
+                    && let Some(state) = self.state.get()
+                {
+                    self.sync_habit_store(&state.arc, watcher.bundle());
+                }
+                if changed.iter().any(|path| path.starts_with("skills/")) {
+                    Arc::new(BundleExtensions::load(watcher.bundle().root()))
+                } else {
+                    Arc::clone(&latest.extensions)
+                }
+            }
+            BundleReload::Rejected(diagnostic) => {
+                self.sink.emit(
+                    TelemetryEvent::new("daemon", "bundle_reload_rejected", Level::Warn, now)
+                        .attr("message", diagnostic.message.as_str()),
+                );
+                Arc::clone(&latest.extensions)
+            }
+        };
+        let version = BundleVersion::new(watcher.bundle().clone(), extensions);
+        let (before, after) = (&latest.bundle.agent, &version.bundle.agent);
+        let lanes_edited = before.outward != after.outward
+            || before.inner != after.inner
+            || before.provider_fallback != after.provider_fallback;
+        // Only this method appends, under the watcher's lock, so `latest` has no successor yet.
+        let _ = latest.next.set(Box::new(version));
+        if lanes_edited {
+            let lanes: Vec<&str> = self
+                .lanes_awaiting_restart()
+                .iter()
+                .map(|l| l.as_str())
+                .collect();
+            if !lanes.is_empty() {
+                self.sink.emit(
+                    TelemetryEvent::new("daemon", "lane_change_needs_restart", Level::Warn, now)
+                        .attr("lanes", lanes.join(", ")),
+                );
+            }
         }
     }
 
+    /// The agent config the lanes run on: `agent.json` as the daemon started. The provider
+    /// executors a turn is handed are built from it outside the daemon, so a lane edit takes
+    /// effect at the next restart, while the rest of the bundle reloads between turns.
+    fn running_agent(&self) -> &ouro_mind::AgentConfig {
+        &self.versions.bundle.agent
+    }
+
+    /// The lanes `agent.json` now configures that differ from the ones the daemon runs on.
+    fn lanes_awaiting_restart(&self) -> Vec<LaneName> {
+        let (running, configured) = (self.running_agent(), &self.bundle().agent);
+        let fallback_changed = running.provider_fallback != configured.provider_fallback;
+        [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .filter(|&l| fallback_changed || running.lane(l) != configured.lane(l))
+            .collect()
+    }
+
     fn lane_model(&self, lane: LaneName) -> Result<String> {
-        let l = self.bundle.agent.lane(lane);
+        let l = self.running_agent().lane(lane);
         match (&l.provider, &l.model) {
             (Some(_), Some(model)) => Ok(model.clone()),
             _ => Err(DaemonError::LaneIncomplete(lane.as_str().into())),
@@ -3856,7 +4155,7 @@ impl Daemon {
     }
 
     fn budget(&self, model: &str, max_tokens: u32) -> ContextBudget {
-        let ctx = &self.bundle.agent.context;
+        let ctx = &self.bundle().agent.context;
         let model_window = model_context_window(model);
         let context_window = match ctx.max_tokens {
             Some(configured) => configured.min(model_window),
@@ -3866,12 +4165,7 @@ impl Daemon {
     }
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
-        let sense = req
-            .transport
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
-            .unwrap_or("cli");
+        let sense = turn_sense(req);
         let mut lines = vec![
             format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
             format!("sense: {sense}"),
@@ -3920,7 +4214,7 @@ impl Daemon {
             };
             let turn_text = Some(req.message.as_str()).filter(|t| !t.trim().is_empty());
             if let Some(continuity) = friend_context::build_turn_continuity_context(
-                self.bundle.root(),
+                self.bundle().root(),
                 arc_ref,
                 friend_id,
                 turn_text,
@@ -3936,13 +4230,13 @@ impl Daemon {
     /// A turn config with the lane's settings and no system prompt yet.
     fn lane_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = TurnConfig::new(
-            &self.bundle.agent.name,
+            &self.bundle().agent.name,
             &req.session,
             req.lane.as_str(),
             model,
         );
         cfg.trust = req.trust;
-        let lane_cfg = self.bundle.agent.lane(req.lane);
+        let lane_cfg = self.running_agent().lane(req.lane);
         if let Some(mt) = lane_cfg.max_tokens {
             cfg.max_tokens = mt;
         }
@@ -3953,7 +4247,7 @@ impl Daemon {
 
     fn prompt_input(&self, cfg: &TurnConfig) -> ouro_mind::PromptInput<'_> {
         ouro_mind::PromptInput::new(
-            &self.bundle,
+            self.bundle(),
             STATIC_INSTRUCTIONS,
             Vec::new(),
             &[],
@@ -4052,6 +4346,7 @@ impl Daemon {
         cancel: CancelToken,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        self.refresh_bundle();
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -4087,6 +4382,7 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        self.refresh_bundle();
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -4153,9 +4449,9 @@ impl Daemon {
     }
 
     fn check_ready(&self) -> Result<()> {
-        if self.bundle.has_errors() {
+        if self.bundle().has_errors() {
             return Err(DaemonError::BundleNotReady(
-                self.bundle
+                self.bundle()
                     .diagnostics()
                     .iter()
                     .filter(|d| d.severity == Severity::Error)
@@ -4168,7 +4464,7 @@ impl Daemon {
 
     fn check_ready_for_scheduled_lane(&self, lane: LaneName) -> Result<()> {
         let blocking: Vec<Diagnostic> = self
-            .bundle
+            .bundle()
             .diagnostics()
             .iter()
             .filter(|d| d.severity == Severity::Error)
@@ -4193,6 +4489,7 @@ impl Daemon {
         req: &TurnRequest,
         model: Arc<dyn ModelExecutor>,
     ) -> Result<Option<TurnReport>> {
+        self.refresh_bundle();
         self.check_ready_for_scheduled_lane(req.lane)?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -4332,31 +4629,40 @@ impl Daemon {
         let cfg = self.conversation_turn_config(req, model_name);
         let model = SessionMediaExecutor::new(
             model,
-            self.bundle.root(),
+            self.bundle().root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
         let rng = OsRng;
+        let sense = turn_sense(req);
         // Listed from here, so guidance sent while the turn starts reaches its first step.
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
-        let injected = ouro_core::turn::session_start(
-            &self.deps(
-                &model,
-                active_tools.as_ref(),
-                &hooks,
-                &shared.arc,
-                &cancel,
-                &rng,
-            ),
-            &cfg,
+        let opening = self.deps(
+            &model,
+            active_tools.as_ref(),
+            &hooks,
+            &shared.arc,
+            &cancel,
+            &rng,
         );
+        let injected = ouro_core::turn::session_start(&opening, &cfg);
         push_line(&mut evidence, &injected.join("\n"));
+        let user_message = self.build_user_message(req);
+        let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
+        if let Some(reason) = started.blocked {
+            // The prompt never reaches the model, and is not kept.
+            let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
+            let mut report = self.render(key, ouro_core::turn::blocked_turn(&reason), false);
+            report.undelivered_guidance = undelivered;
+            return Ok(self.finish(&cfg, report));
+        }
+        push_line(&mut evidence, &started.injected_context.join("\n"));
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
-        let user_message = attach_turn_context(&self.build_user_message(req), &evidence);
+        let user_message = attach_turn_context(&user_message, &evidence);
         let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
         let tool_ctx = compaction_tool_ctx(&cfg);
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
         let reflect_first = self.reflect_before_compaction(shared, &req.session);
         let reflect_first = reflect_first.as_ref().map(|f| -> ReflectFirst<'_> { f });
         let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
@@ -4364,7 +4670,14 @@ impl Daemon {
             + session_media_estimate_gap(&history)
             + estimate_tokens(std::slice::from_ref(&user_message));
         ctx.on_compact = reflect_first.map(|f| -> &dyn Fn(&[Message]) { f });
+        ctx.hooks = Some(&hooks);
         let compaction = compactor.compact(&mut history, &ctx)?;
+        emit_hook_runs(
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            &req.session,
+            &compaction.hook_runs,
+        );
         let turn_start = history.len();
         let looped = CompactingExecutor::new(
             &model,
@@ -4378,7 +4691,8 @@ impl Daemon {
                 evidence_first: true,
             },
         )
-        .reflecting(reflect_first);
+        .reflecting(reflect_first)
+        .hooked(&hooks);
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -4395,6 +4709,7 @@ impl Daemon {
             on_step_complete: Some(&mut checkpoint),
         };
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let outcome = outcome?;
         let saved = looped.saved(&history);
@@ -4568,12 +4883,13 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
+        let base = self.live_tools(shared);
         let Some(model) = child_model else {
-            return Arc::clone(&shared.base_tools);
+            return base;
         };
         let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
             model,
-            tools: Arc::clone(&shared.base_tools),
+            tools: Arc::clone(&base),
             policy: self.policy.clone(),
             hooks: Arc::clone(hooks),
             redactor: Arc::clone(&self.redactor),
@@ -4584,7 +4900,20 @@ impl Daemon {
             base: cfg_preview,
             max_depth: 2,
         }));
-        with_subagents(Arc::clone(&shared.base_tools), spawner)
+        with_subagents(base, spawner)
+    }
+
+    /// The daemon's tools, answering `list_skills` and `load_skill` from the newest bundle
+    /// version when its skills changed after the tools were built.
+    fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
+        let version = self.versions.latest();
+        if Arc::ptr_eq(&version.extensions, &shared.extensions) {
+            return Arc::clone(&shared.base_tools);
+        }
+        Arc::new(LiveSkills {
+            tools: Arc::clone(&shared.base_tools),
+            skills: version.skill_tools(),
+        })
     }
 
     /// Resumes a suspended turn on the caller's `cancel` token: steering it, and guidance left
@@ -4624,6 +4953,7 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
     ) -> Result<TurnReport> {
+        self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         let model_name = self.lane_model(req.lane)?;
@@ -4646,13 +4976,13 @@ impl Daemon {
         let cfg = self.conversation_turn_config(req, &model_name);
         let model = SessionMediaExecutor::new(
             model,
-            self.bundle.root(),
+            self.bundle().root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
         let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
         let tool_ctx = compaction_tool_ctx(&cfg);
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle.root());
+        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
         let reflect_first = self.reflect_before_compaction(shared, &req.session);
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
@@ -4668,7 +4998,8 @@ impl Daemon {
                 evidence_first: false,
             },
         )
-        .reflecting(reflect_first.as_ref().map(|f| -> ReflectFirst<'_> { f }));
+        .reflecting(reflect_first.as_ref().map(|f| -> ReflectFirst<'_> { f }))
+        .hooked(&hooks);
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let deps = self.deps(
@@ -4686,6 +5017,7 @@ impl Daemon {
             on_step_complete: Some(&mut checkpoint),
         };
         let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer);
+        ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &outcome);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let outcome = outcome?;
         let saved = looped.saved(&history);

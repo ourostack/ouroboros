@@ -12,7 +12,7 @@ use crate::exec::{
     StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
     Trust, Usage, collect_response, collect_response_streaming,
 };
-use crate::hooks::{HookEvent, Hooks};
+use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
     sort_tool_descriptors,
@@ -164,9 +164,40 @@ fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> Telemet
         .attr("lane", cfg.lane.as_str())
 }
 
+/// Emits a `hook_run` event for each hook in `out`, tagged with the turn's session and lane.
+fn record_hooks(deps: &TurnDeps, cfg: &TurnConfig, out: &HookOutcome) {
+    for run in &out.runs {
+        deps.telemetry.emit(
+            run.telemetry("engine", deps.clock.now_ms())
+                .attr("session_id", cfg.session_id.as_str())
+                .attr("lane", cfg.lane.as_str()),
+        );
+    }
+}
+
+/// Runs `event` hooks with the turn's session id.
+fn run_hooks(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    event: HookEvent,
+    subject: &str,
+    input: &serde_json::Value,
+) -> HookOutcome {
+    if !deps.hooks.handles(event) {
+        return HookOutcome::default();
+    }
+    let out = deps
+        .hooks
+        .run_in_session(&cfg.session_id, event, subject, input);
+    record_hooks(deps, cfg, &out);
+    out
+}
+
 /// Runs `sessionStart` hooks; returns context they inject.
 pub fn session_start(deps: &TurnDeps, cfg: &TurnConfig) -> Vec<String> {
-    let out = deps.hooks.run(
+    let out = run_hooks(
+        deps,
+        cfg,
         HookEvent::SessionStart,
         &cfg.session_id,
         &serde_json::json!({}),
@@ -177,13 +208,85 @@ pub fn session_start(deps: &TurnDeps, cfg: &TurnConfig) -> Vec<String> {
 }
 
 pub fn session_end(deps: &TurnDeps, cfg: &TurnConfig) {
-    deps.hooks.run(
+    run_hooks(
+        deps,
+        cfg,
         HookEvent::SessionEnd,
         &cfg.session_id,
         &serde_json::json!({}),
     );
     deps.telemetry
         .emit(event(deps, cfg, "session_end", Level::Info));
+}
+
+/// Runs `turnStart` hooks on the user message that is about to start a turn, before the host
+/// adds its turn context. `sense` is what their matcher matches and the hooks get the
+/// message's text as `prompt`.
+///
+/// The host puts the returned `injected_context` with the turn's other evidence. When
+/// `blocked` is set it does not run the turn or keep the message, and reports
+/// [`blocked_turn`] instead.
+pub fn turn_start(deps: &TurnDeps, cfg: &TurnConfig, sense: &str, user: &Message) -> HookOutcome {
+    let input = serde_json::json!({ "prompt": user.text(), "sense": sense, "lane": cfg.lane });
+    run_hooks(deps, cfg, HookEvent::TurnStart, sense, &input)
+}
+
+/// What a turn a `turnStart` hook blocked reports: the hook's reason, with nothing sent to the
+/// model.
+pub fn blocked_turn(reason: &str) -> TurnOutcome {
+    TurnOutcome::Completed {
+        text: format!("blocked by hook: {reason}"),
+        steps: 0,
+        usage: Usage::default(),
+        truncated: false,
+    }
+}
+
+/// Runs `turnEnd` hooks once a turn that reached the model has ended, after an approval
+/// resume too. They observe: a block is ignored.
+pub fn turn_end(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    sense: &str,
+    outcome: &Result<TurnOutcome, TurnError>,
+) {
+    if !deps.hooks.handles(HookEvent::TurnEnd) {
+        return;
+    }
+    let input = match outcome {
+        Ok(TurnOutcome::Completed {
+            text,
+            steps,
+            truncated,
+            ..
+        }) => serde_json::json!({
+            "outcome": "completed", "text": text, "steps": steps, "truncated": truncated
+        }),
+        Ok(TurnOutcome::AwaitingApproval(cp)) => serde_json::json!({
+            "outcome": "awaiting_approval", "tool": cp.tool_call.name
+        }),
+        Ok(TurnOutcome::LoopBroken { reason, .. }) => {
+            serde_json::json!({ "outcome": "loop_broken", "reason": reason.to_string() })
+        }
+        Ok(TurnOutcome::Cancelled) => serde_json::json!({ "outcome": "cancelled" }),
+        Ok(TurnOutcome::BudgetExceeded { .. }) => {
+            serde_json::json!({ "outcome": "budget_exceeded" })
+        }
+        Ok(TurnOutcome::TimedOut { .. }) => serde_json::json!({ "outcome": "timed_out" }),
+        Err(e) => serde_json::json!({ "outcome": "error", "error": e.to_string() }),
+    };
+    run_hooks(deps, cfg, HookEvent::TurnEnd, sense, &input);
+}
+
+/// `content` with context from tool hooks after it, marked as the hooks'.
+fn with_hook_context(content: String, context: &[String]) -> String {
+    if context.is_empty() {
+        return content;
+    }
+    format!(
+        "{content}\n\n<hook_context>\n{}\n</hook_context>",
+        context.join("\n\n")
+    )
 }
 
 pub fn run_turn(
@@ -615,6 +718,8 @@ struct Prepared {
     call: ToolCall,
     /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
     action: Result<bool, String>,
+    /// Context the pre-tool hooks added, delivered with the call's result.
+    context: Vec<String>,
 }
 
 enum Gate {
@@ -631,16 +736,16 @@ fn preflight(
     original: &ToolCall,
 ) -> Gate {
     let mut call = original.clone();
-    let pre = deps
-        .hooks
-        .run(HookEvent::PreToolUse, &call.name, &call.input);
+    let pre = run_hooks(deps, cfg, HookEvent::PreToolUse, &call.name, &call.input);
     if let Some(args) = pre.args {
         call.input = args;
     }
+    let context = pre.injected_context;
     if let Some(reason) = pre.blocked {
         return Gate::Ready(Prepared {
             call,
             action: Err(format!("blocked by hook: {reason}")),
+            context,
         });
     }
     let desc = descriptors.iter().find(|d| d.name == call.name);
@@ -652,7 +757,11 @@ fn preflight(
         PolicyDecision::Deny(why) => Err(format!("denied: {why}")),
         PolicyDecision::RequireApproval => return Gate::Approval(call),
     };
-    Gate::Ready(Prepared { call, action })
+    Gate::Ready(Prepared {
+        call,
+        action,
+        context,
+    })
 }
 
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
@@ -718,12 +827,14 @@ fn execute_group(
 }
 
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
-/// the result. Returns the content the loop breaker judges.
+/// the result, with any context the call's hooks added after it. Returns the content the loop
+/// breaker judges.
 fn settle(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     call: &ToolCall,
     out: ToolOutcome,
+    pre_context: &[String],
     results: &mut Vec<ContentBlock>,
 ) -> String {
     let ToolOutcome {
@@ -732,7 +843,9 @@ fn settle(
         mut media,
     } = out;
     let mut content = deps.redactor.redact(&content);
-    let post = deps.hooks.run(
+    let post = run_hooks(
+        deps,
+        cfg,
         HookEvent::PostToolUse,
         &call.name,
         &serde_json::json!({ "args": call.input, "content": content, "is_error": is_error }),
@@ -744,6 +857,9 @@ fn settle(
     } else if let Some(replaced) = post.content {
         content = deps.redactor.redact(&replaced);
     }
+    let mut context = pre_context.to_vec();
+    context.extend(post.injected_context);
+    let content = with_hook_context(content, &context);
     deps.telemetry.emit(
         event(deps, cfg, "tool_call", Level::Debug)
             .attr("tool", call.name.as_str())
@@ -798,7 +914,11 @@ fn process_calls(
             } else {
                 Err("denied by the approver".to_string())
             };
-            group.push(Prepared { call, action });
+            group.push(Prepared {
+                call,
+                action,
+                context: Vec::new(),
+            });
         } else if is_read(&calls[i].name) {
             while let Some(next) = calls.get(i + group.len()) {
                 if group.len() >= width || !is_read(&next.name) {
@@ -840,7 +960,7 @@ fn process_calls(
                 results.push(skip(&member.call, "cancelled"));
                 continue;
             };
-            let content = settle(deps, cfg, &member.call, out, &mut results);
+            let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             // Calls in the same group already ran; their real results still land in history.
             if broken.is_none() {
                 broken = breaker.record(&member.call.name, &member.call.input, &content);
@@ -870,7 +990,7 @@ fn process_calls(
         );
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            let content = settle(deps, cfg, &call, out, &mut results);
+            let content = settle(deps, cfg, &call, out, &[], &mut results);
             i += 1;
             if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
                 skipped(calls, i, &mut results, "tool loop broken");

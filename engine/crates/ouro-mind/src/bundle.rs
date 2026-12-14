@@ -5,9 +5,12 @@ use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::agent_json_diagnostics;
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Fixed read order of the stable system-prompt prefix.
 pub const PSYCHE_FILES: [&str; 5] = [
@@ -240,6 +243,8 @@ pub struct Bundle {
     pub skills: Vec<Skill>,
     pub tasks: Vec<String>,
     diagnostics: Vec<Diagnostic>,
+    /// The watched files as they were just before this bundle was read.
+    fingerprint: BundleFingerprint,
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> BundleError + '_ {
@@ -967,6 +972,8 @@ impl Bundle {
         if !root.is_dir() {
             return Err(BundleError::NotADirectory { path: root });
         }
+        // Stamped before reading, so an edit made while loading shows up at the next check.
+        let fingerprint = BundleFingerprint::capture(&root).map_err(io_err(&root))?;
         let agent_path = root.join("agent.json");
         let text = match read_text(&agent_path) {
             Ok(t) => t,
@@ -1050,7 +1057,26 @@ impl Bundle {
             skills,
             tasks,
             diagnostics,
+            fingerprint,
         })
+    }
+
+    /// The watched files as they were just before this bundle was read.
+    pub fn fingerprint(&self) -> &BundleFingerprint {
+        &self.fingerprint
+    }
+
+    /// Reads the bundle again when a watched file ([`BundleFingerprint`]) was added, removed or
+    /// changed since this one was read: `Ok(None)` when none was. An `Err` means the edit
+    /// cannot be loaded, such as an `agent.json` that is no longer valid JSON: keep using this
+    /// bundle. [`BundleWatcher`] does that, and records why.
+    pub fn reload_if_changed(&self) -> Result<Option<Bundle>, BundleError> {
+        let now = BundleFingerprint::capture_after(&self.root, Some(&self.fingerprint))
+            .map_err(io_err(&self.root))?;
+        if now == self.fingerprint {
+            return Ok(None);
+        }
+        Bundle::load(&self.root).map(Some)
     }
 
     fn load_meta(
@@ -1135,5 +1161,229 @@ impl Bundle {
 
     pub fn diagnostic(&self, code: &str) -> Option<&Diagnostic> {
         self.diagnostics.iter().find(|d| d.code == code)
+    }
+}
+
+/// A file stamped within this long of its last change is hashed as well: a second edit inside
+/// one timestamp tick can keep both size and modification time (FAT keeps 2-second times).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// The code of the diagnostic for an edit a reload could not use.
+pub const BUNDLE_RELOAD_REJECTED: &str = "bundle_reload_rejected";
+
+/// The bundle files a running agent picks up without a restart, by size and modification
+/// time: `agent.json`, the psyche files, `skills/*/SKILL.md`, `skills/*.md` and
+/// `habits/*.md`. Taking one costs a directory listing and a `stat` per file, plus a hash of
+/// any file changed in the last two seconds. `bundle-meta.json`, `friends/` and `tasks/` are
+/// left out: the harness writes them as it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BundleFingerprint {
+    files: BTreeMap<String, FileStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// For a file whose timestamp was too recent to trust when it was stamped.
+    sha256: Option<[u8; 32]>,
+}
+
+impl BundleFingerprint {
+    /// Stamps the watched files under `root` as they are now.
+    pub fn capture(root: &Path) -> io::Result<Self> {
+        Self::capture_after(root, None)
+    }
+
+    /// Like [`BundleFingerprint::capture`], hashing again every file `previous` hashed, so a
+    /// file that was racy then is compared by content.
+    fn capture_after(root: &Path, previous: Option<&Self>) -> io::Result<Self> {
+        let now = SystemTime::now();
+        let mut files = BTreeMap::new();
+        for rel in watched_files(root)? {
+            let path = join_rel(root, &rel);
+            let meta = match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let modified = meta.modified().ok();
+            let racy = modified
+                .is_none_or(|m| now.duration_since(m).map_or(true, |age| age < RACY_WINDOW));
+            let hashed_before = previous
+                .and_then(|p| p.files.get(&rel))
+                .is_some_and(|stamp| stamp.sha256.is_some());
+            let sha256 = if racy || hashed_before {
+                match fs::read(&path) {
+                    Ok(bytes) => Some(Sha256::digest(&bytes).into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            files.insert(
+                rel,
+                FileStamp {
+                    len: meta.len(),
+                    modified,
+                    sha256,
+                },
+            );
+        }
+        Ok(Self { files })
+    }
+
+    /// The watched files that exist, as `/`-joined paths relative to the bundle.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// Paths added, removed or changed between this fingerprint and `newer`, sorted.
+    pub fn changes(&self, newer: &Self) -> Vec<String> {
+        let mut changed: Vec<String> = newer
+            .files
+            .iter()
+            .filter(|(path, stamp)| self.files.get(*path) != Some(stamp))
+            .map(|(path, _)| path.clone())
+            .chain(
+                self.files
+                    .keys()
+                    .filter(|path| !newer.files.contains_key(*path))
+                    .cloned(),
+            )
+            .collect();
+        changed.sort();
+        changed
+    }
+}
+
+/// The watched paths that may exist under `root`, relative and `/`-joined.
+fn watched_files(root: &Path) -> io::Result<Vec<String>> {
+    let mut paths = vec!["agent.json".to_string()];
+    paths.extend(PSYCHE_FILES.iter().map(|f| format!("psyche/{f}")));
+    for (name, is_dir) in read_dir_names(&root.join("skills"))? {
+        if is_dir {
+            paths.push(format!("skills/{name}/SKILL.md"));
+        } else if name.ends_with(".md") {
+            paths.push(format!("skills/{name}"));
+        }
+    }
+    for (name, is_dir) in read_dir_names(&root.join("habits"))? {
+        if !is_dir && name.ends_with(".md") {
+            paths.push(format!("habits/{name}"));
+        }
+    }
+    Ok(paths)
+}
+
+/// What [`BundleWatcher::check`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BundleReload {
+    /// No watched file changed since the last check.
+    Unchanged,
+    /// Watched files changed and the bundle was read again.
+    Reloaded { changed: Vec<String> },
+    /// Watched files changed, but the edit cannot be used: the previous bundle stays, and
+    /// this diagnostic (also in its [`Bundle::diagnostics`]) says why.
+    Rejected(Diagnostic),
+    /// The watched files cannot be listed or read, so whether they changed is unknown: the
+    /// bundle in use stays, and the next check looks again.
+    Unreadable(String),
+}
+
+/// Holds the bundle a running agent uses and picks up edits to its watched files. An edit that
+/// does not load, or that would add errors to a bundle without any, is rejected: the last
+/// bundle that loaded stays in use, carrying a [`BUNDLE_RELOAD_REJECTED`] warning, until the
+/// files change again.
+#[derive(Debug, Clone)]
+pub struct BundleWatcher {
+    current: Bundle,
+    /// The files as they were at the last rejected edit, so an unchanged broken edit is not
+    /// read again at every check.
+    rejected: Option<BundleFingerprint>,
+}
+
+impl BundleWatcher {
+    pub fn new(bundle: Bundle) -> Self {
+        Self {
+            current: bundle,
+            rejected: None,
+        }
+    }
+
+    pub fn bundle(&self) -> &Bundle {
+        &self.current
+    }
+
+    pub fn into_bundle(self) -> Bundle {
+        self.current
+    }
+
+    /// Why the latest edit was rejected, while it still is.
+    pub fn rejection(&self) -> Option<&Diagnostic> {
+        self.rejected.as_ref()?;
+        self.current.diagnostic(BUNDLE_RELOAD_REJECTED)
+    }
+
+    /// Compares the watched files with the bundle in use and reloads it when they changed.
+    pub fn check(&mut self) -> BundleReload {
+        let root = self.current.root.clone();
+        let baseline = self.rejected.as_ref().unwrap_or(&self.current.fingerprint);
+        let now = match BundleFingerprint::capture_after(&root, Some(baseline)) {
+            Ok(now) => now,
+            Err(e) => {
+                return BundleReload::Unreadable(format!("the bundle files cannot be read: {e}"));
+            }
+        };
+        if &now == baseline {
+            return BundleReload::Unchanged;
+        }
+        let changed = self.current.fingerprint.changes(&now);
+        match Bundle::load(&root) {
+            Ok(fresh) if fresh.has_errors() && !self.current.has_errors() => {
+                let errors: Vec<&str> = fresh
+                    .diagnostics()
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .map(|d| d.message.as_str())
+                    .collect();
+                let why = format!(
+                    "it would leave the bundle with errors: {}",
+                    errors.join("; ")
+                );
+                self.reject(now, &changed, why)
+            }
+            Ok(fresh) => {
+                self.current = fresh;
+                self.rejected = None;
+                BundleReload::Reloaded { changed }
+            }
+            Err(e) => self.reject(now, &changed, e.to_string()),
+        }
+    }
+
+    fn reject(&mut self, seen: BundleFingerprint, changed: &[String], why: String) -> BundleReload {
+        let what = if changed.is_empty() {
+            "the bundle".to_string()
+        } else {
+            changed.join(", ")
+        };
+        let diagnostic = Diagnostic::new(
+            Severity::Warning,
+            BUNDLE_RELOAD_REJECTED,
+            format!(
+                "the edit to {what} was not loaded: {why}. The agent keeps running on the bundle as it was before the edit"
+            ),
+            RepairActor::AgentRunnable,
+            format!("Fix {what}; the next turn loads it without a restart."),
+        );
+        self.current
+            .diagnostics
+            .retain(|d| d.code != BUNDLE_RELOAD_REJECTED);
+        self.current.diagnostics.push(diagnostic.clone());
+        self.rejected = Some(seen);
+        BundleReload::Rejected(diagnostic)
     }
 }

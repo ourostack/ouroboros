@@ -21,6 +21,7 @@ use crate::extract::{
     mechanical_summary_text, render_span, span_facts, strip_work_frames, truncate_output,
 };
 use crate::transcript::{TranscriptError, TranscriptSink};
+use ouro_core::hooks::{HookEvent, HookRun, Hooks};
 use ouro_core::{
     CancelToken, CompactionKind, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest,
     ModelResponse, Role, SystemBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -36,6 +37,9 @@ const TAIL_KEEP: usize = 2;
 const REQUEST_OVERHEAD_TOKENS: usize = 512;
 
 const SUMMARY_SYSTEM: &str = "You compact an agent's conversation history. Summarize only the span you are given into a structured record with these sections: Goals (active goals), Decisions (key decisions and why), Files (every file path or resource modified or read, verbatim), Obligations (open obligations and commitments, with their ids verbatim), Unresolved questions. Keep paths and ids exactly as written. Do not add facts outside the span or call tools. When an active work frame follows the span, the harness appends it to your summary verbatim: do not repeat it, and record what the span adds to it or contradicts.";
+
+/// Introduces what `preCompact` hooks asked the summary to do.
+const HOOK_INSTRUCTIONS_LEAD: &str = "Instructions for this summary from the agent's preCompact hooks (follow them unless they conflict with the rules above):";
 
 /// Introduces the work frame in a summary request.
 const SUMMARY_FRAME_LEAD: &str = "Active work frame the harness carries forward (appended to your summary verbatim; do not repeat it):";
@@ -118,6 +122,14 @@ pub struct CompactionContext<'a> {
     /// survive compaction ([`message_turns`]), so a copy read later still numbers its turns as
     /// the session does.
     pub on_compact: Option<OnCompact<'a>>,
+    /// `preCompact` hooks, run once this call is about to compact and before
+    /// [`CompactionContext::on_compact`]. Their context becomes instructions for the summary.
+    /// A block skips a requested compaction, or one the window does not need yet (below the
+    /// hard threshold, not after an overflow); otherwise it is overridden and recorded.
+    pub hooks: Option<&'a Hooks>,
+    /// Someone asked for this compaction (hooks see `manual`) rather than the window reaching
+    /// its threshold (`auto`).
+    pub requested: bool,
 }
 
 impl<'a> CompactionContext<'a> {
@@ -129,6 +141,8 @@ impl<'a> CompactionContext<'a> {
             provider_available: true,
             cancel: CancelToken::new(),
             on_compact: None,
+            hooks: None,
+            requested: false,
         }
     }
 }
@@ -219,6 +233,11 @@ pub struct CompactionReport {
     pub passes: Vec<PassReport>,
     pub truncations: Vec<Truncation>,
     pub provider_calls: u32,
+    /// The reason a `preCompact` hook gave for skipping this compaction; `triggered` is then
+    /// false and the session is unchanged.
+    pub skipped_by_hook: Option<String>,
+    /// What each `preCompact` hook did, for telemetry ([`HookRun::telemetry`]).
+    pub hook_runs: Vec<HookRun>,
 }
 
 struct Span {
@@ -364,6 +383,10 @@ impl<'a> Compactor<'a> {
         if session.is_empty() || (report.tokens_before < soft && !after_overflow) {
             return Ok(report);
         }
+        let instructions = match self.pre_compact_hooks(ctx, after_overflow, &mut report) {
+            Some(instructions) => instructions,
+            None => return Ok(report),
+        };
         report.triggered = true;
         if let Some(observe) = ctx.on_compact {
             observe(session);
@@ -399,7 +422,14 @@ impl<'a> Compactor<'a> {
             let Some(span) = self.select_span(session, total, fit, target) else {
                 break;
             };
-            let pass = self.trim_pass(session, span, ctx, &mut provider_ok, &mut calls)?;
+            let pass = self.trim_pass(
+                session,
+                span,
+                ctx,
+                &instructions,
+                &mut provider_ok,
+                &mut calls,
+            )?;
             let Some(pass) = pass else { break };
             report.passes.push(pass);
         }
@@ -414,6 +444,55 @@ impl<'a> Compactor<'a> {
         report.provider_calls = calls;
         report.tokens_after = Self::total_tokens(session, ctx);
         Ok(report)
+    }
+
+    /// Runs `preCompact` hooks for a compaction about to happen. Returns the instructions they
+    /// added for the summary, or `None` when one skipped it (recorded in `report`).
+    fn pre_compact_hooks(
+        &self,
+        ctx: &CompactionContext<'_>,
+        after_overflow: bool,
+        report: &mut CompactionReport,
+    ) -> Option<Vec<String>> {
+        let Some(hooks) = ctx.hooks.filter(|h| h.handles(HookEvent::PreCompact)) else {
+            return Some(Vec::new());
+        };
+        let budget = &self.config.budget;
+        let hard = budget.hard_threshold();
+        let trigger = if ctx.requested { "manual" } else { "auto" };
+        let cause = match (ctx.requested, after_overflow) {
+            (true, _) => "requested",
+            (false, true) => "overflow",
+            (false, false) => "threshold",
+        };
+        let input = serde_json::json!({
+            "trigger": trigger,
+            "cause": cause,
+            "tokens": report.tokens_before,
+            "soft_threshold": budget.soft_threshold(),
+            "hard_threshold": hard,
+            "context_window": budget.context_window,
+        });
+        let out = hooks.run_in_session(
+            &ctx.tool_ctx.session_id,
+            HookEvent::PreCompact,
+            trigger,
+            &input,
+        );
+        report.hook_runs = out.runs;
+        if let Some(reason) = out.blocked {
+            let needed = !ctx.requested && (after_overflow || report.tokens_before >= hard);
+            if !needed {
+                report.skipped_by_hook = Some(reason);
+                return None;
+            }
+            if let Some(run) = report.hook_runs.last_mut() {
+                run.detail = Some(format!(
+                    "{reason} (overridden: the context window is full, so compaction ran)"
+                ));
+            }
+        }
+        Some(out.injected_context)
     }
 
     /// Oldest tool-coherent span that brings the window under `target`, or the largest span
@@ -498,6 +577,7 @@ impl<'a> Compactor<'a> {
         session: &mut Vec<Message>,
         span: Span,
         ctx: &CompactionContext<'_>,
+        instructions: &[String],
         provider_ok: &mut bool,
         calls: &mut u32,
     ) -> Result<Option<PassReport>, CompactionError> {
@@ -530,6 +610,7 @@ impl<'a> Compactor<'a> {
             &frame_text,
             &pointer,
             ctx,
+            instructions,
             provider_ok,
             calls,
         )?;
@@ -666,12 +747,14 @@ impl<'a> Compactor<'a> {
     }
 
     /// Summary of exactly this span: LLM when possible, deterministic otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn summarize(
         &self,
         span: &[Message],
         frame_text: &str,
         pointer: &str,
         ctx: &CompactionContext<'_>,
+        instructions: &[String],
         provider_ok: &mut bool,
         calls: &mut u32,
     ) -> Result<Summary, CompactionError> {
@@ -705,6 +788,12 @@ impl<'a> Compactor<'a> {
             vec![Message::user_text(text)],
         );
         request.system = vec![SystemBlock::plain(SUMMARY_SYSTEM)];
+        if !instructions.is_empty() {
+            request.system.push(SystemBlock::plain(format!(
+                "{HOOK_INSTRUCTIONS_LEAD}\n{}",
+                instructions.join("\n")
+            )));
+        }
         request.max_tokens = self.config.summary_max_tokens;
         match self.call(&request, ctx, calls) {
             Ok(response) => {
