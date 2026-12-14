@@ -2693,8 +2693,8 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
     );
     let mismatches = host_events(&first, "approval_binding_mismatch");
     assert_eq!(mismatches.len(), 1);
-    assert_eq!(attr(&mismatches[0], "delivered"), json!(false));
-    assert_eq!(attr(&mismatches[0], "bound_checkpoint_id"), Value::Null);
+    assert_eq!(attr(&mismatches[0], "delivered"), &json!(false));
+    assert_eq!(attr(&mismatches[0], "bound_checkpoint_id"), &Value::Null);
     assert!(
         sense
             .texts()
