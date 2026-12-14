@@ -379,10 +379,104 @@ class ModelMockTests(unittest.TestCase):
         req.add_header("Content-Type", "application/json")
         with li._OPENER.open(req) as resp:
             self.assertEqual(resp.status, 200)
+            body = resp.read()
         [request] = model.requests
         self.assertEqual(request.raw, raw)
         self.assertEqual(request.sent_system(), '{"role": "system", "content": "be brief"}')
         self.assertEqual(request.sent_messages()[-1], '{"role":"user","content":"hi"}')
+        self.assertEqual((request.status, request.streamed, request.cut), (200, body, False))
+
+    def test_each_streamed_answer_is_recorded_with_its_status_and_bytes(self) -> None:
+        model = self.start()
+        read_sse(f"{model.url}/chat/completions", self.ask("hi"))
+        read_sse(f"{model.url}/chat/completions", self.ask("again"))
+        first, second = model.requests
+        self.assertEqual(first.status, 200)
+        self.assertFalse(first.cut)
+        self.assertTrue(first.streamed.startswith(b'data: {"id": "li1"'))
+        self.assertTrue(first.streamed.endswith(b"data: [DONE]\n\n"))
+        self.assertLessEqual(first.arrived, second.arrived)
+
+    def raw_stream(self, url: str, body: Dict[str, Any]) -> bytes:
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+        req.add_header("Content-Type", "application/json")
+        with li._OPENER.open(req, timeout=10) as resp:
+            self.assertEqual(resp.headers.get("Content-Type"), "text/event-stream")
+            return resp.read()
+
+    def test_a_refusal_answers_its_status_headers_and_error_body(self) -> None:
+        model = self.start()
+        error = {"error": {"message": "slow down", "type": "rate_limit_error"}}
+        model.add_rule("busy", li.when_user_says("hi"),
+                       li.Reply(status=429, headers={"Retry-After": "1"}, error=error))
+        req = urllib.request.Request(f"{model.url}/chat/completions",
+                                     data=json.dumps(self.ask("hi")).encode(), method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            li._OPENER.open(req, timeout=10)
+        refused = caught.exception
+        body = refused.read()
+        refused.close()
+        self.assertEqual((refused.code, refused.headers.get("Retry-After")), (429, "1"))
+        self.assertEqual(refused.headers.get("Content-Type"), "application/json")
+        self.assertEqual(json.loads(body), error)
+        [request] = model.requests
+        self.assertEqual((request.status, request.streamed, request.cut), (429, body, False))
+        # A refusal with no error body of its own still says what it is.
+        model.add_rule("down", li.when_user_says("later"), li.Reply(status=503))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            li._OPENER.open(urllib.request.Request(
+                f"{model.url}/chat/completions", data=json.dumps(self.ask("later")).encode(),
+                method="POST"), timeout=10)
+        self.assertEqual(json.loads(caught.exception.read()), {"error": {"message": "HTTP 503"}})
+        caught.exception.close()
+
+    def test_a_cut_stream_stops_mid_event_inside_the_tool_calls_arguments(self) -> None:
+        model = self.start()
+        args = {"path": "notes/x.md", "content": "- one\n- two\n"}
+        at = json.dumps(args).index("two")
+        model.add_rule("cut", li.when_user_says("hi"),
+                       li.Reply(tool_name="write_file", tool_args=args, cut_at=at))
+        raw = self.raw_stream(f"{model.url}/chat/completions", self.ask("hi"))
+        named, first, tail = raw.split(b"\n\n")
+        call = json.loads(named[len(b"data: "):])["choices"][0]["delta"]
+        self.assertEqual(call["role"], "assistant")
+        self.assertEqual(call["tool_calls"][0]["id"], "call_li1")
+        self.assertEqual(call["tool_calls"][0]["function"], {"name": "write_file", "arguments": ""})
+        part = json.loads(first[len(b"data: "):])["choices"][0]
+        self.assertEqual(part["delta"]["tool_calls"][0]["function"]["arguments"],
+                         json.dumps(args)[:at])
+        self.assertIsNone(part["finish_reason"])
+        # The connection dropped mid-event: the last event's JSON never closes.
+        self.assertTrue(tail.startswith(b'data: {"id": "li1"'))
+        with self.assertRaises(ValueError):
+            json.loads(tail[len(b"data: "):])
+        self.assertNotIn(b"[DONE]", raw)
+        self.assertNotIn(b'"finish_reason": "', raw)
+        [request] = model.requests
+        self.assertEqual((request.status, request.streamed, request.cut), (200, raw, True))
+
+    def test_a_cut_stream_always_cuts_inside_the_arguments(self) -> None:
+        args = {"a": "b"}
+        whole = json.dumps(args)
+        for cut_at, kept in ((None, 1), (0, 1), (3, 3), (999, len(whole) - 1)):
+            with self.subTest(cut_at=cut_at):
+                raw = li.cut_stream(li.Reply(tool_name="t", tool_args=args, cut_at=cut_at), "r")
+                first = json.loads(raw.split(b"\n\n")[1][len(b"data: "):])
+                sent = first["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                self.assertEqual(sent, whole[:kept])
+
+    def test_a_sequence_answers_each_match_with_its_next_reply_then_the_last(self) -> None:
+        model = self.start()
+        model.add_sequence("tries", li.when_user_says("hi"),
+                           [li.Reply(text="one"), li.Reply(text="two")])
+        said = []
+        for _ in range(3):
+            events, _, _ = read_sse(f"{model.url}/chat/completions", self.ask("hi"))
+            said.append(events[0]["choices"][0]["delta"]["content"])
+        self.assertEqual(said, ["one", "two", "two"])
+        self.assertEqual([r.rule for r in model.requests], ["tries[1]", "tries[2]", "tries[2]"])
+        with self.assertRaises(ValueError):
+            model.add_sequence("empty", li.when_user_says("x"), [])
 
 
 class ModelRequestTests(unittest.TestCase):
@@ -565,6 +659,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
         self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
+        self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -754,6 +849,20 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(empty.turn(key))
         self.assertEqual(empty.answer_sends(key), [])
 
+    def test_why_a_turn_last_failed_comes_from_the_journal(self) -> None:
+        key, quiet = li.imessage_turn_key("li-x-1"), li.imessage_turn_key("li-x-2")
+        world = self.world_with_db(
+            "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT, attempts INTEGER,"
+            " last_error TEXT);"
+            f"INSERT INTO turn_attempts VALUES ('{key}', 'pending', 1, 'turn failed: rate limited'),"
+            f" ('{quiet}', 'running', 1, NULL);")
+        self.assertEqual(world.turn_error(key), "turn failed: rate limited")
+        self.assertIsNone(world.turn_error(quiet))
+        self.assertIsNone(world.turn_error(li.imessage_turn_key("never")))
+        # A journal without the column, or without the table, has no error to give.
+        self.assertIsNone(self.world_with_db(self.JOURNAL).turn_error(key))
+        self.assertIsNone(self.world_with_db("").turn_error(key))
+
     def test_what_a_sense_handed_the_daemon_comes_from_the_inbound_journal(self) -> None:
         payload = {"sense_id": "imessage", "key": "k-1", "params": {"content_blocks": []}}
         world = self.world_with_db(
@@ -790,6 +899,34 @@ class HelperTests(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in world.habit_receipts(li.HABIT_ID)],
                          ["completed", "failed"])
         self.assertEqual(self.world_with_db("").habit_receipts(li.HABIT_ID), [])
+
+    def test_each_mcp_server_is_read_from_either_status_answer(self) -> None:
+        pinger = {"name": li.MCP_SERVER, "status": "connected", "connected": True, "restarts": 1}
+        other = {"name": "other", "status": "down", "connected": False}
+        block = {"servers": [other, pinger], "diagnostics": ["mcpServers.other: down"]}
+        cli = {"ok": True, "data": {"daemon_running": True, "mcp_servers": block}}
+        api = {"daemon_running": True, "mcp_servers": block}
+        for status in (cli, api):
+            with self.subTest(status=status):
+                self.assertEqual(li.mcp_block(status), block)
+                self.assertEqual(li.mcp_server(status), pinger)
+                self.assertEqual(li.mcp_server(status, "other"), other)
+                self.assertEqual(li.mcp_server(status, "never"), {})
+        for junk in (None, [], "down", {"data": None}, {"data": {"mcp_servers": []}},
+                     {"mcp_servers": {"servers": "pinger"}}, {"mcp_servers": {"servers": [1, None]}}):
+            with self.subTest(junk=junk):
+                self.assertEqual(li.mcp_server(junk), {})
+        self.assertEqual(li.mcp_block({"data": {"mcp_servers": []}}), {})
+
+    def test_pid_alive_asks_the_system_about_real_process_ids_only(self) -> None:
+        self.assertTrue(li.pid_alive(os.getpid()))
+        for pid in (None, 0, -1, "1", True, 1.0):
+            with self.subTest(pid=pid):
+                self.assertFalse(li.pid_alive(pid))
+        with mock.patch.object(li.os, "kill", side_effect=ProcessLookupError):
+            self.assertFalse(li.pid_alive(12345))
+        with mock.patch.object(li.os, "kill", side_effect=PermissionError):
+            self.assertTrue(li.pid_alive(12345))
 
     def test_isolated_env_drops_proxies_and_credentials_and_moves_home(self) -> None:
         fake = {"PATH": "/bin", "HTTPS_PROXY": "http://proxy", "http_proxy": "x",
@@ -848,6 +985,83 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li._tool_result('{"exit_code": 0}'), {"exit_code": 0})
         self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
         self.assertEqual(li._tool_result("refused")["error"], "refused")
+
+
+class McpServerTests(unittest.TestCase):
+    """Scenario P's synthetic MCP server, run as a real process the way ouro-v2 runs it."""
+
+    def start(self, entry: Dict[str, Any]) -> "subprocess.Popen[str]":
+        proc = subprocess.Popen([entry["command"], *entry["args"]], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def stop() -> None:
+            if proc.poll() is None:
+                proc.kill()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            proc.wait(10)
+
+        self.addCleanup(stop)
+        return proc
+
+    def call(self, proc: "subprocess.Popen[str]", rid: int, method: str,
+             params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        message = {"jsonrpc": "2.0", "id": rid, "method": method,
+                   **({"params": params} if params is not None else {})}
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+
+    def handshake(self, proc: "subprocess.Popen[str]") -> Dict[str, Any]:
+        answer = self.call(proc, 1, "initialize", {"protocolVersion": "2025-03-26",
+                                                   "capabilities": {},
+                                                   "clientInfo": {"name": "t", "version": "0"}})
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                         + "\n")
+        return answer
+
+    def test_its_first_start_answers_one_call_then_crashes_and_the_next_keeps_going(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp) / "mcp"
+            entry = li.write_mcp_server(here)
+            self.assertEqual(entry, {"command": sys.executable,
+                                     "args": ["-I", str(here / "pinger.py"), str(here),
+                                              str(li.MCP_CRASH_CODE)]})
+            first = self.start(entry)
+            init = self.handshake(first)["result"]
+            self.assertEqual(init["protocolVersion"], "2025-03-26")
+            self.assertEqual(init["capabilities"], {"tools": {}})
+            [tool] = self.call(first, 2, "tools/list")["result"]["tools"]
+            self.assertEqual(tool["name"], "ping")
+            self.assertEqual(tool["annotations"], {"readOnlyHint": True})
+            self.assertEqual(self.call(first, 3, "ping"), {"jsonrpc": "2.0", "id": 3, "result": {}})
+            self.assertEqual(self.call(first, 4, "resources/list")["error"]["code"], -32601)
+            first.stdin.write("not json\n")
+            pong = self.call(first, 5, "tools/call", {"name": "ping", "arguments": {}})
+            self.assertEqual(pong["result"], {"content": [{"type": "text", "text": "pong-1"}],
+                                              "isError": False})
+            self.assertEqual(first.wait(10), li.MCP_CRASH_CODE)
+            self.assertEqual(first.stderr.read(),
+                             "lived-in pinger: start 1 crashing after its first call\n")
+            second = self.start(entry)
+            self.handshake(second)
+            pong = self.call(second, 2, "tools/call", {"name": "ping", "arguments": {}})
+            self.assertEqual(pong["result"]["content"], [{"type": "text", "text": "pong-2"}])
+            self.assertIsNone(second.poll())
+            second.stdin.close()
+            self.assertEqual(second.wait(10), 0)
+            events = li.read_jsonl(here / "events.jsonl")
+            self.assertEqual([(e["event"], e["n"]) for e in events],
+                             [("start", 1), ("initialize", 1), ("call", 1), ("exit", 1),
+                              ("start", 2), ("initialize", 2), ("call", 2), ("stdin_closed", 2)])
+            self.assertEqual([(e["pid"], e["ppid"]) for e in events if e["event"] == "start"],
+                             [(first.pid, os.getpid()), (second.pid, os.getpid())])
+            self.assertEqual([e["answer"] for e in events if e["event"] == "call"],
+                             ["pong-1", "pong-2"])
+            self.assertEqual(events[3]["code"], li.MCP_CRASH_CODE)
 
 
 class _WebhookCatcher:

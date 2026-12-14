@@ -4,13 +4,14 @@
 Launches the compiled `ouro-v2` daemon, `sense-imessage` and (for the cross-sense scenario)
 `sense-ahp` against a throwaway synthetic bundle (`synthetic-slugger.ouro`, zero real data) with
 its real SQLite WAL store, a loopback BlueBubbles server that records every call the sense makes
-and can inject faults, and a loopback OpenAI-compatible model server that streams scripted
-replies and records every prompt, byte for byte. Each scenario checks what the recipient would
-actually see, what the model was actually shown, and what the owner's own `ouro-v2` commands
-report about the live world.
+and can inject faults, a loopback OpenAI-compatible model server that streams scripted replies
+(or rate-limits, or drops a stream mid-tool-call) and records every prompt, byte for byte, and a
+synthetic stdio MCP server that crashes after its first call. Each scenario checks what the
+recipient would actually see, what the model was actually shown, and what the owner's own
+`ouro-v2` commands report about the live world.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -62,7 +63,7 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N")
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -108,6 +109,22 @@ MARKDOWN_MARKERS = ("#", "**", "](")
 # Scenario N: the quiet hours and idle reflection the owner sets in agent.json's `scheduler` block.
 QUIET_START_HOUR, QUIET_END_HOUR = 22, 7
 IDLE_REFLECTION_MINUTES = 15
+# Scenario O: the wait a rate-limiting provider asks for, and the note a turn sends the friend
+# on its first failure to reach the model (`ouro_sense_host::host`).
+RETRY_AFTER_SECONDS = 1
+OUTAGE_NOTICE = ("I can't reach my model right now, so I haven't answered yet. I'll pick this up "
+                 "when it's back; /pause still works.")
+# How long scenario O waits for each failure to be journaled, then for the answer. The sense host
+# replays a turn the provider failed 15s after its first failure and 60s after its second
+# (`OutageReplayPolicy`); these leave room on top of those waits.
+FAILURE_SECONDS = 30.0
+OUTAGE_ANSWER_SECONDS = 120.0
+# Scenario P: the synthetic stdio MCP server in the bundle's `agent.json`, its one tool as the
+# daemon names it for the model, and the exit code of its first process, which dies right after
+# answering its first call.
+MCP_SERVER = "pinger"
+MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
+MCP_CRASH_CODE = 3
 
 
 class HarnessError(Exception):
@@ -316,9 +333,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     do_GET = do_POST = do_PUT = do_DELETE = _dispatch
 
-    def send_body(self, status: int, data: bytes, content_type: str) -> None:
+    def send_body(self, status: int, data: bytes, content_type: str,
+                  headers: Optional[Dict[str, str]] = None) -> None:
         try:
             self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
@@ -626,7 +646,12 @@ class BlueBubblesMock:
 class Reply:
     """A scripted model turn: streamed text (`chunks`, `chunk_delay_s` apart) or one tool call.
     With `hold`, the model records the request at once but answers only once `hold` is set (at
-    most `HOLD_LIMIT_SECONDS` later), keeping the turn mid-flight while the world changes."""
+    most `HOLD_LIMIT_SECONDS` later), keeping the turn mid-flight while the world changes.
+
+    Or a provider fault in place of the answer. A `status` other than 200 refuses the request
+    the way a provider does, with that HTTP status, `headers` (such as `Retry-After`) and `error`
+    as the JSON body. `cut_at` drops the stream partway through its tool call (see `cut_stream`),
+    so neither a finish_reason nor `[DONE]` ever arrives."""
 
     text: str = ""
     chunks: Optional[List[str]] = None
@@ -634,6 +659,10 @@ class Reply:
     tool_name: Optional[str] = None
     tool_args: Optional[Dict[str, Any]] = None
     hold: Optional[threading.Event] = None
+    status: int = 200
+    headers: Optional[Dict[str, str]] = None
+    error: Optional[Dict[str, Any]] = None
+    cut_at: Optional[int] = None
 
     def pieces(self) -> List[str]:
         return list(self.chunks) if self.chunks else [self.text]
@@ -667,6 +696,13 @@ class ModelRequest:
     answered: bool = False
     # The body exactly as it arrived, so what was sent can be compared byte for byte.
     raw: bytes = b""
+    # When it arrived (`time.monotonic()`), so a scenario can measure the wait before a retry.
+    arrived: float = field(default_factory=time.monotonic)
+    # How the model answered it: the HTTP status, every byte of the body it sent back, and
+    # whether that body was a stream cut off partway (`Reply.cut_at`).
+    status: Optional[int] = None
+    streamed: bytes = b""
+    cut: bool = False
 
     @property
     def messages(self) -> List[Dict[str, Any]]:
@@ -734,6 +770,10 @@ class Rule:
     name: str
     matches: Callable[[ModelRequest], bool]
     reply: Reply
+    # When set, each request the rule matches gets the next of these replies, then the last
+    # one again (`ModelMock.add_sequence`).
+    sequence: Optional[List[Reply]] = None
+    used: int = 0
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
@@ -802,6 +842,29 @@ def completion_events(reply: Reply, request_id: str) -> List[Dict[str, Any]]:
     return events
 
 
+def cut_stream(reply: Reply, request_id: str) -> bytes:
+    """The SSE a provider sends before its connection drops partway through `reply`'s tool call:
+    an event naming the call, one carrying the first `cut_at` characters of its JSON arguments,
+    then the first half of the event that would carry the rest. It stops mid-event and mid-JSON,
+    with no finish_reason, usage or `[DONE]`."""
+    base = {"id": request_id, "object": "chat.completion.chunk", "model": MODEL_ID}
+    args = json.dumps(reply.tool_args or {})
+    at = max(1, min(reply.cut_at or 1, len(args) - 1))
+
+    def event(call: Dict[str, Any], opening: bool = False) -> Dict[str, Any]:
+        delta: Dict[str, Any] = {"tool_calls": [{"index": 0, **call}]}
+        if opening:
+            delta = {"role": "assistant", **delta}
+        return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+    named = event({"id": f"call_{request_id}", "type": "function",
+                   "function": {"name": reply.tool_name, "arguments": ""}}, opening=True)
+    first = event({"function": {"arguments": args[:at]}})
+    rest = f"data: {json.dumps(event({'function': {'arguments': args[at:]}}))}".encode()
+    whole = b"".join(f"data: {json.dumps(e)}\n\n".encode() for e in (named, first))
+    return whole + rest[:len(rest) // 2]
+
+
 class ModelMock:
     """Loopback OpenAI-compatible model (`/models`, `/chat/completions`) the Copilot provider
     reaches through a loopback `base_url`. Records every request; replies by the first matching
@@ -829,6 +892,16 @@ class ModelMock:
         with self.lock:
             self.rules.append(Rule(name, matches, reply))
 
+    def add_sequence(self, name: str, matches: Callable[[ModelRequest], bool],
+                     replies: List[Reply]) -> None:
+        """`add_rule` for a model that answers the same request differently each time: each
+        request the rule matches gets the next of `replies`, then the last again. A request it
+        answers is recorded under the rule's name and its step, as in `name[2]`."""
+        if not replies:
+            raise ValueError(f"sequence {name!r} has no replies")
+        with self.lock:
+            self.rules.append(Rule(name, matches, replies[-1], sequence=list(replies)))
+
     def requests_where(self, predicate: Callable[[ModelRequest], bool]) -> List[ModelRequest]:
         with self.lock:
             return [r for r in self.requests if predicate(r)]
@@ -845,9 +918,16 @@ class ModelMock:
                 hit = rule.matches(request)
             except Exception:  # a matcher bug must not take the model down
                 hit = False
-            if hit:
+            if not hit:
+                continue
+            if rule.sequence is None:
                 request.rule = rule.name
                 return rule.reply
+            with self.lock:
+                step = min(rule.used, len(rule.sequence) - 1)
+                rule.used += 1
+            request.rule = f"{rule.name}[{step + 1}]"
+            return rule.sequence[step]
         return self.default
 
     def handle(self, h: _Handler, method: str) -> None:
@@ -870,23 +950,40 @@ class ModelMock:
             reply.hold.wait(HOLD_LIMIT_SECONDS)
         request.answered = True
         request_id = f"li{request.seq}"
+        if reply.status != 200:
+            # Refused the way a provider refuses: its status, headers and JSON error body.
+            data = json.dumps(reply.error or {"error": {"message": f"HTTP {reply.status}"}})
+            request.status, request.streamed = reply.status, data.encode()
+            return h.send_body(reply.status, request.streamed, "application/json", reply.headers)
+        request.status = 200
         if body.get("stream") is False:
-            return h.send_json(200, self._completion(reply, request_id))
+            request.streamed = json.dumps(self._completion(reply, request_id)).encode()
+            return h.send_body(200, request.streamed, "application/json")
         try:
             h.send_response(200)
             h.send_header("Content-Type", "text/event-stream")
             h.send_header("Cache-Control", "no-cache")
             h.send_header("Connection", "close")
             h.end_headers()
+            if reply.cut_at is not None:
+                request.cut, request.streamed = True, cut_stream(reply, request_id)
+                h.wfile.write(request.streamed)
+                h.wfile.flush()
+                # The connection drops here, mid-event, as a provider's does when it fails.
+                h.connection.shutdown(socket.SHUT_RDWR)
+                return
             events = completion_events(reply, request_id)
             for i, event in enumerate(events):
                 if i > 0 and reply.chunk_delay_s and i < len(reply.pieces()):
                     time.sleep(reply.chunk_delay_s)
-                h.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                data = f"data: {json.dumps(event)}\n\n".encode()
+                request.streamed += data
+                h.wfile.write(data)
                 h.wfile.flush()
+            request.streamed += b"data: [DONE]\n\n"
             h.wfile.write(b"data: [DONE]\n\n")
             h.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:  # the daemon hung up first (a broken pipe or reset)
             return
 
     @staticmethod
@@ -1011,6 +1108,119 @@ def lived_in_hooks(record_dir: Path) -> Dict[str, Any]:
 
     return {"hooks": [hook("turnStart", f'{record}; echo "{HOOK_NOTE}"', "turn-start.jsonl"),
                       hook("turnEnd", record, "turn-end.jsonl")]}
+
+
+# Scenario P's MCP server: newline-delimited JSON-RPC on stdin and stdout, standard library only.
+MCP_SERVER_SOURCE = '''\
+"""A synthetic stdio MCP server for the lived-in gate. It lists one read-only tool, `ping`,
+which answers `pong-<n>`, where <n> counts this server's starts. Its first process exits
+abruptly, with exit code argv[2], right after answering its first call; later ones keep
+running until stdin closes. Each start, call and exit is appended to `events.jsonl` in the
+directory argv[1] names."""
+import json
+import os
+import sys
+
+HERE, CRASH_CODE = sys.argv[1], int(sys.argv[2])
+TOOL = {"name": "ping", "description": "Answer pong-<n>, where <n> counts this server's starts.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True}}
+
+
+def record(event, **fields):
+    with open(os.path.join(HERE, "events.jsonl"), "a", encoding="utf-8") as out:
+        out.write(json.dumps({"event": event, **fields}) + "\\n")
+
+
+def answer(rid, result=None, error=None):
+    message = {"jsonrpc": "2.0", "id": rid}
+    message.update({"error": error} if error else {"result": result})
+    sys.stdout.write(json.dumps(message) + "\\n")
+    sys.stdout.flush()
+
+
+starts, n = os.path.join(HERE, "starts"), 1
+if os.path.exists(starts):
+    with open(starts, encoding="utf-8") as count:
+        n = int(count.read()) + 1
+with open(starts, "w", encoding="utf-8") as count:
+    count.write(str(n))
+record("start", n=n, pid=os.getpid(), ppid=os.getppid())
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    method, rid = message.get("method"), message.get("id")
+    params = message.get("params") or {}
+    if rid is None:
+        continue  # a notification, such as notifications/initialized
+    if method == "initialize":
+        record("initialize", n=n)
+        answer(rid, {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                     "capabilities": {"tools": {}},
+                     "serverInfo": {"name": "lived-in-pinger", "version": "1"}})
+    elif method == "tools/list":
+        answer(rid, {"tools": [TOOL]})
+    elif method == "tools/call" and params.get("name") == "ping":
+        record("call", n=n, answer=f"pong-{n}")
+        answer(rid, {"content": [{"type": "text", "text": f"pong-{n}"}], "isError": False})
+        if n == 1:
+            record("exit", n=n, code=CRASH_CODE)
+            sys.stderr.write(f"lived-in pinger: start {n} crashing after its first call\\n")
+            sys.stderr.flush()
+            os._exit(CRASH_CODE)
+    elif method == "ping":
+        answer(rid, {})
+    else:
+        answer(rid, error={"code": -32601, "message": f"no method {method}"})
+record("stdin_closed", n=n)
+'''
+
+
+def write_mcp_server(directory: Path) -> Dict[str, Any]:
+    """Writes scenario P's MCP server into `directory` (where it also keeps its start count and
+    `events.jsonl`) and returns its `agent.json` `mcpServers` entry: this Python, in isolated
+    mode, running it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / "pinger.py"
+    script.write_text(MCP_SERVER_SOURCE, encoding="utf-8")
+    return {"command": sys.executable,
+            "args": ["-I", str(script), str(directory), str(MCP_CRASH_CODE)]}
+
+
+def mcp_block(status: Any) -> Dict[str, Any]:
+    """The `mcp_servers` block of a status answer: `ouro-v2 status --json`'s, under `data`, or
+    the daemon control API's `/v1/status`. {} when it has none."""
+    data = status.get("data", status) if isinstance(status, dict) else None
+    block = data.get("mcp_servers") if isinstance(data, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def mcp_server(status: Any, name: str = MCP_SERVER) -> Dict[str, Any]:
+    """Server `name`'s entry in a status answer's `mcp_servers` block, or {}."""
+    servers = mcp_block(status).get("servers")
+    for server in servers if isinstance(servers, list) else []:
+        if isinstance(server, dict) and server.get("name") == name:
+            return server
+    return {}
+
+
+def pid_alive(pid: Any) -> bool:
+    """Whether a process with this id exists. An exited process its parent has not reaped yet
+    (a zombie) still does."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # it exists, as another user's
+        return True
+    return True
 
 
 # --------------------------------------------------------------------------------------------
@@ -1154,7 +1364,8 @@ class World:
             (self.root / "artifacts.json").write_text(json.dumps({
                 "bluebubbles": self.bb.snapshot(),
                 "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
-                                    "body": r.body} for r in self.model.requests],
+                                    "body": r.body, "status": r.status, "cut": r.cut}
+                                   for r in self.model.requests],
             }, indent=2))
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
@@ -1401,6 +1612,15 @@ class World:
     def turn_status(self, key: str) -> Optional[str]:
         row = self.turn(key)
         return row["status"] if row else None
+
+    def turn_error(self, key: str) -> Optional[str]:
+        """Why the turn's last failed attempt failed, as the turn journal keeps it, or None."""
+        try:
+            rows = self.db_rows("SELECT last_error FROM turn_attempts WHERE inbound_key = ?",
+                                (key,))
+        except sqlite3.Error:
+            return None
+        return str(rows[0][0]) if rows and rows[0][0] is not None else None
 
     def inbound(self, key: str) -> Optional[Dict[str, Any]]:
         """What a sense handed the daemon under `key`, as the inbound journal keeps it (`params`
@@ -2675,6 +2895,245 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_o(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("O", TITLES["O"])
+    ask = "Please add oat milk to the shopping list."
+    answer = "Added oat milk to the shopping list."
+    listed, content = "notes/shopping-list.md", "- oat milk\n"
+    # The call in the stream that drops names a file only it would write, and the stream stops
+    # inside that call's content: a partial call that ran would leave the file behind.
+    canary = "notes/cut-off-call.md"
+    cut_args = {"path": canary, "content": "- oat milk\n- eggs\n"}
+    rate_limit = {"error": {"message": "Too many requests to lived-in-model; try again in 1 second.",
+                            "type": "rate_limit_error", "code": "rate_limited"}}
+    key = imessage_turn_key("li-o-1")
+    with World("O", ctx) as w:
+        w.model.add_sequence("shopping", when_user_ends_with(ask), [
+            Reply(status=429, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}, error=rate_limit),
+            Reply(tool_name="write_file", tool_args=cut_args,
+                  cut_at=json.dumps(cut_args).index("eggs")),
+            Reply(tool_name="write_file", tool_args={"path": listed, "content": content}),
+        ])
+        w.model.add_rule("listed", when_tool_returns(listed), Reply(text=answer))
+        w.model.add_rule("other-tool", when_tool_returned(), Reply(text="That did not work."))
+        w.start()
+        started = time.monotonic()
+        w.deliver("li-o-1", ask)
+        # Each failure as the turn journal keeps it, while the turn waits for another try.
+        failures = []
+        for attempt in (1, 2):
+            wait_until(lambda n=attempt: w.turn(key) == {"status": "pending", "attempts": n},
+                       FAILURE_SECONDS)
+            failures.append({**(w.turn(key) or {}), "error": w.turn_error(key)})
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), OUTAGE_ANSWER_SECONDS, 0.25)
+        seconds = round(time.monotonic() - started, 1) if answered else None
+        settled = w.wait_turn_settled(key)
+        time.sleep(GRACE_SECONDS)
+        none = ModelRequest(0, "", {}, {})
+        asks = w.model.requests_where(when_user_ends_with(ask))
+        limited, cut, whole = (asks + [none, none, none])[:3]
+        results = w.model.requests_where(when_tool_returned())
+        # Every prompt after the cut that still carries the cut-off call or its file.
+        leaked = [q.seq for q in w.model.requests if cut.seq and q.seq > cut.seq
+                  and (f"call_li{cut.seq}".encode() in q.raw or canary.encode() in q.raw)]
+        notes = w.bundle / "notes"
+        files = sorted(p.relative_to(w.bundle).as_posix() for p in notes.rglob("*")
+                       if p.is_file()) if notes.is_dir() else []
+        written = (w.bundle / listed).read_text(encoding="utf-8") \
+            if (w.bundle / listed).is_file() else None
+        shown = json.dumps(w.bb.snapshot())
+        texts = [b.text for b in w.bb.agent_bubbles_after("li-o-1")]
+        gap = round(cut.arrived - limited.arrived, 2) if limited.seq and cut.seq else None
+        streamed = cut.streamed.decode("utf-8", errors="replace")
+        turn = w.turn(key)
+        sends = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
+        r.metrics.update({
+            "model_answers": [{"rule": q.rule, "status": q.status, "cut": q.cut} for q in asks],
+            "seconds_before_retry": gap,
+            "journal_failures": failures,
+            "seconds_to_answer": seconds,
+            "files_written": files,
+            "last_try_roles": [m.get("role") for m in whole.messages],
+            "turn": turn,
+            "answer_sends": sends,
+            "recipient_sees": texts,
+        })
+        # Without these two the scenario would pass without having tested anything.
+        struck = limited.status == 429 and cut.cut and whole.status == 200 and not whole.cut \
+            and '"name": "write_file"' in streamed and canary in streamed \
+            and '"finish_reason": "' not in streamed and "[DONE]" not in streamed
+        r.check("faults_struck", struck,
+                f"the model refused the friend's message 429 with Retry-After: "
+                f"{RETRY_AFTER_SECONDS}, then cut its next stream after {len(cut.streamed)} bytes, "
+                f"mid-event inside write_file's arguments (no finish_reason, no [DONE]), then "
+                f"answered whole" if struck
+                else f"the model's answers to the friend's message: {r.metrics['model_answers']}")
+        first_error, second_error = failures[0].get("error") or "", failures[1].get("error") or ""
+        kept = failures[0].get("status") == "pending" and failures[0].get("attempts") == 1 \
+            and "rate limited" in first_error and str(RETRY_AFTER_SECONDS * 1000) in first_error \
+            and failures[1].get("status") == "pending" and failures[1].get("attempts") == 2 \
+            and "stream ended" in second_error
+        r.check("each_fault_kept_the_turn", kept,
+                f"the turn journal kept the turn for another try after each failure: after the "
+                f"429, {first_error!r} (Retry-After: {RETRY_AFTER_SECONDS} read as "
+                f"{RETRY_AFTER_SECONDS * 1000} ms); after the cut, {second_error!r}" if kept
+                else f"the turn journal said {failures[0]} after the 429 and {failures[1]} after "
+                     "the cut")
+        waited = gap is not None and gap >= RETRY_AFTER_SECONDS
+        r.check("waited_out_retry_after", waited,
+                f"the next try came {gap}s after the 429, no sooner than its Retry-After of "
+                f"{RETRY_AFTER_SECONDS}s" if waited
+                else f"the next try came {gap}s after the 429, sooner than its Retry-After of "
+                     f"{RETRY_AFTER_SECONDS}s" if gap is not None
+                else "the model was never asked again after the 429")
+        stray = [f for f in files if f != listed]
+        never_ran = bool(cut.seq) and not stray and not leaked and canary not in shown
+        r.check("cut_call_never_ran", never_ran,
+                f"the cut-off write_file never ran: no {canary} was written, no later prompt "
+                "carries the call or its file, and BlueBubbles never saw it" if never_ran
+                else "the stream was never cut" if not cut.seq
+                else f"files written: {files}; later prompts carrying the cut-off call: {leaked}; "
+                     f"BlueBubbles saw its file: {canary in shown}")
+        result = results[0].final_text() if len(results) == 1 else ""
+        ran_once = written == content and len(results) == 1 and listed in result
+        r.check("whole_call_ran_once", ran_once,
+                f"the whole write_file ran once: {listed} holds exactly {content!r}, and its one "
+                f"result reached the model ({result[:80]!r})" if ran_once
+                else f"{listed} holds {written!r}; {len(results)} tool result(s) reached the model")
+        mentions = sum(1 for t in whole.all_texts() if ask in t)
+        once = whole.final_role() == "user" and whole.final_text().rstrip().endswith(ask) \
+            and mentions == 1
+        r.check("model_saw_the_message_once", once,
+                "the try that answered showed the model the friend's message once, as its last "
+                "message" if once
+                else f"the try that answered showed the friend's message {mentions} time(s), "
+                     f"ending with a {whole.final_role() or 'missing'!r} message")
+        told = [norm(t) for t in texts] == [norm(OUTAGE_NOTICE), norm(answer)]
+        r.check("told_once_then_answered", told,
+                f"the friend was told once that the model could not be reached, then got the "
+                f"whole answer once, {seconds}s after asking, and nothing else" if told
+                else f"the friend sees {texts!r}")
+        done = settled and turn == {"status": "completed", "attempts": 3} \
+            and sends == [("receipt", 1)]
+        r.check("turn_completed", done,
+                "the turn journal completed the turn after 3 attempts, and its answer was sent "
+                "once, with a receipt" if done
+                else f"turn {turn}, answer sends {sends} (status, attempts)")
+    return r
+
+
+def scenario_p(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("P", TITLES["P"])
+    asks = ("Is the pinger up?", "Ping it once more, please.")
+    answers = ("The pinger answered pong-1.", "The pinger answered pong-2.")
+    guids = ("li-p-1", "li-p-2")
+    note = f"restarted the `{MCP_SERVER}` MCP server"
+    with World("P", ctx) as w:
+        server_dir = w.root / "mcp"
+        w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(server_dir)})
+        for n, (ask, text) in enumerate(zip(asks, answers), start=1):
+            w.model.add_rule(f"ping-{n}", when_user_ends_with(ask),
+                             Reply(tool_name=MCP_TOOL, tool_args={}))
+            w.model.add_rule(f"pong-{n}", when_tool_returns(f"pong-{n}"), Reply(text=text))
+        w.model.add_rule("no-pong", when_tool_returned(), Reply(text="The pinger did not answer."))
+        w.start()
+        daemon_pid = w.daemon.pid if w.daemon else None
+
+        def live() -> Dict[str, Any]:
+            try:
+                return mcp_server(w.control("GET", "/v1/status", timeout=5)[1])
+            except OSError:
+                return {}
+
+        # Turn 1: the call starts the server, which answers pong-1, then dies.
+        w.deliver(guids[0], asks[0])
+        first = w.wait_reply(guids[0], answers[0], 30)
+        w.wait_turn_settled(imessage_turn_key(guids[0]))
+        down = wait_until(lambda: live().get("connected") is False
+                          and "crashing" in str(live().get("stderr")), 15, 0.2)
+        _, between, _ = w.run_cli("status", "--json")
+        # Turn 2, on the same ouro-v2: the call finds the server down, restarts it, and answers.
+        w.deliver(guids[1], asks[1])
+        second = w.wait_reply(guids[1], answers[1], 30)
+        w.wait_turn_settled(imessage_turn_key(guids[1]))
+        code, after, _ = w.run_cli("status", "--json")
+        running = w.daemon is not None and w.daemon.poll() is None \
+            and w.daemon.pid == daemon_pid and (w.descriptor() or {}).get("pid") == daemon_pid
+        events = [e for e in read_jsonl(server_dir / "events.jsonl") if isinstance(e, dict)]
+        starts = [e for e in events if e.get("event") == "start"]
+        first_pid, second_pid = ([s.get("pid") for s in starts] + [None, None])[:2]
+        handshakes = [e.get("n") for e in events if e.get("event") == "initialize"]
+        calls = [e.get("answer") for e in events if e.get("event") == "call"]
+        exits = [(e.get("n"), e.get("code")) for e in events if e.get("event") == "exit"]
+        was, now = mcp_server(between), mcp_server(after)
+        offered = [q for q in w.model.requests_where(when_user_ends_with(asks[0]))
+                   if MCP_TOOL in q.sent().get("tools", "")]
+        results = [q.final_text() for q in w.model.requests_where(when_tool_returned())]
+        pong1 = [t for t in results if "pong-1" in t]
+        pong2 = [t for t in results if "pong-2" in t]
+        data = after.get("data") if isinstance(after, dict) else None
+        data = data if isinstance(data, dict) else {}
+        health = [d for d in mcp_block(after).get("diagnostics") or []
+                  if isinstance(d, str) and d.startswith(f"mcpServers.{MCP_SERVER}:")]
+        r.metrics.update({
+            "server_events": events,
+            "between_turns": {k: was.get(k) for k in ("status", "connected", "restarts", "error",
+                                                      "stderr")},
+            "after_turn_2": {k: now.get(k) for k in ("status", "connected", "restarts", "pid",
+                                                     "last_error", "tools")},
+            "health": health,
+            "tool_results": results,
+            "recipient_sees": [w.visible_reply(g) for g in guids],
+        })
+        answered = first and bool(offered) and len(pong1) == 1 and "restarted" not in pong1[0] \
+            and calls[:1] == ["pong-1"]
+        r.check("first_call_answered", answered,
+                f"turn 1 offered the model `{MCP_TOOL}`; its call started the server, which "
+                f"answered `pong-1`, and the friend got {answers[0]!r}" if answered
+                else f"turn 1: the friend sees {w.visible_reply(guids[0])!r}; tool offered: "
+                     f"{bool(offered)}; results with pong-1: {pong1!r}; server calls: {calls}")
+        # Without this the scenario would pass without having tested anything.
+        died = down and exits[:1] == [(1, MCP_CRASH_CODE)] and was.get("connected") is False \
+            and was.get("status") == "down" \
+            and f"exit status: {MCP_CRASH_CODE}" in str(was.get("error")) \
+            and "crashing after its first call" in str(was.get("stderr")) \
+            and not pid_alive(first_pid)
+        r.check("server_died_between_turns", died,
+                f"after answering, the server's first process (pid {first_pid}) exited with code "
+                f"{MCP_CRASH_CODE}, and ouro-v2 reaped it; between the turns `status --json` "
+                f"showed it down: {was.get('error')!r}, its stderr ending "
+                f"{str(was.get('stderr')).strip()[-60:]!r}" if died
+                else f"between the turns: server exits {exits}, first process still exists: "
+                     f"{pid_alive(first_pid)}, status --json showed {json.dumps(was)[:400]}")
+        restarted = second and len(pong2) == 1 and note in pong2[0] and len(starts) == 2 \
+            and handshakes == [1, 2] and calls == ["pong-1", "pong-2"] \
+            and all(s.get("ppid") == daemon_pid for s in starts)
+        r.check("restarted_on_next_call", restarted,
+                f"turn 2's call found the server down: the same ouro-v2 started it again (pid "
+                f"{second_pid}), handshook with it and ran the call, the model got `pong-2` with "
+                f"Ouro's note that it {note}, and the friend got {answers[1]!r}" if restarted
+                else f"turn 2: the friend sees {w.visible_reply(guids[1])!r}; results with pong-2: "
+                     f"{pong2!r}; server starts {starts}, handshakes {handshakes}, calls {calls}")
+        r.check("same_ouro_v2_throughout", running,
+                f"one ouro-v2 process (pid {daemon_pid}) ran both turns and is still running"
+                if running else f"ouro-v2 (pid {daemon_pid}) restarted or exited during the turns")
+        restarts = now.get("restarts")
+        back = code == 0 and isinstance(after, dict) and after.get("ok") is True \
+            and data.get("daemon_running") is True and now.get("connected") is True \
+            and now.get("status") == "connected" and type(restarts) is int and restarts >= 1 \
+            and now.get("pid") == second_pid and pid_alive(second_pid) \
+            and f"exit status: {MCP_CRASH_CODE}" in str(now.get("last_error")) \
+            and any("restarted it" in d for d in health)
+        r.check("status_shows_it_back", back,
+                f"`status --json` from the running daemon shows `{MCP_SERVER}` connected (pid "
+                f"{now.get('pid')}) with restarts {restarts}, its last failure "
+                f"{now.get('last_error')!r}, and the health line {health[0] if health else None!r}"
+                if back else f"status --json exited {code}, daemon_running "
+                             f"{data.get('daemon_running')!r}, mcp_servers "
+                             f"{json.dumps(mcp_block(after))[:500]}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -2704,6 +3163,8 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "L": scenario_l,
     "M": scenario_m,
     "N": scenario_n,
+    "O": scenario_o,
+    "P": scenario_p,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -2720,6 +3181,8 @@ TITLES = {
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
     "N": "Quiet hours set in agent.json show live in status, and a typo in them is named",
+    "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
+    "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
 }
 
 
