@@ -13,8 +13,15 @@
 //!    telemetry event while never silently dropping user one-shot reminders.
 //! 4. Per-session lock checks avoid colliding with active interactive turns.
 //!
+//! Each tick first picks up edits to the bundle, as a turn does when it starts, so the scheduler
+//! never runs on a stale copy when no chat turn came between. A habit paused or edited in
+//! `habits/<id>.md` is synced before anything is chosen to run, and a habit whose file was
+//! removed, or no longer defines a habit, is retired from `ouro.db` and logs
+//! `daemon.habit_retired`. A habit saved any other way, such as with `arc_upsert`, is left alone.
+//!
 //! Two opt-in behaviors, both off by default. `agent.json`'s `scheduler` block turns them on
-//! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with):
+//! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with), and each
+//! tick reads the block again, so an edit to it takes effect without a restart:
 //! - Quiet hours ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that
 //!   can wait, by its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
 //! - Idle reflection ([`SchedulerConfig::auto_reflect_idle_ms`],
@@ -30,9 +37,10 @@ use crate::{
     format_utc_iso8601, persist_session_history, sanitize,
 };
 use ouro_arc::{
-    ArcStore, DebouncedSnapshotExporter, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS,
-    ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms, extract_habit_last_run_ms,
-    extract_habit_schedule_str, extract_habit_status, format_iso8601_utc, next_utc_day_start_ms,
+    ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
+    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms,
+    extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
+    format_iso8601_utc, next_utc_day_start_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -42,7 +50,7 @@ use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{Bundle, ContextBudget, LaneName};
+use ouro_mind::{Bundle, ContextBudget, LaneName, SchedulerSettings};
 use ouro_providers::model_context_window;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -175,6 +183,11 @@ pub struct SchedulerConfig {
     /// [`SchedulerConfig::from_bundle`] reads it from `agent.json`'s
     /// `scheduler.autoReflectIdleMinutes`.
     pub auto_reflect_idle_ms: Option<u64>,
+    /// Set by [`SchedulerConfig::from_bundle`]: the scheduler then reads quiet hours and idle
+    /// reflection from `agent.json` again at every tick, so an edit to its `scheduler` block
+    /// takes effect without a restart, and the two fields above only say what the block set as
+    /// the config was made. `None` (the default) runs on those two fields as set.
+    pub live: Option<LiveSchedulerSettings>,
 }
 
 impl Default for SchedulerConfig {
@@ -187,6 +200,7 @@ impl Default for SchedulerConfig {
             run_on_start: true,
             quiet_hours: None,
             auto_reflect_idle_ms: None,
+            live: None,
         }
     }
 }
@@ -195,35 +209,82 @@ impl SchedulerConfig {
     /// The defaults with the owner's settings from `agent.json`'s `scheduler` block: quiet hours
     /// and idle reflection, each off unless the block sets it. A setting the block gets wrong
     /// stays off, and the bundle carries a `scheduler_settings_invalid` warning saying why.
-    /// `ControlServer` starts its scheduler with these, so `ouro-v2 up` keeps them; they are read
-    /// as the server starts.
+    /// `ControlServer` starts its scheduler with these, so `ouro-v2 up` keeps them. The
+    /// scheduler reads the block again at every tick ([`SchedulerConfig::live`]), so an edit to
+    /// it takes effect without a restart.
     pub fn from_bundle(bundle: &Bundle) -> Self {
         let settings = bundle.agent.scheduler;
         Self {
             quiet_hours: settings.quiet_hours,
             auto_reflect_idle_ms: settings.auto_reflect_idle_ms,
+            live: Some(LiveSchedulerSettings::new(settings)),
             ..Self::default()
         }
     }
 
-    /// The settings `GET /v1/status` and `ouro-v2 status` show as `scheduler`: each is `null`
-    /// while off. Quiet hours also say whether they are on at `now_ms` (`active`) and, while they
-    /// are, when they end (`ends_at_ms`).
+    /// The quiet hours and idle reflection in force: for a config made by
+    /// [`SchedulerConfig::from_bundle`], what its scheduler's latest tick read from `agent.json`;
+    /// otherwise [`SchedulerConfig::quiet_hours`] and [`SchedulerConfig::auto_reflect_idle_ms`].
+    pub fn settings(&self) -> SchedulerSettings {
+        match &self.live {
+            Some(live) => live.get(),
+            None => SchedulerSettings {
+                quiet_hours: self.quiet_hours,
+                auto_reflect_idle_ms: self.auto_reflect_idle_ms,
+            },
+        }
+    }
+
+    /// The settings `GET /v1/status` and `ouro-v2 status` show as `scheduler`, as the running
+    /// scheduler uses them ([`SchedulerConfig::settings`]): each is `null` while off. Quiet hours
+    /// also say whether they are on at `now_ms` (`active`) and, while they are, when they end
+    /// (`ends_at_ms`).
     pub fn status_json(&self, now_ms: u64) -> Value {
-        let quiet_hours = self.quiet_hours.map(|quiet| {
-            let ends_at_ms = quiet.end_after(now_ms);
-            json!({
-                "start_hour": quiet.start_hour(),
-                "end_hour": quiet.end_hour(),
-                "utc_offset_minutes": quiet.utc_offset_minutes(),
-                "active": ends_at_ms.is_some(),
-                "ends_at_ms": ends_at_ms,
-            })
-        });
+        settings_json(self.settings(), now_ms)
+    }
+}
+
+/// [`SchedulerConfig::status_json`] for `settings`.
+fn settings_json(settings: SchedulerSettings, now_ms: u64) -> Value {
+    let quiet_hours = settings.quiet_hours.map(|quiet| {
+        let ends_at_ms = quiet.end_after(now_ms);
         json!({
-            "quiet_hours": quiet_hours,
-            "auto_reflect_idle_ms": self.auto_reflect_idle_ms,
+            "start_hour": quiet.start_hour(),
+            "end_hour": quiet.end_hour(),
+            "utc_offset_minutes": quiet.utc_offset_minutes(),
+            "active": ends_at_ms.is_some(),
+            "ends_at_ms": ends_at_ms,
         })
+    });
+    json!({
+        "quiet_hours": quiet_hours,
+        "auto_reflect_idle_ms": settings.auto_reflect_idle_ms,
+    })
+}
+
+/// The quiet hours and idle reflection a scheduler started from `agent.json` runs on, as its
+/// latest tick read them. A config's clones share them, so the copy `ControlServer` keeps for
+/// `GET /v1/status` shows what the running scheduler uses, not what it started with.
+#[derive(Debug, Clone, Default)]
+pub struct LiveSchedulerSettings(Arc<Mutex<SchedulerSettings>>);
+
+impl LiveSchedulerSettings {
+    /// Starts with `settings`, until a tick reads others.
+    pub fn new(settings: SchedulerSettings) -> Self {
+        Self(Arc::new(Mutex::new(settings)))
+    }
+
+    /// The settings as the scheduler's latest tick read them.
+    pub fn get(&self) -> SchedulerSettings {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `settings`, returning whether they differ from the ones kept before.
+    fn replace(&self, settings: SchedulerSettings) -> bool {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = *kept != settings;
+        *kept = settings;
+        changed
     }
 }
 
@@ -288,6 +349,75 @@ fn hold_task_until(arc: &ArcStore, id: &str, until_ms: u64) -> ouro_arc::Result<
             &serde_json::to_value(&task)?,
         )?;
         Ok(true)
+    })
+}
+
+/// A habit [`retire_removed_habits`] took out of the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetiredHabit {
+    pub(crate) id: String,
+    /// The file it was synced from, `habits/<file>`.
+    pub(crate) source: String,
+    /// `file_removed` when the file is gone (deleted or renamed); `not_a_habit` when it is still
+    /// there but no longer defines a habit, such as a note without frontmatter.
+    pub(crate) reason: &'static str,
+}
+
+/// The file in `habits/` a habit record was synced from. The sync stores it as `file`, with
+/// `source` set to `habits/<file>`, under the file's name without `.md` as the habit's id. A
+/// habit saved any other way, such as with `arc_upsert`, names no such file.
+fn synced_habit_file(rec: &Record) -> Option<&str> {
+    let file = rec.body.get("file").and_then(Value::as_str)?;
+    let source = rec.body.get("source").and_then(Value::as_str)?;
+    let synced = file.strip_suffix(".md") == Some(rec.id.as_str())
+        && source.strip_prefix("habits/") == Some(file);
+    synced.then_some(file)
+}
+
+/// Retires each habit synced from a file in `habits/` that no longer defines it, after
+/// [`ArcStore::sync_habits`] synced `habits` (the bundle's `habits/*.md` files) and skipped the
+/// files in `skipped`. The sync only adds and updates, so without this a habit whose file was
+/// deleted would stay in the store and keep running. A habit saved any other way is left alone,
+/// and the run receipts of a retired one stay. The habits are removed in one transaction, each as
+/// it reads then, so one synced again or rewritten meanwhile is judged as it is now.
+pub(crate) fn retire_removed_habits(
+    store: &ArcStore,
+    habits: &[HabitInput],
+    skipped: &[String],
+) -> ouro_arc::Result<Vec<RetiredHabit>> {
+    let present = |file: &str| habits.iter().any(|h| h.file == file);
+    let removed = |file: &str| !present(file) || skipped.iter().any(|s| s == file);
+    let stale: Vec<String> = store
+        .list(KIND_HABITS)?
+        .into_iter()
+        .filter(|rec| synced_habit_file(rec).is_some_and(removed))
+        .map(|rec| rec.id)
+        .collect();
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    store.transaction(|tx| {
+        let mut retired = Vec::new();
+        for id in &stale {
+            let Some(rec) = tx.get_record(KIND_HABITS, id)? else {
+                continue;
+            };
+            let Some(file) = synced_habit_file(&rec).filter(|file| removed(file)) else {
+                continue;
+            };
+            let habit = RetiredHabit {
+                id: id.clone(),
+                source: format!("habits/{file}"),
+                reason: if present(file) {
+                    "not_a_habit"
+                } else {
+                    "file_removed"
+                },
+            };
+            tx.delete_record(KIND_HABITS, id, rec.generation)?;
+            retired.push(habit);
+        }
+        Ok(retired)
     })
 }
 
@@ -483,12 +613,14 @@ fn build_scheduled_task_prompt(task: &ScheduledTask, now_ms: u64, attempt: u32) 
 }
 
 /// Executes one synced habit immediately on `daemon` using `model`, recording its receipt in
-/// `habit_receipts` and returning [`HabitRunOutcome`].
+/// `habit_receipts` and returning [`HabitRunOutcome`]. Edits to the bundle are picked up first,
+/// so a habit whose file was removed is not found rather than run as it was.
 pub fn run_habit_now_on_daemon(
     daemon: &Daemon,
     model: Arc<dyn ModelExecutor>,
     habit_id: &str,
 ) -> Result<HabitRunOutcome> {
+    daemon.refresh_bundle();
     let arc = daemon.arc_store()?;
     let rec = arc
         .get_record(KIND_HABITS, habit_id)?
@@ -677,17 +809,50 @@ impl BackgroundScheduler {
         None
     }
 
+    /// The quiet hours and idle reflection this tick runs on. A scheduler started from
+    /// `agent.json` takes them from the bundle as it is now, which the tick has just reloaded,
+    /// keeps them for status and logs `scheduler.settings_reloaded` when they changed.
+    fn settings_now(&self, now_ms: u64) -> SchedulerSettings {
+        let Some(live) = &self.config.live else {
+            return self.config.settings();
+        };
+        let settings = self.daemon.bundle().agent.scheduler;
+        if live.replace(settings) {
+            let shown = settings_json(settings, now_ms);
+            self.emit(
+                TelemetryEvent::new("scheduler", "settings_reloaded", Level::Info, now_ms)
+                    .attr("quiet_hours", shown["quiet_hours"].clone())
+                    .attr(
+                        "auto_reflect_idle_ms",
+                        shown["auto_reflect_idle_ms"].clone(),
+                    ),
+            );
+        }
+        settings
+    }
+
+    /// Reloads the bundle, then says whether the habit listed as `rec` is still in the store
+    /// as it was listed: not edited, paused or removed since.
+    fn habit_unchanged_since_listed(&self, arc: &ArcStore, rec: &Record) -> bool {
+        self.daemon.refresh_bundle();
+        arc.get_record(KIND_HABITS, &rec.id)
+            .ok()
+            .flatten()
+            .is_some_and(|now| now.generation == rec.generation)
+    }
+
     /// Holds each due task whose urgency lets it wait until the quiet hours `now_ms` falls in
     /// end, logging `scheduler.deferred_quiet_hours`. A recurring task is held only on the
     /// machine that owns habits, the only one that runs it.
     fn hold_for_quiet_hours(
         &self,
         arc: &ArcStore,
+        quiet: Option<QuietHours>,
         now_ms: u64,
         owns_recurring: bool,
         report: &mut TickReport,
     ) {
-        let Some(quiet) = self.config.quiet_hours else {
+        let Some(quiet) = quiet else {
             return;
         };
         if quiet.end_after(now_ms).is_none() {
@@ -748,8 +913,8 @@ impl BackgroundScheduler {
     /// scheduler starts, a history that changed within [`RECENT_HISTORY_MS`] beyond the idle
     /// threshold is reflected on once more, which stores nothing twice; an older one waits for
     /// its next change.
-    fn reflect_quiet_sessions(&self, report: &mut TickReport) {
-        let Some(idle_ms) = self.config.auto_reflect_idle_ms else {
+    fn reflect_quiet_sessions(&self, auto_reflect_idle_ms: Option<u64>, report: &mut TickReport) {
+        let Some(idle_ms) = auto_reflect_idle_ms else {
             return;
         };
         let now_ms = self.daemon.clock().now_ms();
@@ -893,18 +1058,25 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`: due scheduled tasks
-    /// and habits, then reflection on conversations that went quiet when that is on.
+    /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`. It first picks up
+    /// edits to the bundle, as a turn does when it starts, so nothing is chosen from a stale
+    /// copy: a habit paused, edited or removed in `habits/` is synced into the store, and a
+    /// scheduler started from `agent.json` takes its `scheduler` block as it is now. Then it runs
+    /// the due scheduled tasks and habits, and reflects on conversations that went quiet when
+    /// that is on.
     pub fn tick(&self) -> TickReport {
-        let mut report = self.run_due();
+        self.daemon.refresh_bundle();
+        let settings = self.settings_now(self.daemon.clock().now_ms());
+        let mut report = self.run_due(settings.quiet_hours);
         if !report.skipped_paused {
-            self.reflect_quiet_sessions(&mut report);
+            self.reflect_quiet_sessions(settings.auto_reflect_idle_ms, &mut report);
         }
         report
     }
 
-    /// Runs the due scheduled tasks and habits.
-    fn run_due(&self) -> TickReport {
+    /// Runs the due scheduled tasks and habits, holding the ones that can wait while `quiet`
+    /// hours last.
+    fn run_due(&self, quiet: Option<QuietHours>) -> TickReport {
         let mut report = TickReport::default();
         let now_ms = self.daemon.clock().now_ms();
 
@@ -972,7 +1144,7 @@ impl BackgroundScheduler {
         }
 
         // Quiet hours: a due task that can wait is held until they end.
-        self.hold_for_quiet_hours(&arc, now_ms, owns_habits, &mut report);
+        self.hold_for_quiet_hours(&arc, quiet, now_ms, owns_habits, &mut report);
 
         // Invariant 3: `habitPaidTurnsPerDay` daily budget tracking.
         let daily_cap = self.effective_daily_cap();
@@ -1414,6 +1586,21 @@ impl BackgroundScheduler {
                     TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
                         .attr("habit_id", rec.id.as_str())
                         .attr("session_id", run_session.as_str()),
+                );
+                continue;
+            }
+            // A run earlier in this tick can take minutes, and the habit may have been paused,
+            // edited or removed on disk meanwhile: run it only as it still stands, and leave a
+            // changed one for the next tick to judge afresh.
+            if runs > 0 && !self.habit_unchanged_since_listed(&arc, &rec) {
+                self.emit(
+                    TelemetryEvent::new(
+                        "scheduler",
+                        "habit_changed_since_listed",
+                        Level::Debug,
+                        now_ms,
+                    )
+                    .attr("habit_id", rec.id.as_str()),
                 );
                 continue;
             }
