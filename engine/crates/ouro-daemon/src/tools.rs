@@ -1,12 +1,13 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `arc_upsert`, `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting (`report_friction`), proactive sense messaging (`send_message`),
-//! progressive-disclosure skills (`list_skills`, `load_skill`), sandboxed workspace shell +
-//! persistent `ouro-arc` background jobs (`ouro_tools::ShellTools`), confined filesystem tools
-//! (`ouro_tools::FsTools`), SSRF-hardened web reading (`ouro_tools::WebTools`), configured
-//! `agent.json` MCP client tools (`McpClientTools`), verified Agent Plugins 1.0 + embedded
-//! `skill-management`, and real in-process sub-agent spawning (`DaemonSubagentSpawner`), whose
-//! children every turn of the bundle shares through one registry (`child_registry`).
+//! friction reporting (`report_friction`), proactive sense messaging (`send_message`, and
+//! `send_choice_card` to ask a person to pick one of a few options), progressive-disclosure
+//! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
+//! background jobs (`ouro_tools::ShellTools`), confined filesystem tools (`ouro_tools::FsTools`),
+//! SSRF-hardened web reading (`ouro_tools::WebTools`), configured `agent.json` MCP client tools
+//! (`McpClientTools`), verified Agent Plugins 1.0 + embedded `skill-management`, and real
+//! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
+//! bundle shares through one registry (`child_registry`).
 
 #[path = "child_registry.rs"]
 mod child_registry;
@@ -17,7 +18,7 @@ use crate::SessionLocks;
 use crate::credentials::CredentialManager;
 use crate::mcp_client::McpClientTools;
 use crate::memory_tools::MemoryTools;
-use crate::outbound_record::OutboundRecorder;
+use crate::outbound_record::{OutboundRecorder, Sent};
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::scheduler::resolve_habit_trust;
 use child_registry::{ChildRegistry, ended};
@@ -40,7 +41,8 @@ use ouro_core::{
 };
 use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::compose::{CHOICE_LIMITS, ChoiceOption};
+use ouro_sense_host::host::{ChoiceCard, Host, MAX_CHOICE_CARDS, choice_summary};
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -274,16 +276,7 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let sense = input["sense"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`sense` (non-empty string) is required".to_string())?;
-        let conversation_id = input["conversation_id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
+        let (sense, conversation_id) = destination(input)?;
         let text = match &input["text"] {
             Value::Null => "",
             Value::String(text) => text.as_str(),
@@ -302,12 +295,7 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let host = self
-            .sense_host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))?;
+        let host = self.connected_host(sense)?;
         let attachments = host
             .prepare_attachments(&files, &self.attachment_reads.scope())
             .map_err(|e| attachment_refusal(&e))?;
@@ -344,11 +332,8 @@ impl DaemonTools {
         Ok(receipt.to_string())
     }
 
-    /// The idempotency key of one `send_message` call. With a call id it is the same on every
-    /// retry of that call, so a retry never sends twice; the digest of what is sent (each file
-    /// by content and name) keeps two different messages apart when a provider reuses fallback
-    /// call ids (`call_0`) from turn to turn. Without a call id there is nothing to retry
-    /// against, so the key is unique.
+    /// The idempotency key of one `send_message` call, from what it sends: each file by content
+    /// and name, and the text (see [`Self::call_key`]).
     fn send_message_key(
         &self,
         session_id: &str,
@@ -358,21 +343,91 @@ impl DaemonTools {
         text: &str,
         attachments: &[OutboundMedia],
     ) -> String {
-        let call_id = call_id.trim();
-        if call_id.is_empty() {
-            return format!(
-                "tool:send_message:{session_id}:{}-{}",
-                self.clock.now_ms(),
-                random_hex(&OsRng, 8)
-            );
-        }
         let mut sent = format!("{sense}\0{conversation_id}\0{text}");
         for m in attachments {
             sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
         }
-        let digest = Sha256::digest(sent.as_bytes());
+        self.call_key("send_message", session_id, call_id, &sent)
+    }
+
+    /// The idempotency key of one call of `tool` that sends `content`. With a call id it is the
+    /// same on every retry of that call, so a retry never sends twice; the digest of `content`
+    /// keeps two different messages apart when a provider reuses fallback call ids (`call_0`)
+    /// from turn to turn. Without a call id there is nothing to retry against, so the key is
+    /// unique.
+    fn call_key(&self, tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
+        let call_id = call_id.trim();
+        if call_id.is_empty() {
+            return format!(
+                "tool:{tool}:{session_id}:{}-{}",
+                self.clock.now_ms(),
+                random_hex(&OsRng, 8)
+            );
+        }
+        let digest = Sha256::digest(content.as_bytes());
         let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("tool:send_message:{session_id}:{call_id}:{short}")
+        format!("tool:{tool}:{session_id}:{call_id}:{short}")
+    }
+
+    /// The sense host, for a send through `sense`.
+    fn connected_host(&self, sense: &str) -> Result<Host, String> {
+        self.sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))
+    }
+
+    fn send_choice_card(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`send_choice_card` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let (sense, conversation_id) = destination(input)?;
+        let card = choice_card_input(input)?;
+        let host = self.connected_host(sense)?;
+        let mut asked = format!(
+            "{sense}\0{conversation_id}\0{}\0{}\0{}",
+            card.code.as_deref().unwrap_or_default(),
+            card.title,
+            card.prompt
+        );
+        for o in &card.options {
+            asked.push_str(&format!("\0{}\0{}\0{}", o.id, o.label, o.effect));
+        }
+        let key = self.call_key("send_choice_card", &ctx.session_id, call_id, &asked);
+        let recorder = OutboundRecorder::new(
+            &self.bundle_root,
+            Arc::clone(&self.session_locks),
+            Arc::clone(&self.clock),
+            "send_choice_card",
+        );
+        let mut delivered_card = None;
+        let sent = recorder.send_through(&host, &key, Some(&ctx.session_id), |host| {
+            let sent = host.send_choice_card(sense, conversation_id, &card, &key)?;
+            let delivered = Sent {
+                message_id: sent.message_id.clone(),
+                said: choice_summary(&sent.choice),
+            };
+            delivered_card = Some(sent);
+            Ok(delivered)
+        })?;
+        let mut receipt = sent.receipt(sense, conversation_id);
+        if let Some(card) = delivered_card {
+            receipt["code"] = json!(card.choice.code);
+            receipt["shown_as"] = json!(if card.buttons { "buttons" } else { "text" });
+            if !card.closed.is_empty() {
+                receipt["closed"] = json!(card.closed);
+            }
+        }
+        Ok(receipt.to_string())
     }
 
     fn arc_upsert(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -971,6 +1026,41 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "send_choice_card",
+                format!(
+                    "Ask a person to pick one of 1 to {options} options with a choice card, delivered to a specific conversation through a connected sense plugin: buttons where the sense draws cards (Teams, Telegram), otherwise numbered text that ends with the exact replies that answer it (iMessage). Accepts non-empty sense and conversation_id strings, a title (the question), an optional one-line prompt, the options (each an `id` you know it by, a `label` its button says and a `detail` saying in one line what picking it does) and an optional `code`, the short word a person types to answer; left out, the card gets the conversation's next free `Q<n>`, and a code a card there had before is refused, since that card's buttons would answer this one. Fields a person could misread are refused with the fix, and nothing is sent. Returns the delivery receipt with the card's `code`, `shown_as` (`buttons` or `text`), `closed` (older open cards there that this one closed: a conversation keeps at most {kept}) and `session_record`, which says how a summary of the card was saved into that conversation's own history, as for send_message. When the person presses a button or replies with an option's number, label or id, or the code and number (\"Q1 2\"), their message reaches your turn in that conversation after a line saying what they picked. A card answers once, for 24 hours, and a reply that fits more than one open card picks nothing and says so. Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use this when a decision comes down to a few clear options; ask an open question with send_message or your normal reply.",
+                    options = CHOICE_LIMITS.options,
+                    kept = MAX_CHOICE_CARDS,
+                ),
+                json!({
+                    "type": "object",
+                    "required": ["sense", "conversation_id", "title", "options"],
+                    "properties": {
+                        "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `telegram` or `imessage`)."},
+                        "conversation_id": {"type": "string", "description": "Destination conversation or chat identifier."},
+                        "title": {"type": "string", "description": format!("The question, one line of at most {} characters, such as \"Which name ships?\".", CHOICE_LIMITS.title)},
+                        "prompt": {"type": "string", "description": format!("Optional line of context under the title, at most {} characters and not starting with a number.", CHOICE_LIMITS.prompt)},
+                        "code": {"type": "string", "description": format!("Optional word a person types to answer: a capital letter, then capitals or digits, at most {} (\"L7\"), new to this conversation. Left out, the card gets the next free `Q<n>`.", CHOICE_LIMITS.code)},
+                        "options": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": CHOICE_LIMITS.options,
+                            "description": "The choices, numbered from 1 in this order.",
+                            "items": {
+                                "type": "object",
+                                "required": ["id", "label", "detail"],
+                                "properties": {
+                                    "id": {"type": "string", "description": format!("The id you know the option by, such as \"orca\", at most {} characters; it comes back with the pick. Not a number other than the option's own.", CHOICE_LIMITS.id)},
+                                    "label": {"type": "string", "description": format!("What its button says, in a word or two (at most {} characters), not only digits and with no dash but a hyphen inside a word.", CHOICE_LIMITS.label)},
+                                    "detail": {"type": "string", "description": format!("What picking it does, in one line of at most {} characters, such as \"Ship as Orca.\".", CHOICE_LIMITS.effect)}
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
         ]
     }
 
@@ -1008,6 +1098,7 @@ impl ToolExecutor for DaemonTools {
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx),
+            "send_choice_card" => self.send_choice_card(&call.input, &call.id, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id
@@ -1090,6 +1181,67 @@ impl BundleExtensions {
     pub fn skill_list(&self) -> Vec<&Skill> {
         self.skills.list().collect()
     }
+}
+
+/// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed.
+fn destination(input: &Value) -> Result<(&str, &str), String> {
+    let sense = input["sense"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`sense` (non-empty string) is required".to_string())?;
+    let conversation_id = input["conversation_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
+    Ok((sense, conversation_id))
+}
+
+/// The card a `send_choice_card` call asks for. Only the fields' shape is read here; the card's
+/// own checks judge what they say.
+fn choice_card_input(input: &Value) -> Result<ChoiceCard, String> {
+    let text = |key: &str, what: &str| -> Result<Option<String>, String> {
+        match &input[key] {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(format!("`{key}` must be a string: {what}")),
+        }
+    };
+    const TITLE: &str = "the question, such as \"Which name ships?\"";
+    let title = text("title", TITLE)?.ok_or_else(|| format!("`title` is required: {TITLE}"))?;
+    let prompt = text("prompt", "one line of context under the title")?.unwrap_or_default();
+    let code = text("code", "the word a person types to answer, such as \"L7\"")?
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    let Value::Array(items) = &input["options"] else {
+        return Err(format!(
+            "`options` must be a list of 1 to {} choices, like [{{\"id\": \"orca\", \"label\": \
+             \"Orca\", \"detail\": \"Ship as Orca.\"}}]",
+            CHOICE_LIMITS.options
+        ));
+    };
+    let options = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let field = |key: &str, what: &str| match &item[key] {
+                Value::String(s) => Ok(s.clone()),
+                _ => Err(format!("option {} needs `{key}` (string): {what}", i + 1)),
+            };
+            Ok(ChoiceOption::new(
+                field("id", "the id you know it by, such as \"orca\"")?,
+                field("label", "what its button says, in a word or two")?,
+                field("detail", "what picking it does, in one line")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ChoiceCard {
+        code,
+        title,
+        prompt,
+        options,
+    })
 }
 
 /// The files a `send_message` call attaches: `[{path, name?, mime?}]`, or bare path strings.

@@ -1,12 +1,14 @@
 //! Records a proactive send in the conversation it went to.
 //!
-//! `send_message` and the Control API's `POST /v1/senses/{id}/send` deliver through the sense host
-//! outside any turn in the conversation they reach. Unless the send is written into that
-//! conversation's history, the next turn there has no idea the agent said anything, and a reply to
-//! the agent's own message arrives with no context. So a delivered send is appended to the
-//! `{transport}:{conversation_id}` session, the one the sense host runs that conversation's inbound
-//! turns in, as the agent's message `[you sent this via <how>] <text>`. A send with files names
-//! each one first, `[sent attachment: <name>]`; the record never holds a file's bytes.
+//! `send_message`, `send_choice_card` and the Control API's `POST /v1/senses/{id}/send` deliver
+//! through the sense host outside any turn in the conversation they reach. Unless the send is
+//! written into that conversation's history, the next turn there has no idea the agent said
+//! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
+//! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
+//! conversation's inbound turns in, as the agent's message `[you sent this via <how>] <text>`. A
+//! send with files names each one first, `[sent attachment: <name>]`; the record never holds a
+//! file's bytes. A choice card is recorded as its summary
+//! ([`ouro_sense_host::host::choice_summary`]).
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
 //! [`drain_pending`] under that session's lock, oldest first, so history keeps the order things
@@ -87,6 +89,14 @@ impl ProactiveSend {
         }
         out
     }
+}
+
+/// A message the sense host delivered: the id the sense gave it, and what it said, as its
+/// conversation's history records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub message_id: String,
+    pub said: String,
 }
 
 /// One delivered send waiting to be appended to its conversation's history.
@@ -180,16 +190,34 @@ impl OutboundRecorder {
         idempotency_key: &str,
         current_session: Option<&str>,
     ) -> Result<ProactiveSend, String> {
-        // A key already in the journal is a retry: the sense host answers with the first
-        // delivery's receipt instead of sending again, and that delivery was recorded.
+        self.send_through(host, idempotency_key, current_session, |host| {
+            let message_id = host.send_proactive_with_attachments(
+                sense,
+                conversation_id,
+                text,
+                attachments,
+                idempotency_key,
+            )?;
+            Ok(Sent {
+                message_id,
+                said: sent_text(text, attachments),
+            })
+        })
+    }
+
+    /// Runs `deliver`, which sends one message through `host` under `idempotency_key`, then
+    /// records what it said in the conversation it went to, as [`Self::send`] does. Only the
+    /// delivery can fail. A key already in the host's journal is a retry: `deliver` sends nothing
+    /// and answers with the first delivery, which was recorded then.
+    pub fn send_through(
+        &self,
+        host: &Host,
+        idempotency_key: &str,
+        current_session: Option<&str>,
+        deliver: impl FnOnce(&Host) -> Result<Sent, String>,
+    ) -> Result<ProactiveSend, String> {
         let replayed = matches!(host.store().get_side_effect(idempotency_key), Ok(Some(_)));
-        let message_id = host.send_proactive_with_attachments(
-            sense,
-            conversation_id,
-            text,
-            attachments,
-            idempotency_key,
-        )?;
+        let delivered = deliver(host)?;
         let session = delivered_session(host, idempotency_key);
         let record = match session.as_deref() {
             None => SessionRecord::Failed(format!(
@@ -197,10 +225,10 @@ impl OutboundRecorder {
             )),
             Some(target) if current_session == Some(target) => SessionRecord::SkippedCurrentSession,
             Some(_) if replayed => SessionRecord::AlreadyRecorded,
-            Some(target) => self.record(target, idempotency_key, &sent_text(text, attachments)),
+            Some(target) => self.record(target, idempotency_key, &delivered.said),
         };
         Ok(ProactiveSend {
-            message_id,
+            message_id: delivered.message_id,
             session,
             replayed,
             record,
