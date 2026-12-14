@@ -9,16 +9,23 @@
 //! conversation gets no answer for its id.
 //!
 //! A child is running here exactly while the registry holds it without a result, and each
-//! record names the process that ran it (`boot`). So a record still saying `running` reads as
-//! `interrupted` once no process holds its child: [`ChildRegistry::reconcile`] marks the ones a
-//! stopped daemon left when the next daemon starts, and a lookup marks one this process lost.
-//! No child looks like it is running forever.
+//! record names the process that runs it: `boot`, `owner_pid` and `owner_start`, the start
+//! token that tells that process from a later one given the same pid. So a record still saying
+//! `running` reads as `interrupted` once no process holds its child, and only then:
+//! [`ChildRegistry::reconcile`] marks the ones a stopped daemon left when another daemon or the
+//! CLI opens the bundle, and a lookup marks one whose process is gone. A child another live
+//! process runs, such as a sibling daemon on the same bundle, stays `running` until its own
+//! record says otherwise. When this platform cannot tell whether a process lives, a child that
+//! names its process is left running rather than guessed dead. A record from before owners were
+//! named is judged by `boot` alone: interrupted on reconcile, running on lookup. No child looks
+//! like it is running forever, and no live one looks interrupted.
 
 use super::SUBAGENT_ARC_KIND;
 use ouro_arc::{ArcStore, Record};
 use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
 };
+use ouro_sandbox::{ProcInfo, inspect_process};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +35,10 @@ use std::time::{Duration, Instant};
 /// How long a wait sleeps before it reads again the record of a child another process runs.
 const ELSEWHERE_POLL: Duration = Duration::from_millis(100);
 
+/// How often a wait on a child another process runs checks that process still lives: on macOS
+/// each check runs `ps`.
+const OWNER_POLL: Duration = Duration::from_secs(1);
+
 /// What a child reports when the process running it stopped before it reported.
 const INTERRUPTED: &str = "interrupted: the sub-agent stopped before reporting a result, because \
      the process running it stopped. Spawn it again if its work is still needed.";
@@ -36,6 +47,53 @@ const INTERRUPTED: &str = "interrupted: the sub-agent stopped before reporting a
 fn boot_id() -> &'static str {
     static BOOT: OnceLock<String> = OnceLock::new();
     BOOT.get_or_init(|| random_hex(&OsRng, 8))
+}
+
+/// This process as the process table shows it, or `None` when this platform cannot inspect
+/// processes, so no other process can be judged dead either.
+fn own_process() -> Option<&'static ProcInfo> {
+    static OWN: OnceLock<Option<ProcInfo>> = OnceLock::new();
+    OWN.get_or_init(|| inspect_process(std::process::id()))
+        .as_ref()
+}
+
+/// A process's start token as records keep it: 53 bits, so any JSON reader reads it exactly;
+/// 0 when it is unknown (Windows does not report one).
+fn start_token(info: &ProcInfo) -> u64 {
+    info.start_token & ((1 << 53) - 1)
+}
+
+/// Whether the process that ran a `running` child is gone for certain, so no result will ever
+/// come for it: this process when it no longer holds it ([`ChildRegistry::interrupt_unheld`]
+/// still checks), a pid no live process has, or a pid a later process now has. `legacy` is the
+/// answer for a record that names no owner process.
+fn owner_gone(body: &Value, legacy: bool) -> bool {
+    if body["boot"].as_str() == Some(boot_id()) {
+        return true;
+    }
+    let Some(pid) = body["owner_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return legacy;
+    };
+    if own_process().is_none() {
+        return false;
+    }
+    if pid == std::process::id() {
+        // This process has the pid now, so the one that ran the child has stopped.
+        return true;
+    }
+    match inspect_process(pid) {
+        // No such process, if the process table can still be read: `ps` may have failed.
+        None => inspect_process(std::process::id()).is_some(),
+        Some(info) if info.zombie => true,
+        Some(info) => {
+            let saved = body["owner_start"].as_u64().unwrap_or(0);
+            let live = start_token(&info);
+            saved != 0 && live != 0 && saved != live
+        }
+    }
 }
 
 /// A result for a child that ended without running to a reply of its own.
@@ -107,6 +165,11 @@ impl ChildRegistry {
             fields.insert("parent_session".into(), json!(session));
             fields.insert("state".into(), json!("running"));
             fields.insert("boot".into(), json!(boot_id()));
+            fields.insert("owner_pid".into(), json!(std::process::id()));
+            fields.insert(
+                "owner_start".into(),
+                json!(own_process().map_or(0, start_token)),
+            );
         }
         {
             let mut children = self.lock();
@@ -151,7 +214,7 @@ impl ChildRegistry {
     pub(crate) fn state(&self, id: &str, session: &str) -> SubagentState {
         // Its own statement, so the lock is released before the store is read.
         let here = held(&self.lock(), id, session);
-        here.unwrap_or_else(|| self.saved_state(id, session))
+        here.unwrap_or_else(|| self.saved_state(id, session, true))
     }
 
     /// Blocks until child `id` reports or `timeout` passes (`None` waits as long as it takes),
@@ -182,9 +245,14 @@ impl ChildRegistry {
             };
         }
         drop(children);
-        // Not held here: only its record can say when it is done.
+        // Not held here: only its record, or its process stopping, can say when it is done.
+        let mut judged: Option<Instant> = None;
         loop {
-            match (self.saved_state(id, session), remaining()) {
+            let judge = judged.is_none_or(|at| at.elapsed() >= OWNER_POLL);
+            if judge {
+                judged = Some(Instant::now());
+            }
+            match (self.saved_state(id, session, judge), remaining()) {
                 (SubagentState::Running, Some(left)) if left.is_zero() => {
                     return SubagentState::Running;
                 }
@@ -211,11 +279,15 @@ impl ChildRegistry {
                 return true;
             }
         }
-        matches!(self.saved_state(id, session), SubagentState::Finished(_))
+        matches!(
+            self.saved_state(id, session, true),
+            SubagentState::Finished(_)
+        )
     }
 
-    /// Marks `interrupted` every saved child still `running` that this process does not run:
-    /// the process that ran it stopped before it reported. Returns the ids it marked.
+    /// Marks `interrupted` every saved child still `running` whose process is gone: it stopped
+    /// before the child reported. A child this process or another live one runs is left as it
+    /// is, and so is one whose process this platform cannot judge. Returns the ids it marked.
     pub(crate) fn reconcile(&self) -> Vec<String> {
         let Ok(records) = self.store.list(SUBAGENT_ARC_KIND) else {
             return Vec::new();
@@ -223,13 +295,16 @@ impl ChildRegistry {
         records
             .iter()
             .filter(|record| record.body["state"].as_str() == Some("running"))
+            .filter(|record| owner_gone(&record.body, true))
             .filter(|record| self.interrupt_unheld(record))
             .map(|record| record.id.clone())
             .collect()
     }
 
-    /// Where a child this process does not hold stands, by its saved record.
-    fn saved_state(&self, id: &str, session: &str) -> SubagentState {
+    /// Where a child this process does not hold stands, by its saved record. `judge_owner`
+    /// also checks that the process running it still lives; without it only a child this
+    /// process started and lost reads as interrupted.
+    fn saved_state(&self, id: &str, session: &str, judge_owner: bool) -> SubagentState {
         let Ok(Some(record)) = self.store.get_record(SUBAGENT_ARC_KIND, id) else {
             return SubagentState::Unknown;
         };
@@ -243,8 +318,13 @@ impl ChildRegistry {
             // An `interrupted` record saved before results were saved with it.
             return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
         }
-        if record.body["boot"].as_str() == Some(boot_id()) && self.interrupt_unheld(&record) {
-            // Started here and no longer held: it ended without its result reaching the store.
+        let gone = if judge_owner {
+            owner_gone(&record.body, false)
+        } else {
+            record.body["boot"].as_str() == Some(boot_id())
+        };
+        if gone && self.interrupt_unheld(&record) {
+            // No process holds it any more: it ended without its result reaching the store.
             return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
         }
         // Another process runs it, or it changed since it was read: look again later.
@@ -465,5 +545,190 @@ mod tests {
         assert_eq!(saved.body["state"], "finished");
         assert_eq!(saved.body["finished_at_ms"], 5);
         assert_eq!(saved.body["parent_session"], "s");
+    }
+
+    /// Re-entered by the owner-process tests: a process that lives until its stdin closes.
+    #[test]
+    #[ignore = "child-process helper; run by the owner-process tests"]
+    fn hold_until_stdin_closes() {
+        let mut buf = [0u8; 64];
+        while std::io::Read::read(&mut std::io::stdin(), &mut buf).unwrap_or(0) > 0 {}
+    }
+
+    /// Another live process, for a record to name as its owner.
+    struct Other(std::process::Child);
+
+    impl Other {
+        fn start() -> Self {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tools::child_registry::tests::hold_until_stdin_closes",
+                    "--test-threads=1",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        /// Ends it and waits until it is gone.
+        fn stop(&mut self) {
+            drop(self.0.stdin.take());
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn running(id: &str, boot: &str, owner: Option<(u32, u64)>) -> Value {
+        let mut body = json!({"id": id, "parent_session": "s", "state": "running", "boot": boot});
+        if let Some((pid, start)) = owner {
+            body["owner_pid"] = json!(pid);
+            body["owner_start"] = json!(start);
+        }
+        body
+    }
+
+    fn saved_state_of(store: &ArcStore, id: &str) -> Value {
+        store
+            .get_record(SUBAGENT_ARC_KIND, id)
+            .unwrap()
+            .unwrap()
+            .body["state"]
+            .clone()
+    }
+
+    #[test]
+    fn a_started_child_names_this_process_as_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let registry = ChildRegistry::for_store(&store);
+        registry.start("sub-own", "s", CancelToken::new(), json!({"id": "sub-own"}));
+        let saved = store
+            .get_record(SUBAGENT_ARC_KIND, "sub-own")
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(saved["owner_pid"], std::process::id());
+        let own = own_process().expect("this process can inspect itself");
+        assert_eq!(saved["owner_start"], start_token(own));
+        assert!(saved["owner_start"].as_u64().unwrap() < 1 << 53);
+    }
+
+    #[test]
+    fn a_child_a_live_process_runs_stays_running_until_that_process_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let registry = ChildRegistry::for_store(&store);
+        let mut other = Other::start();
+        let info = inspect_process(other.pid()).expect("the other process is alive");
+        put(
+            &store,
+            "sub-sibling",
+            running(
+                "sub-sibling",
+                "a-sibling-daemon",
+                Some((other.pid(), start_token(&info))),
+            ),
+        );
+
+        assert!(
+            registry.reconcile().is_empty(),
+            "a live owner keeps its child"
+        );
+        assert_eq!(registry.state("sub-sibling", "s"), SubagentState::Running);
+        assert_eq!(
+            registry.wait("sub-sibling", "s", Some(Duration::from_millis(30))),
+            SubagentState::Running
+        );
+        assert_eq!(saved_state_of(&store, "sub-sibling"), "running");
+
+        other.stop();
+        let SubagentState::Finished(result) = registry.state("sub-sibling", "s") else {
+            panic!("a child whose process stopped is not running");
+        };
+        assert_eq!(result.status, SubagentStatus::Interrupted);
+        assert_eq!(saved_state_of(&store, "sub-sibling"), "interrupted");
+    }
+
+    #[test]
+    fn a_child_whose_owner_pid_a_later_process_has_reads_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let registry = ChildRegistry::for_store(&store);
+        let other = Other::start();
+        let live = start_token(&inspect_process(other.pid()).unwrap());
+        // The pid is alive, but it started at another time: a later process has it.
+        let earlier = if live == 1 { 2 } else { 1 };
+        put(
+            &store,
+            "sub-reused",
+            running(
+                "sub-reused",
+                "an-earlier-process",
+                Some((other.pid(), earlier)),
+            ),
+        );
+        // This very process has the pid a record names, and it never ran that child.
+        put(
+            &store,
+            "sub-mine-before",
+            running(
+                "sub-mine-before",
+                "an-earlier-process",
+                Some((std::process::id(), 7)),
+            ),
+        );
+        // From before records named their process: judged by `boot` alone.
+        put(
+            &store,
+            "sub-legacy",
+            running("sub-legacy", "an-earlier-process", None),
+        );
+
+        let mut marked = registry.reconcile();
+        marked.sort();
+        if live == 0 {
+            // No start token on this platform: a live pid is taken to be the same process.
+            assert_eq!(marked, vec!["sub-legacy", "sub-mine-before"]);
+            assert_eq!(saved_state_of(&store, "sub-reused"), "running");
+        } else {
+            assert_eq!(marked, vec!["sub-legacy", "sub-mine-before", "sub-reused"]);
+        }
+        assert_eq!(saved_state_of(&store, "sub-mine-before"), "interrupted");
+    }
+
+    #[test]
+    fn owner_gone_is_false_for_a_live_owner_and_true_for_one_that_stopped() {
+        let mut other = Other::start();
+        let info = inspect_process(other.pid()).unwrap();
+        let body = running(
+            "sub-x",
+            "elsewhere",
+            Some((other.pid(), start_token(&info))),
+        );
+        assert!(!owner_gone(&body, true));
+        assert!(!owner_gone(&body, false));
+        other.stop();
+        assert!(owner_gone(&body, false));
+        // A record naming no process: the caller's answer.
+        let legacy = running("sub-y", "elsewhere", None);
+        assert!(owner_gone(&legacy, true));
+        assert!(!owner_gone(&legacy, false));
+        // This process's own children: gone once not held, which the caller checks.
+        assert!(owner_gone(&running("sub-z", boot_id(), None), false));
     }
 }
