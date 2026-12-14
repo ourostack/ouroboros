@@ -1678,3 +1678,351 @@ fn resume_turn_does_not_rerun_tool_after_crash_during_executing_stage() {
     assert!(content.contains("interrupted"), "{content}");
     assert!(rig.approvals.get(&cp.id).unwrap().is_none());
 }
+
+#[test]
+fn resume_turn_cas_rejects_losing_concurrent_claimant_without_double_execution() {
+    use std::sync::Barrier;
+
+    struct BarrierMemoryStore {
+        inner: Arc<MemoryApprovalStore>,
+        barrier: Arc<Barrier>,
+    }
+
+    impl ApprovalStore for BarrierMemoryStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+
+        fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+
+        fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
+            let res = self.inner.get_with_generation(id)?;
+            if res
+                .as_ref()
+                .is_some_and(|s| s.checkpoint.stage.is_pending())
+            {
+                self.barrier.wait();
+            }
+            Ok(res)
+        }
+
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+
+        fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+
+        fn remove(&self, id: &str) -> Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+    }
+
+    let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 50}))]);
+    let store = Arc::new(MemoryApprovalStore::default());
+    let mut history = Vec::new();
+    let deps = TurnDeps {
+        approvals: store.as_ref(),
+        ..rig.deps()
+    };
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&deps, &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let barrier = Arc::new(Barrier::new(2));
+    let shared_tools = Arc::new(Tools::new());
+
+    struct SharedTools(Arc<Tools>);
+    impl ToolExecutor for SharedTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            self.0.descriptors()
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            self.0.execute(call, ctx)
+        }
+    }
+
+    let spawn_one = || {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let tools = SharedTools(Arc::clone(&shared_tools));
+        let mut h = history.clone();
+        let ans = answer.clone();
+        std::thread::spawn(move || {
+            let model = Scripted::new(vec![say("paid")]);
+            let wrapped = BarrierMemoryStore {
+                inner: store,
+                barrier,
+            };
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let sink = MemorySink::default();
+            let redactor = SecretRedactor::new();
+            let clock = ManualClock::new(1000);
+            let rng = SeqRng::default();
+            let cancel = CancelToken::new();
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tools,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: &wrapped,
+                telemetry: &sink,
+                redactor: &redactor,
+                clock: &clock,
+                rng: &rng,
+                cancel: &cancel,
+            };
+            resume_turn_durable(&deps, &cfg(), &mut h, &ans, TurnObserver::default(), None)
+        })
+    };
+
+    let r1 = spawn_one().join().unwrap();
+    let r2 = spawn_one().join().unwrap();
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for r in [r1, r2] {
+        match r.result {
+            Ok(TurnOutcome::Completed { ref text, .. }) if text == "paid" => winners += 1,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_))) => conflicts += 1,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    assert_eq!((winners, conflicts), (1, 1));
+    assert_eq!(shared_tools.log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn resume_turn_restores_missing_successor_assistant_message_and_handles_dual_checkpoint() {
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 10})),
+        call("t2", "send_money", json!({"amount": 20})),
+        say("both paid"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected first approval");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // Resume A -> yields successor checkpoint B carrying M2 and predecessor link.
+    let mut committed_steps: Vec<Vec<Message>> = Vec::new();
+    let mut commit = |msgs: &[Message]| -> Result<(), String> {
+        committed_steps.push(msgs.to_vec());
+        Ok(())
+    };
+    let report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        Some(&mut commit),
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = report.result else {
+        panic!("expected successor approval");
+    };
+    assert!(report.checkpoint_retired);
+    assert_eq!(cp_b.predecessor_id.as_deref(), Some(cp_a.id.as_str()));
+    assert!(cp_b.assistant_message.is_some());
+    assert!(rig.approvals.get(&cp_a.id).unwrap().is_none());
+    // Committed history already flushed M2 before predecessor A was retired.
+    assert_eq!(committed_steps.last().unwrap().len(), 4);
+
+    // Part A: simulate crash where persisted history lost M2 (ends at user(results_A), len 3).
+    let mut pre_m2_history = history[..3].to_vec();
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let out_b = resume_turn(&rig.deps(), &cfg(), &mut pre_m2_history, &ans_b).unwrap();
+    assert!(matches!(out_b, TurnOutcome::Completed { ref text, .. } if text == "both paid"));
+    assert_eq!(rig.tools.log.lock().unwrap().len(), 2);
+    let m2_count = pre_m2_history
+        .iter()
+        .filter(|m| {
+            m.role == Role::Assistant
+                && m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "t2"))
+        })
+        .count();
+    assert_eq!(
+        m2_count, 1,
+        "restored assistant message must appear strictly once"
+    );
+
+    // Part B: simulate dual-checkpoint crash (both predecessor A Executed and successor B Pending
+    // present in store, and history missing M2).
+    let mut pred_executed = (*cp_a).clone();
+    pred_executed.stage = ApprovalStage::Executed {
+        approved: true,
+        results: history[2].content.clone(),
+        interrupted: false,
+    };
+    rig.approvals.put(&pred_executed).unwrap();
+    rig.approvals.put(&cp_b).unwrap();
+    let mut dual_history = history[..3].to_vec();
+    let dual_report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut dual_history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(recovered_b)) = dual_report.result else {
+        panic!("expected dual-checkpoint recovery to hand back successor B");
+    };
+    assert_eq!(recovered_b.id, cp_b.id);
+    assert!(dual_report.checkpoint_retired);
+    assert!(rig.approvals.get(&cp_a.id).unwrap().is_none());
+    assert!(rig.approvals.get(&cp_b.id).unwrap().is_some());
+    assert_eq!(
+        rig.tools.log.lock().unwrap().len(),
+        2,
+        "predecessor tool must not re-run during dual-checkpoint recovery"
+    );
+    assert_eq!(
+        dual_history.len(),
+        4,
+        "successor assistant message restored to history"
+    );
+}
+
+#[test]
+fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoint_on_history_fail()
+{
+    struct OutageModel;
+    impl ModelExecutor for OutageModel {
+        fn complete(
+            &self,
+            _req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("provider down".into()))
+        }
+    }
+
+    let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 25}))]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(mut cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    cp.stage = ApprovalStage::Executing { approved: true };
+    rig.approvals.put(&cp).unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // 1. Simulated history-persistence failure: checkpoint MUST be retained with interrupted
+    // recovery evidence so retry does not lose it.
+    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut failed_history = history.clone();
+    let outage = OutageModel;
+    let deps = TurnDeps {
+        model: &outage,
+        ..rig.deps()
+    };
+    let report = resume_turn_durable(
+        &deps,
+        &cfg(),
+        &mut failed_history,
+        &answer,
+        TurnObserver::default(),
+        Some(&mut fail_commit),
+    );
+    assert!(matches!(report.result, Err(TurnError::HistoryPersist(_))));
+    assert_eq!(
+        report.disposition,
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+    assert!(!report.checkpoint_retired);
+    let retained = rig
+        .approvals
+        .get(&cp.id)
+        .unwrap()
+        .expect("checkpoint must stay in store when history commit fails");
+    assert!(matches!(
+        retained.stage,
+        ApprovalStage::Executed {
+            approved: true,
+            interrupted: true,
+            ..
+        }
+    ));
+
+    // 2. Once history commit succeeds and the post-recovery model call hits an outage,
+    // resume reports InterruptedUnknown so outage replay never misrepresents it as executed.
+    let mut persisted: Vec<Message> = Vec::new();
+    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+        persisted = msgs.to_vec();
+        Ok(())
+    };
+    let mut retry_history = history;
+    let report = resume_turn_durable(
+        &deps,
+        &cfg(),
+        &mut retry_history,
+        &answer,
+        TurnObserver::default(),
+        Some(&mut ok_commit),
+    );
+    assert!(matches!(
+        report.result,
+        Err(TurnError::Model(ModelError::Unavailable(_)))
+    ));
+    assert_eq!(
+        report.disposition,
+        Some(ApprovalDisposition::InterruptedUnknown)
+    );
+    assert!(report.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+    assert!(rig.tools.log.lock().unwrap().is_empty());
+    assert!(matches!(
+        &persisted[2].content[0],
+        ContentBlock::ToolResult {
+            content,
+            is_error: true,
+            ..
+        } if content.contains("interrupted")
+    ));
+}

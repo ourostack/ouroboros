@@ -36,7 +36,7 @@ use ouro_arc::{
     RecoveryDecision, ReplayTurn, SideEffectAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
-use ouro_core::policy::ApprovalStore;
+use ouro_core::policy::{ApprovalStage, ApprovalStore};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
@@ -45,6 +45,7 @@ use ouro_sense_sdk::{
     HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams, RpcError,
     TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -57,7 +58,7 @@ use std::time::Duration;
 #[path = "decisions.rs"]
 mod decisions;
 
-use decisions::{Approved, Decided, Decisions, Resuming};
+use decisions::{Approved, Decided, Decisions, ResumedDisposition, ResumedRecord, Resuming};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -128,12 +129,33 @@ pub enum ActionError {
     Send(String, String),
 }
 
+/// Approval card identity captured at inbound ingress time, so queued typed replies (`"1"`,
+/// `"approve"`, etc.) can only approve the exact card that was open when the person sent them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InboundApprovalBinding {
+    checkpoint_id: String,
+    digest: String,
+}
+
+/// Which approval card (if any) was outstanding in the conversation at inbound ingress time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IngressApprovalContext {
+    /// Legacy journal entry written before ingress-time binding was recorded.
+    Unrecorded,
+    /// No approval card was outstanding when this inbound message arrived.
+    NoneOpen,
+    /// This exact approval card was outstanding when this inbound message arrived.
+    Open(InboundApprovalBinding),
+}
+
 struct Job {
     sense_id: String,
     key: String,
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
+    /// Approval card bound at ingress time before queuing.
+    bound_approval: IngressApprovalContext,
 }
 
 /// A conversation with a worker: the turn in progress and the messages waiting behind it. It
@@ -808,7 +830,14 @@ impl Host {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
         }
         let key = format!("{}:{}:{}", link.sense_id, p.transport, p.idempotency_key);
-        let payload = json!({"sense_id": link.sense_id, "key": key, "params": p});
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let bound_approval = self.capture_approval_binding(&ck);
+        let payload = json!({
+            "sense_id": link.sense_id,
+            "key": key,
+            "params": p,
+            "bound_approval": bound_approval,
+        });
         let outcome = self
             .inner
             .store
@@ -829,11 +858,16 @@ impl Host {
             }),
             InboundOutcome::Fresh { seq } => {
                 let steer = self.steer_guidance(&p);
+                let bound_ctx = match bound_approval {
+                    Some(binding) => IngressApprovalContext::Open(binding),
+                    None => IngressApprovalContext::NoneOpen,
+                };
                 self.enqueue(Job {
                     sense_id: link.sense_id.clone(),
                     key,
                     params: p,
                     steer,
+                    bound_approval: bound_ctx,
                 });
                 Ok(InboundAck {
                     accepted: true,
@@ -842,6 +876,15 @@ impl Host {
                 })
             }
         }
+    }
+
+    fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
+        lock(&self.inner.approvals)
+            .get(ck)
+            .map(|pending| InboundApprovalBinding {
+                checkpoint_id: pending.prompt.checkpoint_id.clone(),
+                digest: pending.prompt.digest.clone(),
+            })
     }
 
     fn enqueue(&self, job: Job) {
@@ -1105,36 +1148,83 @@ impl Host {
             {
                 return self.handle_control(ctx, intent);
             }
-            let approval = lock(&self.inner.approvals)
-                .get(&ck)
-                .cloned()
-                .and_then(|pending| {
-                    let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
-                    Some((pending, granted))
-                });
-            // A reply that fits the approval and a choice card too answers neither.
-            choice_note = match self.answer_choice(&ck, &ctx.job.key, &text, approval.is_some()) {
+            let active_approval = lock(&self.inner.approvals).get(&ck).cloned();
+            let approval_match = active_approval.as_ref().and_then(|pending| {
+                let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
+                Some((pending.clone(), granted))
+            });
+            let bound_approval_match = approval_match
+                .as_ref()
+                .filter(|(pending, _)| approval_binding_matches(&ctx.job.bound_approval, pending))
+                .cloned();
+            // A reply that fits the bound approval and a choice card too answers neither.
+            choice_note = match self.answer_choice(
+                &ck,
+                &ctx.job.key,
+                &text,
+                bound_approval_match.is_some(),
+            ) {
                 Ok(note) => note,
                 Err(e) => {
                     self.decision_store_failed("decide", &e);
                     return false;
                 }
             };
-            if choice_note.is_none()
-                && let Some((pending, granted)) = approval
-            {
-                let decision = if granted {
-                    Decision::Granted
-                } else {
-                    Decision::Denied
-                };
-                return self.handle_answer(
-                    ctx,
-                    &ck,
-                    &pending.prompt.checkpoint_id,
-                    &pending.prompt.digest,
-                    decision,
-                );
+            if choice_note.is_none() {
+                if let Some((pending, granted)) = bound_approval_match {
+                    let decision = if granted {
+                        Decision::Granted
+                    } else {
+                        Decision::Denied
+                    };
+                    return self.handle_answer(
+                        ctx,
+                        &ck,
+                        &pending.prompt.checkpoint_id,
+                        &pending.prompt.digest,
+                        decision,
+                    );
+                }
+                if let Some((pending, _)) = approval_match {
+                    // The message matches a typed approval reply for the active card, but
+                    // arrived before that card was open (bound to an earlier card or none).
+                    // Refuse cleanly and keep the active card pending.
+                    self.emit(
+                        "approval_binding_mismatch",
+                        Level::Warn,
+                        &[
+                            ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
+                            (
+                                "bound_checkpoint_id",
+                                match &ctx.job.bound_approval {
+                                    IngressApprovalContext::Open(b) => json!(b.checkpoint_id),
+                                    IngressApprovalContext::NoneOpen => Value::Null,
+                                    IngressApprovalContext::Unrecorded => json!("unrecorded"),
+                                },
+                            ),
+                        ],
+                    );
+                    return self.deliver(
+                        ctx,
+                        OutboundKind::Message,
+                        None,
+                        "A newer approval card appeared after your message was sent, so I left it \
+                         waiting. Reply again to approve or deny the current request.",
+                        None,
+                    );
+                }
+                if active_approval.is_none()
+                    && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
+                    && is_typed_approval_reply(&text)
+                {
+                    return self.deliver(
+                        ctx,
+                        OutboundKind::Message,
+                        None,
+                        "That approval isn't current, so I did nothing.",
+                        None,
+                    );
+                }
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -1526,20 +1616,38 @@ impl Host {
         // consumes the checkpoint and before `decisions().resumed()` runs below, recovery
         // observes the checkpoint is gone and carries on from persisted session history rather
         // than replaying against a spent checkpoint.
-        let prior_approvals: Vec<String> = match self.inner.store.list_approvals(None) {
+        let session_approvals = match self.inner.store.list_approvals(None) {
             Ok(all) => all
                 .into_iter()
                 .filter(|cp| cp.session_id == approved.session_id)
-                .map(|cp| cp.id)
-                .collect(),
+                .collect::<Vec<_>>(),
             Err(e) => {
                 self.decision_store_failed("resuming_inspect", &e);
                 return false;
             }
         };
-        let checkpoint_in_store = prior_approvals
+        let current_cp = session_approvals
             .iter()
-            .any(|id| id == &approved.checkpoint_id);
+            .find(|cp| cp.id == approved.checkpoint_id);
+        let checkpoint_in_store = current_cp.is_some();
+        let has_linked_successor = session_approvals.iter().any(|cp| {
+            cp.id != approved.checkpoint_id
+                && cp.stage.is_pending()
+                && cp.predecessor_id.as_deref() == Some(approved.checkpoint_id.as_str())
+        });
+        let recovering_interrupted = !has_linked_successor
+            && current_cp.is_some_and(|cp| {
+                matches!(
+                    cp.stage,
+                    ApprovalStage::Executing { approved: true }
+                        | ApprovalStage::Executed {
+                            approved: true,
+                            interrupted: true,
+                            ..
+                        }
+                )
+            });
+        let prior_approvals: Vec<String> = session_approvals.into_iter().map(|cp| cp.id).collect();
         if let Err(e) = self.decisions().mark_resuming(
             &ctx.job.key,
             &Resuming {
@@ -1550,10 +1658,14 @@ impl Host {
             self.decision_store_failed("resuming", &e);
             return false;
         }
+        if recovering_interrupted && let Err(e) = self.decisions().mark_interrupted(&ctx.job.key) {
+            self.decision_store_failed("interrupted", &e);
+            return false;
+        }
         // A resumed turn runs on like any other, so it can be steered and barged in on too.
         let cancel = CancelToken::new();
         self.open_mailbox(ck, &approved.session_id, &cancel);
-        let reply = self.inner.runner.resume(
+        let resumed = self.inner.runner.resume_with_disposition(
             &approved.session_id,
             &ApprovalDecision {
                 checkpoint_id: approved.checkpoint_id.clone(),
@@ -1564,15 +1676,30 @@ impl Host {
             &cancel,
         );
         self.close_mailbox(ck);
-        if let Err(e) = self.decisions().resumed(&ctx.job.key) {
-            self.decision_store_failed("resumed", &e);
+        // Never mark the approval spent if its checkpoint is still retained in ArcStore
+        // (e.g., because history persistence or CAS failed before retiring the checkpoint).
+        let still_in_store = checkpoint_in_store
+            && ApprovalStore::get(&self.inner.store, &approved.checkpoint_id)
+                .ok()
+                .flatten()
+                .is_some();
+        if resumed.checkpoint_retired && !still_in_store {
+            let effective_disp = if recovering_interrupted && resumed.disposition.is_none() {
+                Some(ouro_core::turn::ApprovalDisposition::InterruptedUnknown)
+            } else {
+                resumed.disposition
+            };
+            let record = ResumedRecord::from_disposition(approved.approved, effective_disp);
+            if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
+                self.decision_store_failed("resumed", &e);
+            }
         }
-        self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), None)
+        self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
     }
 
     /// A replay of a turn that answered an approval. If its session never resumed (or crashed
     /// while the checkpoint is still in `ArcStore`, whether `Pending` or `Executed`), it
-    /// resumes with the recorded decision and `ouro_core::turn::resume_turn_observed` handles
+    /// resumes with the recorded decision and `ouro_core::turn::resume_turn_durable` handles
     /// the checkpoint idempotently without re-running an executed tool. If the checkpoint was
     /// already spent (either `decisions:resumed` is recorded, or the checkpoint was tracked in
     /// `ArcStore` before an in-flight crash and is now gone), the turn carries on from the
@@ -1591,15 +1718,23 @@ impl Host {
         if let Some(card) = left_open {
             self.settle_cards(&[card.id], "answered");
         }
-        let resumed = match self.decisions().has_resumed(&ctx.job.key) {
-            Ok(resumed) => resumed,
+        let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
+            Ok(record) => record,
             Err(e) => {
                 self.decision_store_failed("replay", &e);
                 return false;
             }
         };
+        let resumed = resumed_record.is_some();
         let resuming = match self.decisions().resuming(&ctx.job.key) {
             Ok(resuming) => resuming,
+            Err(e) => {
+                self.decision_store_failed("replay", &e);
+                return false;
+            }
+        };
+        let was_interrupted = match self.decisions().was_interrupted(&ctx.job.key) {
+            Ok(v) => v,
             Err(e) => {
                 self.decision_store_failed("replay", &e);
                 return false;
@@ -1627,9 +1762,25 @@ impl Host {
         } else {
             false
         };
-        if spent_in_flight && let Err(e) = self.decisions().resumed(&ctx.job.key) {
-            self.decision_store_failed("resumed", &e);
-        }
+        let disposition = if let Some(rec) = resumed_record {
+            rec.disposition
+                .or_else(|| was_interrupted.then_some(ResumedDisposition::InterruptedUnknown))
+        } else if spent_in_flight {
+            let d = if was_interrupted {
+                Some(ResumedDisposition::InterruptedUnknown)
+            } else if approved.approved {
+                Some(ResumedDisposition::Executed)
+            } else {
+                Some(ResumedDisposition::Denied)
+            };
+            let record = ResumedRecord { disposition: d };
+            if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
+                self.decision_store_failed("resumed", &e);
+            }
+            d
+        } else {
+            None
+        };
         let spent = resumed || spent_in_flight;
         if spent
             && let Some(r) = resuming.as_ref()
@@ -1653,7 +1804,7 @@ impl Host {
         if !spent {
             return self.resume_approved(ctx, ck, &approved);
         }
-        let note = carry_on_note(&approved);
+        let note = carry_on_note(&approved, disposition);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
     }
 
@@ -1666,12 +1817,23 @@ impl Host {
         prior_approvals: &[String],
     ) -> Option<ApprovalPrompt> {
         let pending = self.inner.store.list_approvals(Some(self.now())).ok()?;
-        let next = pending.into_iter().find(|cp| {
-            cp.session_id == approved.session_id
-                && cp.id != approved.checkpoint_id
-                && cp.stage.is_pending()
-                && !prior_approvals.iter().any(|prior| prior == &cp.id)
-        })?;
+        let next = pending
+            .iter()
+            .find(|cp| {
+                cp.session_id == approved.session_id
+                    && cp.id != approved.checkpoint_id
+                    && cp.stage.is_pending()
+                    && cp.predecessor_id.as_deref() == Some(approved.checkpoint_id.as_str())
+            })
+            .or_else(|| {
+                pending.iter().find(|cp| {
+                    cp.session_id == approved.session_id
+                        && cp.id != approved.checkpoint_id
+                        && cp.stage.is_pending()
+                        && !prior_approvals.iter().any(|prior| prior == &cp.id)
+                })
+            })?
+            .clone();
         Some(ApprovalPrompt {
             checkpoint_id: next.id,
             digest: next.digest,
@@ -2995,18 +3157,62 @@ fn sense_pause_flag(sense_id: &str) -> String {
 }
 
 /// The job that runs `t`, a turn recovery handed back, again through `sense_id`. A replayed
-/// message runs as its own turn: the turn it steered is gone.
+/// message runs as its own turn: the turn it steered is gone, while its ingress-time approval
+/// binding is preserved from the inbound journal payload.
 fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
     let params = t
         .payload
         .get("params")
         .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
+    let bound_approval = match t.payload.get("bound_approval") {
+        None => IngressApprovalContext::Unrecorded,
+        Some(Value::Null) => IngressApprovalContext::NoneOpen,
+        Some(v) => match serde_json::from_value::<InboundApprovalBinding>(v.clone()) {
+            Ok(binding) => IngressApprovalContext::Open(binding),
+            Err(_) => IngressApprovalContext::NoneOpen,
+        },
+    };
     Some(Job {
         sense_id: sense_id.to_string(),
         key: t.inbound_key,
         params,
         steer: None,
+        bound_approval,
     })
+}
+
+fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
+    match ctx {
+        IngressApprovalContext::Unrecorded => true,
+        IngressApprovalContext::NoneOpen => false,
+        IngressApprovalContext::Open(bound) => {
+            bound.checkpoint_id == pending.prompt.checkpoint_id
+                && ct_eq_bytes(bound.digest.as_bytes(), pending.prompt.digest.as_bytes())
+        }
+    }
+}
+
+fn is_typed_approval_reply(text: &str) -> bool {
+    let template = ComposedUi {
+        title: String::new(),
+        body: String::new(),
+        facts: Vec::new(),
+        actions: vec![
+            UiAction {
+                id: "approve".into(),
+                label: "Approve".into(),
+                style: UiStyle::Primary,
+                approval_digest: None,
+            },
+            UiAction {
+                id: "deny".into(),
+                label: "Deny".into(),
+                style: UiStyle::Destructive,
+                approval_digest: None,
+            },
+        ],
+    };
+    compose::match_reply(&template, text).is_some()
 }
 
 fn unified_threads(transport: &str) -> bool {
@@ -3329,20 +3535,31 @@ fn read_choice_answer(
 }
 
 /// The turn text that carries a session on after its approval was spent: what was decided,
-/// and that the reply to it was cut off.
-fn carry_on_note(a: &Approved) -> String {
-    if a.approved {
-        format!(
+/// its truthful execution disposition, and that the reply to it was cut off.
+fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> String {
+    let effective = disposition.unwrap_or(if a.approved {
+        ResumedDisposition::Executed
+    } else {
+        ResumedDisposition::Denied
+    });
+    match effective {
+        ResumedDisposition::Executed => format!(
             "[approved earlier: {}. It ran, as above, but you were cut off before you finished \
              replying: finish now, without running it again.]",
             a.summary
-        )
-    } else {
-        format!(
+        ),
+        ResumedDisposition::Denied => format!(
             "[denied earlier: {}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
             a.summary
-        )
+        ),
+        ResumedDisposition::InterruptedUnknown => format!(
+            "[approved earlier: {}. Execution was interrupted mid-flight by a crash, so its \
+             real-world outcome is unknown (see the interrupted tool result above). Do not \
+             assume it succeeded and do not blindly re-run it without checking state or \
+             confirming with the user; finish replying now.]",
+            a.summary
+        ),
     }
 }
 

@@ -45,8 +45,8 @@ use ouro_core::subagent::{
 };
 use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_observed,
-    run_turn_observed,
+    ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
+    resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -4960,8 +4960,21 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         cancel: CancelToken,
     ) -> Result<TurnReport> {
+        self.resume_with_cancel_arc_detailed(req, answer, model, cancel)
+            .result
+    }
+
+    /// Resumes a suspended turn on the caller's `cancel` token, returning its truthful
+    /// [`ApprovalDisposition`] and checkpoint-retirement state alongside the turn result.
+    pub fn resume_with_cancel_arc_detailed(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: Arc<dyn ModelExecutor>,
+        cancel: CancelToken,
+    ) -> DaemonResumeOutcome {
         let m_ref = Arc::clone(&model);
-        self.resume_inner(
+        self.resume_inner_detailed(
             req,
             answer,
             m_ref.as_ref(),
@@ -4978,18 +4991,47 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
     ) -> Result<TurnReport> {
+        self.resume_inner_detailed(req, answer, model, child_model, mailbox)
+            .result
+    }
+
+    fn resume_inner_detailed(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        mailbox: TurnMailbox,
+    ) -> DaemonResumeOutcome {
+        let early_err = |err: DaemonError| DaemonResumeOutcome {
+            disposition: None,
+            checkpoint_retired: false,
+            result: Err(err),
+        };
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let model_name = self.lane_model(req.lane)?;
-        let shared = self.ensure_state()?;
+        let model_name = match self.lane_model(req.lane) {
+            Ok(name) => name,
+            Err(err) => return early_err(err),
+        };
+        let shared = match self.ensure_state() {
+            Ok(shared) => shared,
+            Err(err) => return early_err(err),
+        };
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut history = self.load_history(&req.session)?;
+        let mut history = match self.load_history(&req.session) {
+            Ok(history) => history,
+            Err(err) => return early_err(err),
+        };
         if history.is_empty() {
-            return Err(DaemonError::NoPendingApproval(req.session.clone()));
+            return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
-        let hooks = Arc::new(self.hooks()?);
+        let hooks = match self.hooks() {
+            Ok(hooks) => Arc::new(hooks),
+            Err(err) => return early_err(err),
+        };
         let evidence = self.turn_evidence(req);
         let active_tools = self.tools_with_subagents(
             shared,
@@ -5035,18 +5077,68 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        let mut checkpoint =
-            |history: &[Message]| self.checkpoint_history(&req.session, &looped.saved(history));
+        // History persistence during approval resume is fatal: never retire a checkpoint or
+        // recovery evidence if persisting the updated session history fails.
+        let mut commit_history = |history: &[Message]| {
+            let saved = looped.saved(history);
+            self.save_history(&req.session, &saved).map_err(|error| {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "history_checkpoint_failed",
+                        Level::Error,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", req.session.as_str())
+                    .attr("error", error.to_string()),
+                );
+                error.to_string()
+            })
+        };
         let observer = TurnObserver {
             on_delta: None,
-            on_step_complete: Some(&mut checkpoint),
+            on_step_complete: None,
         };
-        let outcome = resume_turn_observed(&deps, &cfg, &mut history, answer, observer);
-        ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &outcome);
+        let resume = resume_turn_durable(
+            &deps,
+            &cfg,
+            &mut history,
+            answer,
+            observer,
+            Some(&mut commit_history),
+        );
+        ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
-        let outcome = outcome?;
+        let disposition = resume.disposition;
+        let checkpoint_retired = resume.checkpoint_retired;
+        let outcome = match resume.result {
+            Ok(outcome) => outcome,
+            Err(TurnError::HistoryPersist(detail)) => {
+                return DaemonResumeOutcome {
+                    disposition,
+                    checkpoint_retired,
+                    result: Err(DaemonError::History {
+                        path: self.history_path(&req.session),
+                        detail,
+                    }),
+                };
+            }
+            Err(err) => {
+                return DaemonResumeOutcome {
+                    disposition,
+                    checkpoint_retired,
+                    result: Err(err.into()),
+                };
+            }
+        };
         let saved = looped.saved(&history);
-        self.save_history(&req.session, &saved)?;
+        if let Err(err) = self.save_history(&req.session, &saved) {
+            return DaemonResumeOutcome {
+                disposition,
+                checkpoint_retired,
+                result: Err(err),
+            };
+        }
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
@@ -5054,7 +5146,11 @@ impl Daemon {
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
         report.undelivered_guidance = undelivered;
-        Ok(self.finish(&cfg, report))
+        DaemonResumeOutcome {
+            disposition,
+            checkpoint_retired,
+            result: Ok(self.finish(&cfg, report)),
+        }
     }
 
     /// Resolves the session from the pending approval checkpoint (unless overridden) and decides it.
@@ -5103,5 +5199,208 @@ impl Daemon {
                 .map(|cp| cp.session_id)
                 .ok_or_else(|| DaemonError::NoPendingApproval(answer.checkpoint_id.clone())),
         }
+    }
+}
+
+/// Detailed result of resuming an approval checkpoint, preserving its truthful execution
+/// disposition and whether the checkpoint was retired even when a subsequent model or
+/// history-persistence step fails.
+pub struct DaemonResumeOutcome {
+    pub disposition: Option<ApprovalDisposition>,
+    pub checkpoint_retired: bool,
+    pub result: Result<TurnReport>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod approval_durability_tests {
+    use super::*;
+    use ouro_core::exec::{ManualClock, ToolCall, ToolOutcome};
+    use ouro_core::message::{Effect, ToolDescriptor};
+    use ouro_core::policy::ApprovalStage;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DeployOnceTool(Arc<AtomicUsize>);
+
+    impl ToolExecutor for DeployOnceTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok("deployed")
+        }
+    }
+
+    struct SuspendThenOutageModel {
+        outage: AtomicBool,
+    }
+
+    impl ModelExecutor for SuspendThenOutageModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            if self.outage.load(Ordering::SeqCst) {
+                return Err(ModelError::Unavailable("provider unreachable".into()));
+            }
+            let has_result = req.messages.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            });
+            let events = if has_result {
+                vec![
+                    Ok(ModelEvent::TextDelta("done".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+            } else {
+                vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "call-deploy",
+                        "deploy",
+                        json!({"release": "v9"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    fn make_test_bundle(dir: &Path) -> PathBuf {
+        let root = dir.join("durability.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "durability",
+                "outward": {"provider": "synthetic", "model": "synthetic-outward"},
+                "inner": {"provider": "synthetic", "model": "synthetic-inner"},
+                "senses": {"cli": {"enabled": true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
+        root
+    }
+
+    #[test]
+    fn daemon_resume_retains_checkpoint_on_history_save_failure_and_propagates_interrupted_unknown()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock)
+            .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs))));
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+
+        let mut req = TurnRequest::new("sess-durability", "ship v9");
+        req.trust = Trust::Family;
+        let suspended = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        assert_eq!(suspended.status, "awaiting_approval");
+        let approval = suspended.approval.expect("approval payload");
+        let cp_id = approval["checkpoint_id"].as_str().unwrap().to_string();
+        let digest = approval["digest"].as_str().unwrap().to_string();
+
+        // Simulate a crash mid-Executing in SQLite.
+        let shared = daemon.ensure_state().unwrap();
+        let mut cp = shared.arc.get(&cp_id).unwrap().unwrap();
+        cp.stage = ApprovalStage::Executing { approved: true };
+        shared.arc.put(&cp).unwrap();
+
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp_id.clone(),
+            digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+
+        // 1. Block session-history atomic write by placing a directory at the `.json.tmp` path.
+        let history_path = daemon.history_path("sess-durability");
+        let tmp_blocker = history_path.with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp_blocker).unwrap();
+
+        model.outage.store(true, Ordering::SeqCst);
+        let resume_req = TurnRequest::new("sess-durability", "");
+        let failed = daemon.resume_with_cancel_arc_detailed(
+            &resume_req,
+            &answer,
+            model.clone(),
+            CancelToken::new(),
+        );
+        assert!(
+            !failed.checkpoint_retired,
+            "checkpoint must not be retired when history persistence fails"
+        );
+        assert_eq!(
+            failed.disposition,
+            Some(ApprovalDisposition::InterruptedUnknown)
+        );
+        assert!(matches!(failed.result, Err(DaemonError::History { .. })));
+        let retained = shared
+            .arc
+            .get(&cp_id)
+            .unwrap()
+            .expect("checkpoint and interrupted recovery evidence remain in SQLite");
+        assert!(matches!(
+            retained.stage,
+            ApprovalStage::Executed {
+                approved: true,
+                interrupted: true,
+                ..
+            }
+        ));
+
+        // 2. Restore writability; post-recovery model call still hits an outage.
+        // History now persists the interrupted ToolResult and daemon propagates InterruptedUnknown.
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+        let outage_outcome =
+            daemon.resume_with_cancel_arc_detailed(&resume_req, &answer, model, CancelToken::new());
+        assert!(outage_outcome.checkpoint_retired);
+        assert_eq!(
+            outage_outcome.disposition,
+            Some(ApprovalDisposition::InterruptedUnknown)
+        );
+        assert!(matches!(
+            outage_outcome.result,
+            Err(DaemonError::Turn(TurnError::Model(
+                ModelError::Unavailable(_)
+            )))
+        ));
+        assert!(shared.arc.get(&cp_id).unwrap().is_none());
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let saved_history = daemon.load_history("sess-durability").unwrap();
+        assert!(saved_history.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error: true,
+                            ..
+                        } if tool_use_id == "call-deploy" && content.contains("interrupted")
+                    )
+                })
+        }));
     }
 }

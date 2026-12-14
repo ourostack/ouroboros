@@ -13,6 +13,7 @@ use crate::compose;
 use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, Result};
 use ouro_core::exec::Trust;
+use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::ComposedUi;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -86,6 +87,48 @@ pub(super) struct Resuming {
     /// replaced one.
     #[serde(default)]
     pub prior_approvals: Vec<String>,
+}
+
+/// Truthful outcome of resuming a spent approval checkpoint, persisted in `decisions:resumed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ResumedDisposition {
+    Executed,
+    Denied,
+    InterruptedUnknown,
+}
+
+impl From<ApprovalDisposition> for ResumedDisposition {
+    fn from(value: ApprovalDisposition) -> Self {
+        match value {
+            ApprovalDisposition::Executed => Self::Executed,
+            ApprovalDisposition::Denied => Self::Denied,
+            ApprovalDisposition::InterruptedUnknown => Self::InterruptedUnknown,
+        }
+    }
+}
+
+/// Persisted record for `decisions:resumed:<turn_key>`. Legacy `{}` rows deserialize with
+/// `disposition: None`, falling back to `Approved::approved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(super) struct ResumedRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<ResumedDisposition>,
+}
+
+impl ResumedRecord {
+    pub fn from_disposition(approved: bool, disposition: Option<ApprovalDisposition>) -> Self {
+        let resolved = disposition
+            .map(ResumedDisposition::from)
+            .unwrap_or(if approved {
+                ResumedDisposition::Executed
+            } else {
+                ResumedDisposition::Denied
+            });
+        Self {
+            disposition: Some(resolved),
+        }
+    }
 }
 
 /// The cards still open when a host starts, oldest first, each with its conversation.
@@ -182,19 +225,38 @@ impl Decisions<'_> {
         Ok(Some(serde_json::from_value(raw)?))
     }
 
-    /// Records that the turn `turn_key` resumed its session with its decision: the approval is
-    /// spent, and resuming again would find it gone.
-    pub fn resumed(&self, turn_key: &str) -> Result<()> {
-        self.0
-            .save_side_effect_payload(&fact("resumed", turn_key), &json!({}))
+    /// Records that the turn `turn_key` is recovering an approval whose prior attempt crashed
+    /// while executing, so even a second crash before `decisions:resumed` preserves
+    /// `InterruptedUnknown` on replay.
+    pub fn mark_interrupted(&self, turn_key: &str) -> Result<()> {
+        self.0.save_side_effect_payload(
+            &fact("interrupted", turn_key),
+            &json!({ "interrupted": true }),
+        )
     }
 
-    /// Whether the turn `turn_key` resumed its session on an earlier attempt.
-    pub fn has_resumed(&self, turn_key: &str) -> Result<bool> {
+    /// Whether `turn_key` was observed recovering an interrupted `Executing` checkpoint.
+    pub fn was_interrupted(&self, turn_key: &str) -> Result<bool> {
         Ok(self
             .0
-            .side_effect_payload(&fact("resumed", turn_key))?
+            .side_effect_payload(&fact("interrupted", turn_key))?
             .is_some())
+    }
+
+    /// Records that the turn `turn_key` resumed its session with its decision and truthful
+    /// disposition: the approval is spent, and resuming again would find it gone.
+    pub fn resumed(&self, turn_key: &str, record: &ResumedRecord) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("resumed", turn_key), &serde_json::to_value(record)?)
+    }
+
+    /// The persisted resume record for `turn_key`, if it already retired its checkpoint on an
+    /// earlier attempt. Legacy `{}` records deserialize with `disposition: None`.
+    pub fn resumed_record(&self, turn_key: &str) -> Result<Option<ResumedRecord>> {
+        let Some(raw) = self.0.side_effect_payload(&fact("resumed", turn_key))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(raw)?))
     }
 
     /// The cards still open at `now_ms`, read from the first card not yet settled. On the way,

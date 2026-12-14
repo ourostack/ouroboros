@@ -3,14 +3,16 @@
 use crate::error::{ArcError, Result};
 use crate::store::ArcStore;
 use crate::util::{from_i64, to_i64};
-use ouro_core::policy::{ApprovalCheckpoint, ApprovalError, ApprovalStore};
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalError, ApprovalStore, StoredApproval};
 use rusqlite::{OptionalExtension, params};
 
 fn store_err(e: ArcError) -> ApprovalError {
     ApprovalError::Store(e.to_string())
 }
 
-/// The approval ledger: one row per suspended turn; `remove` is what makes a nonce single-use.
+/// The approval ledger: one row per suspended turn; `remove` is what makes a nonce single-use,
+/// and `compare_and_swap` enforces atomic single-winner stage transitions across SQLite
+/// connections.
 impl ApprovalStore for ArcStore {
     fn put(&self, c: &ApprovalCheckpoint) -> std::result::Result<(), ApprovalError> {
         self.transaction(|tx| {
@@ -33,25 +35,41 @@ impl ApprovalStore for ArcStore {
     }
 
     fn get(&self, id: &str) -> std::result::Result<Option<ApprovalCheckpoint>, ApprovalError> {
-        self.transaction(|tx| {
-            let body: Option<String> = tx
-                .conn()
-                .query_row(
-                    "SELECT body FROM approvals WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            body.map(|b| {
-                serde_json::from_str(&b).map_err(|e| ArcError::CorruptRow {
-                    table: "approvals".into(),
-                    id: id.into(),
-                    detail: e.to_string(),
-                })
-            })
-            .transpose()
-        })
-        .map_err(store_err)
+        self.get_approval_with_generation(id)
+            .map(|opt| opt.map(|s| s.checkpoint))
+            .map_err(store_err)
+    }
+
+    fn get_with_generation(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<StoredApproval>, ApprovalError> {
+        self.get_approval_with_generation(id).map_err(store_err)
+    }
+
+    fn compare_and_swap(
+        &self,
+        expected_generation: u64,
+        updated: &ApprovalCheckpoint,
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.compare_and_swap_approval(expected_generation, updated)
+            .map_err(store_err)
+    }
+
+    fn remove_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.remove_approval_if_generation(id, expected_generation)
+            .map_err(store_err)
+    }
+
+    fn list_session(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+        self.list_session_approvals(session_id).map_err(store_err)
     }
 
     fn remove(&self, id: &str) -> std::result::Result<(), ApprovalError> {
@@ -65,6 +83,97 @@ impl ApprovalStore for ArcStore {
 }
 
 impl ArcStore {
+    /// Reads an approval checkpoint together with its monotonic generation.
+    pub fn get_approval_with_generation(&self, id: &str) -> Result<Option<StoredApproval>> {
+        self.transaction(|tx| {
+            let row: Option<(String, i64)> = tx
+                .conn()
+                .query_row(
+                    "SELECT body, generation FROM approvals WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(body, generation)| {
+                let checkpoint = serde_json::from_str(&body).map_err(|e| ArcError::CorruptRow {
+                    table: "approvals".into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })?;
+                let generation = from_i64(generation, "approvals", id, "generation")?;
+                Ok(StoredApproval {
+                    checkpoint,
+                    generation,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    /// Atomically updates an approval checkpoint inside an `IMMEDIATE` transaction iff its
+    /// stored generation matches `expected_generation`, advancing `generation` by 1.
+    pub fn compare_and_swap_approval(
+        &self,
+        expected_generation: u64,
+        updated: &ApprovalCheckpoint,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let n = tx.conn().execute(
+                "UPDATE approvals SET session_id = ?1, expires_at_ms = ?2, body = ?3, \
+                 generation = generation + 1 WHERE id = ?4 AND generation = ?5",
+                params![
+                    updated.session_id,
+                    to_i64(updated.expires_at_ms, "expires_at_ms")?,
+                    serde_json::to_string(updated)?,
+                    updated.id,
+                    to_i64(expected_generation, "generation")?,
+                ],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    /// Atomically deletes an approval checkpoint iff its stored generation matches
+    /// `expected_generation`.
+    pub fn remove_approval_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let n = tx.conn().execute(
+                "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
+                params![id, to_i64(expected_generation, "generation")?],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    /// Lists all approval checkpoints for `session_id`, ordered by expiry then id.
+    pub fn list_session_approvals(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT id, body FROM approvals WHERE session_id = ?1 \
+                 ORDER BY expires_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![session_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id, body) in rows {
+                let cp = serde_json::from_str(&body).map_err(|e| ArcError::CorruptRow {
+                    table: "approvals".into(),
+                    id,
+                    detail: e.to_string(),
+                })?;
+                out.push(cp);
+            }
+            Ok(out)
+        })
+    }
+
     /// Lists pending approval checkpoints, ordered by expiry then id.
     /// When `now_ms` is `Some`, expired checkpoints are excluded.
     pub fn list_approvals(&self, now_ms: Option<u64>) -> Result<Vec<ApprovalCheckpoint>> {

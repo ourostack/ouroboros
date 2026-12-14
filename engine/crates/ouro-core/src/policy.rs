@@ -1,7 +1,7 @@
 //! Digest-bound approvals, standing-authority and trust gates, verify-before-relay provenance.
 
 use crate::exec::{Rng, ToolCall, Trust, random_hex};
-use crate::message::{ContentBlock, Effect, ToolDescriptor};
+use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,10 @@ pub enum ApprovalStage {
     Executed {
         approved: bool,
         results: Vec<ContentBlock>,
+        /// True when `results` came from recovering an `Executing` crash whose real-world
+        /// tool outcome is unknown (rather than a completed tool run).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
 }
 
@@ -69,6 +73,15 @@ pub struct ApprovalCheckpoint {
     /// Durable lifecycle stage across crash-restart boundaries.
     #[serde(default, skip_serializing_if = "ApprovalStage::is_pending")]
     pub stage: ApprovalStage,
+    /// The assistant tool-call message that produced this checkpoint, carried so recovery can
+    /// restore `pending_calls` idempotently if a crash interrupted session-history persistence
+    /// after this checkpoint was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message: Option<Message>,
+    /// Predecessor checkpoint ID when this checkpoint was created while resuming an earlier
+    /// approval in the same turn, enabling deterministic dual-checkpoint recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_id: Option<String>,
 }
 
 impl ApprovalCheckpoint {
@@ -97,6 +110,8 @@ impl ApprovalCheckpoint {
             call_index,
             completed,
             stage: ApprovalStage::Pending,
+            assistant_message: None,
+            predecessor_id: None,
         }
     }
 
@@ -123,6 +138,8 @@ pub struct ApprovalAnswer {
 pub enum ApprovalError {
     #[error("unknown or already-used approval `{0}`")]
     Unknown(String),
+    #[error("approval `{0}` is already claimed or in progress")]
+    AlreadyClaimed(String),
     #[error("approval digest does not match the pending call")]
     DigestMismatch,
     #[error("approval expired")]
@@ -133,33 +150,131 @@ pub enum ApprovalError {
     Store(String),
 }
 
+/// An approval checkpoint alongside its monotonic store generation for compare-and-swap
+/// transitions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredApproval {
+    pub checkpoint: ApprovalCheckpoint,
+    pub generation: u64,
+}
+
 /// Persistence for suspended turns. `ouro-arc` provides the SQLite implementation.
 pub trait ApprovalStore: Send + Sync {
     fn put(&self, checkpoint: &ApprovalCheckpoint) -> Result<(), ApprovalError>;
     fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError>;
+    /// Reads the checkpoint together with its current store generation.
+    fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError>;
+    /// Atomically updates `updated` only if the stored row for `updated.id` is still at
+    /// `expected_generation`, advancing its generation. Returns `Ok(true)` iff the swap won.
+    fn compare_and_swap(
+        &self,
+        expected_generation: u64,
+        updated: &ApprovalCheckpoint,
+    ) -> Result<bool, ApprovalError>;
+    /// Atomically removes `id` only if its stored row is still at `expected_generation`.
+    fn remove_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ApprovalError>;
+    /// Lists all checkpoints stored for `session_id`, ordered by expiry then id.
+    fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError>;
     /// Single use: removing is what makes a nonce unreplayable.
     fn remove(&self, id: &str) -> Result<(), ApprovalError>;
 }
 
 #[derive(Default)]
-pub struct MemoryApprovalStore(Mutex<HashMap<String, ApprovalCheckpoint>>);
+pub struct MemoryApprovalStore(Mutex<HashMap<String, StoredApproval>>);
 
 impl ApprovalStore for MemoryApprovalStore {
     fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
-        self.0
+        let mut guard = self
+            .0
             .lock()
-            .map_err(|e| ApprovalError::Store(e.to_string()))?
-            .insert(c.id.clone(), c.clone());
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        match guard.get_mut(&c.id) {
+            Some(existing) => {
+                existing.checkpoint = c.clone();
+                existing.generation = existing.generation.saturating_add(1);
+            }
+            None => {
+                guard.insert(
+                    c.id.clone(),
+                    StoredApproval {
+                        checkpoint: c.clone(),
+                        generation: 1,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 
     fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+        Ok(self.get_with_generation(id)?.map(|s| s.checkpoint))
+    }
+
+    fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
         Ok(self
             .0
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?
             .get(id)
             .cloned())
+    }
+
+    fn compare_and_swap(
+        &self,
+        expected_generation: u64,
+        updated: &ApprovalCheckpoint,
+    ) -> Result<bool, ApprovalError> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        let Some(existing) = guard.get_mut(&updated.id) else {
+            return Ok(false);
+        };
+        if existing.generation != expected_generation {
+            return Ok(false);
+        }
+        existing.checkpoint = updated.clone();
+        existing.generation = existing.generation.saturating_add(1);
+        Ok(true)
+    }
+
+    fn remove_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ApprovalError> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        if guard
+            .get(id)
+            .is_some_and(|existing| existing.generation == expected_generation)
+        {
+            guard.remove(id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        let mut out: Vec<ApprovalCheckpoint> = guard
+            .values()
+            .filter(|s| s.checkpoint.session_id == session_id)
+            .map(|s| s.checkpoint.clone())
+            .collect();
+        out.sort_by(|a, b| (a.expires_at_ms, &a.id).cmp(&(b.expires_at_ms, &b.id)));
+        Ok(out)
     }
 
     fn remove(&self, id: &str) -> Result<(), ApprovalError> {
@@ -182,22 +297,27 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validates exact digest, expiry and approver trust without consuming the checkpoint
-/// (expired pending checkpoints are still removed). Once a checkpoint has moved past
-/// [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
-/// losing the already-resolved step. Callers that need extra precondition checks before
-/// consuming call this, then update or remove `cp.id`.
-pub fn peek_answer(
+/// Validates exact digest, expiry and approver trust without consuming the checkpoint, returning
+/// both the checkpoint and its store generation for atomic CAS transitions (expired pending
+/// checkpoints are removed conditionally on the observed generation). Once a checkpoint has moved
+/// past [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
+/// losing the already-resolved step.
+pub fn peek_answer_with_generation(
     store: &dyn ApprovalStore,
     answer: &ApprovalAnswer,
     now_ms: u64,
-) -> Result<ApprovalCheckpoint, ApprovalError> {
-    let checkpoint = store
-        .get(&answer.checkpoint_id)?
+) -> Result<StoredApproval, ApprovalError> {
+    let stored = store
+        .get_with_generation(&answer.checkpoint_id)?
         .ok_or_else(|| ApprovalError::Unknown(answer.checkpoint_id.clone()))?;
+    let checkpoint = &stored.checkpoint;
     if checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms {
-        store.remove(&checkpoint.id)?;
-        return Err(ApprovalError::Expired);
+        let removed = store.remove_if_generation(&checkpoint.id, stored.generation)?;
+        return if removed {
+            Err(ApprovalError::Expired)
+        } else {
+            Err(ApprovalError::AlreadyClaimed(checkpoint.id.clone()))
+        };
     }
     let recomputed = checkpoint.recompute_digest();
     if !ct_eq(answer.digest.as_bytes(), checkpoint.digest.as_bytes())
@@ -208,19 +328,34 @@ pub fn peek_answer(
     if answer.actor_trust < checkpoint.min_approver_trust {
         return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
     }
-    Ok(checkpoint)
+    Ok(stored)
+}
+
+/// Validates exact digest, expiry and approver trust without consuming the checkpoint
+/// (expired pending checkpoints are still removed). Once a checkpoint has moved past
+/// [`ApprovalStage::Pending`], recovery may resume it even after `expires_at_ms` without
+/// losing the already-resolved step. Callers that need extra precondition checks before
+/// consuming call this, then update or remove `cp.id`.
+pub fn peek_answer(
+    store: &dyn ApprovalStore,
+    answer: &ApprovalAnswer,
+    now_ms: u64,
+) -> Result<ApprovalCheckpoint, ApprovalError> {
+    peek_answer_with_generation(store, answer, now_ms).map(|s| s.checkpoint)
 }
 
 /// Verifies exact digest, single-use, expiry and approver trust; consumes the checkpoint
-/// only when the answer is valid. A bad answer never burns a pending approval.
+/// atomically only when the answer is valid. A bad answer never burns a pending approval.
 pub fn verify_answer(
     store: &dyn ApprovalStore,
     answer: &ApprovalAnswer,
     now_ms: u64,
 ) -> Result<ApprovalCheckpoint, ApprovalError> {
-    let checkpoint = peek_answer(store, answer, now_ms)?;
-    store.remove(&checkpoint.id)?;
-    Ok(checkpoint)
+    let stored = peek_answer_with_generation(store, answer, now_ms)?;
+    if !store.remove_if_generation(&stored.checkpoint.id, stored.generation)? {
+        return Err(ApprovalError::AlreadyClaimed(stored.checkpoint.id));
+    }
+    Ok(stored.checkpoint)
 }
 
 /// Deterministic standing authority: scoped by tool, class, repository, host and expiry.
