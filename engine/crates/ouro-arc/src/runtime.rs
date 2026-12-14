@@ -6,7 +6,7 @@ use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 /// Key prefix in `side_effect_payloads` for authoritative shared approval dispositions keyed by
 /// `checkpoint_id` (machine-local runtime state, never exported into git).
@@ -128,8 +128,8 @@ impl ApprovalStore for ArcStore {
 
     fn retire_many_with_dispositions(
         &self,
-        entries: &[(&str, ApprovalDisposition)],
-    ) -> std::result::Result<(), ApprovalError> {
+        entries: &[(&str, u64, ApprovalDisposition)],
+    ) -> std::result::Result<bool, ApprovalError> {
         self.retire_approval_checkpoints_atomic(entries)
             .map_err(store_err)
     }
@@ -225,48 +225,74 @@ impl ArcStore {
         id: &str,
         disposition: ApprovalDisposition,
     ) -> Result<()> {
-        self.retire_approval_checkpoints_atomic(&[(id, disposition)])
+        if id.is_empty() {
+            return Err(ArcError::Invalid {
+                what: "approval checkpoint id",
+                detail: "checkpoint id must not be empty".into(),
+            });
+        }
+        let key = approval_disposition_key(id);
+        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+                params![key, body],
+            )?;
+            tx.conn()
+                .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+            Ok(())
+        })
     }
 
-    /// Atomically persists all `(checkpoint_id, disposition)` records and deletes all listed
-    /// approval checkpoints inside ONE single SQLite `IMMEDIATE` transaction. If any write or
-    /// delete fails, the entire transaction rolls back so no partial intermediate retirement
-    /// state can ever exist across linked checkpoints (for example an expired successor B and
-    /// its predecessor A).
+    /// Atomically deletes every listed approval checkpoint iff EVERY checkpoint's stored
+    /// generation matches its `expected_generation`, and persists all `(checkpoint_id,
+    /// disposition)` records inside ONE single SQLite `IMMEDIATE` transaction. If ANY
+    /// checkpoint is missing or has a different generation (`rows_affected != 1`), rolls back
+    /// the ENTIRE transaction (writing zero dispositions and deleting zero checkpoints) and
+    /// returns `Ok(false)`.
     pub fn retire_approval_checkpoints_atomic(
         &self,
-        entries: &[(&str, ApprovalDisposition)],
-    ) -> Result<()> {
+        entries: &[(&str, u64, ApprovalDisposition)],
+    ) -> Result<bool> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let prepared: Vec<(&str, String, String)> = entries
+        let prepared: Vec<(&str, i64, String, String)> = entries
             .iter()
-            .map(|&(id, disposition)| {
+            .map(|&(id, expected_generation, disposition)| {
                 if id.is_empty() {
                     return Err(ArcError::Invalid {
                         what: "approval checkpoint id",
                         detail: "checkpoint id must not be empty".into(),
                     });
                 }
+                let gen_i64 = to_i64(expected_generation, "generation")?;
                 let key = approval_disposition_key(id);
                 let body =
                     serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
-                Ok((id, key, body))
+                Ok((id, gen_i64, key, body))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.transaction(|tx| {
-            for (id, key, body) in &prepared {
-                tx.conn().execute(
-                    "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                     ON CONFLICT(idempotency_key) DO NOTHING",
-                    params![key, body],
-                )?;
-                tx.conn()
-                    .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+        let mut guard = self.lock_conn();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, expected_gen, key, body) in &prepared {
+            let deleted = tx.execute(
+                "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
+                params![id, expected_gen],
+            )?;
+            if deleted != 1 {
+                tx.rollback()?;
+                return Ok(false);
             }
-            Ok(())
-        })
+            tx.execute(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+                params![key, body],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Atomically deletes `id` iff its stored generation equals `expected_generation`, and

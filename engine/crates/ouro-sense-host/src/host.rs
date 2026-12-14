@@ -1692,7 +1692,7 @@ impl Host {
         let checkpoint_in_store = current_cp.is_some();
         let has_linked_successor = session_approvals.iter().any(|cp| {
             cp.id != approved.checkpoint_id
-                && cp.stage.is_pending()
+                && (cp.stage.is_pending() || cp.stage.is_expiring())
                 && cp.predecessor_id.as_deref() == Some(approved.checkpoint_id.as_str())
         });
         let recovering_interrupted = !has_linked_successor
