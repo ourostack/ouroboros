@@ -66,7 +66,8 @@ pub use jobs::{JobRecord, JobStatus, NewJob};
 pub use journals::{
     AttemptOutcome, InboundEvent, InboundOutcome, OperatorResolution, ReconcileResult,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
-    SideEffectStatus, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
+    SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
+    TurnStatus,
 };
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,

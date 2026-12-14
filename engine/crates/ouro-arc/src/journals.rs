@@ -3,6 +3,10 @@
 //! Exactly-once delivery across a crash is impossible, so this promises at-least-once with
 //! detection: an `attempted` record without a receipt is never blindly retried.
 
+use crate::backoff::{
+    StoredSideEffectPayload, insert_side_effect_payload_with_approval,
+    load_side_effect_payload_with_approval, payload_kind_matches, validate_approval_identity,
+};
 use crate::error::{ArcError, Result};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
@@ -165,6 +169,32 @@ pub enum AttemptOutcome {
     Started { attempt: u32 },
     /// A record already exists for this key; do not write without recovery/reconcile.
     Existing(SideEffectRecord),
+}
+
+/// Outcome of atomically persisting a write-once `side_effect_payloads` row and beginning its
+/// `side_effect_journal` row in one SQLite `IMMEDIATE` transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SideEffectWithPayloadOutcome {
+    /// Both the write-once payload row and the `attempted` journal entry are committed; the
+    /// caller may now perform the external write.
+    Started {
+        attempt: u32,
+        payload_inserted: bool,
+        stored: StoredSideEffectPayload,
+    },
+    /// A `side_effect_journal` record already exists for this key and any pre-existing stored
+    /// payload has a compatible kind/identity.
+    Existing {
+        record: SideEffectRecord,
+        stored: Option<StoredSideEffectPayload>,
+    },
+    /// A pre-existing write-once `side_effect_payloads` row conflicts with the incoming kind,
+    /// approval identity, or payload body. Neither table was modified; the caller MUST refuse
+    /// to send or record a receipt under this key.
+    PayloadConflict {
+        stored: StoredSideEffectPayload,
+        existing_record: Option<SideEffectRecord>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,43 +559,182 @@ impl ArcStore {
         a: &SideEffectAttempt<'_>,
         now_ms: u64,
     ) -> Result<AttemptOutcome> {
+        self.transaction(|tx| begin_side_effect_in_tx(tx, a, now_ms))
+    }
+
+    /// Atomically persists the write-once `side_effect_payloads` row (preserving any existing
+    /// payload, classification, and approval identity) AND begins the `side_effect_journal`
+    /// row inside ONE single SQLite `IMMEDIATE` transaction.
+    ///
+    /// - On a fresh key, both rows commit together or roll back together (never leaving an
+    ///   orphan payload row without a journal row).
+    /// - On an existing key whose write-once payload classification or approval identity
+    ///   conflicts with `approval` (for example an existing `Approval` or `LegacyUnknown` row
+    ///   when an incoming `NonApproval` delivery arrives, or an existing `NonApproval` row
+    ///   when an incoming `Approval` delivery arrives), returns
+    ///   [`SideEffectWithPayloadOutcome::PayloadConflict`] without creating or modifying any
+    ///   `side_effect_journal` row.
+    pub fn begin_side_effect_with_payload(
+        &self,
+        a: &SideEffectAttempt<'_>,
+        payload: &Value,
+        approval: Option<(&str, &str)>,
+        now_ms: u64,
+    ) -> Result<SideEffectWithPayloadOutcome> {
+        validate_approval_identity(approval)?;
         self.transaction(|tx| {
-            match load_side_effect(tx, a.idempotency_key)? {
-                None => {
-                    tx.conn().execute(
-                        "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
-                         supports_idempotency, can_reconcile, status, attempts, attempted_at_ms, generation) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'attempted', 1, ?6, 1)",
-                        params![
+            let existing_payload = load_side_effect_payload_with_approval(tx, a.idempotency_key)?;
+            let existing_record = load_side_effect(tx, a.idempotency_key)?;
+            match existing_payload {
+                Some(stored) => {
+                    if !payload_kind_matches(&stored.kind, approval) {
+                        return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
+                            stored,
+                            existing_record,
+                        });
+                    }
+                    match existing_record {
+                        Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
+                            key: a.idempotency_key.into(),
+                        }),
+                        Some(rec) if rec.status == SideEffectStatus::Cleared => {
+                            if stored.payload != *payload {
+                                return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
+                                    stored,
+                                    existing_record: Some(rec),
+                                });
+                            }
+                            let AttemptOutcome::Started { attempt } =
+                                begin_side_effect_in_tx(tx, a, now_ms)?
+                            else {
+                                return Err(ArcError::Invalid {
+                                    what: "side-effect transition",
+                                    detail: format!(
+                                        "`{}` did not start from cleared state",
+                                        a.idempotency_key
+                                    ),
+                                });
+                            };
+                            Ok(SideEffectWithPayloadOutcome::Started {
+                                attempt,
+                                payload_inserted: false,
+                                stored,
+                            })
+                        }
+                        Some(rec) => Ok(SideEffectWithPayloadOutcome::Existing {
+                            record: rec,
+                            stored: Some(stored),
+                        }),
+                        None => {
+                            // Orphan payload row with no journal row yet: only insert an initial
+                            // journal entry when the incoming payload matches the write-once row.
+                            if stored.payload != *payload {
+                                return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
+                                    stored,
+                                    existing_record: None,
+                                });
+                            }
+                            let AttemptOutcome::Started { attempt } =
+                                begin_side_effect_in_tx(tx, a, now_ms)?
+                            else {
+                                return Err(ArcError::Invalid {
+                                    what: "side-effect transition",
+                                    detail: format!(
+                                        "`{}` did not start from absent journal state",
+                                        a.idempotency_key
+                                    ),
+                                });
+                            };
+                            Ok(SideEffectWithPayloadOutcome::Started {
+                                attempt,
+                                payload_inserted: false,
+                                stored,
+                            })
+                        }
+                    }
+                }
+                None => match existing_record {
+                    Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
+                        key: a.idempotency_key.into(),
+                    }),
+                    Some(rec) if rec.status == SideEffectStatus::Cleared => {
+                        let inserted = insert_side_effect_payload_with_approval(
+                            tx,
                             a.idempotency_key,
-                            a.action,
-                            a.digest,
-                            a.supports_idempotency,
-                            a.can_reconcile,
-                            to_i64(now_ms, "now_ms")?
-                        ],
-                    )?;
-                    let rec = require_side_effect(tx, a.idempotency_key)?;
-                    flight(tx, now_ms, "side_effect.attempted", &rec)?;
-                    Ok(AttemptOutcome::Started { attempt: 1 })
-                }
-                Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
-                    key: a.idempotency_key.into(),
-                }),
-                Some(rec) if rec.status == SideEffectStatus::Cleared => {
-                    let attempt = rec.attempts + 1;
-                    tx.conn().execute(
-                        "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
-                         attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \
-                         WHERE idempotency_key = ?3",
-                        params![attempt, to_i64(now_ms, "now_ms")?, a.idempotency_key],
-                    )?;
-                    let rec = require_side_effect(tx, a.idempotency_key)?;
-                    flight(tx, now_ms, "side_effect.attempted", &rec)?;
-                    Ok(AttemptOutcome::Started { attempt })
-                }
-                Some(rec) => Ok(AttemptOutcome::Existing(rec)),
+                            payload,
+                            approval,
+                        )?;
+                        let stored = load_side_effect_payload_with_approval(tx, a.idempotency_key)?
+                            .ok_or_else(|| ArcError::NotFound {
+                                kind: "side_effect_payloads".into(),
+                                id: a.idempotency_key.into(),
+                            })?;
+                        let AttemptOutcome::Started { attempt } =
+                            begin_side_effect_in_tx(tx, a, now_ms)?
+                        else {
+                            return Err(ArcError::Invalid {
+                                what: "side-effect transition",
+                                detail: format!(
+                                    "`{}` did not start from cleared state",
+                                    a.idempotency_key
+                                ),
+                            });
+                        };
+                        Ok(SideEffectWithPayloadOutcome::Started {
+                            attempt,
+                            payload_inserted: inserted,
+                            stored,
+                        })
+                    }
+                    Some(rec) => Ok(SideEffectWithPayloadOutcome::Existing {
+                        record: rec,
+                        stored: None,
+                    }),
+                    None => {
+                        let inserted = insert_side_effect_payload_with_approval(
+                            tx,
+                            a.idempotency_key,
+                            payload,
+                            approval,
+                        )?;
+                        let stored = load_side_effect_payload_with_approval(tx, a.idempotency_key)?
+                            .ok_or_else(|| ArcError::NotFound {
+                                kind: "side_effect_payloads".into(),
+                                id: a.idempotency_key.into(),
+                            })?;
+                        let AttemptOutcome::Started { attempt } =
+                            begin_side_effect_in_tx(tx, a, now_ms)?
+                        else {
+                            return Err(ArcError::Invalid {
+                                what: "side-effect transition",
+                                detail: format!(
+                                    "`{}` did not start from fresh state",
+                                    a.idempotency_key
+                                ),
+                            });
+                        };
+                        Ok(SideEffectWithPayloadOutcome::Started {
+                            attempt,
+                            payload_inserted: inserted,
+                            stored,
+                        })
+                    }
+                },
             }
+        })
+    }
+
+    /// Reads both the `side_effect_journal` row and the `side_effect_payloads` row for `key`
+    /// inside a single SQLite WAL read-snapshot transaction so callers never observe a torn
+    /// pair across the two tables.
+    pub fn get_side_effect_and_payload(
+        &self,
+        key: &str,
+    ) -> Result<(Option<SideEffectRecord>, Option<StoredSideEffectPayload>)> {
+        self.read_transaction(|tx| {
+            let record = load_side_effect(tx, key)?;
+            let payload = load_side_effect_payload_with_approval(tx, key)?;
+            Ok((record, payload))
         })
     }
 
@@ -741,6 +910,49 @@ impl ArcStore {
             };
             keys.iter().map(|k| require_side_effect(tx, k)).collect()
         })
+    }
+}
+
+fn begin_side_effect_in_tx(
+    tx: &Tx<'_>,
+    a: &SideEffectAttempt<'_>,
+    now_ms: u64,
+) -> Result<AttemptOutcome> {
+    match load_side_effect(tx, a.idempotency_key)? {
+        None => {
+            tx.conn().execute(
+                "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+                 supports_idempotency, can_reconcile, status, attempts, attempted_at_ms, generation) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'attempted', 1, ?6, 1)",
+                params![
+                    a.idempotency_key,
+                    a.action,
+                    a.digest,
+                    a.supports_idempotency,
+                    a.can_reconcile,
+                    to_i64(now_ms, "now_ms")?
+                ],
+            )?;
+            let rec = require_side_effect(tx, a.idempotency_key)?;
+            flight(tx, now_ms, "side_effect.attempted", &rec)?;
+            Ok(AttemptOutcome::Started { attempt: 1 })
+        }
+        Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
+            key: a.idempotency_key.into(),
+        }),
+        Some(rec) if rec.status == SideEffectStatus::Cleared => {
+            let attempt = rec.attempts + 1;
+            tx.conn().execute(
+                "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
+                 attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \
+                 WHERE idempotency_key = ?3",
+                params![attempt, to_i64(now_ms, "now_ms")?, a.idempotency_key],
+            )?;
+            let rec = require_side_effect(tx, a.idempotency_key)?;
+            flight(tx, now_ms, "side_effect.attempted", &rec)?;
+            Ok(AttemptOutcome::Started { attempt })
+        }
+        Some(rec) => Ok(AttemptOutcome::Existing(rec)),
     }
 }
 

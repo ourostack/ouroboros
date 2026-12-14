@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -452,6 +453,7 @@ impl<'a> Tx<'a> {
 pub struct ArcStore {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
+    snapshot_read_failures: Arc<AtomicUsize>,
 }
 
 impl Clone for ArcStore {
@@ -459,6 +461,7 @@ impl Clone for ArcStore {
         Self {
             conn: Arc::clone(&self.conn),
             path: self.path.clone(),
+            snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
         }
     }
 }
@@ -492,7 +495,19 @@ impl ArcStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn fail_next_approval_snapshot_reads(&self, count: usize) {
+        self.snapshot_read_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn consume_snapshot_read_failure(&self) -> bool {
+        self.snapshot_read_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     /// Opens `<bundle>/state/ouro.db`.

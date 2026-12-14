@@ -156,9 +156,15 @@ pub struct ApprovalCheckpoint {
     /// after this checkpoint was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_message: Option<Message>,
+    /// Durable step identifier matching [`Message::id`] on this checkpoint's originating
+    /// assistant message, carried forward across same-batch successor checkpoints so binding
+    /// survives mid-turn prefix compaction that shifts absolute array indices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_id: Option<String>,
     /// Zero-based index in session `history` of this checkpoint's originating assistant
     /// message (`history.len() - 1` when appended before executing its tool calls, preserved
-    /// across same-assistant successor checkpoints).
+    /// across same-assistant successor checkpoints). Retained as secondary fallback for legacy
+    /// checkpoints lacking `assistant_message_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_message_index: Option<usize>,
     /// Predecessor checkpoint ID when this checkpoint was created while resuming an earlier
@@ -199,6 +205,7 @@ impl ApprovalCheckpoint {
             completed,
             stage: ApprovalStage::Pending,
             assistant_message: None,
+            assistant_message_id: None,
             assistant_message_index: None,
             predecessor_id: None,
             predecessor_disposition: None,
@@ -316,6 +323,19 @@ pub trait ApprovalStore: Send + Sync {
             self.record_disposition(id, disposition)?;
         }
         Ok(removed)
+    }
+
+    /// Atomically persists all `(checkpoint_id, disposition)` records and deletes all listed
+    /// checkpoints in a single transaction so linked multi-checkpoint retirements (such as an
+    /// expired successor and its predecessor) can never leave an intermediate partial state.
+    fn retire_many_with_dispositions(
+        &self,
+        entries: &[(&str, ApprovalDisposition)],
+    ) -> Result<(), ApprovalError> {
+        for &(id, disposition) in entries {
+            self.retire_with_disposition(id, disposition)?;
+        }
+        Ok(())
     }
 }
 
@@ -449,6 +469,25 @@ impl ApprovalStore for MemoryApprovalStore {
             .map_err(|e| ApprovalError::Store(e.to_string()))?
             .get(checkpoint_id)
             .copied())
+    }
+
+    fn retire_many_with_dispositions(
+        &self,
+        entries: &[(&str, ApprovalDisposition)],
+    ) -> Result<(), ApprovalError> {
+        let mut approvals = self
+            .approvals
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        let mut dispositions = self
+            .dispositions
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        for &(id, disposition) in entries {
+            dispositions.entry(id.to_string()).or_insert(disposition);
+            approvals.remove(id);
+        }
+        Ok(())
     }
 }
 

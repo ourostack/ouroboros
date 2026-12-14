@@ -4,8 +4,8 @@
 //! intervals; when a later notice goes out it carries how many were held back, and that count
 //! restarts from zero. State lives in SQLite so a restart does not replay the same notice.
 
-use crate::error::Result;
-use crate::store::ArcStore;
+use crate::error::{ArcError, Result};
+use crate::store::{ArcStore, Tx};
 use crate::util::{from_i64, to_i64};
 use rusqlite::{OptionalExtension, params};
 
@@ -170,6 +170,112 @@ impl StoredSideEffectPayload {
     }
 }
 
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn validate_approval_identity(approval: Option<(&str, &str)>) -> Result<()> {
+    if let Some((cp, dig)) = approval
+        && (cp.is_empty() || dig.is_empty())
+    {
+        return Err(ArcError::Invalid {
+            what: "side_effect_payloads approval identity",
+            detail: "checkpoint_id and digest must be non-empty".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn payload_kind_matches(
+    kind: &SideEffectPayloadKind,
+    incoming: Option<(&str, &str)>,
+) -> bool {
+    match (kind, incoming) {
+        (SideEffectPayloadKind::Approval(bound), Some((cp, dig))) => {
+            !cp.is_empty()
+                && !dig.is_empty()
+                && bound.checkpoint_id == cp
+                && ct_eq_str(&bound.digest, dig)
+        }
+        (SideEffectPayloadKind::NonApproval, None) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn insert_side_effect_payload_with_approval(
+    tx: &Tx<'_>,
+    key: &str,
+    payload: &serde_json::Value,
+    approval: Option<(&str, &str)>,
+) -> Result<bool> {
+    let body = serde_json::to_string(payload)?;
+    let (checkpoint_id, digest, kind) = match approval {
+        Some((cp, dig)) => (Some(cp), Some(dig), "approval"),
+        None => (None, None, "non_approval"),
+    };
+    let n = tx.conn().execute(
+        "INSERT INTO side_effect_payloads \
+         (idempotency_key, payload, approval_checkpoint_id, approval_digest, payload_kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(idempotency_key) DO NOTHING",
+        params![key, body, checkpoint_id, digest, kind],
+    )?;
+    Ok(n == 1)
+}
+
+pub(crate) fn load_side_effect_payload_with_approval(
+    tx: &Tx<'_>,
+    key: &str,
+) -> Result<Option<StoredSideEffectPayload>> {
+    struct RawRow {
+        payload: String,
+        checkpoint_id: Option<String>,
+        digest: Option<String>,
+        kind: Option<String>,
+    }
+    let row: Option<RawRow> = tx
+        .conn()
+        .query_row(
+            "SELECT payload, approval_checkpoint_id, approval_digest, payload_kind \
+             FROM side_effect_payloads WHERE idempotency_key = ?1",
+            params![key],
+            |r| {
+                Ok(RawRow {
+                    payload: r.get(0)?,
+                    checkpoint_id: r.get(1)?,
+                    digest: r.get(2)?,
+                    kind: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    row.map(|r| {
+        let payload = serde_json::from_str(&r.payload)?;
+        let kind = match (r.checkpoint_id, r.digest, r.kind.as_deref()) {
+            (Some(checkpoint_id), Some(digest), Some("approval") | None)
+                if !checkpoint_id.is_empty() && !digest.is_empty() =>
+            {
+                SideEffectPayloadKind::Approval(SideEffectApprovalIdentity {
+                    checkpoint_id,
+                    digest,
+                })
+            }
+            (None, None, Some("non_approval")) => SideEffectPayloadKind::NonApproval,
+            _ => SideEffectPayloadKind::LegacyUnknown,
+        };
+        Ok(StoredSideEffectPayload { payload, kind })
+    })
+    .transpose()
+}
+
 impl ArcStore {
     /// Keeps the exact payload of a journaled side effect for same-key retry after a crash
     /// without assigning a `payload_kind` (unclassified / legacy shape).
@@ -198,21 +304,7 @@ impl ArcStore {
         payload: &serde_json::Value,
         approval: Option<(&str, &str)>,
     ) -> Result<bool> {
-        let body = serde_json::to_string(payload)?;
-        let (checkpoint_id, digest, kind) = match approval {
-            Some((cp, dig)) => (Some(cp), Some(dig), "approval"),
-            None => (None, None, "non_approval"),
-        };
-        self.transaction(|tx| {
-            let n = tx.conn().execute(
-                "INSERT INTO side_effect_payloads \
-                 (idempotency_key, payload, approval_checkpoint_id, approval_digest, payload_kind) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body, checkpoint_id, digest, kind],
-            )?;
-            Ok(n == 1)
-        })
+        self.transaction(|tx| insert_side_effect_payload_with_approval(tx, key, payload, approval))
     }
 
     pub fn side_effect_payload(&self, key: &str) -> Result<Option<serde_json::Value>> {
@@ -236,46 +328,6 @@ impl ArcStore {
         &self,
         key: &str,
     ) -> Result<Option<StoredSideEffectPayload>> {
-        struct RawRow {
-            payload: String,
-            checkpoint_id: Option<String>,
-            digest: Option<String>,
-            kind: Option<String>,
-        }
-        let row: Option<RawRow> = self.read_transaction(|tx| {
-            Ok(tx
-                .conn()
-                .query_row(
-                    "SELECT payload, approval_checkpoint_id, approval_digest, payload_kind \
-                     FROM side_effect_payloads WHERE idempotency_key = ?1",
-                    params![key],
-                    |r| {
-                        Ok(RawRow {
-                            payload: r.get(0)?,
-                            checkpoint_id: r.get(1)?,
-                            digest: r.get(2)?,
-                            kind: r.get(3)?,
-                        })
-                    },
-                )
-                .optional()?)
-        })?;
-        row.map(|r| {
-            let payload = serde_json::from_str(&r.payload)?;
-            let kind = match (r.checkpoint_id, r.digest, r.kind.as_deref()) {
-                (Some(checkpoint_id), Some(digest), Some("approval") | None)
-                    if !checkpoint_id.is_empty() && !digest.is_empty() =>
-                {
-                    SideEffectPayloadKind::Approval(SideEffectApprovalIdentity {
-                        checkpoint_id,
-                        digest,
-                    })
-                }
-                (None, None, Some("non_approval")) => SideEffectPayloadKind::NonApproval,
-                _ => SideEffectPayloadKind::LegacyUnknown,
-            };
-            Ok(StoredSideEffectPayload { payload, kind })
-        })
-        .transpose()
+        self.read_transaction(|tx| load_side_effect_payload_with_approval(tx, key))
     }
 }
