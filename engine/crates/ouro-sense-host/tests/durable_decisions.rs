@@ -11,8 +11,8 @@ mod common;
 use common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
 use ouro_core::exec::{
-    CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    SeqRng, StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, SeqRng, StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{ContentBlock as Block, Effect, Message, ToolDescriptor};
@@ -4720,7 +4720,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     let runs = Arc::new(AtomicUsize::new(0));
     let runs_c = Arc::clone(&runs);
     let mut runner = echo_runner();
-    Arc::get_mut(&mut runner).unwrap().run = Box::new(move |_| {
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(move |_, _| {
         runs_c.fetch_add(1, Ordering::SeqCst);
         TurnReply::Text("ordinary text that must not reuse approval key".into())
     });
@@ -4797,7 +4797,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         let cp_id_c = cp_a.id.clone();
         let cp_dig_c = cp_a.digest.clone();
         let mut runner_rev = echo_runner();
-        Arc::get_mut(&mut runner_rev).unwrap().run = Box::new(move |_| {
+        Arc::get_mut(&mut runner_rev).unwrap().run = Box::new(move |_, _| {
             TurnReply::NeedsApproval(ApprovalPrompt {
                 checkpoint_id: cp_id_c.clone(),
                 digest: cp_dig_c.clone(),
