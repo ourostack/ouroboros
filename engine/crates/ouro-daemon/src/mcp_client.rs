@@ -12,6 +12,12 @@
 //!   minute, 2 seconds apart) so a broken server never becomes a loop of spawns. A call the
 //!   server died during runs again only when its tool is read-only or idempotent; otherwise the
 //!   error says what happened and that the server is back.
+//! - A server that comes back may list its tools differently, so a call is checked against the
+//!   tool list of the connection it is sent on, read with that connection. Ouro sends nothing
+//!   for a tool the server no longer offers, for arguments that don't fit the tool's input
+//!   schema there (required arguments and top-level types), or for a tool that now needs
+//!   approval the call doesn't have, and runs a call again only when the tool was and still is
+//!   marked read-only or idempotent. The error says what changed and what to do next.
 //! - `status_snapshot()` and `diagnostics()` check each stdio process as they read, so status
 //!   never calls an exited server connected, and report `restarts`, `last_error`, the process id
 //!   and the end of a stopped server's stderr.
@@ -335,6 +341,16 @@ impl ServerSlot {
         self.last_stderr = stderr;
     }
 
+    /// What the server's tool list says about `tool` (its name on the server), or `None` when
+    /// the list leaves it out. While the server is connected, the list is that connection's.
+    /// A name listed twice reads as its last listing, as the routes keep it.
+    fn contract(&self, tool: &str) -> Option<ToolContract> {
+        self.tools
+            .iter()
+            .rfind(|t| t.name == tool)
+            .map(|t| ToolContract::of(t, self.entry.require_approval))
+    }
+
     /// Spends one restart.
     fn spend_restart(&mut self, now: Instant, window: Duration) {
         self.recent_restarts
@@ -398,13 +414,35 @@ impl ServerSlot {
     }
 }
 
-#[derive(Clone)]
-struct ToolRoute {
-    server_idx: usize,
-    original_tool: String,
+/// What a server's tool list says about one of its tools: the contract a call to it is
+/// checked and sent under. A restarted server may list a different one, or none.
+#[derive(Debug, Clone, PartialEq)]
+struct ToolContract {
+    /// The tool's name on its server.
+    name: String,
     input_schema: Value,
     /// Read-only or idempotent: safe to run again when the server died during the call.
     repeatable: bool,
+    /// Marked destructive on a server configured to require approval, so the policy asks a
+    /// person before a call runs.
+    needs_approval: bool,
+}
+
+impl ToolContract {
+    fn of(tool: &Tool, require_approval: bool) -> Self {
+        Self {
+            name: tool.name.clone(),
+            input_schema: normalize_input_schema(&tool.input_schema),
+            repeatable: tool.read_only_hint() || tool.idempotent_hint(),
+            needs_approval: classify_tool_effect(tool, require_approval).1,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ToolRoute {
+    server_idx: usize,
+    contract: ToolContract,
 }
 
 struct InnerState {
@@ -427,9 +465,7 @@ impl InnerState {
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        original_tool: tool.name.clone(),
-                        input_schema: normalize_input_schema(&tool.input_schema),
-                        repeatable: tool.read_only_hint() || tool.idempotent_hint(),
+                        contract: ToolContract::of(tool, slot.entry.require_approval),
                     },
                 );
             }
@@ -713,16 +749,98 @@ fn normalize_input_schema(schema: &Value) -> Value {
     }
 }
 
-fn missing_required(schema: &Value, args: &Value) -> Vec<String> {
-    let Some(required) = schema.get("required").and_then(Value::as_array) else {
-        return Vec::new();
+/// What a JSON value is, for a message: "a string", "an integer", "null".
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "an integer",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Whether `value` has JSON Schema type `ty`, or `None` for a type name this doesn't know.
+fn has_type(value: &Value, ty: &str) -> Option<bool> {
+    Some(match ty {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        // JSON Schema counts 2.0 as an integer.
+        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        _ => return None,
+    })
+}
+
+/// JSON Schema type `ty` as a message names it: "a string", "an integer", "null".
+fn type_phrase(ty: &str) -> String {
+    match ty {
+        "integer" | "object" | "array" => format!("an {ty}"),
+        "null" => "null".into(),
+        _ => format!("a {ty}"),
+    }
+}
+
+/// Why `args` don't fit `schema`, a tool's input schema, one clause each; empty when they
+/// fit. It checks what a mistaken or stale call gets wrong: that the arguments are an object,
+/// that every required argument is there (null counts as missing), and that each top-level
+/// argument has a type its schema allows. A null optional argument, a type this doesn't know,
+/// nested values and other keywords are left to the server.
+fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
+    let Some(given) = args.as_object() else {
+        return vec![format!(
+            "the arguments must be an object, not {}",
+            json_kind(args)
+        )];
     };
-    required
-        .iter()
+    let mut problems = Vec::new();
+    let missing: Vec<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
-        .filter(|k| args.get(k).is_none_or(Value::is_null))
-        .map(String::from)
-        .collect()
+        .filter(|k| given.get(*k).is_none_or(Value::is_null))
+        .map(|k| format!("`{k}`"))
+        .collect();
+    match missing.as_slice() {
+        [] => {}
+        [one] => problems.push(format!("missing required argument {one}")),
+        all => problems.push(format!("missing required arguments {}", all.join(", "))),
+    }
+    let properties = schema.get("properties").and_then(Value::as_object);
+    for (name, value) in given {
+        // A null reads as not given: missing above when it is required, fine otherwise.
+        if value.is_null() {
+            continue;
+        }
+        let Some(declared) = properties
+            .and_then(|p| p.get(name))
+            .and_then(|p| p.get("type"))
+        else {
+            continue;
+        };
+        let types: Vec<&str> = match declared {
+            Value::String(ty) => vec![ty.as_str()],
+            Value::Array(tys) => tys.iter().filter_map(Value::as_str).collect(),
+            _ => continue,
+        };
+        let fits: Option<Vec<bool>> = types.iter().map(|ty| has_type(value, ty)).collect();
+        if fits.is_some_and(|fits| !fits.is_empty() && !fits.contains(&true)) {
+            let allowed: Vec<String> = types.iter().map(|ty| type_phrase(ty)).collect();
+            problems.push(format!(
+                "`{name}` must be {}, not {}",
+                allowed.join(" or "),
+                json_kind(value)
+            ));
+        }
+    }
+    problems
 }
 
 fn tool_description(server: &str, tool: &Tool) -> String {
@@ -989,16 +1107,118 @@ struct Lost<'a> {
 }
 
 /// A connection to call on. `restarted_because` is set when getting it took a restart, and
-/// says why the server had been down.
+/// says why the server had been down. `contract` is what the connection's tool list says
+/// about the tool being called, read with the connection, or `None` when the list leaves the
+/// tool out.
 struct Live {
     client: Arc<Client>,
     restarted_because: Option<String>,
+    contract: Option<ToolContract>,
 }
 
 /// No connection: why the server is down, and what Ouro did about it.
 struct NotLive {
     down: String,
     outcome: String,
+}
+
+/// Why a call is not sent under the contract its connection lists for its tool now.
+#[derive(Debug, PartialEq, Eq)]
+enum Breach {
+    /// The server no longer lists the tool.
+    Gone,
+    /// The tool now needs approval, and the call has none.
+    NeedsApproval,
+    /// The arguments don't fit the tool's input schema there.
+    Arguments(Vec<String>),
+}
+
+impl Breach {
+    /// Why, as a clause that names the server as `server` and the tool as `tool`.
+    fn reason(&self, server: &str, tool: &str) -> String {
+        match self {
+            Breach::Gone => format!("{server} no longer offers {tool}"),
+            Breach::NeedsApproval => {
+                format!("{server} now marks {tool} destructive, so calling it needs approval")
+            }
+            Breach::Arguments(problems) => {
+                format!(
+                    "{server} changed what {tool} takes: {}",
+                    problems.join("; ")
+                )
+            }
+        }
+    }
+}
+
+/// The contract a call is sent under: `listed`, what the connection it would go to lists for
+/// its tool (`None` when it leaves the tool out), unless that refuses a call planned under
+/// `planned` with `args`. The two differ only when the server came back with a new tool
+/// list since the call was planned.
+fn recheck(
+    planned: &ToolContract,
+    listed: Option<ToolContract>,
+    args: &Value,
+    approved: bool,
+) -> Result<ToolContract, Breach> {
+    let listed = listed.ok_or(Breach::Gone)?;
+    if listed.needs_approval && !planned.needs_approval && !approved {
+        return Err(Breach::NeedsApproval);
+    }
+    let problems = argument_problems(&listed.input_schema, args);
+    if !problems.is_empty() {
+        return Err(Breach::Arguments(problems));
+    }
+    Ok(listed)
+}
+
+/// The reply to a call Ouro did not send, because the server it would go to came back listing
+/// its tool differently. `restarted_because` says why the server was down when this call
+/// restarted it; `None` when an earlier call did.
+fn not_sent(
+    call: &str,
+    server: &str,
+    revival: Revival,
+    restarted_because: Option<&str>,
+    breach: &Breach,
+) -> String {
+    let restart = match restarted_because {
+        Some(why) => format!(
+            "Ouro {} the server for this call because it was down: {why}.",
+            revival.done
+        ),
+        None => format!("Its tools changed when Ouro {} it.", revival.done),
+    };
+    let next = match breach {
+        Breach::Gone => "Your tool list shows what the server offers now.".to_string(),
+        Breach::NeedsApproval => format!("Call `{call}` again to ask for approval."),
+        Breach::Arguments(_) => {
+            format!("Call `{call}` again with arguments that fit its new input schema.")
+        }
+    };
+    format!(
+        "`{call}` did not run, because {}. {restart} {next}",
+        breach.reason(&format!("the `{server}` MCP server"), "it")
+    )
+}
+
+/// The reply to a call whose server stopped during it and came back listing its tool
+/// differently, so Ouro did not run it again. `head` says the call may not have finished.
+fn not_run_again(head: &str, call: &str, revival: Revival, breach: &Breach) -> String {
+    let next = match breach {
+        Breach::Gone => {
+            "Check whether it took effect; your tool list shows what the server offers now."
+        }
+        Breach::NeedsApproval => "Check whether it took effect before you call it again.",
+        Breach::Arguments(_) => {
+            "Check whether it took effect before you call it again with arguments that fit its new input schema."
+        }
+    };
+    format!(
+        "{head} Ouro {} it and it is running again, but did not run the call again, because {}. {next}",
+        revival.done,
+        breach.reason("it", &format!("`{call}`"))
+    )
 }
 
 impl McpClientTools {
@@ -1210,11 +1430,13 @@ impl McpClientTools {
         }
     }
 
-    /// A connection to server `idx` that is up. When the server is down (its process exited,
-    /// its connection closed, or `lost` is the connection a call just saw fail), this retires
-    /// the dead connection, reaping its process, and starts the server again once if the
-    /// restart policy allows, first waiting out the backoff.
-    fn live_client(&self, idx: usize, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
+    /// A connection to server `idx` that is up, with what its tool list says about `tool` (the
+    /// tool's name on the server), read at the same moment so a call is checked against the
+    /// list of the connection it is sent on. When the server is down (its process exited, its
+    /// connection closed, or `lost` is the connection a call just saw fail), this retires the
+    /// dead connection, reaping its process, and starts the server again once if the restart
+    /// policy allows, first waiting out the backoff.
+    fn live_client(&self, idx: usize, tool: &str, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
         let shut_down = || NotLive {
             down: "Ouro shut its MCP servers down".into(),
             outcome: String::new(),
@@ -1246,6 +1468,7 @@ impl McpClientTools {
                             return Ok(Live {
                                 client: live,
                                 restarted_because: None,
+                                contract: slot.contract(tool),
                             });
                         }
                         gone => {
@@ -1334,11 +1557,14 @@ impl McpClientTools {
                     client: Arc::clone(&conn.client),
                     stdio: conn.stdio,
                 };
-                // The restarted server may list different tools.
+                // The restarted server may list different tools, so the call is checked
+                // against what it lists now.
+                let contract = slot.contract(tool);
                 inner.rebuild_routes();
                 Ok(Live {
                     client: conn.client,
                     restarted_because: Some(down),
+                    contract,
                 })
             }
             Err(failure) => {
@@ -1611,21 +1837,23 @@ impl ToolExecutor for McpClientTools {
         let Some((route, server, revival)) = found else {
             return ToolOutcome::error(format!("unknown or disconnected MCP tool `{}`", call.name));
         };
-        let missing = missing_required(&route.input_schema, &call.input);
-        if !missing.is_empty() {
-            return ToolOutcome::error(format!(
-                "missing required argument(s) for `{}`: {}",
-                call.name,
-                missing.join(", ")
-            ));
-        }
         let args = if call.input.is_null() {
             json!({})
         } else {
             call.input.clone()
         };
+        // Checked against the tool as listed, before anything restarts a stopped server.
+        let problems = argument_problems(&route.contract.input_schema, &args);
+        if !problems.is_empty() {
+            return ToolOutcome::error(format!(
+                "`{}` did not run, because its arguments don't fit its input schema: {}.",
+                call.name,
+                problems.join("; ")
+            ));
+        }
+        let planned = route.contract;
 
-        let first = match self.live_client(route.server_idx, None) {
+        let first = match self.live_client(route.server_idx, &planned.name, None) {
             Ok(live) => live,
             Err(not) => {
                 return self.failure(&format!(
@@ -1634,7 +1862,21 @@ impl ToolExecutor for McpClientTools {
                 ));
             }
         };
-        let lost = match first.client.call_tool(&route.original_tool, args.clone()) {
+        // A server that came back since the call was planned may list the tool differently,
+        // or not at all: the call is sent only under what this connection lists.
+        let contract = match recheck(&planned, first.contract, &args, ctx.approved) {
+            Ok(contract) => contract,
+            Err(breach) => {
+                return self.failure(&not_sent(
+                    &call.name,
+                    &server,
+                    revival,
+                    first.restarted_because.as_deref(),
+                    &breach,
+                ));
+            }
+        };
+        let lost = match first.client.call_tool(&contract.name, args.clone()) {
             Ok(result) => {
                 let note = first.restarted_because.map(|why| {
                     format!(
@@ -1654,6 +1896,7 @@ impl ToolExecutor for McpClientTools {
         // unknown: it runs again only when the tool says repeating it is safe.
         let second = self.live_client(
             route.server_idx,
+            &contract.name,
             Some(Lost {
                 client: &first.client,
                 reason: lost.clone(),
@@ -1671,13 +1914,29 @@ impl ToolExecutor for McpClientTools {
             Ok(live) => live,
             Err(not) => return self.failure(&format!("{head} {}", not.outcome)),
         };
-        if !route.repeatable {
+        if !contract.repeatable {
             return self.failure(&format!(
                 "{head} Ouro {} it and it is running again, but did not run the call again, because `{}` is not marked read-only or idempotent. Check whether it took effect before you call it again.",
                 revival.done, call.name
             ));
         }
-        match second.client.call_tool(&route.original_tool, args) {
+        // Repeating is safe only if the server still says so as it lists the tool now, and the
+        // call still fits what it lists.
+        let again = match second.contract {
+            Some(listed) if !listed.repeatable => {
+                return self.failure(&format!(
+                    "{head} Ouro {} it and it is running again, but did not run the call again, because it no longer marks `{}` read-only or idempotent. Check whether it took effect before you call it again.",
+                    revival.done, call.name
+                ));
+            }
+            listed => match recheck(&contract, listed, &args, ctx.approved) {
+                Ok(again) => again,
+                Err(breach) => {
+                    return self.failure(&not_run_again(&head, &call.name, revival, &breach));
+                }
+            },
+        };
+        match second.client.call_tool(&again.name, args) {
             Ok(result) => self.outcome(
                 &result,
                 Some(format!(
@@ -1783,6 +2042,290 @@ mod tests {
         slot.spend_restart(t0 + Duration::from_secs(61), window);
         assert_eq!(slot.restarts, 3);
         assert_eq!(slot.recent_restarts.len(), 2);
+    }
+
+    fn tool(value: Value) -> Tool {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn entry(transport: McpEntryTransport, require_approval: bool) -> McpServerEntry {
+        McpServerEntry {
+            name: "mock".into(),
+            transport,
+            require_approval,
+        }
+    }
+
+    fn stdio() -> McpEntryTransport {
+        McpEntryTransport::Stdio {
+            command: "mock".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        }
+    }
+
+    fn by_id(required: &[&str]) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "version": {"type": "integer"}},
+            "required": required,
+        })
+    }
+
+    #[test]
+    fn a_tool_contract_reads_the_schema_hints_and_approval_a_call_depends_on() {
+        let peek = ToolContract::of(
+            &tool(
+                json!({"name": "peek", "inputSchema": {}, "annotations": {"readOnlyHint": true}}),
+            ),
+            true,
+        );
+        assert_eq!(
+            peek,
+            ToolContract {
+                name: "peek".into(),
+                input_schema: json!({"type": "object"}),
+                repeatable: true,
+                needs_approval: false,
+            }
+        );
+        let set = json!({"name": "set", "annotations": {"idempotentHint": true, "destructiveHint": true}});
+        let guarded = ToolContract::of(&tool(set.clone()), true);
+        assert!(guarded.repeatable && guarded.needs_approval, "{guarded:?}");
+        assert_eq!(
+            guarded.input_schema,
+            json!({"type": "object", "properties": {}})
+        );
+        // A server that doesn't require approval runs destructive tools without asking.
+        assert!(!ToolContract::of(&tool(set), false).needs_approval);
+        let poke = ToolContract::of(&tool(json!({"name": "poke"})), true);
+        assert!(!poke.repeatable && !poke.needs_approval, "{poke:?}");
+    }
+
+    #[test]
+    fn a_slot_reads_a_contract_from_its_tool_list_as_the_routes_do() {
+        let mut slot = ServerSlot::new(entry(stdio(), true));
+        slot.tools = vec![
+            tool(json!({"name": "dup", "annotations": {"readOnlyHint": true}})),
+            tool(json!({"name": "other"})),
+            tool(json!({"name": "dup", "annotations": {"destructiveHint": true}})),
+        ];
+        assert_eq!(slot.contract("gone"), None);
+        let dup = slot.contract("dup").unwrap();
+        assert!(!dup.repeatable && dup.needs_approval, "{dup:?}");
+
+        let mut inner = InnerState {
+            attempted: true,
+            closed: false,
+            slots: vec![slot],
+            routes: HashMap::new(),
+            config_diagnostics: Vec::new(),
+            runtime_diagnostics: Vec::new(),
+        };
+        inner.rebuild_routes();
+        for name in ["dup", "other"] {
+            let route = &inner.routes[&exposed_name("mock", name)];
+            assert_eq!(route.server_idx, 0);
+            assert_eq!(
+                Some(&route.contract),
+                inner.slots[0].contract(name).as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn arguments_are_checked_for_required_names_and_top_level_types() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "count": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "flag": {"type": "boolean"},
+                "tags": {"type": "array"},
+                "meta": {"type": "object"},
+                "note": {"type": ["string", "null"]},
+                "free": {},
+                "custom": {"type": "custom"},
+                "mixed": {"type": ["string", "custom"]},
+                "empty": {"type": []},
+                "odd": {"type": 7},
+            },
+            "required": ["id", "count"],
+        });
+        // Integers may be written 2.0, a null optional argument reads as not given, and
+        // types this doesn't know, untyped properties and undeclared names pass.
+        let fits = json!({
+            "id": "a", "count": 2.0, "ratio": 1, "flag": true, "tags": [], "meta": {},
+            "note": null, "free": 1, "custom": 1, "mixed": 1, "empty": 1, "odd": 1, "extra": 1,
+        });
+        assert_eq!(argument_problems(&schema, &fits), Vec::<String>::new());
+        assert_eq!(
+            argument_problems(&schema, &json!({"id": "a"})),
+            ["missing required argument `count`"]
+        );
+        assert_eq!(
+            argument_problems(&schema, &json!({"id": null})),
+            ["missing required arguments `id`, `count`"]
+        );
+        let wrong = json!({
+            "id": 7, "count": 2.5, "ratio": "x", "flag": "yes", "tags": {}, "meta": [],
+            "note": false,
+        });
+        let mut problems = argument_problems(&schema, &wrong);
+        problems.sort();
+        assert_eq!(
+            problems,
+            [
+                "`count` must be an integer, not a number",
+                "`flag` must be a boolean, not a string",
+                "`id` must be a string, not an integer",
+                "`meta` must be an object, not an array",
+                "`note` must be a string or null, not a boolean",
+                "`ratio` must be a number, not a string",
+                "`tags` must be an array, not an object",
+            ]
+        );
+        assert_eq!(
+            argument_problems(&json!({"type": "object"}), &json!([1])),
+            ["the arguments must be an object, not an array"]
+        );
+        assert_eq!(
+            argument_problems(&json!({"type": "object"}), &json!("go")),
+            ["the arguments must be an object, not a string"]
+        );
+        assert_eq!(
+            argument_problems(&json!({"type": "object"}), &Value::Null),
+            ["the arguments must be an object, not null"]
+        );
+        // With no `required` or `properties`, any object fits.
+        assert!(argument_problems(&json!({"type": "object"}), &json!({"x": 1})).is_empty());
+    }
+
+    #[test]
+    fn a_call_is_sent_only_under_the_contract_its_connection_lists() {
+        let planned = ToolContract {
+            name: "do_thing".into(),
+            input_schema: by_id(&["id"]),
+            repeatable: true,
+            needs_approval: false,
+        };
+        let args = json!({"id": "a"});
+        // Unchanged, or changed in ways the call still fits: sent under what is listed now.
+        assert_eq!(
+            recheck(&planned, Some(planned.clone()), &args, false),
+            Ok(planned.clone())
+        );
+        let unsafe_now = ToolContract {
+            repeatable: false,
+            ..planned.clone()
+        };
+        assert_eq!(
+            recheck(&planned, Some(unsafe_now.clone()), &args, false),
+            Ok(unsafe_now)
+        );
+
+        assert_eq!(recheck(&planned, None, &args, false), Err(Breach::Gone));
+
+        let guarded = ToolContract {
+            needs_approval: true,
+            ..planned.clone()
+        };
+        assert_eq!(
+            recheck(&planned, Some(guarded.clone()), &args, false),
+            Err(Breach::NeedsApproval)
+        );
+        // Not when a person approved the call, or the policy already asked when it was planned.
+        assert_eq!(
+            recheck(&planned, Some(guarded.clone()), &args, true),
+            Ok(guarded.clone())
+        );
+        assert_eq!(
+            recheck(&guarded, Some(guarded.clone()), &args, false),
+            Ok(guarded)
+        );
+
+        let stricter = ToolContract {
+            input_schema: by_id(&["id", "version"]),
+            ..planned.clone()
+        };
+        assert_eq!(
+            recheck(&planned, Some(stricter.clone()), &args, false),
+            Err(Breach::Arguments(vec![
+                "missing required argument `version`".into()
+            ]))
+        );
+        assert_eq!(
+            recheck(
+                &planned,
+                Some(stricter.clone()),
+                &json!({"id": "a", "version": 2}),
+                false
+            ),
+            Ok(stricter)
+        );
+    }
+
+    #[test]
+    fn a_call_not_sent_or_not_run_again_says_what_changed_and_what_to_do() {
+        let restart = Revival::of(&entry(stdio(), false));
+        let reconnect = Revival::of(&entry(
+            McpEntryTransport::Http {
+                url: "https://mcp.example.test/mcp".into(),
+                headers: Vec::new(),
+            },
+            false,
+        ));
+        let arguments = Breach::Arguments(vec![
+            "missing required argument `version`".into(),
+            "`id` must be a string, not an integer".into(),
+        ]);
+
+        assert_eq!(
+            not_sent(
+                "mcp__mock__read_item",
+                "mock",
+                restart,
+                Some("the server process exited (exit status: 1)"),
+                &Breach::Gone
+            ),
+            "`mcp__mock__read_item` did not run, because the `mock` MCP server no longer offers it. Ouro restarted the server for this call because it was down: the server process exited (exit status: 1). Your tool list shows what the server offers now."
+        );
+        assert_eq!(
+            not_sent(
+                "mcp__mock__do_thing",
+                "mock",
+                reconnect,
+                None,
+                &Breach::NeedsApproval
+            ),
+            "`mcp__mock__do_thing` did not run, because the `mock` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro reconnected to it. Call `mcp__mock__do_thing` again to ask for approval."
+        );
+        assert_eq!(
+            not_sent("mcp__mock__read_item", "mock", restart, None, &arguments),
+            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: missing required argument `version`; `id` must be a string, not an integer. Its tools changed when Ouro restarted it. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
+        );
+
+        let head = "`mcp__mock__x` may not have finished, because the `mock` MCP server stopped during the call: the connection closed.";
+        assert_eq!(
+            not_run_again(head, "mcp__mock__x", restart, &Breach::Gone),
+            format!(
+                "{head} Ouro restarted it and it is running again, but did not run the call again, because it no longer offers `mcp__mock__x`. Check whether it took effect; your tool list shows what the server offers now."
+            )
+        );
+        assert_eq!(
+            not_run_again(head, "mcp__mock__x", reconnect, &Breach::NeedsApproval),
+            format!(
+                "{head} Ouro reconnected to it and it is running again, but did not run the call again, because it now marks `mcp__mock__x` destructive, so calling it needs approval. Check whether it took effect before you call it again."
+            )
+        );
+        assert_eq!(
+            not_run_again(head, "mcp__mock__x", restart, &arguments),
+            format!(
+                "{head} Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__mock__x` takes: missing required argument `version`; `id` must be a string, not an integer. Check whether it took effect before you call it again with arguments that fit its new input schema."
+            )
+        );
     }
 
     #[test]
