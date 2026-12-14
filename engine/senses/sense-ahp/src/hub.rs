@@ -109,6 +109,10 @@ pub struct InboundJob {
     /// The turn to fail with `chat/error` if delivery cannot succeed. A prompt whose turn has
     /// already ended (a client cancelled it) is not sent.
     pub turn_id: Option<String>,
+    /// The id of the steering message this job carries. It stays the chat's pending steering
+    /// message until the host acknowledges it, and is not sent once a client removed or
+    /// replaced it.
+    pub steering: Option<String>,
 }
 
 /// Work for the thread that talks to the host, in the order the hub produced it, so a
@@ -198,6 +202,14 @@ struct QueuedItem {
     attachments: Attachments,
 }
 
+/// A steering message the host has not acknowledged yet.
+struct PendingSteer {
+    item: QueuedItem,
+    /// A delivery is queued or under way. False once one failed and the message waits for
+    /// the running turn to end (or for a client to send it again).
+    sending: bool,
+}
+
 pub(crate) struct Chat {
     uri: String,
     title: String,
@@ -205,6 +217,9 @@ pub(crate) struct Chat {
     turns: Vec<Value>,
     active: Option<ActiveTurn>,
     queued: VecDeque<QueuedItem>,
+    /// AHP's single steering slot: the steering message waiting for the host to take it,
+    /// which clients see as the chat's `steeringMessage` until then.
+    steering: Option<PendingSteer>,
     seen: HashSet<String>,
     /// Index in `turns` of the oldest turn clients have loaded; older ones arrive through
     /// `fetchTurns`.
@@ -226,6 +241,7 @@ impl Chat {
             turns: Vec::new(),
             active: None,
             queued: VecDeque::new(),
+            steering: None,
             seen: HashSet::new(),
             loaded_from: 0,
             approvals: Vec::new(),
@@ -577,6 +593,12 @@ impl State {
                             .collect();
                         obj.insert("queuedMessages".into(), Value::Array(q));
                     }
+                    if let Some(s) = &c.steering {
+                        obj.insert(
+                            "steeringMessage".into(),
+                            json!({"id": s.item.id, "message": to_json(&s.item.message)}),
+                        );
+                    }
                 }
                 let st: ChatState = typed(v)?;
                 SnapshotState::Chat(Box::new(st))
@@ -742,16 +764,29 @@ impl State {
         self.start_next_queued(chat_uri);
     }
 
+    /// Starts the chat's next pending message as a turn when no turn runs. A steering message
+    /// the host never took goes first, since it was meant for the turn that just ended; one
+    /// still being sent waits for the host's answer.
     fn start_next_queued(&mut self, chat_uri: &str) {
         if self.closed || self.paused {
             return;
         }
-        let item = match self.chats.get_mut(chat_uri) {
-            Some(c) if c.active.is_none() => c.queued.pop_front(),
+        let next = match self.chats.get_mut(chat_uri) {
+            Some(c) if c.active.is_none() => {
+                if c.steering.as_ref().is_some_and(|s| !s.sending) {
+                    c.steering
+                        .take()
+                        .map(|s| (s.item, PendingMessageKind::Steering))
+                } else {
+                    c.queued
+                        .pop_front()
+                        .map(|item| (item, PendingMessageKind::Queued))
+                }
+            }
             _ => None,
         };
-        if let Some(item) = item {
-            self.consume_pending(chat_uri, item, PendingMessageKind::Queued);
+        if let Some((item, kind)) = next {
+            self.consume_pending(chat_uri, item, kind);
         }
     }
 
@@ -795,7 +830,82 @@ impl State {
             params,
             chat: chat_uri.into(),
             turn_id: Some(turn_id),
+            steering: None,
         });
+    }
+
+    /// Hands a steering message to the host to add to the running turn
+    /// (`transport_meta.mode = "steer"`), so it reaches the turn before its next step instead
+    /// of waiting for a turn of its own. It becomes the chat's pending steering message,
+    /// replacing any earlier one as AHP's single steering slot does, and stays pending until
+    /// the host acknowledges it (see [`Hub::steering_delivered`]).
+    fn steer(&mut self, chat_uri: &str, item: QueuedItem) {
+        let params = inbound_for(
+            &PromptSource {
+                chat: chat_uri,
+                client_id: &item.client_id,
+                client_seq: None,
+                item_id: &item.id,
+                pending: true,
+                steer: true,
+                sent_at: now_ms(),
+            },
+            &item.message,
+            &item.attachments,
+        );
+        let id = item.id.clone();
+        if let Some(chat) = self.chats.get_mut(chat_uri) {
+            chat.steering = Some(PendingSteer {
+                item,
+                sending: true,
+            });
+        }
+        self.deliver(InboundJob {
+            params,
+            chat: chat_uri.into(),
+            turn_id: None,
+            steering: Some(id),
+        });
+    }
+
+    /// Tells the running turn `turn_id` that steering message `id` did not reach the host, as
+    /// a `systemNotification` part (a status line that leaves the turn running) whose
+    /// `_meta["ouro.steering"]` names the message, the reason and whether it is still pending.
+    fn note_steering(
+        &mut self,
+        chat_uri: &str,
+        turn_id: &str,
+        id: &str,
+        message: &Message,
+        failure: &str,
+    ) {
+        let pending = self
+            .chats
+            .get(chat_uri)
+            .and_then(|c| c.steering.as_ref())
+            .is_some_and(|s| s.item.id == id);
+        let quoted = match excerpt(&clean_prompt(message).text) {
+            words if words.is_empty() => String::new(),
+            words => format!(" \"{words}\""),
+        };
+        let content = if pending {
+            format!(
+                "Your steering message{quoted} has not reached Ouroboros yet ({failure}). It \
+                 stays pending and runs as soon as this turn ends."
+            )
+        } else {
+            format!(
+                "Ouroboros refused your steering message{quoted} ({failure}), so it was not \
+                 added to this turn."
+            )
+        };
+        let steering = json!({"id": id, "pending": pending, "reason": failure});
+        self.push_part(
+            chat_uri,
+            turn_id,
+            json!({"kind": "systemNotification", "content": content,
+                "_meta": {"ouro.steering": steering}}),
+        );
     }
 
     fn push_part(&mut self, chat_uri: &str, turn_id: &str, part: Value) {
@@ -1111,6 +1221,19 @@ fn card_markdown(ui: &ComposedUi) -> String {
         s.push_str(&format!("\n- {}: {}", f.label, f.value));
     }
     s
+}
+
+/// The longest excerpt of a message quoted back to its sender, in characters.
+const EXCERPT_CHARS: usize = 80;
+
+/// The start of `text` on one line, for quoting a message back to the person who sent it.
+fn excerpt(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= EXCERPT_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(EXCERPT_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// Copies `extra`'s fields into `target` (both JSON objects).
@@ -1774,6 +1897,85 @@ impl Hub {
             );
         }
     }
+
+    /// Whether steering message `id` still waits for the host: a client can remove or replace
+    /// it before it is sent.
+    pub(crate) fn is_steering_pending(&self, chat: &str, id: &str) -> bool {
+        self.lock()
+            .chats
+            .get(chat)
+            .and_then(|c| c.steering.as_ref())
+            .is_some_and(|s| s.item.id == id)
+    }
+
+    /// The host acknowledged steering message `id`. Only now does it leave the chat's pending
+    /// state, with `chat/pendingMessageRemoved`.
+    pub(crate) fn steering_delivered(&self, chat: &str, id: &str) {
+        let mut st = self.lock();
+        let taken = st
+            .chats
+            .get_mut(chat)
+            .filter(|c| c.steering.as_ref().is_some_and(|s| s.item.id == id))
+            .and_then(|c| c.steering.take())
+            .is_some();
+        if taken {
+            st.publish(
+                chat,
+                json!({"type": "chat/pendingMessageRemoved", "kind": "steering", "id": id}),
+                None,
+            );
+        }
+    }
+
+    /// Steering message `id` did not reach the host, for `failure`, and never disappears
+    /// unseen. One the host may still take (`retry`) stays pending: the running turn says so
+    /// and it runs as the next turn when that turn ends, or at once when the turn ended while
+    /// it was being sent. One the host refused for good leaves the pending state: the running
+    /// turn says why, or, with none running, it shows as a turn of its own that ends with the
+    /// reason.
+    pub(crate) fn steering_failed(&self, chat: &str, id: &str, failure: &str, retry: bool) {
+        let mut st = self.lock();
+        if st.closed {
+            return;
+        }
+        let (message, turn) = {
+            let Some(c) = st.chats.get_mut(chat) else {
+                return;
+            };
+            let Some(s) = c.steering.as_mut().filter(|s| s.item.id == id) else {
+                return;
+            };
+            if retry {
+                s.sending = false;
+            }
+            let message = s.item.message.clone();
+            (message, c.active.as_ref().map(|t| t.id.clone()))
+        };
+        if retry {
+            match turn {
+                Some(turn) => st.note_steering(chat, &turn, id, &message, failure),
+                None => st.start_next_queued(chat),
+            }
+            return;
+        }
+        let Some(item) = st
+            .chats
+            .get_mut(chat)
+            .and_then(|c| c.steering.take())
+            .map(|s| s.item)
+        else {
+            return;
+        };
+        st.publish(
+            chat,
+            json!({"type": "chat/pendingMessageRemoved", "kind": "steering", "id": id}),
+            None,
+        );
+        match turn {
+            Some(turn) => st.note_steering(chat, &turn, id, &message, failure),
+            None => st.refused_turn(chat, item, failure),
+        }
+    }
 }
 
 fn is_handled_type(t: &str) -> bool {
@@ -1909,16 +2111,27 @@ impl State {
                     params,
                     chat: chat_uri.into(),
                     turn_id: Some(a.turn_id),
+                    steering: None,
                 });
                 Ok(())
             }
             StateAction::ChatPendingMessageSet(a) => {
                 self.guard_prompt(chat_uri)?;
                 let seen = format!("pending:{}", a.id);
-                if self
-                    .chats
-                    .get(chat_uri)
-                    .is_some_and(|c| c.seen.contains(&seen))
+                let steering = matches!(a.kind, PendingMessageKind::Steering);
+                // Setting again a steering message the host has not taken (a failed delivery
+                // left it pending) sends it again; any other repeat is a duplicate.
+                let again = steering
+                    && self.chats.get(chat_uri).is_some_and(|c| {
+                        c.steering
+                            .as_ref()
+                            .is_some_and(|s| s.item.id == a.id && !s.sending)
+                    });
+                if !again
+                    && self
+                        .chats
+                        .get(chat_uri)
+                        .is_some_and(|c| c.seen.contains(&seen))
                 {
                     return Ok(());
                 }
@@ -1929,6 +2142,10 @@ impl State {
                     .ok_or_else(|| AhpError::NotFound(chat_uri.into()))?;
                 chat.seen.insert(seen);
                 let busy = chat.active.is_some();
+                if steering {
+                    // AHP keeps one steering message per chat: a new one replaces the last.
+                    chat.steering = None;
+                }
                 let item = QueuedItem {
                     id: a.id.clone(),
                     message: a.message.clone(),
@@ -1942,9 +2159,10 @@ impl State {
                     to_json(&StateAction::ChatPendingMessageSet(a)),
                     Some(origin.clone()),
                 );
-                let steering_now = busy && matches!(kind, PendingMessageKind::Steering);
-                if !busy || steering_now {
-                    self.consume_pending_into_current(chat_uri, item, kind, busy);
+                if !busy {
+                    self.consume_pending(chat_uri, item, kind);
+                } else if steering {
+                    self.steer(chat_uri, item);
                 } else if let Some(c) = self.chats.get_mut(chat_uri) {
                     c.queued.push_back(item);
                 }
@@ -1955,13 +2173,19 @@ impl State {
                     .chats
                     .get_mut(chat_uri)
                     .ok_or_else(|| AhpError::NotFound(chat_uri.into()))?;
-                let before = chat.queued.len();
-                chat.queued.retain(|i| i.id != a.id);
-                if chat.queued.len() == before {
-                    return Err(AhpError::InvalidParams(format!(
-                        "no pending message `{}`",
-                        a.id
-                    )));
+                if chat.steering.as_ref().is_some_and(|s| s.item.id == a.id) {
+                    // A steering message the host has not taken yet is not sent again, and
+                    // never runs as a turn of its own.
+                    chat.steering = None;
+                } else {
+                    let before = chat.queued.len();
+                    chat.queued.retain(|i| i.id != a.id);
+                    if chat.queued.len() == before {
+                        return Err(AhpError::InvalidParams(format!(
+                            "no pending message `{}`",
+                            a.id
+                        )));
+                    }
                 }
                 self.publish(
                     chat_uri,
@@ -2165,6 +2389,7 @@ impl State {
             },
             chat: chat_uri.into(),
             turn_id: None,
+            steering: None,
         });
         if finish {
             self.end_turn(chat_uri, End::Complete, None, PeerToolError::ShuttingDown);
@@ -2192,43 +2417,27 @@ impl State {
         Ok(attachments)
     }
 
-    /// Starts a turn for an idle chat's pending message, or hands a steering message to the
-    /// host to add to the active turn (`transport_meta.mode = "steer"`), so it reaches the
-    /// running turn before its next step instead of waiting for a turn of its own.
-    fn consume_pending_into_current(
-        &mut self,
-        chat_uri: &str,
-        item: QueuedItem,
-        kind: PendingMessageKind,
-        busy: bool,
-    ) {
-        if !busy {
-            self.consume_pending(chat_uri, item, kind);
-            return;
-        }
-        self.publish(
+    /// Shows a pending message the host refused, when no turn runs to say so in, as a turn of
+    /// its own that ends with the reason (`chat/error`), as a prompt that failed would.
+    fn refused_turn(&mut self, chat_uri: &str, item: QueuedItem, failure: &str) {
+        let turn_id = self.new_id();
+        let started = iso_timestamp(now_ms());
+        self.begin_turn(
             chat_uri,
-            json!({"type": "chat/pendingMessageRemoved", "kind": "steering", "id": item.id}),
+            &turn_id,
+            &started,
+            to_json(&item.message),
             None,
+            Some(&item.id),
+            Some(item.client_id),
+            false,
         );
-        let params = inbound_for(
-            &PromptSource {
-                chat: chat_uri,
-                client_id: &item.client_id,
-                client_seq: None,
-                item_id: &item.id,
-                pending: true,
-                steer: true,
-                sent_at: now_ms(),
-            },
-            &item.message,
-            &item.attachments,
+        self.end_turn(
+            chat_uri,
+            End::Error(failure.into()),
+            None,
+            PeerToolError::ShuttingDown,
         );
-        self.deliver(InboundJob {
-            params,
-            chat: chat_uri.into(),
-            turn_id: None,
-        });
     }
 }
 
