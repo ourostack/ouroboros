@@ -26,7 +26,13 @@
 //! handed to the host with `transport_meta.mode = "steer"` ([`STEER_MODE`]), so the host adds
 //! it to the running turn before its next model step. The host decides: plain text from the
 //! client the turn is answering steers it; anything else (an attachment, another client, a
-//! turn already ending) runs next as a turn of its own.
+//! turn already ending) runs next as a turn of its own. The message stays the chat's pending
+//! `steeringMessage` until the host acknowledges it, and only then is it removed
+//! (`chat/pendingMessageRemoved`). When the host cannot take it before
+//! [`AhpSenseConfig::delivery_timeout`], the running turn gets a `systemNotification` part
+//! saying why, with `_meta["ouro.steering"]` naming the message (`id`, `pending`, `reason`).
+//! It stays pending and runs as the next turn when the running one ends, unless the host
+//! refused it for good. Sending it again (same id) tries again at once.
 //!
 //! Files a prompt carries inline (`embeddedResource` attachments) are staged in
 //! [`HubConfig::staging_root`] and reach the host as `attachment:ahp:<hash>` handles with their
@@ -56,8 +62,8 @@
 //! - Attachments sent as links (`resource`) are not fetched, and staged files are not cleaned
 //!   up; a file sent again reuses its staged copy.
 //! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
-//!   queued messages are not kept. Each chat keeps its last 200 finished turns. Without a
-//!   state file nothing is saved.
+//!   queued and pending steering messages are not kept. Each chat keeps its last 200
+//!   finished turns. Without a state file nothing is saved.
 
 mod conn;
 mod envelope;
@@ -109,7 +115,9 @@ pub struct AhpSenseConfig {
     pub hub: HubConfig,
     /// Overrides the host's heartbeat interval (tests).
     pub heartbeat_override: Option<Duration>,
-    /// How long one prompt is retried against host backpressure before the turn fails.
+    /// How long one message is retried while a retry may help (the host has no credit free,
+    /// is not connected, or refuses it as retryable) before its turn fails or, for a steering
+    /// message, the running turn is told it is still pending.
     pub delivery_timeout: Duration,
 }
 
@@ -293,33 +301,60 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
     }
 }
 
-/// Sends one job, retrying host backpressure until `timeout`. True once the host has it;
-/// false when it failed (its turn then ends with `chat/error`) or its turn ended first.
+/// Sends one job, trying again until `timeout` while a retry may help ([`retry_may_help`]).
+/// A retry reuses the idempotency key, so the host never takes a message twice. True once the
+/// host acknowledged it. A failure is never silent: a prompt's turn ends with `chat/error`,
+/// and a steering message stays pending or is refused in the running turn (see
+/// `Hub::steering_failed`). Nothing is sent once its turn ended or a client removed its
+/// steering message.
 fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration) -> bool {
-    let open = || {
-        job.turn_id
-            .as_deref()
-            .is_none_or(|turn| hub.is_turn_open(&job.chat, turn))
+    let wanted = || match (&job.steering, &job.turn_id) {
+        (Some(id), _) => hub.is_steering_pending(&job.chat, id),
+        (None, Some(turn)) => hub.is_turn_open(&job.chat, turn),
+        (None, None) => true,
     };
     let deadline = Instant::now() + timeout;
-    let failure = loop {
-        if !open() {
+    let (failure, retry) = loop {
+        if !wanted() {
             return false;
         }
-        match client.send_inbound(&job.params) {
-            Ok(_) => return true,
-            Err(ClientError::Backpressure | ClientError::NotConnected)
-                if Instant::now() < deadline && !hub.is_closed() =>
-            {
-                std::thread::sleep(Duration::from_millis(25));
+        let error = match client.send_inbound(&job.params) {
+            Ok(ack) if ack.accepted => {
+                if let Some(id) = &job.steering {
+                    hub.steering_delivered(&job.chat, id);
+                }
+                return true;
             }
-            Err(e) => break e.to_string(),
+            Ok(_) => break ("the Ouroboros host did not accept it".to_string(), false),
+            Err(e) => e,
+        };
+        let retry = retry_may_help(&error);
+        if !retry || Instant::now() >= deadline || hub.is_closed() {
+            break (error.to_string(), retry);
         }
+        std::thread::sleep(Duration::from_millis(25));
     };
-    if let Some(turn) = job.turn_id.as_deref() {
+    if let Some(id) = &job.steering {
+        hub.steering_failed(&job.chat, id, &failure, retry);
+    } else if let Some(turn) = &job.turn_id {
         hub.delivery_failed(&job.chat, turn, &failure);
     }
     false
+}
+
+/// Whether sending the same inbound again may succeed: the host had no credit free, was not
+/// connected, dropped the connection or did not answer (it may have the message, and the
+/// idempotency key makes a second copy harmless), or refused it with a code that says a retry
+/// can help (`RETRYABLE`, `BACKPRESSURE`).
+fn retry_may_help(error: &ClientError) -> bool {
+    match error {
+        ClientError::NotConnected
+        | ClientError::Backpressure
+        | ClientError::Disconnected
+        | ClientError::Timeout => true,
+        ClientError::Rejected(e) => e.is_retryable(),
+        ClientError::BadResponse(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +488,28 @@ mod tests {
             ]
         );
         hub.shutdown();
+    }
+
+    #[test]
+    fn a_message_is_sent_again_only_while_the_host_may_still_take_it() {
+        let refused = |c: i64| ClientError::Rejected(RpcError::new(c, "refused"));
+        for e in [
+            ClientError::NotConnected,
+            ClientError::Backpressure,
+            ClientError::Disconnected,
+            ClientError::Timeout,
+            refused(code::RETRYABLE),
+            refused(code::BACKPRESSURE),
+        ] {
+            assert!(retry_may_help(&e), "{e}");
+        }
+        for e in [
+            refused(code::TERMINAL),
+            refused(code::FORBIDDEN),
+            ClientError::BadResponse("not an acknowledgement".into()),
+        ] {
+            assert!(!retry_may_help(&e), "{e}");
+        }
     }
 
     #[test]
