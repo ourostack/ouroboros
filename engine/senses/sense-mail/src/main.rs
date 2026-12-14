@@ -17,7 +17,8 @@ use std::time::Duration;
 const USAGE: &str = "usage: sense-mail (--sense-socket <path> | --stdio) --token-file <path> \\
 --agent-id <id> --mailbox <addr> (--work-substrate-url <url> --api-token-file <path> | --hey-bin <path>) \\
 [--private-key-id <id> --private-key-file <path>] [--poll-secs <n>] \\
-[--sender-policies-file <path>] [--autonomy-policy-file <path>] [--state-dir <path>]
+[--sender-policies-file <path>] [--autonomy-policy-file <path>] [--state-dir <path>] \\
+[--health-listen <addr:port>]
 
   --sender-policies-file  sender policy records (a JSON list, or {\"policies\": [...]}) that
                           let known senders into the Imbox; everyone else waits in Screener
@@ -25,7 +26,10 @@ const USAGE: &str = "usage: sense-mail (--sense-socket <path> | --stdio) --token
                           mail is not gated, and the sense warns at startup
   --state-dir             where reply threads are kept (<dir>/senses/mail/threads.json), so
                           replies keep their subject and headers after a restart; defaults
-                          to the bundle state directory the token file or socket sits in";
+                          to the bundle state directory the token file or socket sits in
+  --health-listen         serve GET /health on this loopback address (such as
+                          127.0.0.1:18795) to callers on this machine, for `ouro-v2 doctor`;
+                          set `senses.mail.health_listen` in agent.json to the same address";
 
 struct StderrSink;
 
@@ -53,6 +57,7 @@ struct Args {
     sender_policies_file: Option<PathBuf>,
     autonomy_policy_file: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    health_listen: Option<String>,
     smtp_requested: bool,
 }
 
@@ -82,6 +87,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.autonomy_policy_file = Some(val("--autonomy-policy-file")?.into());
             }
             "--state-dir" => a.state_dir = Some(val("--state-dir")?.into()),
+            "--health-listen" => a.health_listen = Some(val("--health-listen")?),
             "--enable-smtp" | "--smtp-port" | "--smtp-host" => {
                 a.smtp_requested = true;
             }
@@ -120,6 +126,9 @@ fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
 fn run() -> Result<(), String> {
     let a = parse(std::env::args().skip(1))?;
     reject_embedded_smtp(a.smtp_requested).map_err(|e| e.to_string())?;
+    if let Some(listen) = &a.health_listen {
+        sense_mail::health::loopback_addrs(listen).map_err(|e| e.to_string())?;
+    }
     let connector = host_connector(&a)?;
     let token_file = a.token_file.ok_or("--token-file is required")?;
     let sense_token = read_file(&token_file, "token")?;
@@ -186,7 +195,23 @@ fn run() -> Result<(), String> {
 
     let sense = MailSense::start(cfg, &sense_token, connector, adapter, Arc::new(StderrSink))
         .map_err(|e| e.to_string())?;
+    let health = match a
+        .health_listen
+        .as_deref()
+        .map(|listen| sense.serve_health(listen))
+    {
+        None => None,
+        Some(Ok(server)) => Some(server),
+        Some(Err(e)) => {
+            sense.stop();
+            return Err(format!("cannot serve /health: {e}"));
+        }
+    };
     sense.wait_for_shutdown();
+    // First: the health server's probe of the link must not hold the sense open.
+    if let Some(server) = health {
+        server.stop();
+    }
     sense.stop();
     Ok(())
 }

@@ -10,10 +10,15 @@
 //! of the message it answers ([`threads`]), kept under the bundle state directory so they
 //! survive a restart. Screener notices are owner-private ([`OWNER_PRIVATE_SCREENER`]): a reply
 //! to one is acknowledged and never emailed to the unscreened sender.
+//!
+//! **Health on loopback.** With `--health-listen`, the sense serves `GET /health` ([`health`]) to
+//! callers on this machine: its link to the daemon, sends and mailbox reads failing in a row,
+//! and when mail last arrived, as counts and times only.
 
 pub mod adapters;
 pub mod contract;
 pub mod crypto;
+pub mod health;
 pub mod policy;
 pub mod sense;
 pub mod threads;
@@ -33,6 +38,7 @@ pub use contract::{
     normalize_mail_address, reject_embedded_smtp,
 };
 pub use crypto::{CryptoError, decrypt_mail_payload, encrypt_for_mail_key, generate_rsa_keypair};
+pub use health::{HealthServer, MailHealth, MailHealthReport};
 pub use policy::{load_autonomy_policy, load_sender_policies};
 pub use sense::{
     MailHandler, MailSense, MailSenseConfig, OWNER_PRIVATE_PREFIX, OWNER_PRIVATE_SCREENER,

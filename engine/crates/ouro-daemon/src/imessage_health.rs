@@ -17,6 +17,18 @@
 //!   when nothing answers there, when the sense is not connected to the daemon
 //!   (`connected == false`), when it refused webhook requests (`rejected_webhooks > 0`), or when
 //!   its sends to Teams are failing (`consecutive_send_failures > 0`).
+//! - **sense-mail `/health`.** When `senses.mail.enabled` is true, `doctor` probes the mail
+//!   sense's loopback `GET /health` at the address `senses.mail.health_listen` names (the
+//!   `--health-listen` sense-mail was started with) and warns when nothing answers there, when
+//!   the sense is not connected to the daemon, when its mailbox reads are failing
+//!   (`consecutive_poll_failures > 0`), or when its sends are failing
+//!   (`consecutive_send_failures > 0`).
+//! - **sense-a2a `/health`.** When `senses.a2a.enabled` is true, `doctor` probes the
+//!   agent-to-agent sense's loopback `GET /health` at the address `senses.a2a.listen` names (the
+//!   `--listen` sense-a2a was started with; `0.0.0.0:<port>` is probed at `127.0.0.1:<port>`)
+//!   and warns when nothing answers there, when the sense is not connected to the daemon, when it
+//!   refused requests from other agents (`rejected_requests > 0`), or when its sends to them are
+//!   failing (`consecutive_send_failures > 0`).
 //! - **Runtime self-healing scorecard.** Counts read from `state/ouro.db` through a read-only
 //!   SQLite connection: sense turns still incomplete, outbound sends with no receipt, and active
 //!   habits whose last runs all failed, beside the live senses' rejected webhooks and send
@@ -65,6 +77,32 @@ pub mod codes {
     /// `senses.teams` is enabled but names no address on this machine, so `/health` cannot be
     /// found.
     pub const TEAMS_HEALTH_UNCONFIGURED: &str = "teams_health_unconfigured";
+    /// Nothing answered sense-mail's `/health` at the address `senses.mail` names.
+    pub const MAIL_SENSE_UNREACHABLE: &str = "mail_sense_unreachable";
+    /// sense-mail answered, but its link to the daemon is down.
+    pub const MAIL_SENSE_DISCONNECTED: &str = "mail_sense_disconnected";
+    /// sense-mail answered not ok, and neither its link, its mailbox reads nor its sends say why.
+    pub const MAIL_SENSE_UNHEALTHY: &str = "mail_sense_unhealthy";
+    /// sense-mail's reads of the mailbox are failing, the latest ones in a row.
+    pub const MAIL_POLL_FAILING: &str = "mail_poll_failing";
+    /// sense-mail's sends are failing, the latest ones in a row.
+    pub const MAIL_SEND_FAILING: &str = "mail_send_failing";
+    /// `senses.mail` is enabled but names no `/health` address on this machine's loopback.
+    pub const MAIL_HEALTH_UNCONFIGURED: &str = "mail_health_unconfigured";
+    /// Nothing answered sense-a2a's `/health` at the address `senses.a2a` names.
+    pub const A2A_SENSE_UNREACHABLE: &str = "a2a_sense_unreachable";
+    /// sense-a2a answered, but its link to the daemon is down.
+    pub const A2A_SENSE_DISCONNECTED: &str = "a2a_sense_disconnected";
+    /// sense-a2a answered not ok, and neither its link nor its sends say why.
+    pub const A2A_SENSE_UNHEALTHY: &str = "a2a_sense_unhealthy";
+    /// sense-a2a refused requests from other agents: unsigned or unverifiable messages, replays,
+    /// a caller over its rate limit, or a daemon too busy to take them.
+    pub const A2A_REQUESTS_REJECTED: &str = "a2a_requests_rejected";
+    /// sense-a2a's sends to other agents are failing, the latest ones in a row.
+    pub const A2A_SEND_FAILING: &str = "a2a_send_failing";
+    /// `senses.a2a` is enabled but names no address on this machine, so `/health` cannot be
+    /// found.
+    pub const A2A_HEALTH_UNCONFIGURED: &str = "a2a_health_unconfigured";
     /// Sense turns stayed incomplete past the stuck-turn threshold.
     pub const TURN_STUCK: &str = "turn_stuck";
     /// Outbound sends stayed without a receipt past the stuck-send threshold.
@@ -81,6 +119,10 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub const AHP_SENSE_ID: &str = "ahp";
 /// The Teams sense's id: its key under `senses` and the id it registers with the host.
 pub const TEAMS_SENSE_ID: &str = "teams";
+/// The mail sense's id: its key under `senses` and the id it registers with the host.
+pub const MAIL_SENSE_ID: &str = "mail";
+/// The agent-to-agent sense's id: its key under `senses` and the id it registers with the host.
+pub const A2A_SENSE_ID: &str = "a2a";
 /// The `schema` of [`SelfHealingScorecard::to_json`].
 pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
 
@@ -99,7 +141,7 @@ const FAILED_RUN_OUTCOMES: [&str; 6] = [
 ];
 
 /// The last webhook request a sense refused, as its `/health` reports it. sense-imessage and
-/// sense-teams report the same shape.
+/// sense-teams report the same shape, and so does sense-a2a for the last request it refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookRejection {
     pub status: u16,
@@ -806,18 +848,25 @@ fn configured_listen(sc: &SenseConfig) -> Option<&str> {
 /// that came through a proxy.
 pub fn probe_teams_health(url: &str, timeout: Duration) -> Result<TeamsHealthSnapshot, String> {
     let raw = fetch_loopback_health_json(url, timeout)?;
-    let not_teams = || "something answered, but not with sense-teams' health report".to_string();
     let shaped = raw.get("ok").is_some_and(Value::is_boolean)
         && raw
             .get("consecutive_send_failures")
             .is_some_and(Value::is_u64);
     if !shaped {
-        return Err(match raw.get("problem").and_then(Value::as_str) {
-            Some(problem) => format!("{} (it said: {problem})", not_teams()),
-            None => not_teams(),
-        });
+        return Err(not_its_report("sense-teams'", &raw));
     }
-    serde_json::from_value(raw).map_err(|_| not_teams())
+    serde_json::from_value(raw).map_err(|_| not_its_report("sense-teams'", &Value::Null))
+}
+
+/// Why an answer at a sense's `/health` address is not usable: something answered, but not
+/// with `whose` health report. A `problem` it gave, such as a sense's refusal of a proxied
+/// request, is quoted.
+fn not_its_report(whose: &str, raw: &Value) -> String {
+    let not_it = format!("something answered, but not with {whose} health report");
+    match raw.get("problem").and_then(Value::as_str) {
+        Some(problem) => format!("{not_it} (it said: {problem})"),
+        None => not_it,
+    }
 }
 
 /// Checks sense-teams' `/health` when `senses.teams.enabled` is true; `None` otherwise.
@@ -1012,6 +1061,562 @@ fn teams_webhook_rejected(url: &str, s: &TeamsHealthSnapshot) -> Diagnostic {
         RepairActor::AgentRunnable,
         format!(
             "{fix}; the count resets only when sense-teams restarts, so run doctor again to see whether it still rises"
+        ),
+    )
+}
+
+// ---- sense-mail /health -----------------------------------------------------------------------
+
+/// sense-mail's `GET /health` report: counts and times only, never an address, a subject or an
+/// error's text. `consecutive_poll_failures` is `0` from a sense-mail that does not report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailHealthSnapshot {
+    pub ok: bool,
+    /// Its link to the daemon is up.
+    pub connected: bool,
+    /// Sends the mail service refused, the latest ones in a row.
+    pub consecutive_send_failures: u32,
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    #[serde(default)]
+    pub last_failure_ms: Option<u64>,
+    /// When it last read the mailbox.
+    #[serde(default)]
+    pub last_poll_ms: Option<u64>,
+    /// When mail last reached the agent.
+    #[serde(default)]
+    pub last_inbound_ms: Option<u64>,
+    /// Mailbox reads that failed since it started.
+    pub poll_errors: u64,
+    /// Mailbox reads that failed, the latest ones in a row.
+    #[serde(default)]
+    pub consecutive_poll_failures: u32,
+}
+
+/// What probing sense-mail's `/health` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailProbe {
+    /// `senses.mail` names no `/health` address on this machine's loopback, so there was nothing
+    /// to probe.
+    Unconfigured,
+    /// Nothing answered at `url` with sense-mail's report; `reason` says what happened.
+    Unreachable { url: String, reason: String },
+    /// sense-mail answered at `url`.
+    Reachable {
+        url: String,
+        snapshot: MailHealthSnapshot,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailHealthReport {
+    pub probe: MailProbe,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl MailHealthReport {
+    /// Whether `senses.mail` named an address to probe.
+    pub fn probed(&self) -> bool {
+        !matches!(self.probe, MailProbe::Unconfigured)
+    }
+
+    /// Whether the probe found nothing at `Warning` or worse.
+    pub fn healthy(&self) -> bool {
+        !self.diagnostics.iter().any(is_finding)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match &self.probe {
+            MailProbe::Unconfigured => json!({"probed": false}),
+            MailProbe::Unreachable { url, reason } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": false,
+                "reason": reason,
+            }),
+            MailProbe::Reachable { url, snapshot: s } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": true,
+                "ok": s.ok,
+                "connected": s.connected,
+                "consecutive_send_failures": s.consecutive_send_failures,
+                "last_success_ms": s.last_success_ms,
+                "last_failure_ms": s.last_failure_ms,
+                "last_poll_ms": s.last_poll_ms,
+                "last_inbound_ms": s.last_inbound_ms,
+                "poll_errors": s.poll_errors,
+                "consecutive_poll_failures": s.consecutive_poll_failures,
+            }),
+        }
+    }
+}
+
+/// The loopback `/health` URL `senses.mail` names: its `health_url`, or the `--health-listen`
+/// address sense-mail runs with (`health_listen`). `None` when it names none, or none on this
+/// machine's loopback. sense-mail serves `/health` only when started with `--health-listen`, so
+/// there is no default to fall back on.
+pub fn resolve_mail_health_url(bundle: &Bundle) -> Option<String> {
+    let sense = bundle.agent.senses.get(MAIL_SENSE_ID)?;
+    ["health_url", "healthUrl", "health_listen", "healthListen"]
+        .into_iter()
+        .find_map(|key| sense.settings.get(key).and_then(Value::as_str))
+        .and_then(normalize_health_url)
+}
+
+/// Probes sense-mail's loopback `GET /health`, which answers `200` when ok and `503` with the
+/// same report when not. `Err` says why there is no report: nothing listening, no answer in
+/// time, or an answer that is not sense-mail's report.
+pub fn probe_mail_health(url: &str, timeout: Duration) -> Result<MailHealthSnapshot, String> {
+    let raw = fetch_loopback_health_json(url, timeout)?;
+    let shaped = raw.get("ok").is_some_and(Value::is_boolean)
+        && raw
+            .get("consecutive_send_failures")
+            .is_some_and(Value::is_u64)
+        && raw.get("poll_errors").is_some_and(Value::is_u64);
+    if !shaped {
+        return Err(not_its_report("sense-mail's", &raw));
+    }
+    serde_json::from_value(raw).map_err(|_| not_its_report("sense-mail's", &Value::Null))
+}
+
+/// Checks sense-mail's `/health` when `senses.mail.enabled` is true; `None` otherwise.
+pub fn check_bundle_mail_health(
+    bundle: &Bundle,
+    redactor: &SecretRedactor,
+) -> Option<MailHealthReport> {
+    bundle
+        .agent
+        .senses
+        .get(MAIL_SENSE_ID)
+        .filter(|sc| sc.enabled)?;
+    let probe = match resolve_mail_health_url(bundle) {
+        None => MailProbe::Unconfigured,
+        Some(url) => match probe_mail_health(&url, DEFAULT_PROBE_TIMEOUT) {
+            Ok(snapshot) => MailProbe::Reachable { url, snapshot },
+            Err(reason) => MailProbe::Unreachable { url, reason },
+        },
+    };
+    Some(build_mail_report(bundle.root(), probe, redactor))
+}
+
+/// Redacts why nothing usable answered (sense-mail's own report holds no text) and turns the
+/// probe into diagnostics whose repairs name this bundle's sense socket and token.
+pub fn build_mail_report(
+    bundle_root: &Path,
+    probe: MailProbe,
+    redactor: &SecretRedactor,
+) -> MailHealthReport {
+    let probe = match probe {
+        MailProbe::Unreachable { url, reason } => MailProbe::Unreachable {
+            url,
+            reason: sanitize_diagnostic(&reason, redactor, "no reason given"),
+        },
+        other => other,
+    };
+    let diagnostics = mail_diagnostics(bundle_root, &probe);
+    MailHealthReport { probe, diagnostics }
+}
+
+fn mail_diagnostics(bundle_root: &Path, probe: &MailProbe) -> Vec<Diagnostic> {
+    let root = bundle_root.display();
+    let socket = default_sense_socket_path(bundle_root);
+    let token = token_file_text(bundle_root, MAIL_SENSE_ID);
+    // Every flag sense-mail runs with, so a restart keeps its sender and autonomy policies.
+    let start = |url: &str| {
+        format!(
+            "`sense-mail --sense-socket {} --token-file {token} --agent-id <agent-id> --mailbox <mailbox-address> --work-substrate-url <work-substrate-url> --api-token-file <vault-rendered-token-file> --private-key-id <key-id> --private-key-file <vault-rendered-key-file> --sender-policies-file <sender-policies.json> --autonomy-policy-file <autonomy-policy.json> --health-listen {}`",
+            socket.display(),
+            url_authority(url)
+        )
+    };
+    let mut out = Vec::new();
+    match probe {
+        MailProbe::Unconfigured => out.push(Diagnostic::new(
+            Severity::Info,
+            codes::MAIL_HEALTH_UNCONFIGURED,
+            "`senses.mail` is enabled but names no /health address on this machine, so doctor cannot read sense-mail's /health (sense-mail serves it only when started with `--health-listen`)",
+            RepairActor::AgentRunnable,
+            "restart sense-mail with `--health-listen 127.0.0.1:<port>` added to its flags, and set `senses.mail.health_listen` in agent.json to the same address",
+        )),
+        MailProbe::Unreachable { url, reason } => out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::MAIL_SENSE_UNREACHABLE,
+            format!(
+                "sense-mail did not answer at {url}: {reason}; if it is not running, new mail does not reach the agent and its replies are not sent"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "start the daemon (`ouro-v2 up --bundle {root}`), then sense-mail: {}; if sense-mail runs with another `--health-listen`, set `senses.mail.health_listen` to that address",
+                start(url)
+            ),
+        )),
+        MailProbe::Reachable { url, snapshot: s } => {
+            if !s.connected {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::MAIL_SENSE_DISCONNECTED,
+                    format!(
+                        "sense-mail at {url} is running but not connected to the daemon, so new mail does not reach the agent and its replies are not sent"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "start the daemon (`ouro-v2 up --bundle {root}`) and run doctor again; if sense-mail is still not connected, restart it: {}",
+                        start(url)
+                    ),
+                ));
+            }
+            if s.consecutive_poll_failures > 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::MAIL_POLL_FAILING,
+                    format!(
+                        "sense-mail at {url} failed its last {} mailbox read(s) in a row ({} since it started), so new mail is not reaching the agent",
+                        s.consecutive_poll_failures, s.poll_errors
+                    ),
+                    RepairActor::AgentRunnable,
+                    "check that `--api-token-file` holds the mailbox's current work-substrate token (`ouro connect mail --agent <agent>` provisions it) and that this machine reaches `--work-substrate-url`, or, with `--hey-bin`, that the `hey` CLI is signed in; the count clears at the next read that succeeds",
+                ));
+            }
+            if s.consecutive_send_failures > 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::MAIL_SEND_FAILING,
+                    format!(
+                        "sense-mail at {url} has {} consecutive outbound send failure(s), so the agent's emails are not going out",
+                        s.consecutive_send_failures
+                    ),
+                    RepairActor::AgentRunnable,
+                    "check that `--api-token-file` holds a current work-substrate token that may send from the mailbox and that this machine reaches `--work-substrate-url`, or, with `--hey-bin`, that the `hey` CLI is signed in; a send the autonomy policy holds back is not counted, and the count clears at the next send that succeeds",
+                ));
+            }
+            let explained =
+                !s.connected || s.consecutive_poll_failures > 0 || s.consecutive_send_failures > 0;
+            if !s.ok && !explained {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::MAIL_SENSE_UNHEALTHY,
+                    format!(
+                        "sense-mail at {url} reports it is not ok, and neither its link to the daemon, its mailbox reads nor its sends say why"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "restart sense-mail: {}; if it stays not ok, its stderr has a JSON line for each event that says what failed",
+                        start(url)
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ---- sense-a2a /health ------------------------------------------------------------------------
+
+/// sense-a2a's `GET /health` report: counts, times and the last refused request, whose path the
+/// sense has already scrubbed of tokens and credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A2aHealthSnapshot {
+    pub ok: bool,
+    /// Its link to the daemon is up.
+    pub connected: bool,
+    /// The agents it can message.
+    pub registered_peers: u64,
+    /// Sends to other agents that failed, the latest ones in a row.
+    pub consecutive_send_failures: u32,
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    #[serde(default)]
+    pub last_failure_ms: Option<u64>,
+    /// When another agent's message last reached the agent.
+    #[serde(default)]
+    pub last_inbound_ms: Option<u64>,
+    /// Requests from other agents it refused since it started.
+    pub rejected_requests: u64,
+    #[serde(default)]
+    pub last_rejection: Option<WebhookRejection>,
+}
+
+/// What probing sense-a2a's `/health` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum A2aProbe {
+    /// `senses.a2a` names no address on this machine's loopback, so there was nothing to probe.
+    Unconfigured,
+    /// Nothing answered at `url` with sense-a2a's report; `reason` says what happened.
+    Unreachable { url: String, reason: String },
+    /// sense-a2a answered at `url`.
+    Reachable {
+        url: String,
+        snapshot: A2aHealthSnapshot,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2aHealthReport {
+    pub probe: A2aProbe,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl A2aHealthReport {
+    /// Whether `senses.a2a` named an address to probe.
+    pub fn probed(&self) -> bool {
+        !matches!(self.probe, A2aProbe::Unconfigured)
+    }
+
+    /// Whether the probe found nothing at `Warning` or worse.
+    pub fn healthy(&self) -> bool {
+        !self.diagnostics.iter().any(is_finding)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match &self.probe {
+            A2aProbe::Unconfigured => json!({"probed": false}),
+            A2aProbe::Unreachable { url, reason } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": false,
+                "reason": reason,
+            }),
+            A2aProbe::Reachable { url, snapshot: s } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": true,
+                "ok": s.ok,
+                "connected": s.connected,
+                "registered_peers": s.registered_peers,
+                "consecutive_send_failures": s.consecutive_send_failures,
+                "last_success_ms": s.last_success_ms,
+                "last_failure_ms": s.last_failure_ms,
+                "last_inbound_ms": s.last_inbound_ms,
+                "rejected_requests": s.rejected_requests,
+                "last_rejection": s.last_rejection,
+            }),
+        }
+    }
+}
+
+/// The loopback `/health` URL `senses.a2a` names: its `health_url`, the `--listen` address
+/// sense-a2a runs with (`0.0.0.0:<port>` is probed at `127.0.0.1:<port>` and `[::]:<port>` at
+/// `[::1]:<port>`), or its `port`. `None` when it names none, or none on this machine's
+/// loopback. sense-a2a has no default port, so there is nothing to fall back on.
+pub fn resolve_a2a_health_url(bundle: &Bundle) -> Option<String> {
+    bundle
+        .agent
+        .senses
+        .get(A2A_SENSE_ID)
+        .and_then(configured_health_url)
+        .flatten()
+}
+
+/// Probes sense-a2a's loopback `GET /health`, which answers `200` when ok and `503` with the
+/// same report when not. `Err` says why there is no report: nothing listening, no answer in
+/// time, or an answer that is not sense-a2a's report, such as the `403` it gives a request that
+/// came through a proxy.
+pub fn probe_a2a_health(url: &str, timeout: Duration) -> Result<A2aHealthSnapshot, String> {
+    let raw = fetch_loopback_health_json(url, timeout)?;
+    let shaped = raw.get("ok").is_some_and(Value::is_boolean)
+        && raw
+            .get("consecutive_send_failures")
+            .is_some_and(Value::is_u64)
+        && raw.get("rejected_requests").is_some_and(Value::is_u64);
+    if !shaped {
+        return Err(not_its_report("sense-a2a's", &raw));
+    }
+    serde_json::from_value(raw).map_err(|_| not_its_report("sense-a2a's", &Value::Null))
+}
+
+/// Checks sense-a2a's `/health` when `senses.a2a.enabled` is true; `None` otherwise.
+pub fn check_bundle_a2a_health(
+    bundle: &Bundle,
+    redactor: &SecretRedactor,
+) -> Option<A2aHealthReport> {
+    let sense = bundle
+        .agent
+        .senses
+        .get(A2A_SENSE_ID)
+        .filter(|sc| sc.enabled)?;
+    let probe = match resolve_a2a_health_url(bundle) {
+        None => A2aProbe::Unconfigured,
+        Some(url) => match probe_a2a_health(&url, DEFAULT_PROBE_TIMEOUT) {
+            Ok(snapshot) => A2aProbe::Reachable { url, snapshot },
+            Err(reason) => A2aProbe::Unreachable { url, reason },
+        },
+    };
+    Some(build_a2a_report(
+        bundle.root(),
+        configured_listen(sense),
+        probe,
+        redactor,
+    ))
+}
+
+/// Redacts what the probe brought back (the refused request's path and reason, and why nothing
+/// usable answered) and turns the probe into diagnostics whose repairs name this bundle's sense
+/// socket, token and seen ledger, and `listen` as sense-a2a's `--listen` (the probed address
+/// when `listen` is `None`).
+pub fn build_a2a_report(
+    bundle_root: &Path,
+    listen: Option<&str>,
+    probe: A2aProbe,
+    redactor: &SecretRedactor,
+) -> A2aHealthReport {
+    let probe = match probe {
+        A2aProbe::Reachable { url, mut snapshot } => {
+            snapshot.last_rejection = snapshot
+                .last_rejection
+                .as_ref()
+                .map(|rej| redact_rejection(rej, redactor));
+            A2aProbe::Reachable { url, snapshot }
+        }
+        A2aProbe::Unreachable { url, reason } => A2aProbe::Unreachable {
+            url,
+            reason: sanitize_diagnostic(&reason, redactor, "no reason given"),
+        },
+        A2aProbe::Unconfigured => A2aProbe::Unconfigured,
+    };
+    let diagnostics = a2a_diagnostics(bundle_root, listen, &probe);
+    A2aHealthReport { probe, diagnostics }
+}
+
+fn a2a_diagnostics(bundle_root: &Path, listen: Option<&str>, probe: &A2aProbe) -> Vec<Diagnostic> {
+    let root = bundle_root.display();
+    let socket = default_sense_socket_path(bundle_root);
+    let token = token_file_text(bundle_root, A2A_SENSE_ID);
+    let seen = bundle_root
+        .join("state")
+        .join("senses")
+        .join(A2A_SENSE_ID)
+        .join("seen");
+    let start = |url: &str| {
+        format!(
+            "`sense-a2a --sense-socket {} --token-file {token} --agent-name <agent-name> --listen {} --public-url <public-url> --seen-dir {}`",
+            socket.display(),
+            listen.unwrap_or_else(|| url_authority(url)),
+            seen.display()
+        )
+    };
+    let mut out = Vec::new();
+    match probe {
+        A2aProbe::Unconfigured => out.push(Diagnostic::new(
+            Severity::Info,
+            codes::A2A_HEALTH_UNCONFIGURED,
+            "`senses.a2a` is enabled but names no address on this machine, so doctor cannot read sense-a2a's /health (sense-a2a has no default port, and /health answers loopback callers only)",
+            RepairActor::AgentRunnable,
+            "set `senses.a2a.listen` in agent.json to the `--listen` address sense-a2a runs with, such as `127.0.0.1:<port>` or `0.0.0.0:<port>`",
+        )),
+        A2aProbe::Unreachable { url, reason } => out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::A2A_SENSE_UNREACHABLE,
+            format!(
+                "sense-a2a did not answer at {url}: {reason}; if it is not running, other agents cannot reach this one and its messages to them are not sent"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "start the daemon (`ouro-v2 up --bundle {root}`), then sense-a2a: {}; if a proxy or tunnel answers at this address, set `senses.a2a.listen` to sense-a2a's own `--listen` address",
+                start(url)
+            ),
+        )),
+        A2aProbe::Reachable { url, snapshot: s } => {
+            if !s.connected {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::A2A_SENSE_DISCONNECTED,
+                    format!(
+                        "sense-a2a at {url} is running but not connected to the daemon, so messages from other agents cannot reach this one"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "start the daemon (`ouro-v2 up --bundle {root}`) and run doctor again; if sense-a2a is still not connected, restart it: {}",
+                        start(url)
+                    ),
+                ));
+            }
+            if s.rejected_requests > 0 {
+                out.push(a2a_requests_rejected(bundle_root, url, s));
+            }
+            if s.consecutive_send_failures > 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::A2A_SEND_FAILING,
+                    format!(
+                        "sense-a2a at {url} has {} consecutive failed send(s) to other agents ({} agent(s) it can message)",
+                        s.consecutive_send_failures, s.registered_peers
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "check that the agent it sends to is in sense-a2a's peers file (`--peers-file`, by default {}) with a `url` this machine reaches, and a current `relaySendCredential` when it is reached through the friends relay; the count clears at the next send that succeeds",
+                        bundle_root
+                            .join("state")
+                            .join("senses")
+                            .join(A2A_SENSE_ID)
+                            .join("peers.json")
+                            .display()
+                    ),
+                ));
+            }
+            if !s.ok && s.connected && s.consecutive_send_failures == 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::A2A_SENSE_UNHEALTHY,
+                    format!(
+                        "sense-a2a at {url} reports it is not ok, and neither its link to the daemon nor its sends say why"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "restart sense-a2a: {}; if it stays not ok, its stderr has a JSON line for each event that says what failed",
+                        start(url)
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The warning for requests sense-a2a refused, with the repair the last refusal's reason points
+/// at. sense-a2a names each refusal with a fixed reason code.
+fn a2a_requests_rejected(bundle_root: &Path, url: &str, s: &A2aHealthSnapshot) -> Diagnostic {
+    let message = match &s.last_rejection {
+        Some(rej) => format!(
+            "sense-a2a at {url} refused {} request(s) from other agents; the last: HTTP {} on `{}` ({}) at {}ms",
+            s.rejected_requests, rej.status, rej.path, rej.reason, rej.at_ms
+        ),
+        None => format!(
+            "sense-a2a at {url} refused {} request(s) from other agents",
+            s.rejected_requests
+        ),
+    };
+    let fix = match s.last_rejection.as_ref().map(|rej| rej.reason.as_str()) {
+        Some("unseal_failed" | "binding_or_freshness_rejected") => {
+            "give the sending agent this agent's current DID (`sense-a2a identity --json` prints it) and check that both machines' clocks are right: the message was sealed or addressed to a key this agent does not hold, or arrived outside its freshness window".to_string()
+        }
+        Some("unsigned_message" | "invalid_signer_did" | "invalid_signature") => {
+            "if an agent this one talks to sent it, check that it runs a current sense-a2a, which signs and seals every message; a request no agent signed, such as a scanner's, needs no fix".to_string()
+        }
+        Some("replayed_envelope") => {
+            "a message arrived again after it was delivered: a peer retrying after a lost answer causes this and needs no fix, while a count that keeps rising points at a caller replaying messages".to_string()
+        }
+        Some("rate_limited") => {
+            "a caller sent more requests than sense-a2a's rate limit allows; if it is an agent this one talks to, ask it to send less often".to_string()
+        }
+        Some("host_backpressure" | "host_unavailable") => format!(
+            "the daemon was busy or not reachable when a message arrived, so sense-a2a refused it: start the daemon (`ouro-v2 up --bundle {}`) and check that sense-a2a is connected to it",
+            bundle_root.display()
+        ),
+        Some("payload_too_large") => {
+            "a request was larger than sense-a2a accepts; if an agent this one talks to sent it, ask it to send shorter messages".to_string()
+        }
+        _ => {
+            "check that only agents post A2A `message/send` calls to sense-a2a's `--public-url`; a request from anything else, such as a scanner, needs no fix".to_string()
+        }
+    };
+    Diagnostic::new(
+        Severity::Warning,
+        codes::A2A_REQUESTS_REJECTED,
+        message,
+        RepairActor::AgentRunnable,
+        format!(
+            "{fix}; the count resets only when sense-a2a restarts, so run doctor again to see whether it still rises"
         ),
     )
 }
@@ -1531,6 +2136,62 @@ impl SenseCheck<TeamsLive> {
     }
 }
 
+/// The counts sense-mail's `/health` reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailLive {
+    pub ok: bool,
+    pub connected: bool,
+    pub consecutive_send_failures: u32,
+    pub consecutive_poll_failures: u32,
+    pub poll_errors: u64,
+}
+
+impl SenseCheck<MailLive> {
+    /// The check a sense-mail report amounts to: `Off` when there is no report.
+    pub fn of_mail(report: Option<&MailHealthReport>) -> Self {
+        match report.map(|r| &r.probe) {
+            None => SenseCheck::Off,
+            Some(MailProbe::Unconfigured) => SenseCheck::NotProbed,
+            Some(MailProbe::Unreachable { .. }) => SenseCheck::Unreachable,
+            Some(MailProbe::Reachable { snapshot: s, .. }) => SenseCheck::Live(MailLive {
+                ok: s.ok,
+                connected: s.connected,
+                consecutive_send_failures: s.consecutive_send_failures,
+                consecutive_poll_failures: s.consecutive_poll_failures,
+                poll_errors: s.poll_errors,
+            }),
+        }
+    }
+}
+
+/// The counts sense-a2a's `/health` reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A2aLive {
+    pub ok: bool,
+    pub connected: bool,
+    pub registered_peers: u64,
+    pub rejected_requests: u64,
+    pub consecutive_send_failures: u32,
+}
+
+impl SenseCheck<A2aLive> {
+    /// The check a sense-a2a report amounts to: `Off` when there is no report.
+    pub fn of_a2a(report: Option<&A2aHealthReport>) -> Self {
+        match report.map(|r| &r.probe) {
+            None => SenseCheck::Off,
+            Some(A2aProbe::Unconfigured) => SenseCheck::NotProbed,
+            Some(A2aProbe::Unreachable { .. }) => SenseCheck::Unreachable,
+            Some(A2aProbe::Reachable { snapshot: s, .. }) => SenseCheck::Live(A2aLive {
+                ok: s.ok,
+                connected: s.connected,
+                registered_peers: s.registered_peers,
+                rejected_requests: s.rejected_requests,
+                consecutive_send_failures: s.consecutive_send_failures,
+            }),
+        }
+    }
+}
+
 /// A diagnostic code at `Warning` or worse, and who repairs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breach {
@@ -1549,6 +2210,10 @@ pub struct SelfHealingScorecard {
     pub ahp: SenseCheck<AhpLive>,
     /// `Off` unless set with [`Self::with_teams`].
     pub teams: SenseCheck<TeamsLive>,
+    /// `Off` unless set with [`Self::with_mail`].
+    pub mail: SenseCheck<MailLive>,
+    /// `Off` unless set with [`Self::with_a2a`].
+    pub a2a: SenseCheck<A2aLive>,
     /// One entry per code at `Warning` or worse among the diagnostics, in the order raised.
     pub breaches: Vec<Breach>,
 }
@@ -1580,6 +2245,8 @@ impl SelfHealingScorecard {
             imessage,
             ahp,
             teams: SenseCheck::Off,
+            mail: SenseCheck::Off,
+            a2a: SenseCheck::Off,
             breaches,
         }
     }
@@ -1589,6 +2256,22 @@ impl SelfHealingScorecard {
     #[must_use]
     pub fn with_teams(mut self, teams: SenseCheck<TeamsLive>) -> Self {
         self.teams = teams;
+        self
+    }
+
+    /// The scorecard with sense-mail's check in it. Its breaches still come from the
+    /// diagnostics given to [`Self::new`], so pass sense-mail's diagnostics there.
+    #[must_use]
+    pub fn with_mail(mut self, mail: SenseCheck<MailLive>) -> Self {
+        self.mail = mail;
+        self
+    }
+
+    /// The scorecard with sense-a2a's check in it. Its breaches still come from the
+    /// diagnostics given to [`Self::new`], so pass sense-a2a's diagnostics there.
+    #[must_use]
+    pub fn with_a2a(mut self, a2a: SenseCheck<A2aLive>) -> Self {
+        self.a2a = a2a;
         self
     }
 
@@ -1613,6 +2296,8 @@ impl SelfHealingScorecard {
         let imessage = self.imessage.live();
         let ahp = self.ahp.live();
         let teams = self.teams.live();
+        let mail = self.mail.live();
+        let a2a = self.a2a.live();
         match code {
             codes::TURN_STUCK => format!("{} stuck sense turn(s)", self.runtime.turns.stuck),
             codes::OUTBOUND_SEND_UNRESOLVED => {
@@ -1649,12 +2334,35 @@ impl SelfHealingScorecard {
                 "{} failed Teams send(s) in a row",
                 teams.map_or(0, |c| c.consecutive_send_failures)
             ),
+            codes::MAIL_SENSE_UNREACHABLE => "sense-mail unreachable".into(),
+            codes::MAIL_SENSE_DISCONNECTED => "sense-mail not connected to the daemon".into(),
+            codes::MAIL_SENSE_UNHEALTHY => "sense-mail unhealthy".into(),
+            codes::MAIL_POLL_FAILING => format!(
+                "{} failed mailbox read(s) in a row",
+                mail.map_or(0, |c| c.consecutive_poll_failures)
+            ),
+            codes::MAIL_SEND_FAILING => format!(
+                "{} failed mail send(s) in a row",
+                mail.map_or(0, |c| c.consecutive_send_failures)
+            ),
+            codes::A2A_SENSE_UNREACHABLE => "sense-a2a unreachable".into(),
+            codes::A2A_SENSE_DISCONNECTED => "sense-a2a not connected to the daemon".into(),
+            codes::A2A_SENSE_UNHEALTHY => "sense-a2a unhealthy".into(),
+            codes::A2A_REQUESTS_REJECTED => format!(
+                "{} rejected A2A request(s)",
+                a2a.map_or(0, |c| c.rejected_requests)
+            ),
+            codes::A2A_SEND_FAILING => format!(
+                "{} failed A2A send(s) in a row",
+                a2a.map_or(0, |c| c.consecutive_send_failures)
+            ),
             other => other.replace('_', " "),
         }
     }
 
     /// The scorecard as `ouro.self_healing.v1` JSON. `senses.imessage` and `senses.ahp` are
-    /// always there (`null` when off); `senses.teams` is there only when sense-teams is enabled.
+    /// always there (`null` when off); `senses.teams`, `senses.mail` and `senses.a2a` are there
+    /// only when their sense is enabled.
     pub fn to_json(&self) -> Value {
         let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
         let runtime = &self.runtime;
@@ -1685,6 +2393,34 @@ impl SelfHealingScorecard {
                         "connected": c.connected,
                         "persisted_routes": c.persisted_routes,
                         "rejected_webhooks": c.rejected_webhooks,
+                        "consecutive_send_failures": c.consecutive_send_failures,
+                    })
+                }),
+            );
+        }
+        if !matches!(self.mail, SenseCheck::Off) {
+            senses.insert(
+                "mail".into(),
+                self.mail.to_json(|c| {
+                    json!({
+                        "ok": c.ok,
+                        "connected": c.connected,
+                        "consecutive_send_failures": c.consecutive_send_failures,
+                        "consecutive_poll_failures": c.consecutive_poll_failures,
+                        "poll_errors": c.poll_errors,
+                    })
+                }),
+            );
+        }
+        if !matches!(self.a2a, SenseCheck::Off) {
+            senses.insert(
+                "a2a".into(),
+                self.a2a.to_json(|c| {
+                    json!({
+                        "ok": c.ok,
+                        "connected": c.connected,
+                        "registered_peers": c.registered_peers,
+                        "rejected_requests": c.rejected_requests,
                         "consecutive_send_failures": c.consecutive_send_failures,
                     })
                 }),
@@ -1739,6 +2475,8 @@ struct SelfHealingRun {
     scorecard: SelfHealingScorecard,
     ahp: Option<AhpHealthReport>,
     teams: Option<TeamsHealthReport>,
+    mail: Option<MailHealthReport>,
+    a2a: Option<A2aHealthReport>,
     runtime_diagnostics: Vec<Diagnostic>,
 }
 
@@ -1753,12 +2491,16 @@ fn run_self_healing(
     let thresholds = SelfHealingThresholds::default();
     let ahp = check_bundle_ahp_health(bundle, &redactor);
     let teams = check_bundle_teams_health(bundle, &redactor);
+    let mail = check_bundle_mail_health(bundle, &redactor);
+    let a2a = check_bundle_a2a_health(bundle, &redactor);
     let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), now_ms, &thresholds);
     let runtime_diagnostics =
         runtime_diagnostics(&runtime, bundle.root(), now_ms, &thresholds, &redactor);
     let mut diagnostics = imessage_diagnostics;
     diagnostics.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
     diagnostics.extend(teams.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+    diagnostics.extend(mail.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+    diagnostics.extend(a2a.iter().flat_map(|r| r.diagnostics.iter().cloned()));
     diagnostics.extend(runtime_diagnostics.iter().cloned());
     let scorecard = SelfHealingScorecard::new(
         now_ms,
@@ -1768,18 +2510,23 @@ fn run_self_healing(
         SenseCheck::of_ahp(ahp.as_ref()),
         &diagnostics,
     )
-    .with_teams(SenseCheck::of_teams(teams.as_ref()));
+    .with_teams(SenseCheck::of_teams(teams.as_ref()))
+    .with_mail(SenseCheck::of_mail(mail.as_ref()))
+    .with_a2a(SenseCheck::of_a2a(a2a.as_ref()));
     SelfHealingRun {
         scorecard,
         ahp,
         teams,
+        mail,
+        a2a,
         runtime_diagnostics,
     }
 }
 
-/// Adds the sense-ahp and sense-teams `/health` checks and the runtime self-healing scorecard to
-/// a report from [`Daemon::doctor`], then recomputes its `ok` and `summary`. The iMessage counts
-/// are read back from the report's own `imessage_health`, so `sense-imessage` is probed once.
+/// Adds the sense-ahp, sense-teams, sense-mail and sense-a2a `/health` checks and the runtime
+/// self-healing scorecard to a report from [`Daemon::doctor`], then recomputes its `ok` and
+/// `summary`. The iMessage counts are read back from the report's own `imessage_health`, so
+/// `sense-imessage` is probed once.
 pub fn extend_doctor(daemon: &Daemon, doctor: &mut Value) {
     let reported = doctor
         .get("imessage_health")
@@ -1838,6 +2585,20 @@ fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
         }
         diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
         obj.insert("teams_health".into(), report.to_json());
+    }
+    if let Some(report) = &run.mail {
+        if report.probed() {
+            checks.push(json!({"check": "mail_sense_health", "ok": report.healthy()}));
+        }
+        diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
+        obj.insert("mail_health".into(), report.to_json());
+    }
+    if let Some(report) = &run.a2a {
+        if report.probed() {
+            checks.push(json!({"check": "a2a_sense_health", "ok": report.healthy()}));
+        }
+        diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
+        obj.insert("a2a_health".into(), report.to_json());
     }
     checks.push(json!({
         "check": "runtime_self_healing",
@@ -2950,9 +3711,21 @@ mod tests {
         ahp: Option<AhpHealthReport>,
         teams: Option<TeamsHealthReport>,
     ) -> SelfHealingRun {
+        run_with_senses(runtime_diagnostics, ahp, teams, None, None)
+    }
+
+    fn run_with_senses(
+        runtime_diagnostics: Vec<Diagnostic>,
+        ahp: Option<AhpHealthReport>,
+        teams: Option<TeamsHealthReport>,
+        mail: Option<MailHealthReport>,
+        a2a: Option<A2aHealthReport>,
+    ) -> SelfHealingRun {
         let mut all = runtime_diagnostics.clone();
         all.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
         all.extend(teams.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+        all.extend(mail.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+        all.extend(a2a.iter().flat_map(|r| r.diagnostics.iter().cloned()));
         let scorecard = SelfHealingScorecard::new(
             NOW,
             SelfHealingThresholds::default(),
@@ -2961,11 +3734,15 @@ mod tests {
             SenseCheck::of_ahp(ahp.as_ref()),
             &all,
         )
-        .with_teams(SenseCheck::of_teams(teams.as_ref()));
+        .with_teams(SenseCheck::of_teams(teams.as_ref()))
+        .with_mail(SenseCheck::of_mail(mail.as_ref()))
+        .with_a2a(SenseCheck::of_a2a(a2a.as_ref()));
         SelfHealingRun {
             scorecard,
             ahp,
             teams,
+            mail,
+            a2a,
             runtime_diagnostics,
         }
     }
@@ -3259,5 +4036,489 @@ mod tests {
         assert_eq!(scorecard.imessage, SenseCheck::Unreachable);
         assert!(scorecard.healthy());
         assert_eq!(scorecard.summary(), "ok");
+    }
+
+    // ---- sense-mail and sense-a2a ------------------------------------------------------------
+
+    const MAIL_URL: &str = "http://127.0.0.1:18795/health";
+    const A2A_URL: &str = "http://127.0.0.1:8796/health";
+
+    fn mail_snapshot(ok: bool, connected: bool, sends: u32, reads: u32) -> MailHealthSnapshot {
+        MailHealthSnapshot {
+            ok,
+            connected,
+            consecutive_send_failures: sends,
+            last_success_ms: None,
+            last_failure_ms: None,
+            last_poll_ms: Some(NOW),
+            last_inbound_ms: None,
+            poll_errors: u64::from(reads),
+            consecutive_poll_failures: reads,
+        }
+    }
+
+    fn a2a_snapshot(ok: bool, connected: bool, sends: u32, refused: u64) -> A2aHealthSnapshot {
+        A2aHealthSnapshot {
+            ok,
+            connected,
+            registered_peers: 2,
+            consecutive_send_failures: sends,
+            last_success_ms: None,
+            last_failure_ms: None,
+            last_inbound_ms: None,
+            rejected_requests: refused,
+            last_rejection: None,
+        }
+    }
+
+    fn mail_report(snapshot: MailHealthSnapshot) -> MailHealthReport {
+        let url = MAIL_URL.to_string();
+        let probe = MailProbe::Reachable { url, snapshot };
+        build_mail_report(Path::new(ROOT), probe, &SecretRedactor::new())
+    }
+
+    fn a2a_report(snapshot: A2aHealthSnapshot) -> A2aHealthReport {
+        let url = A2A_URL.to_string();
+        let probe = A2aProbe::Reachable { url, snapshot };
+        build_a2a_report(Path::new(ROOT), None, probe, &SecretRedactor::new())
+    }
+
+    fn found(diagnostics: &[Diagnostic]) -> Vec<&str> {
+        diagnostics.iter().map(|d| d.code.as_str()).collect()
+    }
+
+    fn a2a_state(name: &str) -> String {
+        Path::new(ROOT)
+            .join("state")
+            .join("senses")
+            .join("a2a")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn mail_health_urls_come_only_from_its_health_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let url =
+            |mail: Value| resolve_mail_health_url(&write_bundle(dir.path(), json!({"mail": mail})));
+        assert_eq!(
+            url(json!({"enabled": true, "health_listen": "127.0.0.1:18795"})).as_deref(),
+            Some(MAIL_URL)
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "healthListen": "localhost:18795"})).as_deref(),
+            Some("http://localhost:18795/health")
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "health_url": "http://[::1]:18795/health"})).as_deref(),
+            Some("http://[::1]:18795/health")
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "health_listen": "0.0.0.0:18795"})).as_deref(),
+            Some(MAIL_URL)
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "health_listen": "127.0.0.1:0"})),
+            None
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "health_listen": "10.0.0.5:18795"})),
+            None
+        );
+        assert_eq!(
+            url(json!({"enabled": true, "listen": "127.0.0.1:18795", "port": 18795})),
+            None,
+            "sense-mail has no --listen, and /health has no default port"
+        );
+        let no_mail = write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        assert_eq!(resolve_mail_health_url(&no_mail), None);
+    }
+
+    #[test]
+    fn mail_findings_say_which_of_its_link_reads_and_sends_failed() {
+        assert!(
+            mail_report(mail_snapshot(true, true, 0, 0))
+                .diagnostics
+                .is_empty()
+        );
+
+        let all = mail_report(mail_snapshot(false, false, 2, 3));
+        assert_eq!(
+            found(&all.diagnostics),
+            [
+                codes::MAIL_SENSE_DISCONNECTED,
+                codes::MAIL_POLL_FAILING,
+                codes::MAIL_SEND_FAILING
+            ]
+        );
+        assert!(!all.healthy());
+        for d in &all.diagnostics {
+            assert_eq!(d.severity, Severity::Warning);
+            assert_eq!(d.actor, RepairActor::AgentRunnable);
+        }
+        assert!(
+            all.diagnostics[1]
+                .message
+                .contains("failed its last 3 mailbox read(s) in a row (3 since it started)"),
+            "{}",
+            all.diagnostics[1].message
+        );
+        assert!(
+            all.diagnostics[2]
+                .message
+                .contains("2 consecutive outbound send failure(s)"),
+            "{}",
+            all.diagnostics[2].message
+        );
+
+        let unexplained = mail_report(mail_snapshot(false, true, 0, 0));
+        assert_eq!(
+            found(&unexplained.diagnostics),
+            [codes::MAIL_SENSE_UNHEALTHY]
+        );
+        let repair = &unexplained.diagnostics[0].repair;
+        assert!(
+            repair.contains("--health-listen 127.0.0.1:18795`"),
+            "{repair}"
+        );
+        assert!(
+            repair.contains("--autonomy-policy-file <autonomy-policy.json>"),
+            "a restart keeps the autonomy gate: {repair}"
+        );
+    }
+
+    #[test]
+    fn a2a_findings_say_which_of_its_link_refusals_and_sends_failed() {
+        assert!(
+            a2a_report(a2a_snapshot(true, true, 0, 0))
+                .diagnostics
+                .is_empty()
+        );
+
+        let all = a2a_report(a2a_snapshot(false, false, 2, 4));
+        assert_eq!(
+            found(&all.diagnostics),
+            [
+                codes::A2A_SENSE_DISCONNECTED,
+                codes::A2A_REQUESTS_REJECTED,
+                codes::A2A_SEND_FAILING
+            ]
+        );
+        for d in &all.diagnostics {
+            assert_eq!(d.severity, Severity::Warning);
+            assert_eq!(d.actor, RepairActor::AgentRunnable);
+        }
+        assert!(
+            all.diagnostics[1]
+                .message
+                .ends_with("refused 4 request(s) from other agents"),
+            "{}",
+            all.diagnostics[1].message
+        );
+        let sends = &all.diagnostics[2];
+        assert!(
+            sends.message.contains(
+                "2 consecutive failed send(s) to other agents (2 agent(s) it can message)"
+            ),
+            "{}",
+            sends.message
+        );
+        assert!(
+            sends.repair.contains(&a2a_state("peers.json")),
+            "{}",
+            sends.repair
+        );
+
+        let unexplained = a2a_report(a2a_snapshot(false, true, 0, 0));
+        assert_eq!(
+            found(&unexplained.diagnostics),
+            [codes::A2A_SENSE_UNHEALTHY]
+        );
+        let repair = &unexplained.diagnostics[0].repair;
+        assert!(repair.contains("--listen 127.0.0.1:8796 "), "{repair}");
+        assert!(
+            repair.contains(&format!("--seen-dir {}`", a2a_state("seen"))),
+            "{repair}"
+        );
+    }
+
+    #[test]
+    fn an_a2a_refusals_repair_follows_its_reason() {
+        for (reason, status, expected) in [
+            ("unseal_failed", 401, "`sense-a2a identity --json`"),
+            ("binding_or_freshness_rejected", 401, "clocks"),
+            ("unsigned_message", 401, "signs and seals every message"),
+            ("invalid_signer_did", 401, "such as a scanner's"),
+            ("invalid_signature", 401, "such as a scanner's"),
+            ("replayed_envelope", 409, "retrying after a lost answer"),
+            ("rate_limited", 429, "rate limit"),
+            ("host_backpressure", 429, "`ouro-v2 up --bundle"),
+            ("host_unavailable", 503, "`ouro-v2 up --bundle"),
+            ("payload_too_large", 413, "shorter messages"),
+            ("invalid_json", 400, "`message/send`"),
+        ] {
+            let mut snapshot = a2a_snapshot(true, true, 0, 1);
+            snapshot.last_rejection = Some(WebhookRejection {
+                status,
+                path: "/a2a".into(),
+                reason: reason.into(),
+                at_ms: NOW,
+            });
+            let report = a2a_report(snapshot);
+            assert_eq!(found(&report.diagnostics), [codes::A2A_REQUESTS_REJECTED]);
+            let d = &report.diagnostics[0];
+            assert!(
+                d.message.ends_with(&format!(
+                    "the last: HTTP {status} on `/a2a` ({reason}) at {NOW}ms"
+                )),
+                "{}",
+                d.message
+            );
+            assert!(d.repair.contains(expected), "{reason}: {}", d.repair);
+            assert!(
+                d.repair
+                    .ends_with("the count resets only when sense-a2a restarts, so run doctor again to see whether it still rises"),
+                "{}",
+                d.repair
+            );
+        }
+    }
+
+    #[test]
+    fn a2a_refusals_and_why_nothing_answered_are_redacted() {
+        let redactor = SecretRedactor::new();
+        redactor.add_vault_value(PLANTED);
+        let mut snapshot = a2a_snapshot(true, true, 0, 1);
+        snapshot.last_rejection = Some(WebhookRejection {
+            status: 401,
+            path: format!("/a2a/{PLANTED}?token=QUERY-SECRET"),
+            reason: format!("unseal_failed {PLANTED}"),
+            at_ms: NOW,
+        });
+        let url = A2A_URL.to_string();
+        let live = A2aProbe::Reachable { url, snapshot };
+        let report = build_a2a_report(Path::new(ROOT), None, live, &redactor);
+        let text = format!("{report:?} {}", report.to_json());
+        assert!(!text.contains(PLANTED), "{text}");
+        assert!(!text.contains("QUERY-SECRET"), "{text}");
+        assert_eq!(
+            report.to_json()["last_rejection"]["path"],
+            "/a2a/[REDACTED:vault]"
+        );
+
+        let gone = A2aProbe::Unreachable {
+            url: A2A_URL.into(),
+            reason: format!("something answered (it said: {PLANTED})"),
+        };
+        let report = build_a2a_report(Path::new(ROOT), None, gone, &redactor);
+        assert_eq!(
+            report.to_json()["reason"],
+            "something answered (it said: [REDACTED:vault])"
+        );
+        let gone = MailProbe::Unreachable {
+            url: MAIL_URL.into(),
+            reason: format!("Bearer {PLANTED}"),
+        };
+        let report = build_mail_report(Path::new(ROOT), gone, &redactor);
+        assert_eq!(report.to_json()["reason"], "Bearer [REDACTED]");
+    }
+
+    #[test]
+    fn mail_and_a2a_land_after_teams_and_before_the_runtime_check() {
+        let mut doctor = doctor_report();
+        let teams = build_teams_report(
+            Path::new(ROOT),
+            None,
+            TeamsProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        let mail = mail_report(mail_snapshot(false, true, 0, 2));
+        let a2a = build_a2a_report(
+            Path::new(ROOT),
+            None,
+            A2aProbe::Unreachable {
+                url: A2A_URL.into(),
+                reason: "could not connect".into(),
+            },
+            &SecretRedactor::new(),
+        );
+        merge_into_doctor(
+            &mut doctor,
+            &run_with_senses(Vec::new(), None, Some(teams), Some(mail), Some(a2a)),
+        );
+
+        assert_eq!(doctor["ok"], false);
+        let checks: Vec<&str> = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["check"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                "bundle_loads",
+                "mail_sense_health",
+                "a2a_sense_health",
+                "runtime_self_healing"
+            ]
+        );
+        let raised: Vec<&str> = doctor["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            raised[1..],
+            [
+                codes::TEAMS_HEALTH_UNCONFIGURED,
+                codes::MAIL_POLL_FAILING,
+                codes::A2A_SENSE_UNREACHABLE
+            ]
+        );
+        assert_eq!(doctor["mail_health"]["consecutive_poll_failures"], 2);
+        assert_eq!(doctor["a2a_health"]["reachable"], false);
+        assert_eq!(
+            doctor["self_healing"]["senses"]["mail"],
+            json!({
+                "probed": true,
+                "reachable": true,
+                "ok": false,
+                "connected": true,
+                "consecutive_send_failures": 0,
+                "consecutive_poll_failures": 2,
+                "poll_errors": 2,
+            })
+        );
+        assert_eq!(
+            doctor["self_healing"]["senses"]["a2a"],
+            json!({"probed": true, "reachable": false})
+        );
+        assert_eq!(
+            doctor["self_healing"]["breaches"],
+            json!([codes::MAIL_POLL_FAILING, codes::A2A_SENSE_UNREACHABLE])
+        );
+        assert_eq!(
+            doctor["summary"],
+            json!({"error": 0, "warning": 2, "info": 2})
+        );
+    }
+
+    #[test]
+    fn unconfigured_mail_and_a2a_add_an_info_each_and_no_check() {
+        let mut doctor = doctor_report();
+        let mail = build_mail_report(
+            Path::new(ROOT),
+            MailProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        let a2a = build_a2a_report(
+            Path::new(ROOT),
+            None,
+            A2aProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        assert!(mail.healthy() && a2a.healthy());
+        merge_into_doctor(
+            &mut doctor,
+            &run_with_senses(Vec::new(), None, None, Some(mail), Some(a2a)),
+        );
+
+        assert_eq!(doctor["ok"], true);
+        assert_eq!(doctor["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(doctor["summary"]["info"], 3);
+        assert_eq!(doctor["mail_health"], json!({"probed": false}));
+        assert_eq!(doctor["a2a_health"], json!({"probed": false}));
+        assert_eq!(
+            doctor["self_healing"]["senses"],
+            json!({
+                "imessage": null,
+                "ahp": null,
+                "mail": {"probed": false},
+                "a2a": {"probed": false},
+            })
+        );
+    }
+
+    #[test]
+    fn mail_and_a2a_breaches_read_as_counts_in_status() {
+        let mut diagnostics = mail_report(mail_snapshot(false, false, 2, 3)).diagnostics;
+        diagnostics.extend(mail_report(mail_snapshot(false, true, 0, 0)).diagnostics);
+        diagnostics.extend(a2a_report(a2a_snapshot(false, false, 4, 5)).diagnostics);
+        diagnostics.extend(a2a_report(a2a_snapshot(false, true, 0, 0)).diagnostics);
+        diagnostics.extend(
+            build_mail_report(
+                Path::new(ROOT),
+                MailProbe::Unreachable {
+                    url: MAIL_URL.into(),
+                    reason: "could not connect".into(),
+                },
+                &SecretRedactor::new(),
+            )
+            .diagnostics,
+        );
+        diagnostics.extend(
+            build_a2a_report(
+                Path::new(ROOT),
+                None,
+                A2aProbe::Unreachable {
+                    url: A2A_URL.into(),
+                    reason: "could not connect".into(),
+                },
+                &SecretRedactor::new(),
+            )
+            .diagnostics,
+        );
+        let card = SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            RuntimeCounters::default(),
+            SenseCheck::Off,
+            SenseCheck::Off,
+            &diagnostics,
+        )
+        .with_mail(SenseCheck::Live(MailLive {
+            ok: false,
+            connected: false,
+            consecutive_send_failures: 2,
+            consecutive_poll_failures: 3,
+            poll_errors: 3,
+        }))
+        .with_a2a(SenseCheck::Live(A2aLive {
+            ok: false,
+            connected: false,
+            registered_peers: 2,
+            rejected_requests: 5,
+            consecutive_send_failures: 4,
+        }));
+        assert_eq!(
+            card.summary(),
+            "sense-mail not connected to the daemon, 3 failed mailbox read(s) in a row, \
+             2 failed mail send(s) in a row, sense-mail unhealthy, \
+             sense-a2a not connected to the daemon, 5 rejected A2A request(s), \
+             4 failed A2A send(s) in a row, sense-a2a unhealthy, \
+             sense-mail unreachable, sense-a2a unreachable"
+        );
+        assert_eq!(card.to_json()["senses"]["a2a"]["registered_peers"], 2);
+        assert_eq!(card.to_json()["senses"]["mail"]["connected"], false);
+
+        let off = SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            RuntimeCounters::default(),
+            SenseCheck::Off,
+            SenseCheck::Off,
+            &diagnostics,
+        );
+        assert_eq!(
+            off.summary(),
+            "sense-mail not connected to the daemon, 0 failed mailbox read(s) in a row, \
+             0 failed mail send(s) in a row, sense-mail unhealthy, \
+             sense-a2a not connected to the daemon, 0 rejected A2A request(s), \
+             0 failed A2A send(s) in a row, sense-a2a unhealthy, \
+             sense-mail unreachable, sense-a2a unreachable"
+        );
     }
 }

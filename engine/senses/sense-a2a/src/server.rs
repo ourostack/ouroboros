@@ -6,12 +6,17 @@
 //!   unauthenticated fallthrough!).
 //! - Unseals X25519 envelope, verifies Ed25519 signature + signed `binding` + freshness +
 //!   durable `SeenLedger` replay check BEFORE forwarding `sense.inbound` to host!
+//! - Serves `GET /health` to callers on this machine only: the listener usually faces the
+//!   internet, so a request from another host, through a proxy or tunnel, or from a web page
+//!   gets `403`. Every delivery (a `POST`) it turns away is counted with its path scrubbed and
+//!   the sense's own reason code, so the report says why peers are not getting through.
 
 use crate::crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, FriendsKind, SealedEnvelope,
     check_envelope_binding, decode_did_key, open_sealed_envelope, seal_envelope,
     verify_envelope_signature, x25519_public_from_ed25519,
 };
+use crate::health::A2AHealth;
 use crate::seen::SeenLedger;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -19,12 +24,26 @@ use ouro_sense_sdk::{ClientError, ContentBlock, Decision, InboundParams, SenseCl
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+const HEALTH_PATH: &str = "/health";
+const LOCAL_ONLY: &str = r#"{"ok":false,"problem":"GET /health answers loopback callers only"}"#;
+/// Headers a reverse proxy or tunnel adds: a request carrying one came from elsewhere, even
+/// when the proxy itself connects over loopback.
+const PROXY_HEADERS: [&str; 7] = [
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Real-IP",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -92,6 +111,7 @@ pub struct ServerContext {
     pub binding_opts: BindingOptions,
     pub client: Arc<SenseClient>,
     pub telemetry: Arc<dyn TelemetrySink>,
+    pub health: Arc<A2AHealth>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -110,6 +130,8 @@ pub struct ServerStartParams {
     pub rate_limit: RateLimitConfig,
     pub client: Arc<SenseClient>,
     pub telemetry: Arc<dyn TelemetrySink>,
+    /// The counters `GET /health` reports; the handler shares them for its sends.
+    pub health: Arc<A2AHealth>,
 }
 
 impl A2AHttpServer {
@@ -128,6 +150,7 @@ impl A2AHttpServer {
             binding_opts: BindingOptions::default(),
             client: params.client,
             telemetry: params.telemetry,
+            health: params.health,
             limiter: Mutex::new(RateLimiter::new(params.rate_limit)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -268,19 +291,34 @@ pub fn verify_and_build_inbound(
 }
 
 fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
-    let path = req.url().split('?').next().unwrap_or("").to_string();
+    let path = req.url().split(['?', '#']).next().unwrap_or("").to_string();
+    let method = req.method().clone();
+    if method == Method::Get && path == HEALTH_PATH && is_local(&req) {
+        // Ahead of the rate limit: behind a tunnel every peer arrives from 127.0.0.1, and
+        // their requests must not use up the doctor's answer.
+        respond_health(req, ctx);
+        return;
+    }
     let remote = req
         .remote_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|| "unknown".into());
+    // Peers deliver by POST; a refused one is counted for `/health`. Anything else is someone
+    // else knocking, such as a scanner, and is refused without being counted.
+    let refuse = |req: tiny_http::Request, status: u16, reason: &'static str, body: &Value| {
+        if method == Method::Post {
+            ctx.health.record_rejection(now_ms(), status, &path, reason);
+        }
+        respond_json(req, status, body);
+    };
     if !lock(&ctx.limiter).allow(&remote, now_ms()) {
-        respond_json(req, 429, &json!({"error": "rate_limited"}));
+        refuse(req, 429, "rate_limited", &json!({"error": "rate_limited"}));
         return;
     }
 
-    if *req.method() == Method::Get {
-        if path == "/health" {
-            respond_json(req, 200, &json!({"ok": true, "did": ctx.identity.did}));
+    if method == Method::Get {
+        if path == HEALTH_PATH {
+            respond(req, 403, LOCAL_ONLY.into(), true);
             return;
         }
         if path == "/.well-known/agent-card.json" || path == "/agent-card.json" {
@@ -307,34 +345,36 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
         return;
     }
 
-    if *req.method() != Method::Post {
+    if method != Method::Post {
         respond_json(req, 405, &json!({"error": "method_not_allowed"}));
         return;
     }
+    let too_large = json!({"error": "payload_too_large"});
     if req.body_length().is_some_and(|n| n > MAX_A2A_REQUEST_BYTES) {
-        respond_json(req, 413, &json!({"error": "payload_too_large"}));
+        refuse(req, 413, "payload_too_large", &too_large);
         return;
     }
     let mut body = Vec::new();
     let limit = (MAX_A2A_REQUEST_BYTES as u64).saturating_add(1);
     if req.as_reader().take(limit).read_to_end(&mut body).is_err() {
-        respond_json(req, 400, &json!({"error": "read_failed"}));
+        refuse(req, 400, "read_failed", &json!({"error": "read_failed"}));
         return;
     }
     if body.len() > MAX_A2A_REQUEST_BYTES {
-        respond_json(req, 413, &json!({"error": "payload_too_large"}));
+        refuse(req, 413, "payload_too_large", &too_large);
         return;
     }
     let Ok(rpc) = serde_json::from_slice::<Value>(&body) else {
-        respond_json(req, 400, &json!({"error": "invalid_json"}));
+        refuse(req, 400, "invalid_json", &json!({"error": "invalid_json"}));
         return;
     };
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let method_name = rpc.get("method").and_then(Value::as_str).unwrap_or("");
     if method_name != "message/send" && method_name != "SendMessage" {
-        respond_json(
+        refuse(
             req,
             400,
+            "unsupported_method",
             &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unsupported method"}}),
         );
         return;
@@ -347,9 +387,10 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
             TelemetryEvent::new("sense_a2a", "unsigned_rejected", Level::Warn, now_ms())
                 .attr("remote", remote.as_str()),
         );
-        respond_json(
+        refuse(
             req,
             401,
+            "unsigned_message",
             &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "signed and sealed friends envelope required"}}),
         );
         return;
@@ -370,9 +411,10 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 TelemetryEvent::new("sense_a2a", "envelope_rejected", Level::Warn, now)
                     .attr("reason", reason),
             );
-            respond_json(
+            refuse(
                 req,
                 status,
+                reason,
                 &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": reason}}),
             );
             return;
@@ -383,6 +425,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
         Ok(_) => {
             // Mark seen ONLY after cryptographic verification & host intake acceptance.
             ctx.seen.mark_seen(&seen_key, now);
+            ctx.health.record_inbound(now_ms());
             respond_json(
                 req,
                 200,
@@ -397,20 +440,97 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
             );
         }
         Err(ClientError::Backpressure) => {
-            respond_json(
+            refuse(
                 req,
                 429,
+                "host_backpressure",
                 &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32012, "message": "host backpressure"}}),
             );
         }
         Err(_) => {
-            respond_json(
+            refuse(
                 req,
                 503,
+                "host_unavailable",
                 &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32010, "message": "host unavailable"}}),
             );
         }
     }
+}
+
+/// `GET /health` for a caller on this machine: `200` when ok, `503` with the same report when
+/// not, never cached.
+fn respond_health(req: tiny_http::Request, ctx: &ServerContext) {
+    let report = ctx.health.report(ctx.client.wait_connected(Duration::ZERO));
+    // The fallback keeps every count `ouro-v2 doctor` reads, should the report not serialize.
+    let body = serde_json::to_string(&report).unwrap_or_else(|_| {
+        format!(
+            r#"{{"ok":{},"connected":{},"registered_peers":{},"consecutive_send_failures":{},"rejected_requests":{}}}"#,
+            report.ok,
+            report.connected,
+            report.registered_peers,
+            report.consecutive_send_failures,
+            report.rejected_requests
+        )
+    });
+    respond(req, if report.ok { 200 } else { 503 }, body, true);
+}
+
+/// A loopback peer that names a loopback `Host` (and `Origin`, when it sends one) and came
+/// through no proxy: so neither the public endpoint nor a web page's request can read health.
+fn is_local(req: &tiny_http::Request) -> bool {
+    let header = |name: &'static str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    req.remote_addr().is_some_and(|a| is_loopback_ip(a.ip()))
+        && !PROXY_HEADERS.iter().any(|name| header(name).is_some())
+        && header("Host").is_none_or(is_loopback_host)
+        && header("Origin").is_none_or(origin_is_loopback)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// `localhost`, `127.x.x.x` or `[::1]`, each with an optional port.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let port_ok = |port: &str| {
+        port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok())
+    };
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(addr, port)| {
+            port_ok(port) && addr.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+        });
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn origin_is_loopback(origin: &str) -> bool {
+    let origin = origin.trim();
+    origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .is_some_and(|authority| {
+            !authority.contains(['/', '@', '?', '#']) && is_loopback_host(authority)
+        })
 }
 
 fn extract_sealed_envelope(rpc: &Value) -> Option<SealedEnvelope> {
@@ -437,8 +557,15 @@ fn extract_sealed_envelope(rpc: &Value) -> Option<SealedEnvelope> {
 }
 
 fn respond_json(req: tiny_http::Request, status: u16, body: &Value) {
-    let mut resp = Response::from_string(body.to_string()).with_status_code(StatusCode(status));
+    respond(req, status, body.to_string(), false);
+}
+
+fn respond(req: tiny_http::Request, status: u16, body: String, no_store: bool) {
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
     if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
+        resp = resp.with_header(h);
+    }
+    if no_store && let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
         resp = resp.with_header(h);
     }
     let _ = req.respond(resp);
@@ -641,5 +768,50 @@ pub fn send_direct(opts: &DirectSendOptions, identity: &A2AIdentity) -> Result<V
             Err(format!("peer `{post_url}` answered HTTP {code}: {body}"))
         }
         Err(ureq::Error::Transport(t)) => Err(format!("failed contacting `{post_url}`: {t}")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_hosts_and_origins_are_recognised() {
+        for host in [
+            "localhost",
+            "LOCALHOST:8443",
+            "127.0.0.1",
+            "127.9.9.9:80",
+            "[::1]",
+            "[::1]:8443",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "agent.example.test",
+            "agent.example.test:443",
+            "10.0.0.1",
+            "localhost:x",
+            "[::2]:80",
+            "[::1",
+            "localhost.evil.test",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        assert!(origin_is_loopback("http://localhost:8443"));
+        assert!(origin_is_loopback("https://127.0.0.1"));
+        for origin in [
+            "null",
+            "https://agent.example.test",
+            "http://localhost/x",
+            "http://user@localhost",
+            "file://",
+        ] {
+            assert!(!origin_is_loopback(origin), "{origin}");
+        }
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_ip("192.168.1.5".parse().unwrap()));
     }
 }

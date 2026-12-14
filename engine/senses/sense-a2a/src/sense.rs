@@ -6,12 +6,17 @@
 //! means it refused, and a refusal is never relayed. Anything else (no connection, a timeout,
 //! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to its
 //! relay inbox when it has one, so a copy that did arrive is dropped by the peer's seen ledger.
+//!
+//! Every message the sense tries to deliver is counted for `GET /health` ([`crate::health`]):
+//! one its peer or the peer's relay inbox took clears the run of failures, and one neither
+//! took (an unknown peer, a refusal, no answer and no relay) extends it.
 
 use crate::SENSE_ID;
 use crate::crypto::{
     A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, seal_envelope,
     x25519_public_from_ed25519,
 };
+use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::RelayClient;
 use crate::seen::SeenLedger;
 use crate::server::{A2AHttpServer, RateLimitConfig, ServerStartParams, valid_conversation_id};
@@ -193,6 +198,7 @@ pub struct A2AHandler {
     telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
+    health: Arc<A2AHealth>,
 }
 
 impl A2AHandler {
@@ -209,6 +215,11 @@ impl A2AHandler {
             .timeout(Duration::from_secs(15))
             .redirects(0)
             .build();
+        let health = Arc::new(A2AHealth::new());
+        health.set_registered_peers(peers.len());
+        for peer in peers.values() {
+            register_credential(&health, peer);
+        }
         Self {
             identity,
             peers: Mutex::new(peers),
@@ -218,11 +229,20 @@ impl A2AHandler {
             telemetry,
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
+            health,
         }
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
-        lock(&self.peers).insert(peer.peer_did.clone(), peer);
+        register_credential(&self.health, &peer);
+        let mut peers = lock(&self.peers);
+        peers.insert(peer.peer_did.clone(), peer);
+        self.health.set_registered_peers(peers.len());
+    }
+
+    /// The counters `GET /health` reports: this handler's sends and peer count.
+    pub fn health(&self) -> &Arc<A2AHealth> {
+        &self.health
     }
 
     /// Posts the sealed message as `message/send`, and once more as `SendMessage` when the
@@ -285,6 +305,13 @@ impl A2AHandler {
     }
 }
 
+/// A peer's relay send credential is a secret: a refused request's path never repeats it.
+fn register_credential(health: &A2AHealth, peer: &PeerEndpoint) {
+    if let Some(credential) = &peer.relay_send_credential {
+        health.register_secret(credential);
+    }
+}
+
 impl SenseHandler for A2AHandler {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
@@ -299,6 +326,26 @@ impl SenseHandler for A2AHandler {
                 delivered_at: now_ms(),
             });
         }
+        let delivered = self.deliver(p);
+        match &delivered {
+            Ok(_) => self.health.record_send_ok(now_ms()),
+            Err(_) => self.health.record_send_failure(now_ms()),
+        }
+        delivered
+    }
+
+    fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    fn shutdown(&self, _reason: &str) {
+        self.shutdown.trigger();
+    }
+}
+
+impl A2AHandler {
+    /// Seals a message for its peer and delivers it directly, else through the peer's relay.
+    fn deliver(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let peer = lock(&self.peers)
             .get(&p.conversation_id)
             .cloned()
@@ -426,14 +473,6 @@ impl SenseHandler for A2AHandler {
         );
         Ok(self.settle(key.clone(), format!("relay:{key}"), now))
     }
-
-    fn pause(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
-    }
-
-    fn shutdown(&self, _reason: &str) {
-        self.shutdown.trigger();
-    }
 }
 
 /// Says at startup who can be messaged, so a missing peer directory shows up before the
@@ -498,6 +537,8 @@ impl A2ASense {
             Arc::clone(&shutdown),
             Arc::clone(&telemetry),
         ));
+        let health = Arc::clone(handler.health());
+        health.register_secret(sense_token);
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
             host,
@@ -513,6 +554,7 @@ impl A2ASense {
             rate_limit: cfg.rate_limit,
             client: Arc::clone(&client),
             telemetry,
+            health,
         })?;
         Ok(Self {
             client,
@@ -537,6 +579,13 @@ impl A2ASense {
 
     pub fn handler(&self) -> &Arc<A2AHandler> {
         &self.handler
+    }
+
+    /// What `GET /health` would answer now.
+    pub fn health(&self) -> A2AHealthReport {
+        self.handler
+            .health()
+            .report(self.client.wait_connected(Duration::ZERO))
     }
 
     pub fn wait_for_shutdown(&self) {

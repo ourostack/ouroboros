@@ -7,6 +7,10 @@
 //! it is acknowledged but never emailed. Imbox mail arrives in the sender's conversation, in
 //! the thread its headers name, and a reply carries the subject and threading headers of the
 //! message it answers (see [`crate::threads`]).
+//!
+//! Every send the mail adapter attempts, and every mailbox read, is counted for `GET /health`
+//! ([`crate::health`]). A send the autonomy gate holds back is a decision, not a failure, so it
+//! is not counted.
 
 use crate::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
 use crate::contract::{
@@ -14,6 +18,7 @@ use crate::contract::{
     MailSenderPolicyRecord, ResolvedMailAddress, evaluate_autonomy_policy, evaluate_inbound_mail,
     normalize_mail_address, reject_embedded_smtp,
 };
+use crate::health::{HealthServer, MailHealth, MailHealthReport};
 use crate::threads::{ReplyContext, ThreadBook, thread_root};
 use crate::{SENSE_ID, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -109,6 +114,7 @@ pub struct MailHandler {
     paused: AtomicBool,
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
     recent_sends: Mutex<VecDeque<u64>>,
+    health: Arc<MailHealth>,
 }
 
 impl MailHandler {
@@ -130,7 +136,20 @@ impl MailHandler {
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
             recent_sends: Mutex::new(VecDeque::new()),
+            health: Arc::new(MailHealth::new()),
         }
+    }
+
+    /// The handler counting its sends into `health`, shared with the poller and `/health`.
+    #[must_use]
+    pub fn with_health(mut self, health: Arc<MailHealth>) -> Self {
+        self.health = health;
+        self
+    }
+
+    /// The counters this handler's sends go into.
+    pub fn health(&self) -> &Arc<MailHealth> {
+        &self.health
     }
 }
 
@@ -204,7 +223,7 @@ impl SenseHandler for MailHandler {
                 ),
             ));
         }
-        let id = self.adapter.send_outbound(&MailOutboundRequest {
+        let sent = self.adapter.send_outbound(&MailOutboundRequest {
             idempotency_key: p.idempotency_key.clone(),
             from: self.mailbox_address.clone(),
             to: recipients,
@@ -212,7 +231,17 @@ impl SenseHandler for MailHandler {
             text: p.text,
             in_reply_to: headers.in_reply_to,
             references: headers.references,
-        })?;
+        });
+        let id = match sent {
+            Ok(id) => {
+                self.health.record_send_ok(now_ms());
+                id
+            }
+            Err(e) => {
+                self.health.record_send_failure(now_ms());
+                return Err(e);
+            }
+        };
         let mut recent = lock(&self.recent_sends);
         recent.push_back(now);
         while recent.len() > 1024 {
@@ -275,6 +304,7 @@ pub struct MailSense {
     shutdown: Arc<ShutdownSignal>,
     seen: Arc<Mutex<SeenRing>>,
     threads: Arc<ThreadBook>,
+    health: Arc<MailHealth>,
     poller: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -314,13 +344,17 @@ impl MailSense {
         });
         report_startup(&cfg, &threads, telemetry.as_ref());
         let shutdown = Arc::new(ShutdownSignal::default());
-        let handler = Arc::new(MailHandler::new(
-            Arc::clone(&adapter),
-            &cfg,
-            Arc::clone(&threads),
-            Arc::clone(&shutdown),
-            Arc::clone(&telemetry),
-        ));
+        let health = Arc::new(MailHealth::new());
+        let handler = Arc::new(
+            MailHandler::new(
+                Arc::clone(&adapter),
+                &cfg,
+                Arc::clone(&threads),
+                Arc::clone(&shutdown),
+                Arc::clone(&telemetry),
+            )
+            .with_health(Arc::clone(&health)),
+        );
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
             host,
@@ -336,6 +370,7 @@ impl MailSense {
             let shut_p = Arc::clone(&shutdown);
             let seen_p = Arc::clone(&seen);
             let threads_p = Arc::clone(&threads);
+            let health_p = Arc::clone(&health);
             Some(std::thread::spawn(move || {
                 while !shut_p.wait(cfg_p.poll_interval) {
                     let _ = poll_once(
@@ -345,6 +380,7 @@ impl MailSense {
                         tele_p.as_ref(),
                         &seen_p,
                         &threads_p,
+                        &health_p,
                     );
                 }
             }))
@@ -359,6 +395,7 @@ impl MailSense {
             shutdown,
             seen,
             threads,
+            health,
             poller,
         })
     }
@@ -372,11 +409,34 @@ impl MailSense {
             self.telemetry.as_ref(),
             &self.seen,
             &self.threads,
+            &self.health,
         )
     }
 
     pub fn client(&self) -> &SenseClient {
         &self.client
+    }
+
+    /// What `GET /health` answers now.
+    pub fn health(&self) -> MailHealthReport {
+        self.health
+            .report(self.client.wait_connected(Duration::ZERO))
+    }
+
+    /// Serves `GET /health` on `listen`, a loopback address such as `127.0.0.1:18795`. The
+    /// server holds no strong reference to the sense, so stop it before [`Self::stop`].
+    pub fn serve_health(&self, listen: &str) -> std::io::Result<HealthServer> {
+        let health = Arc::clone(&self.health);
+        let client = Arc::downgrade(&self.client);
+        HealthServer::start(
+            listen,
+            Box::new(move || {
+                let connected = client
+                    .upgrade()
+                    .is_some_and(|c| c.wait_connected(Duration::ZERO));
+                health.report(connected)
+            }),
+        )
     }
 
     pub fn wait_for_shutdown(&self) {
@@ -407,8 +467,18 @@ fn poll_once(
     telemetry: &dyn TelemetrySink,
     seen: &Mutex<SeenRing>,
     threads: &ThreadBook,
+    health: &MailHealth,
 ) -> Result<usize, RpcError> {
-    let items = adapter.poll_inbound()?;
+    let items = match adapter.poll_inbound() {
+        Ok(items) => {
+            health.record_poll_ok(now_ms());
+            items
+        }
+        Err(e) => {
+            health.record_poll_failure();
+            return Err(e);
+        }
+    };
     let mut delivered = 0usize;
     for item in items {
         if lock(seen).contains(&item.message_id) {
@@ -416,6 +486,7 @@ fn poll_once(
         }
         match process_item(client, &item, cfg, adapter.name(), telemetry, threads) {
             ItemDisposition::Delivered => {
+                health.record_inbound(now_ms());
                 lock(seen).insert(item.message_id);
                 delivered += 1;
             }
