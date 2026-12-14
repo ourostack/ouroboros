@@ -5215,7 +5215,7 @@ pub struct DaemonResumeOutcome {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod approval_durability_tests {
     use super::*;
-    use ouro_core::exec::{ManualClock, ToolCall, ToolOutcome};
+    use ouro_core::exec::{ManualClock, StopReason, ToolCall, ToolOutcome};
     use ouro_core::message::{Effect, ToolDescriptor};
     use ouro_core::policy::ApprovalStage;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
