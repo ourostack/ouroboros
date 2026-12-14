@@ -688,16 +688,18 @@ fn stickers_still_arrive_as_messages_about_the_one_they_sit_on() {
 
 // ---- typing never outlives the work ---------------------------------------------------------
 
+/// How the BlueBubbles stand-in answers one call: with `status`, and, when `hold_until` names a
+/// method, only once a later call with that method has arrived.
 #[derive(Clone, Copy)]
 struct Reply {
     status: u16,
-    delay_ms: u64,
+    hold_until: Option<&'static str>,
 }
 
 const fn status(status: u16) -> Reply {
     Reply {
         status,
-        delay_ms: 0,
+        hold_until: None,
     }
 }
 
@@ -736,10 +738,11 @@ impl BlueBubbles {
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
                 let body = serde_json::from_str(&body).unwrap_or(Value::Null);
-                calls
-                    .lock()
-                    .unwrap()
-                    .push((method.clone(), path.clone(), body));
+                let arrived = {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push((method.clone(), path.clone(), body));
+                    calls.len()
+                };
                 let reply = script
                     .lock()
                     .unwrap()
@@ -756,10 +759,17 @@ impl BlueBubbles {
                     "data": {"guid": format!("bb-text-{texts}")},
                 })
                 .to_string();
-                let shown = Arc::clone(&shown);
+                let (shown, log) = (Arc::clone(&shown), Arc::clone(&calls));
                 let answer = move || {
-                    if reply.delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(reply.delay_ms));
+                    if let Some(awaited) = reply.hold_until {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline
+                            && !log.lock().unwrap()[arrived..]
+                                .iter()
+                                .any(|(m, _, _)| m == awaited)
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
                     if path.ends_with("/typing") && reply.status == 200 {
                         *shown.lock().unwrap() = method == "POST";
@@ -769,7 +779,7 @@ impl BlueBubbles {
                             .with_status_code(tiny_http::StatusCode(reply.status)),
                     );
                 };
-                if reply.delay_ms > 0 {
+                if reply.hold_until.is_some() {
                     std::thread::spawn(answer);
                 } else {
                     answer();
@@ -1008,7 +1018,8 @@ fn typing_again_cancels_a_clear_still_owed() {
 #[test]
 fn a_keepalive_refresh_that_crosses_the_stop_is_cleared_once_it_lands() {
     let bb = BlueBubbles::start();
-    // The start's indicator goes up at once; the refresh is held at BlueBubbles for a while.
+    // The start's indicator goes up at once; the refresh is held at BlueBubbles until the stop's
+    // clear has arrived, so the two always cross.
     bb.script(
         "POST",
         "/typing",
@@ -1016,7 +1027,7 @@ fn a_keepalive_refresh_that_crosses_the_stop_is_cleared_once_it_lands() {
             status(200),
             Reply {
                 status: 200,
-                delay_ms: 300,
+                hold_until: Some("DELETE"),
             },
         ],
     );
