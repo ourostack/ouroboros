@@ -39,8 +39,29 @@ const NARROWED_ENUM: &str = "narrowed_enum";
 const NESTED_REQUIRED: &str = "nested_required";
 /// Version 2 changes `read_item`'s `tags` items to integers and forbids extra keys on `filter`.
 const STRICT_ITEMS_AND_ADDITIONAL: &str = "strict_items_and_additional";
+/// Version 2 adds deep `oneOf`, `anyOf`, and `allOf` combinators exceeding `MAX_SCHEMA_DEPTH`.
+const DEEP_COMBINATORS: &str = "deep_combinators";
+/// Version 2 uses RFC 6901 §6 percent-encoded local `$ref`s plus unresolved/malformed `$ref`s.
+const ENCODED_AND_UNRESOLVED_REFS: &str = "encoded_and_unresolved_refs";
+/// Version 2 sets integral floating-point `minItems` and `maxItems` bounds on arrays.
+const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 /// Version 2 marks `do_thing` destructive, still idempotent.
 const DESTRUCTIVE: &str = "destructive";
+
+fn deep_true_schema(depth: usize) -> Value {
+    let mut schema = json!(true);
+    for _ in 0..depth {
+        schema = json!({"allOf": [schema]});
+    }
+    schema
+}
+
+fn read_item_args(field: &str, value: Value) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), json!("a"));
+    map.insert(field.into(), value);
+    Value::Object(map)
+}
 
 /// Version 1's tools: `ping` and `read_item` are read-only and `do_thing` is idempotent, so a
 /// call to any of them that the server died during is safe to run again.
@@ -134,6 +155,79 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 "items": {"type": "integer"},
                 "minItems": 1,
             });
+        }
+        DEEP_COMBINATORS => {
+            let deep = deep_true_schema(40);
+            let props = tools[1]["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            props.insert("one_of_deep".into(), json!({"oneOf": [true, deep.clone()]}));
+            props.insert(
+                "any_of_deep".into(),
+                json!({"anyOf": [false, deep.clone()]}),
+            );
+            props.insert(
+                "any_of_deep_first".into(),
+                json!({"anyOf": [deep.clone(), true]}),
+            );
+            props.insert("all_of_deep".into(), json!({"allOf": [true, deep]}));
+        }
+        ENCODED_AND_UNRESOLVED_REFS => {
+            tools[1]["inputSchema"]["$defs"] = json!({
+                "Shipping Mode": {"type": "string", "enum": ["ground", "express"]},
+                "A%B": {"type": "string", "enum": ["pct"]},
+                "foo/bar": {"type": "string", "enum": ["slash"]},
+                "foo bar~baz": {"type": "string", "enum": ["tilde"]},
+                "foo": {"bar": {"type": "string", "enum": ["nested"]}},
+            });
+            let props = tools[1]["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            props.insert(
+                "shipping".into(),
+                json!({"$ref": "#/$defs/Shipping%20Mode"}),
+            );
+            props.insert("percent_key".into(), json!({"$ref": "#/$defs/A%25B"}));
+            props.insert("slash_key".into(), json!({"$ref": "#/$defs/foo~1bar"}));
+            props.insert(
+                "tilde_key".into(),
+                json!({"$ref": "#/$defs/foo%20bar~0baz"}),
+            );
+            props.insert("nested_key".into(), json!({"$ref": "#/$defs/foo%2Fbar"}));
+            props.insert(
+                "missing_ref".into(),
+                json!({"$ref": "#/$defs/DoesNotExist"}),
+            );
+            props.insert("bad_pct_ref".into(), json!({"$ref": "#/$defs/Bad%ZZ"}));
+            props.insert(
+                "external_ref".into(),
+                json!({"$ref": "https://example.com/schema.json"}),
+            );
+            props.insert(
+                "one_of_unresolved".into(),
+                json!({"oneOf": [true, {"$ref": "#/$defs/DoesNotExist"}]}),
+            );
+        }
+        FLOAT_ARRAY_BOUNDS => {
+            let props = tools[1]["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            props.insert(
+                "tags".into(),
+                json!({
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2.0,
+                }),
+            );
+            props.insert(
+                "limited".into(),
+                json!({
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 1.0,
+                }),
+            );
         }
         DESTRUCTIVE => {
             tools[2]["annotations"] = json!({"idempotentHint": true, "destructiveHint": true});
@@ -883,4 +977,267 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn depth_exhaustion_in_one_of_any_of_and_all_of_rejects_calls_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let busy = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry(
+                "idle",
+                idle.path(),
+                EXIT_AFTER_CALL,
+                DEEP_COMBINATORS,
+                false,
+            ),
+            mock_entry("busy", busy.path(), DIE_MID_CALL, DEEP_COMBINATORS, false),
+        ],
+    );
+
+    assert_eq!(
+        call(&mcp, "mcp__idle__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "idle");
+
+    // `oneOf: [true, <deep true>]` must abort as depth-exceeded across restart instead of
+    // discarding the deep branch as a mismatch and falsely accepting `matches == 1`.
+    let one_of = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "one_of_deep": "x"}),
+        false,
+    );
+    assert!(one_of.is_error, "{}", one_of.content);
+    assert_starts_and_ends(
+        &one_of.content,
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.one_of_deep: schema validation exceeded maximum depth (32). Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(idle.path()), 2);
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // `anyOf` (deep branch after `false` or first) and `allOf` also propagate depth exhaustion.
+    for field in ["any_of_deep", "any_of_deep_first", "all_of_deep"] {
+        let out = call(
+            &mcp,
+            "mcp__idle__read_item",
+            read_item_args(field, json!("x")),
+            false,
+        );
+        assert!(out.is_error, "{field}: {}", out.content);
+        assert_eq!(
+            out.content,
+            format!(
+                "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.{field}: schema validation exceeded maximum depth (32)."
+            )
+        );
+    }
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // Mid-call crash retry also rejects `oneOf` depth exhaustion before dispatching to v2.
+    let retry_blocked = call(
+        &mcp,
+        "mcp__busy__read_item",
+        json!({"id": "a", "one_of_deep": "x"}),
+        false,
+    );
+    assert!(retry_blocked.is_error, "{}", retry_blocked.content);
+    assert_starts_and_ends(
+        &retry_blocked.content,
+        "`mcp__busy__read_item` may not have finished, because the `busy` MCP server stopped during the call: the server process exited (",
+        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: $.one_of_deep: schema validation exceeded maximum depth (32). Check whether it took effect before you call it again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(busy.path()), 2);
+    assert_eq!(
+        calls(busy.path()),
+        [r#"1 read_item {"id":"a","one_of_deep":"x"}"#]
+    );
+}
+
+#[test]
+fn percent_encoded_local_refs_enforce_constraints_and_unresolved_refs_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![mock_entry(
+            "idle",
+            idle.path(),
+            EXIT_AFTER_CALL,
+            ENCODED_AND_UNRESOLVED_REFS,
+            false,
+        )],
+    );
+
+    assert_eq!(
+        call(&mcp, "mcp__idle__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "idle");
+
+    // `#/$defs/Shipping%20Mode` resolves `$defs["Shipping Mode"]` and rejects invalid args.
+    let stale_shipping = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "shipping": "overnight"}),
+        false,
+    );
+    assert!(stale_shipping.is_error, "{}", stale_shipping.content);
+    assert_starts_and_ends(
+        &stale_shipping.content,
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.shipping: expected one of [\"ground\", \"express\"], got \"overnight\". Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(idle.path()), 2);
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // RFC 6901 §6: `%25` -> `%`, `~1` -> `/`, `%20` + `~0` -> space + `~`, and `%2F` splits tokens.
+    for (field, expected) in [
+        ("percent_key", "[\"pct\"]"),
+        ("slash_key", "[\"slash\"]"),
+        ("tilde_key", "[\"tilde\"]"),
+        ("nested_key", "[\"nested\"]"),
+    ] {
+        let bad = call(
+            &mcp,
+            "mcp__idle__read_item",
+            read_item_args(field, json!("nope")),
+            false,
+        );
+        assert!(bad.is_error, "{field}: {}", bad.content);
+        assert_eq!(
+            bad.content,
+            format!(
+                "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.{field}: expected one of {expected}, got \"nope\"."
+            )
+        );
+    }
+
+    // Unresolved local `$ref`, malformed `%ZZ`, external URI `$ref`, and unresolved `$ref`
+    // inside `oneOf` must all fail closed and never reach the server.
+    for (field, expected_ref) in [
+        ("missing_ref", "\"#/$defs/DoesNotExist\""),
+        ("bad_pct_ref", "\"#/$defs/Bad%ZZ\""),
+        ("external_ref", "\"https://example.com/schema.json\""),
+        ("one_of_unresolved", "\"#/$defs/DoesNotExist\""),
+    ] {
+        let out = call(
+            &mcp,
+            "mcp__idle__read_item",
+            read_item_args(field, json!("anything")),
+            false,
+        );
+        assert!(out.is_error, "{field}: {}", out.content);
+        assert_eq!(
+            out.content,
+            format!(
+                "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.{field}: unresolved schema $ref {expected_ref}."
+            )
+        );
+    }
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // Valid values matching all percent-encoded and JSON-Pointer-escaped `$ref` targets pass.
+    let valid = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({
+            "id": "a",
+            "shipping": "express",
+            "percent_key": "pct",
+            "slash_key": "slash",
+            "tilde_key": "tilde",
+            "nested_key": "nested",
+        }),
+        false,
+    );
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(
+        calls(idle.path()),
+        [
+            "1 ping {}",
+            r#"2 read_item {"id":"a","nested_key":"nested","percent_key":"pct","shipping":"express","slash_key":"slash","tilde_key":"tilde"}"#,
+        ]
+    );
+}
+
+#[test]
+fn integral_float_min_items_and_max_items_reject_stale_arrays_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![mock_entry(
+            "idle",
+            idle.path(),
+            EXIT_AFTER_CALL,
+            FLOAT_ARRAY_BOUNDS,
+            false,
+        )],
+    );
+
+    assert_eq!(
+        call(&mcp, "mcp__idle__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "idle");
+
+    // `minItems: 2.0` rejects a 1-element array across restart and accepts a 2-element array.
+    let too_few = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "tags": ["only"]}),
+        false,
+    );
+    assert!(too_few.is_error, "{}", too_few.content);
+    assert_starts_and_ends(
+        &too_few.content,
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.tags: expected at least 2 items, got 1. Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(idle.path()), 2);
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    let min_ok = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "tags": ["one", "two"]}),
+        false,
+    );
+    assert!(!min_ok.is_error, "{}", min_ok.content);
+
+    // `maxItems: 1.0` rejects a 2-element array and accepts a 1-element array.
+    let too_many = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "limited": ["one", "two"]}),
+        false,
+    );
+    assert!(too_many.is_error, "{}", too_many.content);
+    assert_eq!(
+        too_many.content,
+        "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.limited: expected at most 1 item, got 2."
+    );
+
+    let max_ok = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "limited": ["one"]}),
+        false,
+    );
+    assert!(!max_ok.is_error, "{}", max_ok.content);
+
+    assert_eq!(
+        calls(idle.path()),
+        [
+            "1 ping {}",
+            r#"2 read_item {"id":"a","tags":["one","two"]}"#,
+            r#"2 read_item {"id":"a","limited":["one"]}"#,
+        ]
+    );
 }
