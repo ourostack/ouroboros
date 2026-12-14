@@ -1232,9 +1232,15 @@ name = "sense-ahp"
 version = "0.1.0"
 dependencies = [
  "ahp-types",
+ "base64",
+ "ouro-arc",
+ "ouro-core",
+ "ouro-mind",
+ "ouro-sense-host",
  "ouro-sense-sdk",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tungstenite",
