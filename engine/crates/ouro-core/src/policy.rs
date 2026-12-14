@@ -48,16 +48,16 @@ pub enum ApprovalDisposition {
     Executed,
     /// The tool call was denied by the approver and never ran.
     Denied,
-    /// A prior attempt crashed while the approved tool was executing (or the outcome could not
-    /// be confirmed); its real-world outcome is unknown and must be verified rather than assumed.
-    #[serde(other)]
-    InterruptedUnknown,
     /// The approval checkpoint expired before the gated tool call ran.
     Expired,
     /// The approved tool call ran and returned a tool error or failed (`is_error == true`).
     Failed,
     /// The approved tool call was cancelled before starting and did not run.
     Cancelled,
+    /// A prior attempt crashed while the approved tool was executing (or the outcome could not
+    /// be confirmed); its real-world outcome is unknown and must be verified rather than assumed.
+    #[serde(other)]
+    InterruptedUnknown,
 }
 
 /// Durable progress of a suspended approval checkpoint across crash-restart boundaries.
