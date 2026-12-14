@@ -21,7 +21,7 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ACTIONS_VERSION, actionText, annotationsOf, inputSchema, refusal, type Action, type ActionError, type ActionSet, type Consent } from "./ouro-actions.mts";
+import { ACTIONS_VERSION, actionText, annotationsOf, driftOf, inputSchema, refusal, type Action, type ActionError, type ActionSet, type Consent } from "./ouro-actions.mts";
 
 const GENERATOR = `ouro-actions-tools ${ACTIONS_VERSION}`;
 
@@ -118,12 +118,9 @@ export function checkTools(set: ActionSet, options: ToolsOptions, found: Readonl
   for (const [path, text] of expected) {
     const have = found.get(path);
     if (have === undefined) problems.push(`${path}: missing. Fix: run generate.`);
-    else if (have !== text) {
-      const a = text.split("\n");
-      const b = have.split("\n");
-      let i = 0;
-      while (i < a.length && a[i] === b[i]) i++;
-      problems.push(`${path}:${i + 1}: drifted from its declaration: expected ${JSON.stringify(a[i] ?? "<end of file>")}, found ${JSON.stringify(b[i] ?? "<end of file>")}. Fix: change the declaration and run generate; never edit a generated file.`);
+    else {
+      const drift = driftOf(path, text, have);
+      if (drift) problems.push(drift);
     }
   }
   for (const path of found.keys()) if (!expected.has(path)) problems.push(`${path}: not generated from any declaration. Fix: delete it.`);
