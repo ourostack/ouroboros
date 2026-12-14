@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s engine/tools/lived-in
 from __future__ import annotations
 
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -663,6 +664,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
         self.assertEqual(li.parse_scenarios(["r,q", "P"]), ["P", "Q", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
+        self.assertEqual(li.parse_scenarios(["y,w", "X", "v"]), ["V", "W", "X", "Y"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -1162,6 +1164,216 @@ class HelperTests(unittest.TestCase):
             empty = Path(tmp) / "empty.db"
             sqlite3.connect(str(empty)).close()
             self.assertIn("no such table", li.read_snapshot(empty, ["k-1"])["error"])
+
+    def test_a_snapshot_counts_the_records_it_is_asked_to(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "copy.db"
+            con = sqlite3.connect(str(path))
+            con.executescript(self.TURN_JOURNALS)
+            con.close()
+            snap = li.read_snapshot(path, ["k-1"], ("turn_attempts", "inbound_journal", "habits"))
+            self.assertEqual(snap["counts"], {"turn_attempts": 2, "inbound_journal": 3,
+                                              "habits": None})
+            self.assertEqual(snap["integrity"], ["ok"])
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["copy.db"])
+
+    def test_record_counts_are_by_table_with_none_for_one_it_lacks(self) -> None:
+        con = sqlite3.connect(":memory:")
+        con.executescript(self.TURN_JOURNALS)
+        self.assertEqual(li.count_records(con, ("side_effect_journal", "habits")),
+                         {"side_effect_journal": 4, "habits": None})
+        self.assertEqual(li.count_records(con, ()), {})
+        con.close()
+        world = self.world_with_db(self.TURN_JOURNALS)
+        self.assertEqual(world.record_counts(("turn_attempts", "cares")),
+                         {"turn_attempts": 2, "cares": None})
+
+    def test_what_the_host_decided_on_its_cards_is_read_by_key(self) -> None:
+        facts = {"decisions:turn:k-1": {"kind": "choice", "note": "[picked option 2]"},
+                 "decisions:picked:Q1": {"number": 2}}
+        rows = ", ".join(f"('{key}', '{json.dumps(value)}')" for key, value in facts.items())
+        world = self.world_with_db(
+            "CREATE TABLE side_effect_payloads (idempotency_key TEXT PRIMARY KEY, payload TEXT);"
+            f"INSERT INTO side_effect_payloads VALUES {rows}, ('decisions:closed:Q1', 'closed'),"
+            " ('out:k-1:1', '{}'), ('decisionsX', '{}');")
+        self.assertEqual(world.decisions(), {**facts, "decisions:closed:Q1": "closed"})
+        self.assertEqual(self.world_with_db("").decisions(), {})
+
+    def test_a_habit_row_and_the_turn_keys_come_from_the_store(self) -> None:
+        kept = {"id": "kept-check", "status": "active", "source": "habits/kept-check.md"}
+        world = self.world_with_db(
+            "CREATE TABLE habits (id TEXT PRIMARY KEY, body TEXT);"
+            f"INSERT INTO habits VALUES ('kept-check', '{json.dumps(kept)}'),"
+            " ('broken', 'not json'), ('listed', '[1]');"
+            "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT);"
+            "INSERT INTO turn_attempts VALUES ('habit:b:2', 'completed'),"
+            " ('habit:a:1', 'running');")
+        self.assertEqual(world.habit_row("kept-check"), kept)
+        for habit in ("broken", "listed", "never"):
+            with self.subTest(habit=habit):
+                self.assertIsNone(world.habit_row(habit))
+        self.assertEqual(world.turn_keys(), ["habit:a:1", "habit:b:2"])
+        empty = self.world_with_db("")
+        self.assertEqual((empty.habit_row("kept-check"), empty.turn_keys()), (None, []))
+
+    def test_a_habit_note_is_frontmatter_over_a_one_line_ask(self) -> None:
+        self.assertEqual(li.habit_note("Paused check", "20s", "paused"),
+                         "---\ntitle: Paused check\ncadence: 20s\nstatus: paused\n---\n"
+                         "Reply with one line saying the paused check ran.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            note = li.habit_note("Kept check", li.TICK_CADENCE, "active")
+            root = li.write_synthetic_bundle(Path(tmp), 1, {"kept-check.md": note})
+            self.assertEqual((root / "habits" / "kept-check.md").read_text(), note)
+
+    def test_a_damaged_page_is_the_tables_own_and_ruins_the_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for size in (4096, 65536):
+                with self.subTest(page_size=size):
+                    path = Path(tmp) / f"copy-{size}.db"
+                    con = sqlite3.connect(str(path))
+                    con.execute(f"PRAGMA page_size = {size}")
+                    con.executescript(self.TURN_JOURNALS)
+                    con.close()
+                    raw = path.read_bytes()
+                    page = li.table_page(path, "turn_attempts")
+                    self.assertIsInstance(page, int)
+                    self.assertGreaterEqual(page, 2)
+                    damaged = li.damage_page(raw, page)
+                    at = (page - 1) * size
+                    self.assertEqual(len(damaged), len(raw))
+                    self.assertEqual(damaged[at:at + size], b"\xff" * size)
+                    self.assertEqual(damaged[:at] + damaged[at + size:],
+                                     raw[:at] + raw[at + size:])
+                    bad = Path(tmp) / f"damaged-{size}.db"
+                    bad.write_bytes(damaged)
+                    snap = li.read_snapshot(bad, ["k-1"])
+                    self.assertTrue("error" in snap or snap["integrity"] != ["ok"], snap)
+                    for wrong in (0, 1, len(raw) // size + 1):
+                        with self.assertRaises(li.HarnessError):
+                            li.damage_page(raw, wrong)
+            self.assertIsNone(li.table_page(path, "habits"))
+            self.assertIsNone(li.table_page(Path(tmp) / "missing.db", "turn_attempts"))
+            with self.assertRaises(li.HarnessError):
+                li.damage_page(b"not a database" * 10, 2)
+            # Finding the page wrote nothing beside the copies.
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["copy-4096.db", "copy-65536.db", "damaged-4096.db",
+                              "damaged-65536.db"])
+
+
+class TurnStreamTests(unittest.TestCase):
+    """Scenario X's reader of the Control API's turn stream, against a stand-in that writes the
+    stream a piece at a time."""
+
+    def serve(self, status: int, pieces: List[bytes],
+              pause: float = 0.0) -> Tuple[str, List[Dict[str, Any]]]:
+        """Answers each POST with `status` and `pieces`, each sent on its own `pause` seconds
+        after the last, then closes. Returns its address and what each request carried."""
+        seen: List[Dict[str, Any]] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                seen.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                             "accept": self.headers.get("Accept"),
+                             "body": json.loads(self.rfile.read(length))})
+                self.send_response(status)
+                self.send_header("Content-Type", "text/event-stream" if status == 200
+                                 else "application/json")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for n, piece in enumerate(pieces):
+                    if n:
+                        time.sleep(pause)
+                    self.wfile.write(piece)
+                    self.wfile.flush()
+                self.close_connection = True
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"127.0.0.1:{server.server_address[1]}", seen
+
+    def test_parse_sse_splits_off_whole_events_and_keeps_the_rest(self) -> None:
+        raw = (b'event: delta\ndata: {"text": "a"}\n\n'
+               b": still working\n\n"
+               b"data: one\r\ndata: two\r\n\r\n"
+               b'event: done\ndata:{"ok":true}\n\n'
+               b"event: empty\n\n"
+               b'event: delta\ndata: {"te')
+        self.assertEqual(li.parse_sse(raw), (
+            [("delta", '{"text": "a"}'), ("message", "one\ntwo"), ("done", '{"ok":true}')],
+            b'event: delta\ndata: {"te', 1))
+        self.assertEqual(li.parse_sse(b""), ([], b"", 0))
+        # A CRLF split between two reads ends the event once the next read joins the rest.
+        self.assertEqual(li.parse_sse(b"data: x\r\n\r"), ([], b"data: x\n\r", 0))
+        self.assertEqual(li.parse_sse(b"data: x\n\r" + b"\n"), ([("message", "x")], b"", 0))
+
+    def test_each_event_is_read_as_it_arrives_with_when_it_came(self) -> None:
+        addr, seen = self.serve(200, [b'event: delta\ndata: {"text": "The 12:40 "}\n\n',
+                                      b": still working\n\n",
+                                      b'event: delta\ndata: {"text": "it is."}\n\n',
+                                      b'event: done\ndata: {"text": "The 12:40 it is."}\n\n'],
+                                pause=0.3)
+        stream = li.TurnStream(addr, "tok", {"session": "s", "message": "Which train?"})
+        self.assertEqual((stream.status, stream.content_type), (200, "text/event-stream"))
+        self.assertTrue(stream.wait_for("delta", 5))
+        self.assertFalse(stream.closed.is_set(), "the first delta came only at the end")
+        self.assertTrue(stream.wait_closed(5))
+        self.assertEqual([e.name for e in stream.snapshot()], ["delta", "delta", "done"])
+        self.assertEqual(stream.text(), "The 12:40 it is.")
+        last = stream.last()
+        self.assertEqual(last.data if last else None, {"text": "The 12:40 it is."})
+        deltas = stream.named("delta")
+        self.assertGreaterEqual(deltas[1].at - deltas[0].at, 0.5)
+        self.assertGreaterEqual(stream.closed_at or 0, last.at if last else 1e18)
+        self.assertEqual((stream.comments, stream.unfinished, stream.refusal, stream.failure),
+                         (1, b"", None, None))
+        self.assertEqual(seen, [{"path": "/v1/turns/stream", "auth": "Bearer tok",
+                                 "accept": "text/event-stream",
+                                 "body": {"session": "s", "message": "Which train?"}}])
+        self.assertFalse(stream.wait_for("tool_start", 0.1))
+
+    def test_a_refusal_is_kept_with_its_body_and_no_events(self) -> None:
+        for status, body, refusal in ((404, b'{"ok": false, "error": {"code": "not_found"}}',
+                                       {"ok": False, "error": {"code": "not_found"}}),
+                                      (401, b"no", "no")):
+            with self.subTest(status=status):
+                addr, _ = self.serve(status, [body])
+                stream = li.TurnStream(addr, "tok", {"session": "s"})
+                self.assertTrue(stream.wait_closed(5))
+                self.assertEqual((stream.status, stream.refusal, stream.snapshot()),
+                                 (status, refusal, []))
+                self.assertFalse(stream.wait_for("delta", 0.1))
+                self.assertIsNone(stream.last())
+
+    def test_a_stream_cut_mid_event_keeps_the_whole_ones_and_the_rest_unfinished(self) -> None:
+        addr, _ = self.serve(200, [b'event: delta\ndata: {"text": "a"}\n\n',
+                                   b'event: delta\ndata: {"te'], pause=0.1)
+        stream = li.TurnStream(addr, "tok", {"session": "s"})
+        self.assertTrue(stream.wait_closed(5))
+        self.assertEqual(stream.text(), "a")
+        self.assertEqual(stream.unfinished, b'event: delta\ndata: {"te')
+        self.assertEqual(stream.named("done"), [])
+
+    def test_a_world_streams_a_turn_with_its_daemons_address_and_token(self) -> None:
+        addr, seen = self.serve(200, [b'event: done\ndata: {"text": "hi"}\n\n'])
+        world = li.World("t", li.Context(Path("."))).__enter__()
+        self.addCleanup(world.__exit__, None, None, None)
+        with self.assertRaises(OSError):
+            world.stream_turn({"session": "s"})
+        world.state.mkdir(parents=True, exist_ok=True)
+        (world.state / "daemon.json").write_text(json.dumps({"addr": addr, "token": "t-1"}))
+        stream = world.stream_turn({"session": "s", "message": "hi"})
+        self.assertTrue(stream.wait_closed(5))
+        self.assertEqual([e.data for e in stream.named("done")], [{"text": "hi"}])
+        self.assertEqual(seen[0]["auth"], "Bearer t-1")
 
 
 class McpServerTests(unittest.TestCase):
