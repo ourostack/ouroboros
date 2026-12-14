@@ -12,6 +12,8 @@
 //!   pause/resume interception that works while the provider is down.
 //! * [`media`]/[`compose`]: mobile-safe attachment validation and the Composed UI fallback.
 //! * [`steer`]: live steering of a running turn, barge-in, and the active-turn status snapshot.
+//! * [`outage_replay`]: replaying a turn the model could not answer once a backoff wait is
+//!   over, while its sense stays connected.
 
 pub mod auth;
 pub mod compose;
@@ -23,5 +25,6 @@ pub mod identity;
 pub mod link;
 pub mod media;
 pub mod notice;
+pub mod outage_replay;
 pub mod runner;
 pub mod steer;
