@@ -1,0 +1,271 @@
+//! The host's decisions, kept in the store: each pending approval and open choice card, and
+//! what each turn that answered one decided. A restarted host opens again the cards still open,
+//! and a replayed turn applies the decision its first attempt recorded instead of deciding
+//! again, so neither a provider outage nor a crash between an answer and its reply loses the
+//! answer or runs an approved step twice.
+//!
+//! All of it is machine-local runtime state, like the outbound journal it sits beside:
+//! write-once facts in `side_effect_payloads` under `decisions:` keys, numbered by a store
+//! counter. Never arc records, which the bundle export copies into git.
+
+use super::{PendingApproval, PendingChoice};
+use crate::compose;
+use crate::runner::ApprovalPrompt;
+use ouro_arc::{ArcStore, Result};
+use ouro_core::exec::Trust;
+use ouro_sense_sdk::ComposedUi;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fmt::Display;
+
+/// Numbers every card the host opens, from 1.
+const OPENED: &str = "decisions:opened";
+
+/// Every card numbered at or below this one is settled: a restore reads only the cards after it.
+const SETTLED: &str = "decisions:settled";
+
+/// The key of one fact: `decisions:card:7`, `decisions:turn:<turn key>`.
+fn fact(name: &str, id: impl Display) -> String {
+    format!("decisions:{name}:{id}")
+}
+
+/// A card the host opened in a conversation, as the store keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Card {
+    Approval {
+        conversation: String,
+        session_id: String,
+        out_key: String,
+        checkpoint_id: String,
+        digest: String,
+        summary: String,
+        min_trust: Trust,
+        expires_at_ms: u64,
+        ui: ComposedUi,
+    },
+    Choice {
+        conversation: String,
+        key: String,
+        ui: ComposedUi,
+        open_until_ms: u64,
+    },
+}
+
+/// What a turn decided when it answered a card, recorded before the card is let go.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Decided {
+    /// It answered the pending approval: the decision its session resumes with.
+    Approval(Approved),
+    /// It did something to the conversation's choice cards: the line its text starts with.
+    Choice { note: String },
+}
+
+/// An answer to a pending approval, as the session resumes with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Approved {
+    pub session_id: String,
+    pub checkpoint_id: String,
+    pub digest: String,
+    pub approved: bool,
+    pub actor_trust: Trust,
+    /// What the card asked, as it said it.
+    pub summary: String,
+}
+
+/// The cards still open when a host starts, oldest first, each with its conversation.
+#[derive(Default)]
+pub(super) struct Restored {
+    pub approvals: Vec<(String, PendingApproval)>,
+    pub choices: Vec<(String, PendingChoice)>,
+    /// Cards found expired, replaced or unreadable, and settled now.
+    pub settled: usize,
+}
+
+/// The decision facts in a store.
+pub(super) struct Decisions<'a>(pub &'a ArcStore);
+
+impl Decisions<'_> {
+    /// Keeps `pending` open in `conversation` and gives it its number.
+    pub fn open_approval(&self, conversation: &str, pending: &mut PendingApproval) -> Result<()> {
+        let p = &pending.prompt;
+        pending.id = self.open(&Card::Approval {
+            conversation: conversation.into(),
+            session_id: pending.session_id.clone(),
+            out_key: pending.out_key.clone(),
+            checkpoint_id: p.checkpoint_id.clone(),
+            digest: p.digest.clone(),
+            summary: p.summary.clone(),
+            min_trust: p.min_trust,
+            expires_at_ms: p.expires_at_ms,
+            ui: pending.ui.clone(),
+        })?;
+        Ok(())
+    }
+
+    /// Keeps `card` open in `conversation` and gives it its number.
+    pub fn open_choice(&self, conversation: &str, card: &mut PendingChoice) -> Result<()> {
+        card.id = self.open(&Card::Choice {
+            conversation: conversation.into(),
+            key: card.key.clone(),
+            ui: card.ui.clone(),
+            open_until_ms: card.open_until_ms,
+        })?;
+        Ok(())
+    }
+
+    fn open(&self, card: &Card) -> Result<u64> {
+        let id = self.0.incr_counter(OPENED, 1)?;
+        self.0
+            .save_side_effect_payload(&fact("card", id), &serde_json::to_value(card)?)?;
+        Ok(id)
+    }
+
+    /// Settles card `id`: answered, expired, replaced, trimmed or never sent. The first reason
+    /// stands.
+    pub fn close(&self, id: u64, reason: &str) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("closed", id), &json!({ "reason": reason }))
+    }
+
+    /// Records the option picked on choice card `id`.
+    pub fn pick(&self, id: u64, number: usize) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("picked", id), &json!({ "number": number }))
+    }
+
+    /// Records what the turn `turn_key` decided. The first record stands, so every replay of
+    /// the turn reads the same.
+    pub fn decide(&self, turn_key: &str, decided: &Decided) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("turn", turn_key), &serde_json::to_value(decided)?)
+    }
+
+    /// What the turn `turn_key` decided on an earlier attempt, when it answered a card.
+    pub fn decided(&self, turn_key: &str) -> Result<Option<Decided>> {
+        let Some(raw) = self.0.side_effect_payload(&fact("turn", turn_key))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(raw)?))
+    }
+
+    /// Records that the turn `turn_key` resumed its session with its decision: the approval is
+    /// spent, and resuming again would find it gone.
+    pub fn resumed(&self, turn_key: &str) -> Result<()> {
+        self.0
+            .save_side_effect_payload(&fact("resumed", turn_key), &json!({}))
+    }
+
+    /// Whether the turn `turn_key` resumed its session on an earlier attempt.
+    pub fn has_resumed(&self, turn_key: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .side_effect_payload(&fact("resumed", turn_key))?
+            .is_some())
+    }
+
+    /// The cards still open at `now_ms`, read from the first card not yet settled. On the way,
+    /// it settles the cards that expired, an approval a newer one in its conversation replaced,
+    /// and any card that no longer reads back, then moves the settled mark up to the first card
+    /// still open.
+    pub fn restore(&self, now_ms: u64) -> Result<Restored> {
+        let last = self.0.counter(OPENED)?;
+        let settled = self.0.counter(SETTLED)?;
+        let mut approvals: HashMap<String, PendingApproval> = HashMap::new();
+        let mut choices = Vec::new();
+        let mut stale = Vec::new();
+        for id in settled.saturating_add(1)..=last {
+            if self.0.side_effect_payload(&fact("closed", id))?.is_some() {
+                continue;
+            }
+            // A number given out to a card that was never written holds nothing to restore.
+            let Some(raw) = self.0.side_effect_payload(&fact("card", id))? else {
+                continue;
+            };
+            match serde_json::from_value::<Card>(raw) {
+                Ok(Card::Approval {
+                    conversation,
+                    session_id,
+                    out_key,
+                    checkpoint_id,
+                    digest,
+                    summary,
+                    min_trust,
+                    expires_at_ms,
+                    ui,
+                }) if expires_at_ms > now_ms => {
+                    let pending = PendingApproval {
+                        id,
+                        session_id,
+                        out_key,
+                        prompt: ApprovalPrompt {
+                            checkpoint_id,
+                            digest,
+                            summary,
+                            min_trust,
+                            expires_at_ms,
+                        },
+                        ui,
+                    };
+                    if let Some(older) = approvals.insert(conversation, pending) {
+                        stale.push((older.id, "replaced"));
+                    }
+                }
+                Ok(Card::Choice {
+                    conversation,
+                    key,
+                    ui,
+                    open_until_ms,
+                }) if open_until_ms > now_ms => match compose::read_choice(&ui) {
+                    Some(choice) => {
+                        let picked = self.picked(id)?;
+                        choices.push((
+                            conversation,
+                            PendingChoice {
+                                id,
+                                choice,
+                                ui,
+                                key,
+                                open_until_ms,
+                                picked,
+                            },
+                        ));
+                    }
+                    None => stale.push((id, "unreadable")),
+                },
+                Ok(_) => stale.push((id, "expired")),
+                Err(_) => stale.push((id, "unreadable")),
+            }
+        }
+        for (id, reason) in &stale {
+            self.close(*id, reason)?;
+        }
+        let first_open = approvals
+            .values()
+            .map(|p| p.id)
+            .chain(choices.iter().map(|(_, c)| c.id))
+            .min();
+        let now_settled = first_open.map_or(last, |id| id.saturating_sub(1));
+        if now_settled > settled {
+            self.0.incr_counter(SETTLED, now_settled - settled)?;
+        }
+        let mut approvals: Vec<(String, PendingApproval)> = approvals.into_iter().collect();
+        approvals.sort_by_key(|(_, p)| p.id);
+        Ok(Restored {
+            approvals,
+            choices,
+            settled: stale.len(),
+        })
+    }
+
+    /// The option picked on choice card `id`, once one is.
+    fn picked(&self, id: u64) -> Result<Option<usize>> {
+        Ok(self
+            .0
+            .side_effect_payload(&fact("picked", id))?
+            .and_then(|v| v.get("number")?.as_u64())
+            .and_then(|n| usize::try_from(n).ok()))
+    }
+}
