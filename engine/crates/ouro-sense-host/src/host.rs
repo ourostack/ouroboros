@@ -35,8 +35,8 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
-    RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectStatus, TurnRecovery, TurnStart,
-    TurnStatus,
+    RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectStatus,
+    TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::policy::ApprovalStage;
@@ -2690,7 +2690,7 @@ impl Host {
             .side_effect_payload_with_approval(key)
             .ok()
             .flatten()?;
-        let bound = stored.approval?;
+        let bound = stored.approval()?.clone();
         let payload_digest = approval_digest_in_params(params);
         let stored_digest = serde_json::from_value::<OutboundParams>(stored.payload)
             .ok()
@@ -3088,18 +3088,32 @@ impl Host {
     }
 
     /// Whether any answer key `out:<turn>:<n>` for `turn_key` holds an unsettled outbound
-    /// delivery (without a receipt and not cleared). Fails closed on store read errors and
-    /// defers replay for BOTH identified approval cards AND any legacy/unidentified pending
-    /// outbound entry so replay can never regenerate a replacement approval card over an
-    /// unresolved outbound attempt.
+    /// delivery (without a receipt and not cleared) that is NOT conclusively classified as
+    /// non-approval (i.e., carries an approval identity, is a legacy/unidentified row that
+    /// could be a text-only approval card, lacks a payload row, or fails to read).
     fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
         let store = &self.inner.store;
         for n in 1u32.. {
             let key = answer_key(turn_key, n);
             match store.get_side_effect(&key) {
                 Ok(Some(rec)) => {
-                    if rec.receipt.is_none() && rec.status != SideEffectStatus::Cleared {
-                        return true;
+                    if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
+                        continue;
+                    }
+                    match store.side_effect_payload_with_approval(&key) {
+                        Ok(Some(stored))
+                            if matches!(stored.kind, SideEffectPayloadKind::NonApproval) =>
+                        {
+                            let has_digest =
+                                serde_json::from_value::<OutboundParams>(stored.payload)
+                                    .ok()
+                                    .and_then(|p| approval_digest_in_params(&p))
+                                    .is_some();
+                            if has_digest {
+                                return true;
+                            }
+                        }
+                        Ok(Some(_)) | Ok(None) | Err(_) => return true,
                     }
                 }
                 Ok(None) => break,

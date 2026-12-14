@@ -3931,7 +3931,8 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
         .unwrap()
         .unwrap();
     assert_eq!(stored.payload, legacy_payload);
-    assert_eq!(stored.approval, None);
+    assert_eq!(stored.kind, ouro_arc::SideEffectPayloadKind::LegacyUnknown);
+    assert_eq!(stored.approval(), None);
     drop(raw_store);
 
     // 3. Outbound delivery recovers and delivers Card A's legacy payload under key K.

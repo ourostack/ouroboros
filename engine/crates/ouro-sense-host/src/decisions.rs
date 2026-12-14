@@ -258,7 +258,7 @@ impl Decisions<'_> {
         let Some(stored) = self.0.side_effect_payload_with_approval(out_key)? else {
             return Ok(false);
         };
-        let Some(bound) = stored.approval else {
+        let Some(bound) = stored.approval() else {
             return Ok(false);
         };
         if bound.checkpoint_id != checkpoint_id || !ct_eq_str(&bound.digest, digest) {
