@@ -1,9 +1,18 @@
-//! Ouro Composed UI to an Adaptive Card 1.4 attachment, and the answers that come back.
+//! Ouro Composed UI to an Adaptive Card 1.5 attachment, and the answers that come back.
+//!
+//! The card stands on its own in Teams: a heading, the body, the facts and one `Action.Submit`
+//! button per action. The numbered plain-text options ride along as the card's
+//! `fallbackText`, for a client that cannot draw it, and [`summary`] gives the message a
+//! plain-text gist.
 
 use ouro_sense_sdk::{ComposedUi, Decision, UiAction, UiStyle};
 use serde_json::{Value, json};
 
 pub const ADAPTIVE_CARD_CONTENT_TYPE: &str = "application/vnd.microsoft.card.adaptive";
+/// The Adaptive Card schema version cards are written in, within what Teams supports for cards
+/// a bot sends (1.6 or earlier, mobile included).
+pub const ADAPTIVE_CARD_VERSION: &str = "1.5";
+const MAX_SUMMARY_CHARS: usize = 200;
 
 /// Decision a button stands for. Rendered into the button's data so the answer round-trips
 /// without the sense having to remember the card.
@@ -40,6 +49,7 @@ pub fn adaptive_card(ui: &ComposedUi) -> Value {
     let mut body = vec![json!({
         "type": "TextBlock",
         "text": ui.title,
+        "style": "heading",
         "weight": "Bolder",
         "size": "Medium",
         "wrap": true,
@@ -59,13 +69,40 @@ pub fn adaptive_card(ui: &ComposedUi) -> Value {
     let mut card = json!({
         "type": "AdaptiveCard",
         "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "version": "1.4",
+        "version": ADAPTIVE_CARD_VERSION,
+        "fallbackText": fallback_text(ui),
         "body": body,
     });
     if !actions.is_empty() {
         card["actions"] = Value::Array(actions);
     }
     card
+}
+
+/// The card as a message attachment.
+pub fn card_attachment(ui: &ComposedUi) -> Value {
+    json!({
+        "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
+        "content": adaptive_card(ui),
+    })
+}
+
+/// One plain line for the message's `summary`, the Bot Framework's plain-text gist of what a
+/// message holds: the title, then the body, cut short.
+pub fn summary(ui: &ComposedUi) -> String {
+    let title = ui.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = ui.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = match (title.is_empty(), body.is_empty()) {
+        (false, false) => format!("{title}: {body}"),
+        (false, true) => title,
+        (true, _) => body,
+    };
+    if line.chars().count() <= MAX_SUMMARY_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+    cut.push('\u{2026}');
+    cut
 }
 
 fn action_json(a: &UiAction) -> Value {
@@ -125,10 +162,13 @@ pub fn choices(ui: &ComposedUi) -> Vec<Option<ApprovalChoice>> {
         .collect()
 }
 
-/// Reads a card submit payload (`message.value` or `invoke.value.action.data`).
+/// Reads a card submit payload (`message.value` or `invoke.value.action.data`). What it claims
+/// is only a claim: [`crate::hub::Hub::take_pressed`] checks it against the cards this sense
+/// sent, and the host checks the digest again before anything runs.
 pub fn choice_from_value(value: &Value) -> Option<ApprovalChoice> {
-    let digest = value.get("approval_digest")?.as_str()?;
-    let action_id = value.get("action_id")?.as_str()?;
+    let present = |key: &str| value.get(key)?.as_str().filter(|s| !s.trim().is_empty());
+    let digest = present("approval_digest")?;
+    let action_id = present("action_id")?;
     let decision = value
         .get("decision")
         .and_then(Value::as_str)

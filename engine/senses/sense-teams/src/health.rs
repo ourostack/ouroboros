@@ -1,11 +1,13 @@
-//! Outbound send health tracker for `sense-teams`.
+//! Health of `sense-teams`, as `GET /health` reports it.
 //!
 //! Tracks consecutive Teams Bot Framework connector send and OAuth token failures so
-//! `GET /health` stops claiming `200 OK` when outbound Teams delivery is persistently broken.
+//! `GET /health` stops claiming `200 OK` when outbound Teams delivery is persistently broken,
+//! alongside when Teams last reached the webhook and secret-redacted webhook rejections, so
+//! "why is my bot silent?" has an answer on one loopback URL.
 
 use crate::hub::lock;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Consecutive outbound send/token failures required before `GET /health` reports `503 Service
 /// Unavailable`. A single transient blip keeps health `200 OK` while sustained breakage fails
@@ -13,6 +15,16 @@ use std::sync::Mutex;
 pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 
 const MAX_LAST_ERROR_CHARS: usize = 256;
+
+/// A webhook request the sense refused: status, path (query stripped) and why, all scrubbed of
+/// secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRejection {
+    pub status: u16,
+    pub path: String,
+    pub reason: String,
+    pub at_ms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendHealthSnapshot {
@@ -23,6 +35,69 @@ pub struct SendHealthSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_failure_ms: Option<u64>,
     pub last_success_ms: Option<u64>,
+    /// When Teams last delivered a verified activity the webhook accepted.
+    pub last_inbound_ms: Option<u64>,
+    /// Webhook requests refused since start (bad token, wrong path or method, foreign tenant...).
+    pub rejected_webhooks: u64,
+    pub last_webhook_rejection: Option<WebhookRejection>,
+}
+
+/// The `GET /health` body: [`SendHealthSnapshot`]'s counters plus the live link facts.
+/// `ok` holds only when the sense is linked to the host and outbound sends are healthy, since
+/// either one failing leaves Teams unanswered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub ok: bool,
+    /// The Sense Protocol link to the Ouroboros host is up.
+    pub connected: bool,
+    /// Conversation references saved to the conversations file, so proactive sends survive a
+    /// restart (0 when no file is configured).
+    pub persisted_routes: usize,
+    pub consecutive_send_failures: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_failure_ms: Option<u64>,
+    pub last_success_ms: Option<u64>,
+    pub last_inbound_ms: Option<u64>,
+    pub rejected_webhooks: u64,
+    pub last_webhook_rejection: Option<WebhookRejection>,
+}
+
+impl HealthReport {
+    pub fn new(send: SendHealthSnapshot, connected: bool, persisted_routes: usize) -> Self {
+        Self {
+            ok: send.ok && connected,
+            connected,
+            persisted_routes,
+            consecutive_send_failures: send.consecutive_send_failures,
+            last_error: send.last_error,
+            last_failure_ms: send.last_failure_ms,
+            last_success_ms: send.last_success_ms,
+            last_inbound_ms: send.last_inbound_ms,
+            rejected_webhooks: send.rejected_webhooks,
+            last_webhook_rejection: send.last_webhook_rejection,
+        }
+    }
+}
+
+/// Everything `GET /health` reads: the send and webhook counters, plus two live probes (is the
+/// host link up, how many conversation references persist). The probes are closures, so the
+/// listener holds no strong reference to the protocol client or the hub.
+pub struct HealthSources {
+    pub send: Arc<SendHealth>,
+    pub connected: Box<dyn Fn() -> bool + Send + Sync>,
+    pub persisted_routes: Box<dyn Fn() -> usize + Send + Sync>,
+}
+
+impl HealthSources {
+    pub fn report(&self) -> HealthReport {
+        HealthReport::new(
+            self.send.snapshot(),
+            (self.connected)(),
+            (self.persisted_routes)(),
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +106,9 @@ struct SendHealthState {
     last_error: Option<String>,
     last_failure_ms: Option<u64>,
     last_success_ms: Option<u64>,
+    last_inbound_ms: Option<u64>,
+    rejected_webhooks: u64,
+    last_webhook_rejection: Option<WebhookRejection>,
     redacted_secrets: Vec<String>,
 }
 
@@ -80,6 +158,33 @@ impl SendHealth {
         s.last_failure_ms = Some(now_ms);
     }
 
+    /// Records a verified activity the webhook accepted (`200 OK`).
+    pub fn record_inbound_ok(&self, now_ms: u64) {
+        lock(&self.state).last_inbound_ms = Some(now_ms);
+    }
+
+    /// Records a refused webhook request with the query and fragment stripped from
+    /// `path_or_url` and every secret scrubbed from both it and `reason`; returns what was kept.
+    pub fn record_webhook_rejection(
+        &self,
+        now_ms: u64,
+        status: u16,
+        path_or_url: &str,
+        reason: &str,
+    ) -> WebhookRejection {
+        let mut s = lock(&self.state);
+        let path = path_or_url.split(['?', '#']).next().unwrap_or_default();
+        let rejection = WebhookRejection {
+            status,
+            path: sanitize_diagnostic(path, &s.redacted_secrets, "/"),
+            reason: sanitize_diagnostic(reason, &s.redacted_secrets, "webhook rejected"),
+            at_ms: now_ms,
+        };
+        s.rejected_webhooks = s.rejected_webhooks.saturating_add(1);
+        s.last_webhook_rejection = Some(rejection.clone());
+        rejection
+    }
+
     /// Returns whether outbound sending is currently healthy.
     pub fn is_healthy(&self) -> bool {
         lock(&self.state).consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES
@@ -100,6 +205,9 @@ impl SendHealth {
             last_error: s.last_error.clone(),
             last_failure_ms: s.last_failure_ms,
             last_success_ms: s.last_success_ms,
+            last_inbound_ms: s.last_inbound_ms,
+            rejected_webhooks: s.rejected_webhooks,
+            last_webhook_rejection: s.last_webhook_rejection.clone(),
         }
     }
 }
@@ -107,6 +215,10 @@ impl SendHealth {
 /// Scrubs known secret literals, sensitive query/form parameters, `Bearer` tokens, and raw JWTs
 /// from diagnostic strings, then normalizes whitespace and bounds length.
 pub(crate) fn sanitize_error_message(raw: &str, secrets: &[String]) -> String {
+    sanitize_diagnostic(raw, secrets, "Teams outbound send failed")
+}
+
+fn sanitize_diagnostic(raw: &str, secrets: &[String], fallback: &str) -> String {
     let mut cleaned = raw.to_string();
     for secret in secrets {
         if !secret.is_empty() {
@@ -120,7 +232,7 @@ pub(crate) fn sanitize_error_message(raw: &str, secrets: &[String]) -> String {
     let normalized: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if normalized.is_empty() {
-        return "Teams outbound send failed".to_string();
+        return fallback.to_string();
     }
 
     if normalized.chars().count() > MAX_LAST_ERROR_CHARS {

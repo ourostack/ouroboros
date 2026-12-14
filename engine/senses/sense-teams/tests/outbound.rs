@@ -225,10 +225,9 @@ fn composed_ui_becomes_an_adaptive_card_with_text_fallback() {
     });
     r.handler.outbound(p).unwrap();
     let body = &r.fake.posts()[0].body;
-    let text = body["text"].as_str().unwrap();
-    assert!(
-        text.contains("Run the deploy?") && text.contains("1. Approve") && text.contains("2. Deny")
-    );
+    // The card stands alone, with a one-line `summary` of it.
+    assert_eq!(body["text"], "");
+    assert_eq!(body["summary"], "Run the deploy?: Production, region one.");
     let att = &body["attachments"][0];
     assert_eq!(
         att["contentType"],
@@ -236,7 +235,13 @@ fn composed_ui_becomes_an_adaptive_card_with_text_fallback() {
     );
     let card = &att["content"];
     assert_eq!(card["type"], "AdaptiveCard");
-    assert_eq!(card["version"], "1.4");
+    assert_eq!(card["version"], "1.5");
+    let fallback = card["fallbackText"].as_str().unwrap();
+    assert!(
+        fallback.contains("Run the deploy?")
+            && fallback.contains("1. Approve")
+            && fallback.contains("2. Deny")
+    );
     assert_eq!(card["body"][0]["type"], "TextBlock");
     assert_eq!(card["body"][0]["text"], "Run the deploy?");
     assert_eq!(card["body"][2]["type"], "FactSet");

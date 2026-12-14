@@ -6,14 +6,21 @@
 //! * **Inbound.** `POST /api/messages` verifies the Bot Framework JWT (RS256 against an
 //!   injectable [`jwt::KeySource`]; `iss`, `aud`, `exp`/`nbf` with leeway, and the `serviceurl`
 //!   claim must equal the activity's `serviceUrl`), optionally checks the tenant, then turns
-//!   the activity into an `InboundParams`: text with the bot's own mention stripped, replies as
-//!   thread ids, reactions as `Reaction` blocks, card button presses as `ApprovalAnswer`
-//!   blocks, and file/image attachments staged to disk (size cap, media-type allowlist, never a
-//!   raw URL forwarded). Identity is only `transport = "teams"` plus the sender's AAD object
-//!   id (or Teams user id); the sense never claims trust or a friend.
+//!   the activity into an `InboundParams`: text with the bot's own mention stripped, reactions
+//!   as `Reaction` blocks, card button presses as `ApprovalAnswer` blocks (checked against the
+//!   card this sense sent, so the answer is the button's own), and file/image attachments
+//!   staged to disk (size cap, media-type allowlist, never a raw URL forwarded). Identity is
+//!   only `transport = "teams"` plus the sender's AAD object id (or Teams user id); the sense
+//!   never claims trust or a friend.
+//! * **Threads.** A channel post belongs to the thread of its root message
+//!   (`channelData.replyChain.id`, else `replyToId`). A chat, one-on-one or group, is one
+//!   conversation: a quoted or in-thread reply stays in it and carries the message it answers
+//!   as `transport_meta.reply_to` (id, and for a quote its text and author), so quoting never
+//!   starts a new session.
 //! * **Outbound.** Messages are Markdown-chunked for Teams, streamed replies are one message
 //!   edited with throttling and a guaranteed final edit, Composed UI becomes an Adaptive Card
-//!   (with numbered plain-text options for clients that cannot show it), and HTTP 429/5xx map
+//!   1.5 sent on its own (numbered plain-text options as its `fallbackText`, a one-line
+//!   `summary`, and typing a number still answers), and HTTP 429/5xx map
 //!   to retryable errors while other 4xx are terminal. Replays of an idempotency key return
 //!   the original receipt. A final edit that keeps failing is retried with backoff at most
 //!   [`MAX_STREAM_FLUSH_ATTEMPTS`] times (a terminal failure once), then given up on and
@@ -21,6 +28,11 @@
 //! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
 //!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
 //!   finally gives up.
+//! * **Health.** `GET /health`, for callers on this machine only, reports whether the host link
+//!   is up, how many conversation references persist, consecutive send failures, when a send
+//!   last worked and when Teams last got through, and how many webhook deliveries were turned
+//!   away with the last one's status, path and reason, scrubbed of secrets. `200` while the link
+//!   is up and sends work, `503` otherwise.
 //!
 //! # Limitations
 //!
@@ -34,8 +46,11 @@
 //! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
 //!   Teams); both capabilities are declared `false`, and outbound attachments are listed by
 //!   name, type and size in a note under the text instead of silently dropped.
-//! * Teams shows an Adaptive Card's message text next to the card, so a card message carries
-//!   the numbered fallback as visible text too.
+//! * Whether every Teams client shows a card message's `summary` in its notification is
+//!   unverified.
+//! * In a chat the agent answers at the top level, even when the person wrote in a thread:
+//!   Teams' threads in one-on-one agent chats (in preview) take replies through its
+//!   reply-chain endpoint, which this sense does not call yet.
 //! * Redirects on attachment downloads are not followed, and removed reactions are ignored.
 //! * Single process, in-memory dedupe: a restart forgets which webhook deliveries it has
 //!   seen; the host's idempotency journal still dedupes them.
@@ -67,7 +82,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use connector::BotApi;
-pub use health::{SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES};
+pub use health::{
+    HealthReport, HealthSources, SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES,
+    WebhookRejection,
+};
 pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
 pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
@@ -247,6 +265,21 @@ impl TeamsSense {
         let mut stager_cfg = StagerConfig::new(cfg.staging_dir.clone());
         stager_cfg.max_bytes = cfg.max_attachment_bytes;
         stager_cfg.allow_loopback_http = cfg.allow_loopback_http;
+        let health = Arc::new(HealthSources {
+            send: Arc::clone(&send_health),
+            connected: {
+                let client = Arc::downgrade(&client);
+                Box::new(move || {
+                    client
+                        .upgrade()
+                        .is_some_and(|c| c.wait_connected(Duration::ZERO))
+                })
+            },
+            persisted_routes: {
+                let hub = Arc::clone(&hub);
+                Box::new(move || hub.persisted_count())
+            },
+        });
         let webhook = Arc::new(Webhook::new(
             JwtValidator::new(keys, &cfg.app_id),
             WebhookConfig {
@@ -258,7 +291,7 @@ impl TeamsSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, webhook, Arc::clone(&send_health))?;
+        let server = WebhookServer::start(&cfg.listen, webhook, health)?;
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);

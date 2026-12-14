@@ -18,7 +18,7 @@ pub const BOT_FRAMEWORK_ISSUER: &str = "https://api.botframework.com";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AuthError {
-    #[error("missing or malformed bearer token")]
+    #[error("Authorization header is missing or malformed")]
     Malformed,
     #[error("unsupported token algorithm")]
     Algorithm,

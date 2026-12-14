@@ -119,6 +119,8 @@ fn text_message_becomes_clean_inbound_with_mention_stripped() {
 fn reply_to_id_becomes_thread_and_reply_target() {
     let r = rig(&[], true, 1 << 20);
     let mut act = message(SVC, "a2", "following up");
+    // Channel posts thread by their root; chats stay one conversation (see teams_delight.rs).
+    act["conversation"]["conversationType"] = json!("channel");
     act["replyToId"] = json!("root-9");
     post(&r, &act);
     let ev = r.sink.wait_events(1);

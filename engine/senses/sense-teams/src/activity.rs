@@ -34,6 +34,20 @@ pub struct Entity {
     pub mentioned: Option<Account>,
     #[serde(default)]
     pub text: Option<String>,
+    /// On a `quotedReply` entity: `messageId`, and when Teams knows them `senderId`,
+    /// `senderName` and `preview`. Kept loose so an odd field never costs the message.
+    #[serde(default)]
+    pub quoted_reply: Value,
+}
+
+/// The message a quoted reply quotes, as Teams describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quoted {
+    pub message_id: String,
+    pub sender_id: Option<String>,
+    pub sender_name: Option<String>,
+    /// What the quoted message said; absent when it was deleted.
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -65,6 +79,13 @@ pub struct Tenant {
 pub struct ChannelData {
     #[serde(default)]
     pub tenant: Option<Tenant>,
+    /// `{"id": ...}` of the channel a post is in; chats have none.
+    #[serde(default)]
+    pub channel: Value,
+    /// `{"id": ...}` of the root message of the thread, on top-level messages and replies
+    /// alike, where Teams threads the conversation.
+    #[serde(default, rename = "replyChain")]
+    pub reply_chain: Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -123,6 +144,44 @@ impl Activity {
             .unwrap_or(&self.from.id)
     }
 
+    /// Whether this happened in a channel rather than a chat. One-on-one and group chats are
+    /// both chats, and card actions in a one-on-one chat can arrive marked `groupChat`, so a
+    /// chat is anything that is not a channel.
+    pub fn is_channel(&self) -> bool {
+        self.conversation.conversation_type.as_deref() == Some("channel")
+            || self
+                .channel_data
+                .as_ref()
+                .and_then(|c| id_of(&c.channel))
+                .is_some()
+    }
+
+    /// The root message of the thread this activity belongs to (`channelData.replyChain.id`),
+    /// where Teams says.
+    pub fn reply_chain_id(&self) -> Option<String> {
+        self.channel_data
+            .as_ref()
+            .and_then(|c| id_of(&c.reply_chain))
+    }
+
+    /// The first message this one quotes, from its `quotedReply` entity.
+    pub fn quoted(&self) -> Option<Quoted> {
+        self.entities
+            .iter()
+            .filter(|e| e.kind.eq_ignore_ascii_case("quotedReply"))
+            .find_map(|e| {
+                let q = &e.quoted_reply;
+                let field = |key: &str| q.get(key).and_then(text_of);
+                let deleted = q.get("isReplyDeleted").and_then(Value::as_bool) == Some(true);
+                Some(Quoted {
+                    message_id: field("messageId")?,
+                    sender_id: field("senderId"),
+                    sender_name: field("senderName"),
+                    preview: field("preview").filter(|_| !deleted),
+                })
+            })
+    }
+
     pub fn bot_mentioned(&self) -> bool {
         self.entities.iter().any(|e| {
             e.kind == "mention"
@@ -149,12 +208,51 @@ impl Activity {
                 text = text.replace(tag, &format!("@{name}"));
             }
         }
-        let stripped: String = text
+        let stripped: String = strip_quote_placeholders(&text)
             .chars()
             .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
             .collect();
         stripped.split_whitespace().collect::<Vec<_>>().join(" ")
     }
+}
+
+/// A string or number field as trimmed, non-empty text.
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The `id` of a `{"id": ...}` reference.
+fn id_of(v: &Value) -> Option<String> {
+    v.get("id").and_then(text_of)
+}
+
+/// Removes the `<quoted messageId="..."/>` placeholders Teams puts in a quoted reply's text;
+/// the quote itself travels as `transport_meta.reply_to`.
+fn strip_quote_placeholders(text: &str) -> String {
+    const OPEN: &str = "<quoted";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        let is_tag = after.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>');
+        match after.find('>').filter(|_| is_tag) {
+            Some(end) => {
+                out.push_str(&rest[..start]);
+                out.push(' ');
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..start + OPEN.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// True for HTTPS URLs hosted on Microsoft's Bot Framework / Teams media domains where the bot's

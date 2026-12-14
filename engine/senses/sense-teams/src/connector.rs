@@ -128,18 +128,18 @@ impl BotApi {
         activity_id: &str,
         text: &str,
     ) -> Result<(), RpcError> {
-        self.update_activity(conv_id, r, activity_id, text, vec![])
+        let activity = Self::message_activity(conv_id, r, text, None, vec![]);
+        self.update_activity(conv_id, r, activity_id, activity)
     }
 
-    /// Replaces the text (and optional attachments, such as an Adaptive Card) of a message the bot
-    /// sent earlier.
+    /// Replaces a message the bot sent earlier with `activity`, a [`Self::message_activity`]
+    /// that may carry an Adaptive Card.
     pub fn update_activity(
         &self,
         conv_id: &str,
         r: &ConversationRef,
         activity_id: &str,
-        text: &str,
-        attachments: Vec<Value>,
+        mut activity: Value,
     ) -> Result<(), RpcError> {
         let url = format!(
             "{}/v3/conversations/{}/activities/{}",
@@ -147,9 +147,9 @@ impl BotApi {
             encode_segment(conv_id),
             encode_segment(activity_id)
         );
-        let mut a = Self::message_activity(conv_id, r, text, None, attachments);
-        a["id"] = Value::from(activity_id);
-        self.call("PUT", &url, &a, &r.service_url, true).map(|_| ())
+        activity["id"] = Value::from(activity_id);
+        self.call("PUT", &url, &activity, &r.service_url, true)
+            .map(|_| ())
     }
 
     /// Sends a best-effort typing indicator activity. Token failures still surface to

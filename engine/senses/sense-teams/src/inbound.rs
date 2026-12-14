@@ -1,7 +1,7 @@
 //! Activity to Sense Protocol inbound conversion, including attachment staging.
 
 use crate::activity::{
-    Activity, host_and_port, is_forbidden_ip, is_trusted_teams_media_host, origin_of,
+    Activity, Quoted, host_and_port, is_forbidden_ip, is_trusted_teams_media_host, origin_of,
     parse_rfc3339_ms, url_allowed,
 };
 use crate::card::choice_from_value;
@@ -110,9 +110,10 @@ pub fn build_inbound(
     }
     let conv = act.conversation.id.as_str();
     let mut thread_id = None;
+    let mut reply_to = None;
     let blocks = match act.kind.as_str() {
         "message" => {
-            thread_id = act.reply_to_id.clone().filter(|s| !s.is_empty());
+            (thread_id, reply_to) = placement(act);
             message_blocks(act, hub, &attachments, &attachment_errors)?
         }
         "messageReaction" => {
@@ -145,7 +146,7 @@ pub fn build_inbound(
         }
         "invoke" => {
             let data = act.value.get("action").and_then(|a| a.get("data"))?;
-            vec![approval_block(data)?]
+            vec![approval_block(data, hub, conv)?]
         }
         _ => return None,
     };
@@ -161,6 +162,9 @@ pub fn build_inbound(
     }
     if let Some(n) = &act.from.name {
         meta["sender_name"] = Value::from(n.clone());
+    }
+    if let Some(r) = reply_to {
+        meta["reply_to"] = r;
     }
     if !attachment_errors.is_empty() {
         meta["attachment_errors"] = Value::Array(attachment_errors);
@@ -182,8 +186,73 @@ pub fn build_inbound(
     })
 }
 
-fn approval_block(data: &Value) -> Option<ContentBlock> {
-    let c = choice_from_value(data)?;
+/// Where a message sits, as a thread id and the `transport_meta.reply_to` it answers.
+///
+/// A channel post belongs to its thread, keyed by the thread's root message
+/// (`channelData.replyChain.id`, else the older `replyToId`). A chat, one-on-one or group, is one
+/// continuous conversation: a quoted or in-thread reply stays in it, and the message it answers
+/// travels as `reply_to` so the agent sees what was quoted without a new session starting.
+fn placement(act: &Activity) -> (Option<String>, Option<Value>) {
+    let quoted = act.quoted().map(|q| quote_meta(act, &q));
+    if act.is_channel() {
+        let root = act
+            .reply_chain_id()
+            .or_else(|| act.reply_to_id.clone().filter(|id| !id.trim().is_empty()));
+        return (root, quoted);
+    }
+    let answered = quoted.or_else(|| chat_reply_ref(act).map(|id| json!({ "message_id": id })));
+    (None, answered)
+}
+
+/// The message a chat message answers when it carries no quote: a plain numeric `replyToId`
+/// (an encrypted one names no message), else the root of the thread it was written in.
+fn chat_reply_ref(act: &Activity) -> Option<String> {
+    let numeric = |id: &str| id != "0" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    act.reply_to_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| numeric(id))
+        .map(str::to_string)
+        .or_else(|| {
+            act.reply_chain_id()
+                .filter(|root| act.id.as_deref() != Some(root.as_str()))
+        })
+}
+
+/// `transport_meta.reply_to` for a quoted reply: the quoted message's id, what it said, and who
+/// wrote it (`from_me` for the bot's own messages, else the author's id as inbound senders
+/// carry it).
+fn quote_meta(act: &Activity, q: &Quoted) -> Value {
+    let mut r = json!({ "message_id": q.message_id });
+    if let Some(text) = &q.preview {
+        r["text"] = Value::from(text.clone());
+    }
+    if let Some(name) = &q.sender_name {
+        r["sender_name"] = Value::from(name.clone());
+    }
+    if let Some(id) = q.sender_id.as_deref() {
+        if !act.recipient.id.is_empty() && id == act.recipient.id {
+            r["from_me"] = Value::from(true);
+        } else {
+            // Teams names chat members by MRI (`8:orgid:<AAD object id>`); inbound senders are
+            // their AAD object id, so the host can tell when someone quoted themselves.
+            let author = if id == act.from.id {
+                act.sender_id()
+            } else {
+                id.strip_prefix("8:orgid:").unwrap_or(id)
+            };
+            r["from_me"] = Value::from(false);
+            r["sender_external_id"] = Value::from(author);
+        }
+    }
+    r
+}
+
+/// A card button press, checked against the card this sense sent when it can be (see
+/// [`Hub::take_pressed`]); an unmatched press still goes to the host, which answers it.
+fn approval_block(data: &Value, hub: &Hub, conv: &str) -> Option<ContentBlock> {
+    let pressed = choice_from_value(data)?;
+    let c = hub.take_pressed(conv, &pressed).unwrap_or(pressed);
     Some(ContentBlock::ApprovalAnswer {
         request_id: c.action_id,
         digest: c.digest,
@@ -199,7 +268,7 @@ fn message_blocks(
 ) -> Option<Vec<ContentBlock>> {
     let text = act.clean_text();
     if text.is_empty() && act.value.is_object() {
-        return Some(vec![approval_block(&act.value)?]);
+        return Some(vec![approval_block(&act.value, hub, &act.conversation.id)?]);
     }
     if let Ok(n) = text.parse::<usize>()
         && let Some(c) = hub.take_option(&act.conversation.id, n)
