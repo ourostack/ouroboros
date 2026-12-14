@@ -10,7 +10,7 @@ actually see, what the model was actually shown, and what the owner's own `ouro-
 report about the live world.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|A|B|C|D|E|F|G|H|I|J|K|L|M|N[,...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -62,7 +62,7 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K")
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N")
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -99,6 +99,15 @@ SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
 SELF_HEALING_LABELS = ("schema", "state_db")
 # How long one `ouro-v2` command the owner runs gets before the harness gives up on it.
 CLI_SECONDS = 60.0
+# Scenario L: what the owner adds while the agent runs, a line in TACIT.md and a hook's note.
+TACIT_EDIT = "Lead with the platform number, then anything else.\n"
+HOOK_NOTE = "Owner note from a hook: travelling this week."
+# Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
+# and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
+MARKDOWN_MARKERS = ("#", "**", "](")
+# Scenario N: the quiet hours and idle reflection the owner sets in agent.json's `scheduler` block.
+QUIET_START_HOUR, QUIET_END_HOUR = 22, 7
+IDLE_REFLECTION_MINUTES = 15
 
 
 class HarnessError(Exception):
@@ -690,6 +699,10 @@ class ModelRequest:
                 system.append(raw)
         return "".join(system)
 
+    def system_text(self) -> str:
+        """What the system messages say, in order (`sent_system` is their JSON, quotes escaped)."""
+        return "\n".join(message_text(m) for m in self.messages if m.get("role") == "system")
+
     def final_role(self) -> str:
         return str(self.messages[-1].get("role", "")) if self.messages else ""
 
@@ -959,6 +972,47 @@ HABIT_FILE = (
 )
 
 
+def scheduler_block(start_hour: int = QUIET_START_HOUR) -> Dict[str, Any]:
+    """agent.json's `scheduler` block: quiet hours in UTC, so the gate's clock and the daemon's
+    agree wherever it runs, and idle reflection. A `start_hour` of 24 is the owner's typo."""
+    return {
+        "quietHours": {"startHour": start_hour, "endHour": QUIET_END_HOUR, "utcOffsetMinutes": 0},
+        "autoReflectIdleMinutes": IDLE_REFLECTION_MINUTES,
+    }
+
+
+def quiet_hours_status(start_hour: int, end_hour: int, offset_minutes: int,
+                       at_ms: int) -> Dict[str, Any]:
+    """What status should say about these quiet hours at `at_ms`: whether they are on and, while
+    they are, when they end, at the next `end_hour` in the owner's time (as `end_after` in
+    `ouro_mind::scheduler_settings` works it out)."""
+    day, hour = 86_400_000, 3_600_000
+    into_day = (at_ms + offset_minutes * 60_000) % day
+    start, end = start_hour * hour, end_hour * hour
+    if start < end:
+        wait = end - into_day if start <= into_day < end else None
+    elif into_day >= start:
+        wait = day - into_day + end
+    else:
+        wait = end - into_day if into_day < end else None
+    return {"start_hour": start_hour, "end_hour": end_hour, "utc_offset_minutes": offset_minutes,
+            "active": wait is not None, "ends_at_ms": None if wait is None else at_ms + wait}
+
+
+def lived_in_hooks(record_dir: Path) -> Dict[str, Any]:
+    """Scenario L's `hooks.json`. As each iMessage turn starts, a command hook appends what it was
+    handed to `record_dir/turn-start.jsonl` and prints the owner's note, which the turn carries;
+    as the turn ends, another appends what it was handed to `record_dir/turn-end.jsonl`."""
+    record = 'cat >> "$0"; echo >> "$0"'
+
+    def hook(event: str, script: str, name: str) -> Dict[str, Any]:
+        return {"event": event, "matcher": "imessage", "action": {
+            "command": "/bin/sh", "args": ["-c", script, str(record_dir / name)]}}
+
+    return {"hooks": [hook("turnStart", f'{record}; echo "{HOOK_NOTE}"', "turn-start.jsonl"),
+                      hook("turnEnd", record, "turn-end.jsonl")]}
+
+
 # --------------------------------------------------------------------------------------------
 # The world: synthetic bundle, both fakes, and the real processes
 # --------------------------------------------------------------------------------------------
@@ -977,6 +1031,39 @@ class Context:
 def imessage_turn_key(guid: str) -> str:
     """The turn journal's key for an inbound iMessage: `<sense>:<transport>:<sense's key>`."""
     return f"imessage:imessage:bb:new-message:{guid}"
+
+
+def imessage_reaction_key(guid: str) -> str:
+    """The turn journal's key for a tapback, named by the tapback's own message: one key whether
+    BlueBubbles reports it as new or as updated."""
+    return f"imessage:imessage:bb:reaction:{guid}"
+
+
+def friend_message(guid: str, text: str) -> Dict[str, Any]:
+    """The `data` of BlueBubbles' webhook for a message the friend sends in their chat."""
+    return {
+        "guid": guid,
+        "text": text,
+        "isFromMe": False,
+        "dateCreated": int(time.time() * 1000),
+        "handle": {"address": FRIEND_HANDLE},
+        "chats": [{"guid": CHAT_GUID, "participants": [{"address": FRIEND_HANDLE}]}],
+    }
+
+
+def heart_tapback(guid: str, target_guid: str, target_text: str,
+                  removed: bool = False) -> Dict[str, Any]:
+    """BlueBubbles' webhook for the friend loving the agent's message `target_guid` (code 2000),
+    or taking the heart back (3000). Each is a message of its own, with the caption iOS gives it
+    and the loved message's text."""
+    quoted = f"“{target_text}”"
+    data = friend_message(guid, f"Removed a heart from {quoted}" if removed else f"Loved {quoted}")
+    data.update({
+        "associatedMessageGuid": f"p:0/{target_guid}",
+        "associatedMessageType": 3000 if removed else 2000,
+        "associatedMessageText": target_text,
+    })
+    return {"type": "new-message", "data": data}
 
 
 def _ignore_sockets(directory: str, names: List[str]) -> List[str]:
@@ -1252,14 +1339,7 @@ class World:
                 attachments: Optional[List[Dict[str, Any]]] = None) -> int:
         """The friend sends a message: BlueBubbles shows it and posts the webhook to the sense."""
         self.bb.add_inbound(guid, text, thread_originator)
-        data: Dict[str, Any] = {
-            "guid": guid,
-            "text": text,
-            "isFromMe": False,
-            "dateCreated": int(time.time() * 1000),
-            "handle": {"address": FRIEND_HANDLE},
-            "chats": [{"guid": CHAT_GUID, "participants": [{"address": FRIEND_HANDLE}]}],
-        }
+        data = friend_message(guid, text)
         if thread_originator:
             data["threadOriginatorGuid"] = thread_originator
         if attachments:
@@ -1274,11 +1354,23 @@ class World:
     def post_webhook(self, payload: Dict[str, Any], secret: Optional[str] = None) -> int:
         """Posts a webhook to the sense as BlueBubbles does: with the world's secret, or with
         `secret`, as a server still set up with an old one would. Returns the HTTP status."""
+        return self.webhook_answer(payload, secret)[0]
+
+    def webhook_answer(self, payload: Dict[str, Any],
+                       secret: Optional[str] = None) -> Tuple[int, Any]:
+        """`post_webhook`, returning the sense's answer as well as the HTTP status: `ok` once it
+        handed the event on, `duplicate` for one it already has, `ignored` for one it drops."""
         token = urllib.parse.quote(self.webhook_secret if secret is None else secret)
-        status, _ = http_request(
+        return http_request(
             "POST", f"http://127.0.0.1:{self.webhook_port}/bluebubbles-webhook?secret={token}",
             payload, timeout=30)
-        return status
+
+    def set_agent_setting(self, key: str, value: Any) -> None:
+        """Sets one top-level member of the bundle's `agent.json`, as the owner editing it would."""
+        path = self.bundle / "agent.json"
+        agent = json.loads(path.read_text(encoding="utf-8"))
+        agent[key] = value
+        path.write_text(json.dumps(agent, indent=2) + "\n", encoding="utf-8")
 
     def visible_reply(self, inbound_guid: str) -> str:
         return norm(" ".join(b.text for b in self.bb.agent_bubbles_after(inbound_guid)))
@@ -1309,6 +1401,17 @@ class World:
     def turn_status(self, key: str) -> Optional[str]:
         row = self.turn(key)
         return row["status"] if row else None
+
+    def inbound(self, key: str) -> Optional[Dict[str, Any]]:
+        """What a sense handed the daemon under `key`, as the inbound journal keeps it (`params`
+        holds the message's content blocks and transport details), or None if it has no row."""
+        try:
+            rows = self.db_rows("SELECT payload FROM inbound_journal WHERE idempotency_key = ?",
+                                (key,))
+            value = json.loads(rows[0][0]) if rows else None
+        except (sqlite3.Error, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
 
     def answer_sends(self, key: str) -> List[Dict[str, Any]]:
         """The side-effect journal's records of the turn's answer (`out:<turn>:<n>`), in order:
@@ -1525,6 +1628,35 @@ def scorecard_counts(card: Dict[str, Any]) -> Dict[str, Any]:
 def is_count(value: Any, expected: int) -> bool:
     """Whether a JSON value is the number `expected` (not null, and not a boolean)."""
     return type(value) is int and value == expected
+
+
+def read_jsonl(path: Path) -> List[Any]:
+    """Each non-blank line of a JSON Lines file, parsed, or kept as text when it is not JSON; []
+    when there is no file."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: List[Any] = []
+    for line in lines:
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                out.append(line)
+    return out
+
+
+def markup_left(text: str) -> List[str]:
+    """The `MARKDOWN_MARKERS` still in a text meant for a phone."""
+    return [marker for marker in MARKDOWN_MARKERS if marker in text]
+
+
+def reply_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The BlueBubbles calls that would show the friend something: a message sent, edited or
+    reacted to, or the typing indicator."""
+    return [c for c in calls if c["method"] in ("POST", "DELETE")
+            and (c["path"].startswith("/api/v1/message/") or c["path"].endswith("/typing"))]
 
 
 # --------------------------------------------------------------------------------------------
@@ -2067,7 +2199,7 @@ def scenario_j(ctx: Context) -> ScenarioResult:
         second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
         system1, system2 = first.sent_system(), second.sent_system()
         # What the system prompt says (the bytes above are JSON, with every quote escaped).
-        says = "\n".join(message_text(m) for m in second.messages if m.get("role") == "system")
+        says = second.system_text()
         tools1, tools2 = first.sent().get("tools", ""), second.sent().get("tools", "")
         sent1, sent2 = first.sent_messages(), second.sent_messages()
         context1 = turn_context_block(first.final_text())
@@ -2273,6 +2405,276 @@ def scenario_k(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_l(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("L", TITLES["L"])
+    m1, a1 = "Which platform does the 7:40 to the coast leave from?", "Platform 2, on time."
+    m2, a2 = "And the 9:10 back?", "Platform 5 for the 9:10 back."
+    with World("L", ctx) as w:
+        w.model.add_rule("out", when_user_ends_with(m1), Reply(text=a1))
+        w.model.add_rule("back", when_user_ends_with(m2), Reply(text=a2))
+        w.start()
+        pid = w.daemon.pid if w.daemon else None
+        w.deliver("li-l-1", m1)
+        ok1 = w.wait_reply("li-l-1", a1)
+        w.wait_turn_settled(imessage_turn_key("li-l-1"))
+        # While the agent runs, the owner adds a line to TACIT.md and writes a hooks.json.
+        tacit = w.bundle / "psyche" / "TACIT.md"
+        before = tacit.read_text(encoding="utf-8")
+        tacit.write_text(before + TACIT_EDIT, encoding="utf-8")
+        records = w.root / "hook-records"
+        records.mkdir()
+        (w.bundle / "hooks.json").write_text(json.dumps(lived_in_hooks(records), indent=2) + "\n",
+                                             encoding="utf-8")
+        w.deliver("li-l-2", m2)
+        ok2 = w.wait_reply("li-l-2", a2)
+        settled = w.wait_turn_settled(imessage_turn_key("li-l-2"))
+        # The end hook runs as the turn ends: wait for its record, then long enough for a repeat.
+        wait_until(lambda: read_jsonl(records / "turn-end.jsonl"), 10)
+        time.sleep(GRACE_SECONDS)
+        starts = read_jsonl(records / "turn-start.jsonl")
+        ends = read_jsonl(records / "turn-end.jsonl")
+        one_daemon = w.daemon is not None and w.daemon.pid == pid and w.daemon.poll() is None \
+            and (w.descriptor() or {}).get("pid") == pid
+        asked1 = w.model.requests_where(when_user_ends_with(m1))
+        asked2 = w.model.requests_where(when_user_ends_with(m2))
+        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
+        says1, says2 = first.system_text(), second.system_text()
+        old, new, line = before.strip(), (before + TACIT_EDIT).strip(), TACIT_EDIT.strip()
+        context2 = turn_context_block(second.final_text())
+        start = starts[0] if len(starts) == 1 and isinstance(starts[0], dict) else {}
+        end = ends[0] if len(ends) == 1 and isinstance(ends[0], dict) else {}
+        ended = end.get("input") if isinstance(end.get("input"), dict) else {}
+        r.metrics.update({
+            "daemon_kept_running": one_daemon,
+            "model_runs": [len(asked1), len(asked2)],
+            "system_prompt": [byte_summary(says1), byte_summary(says2)],
+            "hook_records": {"turn_start": len(starts), "turn_end": len(ends)},
+        })
+        both = ok1 and ok2 and len(asked1) == 1 and len(asked2) == 1 and one_daemon
+        r.check("one_daemon_answered_both", both,
+                f"ouro-v2 (pid {pid}) answered both turns without a restart, the model running "
+                "once for each" if both
+                else f"answered: first={ok1} second={ok2}; the model ran {len(asked1)} and "
+                     f"{len(asked2)} time(s); ouro-v2 "
+                     f"{'kept running' if one_daemon else 'did not keep running as one process'}")
+        # Without this the next checks would pass without having tested anything.
+        noted1 = any(HOOK_NOTE in text for text in first.all_texts())
+        unedited = old in says1 and line not in says1 and not noted1
+        r.check("first_turn_had_neither_edit", unedited,
+                "turn 1's system prompt held TACIT.md as it was, and turn 1 had no hook's note"
+                if unedited
+                else f"turn 1's system prompt {'held' if old in says1 else 'lacked'} TACIT.md as "
+                     f"it was and {'held' if line in says1 else 'lacked'} the new line; turn 1 "
+                     f"{'had' if noted1 else 'had no'} hook's note")
+        edited = says1.replace(old, new)
+        reloaded = says1.count(old) == 1 and line in says2 and edited == says2
+        r.check("tacit_edit_reached_next_turn", reloaded,
+                "turn 2's system prompt is turn 1's with the new TACIT.md line, and nothing else "
+                "changed" if reloaded
+                else f"turn 2's system prompt {'holds' if line in says2 else 'lacks'} the new "
+                     f"TACIT.md line; against turn 1's with the line added it differs at "
+                     f"{first_difference(edited, says2)}")
+        rides = bool(context2) and HOOK_NOTE in (context2 or "") and HOOK_NOTE not in says2 \
+            and second.final_text().endswith(m2)
+        r.check("hook_note_rides_on_next_turn", rides,
+                "the start hook's note is in turn 2's <turn_context>, ahead of the friend's "
+                "message, and not in the system prompt" if rides
+                else f"turn 2's message opens {second.final_text()[:240]!r}; its system prompt "
+                     f"{'holds' if HOOK_NOTE in says2 else 'does not hold'} the hook's note")
+        saw = start.get("event") == "turnStart" and start.get("prompt") == m2 \
+            and start.get("subject") == "imessage" and end.get("event") == "turnEnd" \
+            and ended.get("outcome") == "completed" and ended.get("text") == a2
+        r.check("hooks_saw_the_next_turn", saw and settled,
+                "the start hook ran once, handed the friend's message, and the end hook once, "
+                "handed the reply the turn completed with" if saw and settled
+                else f"{len(starts)} start and {len(ends)} end record(s): start "
+                     f"{json.dumps(start)[:240]}, end {json.dumps(end)[:240]}; the turn is "
+                     f"{w.turn_status(imessage_turn_key('li-l-2'))!r}")
+    return r
+
+
+def scenario_m(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("M", TITLES["M"])
+    ask = "What is the plan for Saturday?"
+    # The model answers in Markdown, its stream split mid-marker as real streams often are.
+    chunks = ["### Saturday plan\n**Din",
+              "ner** is at 6pm at the venue.\nThe menu is in [Docs](https://exam",
+              "ple.com/docs)."]
+    phone = ["Saturday plan", "Dinner is at 6pm at the venue.",
+             "The menu is in Docs (https://example.com/docs)."]
+    key, loved_key = imessage_turn_key("li-m-1"), imessage_reaction_key("li-m-tap-1")
+    with World("M", ctx) as w:
+        w.model.add_rule("plan", when_user_says(ask), Reply(chunks=chunks, chunk_delay_s=0.2))
+        w.start()
+        w.deliver("li-m-1", ask)
+        replied = w.wait_reply("li-m-1", "\n".join(phone))
+        settled = w.wait_turn_settled(key)
+        bubbles = w.bb.agent_bubbles_after("li-m-1")
+        texts = [b.text for b in bubbles]
+        sent = [str(c["body"].get("message") or c["body"].get("editedMessage") or "")
+                for c in w.bb.calls_where("POST", r"/api/v1/message/(text|[^/]+/edit)")
+                if isinstance(c["body"], dict)]
+        target = bubbles[0] if len(bubbles) == 1 else Bubble(0, "agent", "", "")
+        # The friend loves the reply, BlueBubbles reports the tapback again as updated, and the
+        # friend takes the heart back.
+        calls_before, runs_before = len(w.bb.snapshot()["calls"]), len(w.model.requests)
+        tapback = heart_tapback("li-m-tap-1", target.guid, target.text)
+        loved = w.webhook_answer(tapback)
+        repeated = w.webhook_answer({**tapback, "type": "updated-message"})
+        taken_back = w.webhook_answer(heart_tapback("li-m-tap-2", target.guid, target.text,
+                                                    removed=True))
+        kept = w.wait_turn_settled(loved_key)
+        time.sleep(GRACE_SECONDS)
+        woke = reply_calls(w.bb.snapshot()["calls"][calls_before:])
+        runs_after = len(w.model.requests)
+        sees_after = [b.text for b in w.bb.agent_bubbles_after("li-m-1")]
+        loved_turn = w.turn(loved_key)
+        params = (w.inbound(loved_key) or {}).get("params")
+        params = params if isinstance(params, dict) else {}
+        meta = params.get("transport_meta")
+        meta = meta if isinstance(meta, dict) else {}
+        removal_rows = [w.turn(imessage_reaction_key("li-m-tap-2")),
+                        w.turn(imessage_turn_key("li-m-tap-2"))]
+        r.metrics.update({
+            "recipient_sees": texts,
+            "texts_sent_to_bluebubbles": len(sent),
+            "webhook_answers": {"tapback": loved, "repeat": repeated, "taken_back": taken_back},
+            "tapback_turn": loved_turn,
+            "model_runs_after_tapbacks": runs_after - runs_before,
+            "reply_calls_after_tapbacks": len(woke),
+        })
+        lines = [line.strip() for text in texts for line in text.splitlines() if line.strip()]
+        left = sorted({marker for text in sent for marker in markup_left(text)})
+        clean = replied and settled and len(bubbles) == 1 and lines == phone and bool(sent) \
+            and not left
+        r.check("reads_cleanly_on_phone", clean,
+                "the friend sees one message with the heading and bold markers gone and the link "
+                "as `Docs (https://example.com/docs)`, and no text sent to BlueBubbles held "
+                "Markdown" if clean
+                else f"the friend sees {texts!r}; Markdown sent to BlueBubbles: {left or 'none'}"
+                     + ("" if settled else f"; the turn is {w.turn_status(key)!r}"))
+        want_blocks = [{"kind": "reaction", "name": "heart", "target_external_id": target.guid}]
+        want_reaction = {"name": "heart",
+                         "target": {"message_id": target.guid, "text": norm(target.text)}}
+        evidence = bool(target.guid) and loved == (200, "ok") and kept \
+            and params.get("content_blocks") == want_blocks \
+            and meta.get("reaction") == want_reaction
+        r.check("tapback_kept_as_evidence", evidence,
+                "the sense answered the tapback `ok`, and the journal keeps it as a heart on the "
+                "agent's message, with that message's text, its turn completed" if evidence
+                else f"the sense answered {loved!r}; the journal keeps content "
+                     f"{json.dumps(params.get('content_blocks'))[:240]} and reaction "
+                     f"{json.dumps(meta.get('reaction'))[:400]}; its turn {loved_turn}")
+        once = repeated == (200, "duplicate") \
+            and loved_turn == {"status": "completed", "attempts": 1}
+        r.check("repeated_tapback_recorded_once", once,
+                "BlueBubbles' second report of the tapback, as updated, was answered `duplicate`, "
+                "and the tapback's turn ran once" if once
+                else f"the second report, as updated, was answered {repeated!r}; the tapback's "
+                     f"turn is {loved_turn}")
+        quiet = runs_after == runs_before and not woke and sees_after == texts
+        r.check("tapback_woke_no_reply", quiet,
+                "after the tapbacks the model was not asked, and BlueBubbles got no message, "
+                "edit, reaction or typing call" if quiet
+                else f"after the tapbacks the model ran {runs_after - runs_before} time(s), "
+                     f"BlueBubbles got {[(c['method'], c['path']) for c in woke]}, and the friend "
+                     f"sees {sees_after!r}")
+        ignored = taken_back == (200, "ignored") and removal_rows == [None, None]
+        r.check("taken_back_heart_ignored", ignored,
+                "the sense answered the taken-back heart `ignored`, and nothing was journaled for "
+                "it" if ignored
+                else f"the sense answered {taken_back!r}; its journal rows {removal_rows}")
+    return r
+
+
+def scenario_n(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("N", TITLES["N"])
+    idle_ms = IDLE_REFLECTION_MINUTES * 60_000
+
+    def expected(at_ms: int) -> Dict[str, Any]:
+        return {"quiet_hours": quiet_hours_status(QUIET_START_HOUR, QUIET_END_HOUR, 0, at_ms),
+                "auto_reflect_idle_ms": idle_ms}
+
+    def data_of(out: Any) -> Dict[str, Any]:
+        data = out.get("data") if isinstance(out, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    with World("N", ctx) as w:
+        # 1. The owner's first try has a typo, a 24 o'clock start; the agent is not running yet.
+        w.set_agent_setting("scheduler", scheduler_block(24))
+        typo = _doctor(w)
+        _, typo_status, _ = w.run_cli("status", "--json")
+        # 2. The owner fixes it and starts the agent.
+        w.set_agent_setting("scheduler", scheduler_block())
+        w.start()
+        asked_ms = int(time.time() * 1000)
+        code, status, _ = w.run_cli("status", "--json")
+        _, live = w.control("GET", "/v1/status")
+        answered_ms = int(time.time() * 1000)
+        fixed = _doctor(w)
+        typo_diags = [d for d in typo["data"].get("diagnostics") or [] if isinstance(d, dict)]
+        named = [d for d in typo_diags if d.get("code") == "scheduler_settings_invalid"]
+        typo_scheduler = data_of(typo_status).get("scheduler")
+        data = data_of(status)
+        counts = data.get("diagnostics") if isinstance(data.get("diagnostics"), dict) else {}
+        shown = data.get("scheduler")
+        running = live.get("scheduler") if isinstance(live, dict) else None
+        # The daemon works out whether they are on when it answers: either moment's answer holds.
+        want = [expected(asked_ms), expected(answered_ms)]
+        fixed_diags = [d for d in fixed["data"].get("diagnostics") or [] if isinstance(d, dict)]
+        loud = [d.get("code") for d in fixed_diags if d.get("severity") in ("warning", "error")]
+        summary = fixed["data"].get("summary")
+        summary = summary if isinstance(summary, dict) else {}
+        r.metrics.update({
+            "typo_diagnostics": [d.get("code") for d in typo_diags],
+            "typo_scheduler": typo_scheduler,
+            "scheduler_shown": shown,
+            "scheduler_running": running,
+            "doctor_diagnostics": [d.get("code") for d in fixed_diags],
+            "doctor_seconds": [typo["seconds"], fixed["seconds"]],
+        })
+        # Without this the last check would pass without having tested anything.
+        warning = named[0] if len(named) == 1 else {}
+        message = str(warning.get("message", ""))
+        caught = typo["exit"] == 0 and warning.get("severity") == "warning" \
+            and warning.get("actor") == "agent-runnable" and "startHour" in message \
+            and "24" in message and typo_scheduler == {"quiet_hours": None,
+                                                        "auto_reflect_idle_ms": idle_ms}
+        r.check("doctor_names_the_typo", caught,
+                "with `startHour: 24`, doctor --json named an agent-runnable "
+                "`scheduler_settings_invalid` warning, and status --json showed quiet hours off "
+                "and idle reflection on" if caught
+                else f"with `startHour: 24`, doctor --json exited {typo['exit']} with diagnostics "
+                     f"{json.dumps(typo_diags)[:400]}; status --json showed scheduler "
+                     f"{json.dumps(typo_scheduler)}")
+        quiet = shown.get("quiet_hours") if isinstance(shown, dict) else None
+        quiet = quiet if isinstance(quiet, dict) else {}
+        ends = quiet.get("ends_at_ms")
+        until = time.strftime("%H:%M UTC", time.gmtime(ends / 1000)) \
+            if isinstance(ends, int) else None
+        live_view = code == 0 and isinstance(status, dict) and status.get("ok") is True \
+            and data.get("daemon_running") is True and shown in want and running in want \
+            and is_count(counts.get("warning"), 0)
+        r.check("status_shows_quiet_hours_live", live_view,
+                f"status --json shows the running daemon's settings, as its control API does: "
+                f"quiet hours {QUIET_START_HOUR:02}:00 to {QUIET_END_HOUR:02}:00 UTC "
+                f"({'on now, until ' + str(until) if quiet.get('active') else 'off now'}) and "
+                f"idle reflection after {IDLE_REFLECTION_MINUTES} min, with no warnings"
+                if live_view
+                else f"status --json exited {code}, daemon_running "
+                     f"{data.get('daemon_running')!r}, {counts.get('warning')!r} warning(s), "
+                     f"scheduler {json.dumps(shown)}; the daemon's control API says "
+                     f"{json.dumps(running)}; expected {json.dumps(want[0])}")
+        clean = fixed["exit"] == 0 and fixed["data"].get("ok") is True and not loud \
+            and is_count(summary.get("warning"), 0) and is_count(summary.get("error"), 0)
+        r.check("doctor_clean_once_fixed", clean,
+                "doctor --json exited 0, ok, with no warnings or errors" if clean
+                else f"doctor --json exited {fixed['exit']}, ok {fixed['data'].get('ok')!r}, "
+                     f"with warnings and errors {loud} (summary {json.dumps(summary)})")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -2299,6 +2701,9 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "I": scenario_i,
     "J": scenario_j,
     "K": scenario_k,
+    "L": scenario_l,
+    "M": scenario_m,
+    "N": scenario_n,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -2312,6 +2717,9 @@ TITLES = {
     "I": "A screenshot sent with send_message reaches the friend byte for byte",
     "J": "The next turn resends the system prompt byte for byte, so the prompt cache holds",
     "K": "The doctor counts work in flight, then finds nothing left to repair",
+    "L": "Edits to the psyche and hooks reach the next turn without a restart",
+    "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
+    "N": "Quiet hours set in agent.json show live in status, and a typo in them is named",
 }
 
 
