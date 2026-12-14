@@ -819,10 +819,29 @@ fn int_eq_f64(i: i64, f: f64) -> bool {
         && (f as i64) == i
 }
 
+// 2^64 is the exact first f64 above u64::MAX (`u64::MAX as f64` rounds up to 2^64).
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+
 fn uint_eq_f64(u: u64, f: f64) -> bool {
-    // 2^64 is the exact first f64 above u64::MAX (`u64::MAX as f64` rounds up to 2^64).
-    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
     f.is_finite() && f.fract() == 0.0 && (0.0..TWO_POW_64).contains(&f) && (f as u64) == u
+}
+
+/// Parses a JSON Schema non-negative integer bound (`minItems`, `maxItems`), accepting both
+/// integer JSON numbers and mathematically integral floats such as `1.0` or `2.0`. Integral
+/// floats at or above `2^64` saturate to `u64::MAX`, which exceeds any in-memory array length.
+fn json_nonnegative_u64(value: &Value) -> Option<u64> {
+    if let Some(u) = value.as_u64() {
+        return Some(u);
+    }
+    let f = value.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+        return None;
+    }
+    if f >= TWO_POW_64 {
+        Some(u64::MAX)
+    } else {
+        Some(f as u64)
+    }
 }
 
 /// Mathematical JSON Schema equality for numbers (`1` equals `1.0`, `-0.0` equals `0`), without
@@ -850,30 +869,58 @@ fn json_number_eq(x: &serde_json::Number, y: &serde_json::Number) -> bool {
 }
 
 /// JSON Schema equality for `enum` and `const`, bounded by `remaining_depth` so deeply nested
-/// values cannot overflow the stack.
-fn json_schema_eq(a: &Value, b: &Value, remaining_depth: usize) -> bool {
+/// values cannot overflow the stack. Returns `None` when equality is indeterminate because both
+/// sides exceed `remaining_depth`.
+fn json_schema_eq(a: &Value, b: &Value, remaining_depth: usize) -> Option<bool> {
     match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => json_number_eq(x, y),
+        (Value::Null, Value::Null) => Some(true),
+        (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+        (Value::String(x), Value::String(y)) => Some(x == y),
+        (Value::Number(x), Value::Number(y)) => Some(json_number_eq(x, y)),
         (Value::Array(xs), Value::Array(ys)) => {
-            remaining_depth > 0
-                && xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| json_schema_eq(x, y, remaining_depth - 1))
+            if xs.len() != ys.len() {
+                return Some(false);
+            }
+            if xs.is_empty() {
+                return Some(true);
+            }
+            if remaining_depth == 0 {
+                return None;
+            }
+            let mut indeterminate = false;
+            for (x, y) in xs.iter().zip(ys) {
+                match json_schema_eq(x, y, remaining_depth - 1) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => indeterminate = true,
+                }
+            }
+            if indeterminate { None } else { Some(true) }
         }
         (Value::Object(xs), Value::Object(ys)) => {
-            remaining_depth > 0
-                && xs.len() == ys.len()
-                && xs.iter().all(|(k, v)| {
-                    ys.get(k)
-                        .is_some_and(|w| json_schema_eq(v, w, remaining_depth - 1))
-                })
+            if xs.len() != ys.len() {
+                return Some(false);
+            }
+            if xs.is_empty() {
+                return Some(true);
+            }
+            if remaining_depth == 0 {
+                return None;
+            }
+            let mut indeterminate = false;
+            for (k, v) in xs {
+                let Some(w) = ys.get(k) else {
+                    return Some(false);
+                };
+                match json_schema_eq(v, w, remaining_depth - 1) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => indeterminate = true,
+                }
+            }
+            if indeterminate { None } else { Some(true) }
         }
-        _ => false,
+        _ => Some(false),
     }
 }
 
@@ -924,15 +971,48 @@ fn format_enum_preview(allowed: &[Value]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolves a local JSON Pointer URI fragment `$ref` per RFC 6901 §6: strip `#`, percent-decode
+/// `%XX` octets as UTF-8, then evaluate the resulting JSON Pointer (`/`-delimited tokens with
+/// `~1` -> `/` and `~0` -> `~`). Returns `None` for non-local URIs, malformed percent-encoding,
+/// non-pointer fragments, missing targets, or non-schema targets.
 fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
-    if reference == "#" {
-        return Some(root);
-    }
-    let ptr = reference.strip_prefix('#')?;
-    if !ptr.starts_with('/') {
+    let fragment = reference.strip_prefix('#')?;
+    let pointer = percent_decode_utf8(fragment)?;
+    let target = if pointer.is_empty() {
+        root
+    } else if pointer.starts_with('/') {
+        root.pointer(&pointer)?
+    } else {
         return None;
-    }
-    root.pointer(ptr)
+    };
+    (target.is_object() || target.is_boolean()).then_some(target)
 }
 
 fn push_problem(problems: &mut Vec<String>, message: String) {
@@ -974,7 +1054,7 @@ fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec
 struct SchemaValidator<'a> {
     root: &'a Value,
     steps: usize,
-    budget_exceeded: bool,
+    aborted: Option<String>,
 }
 
 impl<'a> SchemaValidator<'a> {
@@ -982,8 +1062,31 @@ impl<'a> SchemaValidator<'a> {
         Self {
             root,
             steps: 0,
-            budget_exceeded: false,
+            aborted: None,
         }
+    }
+
+    fn abort(&mut self, reason: String, problems: &mut Vec<String>) {
+        if self.aborted.is_none() {
+            self.aborted = Some(reason.clone());
+        }
+        push_problem(problems, reason);
+    }
+
+    fn abort_depth(&mut self, path: &str, problems: &mut Vec<String>) {
+        self.abort(
+            format!("{path}: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"),
+            problems,
+        );
+    }
+
+    fn abort_budget(&mut self, path: &str, problems: &mut Vec<String>) {
+        self.abort(
+            format!(
+                "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
+            ),
+            problems,
+        );
     }
 
     fn validate(
@@ -994,24 +1097,15 @@ impl<'a> SchemaValidator<'a> {
         depth: usize,
         problems: &mut Vec<String>,
     ) {
-        if problems.len() >= MAX_VALIDATION_PROBLEMS || self.budget_exceeded {
+        if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
             return;
         }
         if depth > MAX_SCHEMA_DEPTH {
-            push_problem(
-                problems,
-                format!("{path}: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"),
-            );
+            self.abort_depth(path, problems);
             return;
         }
         if self.steps >= MAX_VALIDATION_STEPS {
-            self.budget_exceeded = true;
-            push_problem(
-                problems,
-                format!(
-                    "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
-                ),
-            );
+            self.abort_budget(path, problems);
             return;
         }
         self.steps += 1;
@@ -1026,62 +1120,115 @@ impl<'a> SchemaValidator<'a> {
             _ => return,
         };
 
-        if let Some(reference) = map.get("$ref").and_then(Value::as_str)
-            && let Some(target) = resolve_local_ref(self.root, reference)
-        {
-            self.validate(target, value, path, depth + 1, problems);
+        if let Some(ref_val) = map.get("$ref") {
+            match ref_val
+                .as_str()
+                .and_then(|reference| resolve_local_ref(self.root, reference))
+            {
+                Some(target) => {
+                    self.validate(target, value, path, depth + 1, problems);
+                    if self.aborted.is_some() {
+                        return;
+                    }
+                }
+                None => {
+                    self.abort(
+                        format!(
+                            "{path}: unresolved schema $ref {}",
+                            format_json_preview(ref_val)
+                        ),
+                        problems,
+                    );
+                    return;
+                }
+            }
         }
 
         if let Some(declared) = map.get("type") {
             validate_type(declared, value, path, problems);
         }
 
-        if let Some(expected) = map.get("const")
-            && !json_schema_eq(value, expected, MAX_SCHEMA_DEPTH)
-        {
-            push_problem(
-                problems,
-                format!(
-                    "{path}: expected {}, got {}",
-                    format_json_preview(expected),
-                    format_json_preview(value)
+        if let Some(expected) = map.get("const") {
+            match json_schema_eq(value, expected, MAX_SCHEMA_DEPTH) {
+                Some(true) => {}
+                Some(false) => push_problem(
+                    problems,
+                    format!(
+                        "{path}: expected {}, got {}",
+                        format_json_preview(expected),
+                        format_json_preview(value)
+                    ),
                 ),
-            );
+                None => {
+                    self.abort_depth(path, problems);
+                    return;
+                }
+            }
         }
 
-        if let Some(allowed) = map.get("enum").and_then(Value::as_array)
-            && !allowed
-                .iter()
-                .any(|candidate| json_schema_eq(value, candidate, MAX_SCHEMA_DEPTH))
-        {
-            push_problem(
-                problems,
-                format!(
-                    "{path}: expected one of {}, got {}",
-                    format_enum_preview(allowed),
-                    format_json_preview(value)
-                ),
-            );
+        if let Some(allowed) = map.get("enum").and_then(Value::as_array) {
+            let mut matched = false;
+            let mut indeterminate = false;
+            for candidate in allowed {
+                match json_schema_eq(value, candidate, MAX_SCHEMA_DEPTH) {
+                    Some(true) => {
+                        matched = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => indeterminate = true,
+                }
+            }
+            if !matched {
+                if indeterminate {
+                    self.abort_depth(path, problems);
+                    return;
+                }
+                push_problem(
+                    problems,
+                    format!(
+                        "{path}: expected one of {}, got {}",
+                        format_enum_preview(allowed),
+                        format_json_preview(value)
+                    ),
+                );
+            }
         }
 
         if let Some(given) = value.as_object() {
             self.validate_object(map, given, path, depth, problems);
+            if self.aborted.is_some() {
+                return;
+            }
         }
 
         if let Some(elements) = value.as_array() {
             self.validate_array(map, elements, path, depth, problems);
+            if self.aborted.is_some() {
+                return;
+            }
         }
 
         if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
             for branch in branches {
                 self.validate(branch, value, path, depth + 1, problems);
+                if self.aborted.is_some() {
+                    return;
+                }
             }
+        }
+
+        if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
+            return;
         }
 
         if let Some(branches) = map.get("anyOf").and_then(Value::as_array)
             && !branches.is_empty()
         {
             self.validate_any_of(branches, value, path, depth, problems);
+            if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
+                return;
+            }
         }
 
         if let Some(branches) = map.get("oneOf").and_then(Value::as_array)
@@ -1111,7 +1258,7 @@ impl<'a> SchemaValidator<'a> {
         let properties = schema.get("properties").and_then(Value::as_object);
         let additional = schema.get("additionalProperties");
         for (key, val) in given {
-            if problems.len() >= MAX_VALIDATION_PROBLEMS {
+            if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
                 return;
             }
             let child_path = child_property_path(path, key);
@@ -1143,7 +1290,7 @@ impl<'a> SchemaValidator<'a> {
         depth: usize,
         problems: &mut Vec<String>,
     ) {
-        if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+        if let Some(min) = schema.get("minItems").and_then(json_nonnegative_u64)
             && (elements.len() as u64) < min
         {
             let noun = if min == 1 { "item" } else { "items" };
@@ -1156,7 +1303,7 @@ impl<'a> SchemaValidator<'a> {
             );
         }
 
-        if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+        if let Some(max) = schema.get("maxItems").and_then(json_nonnegative_u64)
             && (elements.len() as u64) > max
         {
             let noun = if max == 1 { "item" } else { "items" };
@@ -1172,7 +1319,7 @@ impl<'a> SchemaValidator<'a> {
         if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
             let rest_schema = schema.get("items");
             for (i, elem) in elements.iter().enumerate() {
-                if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
                     return;
                 }
                 let item_path = format!("{path}[{i}]");
@@ -1192,7 +1339,7 @@ impl<'a> SchemaValidator<'a> {
             Value::Array(tuple_schemas) => {
                 let additional_items = schema.get("additionalItems");
                 for (i, elem) in elements.iter().enumerate() {
-                    if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                    if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
                         return;
                     }
                     let item_path = format!("{path}[{i}]");
@@ -1205,7 +1352,7 @@ impl<'a> SchemaValidator<'a> {
             }
             Value::Object(_) | Value::Bool(_) => {
                 for (i, elem) in elements.iter().enumerate() {
-                    if problems.len() >= MAX_VALIDATION_PROBLEMS {
+                    if self.aborted.is_some() || problems.len() >= MAX_VALIDATION_PROBLEMS {
                         return;
                     }
                     let item_path = format!("{path}[{i}]");
@@ -1250,13 +1397,8 @@ impl<'a> SchemaValidator<'a> {
         for branch in branches {
             let mut sub = Vec::new();
             self.validate(branch, value, path, depth + 1, &mut sub);
-            if self.budget_exceeded {
-                push_problem(
-                    problems,
-                    format!(
-                        "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
-                    ),
-                );
+            if let Some(reason) = self.aborted.clone() {
+                push_problem(problems, reason);
                 return;
             }
             if sub.is_empty() {
@@ -1302,13 +1444,8 @@ impl<'a> SchemaValidator<'a> {
         for branch in branches {
             let mut sub = Vec::new();
             self.validate(branch, value, path, depth + 1, &mut sub);
-            if self.budget_exceeded {
-                push_problem(
-                    problems,
-                    format!(
-                        "{path}: schema validation exceeded maximum work ({MAX_VALIDATION_STEPS} checks)"
-                    ),
-                );
+            if let Some(reason) = self.aborted.clone() {
+                push_problem(problems, reason);
                 return;
             }
             if sub.is_empty() {
@@ -1353,7 +1490,8 @@ impl<'a> SchemaValidator<'a> {
 /// they fit. Recursively validates JSON Schema `type`, `enum`, `const`, object `required` /
 /// `properties` / `additionalProperties`, array `items` / `prefixItems` / `minItems` / `maxItems`,
 /// `allOf` / `anyOf` / `oneOf`, boolean schemas, and local `#/...` `$ref`s up to
-/// [`MAX_SCHEMA_DEPTH`].
+/// [`MAX_SCHEMA_DEPTH`]. Indeterminate states (depth exhaustion, step budget exhaustion, or
+/// unresolved `$ref`s) abort validation and fail closed.
 fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     if !args.is_object() {
         return vec![format!("$: expected an object, got {}", json_kind(args))];
@@ -1361,6 +1499,11 @@ fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     let mut problems = Vec::new();
     let mut validator = SchemaValidator::new(schema);
     validator.validate(schema, args, "$", 0, &mut problems);
+    if let Some(reason) = validator.aborted
+        && problems.is_empty()
+    {
+        problems.push(reason);
+    }
     problems
 }
 
@@ -2963,6 +3106,242 @@ mod tests {
         assert!(
             problems[0].contains("exceeded maximum work"),
             "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn depth_exhaustion_aborts_combinators_and_never_satisfies_one_of() {
+        let mut deep_true = json!(true);
+        for _ in 0..40 {
+            deep_true = json!({"allOf": [deep_true]});
+        }
+
+        // `oneOf: [true, <deep true>]` is indeterminate because the second branch exceeds
+        // MAX_SCHEMA_DEPTH; it must abort and reject rather than seeing `matches == 1`.
+        let one_of_schema = json!({
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [true, deep_true.clone()]},
+            },
+        });
+        let problems = argument_problems(&one_of_schema, &json!({"x": "val"}));
+        assert_eq!(
+            problems,
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+
+        // Cyclic `$ref` inside `oneOf` alongside `true` must also abort and reject.
+        let cyclic_one_of = json!({
+            "$defs": {"Loop": {"$ref": "#/$defs/Loop"}},
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [true, {"$ref": "#/$defs/Loop"}]},
+            },
+        });
+        let problems = argument_problems(&cyclic_one_of, &json!({"x": "val"}));
+        assert_eq!(
+            problems,
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+
+        // `anyOf` propagates depth exhaustion whether the deep branch is first or after `false`.
+        let any_of_after_false = json!({
+            "type": "object",
+            "properties": {"x": {"anyOf": [false, deep_true.clone()]}},
+        });
+        assert_eq!(
+            argument_problems(&any_of_after_false, &json!({"x": "val"})),
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+        let any_of_first = json!({
+            "type": "object",
+            "properties": {"x": {"anyOf": [deep_true.clone(), true]}},
+        });
+        assert_eq!(
+            argument_problems(&any_of_first, &json!({"x": "val"})),
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+
+        // `allOf` propagates depth exhaustion cleanly.
+        let all_of_schema = json!({
+            "type": "object",
+            "properties": {"x": {"allOf": [true, deep_true]}},
+        });
+        assert_eq!(
+            argument_problems(&all_of_schema, &json!({"x": "val"})),
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+
+        // Deep `const` equality exhaustion inside `oneOf` also aborts instead of falsely
+        // treating the deep branch as a mismatch.
+        let mut deep_val = json!(1);
+        for _ in 0..40 {
+            deep_val = json!({"a": deep_val});
+        }
+        let deep_const_one_of = json!({
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [true, {"const": deep_val.clone()}]},
+            },
+        });
+        assert_eq!(
+            argument_problems(&deep_const_one_of, &json!({"x": deep_val})),
+            [format!(
+                "$.x: schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"
+            )]
+        );
+    }
+
+    #[test]
+    fn local_refs_decode_uri_percent_encoding_and_fail_closed_when_unresolved() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {
+                "Shipping Mode": {"type": "string", "enum": ["ground", "express"]},
+                "A%B": {"type": "string", "enum": ["pct"]},
+                "A%20B": {"type": "string", "enum": ["single-pass"]},
+                "foo/bar": {"type": "string", "enum": ["slash"]},
+                "foo bar~baz": {"type": "string", "enum": ["tilde"]},
+                "foo": {"bar": {"type": "string", "enum": ["nested"]}},
+                "café": {"type": "string", "enum": ["utf8"]},
+                "Denied": false,
+                "NotASchema": "hello",
+            },
+            "properties": {
+                "shipping": {"$ref": "#/$defs/Shipping%20Mode"},
+                "pct": {"$ref": "#/$defs/A%25B"},
+                "no_double": {"$ref": "#/$defs/A%2520B"},
+                "slash": {"$ref": "#/$defs/foo~1bar"},
+                "encoded_tilde_slash": {"$ref": "#/$defs/foo%7E1bar"},
+                "tilde": {"$ref": "#/$defs/foo%20bar~0baz"},
+                "nested": {"$ref": "#/$defs/foo%2Fbar"},
+                "utf8": {"$ref": "#/$defs/caf%C3%A9"},
+                "denied": {"$ref": "#/$defs/Denied"},
+                "missing": {"$ref": "#/$defs/DoesNotExist"},
+                "bad_pct": {"$ref": "#/$defs/Bad%ZZ"},
+                "trunc_pct": {"$ref": "#/$defs/Bad%2"},
+                "bad_utf8": {"$ref": "#/$defs/Bad%FF"},
+                "anchor": {"$ref": "#plainAnchor"},
+                "external": {"$ref": "https://example.com/schema.json"},
+                "not_schema": {"$ref": "#/$defs/NotASchema"},
+                "one_of_missing": {"oneOf": [true, {"$ref": "#/$defs/DoesNotExist"}]},
+            },
+        });
+
+        let ok = json!({
+            "shipping": "express",
+            "pct": "pct",
+            "no_double": "single-pass",
+            "slash": "slash",
+            "encoded_tilde_slash": "slash",
+            "tilde": "tilde",
+            "nested": "nested",
+            "utf8": "utf8",
+        });
+        assert_eq!(argument_problems(&schema, &ok), Vec::<String>::new());
+
+        let bad = json!({
+            "shipping": "overnight",
+            "pct": "wrong",
+            "no_double": "wrong",
+            "slash": "wrong",
+            "encoded_tilde_slash": "wrong",
+            "tilde": "wrong",
+            "nested": "wrong",
+            "utf8": "wrong",
+            "denied": "anything",
+        });
+        assert_eq!(
+            argument_problems(&schema, &bad),
+            [
+                "$.denied: value is not allowed by schema",
+                "$.encoded_tilde_slash: expected one of [\"slash\"], got \"wrong\"",
+                "$.nested: expected one of [\"nested\"], got \"wrong\"",
+                "$.no_double: expected one of [\"single-pass\"], got \"wrong\"",
+                "$.pct: expected one of [\"pct\"], got \"wrong\"",
+                "$.shipping: expected one of [\"ground\", \"express\"], got \"overnight\"",
+                "$.slash: expected one of [\"slash\"], got \"wrong\"",
+                "$.tilde: expected one of [\"tilde\"], got \"wrong\"",
+                "$.utf8: expected one of [\"utf8\"], got \"wrong\"",
+            ]
+        );
+
+        for (field, expected_ref) in [
+            ("missing", "\"#/$defs/DoesNotExist\""),
+            ("bad_pct", "\"#/$defs/Bad%ZZ\""),
+            ("trunc_pct", "\"#/$defs/Bad%2\""),
+            ("bad_utf8", "\"#/$defs/Bad%FF\""),
+            ("anchor", "\"#plainAnchor\""),
+            ("external", "\"https://example.com/schema.json\""),
+            ("not_schema", "\"#/$defs/NotASchema\""),
+            ("one_of_missing", "\"#/$defs/DoesNotExist\""),
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert(field.into(), json!("x"));
+            let problems = argument_problems(&schema, &Value::Object(args));
+            assert_eq!(
+                problems,
+                [format!("$.{field}: unresolved schema $ref {expected_ref}")],
+                "field `{field}` must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn integral_float_array_bounds_are_enforced() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "limited": {"type": "array", "maxItems": 1.0},
+                "at_least_two": {"type": "array", "minItems": 2.0},
+                "empty_only": {"type": "array", "minItems": -0.0, "maxItems": 0.0},
+                "huge_min": {"type": "array", "minItems": 1e20},
+                "huge_max": {"type": "array", "maxItems": 1e20},
+                "non_integral": {"type": "array", "minItems": 2.5, "maxItems": -1.0},
+            },
+        });
+
+        assert_eq!(
+            argument_problems(
+                &schema,
+                &json!({
+                    "limited": [1],
+                    "at_least_two": [1, 2],
+                    "empty_only": [],
+                    "huge_max": [1, 2, 3],
+                    "non_integral": [1],
+                })
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            argument_problems(&schema, &json!({"limited": [1, 2]})),
+            ["$.limited: expected at most 1 item, got 2"]
+        );
+        assert_eq!(
+            argument_problems(&schema, &json!({"at_least_two": [1]})),
+            ["$.at_least_two: expected at least 2 items, got 1"]
+        );
+        assert_eq!(
+            argument_problems(&schema, &json!({"empty_only": [1]})),
+            ["$.empty_only: expected at most 0 items, got 1"]
+        );
+        assert_eq!(
+            argument_problems(&schema, &json!({"huge_min": [1]})),
+            [format!(
+                "$.huge_min: expected at least {} items, got 1",
+                u64::MAX
+            )]
         );
     }
 
