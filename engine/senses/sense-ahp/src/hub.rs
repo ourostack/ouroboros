@@ -4,7 +4,7 @@
 //! With a state file configured, every change to sessions, chats or finished turns is saved
 //! before the lock is released (see `store`).
 
-use crate::envelope::{PromptSource, inbound_for};
+use crate::envelope::{Attachments, PromptSource, Stager, clean_prompt, inbound_for};
 use crate::error::{AhpError, PeerToolError, ServerError, error_response};
 use crate::outbox::{Delta, Frame, Outbox};
 use crate::util::{CHAT_PREFIX, ROOT, SESSION_PREFIX, iso_timestamp, lock, path_to_uri};
@@ -64,6 +64,28 @@ pub struct HubConfig {
     /// Where sessions, chats and finished turns are saved so a restart keeps them; `None`
     /// keeps them in memory only.
     pub state_file: Option<PathBuf>,
+    /// Where files attached to prompts are staged for the host. `None` stages them beside the
+    /// state file (see [`HubConfig::staging_root`]).
+    pub staging_dir: Option<PathBuf>,
+}
+
+impl HubConfig {
+    /// The folder attached files are staged in, which the host must read media from:
+    /// `staging_dir` when set; else `ahp-staging` beside the state file's `ahp` folder, so the
+    /// documented `--state-file <bundle>/state/senses/ahp/state.json` stages in
+    /// `<bundle>/state/senses/ahp-staging`; else `ahp-staging` in the state file's folder.
+    /// `None` without either, and then attachments are not forwarded.
+    pub fn staging_root(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.staging_dir {
+            return Some(dir.clone());
+        }
+        let folder = self.state_file.as_deref()?.parent()?;
+        let base = match folder.parent() {
+            Some(up) if folder.file_name() == Some(std::ffi::OsStr::new(crate::SENSE_ID)) => up,
+            _ => folder,
+        };
+        Some(base.join("ahp-staging"))
+    }
 }
 
 impl Default for HubConfig {
@@ -74,6 +96,7 @@ impl Default for HubConfig {
             server_name: "ouroboros-sense-ahp".into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
             state_file: None,
+            staging_dir: None,
         }
     }
 }
@@ -171,6 +194,8 @@ struct QueuedItem {
     id: String,
     message: Message,
     client_id: String,
+    /// Its attachments, staged when it arrived.
+    attachments: Attachments,
 }
 
 pub(crate) struct Chat {
@@ -219,6 +244,7 @@ enum End {
 
 pub(crate) struct State {
     cfg: HubConfig,
+    stager: Stager,
     seq: u64,
     conns: BTreeMap<u64, ConnState>,
     next_conn: u64,
@@ -759,9 +785,11 @@ impl State {
                 client_seq: None,
                 item_id: &item.id,
                 pending: true,
+                steer: false,
                 sent_at: now_ms(),
             },
             &item.message,
+            &item.attachments,
         );
         self.deliver(InboundJob {
             params,
@@ -1125,8 +1153,10 @@ impl Hub {
     pub fn open(cfg: HubConfig, to_host: Sender<Delivery>) -> Result<Arc<Hub>, ServerError> {
         let dirs = cfg.working_directories.clone();
         let store = cfg.state_file.clone();
+        let stager = Stager::new(cfg.staging_root());
         let mut state = State {
             cfg,
+            stager,
             seq: 0,
             conns: BTreeMap::new(),
             next_conn: 1,
@@ -1847,10 +1877,11 @@ impl State {
                 {
                     return Ok(());
                 }
-                self.guard_prompt(chat_uri, &a.message)?;
+                self.guard_prompt(chat_uri)?;
                 if self.chats.get(chat_uri).is_some_and(|c| c.active.is_some()) {
                     return Err(AhpError::TurnInProgress(chat_uri.into()));
                 }
+                let attachments = self.prepare_prompt(&a.message)?;
                 self.begin_turn(
                     chat_uri,
                     &a.turn_id,
@@ -1868,9 +1899,11 @@ impl State {
                         client_seq: Some(origin.client_seq),
                         item_id: &a.turn_id,
                         pending: false,
+                        steer: false,
                         sent_at: now_ms(),
                     },
                     &a.message,
+                    &attachments,
                 );
                 self.deliver(InboundJob {
                     params,
@@ -1880,20 +1913,27 @@ impl State {
                 Ok(())
             }
             StateAction::ChatPendingMessageSet(a) => {
-                self.guard_prompt(chat_uri, &a.message)?;
+                self.guard_prompt(chat_uri)?;
+                let seen = format!("pending:{}", a.id);
+                if self
+                    .chats
+                    .get(chat_uri)
+                    .is_some_and(|c| c.seen.contains(&seen))
+                {
+                    return Ok(());
+                }
+                let attachments = self.prepare_prompt(&a.message)?;
                 let chat = self
                     .chats
                     .get_mut(chat_uri)
                     .ok_or_else(|| AhpError::NotFound(chat_uri.into()))?;
-                if chat.seen.contains(&format!("pending:{}", a.id)) {
-                    return Ok(());
-                }
-                chat.seen.insert(format!("pending:{}", a.id));
+                chat.seen.insert(seen);
                 let busy = chat.active.is_some();
                 let item = QueuedItem {
                     id: a.id.clone(),
                     message: a.message.clone(),
                     client_id: client_id.into(),
+                    attachments,
                 };
                 let kind = a.kind;
                 self.dirty = true;
@@ -2132,25 +2172,29 @@ impl State {
         Ok(())
     }
 
-    fn guard_prompt(&self, chat_uri: &str, message: &Message) -> Result<(), AhpError> {
+    fn guard_prompt(&self, chat_uri: &str) -> Result<(), AhpError> {
         if self.paused {
             return Err(AhpError::PermissionDenied("Ouroboros is paused".into()));
         }
         if !self.chats.contains_key(chat_uri) {
             return Err(AhpError::NotFound(chat_uri.into()));
         }
-        if crate::envelope::clean_prompt(message)
-            .text
-            .trim()
-            .is_empty()
-        {
-            return Err(AhpError::InvalidParams("the prompt is empty".into()));
-        }
         Ok(())
     }
 
-    /// Starts a turn for an idle chat's pending message, or injects a steering message into
-    /// the active turn.
+    /// Stages the prompt's attached files. A prompt needs words or at least one staged file:
+    /// one with neither is refused, saying why each attachment could not be used.
+    fn prepare_prompt(&self, message: &Message) -> Result<Attachments, AhpError> {
+        let attachments = self.stager.stage(message);
+        if clean_prompt(message).text.trim().is_empty() && attachments.refs.is_empty() {
+            return Err(AhpError::InvalidParams(attachments.refusal()));
+        }
+        Ok(attachments)
+    }
+
+    /// Starts a turn for an idle chat's pending message, or hands a steering message to the
+    /// host to add to the active turn (`transport_meta.mode = "steer"`), so it reaches the
+    /// running turn before its next step instead of waiting for a turn of its own.
     fn consume_pending_into_current(
         &mut self,
         chat_uri: &str,
@@ -2174,9 +2218,11 @@ impl State {
                 client_seq: None,
                 item_id: &item.id,
                 pending: true,
+                steer: true,
                 sent_at: now_ms(),
             },
             &item.message,
+            &item.attachments,
         );
         self.deliver(InboundJob {
             params,

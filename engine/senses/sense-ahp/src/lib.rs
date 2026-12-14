@@ -22,6 +22,18 @@
 //! are stripped to the clean body, and the peer's attribution rides in `transport_meta`.
 //! [`PeerTools`] calls tools a client registers through `session/activeClientSet`.
 //!
+//! A steering message (`chat/pendingMessageSet` of kind steering) sent while a turn runs is
+//! handed to the host with `transport_meta.mode = "steer"` ([`STEER_MODE`]), so the host adds
+//! it to the running turn before its next model step. The host decides: plain text from the
+//! client the turn is answering steers it; anything else (an attachment, another client, a
+//! turn already ending) runs next as a turn of its own.
+//!
+//! Files a prompt carries inline (`embeddedResource` attachments) are staged in
+//! [`HubConfig::staging_root`] and reach the host as `attachment:ahp:<hash>` handles with their
+//! staged paths, which the host checks before the model sees them; a prompt can be a picture
+//! alone. See [`Stager`] for the checks. Each attachment that is not forwarded (a link, another
+//! kind, an unsupported type, no staging folder) is named in a line the model reads.
+//!
 //! A client's `chat/turnCancelled` ends the turn and asks the host to stop it with a Sense
 //! Protocol barge-in, so the daemon stops the model instead of finishing a reply nobody will
 //! see. A prompt cancelled before it reached the host is never sent, and the rest of a stream
@@ -41,6 +53,8 @@
 //!   still arrive, as a separate agent turn. A client that disconnects does not stop the host.
 //! - `chat/toolCallConfirmed` answers approval cards only; `chat/inputRequested` is not used.
 //! - `chat/pendingMessageSet` of kind steering starts a turn when the chat is idle.
+//! - Attachments sent as links (`resource`) are not fetched, and staged files are not cleaned
+//!   up; a file sent again reuses its staged copy.
 //! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
 //!   queued messages are not kept. Each chat keeps its last 200 finished turns. Without a
 //!   state file nothing is saved.
@@ -55,7 +69,8 @@ mod server;
 mod util;
 
 pub use envelope::{
-    CleanPrompt, MODEL_TEXT_META_KEY, PeerEnvelope, PromptSource, clean_prompt, inbound_for,
+    Attachments, CleanPrompt, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MODEL_TEXT_META_KEY,
+    PeerEnvelope, PromptSource, STEER_MODE, Skipped, Stager, clean_prompt, inbound_for,
     parse_peer_envelope,
 };
 pub use error::{AhpError, PeerToolError, ServerError};
@@ -314,6 +329,7 @@ mod tests {
     use ouro_sense_sdk::testing::MockHost;
     use ouro_sense_sdk::{Frame, Limits, NullSink, method};
     use serde_json::Value;
+    use std::path::{Path, PathBuf};
 
     const T: Duration = Duration::from_secs(5);
 
@@ -399,6 +415,71 @@ mod tests {
         assert_eq!(first["idempotency_key"], format!("ahp:{chat}:t2"));
         hub.shutdown();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn steering_asks_the_host_to_steer_only_while_a_turn_runs() {
+        let (hub, work, send) = hub_with_client(HubConfig::default());
+        let chat = hub.primary_chat_uri();
+        let steering = |seq: u64, id: &str| {
+            json!({"channel": chat, "clientSeq": seq, "action": {
+                "type": "chat/pendingMessageSet", "kind": "steering", "id": id,
+                "message": {"text": "shorter, please", "origin": {"kind": "user"}}}})
+        };
+        // While the chat is idle a steering message starts a turn of its own; once that turn
+        // runs, the next one asks the host to add it to the running turn.
+        send(steering(1, "s1"));
+        send(steering(2, "s2"));
+        let sent: Vec<(String, Option<String>, bool)> = work
+            .try_iter()
+            .filter_map(|d| match d {
+                Delivery::Inbound(job) => Some((
+                    job.params.idempotency_key.clone(),
+                    job.params.transport_meta["mode"].as_str().map(String::from),
+                    job.turn_id.is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                (format!("ahp:{chat}:pending:s1"), None, true),
+                (
+                    format!("ahp:{chat}:pending:s2"),
+                    Some(STEER_MODE.to_string()),
+                    false
+                ),
+            ]
+        );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn attachments_stage_beside_the_state_file_unless_a_folder_is_named() {
+        let cfg = |state: Option<&str>, staging: Option<&str>| HubConfig {
+            state_file: state.map(PathBuf::from),
+            staging_dir: staging.map(PathBuf::from),
+            ..HubConfig::default()
+        };
+        let documented = "/b/state/senses/ahp/state.json";
+        assert_eq!(
+            cfg(Some(documented), None).staging_root(),
+            Some(Path::new("/b/state/senses").join("ahp-staging"))
+        );
+        assert_eq!(
+            cfg(Some("/x/ahp.json"), None).staging_root(),
+            Some(Path::new("/x").join("ahp-staging"))
+        );
+        assert_eq!(
+            cfg(Some(documented), Some("/s")).staging_root(),
+            Some(PathBuf::from("/s"))
+        );
+        assert_eq!(
+            cfg(None, Some("/s")).staging_root(),
+            Some(PathBuf::from("/s"))
+        );
+        assert_eq!(cfg(None, None).staging_root(), None);
     }
 
     #[test]

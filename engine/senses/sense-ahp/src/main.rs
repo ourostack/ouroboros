@@ -17,11 +17,15 @@ struct Args {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     state_file: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
 }
 
 const USAGE: &str = "usage: sense-ahp (--sense-socket <path> | --stdio) --token-file <path> \
 [--listen 127.0.0.1:<port>] [--working-dir <path>]... [--tls-cert <pem> --tls-key <pem>] \
-[--state-file <path>]\n  --state-file keeps sessions and chats across restarts";
+[--state-file <path>] [--staging-dir <path>]\n  --state-file keeps sessions and chats across restarts\n  \
+--staging-dir is where attached files are staged for the host; without it, \
+<bundle>/state/senses/ahp-staging for a state file in <bundle>/state/senses/ahp/, else \
+ahp-staging beside the state file";
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
@@ -33,6 +37,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         tls_cert: None,
         tls_key: None,
         state_file: None,
+        staging_dir: None,
     };
     let mut have_token = false;
     let mut it = args;
@@ -54,6 +59,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--tls-cert" => a.tls_cert = Some(value("--tls-cert")?.into()),
             "--tls-key" => a.tls_key = Some(value("--tls-key")?.into()),
             "--state-file" => a.state_file = Some(value("--state-file")?.into()),
+            "--staging-dir" => a.staging_dir = Some(value("--staging-dir")?.into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -101,6 +107,7 @@ fn run() -> Result<(), String> {
     };
     cfg.hub.working_directories = a.working_dirs.clone();
     cfg.hub.state_file = a.state_file.clone();
+    cfg.hub.staging_dir = a.staging_dir.clone();
     let sense =
         AhpSense::start(cfg, connector(&a)?, Arc::new(NullSink)).map_err(|e| e.to_string())?;
     let addr = sense.local_addr();
@@ -147,14 +154,18 @@ mod tests {
             "/b",
             "--state-file",
             "/state/ahp.json",
+            "--staging-dir",
+            "/state/ahp-staging",
         ]))
         .unwrap();
         assert!(a.stdio && a.socket.is_none());
         assert_eq!(a.listen.port(), 9);
         assert_eq!(a.working_dirs, ["/a", "/b"]);
         assert_eq!(a.state_file, Some(PathBuf::from("/state/ahp.json")));
+        assert_eq!(a.staging_dir, Some(PathBuf::from("/state/ahp-staging")));
         let a = parse(args(&["--stdio", "--token-file", "t"])).unwrap();
         assert!(a.state_file.is_none(), "without the flag nothing is saved");
+        assert!(a.staging_dir.is_none());
     }
 
     #[test]
@@ -168,6 +179,7 @@ mod tests {
             &["--stdio", "--token-file"],
             &["--stdio", "--token-file", "t", "--listen", "nope"],
             &["--stdio", "--token-file", "t", "--state-file"],
+            &["--stdio", "--token-file", "t", "--staging-dir"],
         ] {
             assert!(parse(args(bad)).is_err(), "{bad:?}");
         }
