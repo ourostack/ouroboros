@@ -33,6 +33,12 @@ const REMOVED: &str = "removed";
 const NOT_REPEATABLE: &str = "not_repeatable";
 /// Version 2's `read_item` also requires an integer `version`.
 const NEW_REQUIRED: &str = "new_required";
+/// Version 2 narrows `read_item`'s top-level `mode` and nested `filter.mode` enums.
+const NARROWED_ENUM: &str = "narrowed_enum";
+/// Version 2 adds a nested required `options.timeout` integer field on `read_item`.
+const NESTED_REQUIRED: &str = "nested_required";
+/// Version 2 changes `read_item`'s `tags` items to integers and forbids extra keys on `filter`.
+const STRICT_ITEMS_AND_ADDITIONAL: &str = "strict_items_and_additional";
 /// Version 2 marks `do_thing` destructive, still idempotent.
 const DESTRUCTIVE: &str = "destructive";
 
@@ -42,6 +48,30 @@ fn v1_tools() -> Vec<Value> {
     let by_id = json!({
         "type": "object",
         "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+    });
+    let read_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "mode": {"type": "string", "enum": ["fast", "strict", "turbo"]},
+            "filter": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["fast", "strict", "turbo"]},
+                },
+            },
+            "options": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {"type": "boolean"},
+                },
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+        },
         "required": ["id"],
     });
     vec![
@@ -54,7 +84,7 @@ fn v1_tools() -> Vec<Value> {
         json!({
             "name": "read_item",
             "description": "Read an item",
-            "inputSchema": by_id,
+            "inputSchema": read_item_schema,
             "annotations": {"readOnlyHint": true},
         }),
         json!({
@@ -79,6 +109,30 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "version": {"type": "integer"}},
                 "required": ["id", "version"],
+            });
+        }
+        NARROWED_ENUM => {
+            tools[1]["inputSchema"]["properties"]["mode"] =
+                json!({"type": "string", "enum": ["fast", "strict"]});
+            tools[1]["inputSchema"]["properties"]["filter"]["properties"]["mode"] =
+                json!({"type": "string", "enum": ["fast", "strict"]});
+        }
+        NESTED_REQUIRED => {
+            tools[1]["inputSchema"]["properties"]["options"] = json!({
+                "type": "object",
+                "properties": {
+                    "dry_run": {"type": "boolean"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["timeout"],
+            });
+        }
+        STRICT_ITEMS_AND_ADDITIONAL => {
+            tools[1]["inputSchema"]["properties"]["filter"]["additionalProperties"] = json!(false);
+            tools[1]["inputSchema"]["properties"]["tags"] = json!({
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 1,
             });
         }
         DESTRUCTIVE => {
@@ -462,7 +516,7 @@ fn a_stale_call_that_misses_a_newly_required_argument_is_refused_before_it_is_se
     assert!(out.is_error, "{}", out.content);
     assert_starts_and_ends(
         &out.content,
-        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: missing required argument `version`. Ouro restarted the server for this call because it was down: the server process exited (",
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.version: missing required field. Ouro restarted the server for this call because it was down: the server process exited (",
         "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
     );
     assert_eq!(starts(idle.path()), 2);
@@ -481,7 +535,7 @@ fn a_stale_call_that_misses_a_newly_required_argument_is_refused_before_it_is_se
     assert!(wrong.is_error, "{}", wrong.content);
     assert_eq!(
         wrong.content,
-        "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: `version` must be an integer, not a string."
+        "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.version: expected an integer, got a string."
     );
     let fits = call(
         &mcp,
@@ -503,10 +557,288 @@ fn a_stale_call_that_misses_a_newly_required_argument_is_refused_before_it_is_se
     assert_starts_and_ends(
         &out.content,
         "`mcp__busy__read_item` may not have finished, because the `busy` MCP server stopped during the call: the server process exited (",
-        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: missing required argument `version`. Check whether it took effect before you call it again with arguments that fit its new input schema.",
+        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: $.version: missing required field. Check whether it took effect before you call it again with arguments that fit its new input schema.",
     );
     assert_eq!(starts(busy.path()), 2);
     assert_eq!(calls(busy.path()), [r#"1 read_item {"id":"a"}"#]);
+}
+
+#[test]
+fn narrowed_top_level_and_nested_enum_rejects_stale_calls_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let busy = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry("idle", idle.path(), EXIT_AFTER_CALL, NARROWED_ENUM, false),
+            mock_entry("busy", busy.path(), DIE_MID_CALL, NARROWED_ENUM, false),
+        ],
+    );
+
+    // `idle` exits after ping; restarting into v2 narrows both `mode` and `filter.mode` from
+    // `["fast", "strict", "turbo"]` to `["fast", "strict"]`.
+    assert_eq!(
+        call(&mcp, "mcp__idle__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "idle");
+
+    let nested_stale = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "filter": {"mode": "turbo"}}),
+        false,
+    );
+    assert!(nested_stale.is_error, "{}", nested_stale.content);
+    assert_starts_and_ends(
+        &nested_stale.content,
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.filter.mode: expected one of [\"fast\", \"strict\"], got \"turbo\". Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(idle.path()), 2);
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // Top-level narrowed enum is also rejected against the refreshed v2 schema with 0 calls sent.
+    let top_stale = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "mode": "turbo"}),
+        false,
+    );
+    assert!(top_stale.is_error, "{}", top_stale.content);
+    assert_eq!(
+        top_stale.content,
+        "`mcp__idle__read_item` did not run, because its arguments don't fit its input schema: $.mode: expected one of [\"fast\", \"strict\"], got \"turbo\"."
+    );
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    // Valid nested arguments matching v2's narrowed enum dispatch and succeed cleanly.
+    let valid = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "mode": "strict", "filter": {"mode": "fast"}}),
+        false,
+    );
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(
+        valid.content,
+        r#"read_item v2 #2: {"filter":{"mode":"fast"},"id":"a","mode":"strict"}"#
+    );
+    assert_eq!(
+        calls(idle.path()),
+        [
+            "1 ping {}",
+            r#"2 read_item {"filter":{"mode":"fast"},"id":"a","mode":"strict"}"#
+        ]
+    );
+
+    // `busy` dies mid-call on v1; repeatable `read_item` is NOT re-run on v2 when stale nested
+    // enum fails v2's schema.
+    let retry_blocked = call(
+        &mcp,
+        "mcp__busy__read_item",
+        json!({"id": "a", "filter": {"mode": "turbo"}}),
+        false,
+    );
+    assert!(retry_blocked.is_error, "{}", retry_blocked.content);
+    assert_starts_and_ends(
+        &retry_blocked.content,
+        "`mcp__busy__read_item` may not have finished, because the `busy` MCP server stopped during the call: the server process exited (",
+        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: $.filter.mode: expected one of [\"fast\", \"strict\"], got \"turbo\". Check whether it took effect before you call it again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(busy.path()), 2);
+    assert_eq!(
+        calls(busy.path()),
+        [r#"1 read_item {"filter":{"mode":"turbo"},"id":"a"}"#]
+    );
+}
+
+#[test]
+fn newly_required_nested_field_rejects_stale_calls_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let idle = tempfile::tempdir().unwrap();
+    let busy = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry("idle", idle.path(), EXIT_AFTER_CALL, NESTED_REQUIRED, false),
+            mock_entry("busy", busy.path(), DIE_MID_CALL, NESTED_REQUIRED, false),
+        ],
+    );
+
+    assert_eq!(
+        call(&mcp, "mcp__idle__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "idle");
+
+    let stale = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "options": {"dry_run": true}}),
+        false,
+    );
+    assert!(stale.is_error, "{}", stale.content);
+    assert_starts_and_ends(
+        &stale.content,
+        "`mcp__idle__read_item` did not run, because the `idle` MCP server changed what it takes: $.options.timeout: missing required field. Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__idle__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(idle.path()), 2);
+    assert_eq!(calls(idle.path()), ["1 ping {}"]);
+
+    let valid = call(
+        &mcp,
+        "mcp__idle__read_item",
+        json!({"id": "a", "options": {"dry_run": true, "timeout": 30}}),
+        false,
+    );
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(
+        valid.content,
+        r#"read_item v2 #2: {"id":"a","options":{"dry_run":true,"timeout":30}}"#
+    );
+    assert_eq!(
+        calls(idle.path()),
+        [
+            "1 ping {}",
+            r#"2 read_item {"id":"a","options":{"dry_run":true,"timeout":30}}"#
+        ]
+    );
+
+    let retry_blocked = call(
+        &mcp,
+        "mcp__busy__read_item",
+        json!({"id": "a", "options": {"dry_run": true}}),
+        false,
+    );
+    assert!(retry_blocked.is_error, "{}", retry_blocked.content);
+    assert_starts_and_ends(
+        &retry_blocked.content,
+        "`mcp__busy__read_item` may not have finished, because the `busy` MCP server stopped during the call: the server process exited (",
+        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: $.options.timeout: missing required field. Check whether it took effect before you call it again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(busy.path()), 2);
+    assert_eq!(
+        calls(busy.path()),
+        [r#"1 read_item {"id":"a","options":{"dry_run":true}}"#]
+    );
+}
+
+#[test]
+fn changed_array_items_and_additional_properties_false_reject_stale_calls_before_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let items_idle = tempfile::tempdir().unwrap();
+    let extra_idle = tempfile::tempdir().unwrap();
+    let busy = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry(
+                "items",
+                items_idle.path(),
+                EXIT_AFTER_CALL,
+                STRICT_ITEMS_AND_ADDITIONAL,
+                false,
+            ),
+            mock_entry(
+                "extra",
+                extra_idle.path(),
+                EXIT_AFTER_CALL,
+                STRICT_ITEMS_AND_ADDITIONAL,
+                false,
+            ),
+            mock_entry(
+                "busy",
+                busy.path(),
+                DIE_MID_CALL,
+                STRICT_ITEMS_AND_ADDITIONAL,
+                false,
+            ),
+        ],
+    );
+
+    // 1. Array `items` changed from string to integer across idle restart: 0 calls reach v2.
+    assert_eq!(
+        call(&mcp, "mcp__items__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "items");
+    let stale_items = call(
+        &mcp,
+        "mcp__items__read_item",
+        json!({"id": "a", "tags": ["alpha"]}),
+        false,
+    );
+    assert!(stale_items.is_error, "{}", stale_items.content);
+    assert_starts_and_ends(
+        &stale_items.content,
+        "`mcp__items__read_item` did not run, because the `items` MCP server changed what it takes: $.tags[0]: expected an integer, got a string. Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__items__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(items_idle.path()), 2);
+    assert_eq!(calls(items_idle.path()), ["1 ping {}"]);
+
+    // 2. Nested `additionalProperties: false` across idle restart: 0 calls reach v2.
+    assert_eq!(
+        call(&mcp, "mcp__extra__ping", json!({}), false).content,
+        "ping v1 #1: {}"
+    );
+    wait_until_exited(&mcp, "extra");
+    let stale_extra = call(
+        &mcp,
+        "mcp__extra__read_item",
+        json!({"id": "a", "filter": {"mode": "fast", "legacy": true}}),
+        false,
+    );
+    assert!(stale_extra.is_error, "{}", stale_extra.content);
+    assert_starts_and_ends(
+        &stale_extra.content,
+        "`mcp__extra__read_item` did not run, because the `extra` MCP server changed what it takes: $.filter.legacy: unexpected additional property. Ouro restarted the server for this call because it was down: the server process exited (",
+        "). Call `mcp__extra__read_item` again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(extra_idle.path()), 2);
+    assert_eq!(calls(extra_idle.path()), ["1 ping {}"]);
+
+    // Valid nested arguments satisfying both v2 constraints dispatch and succeed cleanly.
+    let valid = call(
+        &mcp,
+        "mcp__extra__read_item",
+        json!({"id": "a", "filter": {"mode": "fast"}, "tags": [1, 2]}),
+        false,
+    );
+    assert!(!valid.is_error, "{}", valid.content);
+    assert_eq!(
+        valid.content,
+        r#"read_item v2 #2: {"filter":{"mode":"fast"},"id":"a","tags":[1,2]}"#
+    );
+    assert_eq!(
+        calls(extra_idle.path()),
+        [
+            "1 ping {}",
+            r#"2 read_item {"filter":{"mode":"fast"},"id":"a","tags":[1,2]}"#
+        ]
+    );
+
+    // 3. Mid-call crash retry also rejects stale nested array + additionalProperties before v2.
+    let retry_blocked = call(
+        &mcp,
+        "mcp__busy__read_item",
+        json!({"id": "a", "filter": {"mode": "fast", "legacy": true}, "tags": ["alpha"]}),
+        false,
+    );
+    assert!(retry_blocked.is_error, "{}", retry_blocked.content);
+    assert_starts_and_ends(
+        &retry_blocked.content,
+        "`mcp__busy__read_item` may not have finished, because the `busy` MCP server stopped during the call: the server process exited (",
+        ". Ouro restarted it and it is running again, but did not run the call again, because it changed what `mcp__busy__read_item` takes: $.filter.legacy: unexpected additional property; $.tags[0]: expected an integer, got a string. Check whether it took effect before you call it again with arguments that fit its new input schema.",
+    );
+    assert_eq!(starts(busy.path()), 2);
+    assert_eq!(
+        calls(busy.path()),
+        [r#"1 read_item {"filter":{"legacy":true,"mode":"fast"},"id":"a","tags":["alpha"]}"#]
+    );
 }
 
 #[test]
