@@ -16,7 +16,7 @@ use ouro_core::exec::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{ContentBlock as Block, Effect, Message, ToolDescriptor};
-use ouro_core::policy::{ApprovalAnswer, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalStage, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{MemorySink, NullSink, TelemetryEvent};
 use ouro_core::turn::{
@@ -32,7 +32,7 @@ use ouro_sense_host::runner::{
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -886,4 +886,500 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
     assert_eq!(rec.texts()[1], "approved=true");
     assert_eq!(reason(4), Some(json!("answered")));
     stop(rig, client);
+}
+
+// ---- real checkpoint-consuming crash-window regressions ------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeCrash {
+    None,
+    /// Crash on entry to `runner.resume`, before `ouro_core` touches the checkpoint or runs the tool.
+    BeforeTool,
+    /// Crash inside `model.complete` during the post-tool `drive(...)`, after the tool ran,
+    /// `ApprovalStage::Executed` was persisted in SQLite, and `on_step_complete` saved history.
+    DuringPostToolModel,
+    /// Crash inside `runner.resume` right after `resume_turn_observed` executed the tool, saved
+    /// history, and deleted the SQLite checkpoint — before `host.rs` records `decisions:resumed`.
+    AfterCheckpointConsumed,
+}
+
+struct CrashableShipModel {
+    inner: ShipModel,
+    crash_on_post_tool: AtomicBool,
+}
+
+impl CrashableShipModel {
+    fn new(crash_on_post_tool: bool) -> Self {
+        Self {
+            inner: ShipModel::default(),
+            crash_on_post_tool: AtomicBool::new(crash_on_post_tool),
+        }
+    }
+}
+
+impl ModelExecutor for CrashableShipModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let has_tool_result = request.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { .. }))
+        });
+        if has_tool_result && self.crash_on_post_tool.swap(false, Ordering::SeqCst) {
+            panic!("simulated daemon crash during post-tool model step");
+        }
+        self.inner.complete(request, cancel)
+    }
+}
+
+/// Real `ouro_core` runner backed by SQLite `ArcStore` approvals and on-disk session history,
+/// mirroring `ouro-daemon`'s crash-restart boundary across full `Host` restarts.
+struct DiskCoreRunner {
+    store: ArcStore,
+    sessions_dir: PathBuf,
+    model: CrashableShipModel,
+    tool: Arc<DeployTool>,
+    clock: Arc<ManualClock>,
+    rng: SeqRng,
+    resumes: AtomicUsize,
+    crash: ResumeCrash,
+    crashed: AtomicBool,
+}
+
+impl DiskCoreRunner {
+    fn new(
+        store: ArcStore,
+        sessions_dir: PathBuf,
+        tool: Arc<DeployTool>,
+        clock: Arc<ManualClock>,
+        crash: ResumeCrash,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            sessions_dir,
+            model: CrashableShipModel::new(crash == ResumeCrash::DuringPostToolModel),
+            tool,
+            clock,
+            rng: SeqRng::default(),
+            resumes: AtomicUsize::new(0),
+            crash,
+            crashed: AtomicBool::new(false),
+        })
+    }
+
+    fn resumes(&self) -> usize {
+        self.resumes.load(Ordering::SeqCst)
+    }
+
+    fn history_path(&self, session: &str) -> PathBuf {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.sessions_dir.join(format!("{safe}.json"))
+    }
+
+    fn load(&self, session: &str) -> Vec<Message> {
+        std::fs::read_to_string(self.history_path(session))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, session: &str, history: &[Message]) {
+        std::fs::create_dir_all(&self.sessions_dir).unwrap();
+        let body = serde_json::to_string(history).unwrap();
+        std::fs::write(self.history_path(session), body).unwrap();
+    }
+
+    fn drive(
+        &self,
+        session: &str,
+        trust: Trust,
+        cancel: &CancelToken,
+        step: impl FnOnce(
+            &TurnDeps,
+            &TurnConfig,
+            &mut Vec<Message>,
+            TurnObserver<'_>,
+        ) -> Result<TurnOutcome, TurnError>,
+    ) -> TurnReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: &self.model,
+            tools: self.tool.as_ref(),
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", session, "outward", "test-model");
+        cfg.trust = trust;
+        let mut history = self.load(session);
+        let mut checkpoint = |h: &[Message]| self.save(session, h);
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut checkpoint),
+        };
+        match step(&deps, &cfg, &mut history, observer) {
+            Ok(outcome) => {
+                self.save(session, &history);
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        }
+    }
+}
+
+impl TurnRunner for DiskCoreRunner {
+    fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        let user = Message::user_text(req.text.clone());
+        self.drive(
+            &req.session_id,
+            req.sender.effective,
+            &req.cancel,
+            |d, c, h, o| run_turn_observed(d, c, h, user, o),
+        )
+    }
+
+    fn resume(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> TurnReply {
+        self.resumes.fetch_add(1, Ordering::SeqCst);
+        if self.crash == ResumeCrash::BeforeTool && !self.crashed.swap(true, Ordering::SeqCst) {
+            panic!("simulated daemon crash before tool execution");
+        }
+        let answer = ApprovalAnswer {
+            checkpoint_id: decision.checkpoint_id.clone(),
+            digest: decision.digest.clone(),
+            approved: decision.approved,
+            actor_trust: decision.actor_trust,
+        };
+        let reply = self.drive(session_id, decision.actor_trust, cancel, |d, c, h, o| {
+            resume_turn_observed(d, c, h, &answer, o)
+        });
+        if self.crash == ResumeCrash::AfterCheckpointConsumed
+            && !self.crashed.swap(true, Ordering::SeqCst)
+        {
+            panic!("simulated daemon crash after checkpoint consumption and before host resumed");
+        }
+        reply
+    }
+}
+
+fn crash_after_checkpoint_consumed(how: Approve) {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let caps = Capabilities {
+        composed_ui: true,
+        ..Capabilities::default()
+    };
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = DiskCoreRunner::new(
+        store1,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::AfterCheckpointConsumed,
+    );
+    let first = host_on(dir.path(), &clock, runner1.clone());
+    let (client, rec) = connected_with(&first, caps.clone());
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
+    let pending = first.store.list_approvals(None).unwrap();
+    assert_eq!(pending.len(), 1);
+    let cp_id = pending[0].id.clone();
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+
+    let answer = match how {
+        Approve::Button => {
+            let mut press = dm("m2", "");
+            press.content_blocks = vec![ContentBlock::ApprovalAnswer {
+                request_id: card.actions[0].id.clone(),
+                digest: card.actions[0].approval_digest.clone().unwrap(),
+                decision: Decision::Granted,
+            }];
+            press
+        }
+        Approve::Typed => dm("m2", "1"),
+    };
+    client.send_inbound(&answer).unwrap();
+    assert!(first.host.wait_idle(T));
+
+    // Prove the crash landed in the exact spent-checkpoint window: tool executed once,
+    // SQLite checkpoint is genuinely gone, and `host.rs` never persisted `decisions:resumed`.
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(runner1.resumes(), 1);
+    assert!(
+        ApprovalStore::get(&first.store, &cp_id).unwrap().is_none(),
+        "checkpoint was consumed in SQLite before the crash"
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none(),
+        "host did not persist decisions:resumed before the crash"
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resuming:{}", turn_key("m2")))
+            .unwrap()
+            .is_some(),
+        "host persisted in-flight resuming marker before calling runner.resume"
+    );
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+
+    // Full host + store restart on the same SQLite database and session history.
+    stop(first, client);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = DiskCoreRunner::new(
+        store2,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let second = host_on(dir.path(), &clock, runner2.clone());
+    let (client, rec) = connected_with(&second, caps);
+    wait_for("recovered approval turn", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        1,
+        "approved tool executed strictly once across restart"
+    );
+    assert_eq!(
+        runner2.resumes(),
+        0,
+        "recovery must never call runner.resume against a spent checkpoint"
+    );
+    assert_eq!(rec.texts(), vec!["Shipped: deployed v7, run 1"]);
+    assert_nothing_dropped(&rec);
+    assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
+    assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
+    let replayed = host_events(&second, "decision_replayed");
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(attr(&replayed[0], "kind"), "approval");
+    assert_eq!(attr(&replayed[0], "how"), "carry_on");
+    stop(second, client);
+}
+
+#[test]
+fn a_crash_after_checkpoint_consumption_before_host_records_resumed_carries_on_once() {
+    crash_after_checkpoint_consumed(Approve::Button);
+}
+
+#[test]
+fn a_typed_approval_crash_after_checkpoint_consumption_carries_on_once() {
+    crash_after_checkpoint_consumed(Approve::Typed);
+}
+
+#[test]
+fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without_rerunning_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = DiskCoreRunner::new(
+        store1,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::DuringPostToolModel,
+    );
+    let first = host_on(dir.path(), &clock, runner1.clone());
+    let (client, rec) = connected(&first);
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+
+    // Tool ran once, checkpoint transitioned to Executed in SQLite, and host never reached resumed.
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let cp = ApprovalStore::get(&first.store, &cp_id)
+        .unwrap()
+        .expect("checkpoint remains persisted in SQLite while drive is in flight");
+    assert!(
+        matches!(cp.stage, ApprovalStage::Executed { approved: true, .. }),
+        "expected Executed stage, got {:?}",
+        cp.stage
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+
+    // Full host + store restart; recovery resumes from the Executed checkpoint without rerunning.
+    stop(first, client);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = DiskCoreRunner::new(
+        store2,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let second = host_on(dir.path(), &clock, runner2.clone());
+    let (client, rec) = connected(&second);
+    wait_for("recovered executed checkpoint turn", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        1,
+        "executed tool must not run a second time on recovery"
+    );
+    assert_eq!(runner2.resumes(), 1);
+    assert!(
+        ApprovalStore::get(&second.store, &cp_id).unwrap().is_none(),
+        "checkpoint is removed once recovery completes"
+    );
+    assert_eq!(rec.texts(), vec!["Shipped: deployed v7, run 1"]);
+    assert_nothing_dropped(&rec);
+    assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
+    assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
+    stop(second, client);
+}
+
+#[test]
+fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = DiskCoreRunner::new(
+        store1,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::BeforeTool,
+    );
+    let first = host_on(dir.path(), &clock, runner1.clone());
+    let (client, rec) = connected(&first);
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    let cp = ApprovalStore::get(&first.store, &cp_id)
+        .unwrap()
+        .expect("checkpoint stays Pending when crash happens before tool execution");
+    assert!(cp.stage.is_pending());
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resuming:{}", turn_key("m2")))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+
+    // Full restart: checkpoint is still Pending, so recovery runs the approved tool once.
+    stop(first, client);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = DiskCoreRunner::new(
+        store2,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let second = host_on(dir.path(), &clock, runner2.clone());
+    let (client, rec) = connected(&second);
+    wait_for("recovered pre-tool turn", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        1,
+        "approved tool executes exactly once after pre-tool crash"
+    );
+    assert_eq!(runner2.resumes(), 1);
+    assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
+    assert_eq!(rec.texts(), vec!["Shipped: deployed v7, run 1"]);
+    assert_nothing_dropped(&rec);
+    assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
+    assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
+    stop(second, client);
 }

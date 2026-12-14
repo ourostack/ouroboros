@@ -18,8 +18,8 @@ use crate::message::{
     sort_tool_descriptors,
 };
 use crate::policy::{
-    ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, PolicyDecision, PolicyEngine,
-    peek_answer,
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStage, ApprovalStore,
+    PolicyDecision, PolicyEngine, peek_answer,
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -363,6 +363,11 @@ pub fn resume_turn_streaming(
 
 /// Resumes a suspended turn like [`resume_turn`], streaming text and reporting each completed
 /// step to `observer`.
+///
+/// The checkpoint is never deleted before the approved step executes and its outcome is
+/// durably committed: it transitions `Pending -> Executing -> Executed` before removal so a
+/// crash mid-resume recovers from the persisted step result without re-running a consequential
+/// tool or losing a pending approval.
 pub fn resume_turn_observed(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -370,55 +375,256 @@ pub fn resume_turn_observed(
     answer: &ApprovalAnswer,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    let checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
+    let mut checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
     if checkpoint.session_id != cfg.session_id {
         return Err(TurnError::NotResumable(format!(
             "approval belongs to session `{}`, not `{}`",
             checkpoint.session_id, cfg.session_id
         )));
     }
-    let calls = pending_calls(history)?;
-    if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id) {
-        return Err(TurnError::NotResumable(
-            "pending call no longer matches history".into(),
-        ));
-    }
-    deps.approvals.remove(&checkpoint.id)?;
-    deps.telemetry.emit(
-        event(deps, cfg, "approval_resolved", Level::Info)
-            .attr("approved", answer.approved)
-            .attr("tool", checkpoint.tool_call.name.as_str()),
-    );
     let mut usage = Usage::default();
-    let mut breaker = LoopBreaker::new(cfg.breaker.clone());
-    let forced = Some((checkpoint.tool_call.clone(), answer.approved));
-    let step = process_calls(
-        deps,
-        cfg,
-        &calls,
-        checkpoint.call_index,
-        checkpoint.completed.clone(),
-        forced,
-        &mut breaker,
-    );
-    match step {
-        Step::Done(results) | Step::Steered(results) => {
-            history.push(Message::user(results));
-            observer.step_complete(history);
+    match std::mem::take(&mut checkpoint.stage) {
+        ApprovalStage::Pending => {
+            let calls = pending_calls(history)?;
+            if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id) {
+                return Err(TurnError::NotResumable(
+                    "pending call no longer matches history".into(),
+                ));
+            }
+            persist_checkpoint_stage(
+                deps,
+                &checkpoint,
+                ApprovalStage::Executing {
+                    approved: answer.approved,
+                },
+            )?;
+            deps.telemetry.emit(
+                event(deps, cfg, "approval_resolved", Level::Info)
+                    .attr("approved", answer.approved)
+                    .attr("tool", checkpoint.tool_call.name.as_str()),
+            );
+            let mut breaker = LoopBreaker::new(cfg.breaker.clone());
+            let forced = Some((checkpoint.tool_call.clone(), answer.approved));
+            let step = process_calls(
+                deps,
+                cfg,
+                &calls,
+                checkpoint.call_index,
+                checkpoint.completed.clone(),
+                forced,
+                &mut breaker,
+            );
+            match step {
+                Step::Done(results) | Step::Steered(results) => {
+                    persist_checkpoint_stage(
+                        deps,
+                        &checkpoint,
+                        ApprovalStage::Executed {
+                            approved: answer.approved,
+                            results: results.clone(),
+                        },
+                    )?;
+                    history.push(Message::user(results));
+                    observer.step_complete(history);
+                }
+                Step::Suspended(cp) => {
+                    // The successor checkpoint is already persisted by `process_calls`.
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(TurnOutcome::AwaitingApproval(cp));
+                }
+                Step::Broken(reason, results) => {
+                    persist_checkpoint_stage(
+                        deps,
+                        &checkpoint,
+                        ApprovalStage::Executed {
+                            approved: answer.approved,
+                            results: results.clone(),
+                        },
+                    )?;
+                    history.push(Message::user(results));
+                    observer.step_complete(history);
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(TurnOutcome::LoopBroken { reason, usage });
+                }
+                Step::Cancelled(results) => {
+                    persist_checkpoint_stage(
+                        deps,
+                        &checkpoint,
+                        ApprovalStage::Executed {
+                            approved: answer.approved,
+                            results: results.clone(),
+                        },
+                    )?;
+                    history.push(Message::user(results));
+                    observer.step_complete(history);
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(TurnOutcome::Cancelled);
+                }
+            }
         }
-        Step::Suspended(cp) => return Ok(TurnOutcome::AwaitingApproval(cp)),
-        Step::Broken(reason, results) => {
-            history.push(Message::user(results));
-            observer.step_complete(history);
-            return Ok(TurnOutcome::LoopBroken { reason, usage });
+        ApprovalStage::Executing { approved } => {
+            if answer.approved != approved {
+                return Err(TurnError::NotResumable(
+                    "approval was already resolved with a different decision".into(),
+                ));
+            }
+            if has_tool_result(history, &checkpoint.tool_call.id) {
+                if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(outcome);
+                }
+                if history
+                    .last()
+                    .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
+                {
+                    return Err(TurnError::NotResumable(
+                        "history ends in unanswered tool calls after executing approval".into(),
+                    ));
+                }
+            } else {
+                let calls = pending_calls(history)?;
+                if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id)
+                {
+                    return Err(TurnError::NotResumable(
+                        "pending call no longer matches history".into(),
+                    ));
+                }
+                let mut results = checkpoint.completed.clone();
+                let note = if approved {
+                    "interrupted: the process crashed while this approved tool call was \
+                     executing; its outcome is unknown — verify state before retrying"
+                } else {
+                    "denied by the approver"
+                };
+                results.push(ContentBlock::tool_result(
+                    &checkpoint.tool_call.id,
+                    note,
+                    true,
+                ));
+                skipped(
+                    &calls,
+                    checkpoint.call_index + 1,
+                    &mut results,
+                    "interrupted by a crash during the previous call",
+                );
+                persist_checkpoint_stage(
+                    deps,
+                    &checkpoint,
+                    ApprovalStage::Executed {
+                        approved,
+                        results: results.clone(),
+                    },
+                )?;
+                history.push(Message::user(results));
+                observer.step_complete(history);
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_interrupted_recovered", Level::Warn)
+                        .attr("approved", approved)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+            }
         }
-        Step::Cancelled(results) => {
-            history.push(Message::user(results));
-            observer.step_complete(history);
-            return Ok(TurnOutcome::Cancelled);
+        ApprovalStage::Executed { approved, results } => {
+            if answer.approved != approved {
+                return Err(TurnError::NotResumable(
+                    "approval was already resolved with a different decision".into(),
+                ));
+            }
+            deps.telemetry.emit(
+                event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                    .attr("approved", approved)
+                    .attr("tool", checkpoint.tool_call.name.as_str()),
+            );
+            if has_tool_result(history, &checkpoint.tool_call.id) {
+                if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(outcome);
+                }
+                if history
+                    .last()
+                    .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
+                {
+                    return Err(TurnError::NotResumable(
+                        "history ends in unanswered tool calls after executed approval".into(),
+                    ));
+                }
+            } else {
+                let matches_pending = pending_calls(history).ok().is_some_and(|calls| {
+                    calls.get(checkpoint.call_index).map(|c| &c.id)
+                        == Some(&checkpoint.tool_call.id)
+                });
+                if matches_pending {
+                    history.push(Message::user(results));
+                    observer.step_complete(history);
+                } else if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                    deps.approvals.remove(&checkpoint.id)?;
+                    return Ok(outcome);
+                } else if !history.last().is_some_and(|m| m.role == Role::User) {
+                    return Err(TurnError::NotResumable(
+                        "pending call no longer matches history".into(),
+                    ));
+                }
+            }
         }
     }
-    drive(deps, cfg, history, &mut usage, true, &mut observer)
+    match drive(deps, cfg, history, &mut usage, true, &mut observer) {
+        Ok(outcome) => {
+            deps.approvals.remove(&checkpoint.id)?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            // The tool result is already committed in `history`; clear the spent checkpoint while
+            // preserving the original model error for outage retry handling.
+            let _ = deps.approvals.remove(&checkpoint.id);
+            Err(err)
+        }
+    }
+}
+
+fn persist_checkpoint_stage(
+    deps: &TurnDeps,
+    checkpoint: &ApprovalCheckpoint,
+    stage: ApprovalStage,
+) -> Result<(), TurnError> {
+    let mut updated = checkpoint.clone();
+    updated.stage = stage;
+    deps.approvals.put(&updated)?;
+    Ok(())
+}
+
+fn has_tool_result(history: &[Message], call_id: &str) -> bool {
+    history.iter().rev().any(|msg| {
+        msg.role == Role::User
+            && msg.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call_id
+                )
+            })
+    })
+}
+
+fn completed_assistant_reply(
+    history: &[Message],
+    observer: &mut TurnObserver<'_>,
+) -> Option<TurnOutcome> {
+    let last = history.last()?;
+    if last.role != Role::Assistant || last.has_tool_use() {
+        return None;
+    }
+    let text = last.text();
+    if !text.is_empty()
+        && let Some(cb) = observer.on_delta.as_deref_mut()
+    {
+        cb(&text);
+    }
+    let truncated = text.ends_with(TRUNCATION_MARKER);
+    Some(TurnOutcome::Completed {
+        text,
+        steps: 0,
+        usage: Usage::default(),
+        truncated,
+    })
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {

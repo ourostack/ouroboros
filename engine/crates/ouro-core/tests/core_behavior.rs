@@ -1511,3 +1511,170 @@ fn estimate_tokens_bounds_inline_base64_media_and_counts_tool_result_media() {
         "tool result image should estimate ~1,600 tokens, got {tool_tokens}"
     );
 }
+
+#[test]
+fn resume_turn_recovers_executed_checkpoint_without_rerunning_tool() {
+    struct PanicOnceModel {
+        panicked: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ModelExecutor for PanicOnceModel {
+        fn complete(
+            &self,
+            _req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self
+                .panicked
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("simulated crash during post-tool drive");
+            }
+            Ok(Box::new(say("paid").into_iter().map(Ok)))
+        }
+    }
+
+    // Suspend on send_money.
+    let setup = Rig::new(vec![call("t1", "send_money", json!({"amount": 10}))]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &setup.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("pay"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    let pre_tool_history = history.clone();
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    // Attempt 1: tool runs once, on_step_complete commits history, model panics in drive().
+    let model = PanicOnceModel {
+        panicked: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let persisted = Mutex::new(pre_tool_history.clone());
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut h = pre_tool_history.clone();
+        let deps = TurnDeps {
+            model: &model,
+            ..setup.deps()
+        };
+        let mut save = |msgs: &[Message]| *persisted.lock().unwrap() = msgs.to_vec();
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut save),
+        };
+        let _ = resume_turn_observed(&deps, &cfg(), &mut h, &answer, observer);
+    }));
+    assert!(crashed.is_err());
+    assert_eq!(setup.tools.log.lock().unwrap().len(), 1);
+    let stored = setup
+        .approvals
+        .get(&cp.id)
+        .unwrap()
+        .expect("checkpoint survives crash during drive");
+    assert!(matches!(
+        stored.stage,
+        ApprovalStage::Executed { approved: true, .. }
+    ));
+
+    // Even after the original approval TTL elapses, recovery of an Executed checkpoint succeeds
+    // without re-running the tool and removes the checkpoint once finished.
+    setup.clock.advance(cfg().approval_ttl_ms + 1);
+    let mut recovered_history = persisted.lock().unwrap().clone();
+    let deps = TurnDeps {
+        model: &model,
+        ..setup.deps()
+    };
+    let out = resume_turn(&deps, &cfg(), &mut recovered_history, &answer).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "paid"));
+    assert_eq!(setup.tools.log.lock().unwrap().len(), 1);
+    assert!(setup.approvals.get(&cp.id).unwrap().is_none());
+    assert!(matches!(
+        resume_turn(&deps, &cfg(), &mut recovered_history, &answer),
+        Err(TurnError::Approval(ApprovalError::Unknown(_)))
+    ));
+
+    // Crash after Executed persisted and BEFORE on_step_complete saved ToolResult:
+    // recovery appends the persisted tool result and finishes without re-running the tool.
+    setup.approvals.put(&stored).unwrap();
+    let mut pre_save_history = pre_tool_history;
+    let out = resume_turn(&deps, &cfg(), &mut pre_save_history, &answer).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "paid"));
+    assert_eq!(setup.tools.log.lock().unwrap().len(), 1);
+    assert!(setup.approvals.get(&cp.id).unwrap().is_none());
+
+    // Crash after final Assistant reply was persisted and BEFORE remove:
+    // recovery returns the persisted reply directly without calling the tool or model again.
+    setup.approvals.put(&stored).unwrap();
+    let model_calls_before = model.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let mut streamed = String::new();
+    let out = resume_turn_streaming(&deps, &cfg(), &mut recovered_history, &answer, &mut |d| {
+        streamed.push_str(d);
+    })
+    .unwrap();
+    assert!(matches!(
+        out,
+        TurnOutcome::Completed {
+            ref text,
+            steps: 0,
+            ..
+        } if text == "paid"
+    ));
+    assert_eq!(streamed, "paid");
+    assert_eq!(
+        model.calls.load(std::sync::atomic::Ordering::SeqCst),
+        model_calls_before
+    );
+    assert_eq!(setup.tools.log.lock().unwrap().len(), 1);
+    assert!(setup.approvals.get(&cp.id).unwrap().is_none());
+}
+
+#[test]
+fn resume_turn_does_not_rerun_tool_after_crash_during_executing_stage() {
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 25})),
+        say("checking payment status before retrying"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(mut cp) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    cp.stage = ApprovalStage::Executing { approved: true };
+    rig.approvals.put(&cp).unwrap();
+
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let out = resume_turn(&rig.deps(), &cfg(), &mut history, &answer).unwrap();
+    assert!(
+        matches!(out, TurnOutcome::Completed { ref text, .. } if text == "checking payment status before retrying")
+    );
+    assert!(
+        rig.tools.log.lock().unwrap().is_empty(),
+        "must never re-execute a consequential tool whose prior attempt crashed in flight"
+    );
+    let ContentBlock::ToolResult {
+        content, is_error, ..
+    } = &history[2].content[0]
+    else {
+        panic!("expected interrupted ToolResult in history");
+    };
+    assert!(*is_error);
+    assert!(content.contains("interrupted"), "{content}");
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+}

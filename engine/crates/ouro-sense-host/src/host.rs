@@ -36,6 +36,7 @@ use ouro_arc::{
     RecoveryDecision, ReplayTurn, SideEffectAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
+use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
@@ -56,7 +57,7 @@ use std::time::Duration;
 #[path = "decisions.rs"]
 mod decisions;
 
-use decisions::{Approved, Decided, Decisions};
+use decisions::{Approved, Decided, Decisions, Resuming};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -1520,6 +1521,35 @@ impl Host {
     /// approval spent: a replay of the turn goes on from the session's history instead (see
     /// [`Self::replay_approval`]).
     fn resume_approved(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) -> bool {
+        // Record in-flight resume state BEFORE invoking `runner.resume`, along with whether
+        // the checkpoint lives in our `ArcStore`. If the process crashes after the runner
+        // consumes the checkpoint and before `decisions().resumed()` runs below, recovery
+        // observes the checkpoint is gone and carries on from persisted session history rather
+        // than replaying against a spent checkpoint.
+        let prior_approvals: Vec<String> = match self.inner.store.list_approvals(None) {
+            Ok(all) => all
+                .into_iter()
+                .filter(|cp| cp.session_id == approved.session_id)
+                .map(|cp| cp.id)
+                .collect(),
+            Err(e) => {
+                self.decision_store_failed("resuming_inspect", &e);
+                return false;
+            }
+        };
+        let checkpoint_in_store = prior_approvals
+            .iter()
+            .any(|id| id == &approved.checkpoint_id);
+        if let Err(e) = self.decisions().mark_resuming(
+            &ctx.job.key,
+            &Resuming {
+                checkpoint_in_store,
+                prior_approvals,
+            },
+        ) {
+            self.decision_store_failed("resuming", &e);
+            return false;
+        }
         // A resumed turn runs on like any other, so it can be steered and barged in on too.
         let cancel = CancelToken::new();
         self.open_mailbox(ck, &approved.session_id, &cancel);
@@ -1540,10 +1570,15 @@ impl Host {
         self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), None)
     }
 
-    /// A replay of a turn that answered an approval. If its session never resumed, it resumes
-    /// now with the recorded decision. If it did, the runner has spent the approval and run the
-    /// approved step, so the turn goes on from the session's history, told what was decided.
-    /// Either way the step runs once and the person gets the real answer.
+    /// A replay of a turn that answered an approval. If its session never resumed (or crashed
+    /// while the checkpoint is still in `ArcStore`, whether `Pending` or `Executed`), it
+    /// resumes with the recorded decision and `ouro_core::turn::resume_turn_observed` handles
+    /// the checkpoint idempotently without re-running an executed tool. If the checkpoint was
+    /// already spent (either `decisions:resumed` is recorded, or the checkpoint was tracked in
+    /// `ArcStore` before an in-flight crash and is now gone), the turn carries on from the
+    /// session's persisted history, told what was decided (or delivers any follow-up approval
+    /// checkpoint the resumed step suspended on). Either way the step runs once and the person
+    /// gets the real answer.
     fn replay_approval(&self, ctx: &mut Ctx<'_>, ck: &str, approved: Approved) -> bool {
         // A crash between recording the decision and letting go of the card left the card open.
         let left_open = {
@@ -1563,19 +1598,87 @@ impl Host {
                 return false;
             }
         };
+        let resuming = match self.decisions().resuming(&ctx.job.key) {
+            Ok(resuming) => resuming,
+            Err(e) => {
+                self.decision_store_failed("replay", &e);
+                return false;
+            }
+        };
+        let spent_in_flight = if !resumed
+            && let Some(r) = resuming.as_ref()
+            && r.checkpoint_in_store
+        {
+            match ApprovalStore::get(&self.inner.store, &approved.checkpoint_id) {
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+                Err(e) => {
+                    self.emit(
+                        "decision_store_failed",
+                        Level::Error,
+                        &[
+                            ("step", json!("replay_checkpoint")),
+                            ("error", json!(e.to_string())),
+                        ],
+                    );
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
+        if spent_in_flight && let Err(e) = self.decisions().resumed(&ctx.job.key) {
+            self.decision_store_failed("resumed", &e);
+        }
+        let spent = resumed || spent_in_flight;
+        if spent
+            && let Some(r) = resuming.as_ref()
+            && let Some(prompt) = self.successor_approval_prompt(&approved, &r.prior_approvals)
+        {
+            self.emit(
+                "decision_replayed",
+                Level::Info,
+                &[("kind", json!("approval")), ("how", json!("next_approval"))],
+            );
+            return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+        }
         self.emit(
             "decision_replayed",
             Level::Info,
             &[
                 ("kind", json!("approval")),
-                ("how", json!(if resumed { "carry_on" } else { "resume" })),
+                ("how", json!(if spent { "carry_on" } else { "resume" })),
             ],
         );
-        if !resumed {
+        if !spent {
             return self.resume_approved(ctx, ck, &approved);
         }
         let note = carry_on_note(&approved);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
+    }
+
+    /// If the resumed turn suspended on a new follow-up approval checkpoint before crashing,
+    /// returns the prompt for that pending checkpoint so recovery delivers its card instead of
+    /// asking the model to carry on over an unanswered tool call.
+    fn successor_approval_prompt(
+        &self,
+        approved: &Approved,
+        prior_approvals: &[String],
+    ) -> Option<ApprovalPrompt> {
+        let pending = self.inner.store.list_approvals(Some(self.now())).ok()?;
+        let next = pending.into_iter().find(|cp| {
+            cp.session_id == approved.session_id
+                && cp.id != approved.checkpoint_id
+                && cp.stage.is_pending()
+                && !prior_approvals.iter().any(|prior| prior == &cp.id)
+        })?;
+        Some(ApprovalPrompt {
+            checkpoint_id: next.id,
+            digest: next.digest,
+            summary: format!("Run `{}`", next.tool_call.name),
+            min_trust: next.min_approver_trust,
+            expires_at_ms: next.expires_at_ms,
+        })
     }
 
     // ---- choice cards --------------------------------------------------------------------
