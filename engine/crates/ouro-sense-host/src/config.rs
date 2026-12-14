@@ -1,4 +1,5 @@
 use crate::media::MediaPolicy;
+use crate::outage_replay::OutageReplayPolicy;
 use ouro_arc::BackoffPolicy;
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::Limits;
@@ -67,6 +68,8 @@ pub struct HostConfig {
     pub max_queued_turns: usize,
     pub notice_backoff: BackoffPolicy,
     pub media: MediaPolicy,
+    /// When a turn the model could not answer is tried again while its sense stays connected.
+    pub outage_replay: OutageReplayPolicy,
 }
 
 impl HostConfig {
@@ -81,6 +84,7 @@ impl HostConfig {
             max_queued_turns: 64,
             notice_backoff: BackoffPolicy::default(),
             media,
+            outage_replay: OutageReplayPolicy::default(),
         }
     }
 
