@@ -1214,3 +1214,236 @@ fn live_executing_owner_blocks_competing_sqlite_recovery_and_preserves_real_resu
         Some(ApprovalDisposition::Executed)
     );
 }
+
+#[test]
+fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserves_real_result() {
+    use ouro_core::exec::{
+        CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StopReason,
+        ToolContext, ToolExecutor, ToolOutcome,
+    };
+    use ouro_core::hooks::Hooks;
+    use ouro_core::message::{ContentBlock, Effect, Message, ToolDescriptor};
+    use ouro_core::policy::{
+        ApprovalDisposition, ApprovalStage, DEFAULT_EXECUTION_LEASE_MS, PolicyEngine,
+    };
+    use ouro_core::redact::SecretRedactor;
+    use ouro_core::telemetry::NullSink;
+    use ouro_core::turn::{
+        TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
+        resume_turn_durable_with_liveness, run_turn,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    struct ResultModel;
+    impl ModelExecutor for ResultModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let result = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                });
+            let events = match result {
+                Some(r) => vec![
+                    Ok(ModelEvent::TextDelta(format!("result:{r}"))),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ],
+                None => vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "call-exp-live",
+                        "deploy",
+                        json!({"release": "v3"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ],
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    struct HoldingDeploy {
+        runs: Arc<AtomicUsize>,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ToolExecutor for HoldingDeploy {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("deploy", "Deploy", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutcome::ok(format!("real-expired-lease-run-{n}"))
+        }
+    }
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let clock = ManualClock::new(10_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let redactor = SecretRedactor::new();
+    let setup_tool = HoldingDeploy {
+        runs: Arc::clone(&runs),
+        entered: Mutex::new(None),
+        release: Mutex::new(None),
+    };
+    let model = ResultModel;
+    let mut cfg = TurnConfig::new("bundle", "sess-expired-live-claim", "outward", "test-model");
+    cfg.trust = Trust::Family;
+    let deps = TurnDeps {
+        model: &model,
+        tools: &setup_tool,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &store_a,
+        telemetry: &NullSink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&deps, &cfg, &mut history, Message::user_text("ship")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let p1_store = store_a.clone();
+    let p1_runs = Arc::clone(&runs);
+    let mut p1_history = history.clone();
+    let p1_answer = answer.clone();
+    let p1_cfg = cfg.clone();
+    let p1 = std::thread::spawn(move || {
+        let clock = ManualClock::new(10_000);
+        let rng = SeqRng::default();
+        let cancel = CancelToken::new();
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let tool = HoldingDeploy {
+            runs: p1_runs,
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        };
+        let model = ResultModel;
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &p1_store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        resume_turn_durable(
+            &deps,
+            &p1_cfg,
+            &mut p1_history,
+            &p1_answer,
+            TurnObserver::default(),
+            None,
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Process 1 entered tool execution");
+
+    let mid_flight = store_b
+        .get_approval_with_generation(&cp.id)
+        .unwrap()
+        .expect("checkpoint still in SQLite during live execution");
+
+    // Process 2 runs with a clock well PAST lease expiry: the active in-process claim guard
+    // MUST still protect Process 1 and return AlreadyClaimed without entering crash recovery.
+    let expired_clock = ManualClock::new(10_000 + DEFAULT_EXECUTION_LEASE_MS + 60_000);
+    let mut p2_history = history;
+    let p2_deps = TurnDeps {
+        approvals: &store_b,
+        clock: &expired_clock,
+        ..deps
+    };
+    let p2_report = resume_turn_durable_with_liveness(
+        &p2_deps,
+        &cfg,
+        &mut p2_history,
+        &answer,
+        TurnObserver::default(),
+        None,
+        &|_| false,
+    );
+    assert!(matches!(
+        p2_report.result,
+        Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+    ));
+    assert!(!p2_report.checkpoint_retired);
+    assert!(p2_report.disposition.is_none());
+    let still_executing = store_b
+        .get_approval_with_generation(&cp.id)
+        .unwrap()
+        .expect("expired lease must NOT let Process 2 retire active in-process claim");
+    assert_eq!(still_executing.generation, mid_flight.generation);
+    assert!(matches!(
+        still_executing.checkpoint.stage,
+        ApprovalStage::Executing { approved: true, .. }
+    ));
+    assert_eq!(store_b.approval_disposition(&cp.id).unwrap(), None);
+
+    // Release Process 1: wins completion CAS and preserves real result.
+    let _ = release_tx.send(());
+    let p1_report = p1.join().unwrap();
+    assert!(
+        matches!(
+            p1_report.result,
+            Ok(TurnOutcome::Completed { ref text, .. }) if text == "result:real-expired-lease-run-1"
+        ),
+        "{p1_report:?}"
+    );
+    assert!(p1_report.checkpoint_retired);
+    assert_eq!(p1_report.disposition, Some(ApprovalDisposition::Executed));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(store_a.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        store_a.approval_disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+}

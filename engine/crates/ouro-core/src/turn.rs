@@ -51,6 +51,13 @@ const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
+/// Result text recorded when a tool call was skipped because the turn was cancelled before start.
+const CANCELLED_TOOL_RESULT: &str = "skipped: cancelled";
+
+/// Prefix and text recorded when an approval checkpoint expired before the gated tool ran.
+const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
+const EXPIRED_TOOL_RESULT: &str = "expired: approval timed out before this tool call was approved";
+
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
     pub bundle_id: String,
@@ -306,8 +313,15 @@ impl Drop for HeartbeatStop<'_> {
     }
 }
 
-/// Returns `true` when an [`ApprovalStage::Executing`] checkpoint's lease is still active and
-/// its owning process is still live, meaning competing processes MUST NOT enter crash recovery.
+/// Returns `true` when an [`ApprovalStage::Executing`] checkpoint's owning execution is still
+/// live, meaning competing processes MUST NOT enter crash recovery.
+///
+/// Positive local liveness is checked BEFORE lease expiry: an active in-process claim guard or
+/// a demonstrably live same-host `owner_pid` is never superseded merely because a lease
+/// timestamp passed (e.g. during transient SQLite busy contention). Conversely, a dead
+/// same-host `owner_pid` allows immediate crash recovery without waiting for lease expiry.
+/// Lease expiry governs only remote-host owners (whose PID cannot be probed locally) and legacy
+/// unowned `Executing` rows.
 pub fn is_execution_owner_live(
     owner_pid: u32,
     owner_host: &str,
@@ -317,16 +331,18 @@ pub fn is_execution_owner_live(
     local_host: &str,
     pid_alive: PidLiveness<'_>,
 ) -> bool {
-    if lease_expires_at_ms == 0 || now_ms >= lease_expires_at_ms {
-        return false;
-    }
-    if owner_host.is_empty() || owner_host != local_host {
+    if is_claim_active_in_process(claim_id) {
         return true;
     }
-    if owner_pid == std::process::id() {
-        return is_claim_active_in_process(claim_id);
+    if !owner_host.is_empty() && owner_host == local_host && owner_pid != 0 {
+        if owner_pid == std::process::id() {
+            // Same OS process, but `claim_id` is no longer in the active claim set (for
+            // example, the previous worker thread panicked and dropped its guard).
+            return false;
+        }
+        return pid_alive(owner_pid);
     }
-    owner_pid != 0 && pid_alive(owner_pid)
+    lease_expires_at_ms > 0 && now_ms < lease_expires_at_ms
 }
 
 /// Convenience liveness check for an [`ApprovalStage`] using the real local host and OS PID
@@ -771,15 +787,14 @@ pub fn resume_turn_durable_with_liveness(
                     .attr("approved", answer.approved)
                     .attr("tool", checkpoint.tool_call.name.as_str()),
             );
-            disposition = if answer.approved {
-                ApprovalDisposition::Executed
-            } else {
-                ApprovalDisposition::Denied
-            };
             let renew_interval = Duration::from_millis((lease_ms / 3).clamp(50, 30_000));
-            let gen_state = Mutex::new(generation);
+            let retry_base = Duration::from_millis(
+                (u64::try_from(renew_interval.as_millis()).unwrap_or(u64::MAX) / 2).clamp(20, 250),
+            );
+            let retry_cap = Duration::from_secs(1).min(renew_interval.max(retry_base));
+            let gen_state = Mutex::new((generation, false));
             let stop_cv = (Mutex::new(false), Condvar::new());
-            let step = std::thread::scope(|scope| {
+            let call_step = std::thread::scope(|scope| {
                 let _stop_guard = HeartbeatStop(&stop_cv);
                 let approvals_ref = deps.approvals;
                 let clock_ref = deps.clock;
@@ -791,21 +806,47 @@ pub fn resume_turn_durable_with_liveness(
                 let approved = answer.approved;
                 scope.spawn(move || {
                     let (lock, cv) = stop_ref;
+                    let mut next_wait = renew_interval;
+                    let mut backoff = retry_base;
                     loop {
                         let stopped = {
                             let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                             let (guard, _) = cv
-                                .wait_timeout_while(guard, renew_interval, |s| !*s)
+                                .wait_timeout_while(guard, next_wait, |s| !*s)
                                 .unwrap_or_else(PoisonError::into_inner);
                             *guard
                         };
                         if stopped {
                             break;
                         }
-                        let mut current_gen =
-                            gen_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut state = gen_ref.lock().unwrap_or_else(PoisonError::into_inner);
                         if *lock.lock().unwrap_or_else(PoisonError::into_inner) {
                             break;
+                        }
+                        let (current_gen, gen_uncertain) = &mut *state;
+                        if *gen_uncertain {
+                            match approvals_ref.get_with_generation(&cp_ref.id) {
+                                Ok(Some(stored)) => {
+                                    let still_ours = matches!(
+                                        &stored.checkpoint.stage,
+                                        ApprovalStage::Executing {
+                                            claim_id: stored_claim,
+                                            ..
+                                        } if stored_claim == claim_ref
+                                    );
+                                    if !still_ours {
+                                        break;
+                                    }
+                                    *current_gen = stored.generation;
+                                    *gen_uncertain = false;
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    next_wait = backoff;
+                                    backoff = backoff.saturating_mul(2).min(retry_cap);
+                                    continue;
+                                }
+                            }
                         }
                         let renewed_expires = clock_ref.now_ms().saturating_add(lease_ms);
                         match cas_checkpoint_stage(
@@ -820,8 +861,42 @@ pub fn resume_turn_durable_with_liveness(
                                 renewed_expires,
                             ),
                         ) {
-                            Ok(true) => *current_gen = current_gen.saturating_add(1),
-                            Ok(false) | Err(_) => break,
+                            Ok(true) => {
+                                *current_gen = current_gen.saturating_add(1);
+                                next_wait = renew_interval;
+                                backoff = retry_base;
+                            }
+                            Ok(false) => match approvals_ref.get_with_generation(&cp_ref.id) {
+                                Ok(Some(stored)) => {
+                                    let still_ours = matches!(
+                                        &stored.checkpoint.stage,
+                                        ApprovalStage::Executing {
+                                            claim_id: stored_claim,
+                                            ..
+                                        } if stored_claim == claim_ref
+                                    );
+                                    if !still_ours {
+                                        break;
+                                    }
+                                    *current_gen = stored.generation;
+                                    *gen_uncertain = false;
+                                    next_wait = backoff;
+                                    backoff = backoff.saturating_mul(2).min(retry_cap);
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    *gen_uncertain = true;
+                                    next_wait = backoff;
+                                    backoff = backoff.saturating_mul(2).min(retry_cap);
+                                }
+                            },
+                            Err(_) => {
+                                // Retry transient store errors (e.g. SQLite busy contention) with
+                                // bounded backoff rather than letting the lease expire.
+                                *gen_uncertain = true;
+                                next_wait = backoff;
+                                backoff = backoff.saturating_mul(2).min(retry_cap);
+                            }
                         }
                     }
                 });
@@ -836,8 +911,28 @@ pub fn resume_turn_durable_with_liveness(
                 };
                 process_calls(deps, cfg, batch, &mut breaker)
             });
-            generation = *gen_state.lock().unwrap_or_else(PoisonError::into_inner);
-            match step {
+            let (final_gen, gen_uncertain) =
+                *gen_state.lock().unwrap_or_else(PoisonError::into_inner);
+            generation = final_gen;
+            if gen_uncertain
+                && let Ok(Some(stored)) = deps.approvals.get_with_generation(&checkpoint.id)
+                && matches!(
+                    &stored.checkpoint.stage,
+                    ApprovalStage::Executing {
+                        claim_id: stored_claim,
+                        ..
+                    } if stored_claim.as_str() == claim_id
+                )
+            {
+                generation = stored.generation;
+            }
+            // Derive final disposition strictly from the actual outcome of the gated call.
+            disposition = call_step.forced_disposition.unwrap_or(if answer.approved {
+                ApprovalDisposition::InterruptedUnknown
+            } else {
+                ApprovalDisposition::Denied
+            });
+            match call_step.step {
                 Step::Done(results) | Step::Steered(results) => {
                     match cas_checkpoint_stage(
                         deps.approvals,
@@ -847,6 +942,7 @@ pub fn resume_turn_durable_with_liveness(
                             approved: answer.approved,
                             results: results.clone(),
                             interrupted: false,
+                            disposition: Some(disposition),
                         },
                     ) {
                         Ok(true) => {}
@@ -890,6 +986,7 @@ pub fn resume_turn_durable_with_liveness(
                             approved: answer.approved,
                             results: results.clone(),
                             interrupted: false,
+                            disposition: Some(disposition),
                         },
                     ) {
                         Ok(true) => {}
@@ -927,6 +1024,7 @@ pub fn resume_turn_durable_with_liveness(
                             approved: answer.approved,
                             results: results.clone(),
                             interrupted: false,
+                            disposition: Some(disposition),
                         },
                     ) {
                         Ok(true) => {}
@@ -997,11 +1095,12 @@ pub fn resume_turn_durable_with_liveness(
                 deps.clock.now_ms(),
             ) {
                 Ok(Successor::Live(successor)) => {
-                    let disp = if approved {
-                        ApprovalDisposition::Executed
-                    } else {
-                        ApprovalDisposition::Denied
-                    };
+                    let disp = derive_successor_predecessor_disposition(
+                        approved,
+                        &successor.completed,
+                        history,
+                        &checkpoint,
+                    );
                     return finish_dual_checkpoint_recovery(
                         deps,
                         cfg,
@@ -1016,11 +1115,12 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
                 Ok(Successor::Expired(successor)) => {
-                    let disp = if approved {
-                        ApprovalDisposition::Executed
-                    } else {
-                        ApprovalDisposition::Denied
-                    };
+                    let disp = derive_successor_predecessor_disposition(
+                        approved,
+                        &successor.completed,
+                        history,
+                        &checkpoint,
+                    );
                     return finish_expired_dual_checkpoint_recovery(
                         deps,
                         cfg,
@@ -1037,14 +1137,9 @@ pub fn resume_turn_durable_with_liveness(
                 Ok(Successor::None) => {}
                 Err(err) => return ResumeReport::failed(None, false, err),
             }
-            if has_tool_result(history, &checkpoint.tool_call.id) {
-                disposition = if !approved {
-                    ApprovalDisposition::Denied
-                } else if has_interrupted_tool_result(history, &checkpoint.tool_call.id) {
-                    ApprovalDisposition::InterruptedUnknown
-                } else {
-                    ApprovalDisposition::Executed
-                };
+            if current_turn_has_tool_result_for(history, &checkpoint) {
+                disposition =
+                    derive_disposition_from_results(approved, false, &[], history, &checkpoint);
                 if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
                     if let Err(err) = deps
                         .approvals
@@ -1102,6 +1197,7 @@ pub fn resume_turn_durable_with_liveness(
                         approved,
                         results: results.clone(),
                         interrupted,
+                        disposition: Some(disposition),
                     },
                 ) {
                     Ok(true) => {}
@@ -1132,6 +1228,7 @@ pub fn resume_turn_durable_with_liveness(
             approved,
             results,
             interrupted,
+            disposition: stored_disposition,
         } => {
             if answer.approved != approved {
                 return ResumeReport::failed(
@@ -1142,16 +1239,15 @@ pub fn resume_turn_durable_with_liveness(
                     ),
                 );
             }
-            disposition = if !approved {
-                ApprovalDisposition::Denied
-            } else if interrupted
-                || is_interrupted_in_blocks(&results, &checkpoint.tool_call.id)
-                || has_interrupted_tool_result(history, &checkpoint.tool_call.id)
-            {
-                ApprovalDisposition::InterruptedUnknown
-            } else {
-                ApprovalDisposition::Executed
-            };
+            disposition = stored_disposition.unwrap_or_else(|| {
+                derive_disposition_from_results(
+                    approved,
+                    interrupted,
+                    &results,
+                    history,
+                    &checkpoint,
+                )
+            });
             match find_successor(
                 deps.approvals,
                 &cfg.session_id,
@@ -1159,7 +1255,7 @@ pub fn resume_turn_durable_with_liveness(
                 deps.clock.now_ms(),
             ) {
                 Ok(Successor::Live(successor)) => {
-                    if !has_tool_result(history, &checkpoint.tool_call.id)
+                    if !current_turn_has_tool_result_for(history, &checkpoint)
                         && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
                     {
                         if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
@@ -1181,7 +1277,7 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
                 Ok(Successor::Expired(successor)) => {
-                    if !has_tool_result(history, &checkpoint.tool_call.id)
+                    if !current_turn_has_tool_result_for(history, &checkpoint)
                         && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
                     {
                         if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
@@ -1210,7 +1306,7 @@ pub fn resume_turn_durable_with_liveness(
                     .attr("approved", approved)
                     .attr("tool", checkpoint.tool_call.name.as_str()),
             );
-            if has_tool_result(history, &checkpoint.tool_call.id) {
+            if current_turn_has_tool_result_for(history, &checkpoint) {
                 if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
                     if let Err(err) = deps
                         .approvals
@@ -1341,40 +1437,101 @@ fn find_successor(
 }
 
 /// Preserves all completed predecessor tool results carried on an expired checkpoint into
-/// `history`, restoring its assistant tool-call message idempotently if missing and appending
-/// explicit expired/skipped results for the remaining unexecuted calls in that assistant turn.
+/// `history`, restoring its originating assistant tool-call message idempotently if missing
+/// and appending only the missing results belonging to THAT originating assistant message's
+/// immediate result batch (never suppressing current-turn results because an earlier turn
+/// reused the same response-local tool-call ID such as `call_1` / `call_2`).
 fn preserve_expired_checkpoint_in_history(
     expired: &ApprovalCheckpoint,
     history: &mut Vec<Message>,
 ) {
-    if has_tool_result(history, &expired.tool_call.id) {
-        return;
+    let turn_start = current_turn_start(history);
+    let mut batch_start = history.len();
+    while batch_start > turn_start && is_tool_result_message(&history[batch_start - 1]) {
+        batch_start -= 1;
     }
-    if !has_assistant_tool_use(history, &expired.tool_call.id)
-        && let Some(msg) = expired.assistant_message.as_ref()
+    let originating_idx = if batch_start > turn_start
+        && assistant_matches_checkpoint(&history[batch_start - 1], expired)
     {
-        history.push(msg.clone());
-    }
-    let calls = expired
-        .assistant_message
-        .as_ref()
-        .and_then(|m| message_tool_calls(m).ok())
-        .or_else(|| pending_calls(history).ok());
-    let mut results = expired.completed.clone();
-    results.push(ContentBlock::tool_result(
+        let batch = &history[batch_start..];
+        // An earlier step in the same turn happened to emit identical tool calls and already
+        // produced a non-expired result for this call ID; the successor's assistant message
+        // was not yet persisted before the crash.
+        let prior_step_collision = !batch.is_empty()
+            && batch_has_tool_result(batch, &expired.tool_call.id)
+            && !batch_has_expired_tool_result(batch, &expired.tool_call.id)
+            && expired.predecessor_id.is_some()
+            && expired.completed.is_empty();
+        (!prior_step_collision).then_some(batch_start - 1)
+    } else {
+        None
+    };
+
+    let orig_idx = match originating_idx {
+        Some(idx) => idx,
+        None => {
+            if let Some(msg) = expired.assistant_message.as_ref() {
+                history.push(msg.clone());
+                history.len() - 1
+            } else {
+                let tail_batch = &history[batch_start..];
+                if batch_has_tool_result(tail_batch, &expired.tool_call.id) {
+                    return;
+                }
+                let mut results = expired.completed.clone();
+                results.push(ContentBlock::tool_result(
+                    &expired.tool_call.id,
+                    EXPIRED_TOOL_RESULT,
+                    true,
+                ));
+                history.push(Message::user(results));
+                return;
+            }
+        }
+    };
+
+    let calls = message_tool_calls(&history[orig_idx]).ok().or_else(|| {
+        expired
+            .assistant_message
+            .as_ref()
+            .and_then(|m| message_tool_calls(m).ok())
+    });
+    let mut desired = expired.completed.clone();
+    desired.push(ContentBlock::tool_result(
         &expired.tool_call.id,
-        "expired: approval timed out before this tool call was approved",
+        EXPIRED_TOOL_RESULT,
         true,
     ));
     if let Some(calls) = calls {
         skipped(
             &calls,
             expired.call_index.saturating_add(1),
-            &mut results,
+            &mut desired,
             "approval expired before this tool call ran",
         );
     }
-    history.push(Message::user(results));
+
+    let batch = &history[orig_idx + 1..];
+    let missing: Vec<ContentBlock> = desired
+        .into_iter()
+        .filter(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => {
+                !batch_has_tool_result(batch, tool_use_id)
+            }
+            _ => true,
+        })
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    if !batch.is_empty()
+        && let Some(last) = history.last_mut()
+        && last.role == Role::User
+    {
+        last.content.extend(missing);
+    } else {
+        history.push(Message::user(missing));
+    }
 }
 
 struct DualRecovery<'a> {
@@ -1397,7 +1554,6 @@ fn finish_dual_checkpoint_recovery(
         disposition,
     } = recovery;
     if let Some(msg) = successor.assistant_message.as_ref()
-        && !has_assistant_tool_use(history, &successor.tool_call.id)
         && history.last().is_some_and(|m| m.role == Role::User)
     {
         history.push(msg.clone());
@@ -1471,8 +1627,39 @@ fn finish_expired_dual_checkpoint_recovery(
     )
 }
 
-fn has_tool_result(history: &[Message], call_id: &str) -> bool {
-    history.iter().rev().any(|msg| {
+fn is_tool_result_message(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+}
+
+/// Start index of the current user turn in `history` (the last non-tool-result user message,
+/// or 0 when none precedes). Scoping checkpoint matching to `history[turn_start..]` prevents
+/// earlier completed turns that reused response-local tool-call IDs (`call_1`, `call_2`, ...)
+/// from colliding with the active turn.
+fn current_turn_start(history: &[Message]) -> usize {
+    history
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_tool_result_message(m))
+        .unwrap_or(0)
+}
+
+fn assistant_matches_checkpoint(msg: &Message, cp: &ApprovalCheckpoint) -> bool {
+    let Ok(calls) = message_tool_calls(msg) else {
+        return false;
+    };
+    if let Some(expected) = cp.assistant_message.as_ref()
+        && let Ok(expected_calls) = message_tool_calls(expected)
+    {
+        return calls == expected_calls;
+    }
+    calls.get(cp.call_index) == Some(&cp.tool_call)
+}
+
+fn batch_has_tool_result(batch: &[Message], call_id: &str) -> bool {
+    batch.iter().any(|msg| {
         msg.role == Role::User
             && msg.content.iter().any(|block| {
                 matches!(
@@ -1483,37 +1670,142 @@ fn has_tool_result(history: &[Message], call_id: &str) -> bool {
     })
 }
 
-fn has_assistant_tool_use(history: &[Message], call_id: &str) -> bool {
-    history.iter().rev().any(|msg| {
-        msg.role == Role::Assistant
+fn batch_has_expired_tool_result(batch: &[Message], call_id: &str) -> bool {
+    batch.iter().any(|msg| {
+        msg.role == Role::User
             && msg.content.iter().any(|block| {
                 matches!(
                     block,
-                    ContentBlock::ToolUse { id, .. } if id == call_id
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error: true,
+                        ..
+                    } if tool_use_id == call_id && content.starts_with(EXPIRED_TOOL_RESULT_PREFIX)
                 )
             })
     })
 }
 
-fn is_interrupted_in_blocks(blocks: &[ContentBlock], call_id: &str) -> bool {
-    blocks.iter().any(|block| {
-        matches!(
-            block,
-            ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error: true,
-                ..
-            } if tool_use_id == call_id && content.starts_with(INTERRUPTED_TOOL_RESULT_PREFIX)
-        )
+/// Returns the contiguous tool-result batch immediately following `cp`'s originating assistant
+/// message inside the current turn, if that assistant message is present in `history`.
+fn current_turn_result_batch<'a>(
+    history: &'a [Message],
+    cp: &ApprovalCheckpoint,
+) -> Option<&'a [Message]> {
+    let turn_start = current_turn_start(history);
+    let slice = &history[turn_start..];
+    let idx = slice
+        .iter()
+        .rposition(|msg| assistant_matches_checkpoint(msg, cp))?;
+    let mut end = idx + 1;
+    while end < slice.len() && is_tool_result_message(&slice[end]) {
+        end += 1;
+    }
+    Some(&slice[idx + 1..end])
+}
+
+fn current_turn_has_tool_result_for(history: &[Message], cp: &ApprovalCheckpoint) -> bool {
+    current_turn_result_batch(history, cp)
+        .is_some_and(|batch| batch_has_tool_result(batch, &cp.tool_call.id))
+}
+
+fn current_turn_has_assistant_for(history: &[Message], cp: &ApprovalCheckpoint) -> bool {
+    let turn_start = current_turn_start(history);
+    history[turn_start..]
+        .iter()
+        .any(|msg| assistant_matches_checkpoint(msg, cp))
+}
+
+fn disposition_from_blocks(
+    approved: bool,
+    interrupted: bool,
+    blocks: &[ContentBlock],
+    call_id: &str,
+) -> Option<ApprovalDisposition> {
+    if !approved {
+        return Some(ApprovalDisposition::Denied);
+    }
+    if interrupted {
+        return Some(ApprovalDisposition::InterruptedUnknown);
+    }
+    blocks.iter().find_map(|block| match block {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } if tool_use_id == call_id => {
+            if *is_error && content.starts_with(INTERRUPTED_TOOL_RESULT_PREFIX) {
+                Some(ApprovalDisposition::InterruptedUnknown)
+            } else if *is_error && content == CANCELLED_TOOL_RESULT {
+                Some(ApprovalDisposition::Cancelled)
+            } else if *is_error {
+                Some(ApprovalDisposition::Failed)
+            } else {
+                Some(ApprovalDisposition::Executed)
+            }
+        }
+        _ => None,
     })
 }
 
-fn has_interrupted_tool_result(history: &[Message], call_id: &str) -> bool {
-    history
-        .iter()
-        .rev()
-        .any(|msg| msg.role == Role::User && is_interrupted_in_blocks(&msg.content, call_id))
+fn disposition_from_batch(
+    approved: bool,
+    interrupted: bool,
+    batch: &[Message],
+    call_id: &str,
+) -> Option<ApprovalDisposition> {
+    batch.iter().find_map(|msg| {
+        (msg.role == Role::User)
+            .then(|| disposition_from_blocks(approved, interrupted, &msg.content, call_id))
+            .flatten()
+    })
+}
+
+fn derive_disposition_from_results(
+    approved: bool,
+    interrupted: bool,
+    stage_results: &[ContentBlock],
+    history: &[Message],
+    cp: &ApprovalCheckpoint,
+) -> ApprovalDisposition {
+    if !approved {
+        return ApprovalDisposition::Denied;
+    }
+    if interrupted {
+        return ApprovalDisposition::InterruptedUnknown;
+    }
+    disposition_from_blocks(approved, interrupted, stage_results, &cp.tool_call.id)
+        .or_else(|| {
+            current_turn_result_batch(history, cp).and_then(|batch| {
+                disposition_from_batch(approved, interrupted, batch, &cp.tool_call.id)
+            })
+        })
+        .unwrap_or(ApprovalDisposition::InterruptedUnknown)
+}
+
+fn derive_successor_predecessor_disposition(
+    approved: bool,
+    successor_completed: &[ContentBlock],
+    history: &[Message],
+    predecessor: &ApprovalCheckpoint,
+) -> ApprovalDisposition {
+    if !approved {
+        return ApprovalDisposition::Denied;
+    }
+    disposition_from_blocks(
+        approved,
+        false,
+        successor_completed,
+        &predecessor.tool_call.id,
+    )
+    .or_else(|| {
+        current_turn_result_batch(history, predecessor).and_then(|batch| {
+            disposition_from_batch(approved, false, batch, &predecessor.tool_call.id)
+        })
+    })
+    .unwrap_or(ApprovalDisposition::Executed)
 }
 
 fn completed_assistant_reply(
@@ -1575,8 +1867,8 @@ fn prepare_pending_calls(
     {
         return Ok((calls, false));
     }
-    if has_tool_result(history, &checkpoint.tool_call.id)
-        || has_assistant_tool_use(history, &checkpoint.tool_call.id)
+    if current_turn_has_tool_result_for(history, checkpoint)
+        || current_turn_has_assistant_for(history, checkpoint)
     {
         return Err(TurnError::NotResumable(
             "pending call no longer matches history".into(),
@@ -1842,7 +2134,7 @@ fn drive(
             assistant_message: history.last(),
             predecessor_id: dctx.predecessor_id,
         };
-        match process_calls(deps, cfg, batch, &mut breaker) {
+        match process_calls(deps, cfg, batch, &mut breaker).step {
             Step::Done(results) | Step::Steered(results) => {
                 ran_tool = true;
                 history.push(Message::user(results));
@@ -2062,6 +2354,12 @@ struct CallBatch<'a> {
     predecessor_id: Option<&'a str>,
 }
 
+struct CallStep {
+    step: Step,
+    /// Actual disposition of the forced gated call when resuming an approval checkpoint.
+    forced_disposition: Option<ApprovalDisposition>,
+}
+
 /// Executes one assistant message's tool calls and returns their results in call order.
 ///
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
@@ -2075,7 +2373,7 @@ fn process_calls(
     cfg: &TurnConfig,
     batch: CallBatch<'_>,
     breaker: &mut LoopBreaker,
-) -> Step {
+) -> CallStep {
     let CallBatch {
         calls,
         start,
@@ -2093,15 +2391,28 @@ fn process_calls(
             .is_none_or(|d| d.effect == Effect::Read)
     };
     let width = cfg.max_parallel_reads.max(1);
+    let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
     while i < calls.len() {
         if deps.cancel.is_cancelled() {
+            if let Some((_, approved)) = forced.take() {
+                forced_disposition = Some(if approved {
+                    ApprovalDisposition::Cancelled
+                } else {
+                    ApprovalDisposition::Denied
+                });
+            }
             skipped(calls, i, &mut results, "cancelled");
-            return Step::Cancelled(results);
+            return CallStep {
+                step: Step::Cancelled(results),
+                forced_disposition,
+            };
         }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;
+        let mut group_forced: Option<bool> = None;
         if let Some((call, approved)) = forced.take() {
+            group_forced = Some(approved);
             let action = if approved {
                 Ok(true)
             } else {
@@ -2136,7 +2447,10 @@ fn process_calls(
                         .attr("skipped", calls.len() - i),
                 );
                 skipped(calls, i, &mut results, STEERED_SKIP);
-                return Step::Steered(results);
+                return CallStep {
+                    step: Step::Steered(results),
+                    forced_disposition,
+                };
             }
             match preflight(deps, cfg, &descriptors, &calls[i]) {
                 Gate::Ready(prepared) => group.push(prepared),
@@ -2147,13 +2461,34 @@ fn process_calls(
         let outcomes = execute_group(deps, cfg, &group);
         let mut broken: Option<BreakReason> = None;
         let mut cancelled = false;
-        for (member, outcome) in group.iter().zip(outcomes) {
+        for (idx, (member, outcome)) in group.iter().zip(outcomes).enumerate() {
+            let is_forced_member = idx == 0 && group_forced.is_some();
             let Some(out) = outcome else {
                 cancelled = true;
+                if is_forced_member && let Some(approved) = group_forced {
+                    forced_disposition = Some(if approved {
+                        ApprovalDisposition::Cancelled
+                    } else {
+                        ApprovalDisposition::Denied
+                    });
+                }
                 results.push(skip(&member.call, "cancelled"));
                 continue;
             };
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            if is_forced_member && let Some(approved) = group_forced {
+                let settled_is_error = matches!(
+                    results.last(),
+                    Some(ContentBlock::ToolResult { is_error: true, .. })
+                );
+                forced_disposition = Some(if !approved {
+                    ApprovalDisposition::Denied
+                } else if settled_is_error {
+                    ApprovalDisposition::Failed
+                } else {
+                    ApprovalDisposition::Executed
+                });
+            }
             // Calls in the same group already ran; their real results still land in history.
             if broken.is_none() {
                 broken = breaker.record(&member.call.name, &member.call.input, &content);
@@ -2162,11 +2497,17 @@ fn process_calls(
         i += group.len();
         if let Some(reason) = broken {
             skipped(calls, i, &mut results, "tool loop broken");
-            return Step::Broken(reason, results);
+            return CallStep {
+                step: Step::Broken(reason, results),
+                forced_disposition,
+            };
         }
         if cancelled {
             skipped(calls, i, &mut results, "cancelled");
-            return Step::Cancelled(results);
+            return CallStep {
+                step: Step::Cancelled(results),
+                forced_disposition,
+            };
         }
         let Some(call) = approval else {
             continue;
@@ -2189,7 +2530,10 @@ fn process_calls(
             i += 1;
             if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
                 skipped(calls, i, &mut results, "tool loop broken");
-                return Step::Broken(reason, results);
+                return CallStep {
+                    step: Step::Broken(reason, results),
+                    forced_disposition,
+                };
             }
             continue;
         }
@@ -2198,7 +2542,13 @@ fn process_calls(
                 .attr("tool", call.name.as_str())
                 .attr("approval_id", cp.id.as_str()),
         );
-        return Step::Suspended(Box::new(cp));
+        return CallStep {
+            step: Step::Suspended(Box::new(cp)),
+            forced_disposition,
+        };
     }
-    Step::Done(results)
+    CallStep {
+        step: Step::Done(results),
+        forced_disposition,
+    }
 }
