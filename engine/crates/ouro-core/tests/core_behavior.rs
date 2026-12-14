@@ -3364,7 +3364,7 @@ fn expired_checkpoint_dedup_uses_assistant_message_index_for_identical_same_turn
             content,
             is_error: false,
             ..
-        } if tool_use_id == "call_1" && content == "contents of ledger.txt"
+        } if tool_use_id == "call_1" && content == "contents of \"ledger.txt\""
     ));
     assert!(matches!(
         &recovered[4].content[1],
