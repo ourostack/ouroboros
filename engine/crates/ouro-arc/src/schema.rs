@@ -245,6 +245,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
                 "TEXT",
             )?;
             ensure_column(&tx, "side_effect_payloads", "approval_digest", "TEXT")?;
+            ensure_column(&tx, "side_effect_payloads", "payload_kind", "TEXT")?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
         tx.commit()?;

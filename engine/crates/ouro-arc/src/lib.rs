@@ -33,7 +33,8 @@ mod store;
 mod util;
 
 pub use backoff::{
-    BackoffDecision, BackoffPolicy, SideEffectApprovalIdentity, StoredSideEffectPayload,
+    BackoffDecision, BackoffPolicy, SideEffectApprovalIdentity, SideEffectPayloadKind,
+    StoredSideEffectPayload,
 };
 pub use backup::{
     BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt,

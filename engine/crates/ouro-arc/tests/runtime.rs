@@ -1452,7 +1452,7 @@ fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserv
 fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() {
     use rusqlite::Connection;
 
-    // 1. Existing legacy/unidentified row (`approval == None`) MUST remain immutable:
+    // 1. Existing legacy/unidentified row (`LegacyUnknown`) MUST remain immutable:
     //    a later write with an approval identity cannot overwrite payload OR attach identity.
     let b = bundle();
     let s = store_in(b.path());
@@ -1463,7 +1463,8 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
         .unwrap()
         .expect("legacy payload stored");
     assert_eq!(initial.payload, json!({"text": "card A"}));
-    assert_eq!(initial.approval, None);
+    assert_eq!(initial.kind, SideEffectPayloadKind::LegacyUnknown);
+    assert_eq!(initial.approval(), None);
 
     let attached = s
         .save_side_effect_payload_with_approval(
@@ -1481,10 +1482,34 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
         .unwrap()
         .expect("legacy payload preserved");
     assert_eq!(after_attempt.payload, json!({"text": "card A"}));
+    assert_eq!(after_attempt.kind, SideEffectPayloadKind::LegacyUnknown);
     assert_eq!(
-        after_attempt.approval, None,
+        after_attempt.approval(),
+        None,
         "legacy row's NULL approval identity must stay immutable"
     );
+
+    // 1b. Conclusive non-approval row preserves NonApproval write-once and rejects attaching
+    //     an approval identity later.
+    assert!(
+        s.save_side_effect_payload_with_approval("plain-key", &json!({"text": "hello"}), None)
+            .unwrap()
+    );
+    assert!(
+        !s.save_side_effect_payload_with_approval(
+            "plain-key",
+            &json!({"text": "card B"}),
+            Some(("cp-b", "dig-b")),
+        )
+        .unwrap()
+    );
+    let plain = s
+        .side_effect_payload_with_approval("plain-key")
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.payload, json!({"text": "hello"}));
+    assert_eq!(plain.kind, SideEffectPayloadKind::NonApproval);
+    assert_eq!(plain.approval(), None);
 
     // 2. Atomic write-once approval row preserves BOTH payload AND (checkpoint_id, digest).
     let inserted = s
@@ -1511,15 +1536,15 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
         .expect("card A stored");
     assert_eq!(stored_a.payload, json!({"text": "card A"}));
     assert_eq!(
-        stored_a.approval,
-        Some(SideEffectApprovalIdentity {
+        stored_a.approval(),
+        Some(&SideEffectApprovalIdentity {
             checkpoint_id: "cp-a".into(),
             digest: "dig-a".into(),
         })
     );
 
     // 3. Upgrading a pre-v4 database preserves legacy `side_effect_payloads` rows with
-    //    `approval == None` and still refuses attaching a replacement approval identity.
+    //    `LegacyUnknown` and still refuses attaching a replacement approval identity.
     let v3_bundle = bundle();
     let db_path = bundle_db_path(v3_bundle.path());
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -1544,7 +1569,8 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
         .unwrap()
         .expect("v3 row survives upgrade");
     assert_eq!(legacy.payload, json!({"text": "legacy text-only card A"}));
-    assert_eq!(legacy.approval, None);
+    assert_eq!(legacy.kind, SideEffectPayloadKind::LegacyUnknown);
+    assert_eq!(legacy.approval(), None);
     assert!(
         !upgraded
             .save_side_effect_payload_with_approval(
@@ -1562,7 +1588,8 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
         still_legacy.payload,
         json!({"text": "legacy text-only card A"})
     );
-    assert_eq!(still_legacy.approval, None);
+    assert_eq!(still_legacy.kind, SideEffectPayloadKind::LegacyUnknown);
+    assert_eq!(still_legacy.approval(), None);
 }
 
 #[test]
@@ -1613,7 +1640,6 @@ fn concurrent_sqlite_snapshot_read_never_observes_torn_checkpoint_and_dispositio
         let rid = cp.id.clone();
         let reader = std::thread::spawn(move || {
             br.wait();
-            let mut saw_retired = false;
             loop {
                 let (cp_opt, disp_opt) = sr.get_approval_checkpoint_and_disposition(&rid).unwrap();
                 match (cp_opt, disp_opt) {
@@ -1622,7 +1648,6 @@ fn concurrent_sqlite_snapshot_read_never_observes_torn_checkpoint_and_dispositio
                     }
                     (None, Some(observed_disp)) => {
                         assert_eq!(observed_disp, expected_disp);
-                        saw_retired = true;
                         break;
                     }
                     (None, None) => {
@@ -1639,11 +1664,9 @@ fn concurrent_sqlite_snapshot_read_never_observes_torn_checkpoint_and_dispositio
                 if rd.load(Ordering::SeqCst) {
                     let final_snap = sr.get_approval_checkpoint_and_disposition(&rid).unwrap();
                     assert_eq!(final_snap, (None, Some(expected_disp)));
-                    saw_retired = true;
                     break;
                 }
             }
-            assert!(saw_retired);
         });
 
         writer.join().unwrap();
