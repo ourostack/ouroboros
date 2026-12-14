@@ -236,21 +236,33 @@ impl ArcStore {
         &self,
         key: &str,
     ) -> Result<Option<StoredSideEffectPayload>> {
-        let row: Option<(String, Option<String>, Option<String>, Option<String>)> = self
-            .read_transaction(|tx| {
-                Ok(tx
-                    .conn()
-                    .query_row(
-                        "SELECT payload, approval_checkpoint_id, approval_digest, payload_kind \
-                         FROM side_effect_payloads WHERE idempotency_key = ?1",
-                        params![key],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?)
-            })?;
-        row.map(|(raw, cp, dig, kind_raw)| {
-            let payload = serde_json::from_str(&raw)?;
-            let kind = match (cp, dig, kind_raw.as_deref()) {
+        struct RawRow {
+            payload: String,
+            checkpoint_id: Option<String>,
+            digest: Option<String>,
+            kind: Option<String>,
+        }
+        let row: Option<RawRow> = self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT payload, approval_checkpoint_id, approval_digest, payload_kind \
+                     FROM side_effect_payloads WHERE idempotency_key = ?1",
+                    params![key],
+                    |r| {
+                        Ok(RawRow {
+                            payload: r.get(0)?,
+                            checkpoint_id: r.get(1)?,
+                            digest: r.get(2)?,
+                            kind: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })?;
+        row.map(|r| {
+            let payload = serde_json::from_str(&r.payload)?;
+            let kind = match (r.checkpoint_id, r.digest, r.kind.as_deref()) {
                 (Some(checkpoint_id), Some(digest), Some("approval") | None)
                     if !checkpoint_id.is_empty() && !digest.is_empty() =>
                 {
