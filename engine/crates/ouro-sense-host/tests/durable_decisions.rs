@@ -20,14 +20,14 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStage, ApprovalStore, PolicyEngi
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{MemorySink, NullSink, TelemetryEvent};
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_observed,
-    run_turn_observed,
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
+    resume_turn_observed, run_turn_observed,
 };
 use ouro_sense_host::compose::{ChoiceOption, choice_card};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{ChoiceCard, Host, HostParts};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
@@ -357,6 +357,16 @@ impl TurnRunner for CoreRunner {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> TurnReply {
+        self.resume_with_disposition(session_id, decision, cancel)
+            .reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
         self.resumes.fetch_add(1, Ordering::SeqCst);
         let answer = ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
@@ -364,9 +374,82 @@ impl TurnRunner for CoreRunner {
             approved: decision.approved,
             actor_trust: decision.actor_trust,
         };
-        self.drive(session_id, decision.actor_trust, cancel, |d, c, h, o| {
-            resume_turn_observed(d, c, h, &answer, o)
-        })
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: &self.model,
+            tools: &self.tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", session_id, "outward", "test-model");
+        cfg.trust = decision.actor_trust;
+        let mut history = self
+            .histories
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut commit = |h: &[Message]| -> Result<(), String> {
+            self.save(session_id, h);
+            Ok(())
+        };
+        let report = resume_turn_durable(
+            &deps,
+            &cfg,
+            &mut history,
+            &answer,
+            TurnObserver::default(),
+            Some(&mut commit),
+        );
+        let reply = match report.result {
+            Ok(outcome) => {
+                self.save(session_id, &history);
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(TurnError::HistoryPersist(detail)) => TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail,
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        };
+        ResumeReply {
+            reply,
+            disposition: report.disposition,
+            checkpoint_retired: report.checkpoint_retired,
+        }
     }
 }
 
@@ -1381,5 +1464,1004 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     assert_nothing_dropped(&rec);
     assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
     assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
+    stop(second, client);
+}
+
+fn host_on_with_attempts(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    runner: Arc<dyn TurnRunner>,
+    max_turn_attempts: u32,
+) -> Rig {
+    std::fs::create_dir_all(dir.join("staging")).unwrap();
+    let store = ArcStore::open_bundle(dir).unwrap();
+    let mut cfg = config(dir);
+    cfg.outage_replay.tick = None;
+    cfg.max_turn_attempts = max_turn_attempts;
+    let sink = Arc::new(MemorySink::default());
+    let host = Host::new(HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![friend(
+            "alice",
+            Trust::Family,
+            "chat-dm",
+            "alice-ext",
+        )])),
+        runner,
+        clock: clock.clone(),
+        telemetry: sink.clone(),
+    });
+    Rig {
+        dir: tempfile::tempdir().unwrap(),
+        host,
+        store,
+        sink,
+    }
+}
+
+// ---- Defect 2: ingress-time (checkpoint_id, digest) binding for queued typed replies -------
+
+struct ChainModel {
+    hold_on: Mutex<Option<String>>,
+    entered: (Mutex<bool>, std::sync::Condvar),
+    release: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl ChainModel {
+    fn new(hold_on: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            hold_on: Mutex::new(hold_on.map(str::to_string)),
+            entered: (Mutex::new(false), std::sync::Condvar::new()),
+            release: (Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    fn wait_entered(&self) {
+        let (m, cv) = &self.entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let (m, cv) = &self.release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+impl ModelExecutor for ChainModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        _cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let newest = request
+            .messages
+            .last()
+            .map(Message::text)
+            .unwrap_or_default();
+        let should_hold = self
+            .hold_on
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|prefix| newest.starts_with(prefix));
+        if should_hold {
+            {
+                let (m, cv) = &self.entered;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &self.release;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        if newest.starts_with("status") {
+            return Ok(Box::new(
+                vec![
+                    Ok(ModelEvent::TextDelta("still waiting on A".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
+        }
+        let has_a = request.messages.iter().any(|m| {
+            m.content.iter().any(
+                |b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "call-a"),
+            )
+        });
+        let has_b = request.messages.iter().any(|m| {
+            m.content.iter().any(
+                |b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "call-b"),
+            )
+        });
+        let events = if has_b {
+            vec![
+                Ok(ModelEvent::TextDelta(
+                    "chain complete: A and B deployed".into(),
+                )),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]
+        } else if has_a {
+            vec![
+                Ok(ModelEvent::Block(Block::tool_use(
+                    "call-b",
+                    "deploy_b",
+                    json!({"step": "b"}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+        } else if newest.starts_with("ship") {
+            vec![
+                Ok(ModelEvent::Block(Block::tool_use(
+                    "call-a",
+                    "deploy_a",
+                    json!({"step": "a"}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+        } else {
+            vec![
+                Ok(ModelEvent::TextDelta(format!("unexpected: {newest}"))),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]
+        };
+        Ok(Box::new(events.into_iter()))
+    }
+}
+
+#[derive(Default)]
+struct ChainTools {
+    a_runs: AtomicUsize,
+    b_runs: AtomicUsize,
+}
+
+impl ToolExecutor for ChainTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("deploy_a", "Deploy step A", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+            ToolDescriptor::new("deploy_b", "Deploy step B", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        if !ctx.approved {
+            return ToolOutcome::error("refused: not approved");
+        }
+        match call.name.as_str() {
+            "deploy_a" => {
+                let n = self.a_runs.fetch_add(1, Ordering::SeqCst) + 1;
+                ToolOutcome::ok(format!("a-run-{n}"))
+            }
+            "deploy_b" => {
+                let n = self.b_runs.fetch_add(1, Ordering::SeqCst) + 1;
+                ToolOutcome::ok(format!("b-run-{n}"))
+            }
+            other => ToolOutcome::error(format!("unknown tool {other}")),
+        }
+    }
+}
+
+struct ChainDiskRunner {
+    store: ArcStore,
+    sessions_dir: PathBuf,
+    model: Arc<ChainModel>,
+    tools: Arc<ChainTools>,
+    clock: Arc<ManualClock>,
+    rng: SeqRng,
+    crash_after_successor_missing_m2: AtomicBool,
+    crash_dual_checkpoint_missing_m2: AtomicBool,
+}
+
+impl ChainDiskRunner {
+    fn new(
+        store: ArcStore,
+        sessions_dir: PathBuf,
+        model: Arc<ChainModel>,
+        tools: Arc<ChainTools>,
+        clock: Arc<ManualClock>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            sessions_dir,
+            model,
+            tools,
+            clock,
+            rng: SeqRng::default(),
+            crash_after_successor_missing_m2: AtomicBool::new(false),
+            crash_dual_checkpoint_missing_m2: AtomicBool::new(false),
+        })
+    }
+
+    fn history_path(&self, session: &str) -> PathBuf {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.sessions_dir.join(format!("{safe}.json"))
+    }
+
+    fn load(&self, session: &str) -> Vec<Message> {
+        std::fs::read_to_string(self.history_path(session))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, session: &str, history: &[Message]) {
+        std::fs::create_dir_all(&self.sessions_dir).unwrap();
+        let body = serde_json::to_string(history).unwrap();
+        std::fs::write(self.history_path(session), body).unwrap();
+    }
+}
+
+impl TurnRunner for ChainDiskRunner {
+    fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: self.model.as_ref(),
+            tools: self.tools.as_ref(),
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel: &req.cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", &req.session_id, "outward", "test-model");
+        cfg.trust = req.sender.effective;
+        let mut history = self.load(&req.session_id);
+        let mut checkpoint = |h: &[Message]| self.save(&req.session_id, h);
+        let observer = TurnObserver {
+            on_delta: None,
+            on_step_complete: Some(&mut checkpoint),
+        };
+        match run_turn_observed(
+            &deps,
+            &cfg,
+            &mut history,
+            Message::user_text(req.text.clone()),
+            observer,
+        ) {
+            Ok(outcome) => {
+                self.save(&req.session_id, &history);
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        }
+    }
+
+    fn resume(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> TurnReply {
+        self.resume_with_disposition(session_id, decision, cancel)
+            .reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: self.model.as_ref(),
+            tools: self.tools.as_ref(),
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", session_id, "outward", "test-model");
+        cfg.trust = decision.actor_trust;
+        let answer = ApprovalAnswer {
+            checkpoint_id: decision.checkpoint_id.clone(),
+            digest: decision.digest.clone(),
+            approved: decision.approved,
+            actor_trust: decision.actor_trust,
+        };
+        let pred_snapshot = ApprovalStore::get(&self.store, &decision.checkpoint_id).unwrap();
+        let mut history = self.load(session_id);
+        let mut commit = |h: &[Message]| -> Result<(), String> {
+            self.save(session_id, h);
+            Ok(())
+        };
+        let report = resume_turn_durable(
+            &deps,
+            &cfg,
+            &mut history,
+            &answer,
+            TurnObserver::default(),
+            Some(&mut commit),
+        );
+        if matches!(report.result, Ok(TurnOutcome::AwaitingApproval(_))) {
+            if self
+                .crash_dual_checkpoint_missing_m2
+                .swap(false, Ordering::SeqCst)
+            {
+                if let Some(mut pred) = pred_snapshot {
+                    let results_a = history[history.len() - 2].content.clone();
+                    pred.stage = ApprovalStage::Executed {
+                        approved: true,
+                        results: results_a,
+                        interrupted: false,
+                    };
+                    self.store.put(&pred).unwrap();
+                }
+                self.save(session_id, &history[..history.len() - 1]);
+                panic!("simulated dual-checkpoint crash before retiring predecessor and saving M2");
+            }
+            if self
+                .crash_after_successor_missing_m2
+                .swap(false, Ordering::SeqCst)
+            {
+                self.save(session_id, &history[..history.len() - 1]);
+                panic!("simulated crash after retiring predecessor A and before daemon saved M2");
+            }
+        }
+        let reply = match report.result {
+            Ok(outcome) => {
+                self.save(session_id, &history);
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(TurnError::HistoryPersist(detail)) => TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail,
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        };
+        ResumeReply {
+            reply,
+            disposition: report.disposition,
+            checkpoint_retired: report.checkpoint_retired,
+        }
+    }
+}
+
+#[test]
+fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = ChainModel::new(Some("status"));
+    let tools = Arc::new(ChainTools::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = ChainDiskRunner::new(store, sessions, model.clone(), tools.clone(), clock.clone());
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+
+    client.send_inbound(&dm("m1", "ship chain")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1);
+    assert!(
+        rec.texts()[0].contains("Run `deploy_a`"),
+        "{:?}",
+        rec.texts()
+    );
+    let cp_a_id = rig.store.list_approvals(None).unwrap()[0].id.clone();
+
+    // Hold the worker on a benign message while Card A stays open, then queue TWO `"1"` replies.
+    client.send_inbound(&dm("m-hold", "status")).unwrap();
+    model.wait_entered();
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    client.send_inbound(&dm("m3", "1")).unwrap();
+    model.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        tools.a_runs.load(Ordering::SeqCst),
+        1,
+        "approval A must execute once"
+    );
+    assert_eq!(
+        tools.b_runs.load(Ordering::SeqCst),
+        0,
+        "stale queued \"1\" sent while A was open must NEVER approve successor B"
+    );
+    let remaining = rig.store.list_approvals(None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].id, cp_a_id);
+    assert_eq!(remaining[0].tool_call.name, "deploy_b");
+    assert!(remaining[0].stage.is_pending());
+    let texts = rec.texts();
+    assert!(
+        texts.iter().any(|t| t.contains("Run `deploy_b`")),
+        "successor Card B was delivered: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("newer approval card appeared after your message was sent")),
+        "stale second \"1\" received a clear refusal notice: {texts:?}"
+    );
+    assert_eq!(host_events(&rig, "approval_binding_mismatch").len(), 1);
+
+    // A fresh `"1"` sent AFTER Card B is open approves B cleanly.
+    client.send_inbound(&dm("m4", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(tools.b_runs.load(Ordering::SeqCst), 1);
+    assert!(rig.store.list_approvals(None).unwrap().is_empty());
+    assert_eq!(
+        rec.texts().last().unwrap(),
+        "chain complete: A and B deployed"
+    );
+    stop(rig, client);
+}
+
+#[test]
+fn typed_reply_sent_before_any_approval_card_existed_never_approves_later_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = ChainModel::new(Some("ship"));
+    let tools = Arc::new(ChainTools::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = ChainDiskRunner::new(store, sessions, model.clone(), tools.clone(), clock.clone());
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+
+    client.send_inbound(&dm("m1", "ship chain")).unwrap();
+    model.wait_entered();
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    model.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        tools.a_runs.load(Ordering::SeqCst),
+        0,
+        "a \"1\" sent before Card A existed must never approve Card A"
+    );
+    let remaining = rig.store.list_approvals(None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].tool_call.name, "deploy_a");
+    assert!(remaining[0].stage.is_pending());
+    assert!(
+        rec.texts()
+            .iter()
+            .any(|t| t.contains("newer approval card appeared after your message was sent")),
+        "{:?}",
+        rec.texts()
+    );
+    stop(rig, client);
+}
+
+// ---- Defect 3: successor history durability & dual-checkpoint crash recovery ---------------
+
+fn run_successor_crash_recovery(dual_checkpoint: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = ChainModel::new(None);
+    let tools = Arc::new(ChainTools::default());
+
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = ChainDiskRunner::new(
+        store1,
+        sessions.clone(),
+        model.clone(),
+        tools.clone(),
+        clock.clone(),
+    );
+    if dual_checkpoint {
+        runner1
+            .crash_dual_checkpoint_missing_m2
+            .store(true, Ordering::SeqCst);
+    } else {
+        runner1
+            .crash_after_successor_missing_m2
+            .store(true, Ordering::SeqCst);
+    }
+    let first = host_on(dir.path(), &clock, runner1.clone());
+    let (client, _rec) = connected(&first);
+
+    client.send_inbound(&dm("m1", "ship chain")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp_a_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(tools.b_runs.load(Ordering::SeqCst), 0);
+    let stored_after_crash = first.store.list_approvals(None).unwrap();
+    if dual_checkpoint {
+        assert_eq!(
+            stored_after_crash.len(),
+            2,
+            "both predecessor A and successor B exist on disk after dual-checkpoint crash"
+        );
+    } else {
+        assert_eq!(stored_after_crash.len(), 1);
+        assert_ne!(stored_after_crash[0].id, cp_a_id);
+    }
+    let pre_restart_history = runner1.load("chat-dm:c1");
+    assert!(
+        !pre_restart_history.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, Block::ToolUse { id, .. } if id == "call-b"))
+        }),
+        "simulated crash must leave on-disk history without M2"
+    );
+
+    stop(first, client);
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = ChainDiskRunner::new(store2, sessions, model, tools.clone(), clock.clone());
+    let second = host_on(dir.path(), &clock, runner2.clone());
+    let (client, rec) = connected(&second);
+    wait_for("recovered successor card", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1, "A never re-runs");
+    assert!(
+        ApprovalStore::get(&second.store, &cp_a_id)
+            .unwrap()
+            .is_none(),
+        "predecessor A is retired on recovery"
+    );
+    assert!(
+        rec.texts().iter().any(|t| t.contains("Run `deploy_b`")),
+        "successor Card B was delivered after restart: {:?}",
+        rec.texts()
+    );
+
+    client.send_inbound(&dm("m3", "1")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(tools.b_runs.load(Ordering::SeqCst), 1);
+    assert!(second.store.list_approvals(None).unwrap().is_empty());
+    assert_eq!(
+        rec.texts().last().unwrap(),
+        "chain complete: A and B deployed"
+    );
+    assert_nothing_dropped(&rec);
+
+    let final_history = runner2.load("chat-dm:c1");
+    let m2_count = final_history
+        .iter()
+        .filter(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, Block::ToolUse { id, .. } if id == "call-b"))
+        })
+        .count();
+    assert_eq!(
+        m2_count, 1,
+        "M2 must be restored cleanly without duplication"
+    );
+    stop(second, client);
+}
+
+#[test]
+fn successor_approval_survives_crash_before_daemon_history_save() {
+    run_successor_crash_recovery(false);
+}
+
+#[test]
+fn successor_approval_survives_dual_checkpoint_crash_before_predecessor_retirement() {
+    run_successor_crash_recovery(true);
+}
+
+// ---- Defect 4: truthful InterruptedUnknown on outage replay & history-save retention -------
+
+struct CrashInToolDeploy {
+    runs: AtomicUsize,
+    crash_first: AtomicBool,
+}
+
+impl ToolExecutor for CrashInToolDeploy {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        if !ctx.approved {
+            return ToolOutcome::error("refused: not approved");
+        }
+        let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.crash_first.swap(false, Ordering::SeqCst) {
+            panic!("simulated crash mid-tool while Executing");
+        }
+        let release = call.input["release"].as_str().unwrap_or("unknown");
+        ToolOutcome::ok(format!("deployed {release}, run {n}"))
+    }
+}
+
+struct TruthfulDiskRunner {
+    store: ArcStore,
+    sessions_dir: PathBuf,
+    model: Arc<ShipModel>,
+    tool: Arc<CrashInToolDeploy>,
+    clock: Arc<ManualClock>,
+    rng: SeqRng,
+    fail_history_save: AtomicBool,
+}
+
+impl TruthfulDiskRunner {
+    fn history_path(&self, session: &str) -> PathBuf {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.sessions_dir.join(format!("{safe}.json"))
+    }
+
+    fn load(&self, session: &str) -> Vec<Message> {
+        std::fs::read_to_string(self.history_path(session))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, session: &str, history: &[Message]) -> Result<(), String> {
+        if self.fail_history_save.load(Ordering::SeqCst) {
+            return Err("simulated disk write failure".into());
+        }
+        std::fs::create_dir_all(&self.sessions_dir).map_err(|e| e.to_string())?;
+        let body = serde_json::to_string(history).map_err(|e| e.to_string())?;
+        std::fs::write(self.history_path(session), body).map_err(|e| e.to_string())
+    }
+}
+
+impl TurnRunner for TruthfulDiskRunner {
+    fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: self.model.as_ref(),
+            tools: self.tool.as_ref(),
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel: &req.cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", &req.session_id, "outward", "test-model");
+        cfg.trust = req.sender.effective;
+        let mut history = self.load(&req.session_id);
+        match run_turn_observed(
+            &deps,
+            &cfg,
+            &mut history,
+            Message::user_text(req.text.clone()),
+            TurnObserver::default(),
+        ) {
+            Ok(outcome) => {
+                if let Err(detail) = self.save(&req.session_id, &history) {
+                    return TurnReply::Failed {
+                        retryable: true,
+                        outage: false,
+                        detail,
+                    };
+                }
+                match outcome {
+                    TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                    TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                        checkpoint_id: cp.id,
+                        digest: cp.digest,
+                        summary: format!("Run `{}`", cp.tool_call.name),
+                        min_trust: cp.min_approver_trust,
+                        expires_at_ms: cp.expires_at_ms,
+                    }),
+                    other => TurnReply::Failed {
+                        retryable: false,
+                        outage: false,
+                        detail: format!("{other:?}"),
+                    },
+                }
+            }
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        }
+    }
+
+    fn resume(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> TurnReply {
+        self.resume_with_disposition(session_id, decision, cancel)
+            .reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let redactor = SecretRedactor::new();
+        let deps = TurnDeps {
+            model: self.model.as_ref(),
+            tools: self.tool.as_ref(),
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &self.store,
+            telemetry: &NullSink,
+            redactor: &redactor,
+            clock: self.clock.as_ref(),
+            rng: &self.rng,
+            cancel,
+        };
+        let mut cfg = TurnConfig::new("testagent", session_id, "outward", "test-model");
+        cfg.trust = decision.actor_trust;
+        let answer = ApprovalAnswer {
+            checkpoint_id: decision.checkpoint_id.clone(),
+            digest: decision.digest.clone(),
+            approved: decision.approved,
+            actor_trust: decision.actor_trust,
+        };
+        let mut history = self.load(session_id);
+        let mut commit = |h: &[Message]| self.save(session_id, h);
+        let report = resume_turn_durable(
+            &deps,
+            &cfg,
+            &mut history,
+            &answer,
+            TurnObserver::default(),
+            Some(&mut commit),
+        );
+        let reply = match report.result {
+            Ok(outcome) => match outcome {
+                TurnOutcome::Completed { text, .. } => TurnReply::Text(text),
+                TurnOutcome::AwaitingApproval(cp) => TurnReply::NeedsApproval(ApprovalPrompt {
+                    checkpoint_id: cp.id,
+                    digest: cp.digest,
+                    summary: format!("Run `{}`", cp.tool_call.name),
+                    min_trust: cp.min_approver_trust,
+                    expires_at_ms: cp.expires_at_ms,
+                }),
+                other => TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: format!("{other:?}"),
+                },
+            },
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(TurnError::HistoryPersist(detail)) => TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail,
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        };
+        ResumeReply {
+            reply,
+            disposition: report.disposition,
+            checkpoint_retired: report.checkpoint_retired,
+        }
+    }
+}
+
+#[test]
+fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = Arc::new(ShipModel::default());
+    let tool = Arc::new(CrashInToolDeploy {
+        runs: AtomicUsize::new(0),
+        crash_first: AtomicBool::new(true),
+    });
+
+    // 1. Start turn -> suspends on `deploy`, approve -> crashes mid-tool in Executing stage.
+    let store1 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner1 = Arc::new(TruthfulDiskRunner {
+        store: store1,
+        sessions_dir: sessions.clone(),
+        model: model.clone(),
+        tool: tool.clone(),
+        clock: clock.clone(),
+        rng: SeqRng::default(),
+        fail_history_save: AtomicBool::new(false),
+    });
+    let first = host_on_with_attempts(dir.path(), &clock, runner1, 5);
+    let (client, _rec) = connected(&first);
+
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T));
+    let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
+
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let after_crash = ApprovalStore::get(&first.store, &cp_id).unwrap().unwrap();
+    assert_eq!(
+        after_crash.stage,
+        ApprovalStage::Executing { approved: true }
+    );
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 1));
+    stop(first, client);
+
+    // 2. Restart #1 with simulated history-save failure: recovery MUST retain the checkpoint
+    // (with Executed + interrupted: true) and MUST NOT record `decisions:resumed`.
+    let store2 = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner2 = Arc::new(TruthfulDiskRunner {
+        store: store2,
+        sessions_dir: sessions,
+        model: model.clone(),
+        tool: tool.clone(),
+        clock: clock.clone(),
+        rng: SeqRng::default(),
+        fail_history_save: AtomicBool::new(true),
+    });
+    let second = host_on_with_attempts(dir.path(), &clock, runner2.clone(), 5);
+    let (client, _rec) = connected(&second);
+    wait_for("history-fail recovery attempt", || {
+        turn(&second, "m2").1 == 2
+    });
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(
+        tool.runs.load(Ordering::SeqCst),
+        1,
+        "interrupted tool must never re-run"
+    );
+    let retained = ApprovalStore::get(&second.store, &cp_id)
+        .unwrap()
+        .expect("checkpoint must be retained when history persistence fails");
+    assert!(matches!(
+        retained.stage,
+        ApprovalStage::Executed {
+            approved: true,
+            interrupted: true,
+            ..
+        }
+    ));
+    assert!(
+        second
+            .store
+            .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+            .unwrap()
+            .is_none(),
+        "host must not mark approval resumed when checkpoint was not retired"
+    );
+
+    // 3. History persistence recovers, but the post-recovery model call hits an outage:
+    // interrupted ToolResult is persisted to disk, checkpoint is retired, and `decisions:resumed`
+    // records `interrupted_unknown`.
+    runner2.fail_history_save.store(false, Ordering::SeqCst);
+    model.set_down(true);
+    clock.advance(60_000);
+    assert_eq!(second.host.poll_outage_replays(), 1);
+    assert!(second.host.wait_idle(T));
+
+    assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
+    let resumed_payload = second
+        .store
+        .side_effect_payload(&format!("decisions:resumed:{}", turn_key("m2")))
+        .unwrap()
+        .expect("decisions:resumed recorded once checkpoint retired");
+    assert_eq!(resumed_payload["disposition"], json!("interrupted_unknown"));
+    assert_eq!(turn(&second, "m2"), (TurnStatus::Pending, 3));
+
+    // 4. Model comes back up -> outage replay MUST NOT claim "It ran, as above", and MUST
+    // explicitly communicate interrupted/unknown execution status.
+    model.set_down(false);
+    clock.advance(240_000);
+    assert_eq!(second.host.poll_outage_replays(), 1);
+    assert!(second.host.wait_idle(T));
+
+    assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 4));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let asked = model.asked.lock().unwrap().clone();
+    let replay_prompt = asked.last().expect("outage replay reached the model");
+    assert!(
+        !replay_prompt.contains("It ran, as above"),
+        "outage replay must NEVER misrepresent an interrupted tool as executed: {replay_prompt}"
+    );
+    assert!(
+        replay_prompt.contains("interrupted mid-flight")
+            && replay_prompt.contains("outcome is unknown"),
+        "outage replay must explicitly state unknown/interrupted status: {replay_prompt}"
+    );
     stop(second, client);
 }

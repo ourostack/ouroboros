@@ -639,3 +639,301 @@ fn side_effect_payload_is_kept_once_per_key() {
         Some(json!({"text": "first"}))
     );
 }
+
+#[test]
+fn concurrent_sqlite_connections_cas_pending_to_executing_allows_exactly_one_winner() {
+    use ouro_core::policy::ApprovalStage;
+    use std::sync::{Arc, Barrier};
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+
+    for round in 0..10u64 {
+        let cp = checkpoint(round * 10);
+        store_a.put(&cp).unwrap();
+
+        let seen_a = store_a
+            .get_approval_with_generation(&cp.id)
+            .unwrap()
+            .unwrap();
+        let seen_b = store_b
+            .get_approval_with_generation(&cp.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen_a.generation, 1);
+        assert_eq!(seen_b.generation, 1);
+        assert!(seen_a.checkpoint.stage.is_pending());
+        assert!(seen_b.checkpoint.stage.is_pending());
+
+        let mut executing = cp.clone();
+        executing.stage = ApprovalStage::Executing { approved: true };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let sa = store_a.clone();
+        let sb = store_b.clone();
+        let ba = Arc::clone(&barrier);
+        let bb = Arc::clone(&barrier);
+        let ea = executing.clone();
+        let eb = executing.clone();
+
+        let t1 = std::thread::spawn(move || {
+            ba.wait();
+            sa.compare_and_swap_approval(seen_a.generation, &ea)
+                .unwrap()
+        });
+        let t2 = std::thread::spawn(move || {
+            bb.wait();
+            sb.compare_and_swap_approval(seen_b.generation, &eb)
+                .unwrap()
+        });
+
+        let w1 = t1.join().unwrap();
+        let w2 = t2.join().unwrap();
+        assert_eq!(
+            usize::from(w1) + usize::from(w2),
+            1,
+            "round {round}: strictly one SQLite connection must win Pending -> Executing CAS"
+        );
+        let after = store_a
+            .get_approval_with_generation(&cp.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.generation, 2);
+        assert_eq!(
+            after.checkpoint.stage,
+            ApprovalStage::Executing { approved: true }
+        );
+    }
+}
+
+#[test]
+fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
+    use ouro_core::exec::{
+        CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StopReason,
+        ToolContext, ToolExecutor, ToolOutcome,
+    };
+    use ouro_core::hooks::Hooks;
+    use ouro_core::message::{ContentBlock, Effect, Message, ToolDescriptor};
+    use ouro_core::policy::{PolicyEngine, StoredApproval};
+    use ouro_core::redact::SecretRedactor;
+    use ouro_core::telemetry::NullSink;
+    use ouro_core::turn::{
+        TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    struct BarrierApprovalStore {
+        inner: ArcStore,
+        barrier: Arc<Barrier>,
+    }
+
+    impl ApprovalStore for BarrierApprovalStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> std::result::Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+
+        fn get(&self, id: &str) -> std::result::Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+
+        fn get_with_generation(
+            &self,
+            id: &str,
+        ) -> std::result::Result<Option<StoredApproval>, ApprovalError> {
+            let res = self.inner.get_with_generation(id)?;
+            if res
+                .as_ref()
+                .is_some_and(|s| s.checkpoint.stage.is_pending())
+            {
+                // Synchronize both racing claimants after reading Pending at generation 1.
+                self.barrier.wait();
+            }
+            Ok(res)
+        }
+
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> std::result::Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> std::result::Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+
+        fn list_session(
+            &self,
+            session_id: &str,
+        ) -> std::result::Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+
+        fn remove(&self, id: &str) -> std::result::Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+    }
+
+    struct DeployModel;
+    impl ModelExecutor for DeployModel {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            _cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let has_result = req.messages.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            });
+            let events = if has_result {
+                vec![
+                    Ok(ModelEvent::TextDelta("deployed".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+            } else {
+                vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "call-1",
+                        "deploy",
+                        json!({"release": "v1"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+            };
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+
+    struct CountingDeploy(Arc<AtomicUsize>);
+    impl ToolExecutor for CountingDeploy {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("deploy", "Deploy", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutcome::ok(format!("run-{n}"))
+        }
+    }
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let clock = ManualClock::new(100);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let redactor = SecretRedactor::new();
+    let tool = CountingDeploy(Arc::clone(&runs));
+    let model = DeployModel;
+
+    let mut cfg = TurnConfig::new("bundle", "sess-race", "outward", "test-model");
+    cfg.trust = Trust::Family;
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tool,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &store_a,
+        telemetry: &NullSink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) =
+        run_turn(&deps, &cfg, &mut history, Message::user_text("ship")).unwrap()
+    else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+
+    let barrier = Arc::new(Barrier::new(2));
+    let spawn_claimant = |store: ArcStore| {
+        let barrier = Arc::clone(&barrier);
+        let runs = Arc::clone(&runs);
+        let mut h = history.clone();
+        let ans = answer.clone();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let wrapped = BarrierApprovalStore {
+                inner: store,
+                barrier,
+            };
+            let clock = ManualClock::new(100);
+            let rng = SeqRng::default();
+            let cancel = CancelToken::new();
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let redactor = SecretRedactor::new();
+            let tool = CountingDeploy(runs);
+            let model = DeployModel;
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tool,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: &wrapped,
+                telemetry: &NullSink,
+                redactor: &redactor,
+                clock: &clock,
+                rng: &rng,
+                cancel: &cancel,
+            };
+            resume_turn_durable(&deps, &cfg, &mut h, &ans, TurnObserver::default(), None)
+        })
+    };
+
+    let r1 = spawn_claimant(store_a).join().unwrap();
+    let r2 = spawn_claimant(store_b).join().unwrap();
+
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for report in [r1, r2] {
+        match report.result {
+            Ok(TurnOutcome::Completed { ref text, .. }) => {
+                assert_eq!(text, "deployed");
+                assert!(report.checkpoint_retired);
+                winners += 1;
+            }
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_))) => {
+                assert!(!report.checkpoint_retired);
+                conflicts += 1;
+            }
+            other => panic!("unexpected concurrent resume result: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1, "strictly one claimant must win");
+    assert_eq!(
+        conflicts, 1,
+        "the losing claimant must fail closed with AlreadyClaimed"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "consequential tool must execute at most once across concurrent SQLite connections"
+    );
+}

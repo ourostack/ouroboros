@@ -20,7 +20,8 @@ use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest as SenseTurnRequest,
+    TurnRunner,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -91,6 +92,14 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
             outage: me.is_outage(),
             detail: err.to_string(),
         },
+        crate::DaemonError::History { .. }
+        | crate::DaemonError::Turn(ouro_core::turn::TurnError::HistoryPersist(_)) => {
+            TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail: err.to_string(),
+            }
+        }
         other => TurnReply::Failed {
             retryable: false,
             outage: false,
@@ -125,6 +134,16 @@ impl TurnRunner for DaemonTurnRunner {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> TurnReply {
+        self.resume_with_disposition(session_id, decision, cancel)
+            .reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
         let answer = ouro_core::policy::ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
             digest: decision.digest.clone(),
@@ -134,14 +153,20 @@ impl TurnRunner for DaemonTurnRunner {
         let mut req = TurnRequest::new(session_id, "");
         req.lane = self.lane;
         req.trust = decision.actor_trust;
-        match self.daemon.resume_with_cancel_arc(
+        let outcome = self.daemon.resume_with_cancel_arc_detailed(
             &req,
             &answer,
             Arc::clone(&self.model),
             cancel.clone(),
-        ) {
+        );
+        let reply = match outcome.result {
             Ok(report) => reply_from_report(report),
             Err(err) => reply_from_error(err),
+        };
+        ResumeReply {
+            reply,
+            disposition: outcome.disposition,
+            checkpoint_retired: outcome.checkpoint_retired,
         }
     }
 }

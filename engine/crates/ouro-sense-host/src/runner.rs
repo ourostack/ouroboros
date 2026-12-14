@@ -12,7 +12,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnOutcome, resume_turn, run_turn_streaming,
+    ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
+    resume_turn_durable, run_turn_streaming,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,6 +64,21 @@ pub enum TurnReply {
     },
 }
 
+/// Result of resuming a suspended approval turn: the reply to deliver plus truthful execution
+/// disposition and whether the underlying approval checkpoint was retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeReply {
+    pub reply: TurnReply,
+    /// What actually happened to the gated tool call (for example `InterruptedUnknown` after
+    /// recovering an `Executing` crash). `None` falls back to the recorded `approved` boolean
+    /// for runners that do not report a finer disposition.
+    pub disposition: Option<ApprovalDisposition>,
+    /// Whether the underlying checkpoint was retired. When `false` (for example after a
+    /// history-persistence failure or CAS conflict), the host retains recovery state instead
+    /// of marking the approval spent.
+    pub checkpoint_retired: bool,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -78,6 +94,21 @@ pub trait TurnRunner: Send + Sync {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> TurnReply;
+
+    /// Resumes a suspended approval turn and reports its truthful execution disposition and
+    /// whether its checkpoint was retired.
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
+        ResumeReply {
+            reply: self.resume(session_id, decision, cancel),
+            disposition: None,
+            checkpoint_retired: true,
+        }
+    }
 }
 
 /// Runs the `ouro_core` turn loop with per-conversation in-memory history.
@@ -137,6 +168,42 @@ impl CoreTurnRunner {
             .insert(session.into(), history);
     }
 
+    fn map_result(result: Result<TurnOutcome, TurnError>) -> TurnReply {
+        match result {
+            Ok(TurnOutcome::Completed { text, .. }) if !text.trim().is_empty() => {
+                TurnReply::Text(text)
+            }
+            Ok(TurnOutcome::AwaitingApproval(cp)) => TurnReply::NeedsApproval(ApprovalPrompt {
+                summary: format!("Run `{}`", cp.tool_call.name),
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                min_trust: cp.min_approver_trust,
+                expires_at_ms: cp.expires_at_ms,
+            }),
+            Ok(TurnOutcome::Completed { .. } | TurnOutcome::Cancelled) => TurnReply::Silent,
+            Ok(other) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: format!("turn ended early: {other:?}"),
+            },
+            Err(TurnError::Model(e)) => TurnReply::Failed {
+                retryable: e.is_outage(),
+                outage: e.is_outage(),
+                detail: e.to_string(),
+            },
+            Err(TurnError::HistoryPersist(detail)) => TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail,
+            },
+            Err(e) => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: e.to_string(),
+            },
+        }
+    }
+
     fn drive(
         &self,
         session_id: &str,
@@ -162,38 +229,11 @@ impl CoreTurnRunner {
         let mut history = self.history(session_id);
         let before = history.len();
         let result = step(&deps, &cfg, &mut history);
-        let reply = match result {
-            Ok(TurnOutcome::Completed { text, .. }) if !text.trim().is_empty() => {
-                TurnReply::Text(text)
-            }
-            Ok(TurnOutcome::AwaitingApproval(cp)) => TurnReply::NeedsApproval(ApprovalPrompt {
-                summary: format!("Run `{}`", cp.tool_call.name),
-                checkpoint_id: cp.id.clone(),
-                digest: cp.digest.clone(),
-                min_trust: cp.min_approver_trust,
-                expires_at_ms: cp.expires_at_ms,
-            }),
-            Ok(TurnOutcome::Completed { .. } | TurnOutcome::Cancelled) => TurnReply::Silent,
-            Ok(other) => TurnReply::Failed {
-                retryable: false,
-                outage: false,
-                detail: format!("turn ended early: {other:?}"),
-            },
-            Err(TurnError::Model(e)) => {
-                // A failed model call leaves no half-turn behind to replay into history.
-                history.truncate(before);
-                TurnReply::Failed {
-                    retryable: e.is_outage(),
-                    outage: e.is_outage(),
-                    detail: e.to_string(),
-                }
-            }
-            Err(e) => TurnReply::Failed {
-                retryable: false,
-                outage: false,
-                detail: e.to_string(),
-            },
-        };
+        if matches!(result, Err(TurnError::Model(_))) {
+            // A failed model call leaves no half-turn behind to replay into history.
+            history.truncate(before);
+        }
+        let reply = Self::map_result(result);
         self.keep(session_id, history);
         reply
     }
@@ -216,14 +256,55 @@ impl TurnRunner for CoreTurnRunner {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> TurnReply {
+        self.resume_with_disposition(session_id, decision, cancel)
+            .reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        decision: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
+        let hooks = Hooks::new(vec![], Arc::clone(&self.redactor));
+        let deps = TurnDeps {
+            model: self.model.as_ref(),
+            tools: self.tools.as_ref(),
+            hooks: &hooks,
+            policy: &self.policy,
+            approvals: self.approvals.as_ref(),
+            telemetry: self.telemetry.as_ref(),
+            redactor: &self.redactor,
+            clock: self.clock.as_ref(),
+            rng: self.rng.as_ref(),
+            cancel,
+        };
+        let mut cfg = TurnConfig::new(&self.bundle_id, session_id, &self.lane, &self.model_name);
+        cfg.trust = decision.actor_trust;
         let answer = ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
             digest: decision.digest.clone(),
             approved: decision.approved,
             actor_trust: decision.actor_trust,
         };
-        self.drive(session_id, decision.actor_trust, cancel, move |d, c, h| {
-            resume_turn(d, c, h, &answer)
-        })
+        let mut history = self.history(session_id);
+        let before = history.len();
+        let report = resume_turn_durable(
+            &deps,
+            &cfg,
+            &mut history,
+            &answer,
+            TurnObserver::default(),
+            None,
+        );
+        if matches!(report.result, Err(TurnError::Model(_))) && !report.checkpoint_retired {
+            history.truncate(before);
+        }
+        self.keep(session_id, history);
+        ResumeReply {
+            reply: Self::map_result(report.result),
+            disposition: report.disposition,
+            checkpoint_retired: report.checkpoint_retired,
+        }
     }
 }

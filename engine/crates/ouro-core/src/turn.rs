@@ -19,10 +19,11 @@ use crate::message::{
 };
 use crate::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStage, ApprovalStore,
-    PolicyDecision, PolicyEngine, peek_answer,
+    PolicyDecision, PolicyEngine, peek_answer_with_generation,
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -42,6 +43,11 @@ const CONTINUE_PROMPT: &str = "Your reply was cut off at the output token limit.
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
+
+/// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
+const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
+    call was executing; its outcome is unknown — verify state before retrying";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -148,6 +154,58 @@ pub enum TurnOutcome {
     },
 }
 
+/// Fallible durable history commit hook invoked before retiring an approval checkpoint.
+pub type OnHistoryCommit<'a> = &'a mut dyn FnMut(&[Message]) -> Result<(), String>;
+
+/// What actually happened to the gated tool call during an approval resume, even when a
+/// follow-up model step later fails (for example during a provider outage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDisposition {
+    /// The approved tool call ran to completion and its result was committed to history.
+    Executed,
+    /// The tool call was denied by the approver and never ran.
+    Denied,
+    /// A prior attempt crashed while the approved tool was executing; its real-world
+    /// outcome is unknown and an interrupted tool result was committed instead.
+    InterruptedUnknown,
+}
+
+/// Outcome of resuming an approval checkpoint, preserving execution disposition and whether
+/// the checkpoint was retired even when a subsequent model or history-persistence step fails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeReport {
+    pub disposition: Option<ApprovalDisposition>,
+    pub checkpoint_retired: bool,
+    pub result: Result<TurnOutcome, TurnError>,
+}
+
+impl ResumeReport {
+    fn ok(
+        disposition: Option<ApprovalDisposition>,
+        checkpoint_retired: bool,
+        outcome: TurnOutcome,
+    ) -> Self {
+        Self {
+            disposition,
+            checkpoint_retired,
+            result: Ok(outcome),
+        }
+    }
+
+    fn failed(
+        disposition: Option<ApprovalDisposition>,
+        checkpoint_retired: bool,
+        err: TurnError,
+    ) -> Self {
+        Self {
+            disposition,
+            checkpoint_retired,
+            result: Err(err),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TurnError {
     #[error(transparent)]
@@ -156,6 +214,8 @@ pub enum TurnError {
     Approval(#[from] ApprovalError),
     #[error("history is not resumable: {0}")]
     NotResumable(String),
+    #[error("failed to persist session history: {0}")]
+    HistoryPersist(String),
 }
 
 fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> TelemetryEvent {
@@ -327,7 +387,14 @@ pub fn run_turn_observed(
         .emit(event(deps, cfg, "turn_start", Level::Info));
     history.push(user);
     let mut usage = Usage::default();
-    let outcome = drive(deps, cfg, history, &mut usage, false, &mut observer)?;
+    let mut no_commit: Option<OnHistoryCommit<'_>> = None;
+    let mut dctx = DriveContext {
+        prior_tool_effect: false,
+        observer: &mut observer,
+        commit_history: &mut no_commit,
+        predecessor_id: None,
+    };
+    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx)?;
     deps.telemetry
         .emit(event(deps, cfg, "turn_end", Level::Info));
     Ok(outcome)
@@ -365,134 +432,280 @@ pub fn resume_turn_streaming(
 /// step to `observer`.
 ///
 /// The checkpoint is never deleted before the approved step executes and its outcome is
-/// durably committed: it transitions `Pending -> Executing -> Executed` before removal so a
-/// crash mid-resume recovers from the persisted step result without re-running a consequential
-/// tool or losing a pending approval.
+/// durably committed: it transitions `Pending -> Executing -> Executed` via atomic CAS before
+/// removal so concurrent claimants can never double-execute and crashes recover without
+/// re-running a consequential tool or losing a pending approval.
 pub fn resume_turn_observed(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     answer: &ApprovalAnswer,
-    mut observer: TurnObserver<'_>,
+    observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    let mut checkpoint = peek_answer(deps.approvals, answer, deps.clock.now_ms())?;
+    resume_turn_durable(deps, cfg, history, answer, observer, None).result
+}
+
+/// Resumes a suspended turn with an optional fallible history-commit hook, returning the
+/// truthful [`ApprovalDisposition`] and whether the answered checkpoint was retired even if
+/// a subsequent model or persistence step fails.
+pub fn resume_turn_durable(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    answer: &ApprovalAnswer,
+    mut observer: TurnObserver<'_>,
+    mut commit_history: Option<OnHistoryCommit<'_>>,
+) -> ResumeReport {
+    let stored = match peek_answer_with_generation(deps.approvals, answer, deps.clock.now_ms()) {
+        Ok(stored) => stored,
+        Err(err) => return ResumeReport::failed(None, false, err.into()),
+    };
+    let checkpoint = stored.checkpoint;
+    let mut generation = stored.generation;
     if checkpoint.session_id != cfg.session_id {
-        return Err(TurnError::NotResumable(format!(
-            "approval belongs to session `{}`, not `{}`",
-            checkpoint.session_id, cfg.session_id
-        )));
+        return ResumeReport::failed(
+            None,
+            false,
+            TurnError::NotResumable(format!(
+                "approval belongs to session `{}`, not `{}`",
+                checkpoint.session_id, cfg.session_id
+            )),
+        );
     }
     let mut usage = Usage::default();
-    match std::mem::take(&mut checkpoint.stage) {
+    let disposition: ApprovalDisposition;
+    match checkpoint.stage.clone() {
         ApprovalStage::Pending => {
-            let calls = pending_calls(history)?;
-            if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id) {
-                return Err(TurnError::NotResumable(
-                    "pending call no longer matches history".into(),
-                ));
-            }
-            persist_checkpoint_stage(
+            let (calls, needs_restore) = match prepare_pending_calls(history, &checkpoint) {
+                Ok(prepared) => prepared,
+                Err(err) => return ResumeReport::failed(None, false, err),
+            };
+            let claimed = match cas_checkpoint_stage(
                 deps,
                 &checkpoint,
+                generation,
                 ApprovalStage::Executing {
                     approved: answer.approved,
                 },
-            )?;
+            ) {
+                Ok(claimed) => claimed,
+                Err(err) => return ResumeReport::failed(None, false, err),
+            };
+            if !claimed {
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_claim_conflict", Level::Warn)
+                        .attr("approval_id", checkpoint.id.as_str())
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+                return ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                );
+            }
+            generation = generation.saturating_add(1);
+            if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                history.push(msg);
+            }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resolved", Level::Info)
                     .attr("approved", answer.approved)
                     .attr("tool", checkpoint.tool_call.name.as_str()),
             );
+            disposition = if answer.approved {
+                ApprovalDisposition::Executed
+            } else {
+                ApprovalDisposition::Denied
+            };
             let mut breaker = LoopBreaker::new(cfg.breaker.clone());
-            let forced = Some((checkpoint.tool_call.clone(), answer.approved));
-            let step = process_calls(
-                deps,
-                cfg,
-                &calls,
-                checkpoint.call_index,
-                checkpoint.completed.clone(),
-                forced,
-                &mut breaker,
-            );
+            let batch = CallBatch {
+                calls: &calls,
+                start: checkpoint.call_index,
+                results: checkpoint.completed.clone(),
+                forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                assistant_message: history.last(),
+                predecessor_id: Some(checkpoint.id.as_str()),
+            };
+            let step = process_calls(deps, cfg, batch, &mut breaker);
             match step {
                 Step::Done(results) | Step::Steered(results) => {
-                    persist_checkpoint_stage(
+                    match cas_checkpoint_stage(
                         deps,
                         &checkpoint,
+                        generation,
                         ApprovalStage::Executed {
                             approved: answer.approved,
                             results: results.clone(),
+                            interrupted: false,
                         },
-                    )?;
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+                    }
                     history.push(Message::user(results));
-                    observer.step_complete(history);
+                    if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                        return ResumeReport::failed(Some(disposition), false, err);
+                    }
                 }
                 Step::Suspended(cp) => {
-                    // The successor checkpoint is already persisted by `process_calls`.
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(TurnOutcome::AwaitingApproval(cp));
+                    // Commit session history durably BEFORE retiring the predecessor checkpoint.
+                    if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                        return ResumeReport::failed(Some(disposition), false, err);
+                    }
+                    if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
+                    return ResumeReport::ok(
+                        Some(disposition),
+                        true,
+                        TurnOutcome::AwaitingApproval(cp),
+                    );
                 }
                 Step::Broken(reason, results) => {
-                    persist_checkpoint_stage(
+                    match cas_checkpoint_stage(
                         deps,
                         &checkpoint,
+                        generation,
                         ApprovalStage::Executed {
                             approved: answer.approved,
                             results: results.clone(),
+                            interrupted: false,
                         },
-                    )?;
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+                    }
                     history.push(Message::user(results));
-                    observer.step_complete(history);
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(TurnOutcome::LoopBroken { reason, usage });
+                    if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                        return ResumeReport::failed(Some(disposition), false, err);
+                    }
+                    if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
+                    return ResumeReport::ok(
+                        Some(disposition),
+                        true,
+                        TurnOutcome::LoopBroken { reason, usage },
+                    );
                 }
                 Step::Cancelled(results) => {
-                    persist_checkpoint_stage(
+                    match cas_checkpoint_stage(
                         deps,
                         &checkpoint,
+                        generation,
                         ApprovalStage::Executed {
                             approved: answer.approved,
                             results: results.clone(),
+                            interrupted: false,
                         },
-                    )?;
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+                    }
                     history.push(Message::user(results));
-                    observer.step_complete(history);
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(TurnOutcome::Cancelled);
+                    if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                        return ResumeReport::failed(Some(disposition), false, err);
+                    }
+                    if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
+                    return ResumeReport::ok(Some(disposition), true, TurnOutcome::Cancelled);
                 }
             }
         }
         ApprovalStage::Executing { approved } => {
             if answer.approved != approved {
-                return Err(TurnError::NotResumable(
-                    "approval was already resolved with a different decision".into(),
-                ));
+                return ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::NotResumable(
+                        "approval was already resolved with a different decision".into(),
+                    ),
+                );
+            }
+            match find_live_successor(
+                deps.approvals,
+                &cfg.session_id,
+                &checkpoint.id,
+                deps.clock.now_ms(),
+            ) {
+                Ok(Some(successor)) => {
+                    let disp = if approved {
+                        ApprovalDisposition::Executed
+                    } else {
+                        ApprovalDisposition::Denied
+                    };
+                    return finish_dual_checkpoint_recovery(
+                        deps,
+                        cfg,
+                        DualRecovery {
+                            predecessor: &checkpoint,
+                            successor,
+                            disposition: disp,
+                        },
+                        history,
+                        &mut observer,
+                        &mut commit_history,
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => return ResumeReport::failed(None, false, err),
             }
             if has_tool_result(history, &checkpoint.tool_call.id) {
+                disposition = if !approved {
+                    ApprovalDisposition::Denied
+                } else if has_interrupted_tool_result(history, &checkpoint.tool_call.id) {
+                    ApprovalDisposition::InterruptedUnknown
+                } else {
+                    ApprovalDisposition::Executed
+                };
                 if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(outcome);
+                    if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
+                    return ResumeReport::ok(Some(disposition), true, outcome);
                 }
                 if history
                     .last()
                     .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
                 {
-                    return Err(TurnError::NotResumable(
-                        "history ends in unanswered tool calls after executing approval".into(),
-                    ));
+                    return ResumeReport::failed(
+                        Some(disposition),
+                        false,
+                        TurnError::NotResumable(
+                            "history ends in unanswered tool calls after executing approval".into(),
+                        ),
+                    );
                 }
             } else {
-                let calls = pending_calls(history)?;
-                if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id)
-                {
-                    return Err(TurnError::NotResumable(
-                        "pending call no longer matches history".into(),
-                    ));
-                }
+                let (calls, needs_restore) = match prepare_pending_calls(history, &checkpoint) {
+                    Ok(prepared) => prepared,
+                    Err(err) => return ResumeReport::failed(None, false, err),
+                };
                 let mut results = checkpoint.completed.clone();
                 let note = if approved {
-                    "interrupted: the process crashed while this approved tool call was \
-                     executing; its outcome is unknown — verify state before retrying"
+                    INTERRUPTED_TOOL_RESULT
                 } else {
                     "denied by the approver"
                 };
@@ -507,16 +720,39 @@ pub fn resume_turn_observed(
                     &mut results,
                     "interrupted by a crash during the previous call",
                 );
-                persist_checkpoint_stage(
+                let interrupted = approved;
+                disposition = if approved {
+                    ApprovalDisposition::InterruptedUnknown
+                } else {
+                    ApprovalDisposition::Denied
+                };
+                match cas_checkpoint_stage(
                     deps,
                     &checkpoint,
+                    generation,
                     ApprovalStage::Executed {
                         approved,
                         results: results.clone(),
+                        interrupted,
                     },
-                )?;
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return ResumeReport::failed(
+                            Some(disposition),
+                            false,
+                            TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                        );
+                    }
+                    Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+                }
+                if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                    history.push(msg);
+                }
                 history.push(Message::user(results));
-                observer.step_complete(history);
+                if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                    return ResumeReport::failed(Some(disposition), false, err);
+                }
                 deps.telemetry.emit(
                     event(deps, cfg, "approval_interrupted_recovered", Level::Warn)
                         .attr("approved", approved)
@@ -524,11 +760,60 @@ pub fn resume_turn_observed(
                 );
             }
         }
-        ApprovalStage::Executed { approved, results } => {
+        ApprovalStage::Executed {
+            approved,
+            results,
+            interrupted,
+        } => {
             if answer.approved != approved {
-                return Err(TurnError::NotResumable(
-                    "approval was already resolved with a different decision".into(),
-                ));
+                return ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::NotResumable(
+                        "approval was already resolved with a different decision".into(),
+                    ),
+                );
+            }
+            disposition = if !approved {
+                ApprovalDisposition::Denied
+            } else if interrupted
+                || is_interrupted_in_blocks(&results, &checkpoint.tool_call.id)
+                || has_interrupted_tool_result(history, &checkpoint.tool_call.id)
+            {
+                ApprovalDisposition::InterruptedUnknown
+            } else {
+                ApprovalDisposition::Executed
+            };
+            match find_live_successor(
+                deps.approvals,
+                &cfg.session_id,
+                &checkpoint.id,
+                deps.clock.now_ms(),
+            ) {
+                Ok(Some(successor)) => {
+                    if !has_tool_result(history, &checkpoint.tool_call.id)
+                        && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
+                    {
+                        if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                            history.push(msg);
+                        }
+                        history.push(Message::user(results));
+                    }
+                    return finish_dual_checkpoint_recovery(
+                        deps,
+                        cfg,
+                        DualRecovery {
+                            predecessor: &checkpoint,
+                            successor,
+                            disposition,
+                        },
+                        history,
+                        &mut observer,
+                        &mut commit_history,
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => return ResumeReport::failed(Some(disposition), false, err),
             }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resumed_from_executed", Level::Info)
@@ -537,59 +822,161 @@ pub fn resume_turn_observed(
             );
             if has_tool_result(history, &checkpoint.tool_call.id) {
                 if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(outcome);
+                    if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
+                    return ResumeReport::ok(Some(disposition), true, outcome);
                 }
                 if history
                     .last()
                     .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
                 {
-                    return Err(TurnError::NotResumable(
-                        "history ends in unanswered tool calls after executed approval".into(),
-                    ));
+                    return ResumeReport::failed(
+                        Some(disposition),
+                        false,
+                        TurnError::NotResumable(
+                            "history ends in unanswered tool calls after executed approval".into(),
+                        ),
+                    );
                 }
-            } else {
-                let matches_pending = pending_calls(history).ok().is_some_and(|calls| {
-                    calls.get(checkpoint.call_index).map(|c| &c.id)
-                        == Some(&checkpoint.tool_call.id)
-                });
-                if matches_pending {
-                    history.push(Message::user(results));
-                    observer.step_complete(history);
-                } else if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                    deps.approvals.remove(&checkpoint.id)?;
-                    return Ok(outcome);
-                } else if !history.last().is_some_and(|m| m.role == Role::User) {
-                    return Err(TurnError::NotResumable(
-                        "pending call no longer matches history".into(),
-                    ));
+            } else if let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint) {
+                if needs_restore && let Some(msg) = checkpoint.assistant_message.clone() {
+                    history.push(msg);
                 }
+                history.push(Message::user(results));
+                if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                    return ResumeReport::failed(Some(disposition), false, err);
+                }
+            } else if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                    return ResumeReport::failed(Some(disposition), false, err.into());
+                }
+                return ResumeReport::ok(Some(disposition), true, outcome);
+            } else if !history.last().is_some_and(|m| m.role == Role::User) {
+                return ResumeReport::failed(
+                    Some(disposition),
+                    false,
+                    TurnError::NotResumable("pending call no longer matches history".into()),
+                );
             }
         }
     }
-    match drive(deps, cfg, history, &mut usage, true, &mut observer) {
+    let mut dctx = DriveContext {
+        prior_tool_effect: true,
+        observer: &mut observer,
+        commit_history: &mut commit_history,
+        predecessor_id: Some(checkpoint.id.as_str()),
+    };
+    match drive(deps, cfg, history, &mut usage, &mut dctx) {
         Ok(outcome) => {
-            deps.approvals.remove(&checkpoint.id)?;
-            Ok(outcome)
+            if let Err(err) = deps.approvals.remove(&checkpoint.id) {
+                return ResumeReport::failed(Some(disposition), false, err.into());
+            }
+            ResumeReport::ok(Some(disposition), true, outcome)
         }
         Err(err) => {
-            // The tool result is already committed in `history`; clear the spent checkpoint while
-            // preserving the original model error for outage retry handling.
-            let _ = deps.approvals.remove(&checkpoint.id);
-            Err(err)
+            if matches!(err, TurnError::HistoryPersist(_)) {
+                // History commit failed: retain the checkpoint so retry never loses the
+                // executed or interrupted tool result.
+                return ResumeReport::failed(Some(disposition), false, err);
+            }
+            // The tool result (or interrupted recovery result) is already committed in
+            // `history`; retire the spent checkpoint while preserving the model error and
+            // truthful disposition for outage retry handling.
+            let retired = deps.approvals.remove(&checkpoint.id).is_ok();
+            ResumeReport::failed(Some(disposition), retired, err)
         }
     }
 }
 
-fn persist_checkpoint_stage(
+fn commit_step(
+    history: &[Message],
+    observer: &mut TurnObserver<'_>,
+    commit_history: &mut Option<OnHistoryCommit<'_>>,
+) -> Result<(), TurnError> {
+    if let Some(commit) = commit_history.as_deref_mut() {
+        commit(history).map_err(TurnError::HistoryPersist)?;
+    }
+    observer.step_complete(history);
+    Ok(())
+}
+
+fn cas_checkpoint_stage(
     deps: &TurnDeps,
     checkpoint: &ApprovalCheckpoint,
+    expected_generation: u64,
     stage: ApprovalStage,
-) -> Result<(), TurnError> {
+) -> Result<bool, TurnError> {
     let mut updated = checkpoint.clone();
     updated.stage = stage;
-    deps.approvals.put(&updated)?;
-    Ok(())
+    Ok(deps
+        .approvals
+        .compare_and_swap(expected_generation, &updated)?)
+}
+
+fn find_live_successor(
+    store: &dyn ApprovalStore,
+    session_id: &str,
+    predecessor_id: &str,
+    now_ms: u64,
+) -> Result<Option<ApprovalCheckpoint>, TurnError> {
+    let all = store.list_session(session_id)?;
+    let Some(cp) = all.into_iter().find(|cp| {
+        cp.id != predecessor_id
+            && cp.stage.is_pending()
+            && cp.predecessor_id.as_deref() == Some(predecessor_id)
+    }) else {
+        return Ok(None);
+    };
+    if now_ms >= cp.expires_at_ms {
+        let _ = store.remove(&cp.id);
+        let _ = store.remove(predecessor_id);
+        return Err(TurnError::Approval(ApprovalError::Expired));
+    }
+    Ok(Some(cp))
+}
+
+struct DualRecovery<'a> {
+    predecessor: &'a ApprovalCheckpoint,
+    successor: ApprovalCheckpoint,
+    disposition: ApprovalDisposition,
+}
+
+fn finish_dual_checkpoint_recovery(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    recovery: DualRecovery<'_>,
+    history: &mut Vec<Message>,
+    observer: &mut TurnObserver<'_>,
+    commit_history: &mut Option<OnHistoryCommit<'_>>,
+) -> ResumeReport {
+    let DualRecovery {
+        predecessor,
+        successor,
+        disposition,
+    } = recovery;
+    if let Some(msg) = successor.assistant_message.as_ref()
+        && !has_assistant_tool_use(history, &successor.tool_call.id)
+        && history.last().is_some_and(|m| m.role == Role::User)
+    {
+        history.push(msg.clone());
+    }
+    if let Err(err) = commit_step(history, observer, commit_history) {
+        return ResumeReport::failed(Some(disposition), false, err);
+    }
+    if let Err(err) = deps.approvals.remove(&predecessor.id) {
+        return ResumeReport::failed(Some(disposition), false, err.into());
+    }
+    deps.telemetry.emit(
+        event(deps, cfg, "approval_dual_checkpoint_recovered", Level::Info)
+            .attr("predecessor_id", predecessor.id.as_str())
+            .attr("successor_id", successor.id.as_str()),
+    );
+    ResumeReport::ok(
+        Some(disposition),
+        true,
+        TurnOutcome::AwaitingApproval(Box::new(successor)),
+    )
 }
 
 fn has_tool_result(history: &[Message], call_id: &str) -> bool {
@@ -602,6 +989,39 @@ fn has_tool_result(history: &[Message], call_id: &str) -> bool {
                 )
             })
     })
+}
+
+fn has_assistant_tool_use(history: &[Message], call_id: &str) -> bool {
+    history.iter().rev().any(|msg| {
+        msg.role == Role::Assistant
+            && msg.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolUse { id, .. } if id == call_id
+                )
+            })
+    })
+}
+
+fn is_interrupted_in_blocks(blocks: &[ContentBlock], call_id: &str) -> bool {
+    blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: true,
+                ..
+            } if tool_use_id == call_id && content.starts_with(INTERRUPTED_TOOL_RESULT_PREFIX)
+        )
+    })
+}
+
+fn has_interrupted_tool_result(history: &[Message], call_id: &str) -> bool {
+    history
+        .iter()
+        .rev()
+        .any(|msg| msg.role == Role::User && is_interrupted_in_blocks(&msg.content, call_id))
 }
 
 fn completed_assistant_reply(
@@ -627,16 +1047,13 @@ fn completed_assistant_reply(
     })
 }
 
-fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
-    let last = history
-        .last()
-        .ok_or_else(|| TurnError::NotResumable("empty history".into()))?;
-    if last.role != crate::message::Role::Assistant || !last.has_tool_use() {
+fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
+    if msg.role != Role::Assistant || !msg.has_tool_use() {
         return Err(TurnError::NotResumable(
             "history does not end in tool calls".into(),
         ));
     }
-    Ok(last
+    Ok(msg
         .tool_uses()
         .into_iter()
         .map(|(id, name, input)| ToolCall {
@@ -645,6 +1062,51 @@ fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
             input: input.clone(),
         })
         .collect())
+}
+
+fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
+    let last = history
+        .last()
+        .ok_or_else(|| TurnError::NotResumable("empty history".into()))?;
+    message_tool_calls(last)
+}
+
+/// Validates that `checkpoint`'s tool call is resumable against `history`, returning the tool
+/// call list and whether `checkpoint.assistant_message` must be appended to `history` (when a
+/// crash interrupted history persistence after the checkpoint was written).
+fn prepare_pending_calls(
+    history: &[Message],
+    checkpoint: &ApprovalCheckpoint,
+) -> Result<(Vec<ToolCall>, bool), TurnError> {
+    if let Ok(calls) = pending_calls(history)
+        && calls.get(checkpoint.call_index).map(|c| &c.id) == Some(&checkpoint.tool_call.id)
+    {
+        return Ok((calls, false));
+    }
+    if has_tool_result(history, &checkpoint.tool_call.id)
+        || has_assistant_tool_use(history, &checkpoint.tool_call.id)
+    {
+        return Err(TurnError::NotResumable(
+            "pending call no longer matches history".into(),
+        ));
+    }
+    let Some(assistant_msg) = checkpoint.assistant_message.as_ref() else {
+        return Err(TurnError::NotResumable(
+            "pending call no longer matches history".into(),
+        ));
+    };
+    if !history.last().is_some_and(|m| m.role == Role::User) {
+        return Err(TurnError::NotResumable(
+            "pending call no longer matches history".into(),
+        ));
+    }
+    let calls = message_tool_calls(assistant_msg)?;
+    if calls.get(checkpoint.call_index).map(|c| &c.id) != Some(&checkpoint.tool_call.id) {
+        return Err(TurnError::NotResumable(
+            "checkpoint assistant message does not match pending call".into(),
+        ));
+    }
+    Ok((calls, true))
 }
 
 fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
@@ -712,16 +1174,22 @@ fn deliver_steering(deps: &TurnDeps, cfg: &TurnConfig, history: &mut Vec<Message
     true
 }
 
+struct DriveContext<'a, 'b> {
+    prior_tool_effect: bool,
+    observer: &'a mut TurnObserver<'b>,
+    commit_history: &'a mut Option<OnHistoryCommit<'b>>,
+    predecessor_id: Option<&'a str>,
+}
+
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     usage: &mut Usage,
-    prior_tool_effect: bool,
-    observer: &mut TurnObserver<'_>,
+    dctx: &mut DriveContext<'_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::new(cfg.breaker.clone());
-    let mut ran_tool = prior_tool_effect;
+    let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
     // A reply cut off by `max_tokens`: the text so far, whether this step continues it, and
@@ -753,7 +1221,7 @@ fn drive(
             });
         }
         if deliver_steering(deps, cfg, history) {
-            observer.step_complete(history);
+            commit_step(history, dctx.observer, dctx.commit_history)?;
         }
         let mut req_messages = history.clone();
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
@@ -775,7 +1243,7 @@ fn drive(
         let stream = deps.model.complete(&request, deps.cancel)?;
         // A continuation streams straight on from the cut-off text, with no step separator.
         let joins_previous = continuing;
-        let response = match observer.on_delta.as_deref_mut() {
+        let response = match dctx.observer.on_delta.as_deref_mut() {
             Some(cb) => {
                 let mut emitted_this_step = false;
                 let resp = collect_response_streaming(stream, |chunk| {
@@ -840,14 +1308,14 @@ fn drive(
                     event(deps, cfg, "max_tokens_continuation", Level::Info)
                         .attr("continuation", continuations),
                 );
-                observer.step_complete(history);
+                commit_step(history, dctx.observer, dctx.commit_history)?;
                 continue;
             }
             let truncated = stop == StopReason::MaxTokens;
             let mut reply = std::mem::take(&mut continued);
             reply.push_str(&text);
             if truncated {
-                if let Some(cb) = observer.on_delta.as_deref_mut() {
+                if let Some(cb) = dctx.observer.on_delta.as_deref_mut() {
                     cb(&format!(
                         "{}{TRUNCATION_MARKER}",
                         if emitted_prior_step { "\n\n" } else { "" }
@@ -863,7 +1331,7 @@ fn drive(
                 );
             }
             history.push(message);
-            observer.step_complete(history);
+            commit_step(history, dctx.observer, dctx.commit_history)?;
             return Ok(TurnOutcome::Completed {
                 text: reply,
                 steps: breaker.steps(),
@@ -874,16 +1342,29 @@ fn drive(
         continuing = false;
         continued.clear();
         history.push(message);
-        match process_calls(deps, cfg, &calls, 0, Vec::new(), None, &mut breaker) {
+        let batch = CallBatch {
+            calls: &calls,
+            start: 0,
+            results: Vec::new(),
+            forced: None,
+            assistant_message: history.last(),
+            predecessor_id: dctx.predecessor_id,
+        };
+        match process_calls(deps, cfg, batch, &mut breaker) {
             Step::Done(results) | Step::Steered(results) => {
                 ran_tool = true;
                 history.push(Message::user(results));
-                observer.step_complete(history);
+                commit_step(history, dctx.observer, dctx.commit_history)?;
             }
-            Step::Suspended(cp) => return Ok(TurnOutcome::AwaitingApproval(cp)),
+            Step::Suspended(cp) => {
+                // Flush the assistant tool-call message to history durably BEFORE returning
+                // the successor checkpoint (and before retiring any predecessor checkpoint).
+                commit_step(history, dctx.observer, dctx.commit_history)?;
+                return Ok(TurnOutcome::AwaitingApproval(cp));
+            }
             Step::Broken(reason, results) => {
                 history.push(Message::user(results));
-                observer.step_complete(history);
+                commit_step(history, dctx.observer, dctx.commit_history)?;
                 deps.telemetry.emit(
                     event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()),
                 );
@@ -894,7 +1375,7 @@ fn drive(
             }
             Step::Cancelled(results) => {
                 history.push(Message::user(results));
-                observer.step_complete(history);
+                commit_step(history, dctx.observer, dctx.commit_history)?;
                 return Ok(TurnOutcome::Cancelled);
             }
         }
@@ -1080,6 +1561,15 @@ fn settle(
     content
 }
 
+struct CallBatch<'a> {
+    calls: &'a [ToolCall],
+    start: usize,
+    results: Vec<ContentBlock>,
+    forced: Option<(ToolCall, bool)>,
+    assistant_message: Option<&'a Message>,
+    predecessor_id: Option<&'a str>,
+}
+
 /// Executes one assistant message's tool calls and returns their results in call order.
 ///
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
@@ -1091,12 +1581,17 @@ fn settle(
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    calls: &[ToolCall],
-    start: usize,
-    mut results: Vec<ContentBlock>,
-    mut forced: Option<(ToolCall, bool)>,
+    batch: CallBatch<'_>,
     breaker: &mut LoopBreaker,
 ) -> Step {
+    let CallBatch {
+        calls,
+        start,
+        mut results,
+        mut forced,
+        assistant_message,
+        predecessor_id,
+    } = batch;
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
@@ -1184,7 +1679,7 @@ fn process_calls(
         let Some(call) = approval else {
             continue;
         };
-        let cp = ApprovalCheckpoint::new(
+        let mut cp = ApprovalCheckpoint::new(
             deps.rng,
             &cfg.bundle_id,
             &cfg.session_id,
@@ -1194,6 +1689,8 @@ fn process_calls(
             i,
             results.clone(),
         );
+        cp.assistant_message = assistant_message.cloned();
+        cp.predecessor_id = predecessor_id.map(str::to_string);
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
             let content = settle(deps, cfg, &call, out, &[], &mut results);
