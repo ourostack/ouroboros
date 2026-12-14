@@ -3859,6 +3859,13 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
         attachments: Vec::new(),
     };
     let legacy_payload = serde_json::to_value(&legacy_text_only_params).unwrap();
+    let legacy_digest: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(ouro_sense_sdk::canonical_json(&legacy_payload).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
     seed_store
         .save_side_effect_payload(&out_key, &legacy_payload)
         .unwrap();
@@ -3867,7 +3874,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
             &SideEffectAttempt {
                 idempotency_key: &out_key,
                 action: method::OUTBOUND,
-                digest: "legacy-a-digest",
+                digest: &legacy_digest,
                 supports_idempotency: true,
                 can_reconcile: false,
             },
@@ -5611,4 +5618,300 @@ fn transient_snapshot_read_error_after_unknown_or_already_claimed_retries_cleanl
         assert!(!prompt.contains("It ran, as above"), "{label}: {prompt}");
         stop(rig, client);
     }
+}
+
+#[test]
+fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sending_or_marking_delivered()
+ {
+    use ouro_arc::SideEffectStatus;
+    use ouro_core::policy::StoredApproval;
+    use sha2::{Digest, Sha256};
+
+    /// Simulates a deduplicating sense (like Telegram or iMessage) that already delivered
+    /// ordinary text under `cached_key` before a crash and would return its cached receipt
+    /// without displaying the approval card if startup recovery resent under `cached_key`.
+    struct CachedReceiptSense {
+        cached_key: String,
+        cached_key_sends: AtomicUsize,
+        outbound: Mutex<Vec<OutboundParams>>,
+    }
+
+    impl CachedReceiptSense {
+        fn new(cached_key: String) -> Arc<Self> {
+            Arc::new(Self {
+                cached_key,
+                cached_key_sends: AtomicUsize::new(0),
+                outbound: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.text.clone())
+                .collect()
+        }
+    }
+
+    impl SenseHandler for CachedReceiptSense {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if p.idempotency_key == self.cached_key {
+                self.cached_key_sends.fetch_add(1, Ordering::SeqCst);
+                self.outbound.lock().unwrap().push(p);
+                return Ok(DeliveryReceipt {
+                    external_message_id: "cached-ordinary-text-receipt".into(),
+                    delivered_at: START_MS,
+                });
+            }
+            self.outbound.lock().unwrap().push(p);
+            Ok(DeliveryReceipt {
+                external_message_id: "ext-fresh".into(),
+                delivered_at: START_MS + 1,
+            })
+        }
+
+        fn typing(&self, _p: TypingParams) {}
+        fn pause(&self, _paused: bool) {}
+        fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+            ActionResult::ok(&r.request_id, json!({"done": true}))
+        }
+        fn cancel_action(&self, _id: &str) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let seed_store = ArcStore::open_bundle(dir.path()).unwrap();
+
+    let call_a = ToolCall {
+        id: "call-mismatch-a".into(),
+        name: "deploy".into(),
+        input: json!({"release": "v11"}),
+    };
+    let cp_a = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "testagent",
+        "chat-dm:c1",
+        &call_a,
+        START_MS,
+        15 * 60 * 1000,
+        0,
+        Vec::new(),
+    );
+    seed_store.put(&cp_a).unwrap();
+
+    let key = turn_key("m-mismatch-attempted");
+    let out_key = format!("out:{key}:1");
+    let inbound_params = dm("m-mismatch-attempted", "ship v11");
+    seed_store
+        .record_inbound(
+            &InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &json!({
+                    "sense_id": "chat",
+                    "key": key,
+                    "params": inbound_params,
+                    "bound_approval": null,
+                }),
+            },
+            START_MS,
+        )
+        .unwrap();
+    seed_store.begin_turn(&key, 5, START_MS).unwrap();
+
+    // Seed `side_effect_payloads` with Approval A's payload (Approval kind bound to A's
+    // `(checkpoint_id, digest)`), while `side_effect_journal` holds an unreceipted `attempted`
+    // row carrying an ordinary-text digest under the exact same outbound key!
+    let approval_params = OutboundParams {
+        meta: ouro_sense_host::link::SenseLink::blank_meta(),
+        idempotency_key: out_key.clone(),
+        transport: "chat-dm".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Approval needed\nRun `deploy`\nReply 1 to Approve or 2 to Deny.".into(),
+        composed_ui: None,
+        attachments: Vec::new(),
+    };
+    let approval_payload = serde_json::to_value(&approval_params).unwrap();
+    assert!(
+        seed_store
+            .save_side_effect_payload_with_approval(
+                &out_key,
+                &approval_payload,
+                Some((&cp_a.id, &cp_a.digest)),
+            )
+            .unwrap()
+    );
+
+    let ordinary_text_params = OutboundParams {
+        text: "ordinary text previously sent under this key".into(),
+        ..approval_params
+    };
+    let ordinary_payload = serde_json::to_value(&ordinary_text_params).unwrap();
+    let ordinary_digest: String =
+        Sha256::digest(ouro_sense_sdk::canonical_json(&ordinary_payload).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    let approval_digest: String =
+        Sha256::digest(ouro_sense_sdk::canonical_json(&approval_payload).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    assert_ne!(ordinary_digest, approval_digest);
+
+    seed_store
+        .begin_side_effect(
+            &SideEffectAttempt {
+                idempotency_key: &out_key,
+                action: method::OUTBOUND,
+                digest: &ordinary_digest,
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            START_MS,
+        )
+        .unwrap();
+
+    seed_store.incr_counter("decisions:opened", 1).unwrap();
+    seed_card(
+        &seed_store,
+        1,
+        json!({
+            "kind": "approval",
+            "conversation": "chat-dm:c1",
+            "session_id": "chat-dm:c1",
+            "out_key": out_key,
+            "checkpoint_id": cp_a.id,
+            "digest": cp_a.digest,
+            "summary": "Run `deploy`",
+            "min_trust": "friend",
+            "expires_at_ms": cp_a.expires_at_ms,
+            "ui": approval_ui(),
+        }),
+    );
+    drop(seed_store);
+
+    // 1. Run startup recovery against a sense that WOULD return a cached receipt for `out_key`.
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_c = Arc::clone(&resumes);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_c = Arc::clone(&runs);
+    let mut runner = echo_runner();
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(move |_, _| {
+        runs_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("must not replay quarantined turn".into())
+    });
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |_| {
+        resumes_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("must not approve unseen A".into())
+    });
+
+    let sense = CachedReceiptSense::new(out_key.clone());
+    let first = host_on_with_attempts(dir.path(), &clock, runner, 5);
+    let client = connect_custom(&first.host, "chat", "tok-chat", text_caps(), sense.clone());
+    wait_for(
+        "mismatched attempted outbound quarantined and alerted",
+        || {
+            first
+                .store
+                .get_side_effect(&out_key)
+                .unwrap()
+                .is_some_and(|r| r.status == SideEffectStatus::Unknown)
+                && host_events(&first, "alert").iter().any(|e| {
+                    attr(e, "kind") == "outbound_digest_mismatch"
+                        && attr(e, "key") == out_key.as_str()
+                })
+        },
+    );
+    assert!(first.host.wait_idle(T));
+
+    assert_eq!(
+        sense.cached_key_sends.load(Ordering::SeqCst),
+        0,
+        "startup recovery must NEVER resend a digest-mismatched outbound entry under the same key"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "turn with quarantined approval outbound must remain deferred"
+    );
+    let rec = first.store.get_side_effect(&out_key).unwrap().unwrap();
+    assert_eq!(rec.status, SideEffectStatus::Unknown);
+    assert!(rec.receipt.is_none(), "no receipt may be recorded: {rec:?}");
+    assert!(
+        first
+            .store
+            .side_effect_payload(&format!("decisions:delivered:{}", cp_a.id))
+            .unwrap()
+            .is_none(),
+        "quarantined mismatch must NEVER write decisions:delivered for approval A"
+    );
+    let alerts = first.host.take_alerts();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.kind == "outbound_digest_mismatch" && a.key == out_key),
+        "expected outbound_digest_mismatch alert for {out_key}, got {alerts:?}"
+    );
+
+    // 2. Typed `"1"` MUST NOT approve unseen A!
+    client.send_inbound(&dm("m-try-1", "1")).unwrap();
+    assert!(first.host.wait_idle(T));
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        0,
+        "typed \"1\" must NEVER approve unseen A after quarantined digest mismatch"
+    );
+    assert!(
+        sense
+            .texts()
+            .last()
+            .is_some_and(|t| t.contains("hasn't been delivered yet")),
+        "expected undelivered refusal, got {:?}",
+        sense.texts()
+    );
+    let cp_still_pending: Option<StoredApproval> =
+        first.store.get_approval_with_generation(&cp_a.id).unwrap();
+    assert!(
+        cp_still_pending.is_some_and(|s| s.checkpoint.stage.is_pending()),
+        "approval A must remain Pending"
+    );
+    stop(first, client);
+
+    // 3. Even after a second restart/reconnect, A remains quarantined and unapprovable by `"1"`.
+    let resumes2 = Arc::new(AtomicUsize::new(0));
+    let resumes2_c = Arc::clone(&resumes2);
+    let mut runner2 = echo_runner();
+    Arc::get_mut(&mut runner2).unwrap().resume = Box::new(move |_| {
+        resumes2_c.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("must not approve unseen A after restart".into())
+    });
+    let second = host_on_with_attempts(dir.path(), &clock, runner2, 5);
+    let client2 = connect_custom(&second.host, "chat", "tok-chat", text_caps(), sense.clone());
+    client2.send_inbound(&dm("m-try-2", "1")).unwrap();
+    assert!(second.host.wait_idle(T));
+    assert_eq!(sense.cached_key_sends.load(Ordering::SeqCst), 0);
+    assert_eq!(resumes2.load(Ordering::SeqCst), 0);
+    assert!(
+        second
+            .store
+            .side_effect_payload(&format!("decisions:delivered:{}", cp_a.id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(sense.texts().len(), 2, "{:?}", sense.texts());
+    assert!(
+        sense
+            .texts()
+            .last()
+            .is_some_and(|t| t.contains("hasn't been delivered yet")),
+        "{:?}",
+        sense.texts()
+    );
+    stop(second, client2);
 }

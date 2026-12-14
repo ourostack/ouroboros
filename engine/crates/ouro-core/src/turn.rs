@@ -716,6 +716,87 @@ pub fn resume_turn_durable_with_liveness(
                 )),
             );
         }
+        let retained_predecessor = match find_retained_predecessor(
+            deps.approvals,
+            &cfg.session_id,
+            &checkpoint,
+            history,
+        ) {
+            Ok(pred) => pred,
+            Err(err) => return ResumeReport::failed(None, false, err),
+        };
+        if let Some(predecessor) = retained_predecessor {
+            if let ApprovalStage::Executing {
+                owner_pid,
+                owner_host,
+                claim_id,
+                lease_expires_at_ms,
+                ..
+            } = &predecessor.stage
+                && is_execution_owner_live(
+                    *owner_pid,
+                    owner_host,
+                    claim_id,
+                    *lease_expires_at_ms,
+                    now_ms,
+                    local_host_id(),
+                    pid_alive,
+                )
+            {
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_execution_in_progress", Level::Warn)
+                        .attr("approval_id", checkpoint.id.as_str())
+                        .attr("predecessor_id", predecessor.id.as_str())
+                        .attr("owner_pid", *owner_pid)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+                return ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                );
+            }
+            let pred_disp = resolve_predecessor_disposition(&checkpoint, &predecessor, history);
+            if let ApprovalStage::Executed { results, .. } = &predecessor.stage
+                && !current_turn_has_tool_result_for(history, &predecessor)
+                && let Ok((_, needs_restore)) = prepare_pending_calls(history, &predecessor)
+            {
+                if needs_restore && let Some(msg) = checkpoint_assistant_message(&predecessor) {
+                    history.push(msg);
+                }
+                history.push(Message::user(results.clone()));
+            }
+            preserve_expired_checkpoint_in_history(&checkpoint, history);
+            // Commit completed predecessor execution evidence FIRST; if history persistence
+            // fails, retain BOTH checkpoints so no completed tool output is ever lost.
+            if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
+                return ResumeReport::failed(Some(ApprovalDisposition::Expired), false, err);
+            }
+            // Atomically write BOTH dispositions AND delete BOTH checkpoints in ONE SQLite
+            // IMMEDIATE transaction so direct expiry of B can never drop B's carried
+            // `predecessor_disposition` while leaving predecessor A on disk.
+            if let Err(err) = deps.approvals.retire_many_with_dispositions(&[
+                (checkpoint.id.as_str(), ApprovalDisposition::Expired),
+                (predecessor.id.as_str(), pred_disp),
+            ]) {
+                return ResumeReport::failed(Some(ApprovalDisposition::Expired), false, err.into());
+            }
+            deps.telemetry.emit(
+                event(
+                    deps,
+                    cfg,
+                    "approval_dual_checkpoint_expired_recovered",
+                    Level::Warn,
+                )
+                .attr("predecessor_id", predecessor.id.as_str())
+                .attr("successor_id", checkpoint.id.as_str()),
+            );
+            return ResumeReport::failed(
+                Some(ApprovalDisposition::Expired),
+                true,
+                TurnError::Approval(ApprovalError::Expired),
+            );
+        }
         if !checkpoint.completed.is_empty() {
             preserve_expired_checkpoint_in_history(&checkpoint, history);
             if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
@@ -1469,6 +1550,118 @@ fn find_successor(
     Ok(Successor::Live(cp))
 }
 
+fn blocks_have_tool_result(blocks: &[ContentBlock], call_id: &str) -> bool {
+    blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call_id
+        )
+    })
+}
+
+fn is_same_turn_predecessor(
+    cand: &ApprovalCheckpoint,
+    successor: &ApprovalCheckpoint,
+    history: &[Message],
+) -> bool {
+    let same_step_id = successor.assistant_message_id.is_some()
+        && cand.assistant_message_id == successor.assistant_message_id;
+    let same_step_idx = successor.assistant_message_id.is_none()
+        && cand.assistant_message_id.is_none()
+        && successor.assistant_message_index.is_some()
+        && cand.assistant_message_index == successor.assistant_message_index
+        && cand
+            .assistant_message
+            .as_ref()
+            .is_some_and(|a| successor.assistant_message.as_ref().is_some_and(|b| a == b));
+    if (same_step_id || same_step_idx) && cand.call_index < successor.call_index {
+        return true;
+    }
+    let step_ids_compatible = match (
+        cand.assistant_message_id.as_deref(),
+        successor.assistant_message_id.as_deref(),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    let assistant_msgs_compatible = match (
+        cand.assistant_message.as_ref(),
+        successor.assistant_message.as_ref(),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    if cand.call_index < successor.call_index
+        && step_ids_compatible
+        && assistant_msgs_compatible
+        && blocks_have_tool_result(&successor.completed, &cand.tool_call.id)
+    {
+        return true;
+    }
+    if matches!(cand.stage, ApprovalStage::Executed { .. }) {
+        let turn_start = current_turn_start(history);
+        if originating_assistant_index(history, cand).is_some_and(|idx| idx >= turn_start)
+            && current_turn_has_tool_result_for(history, cand)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locates any retained predecessor checkpoint A left on disk when successor checkpoint B is
+/// targeted directly (for example via delayed CLI or control-API expiry). Uses B's explicit
+/// `predecessor_id` when present, and falls back to scanning session checkpoints in the same
+/// turn for legacy pre-upgrade checkpoints lacking `predecessor_id`.
+fn find_retained_predecessor(
+    store: &dyn ApprovalStore,
+    session_id: &str,
+    successor: &ApprovalCheckpoint,
+    history: &[Message],
+) -> Result<Option<ApprovalCheckpoint>, TurnError> {
+    if let Some(pred_id) = successor.predecessor_id.as_deref() {
+        if pred_id == successor.id {
+            return Ok(None);
+        }
+        return Ok(store
+            .get(pred_id)?
+            .filter(|pred| pred.session_id == session_id && !pred.stage.is_pending()));
+    }
+    let all = store.list_session(session_id)?;
+    Ok(all.into_iter().find(|cand| {
+        cand.id != successor.id
+            && !cand.stage.is_pending()
+            && is_same_turn_predecessor(cand, successor, history)
+    }))
+}
+
+fn resolve_predecessor_disposition(
+    successor: &ApprovalCheckpoint,
+    predecessor: &ApprovalCheckpoint,
+    history: &[Message],
+) -> ApprovalDisposition {
+    if let Some(disp) = successor.predecessor_disposition {
+        return disp;
+    }
+    match &predecessor.stage {
+        ApprovalStage::Executed {
+            approved,
+            results,
+            interrupted,
+            disposition,
+        } => disposition.unwrap_or_else(|| {
+            derive_disposition_from_results(*approved, *interrupted, results, history, predecessor)
+        }),
+        ApprovalStage::Executing { approved, .. } => derive_successor_predecessor_disposition(
+            *approved,
+            &successor.completed,
+            history,
+            predecessor,
+        ),
+        ApprovalStage::Pending => ApprovalDisposition::Executed,
+    }
+}
+
 fn checkpoint_assistant_message(cp: &ApprovalCheckpoint) -> Option<Message> {
     let mut msg = cp.assistant_message.clone()?;
     if msg.id.is_none() {
@@ -1500,11 +1693,11 @@ fn preserve_expired_checkpoint_in_history(
             msg.id.as_deref() == Some(target_id) && assistant_matches_checkpoint(msg, expired)
         })
     } else if let Some(idx) = expired.assistant_message_index {
-        // Secondary fallback for legacy checkpoints lacking `assistant_message_id`.
-        history
-            .get(idx)
-            .is_some_and(|msg| assistant_matches_checkpoint(msg, expired))
-            .then_some(idx)
+        // Secondary fallback for legacy index-only checkpoints lacking `assistant_message_id`:
+        // verify exact `idx` first, then fall back to a collision-safe tail scan across
+        // `turn_start..=min(idx, len - 1)` when mid-turn prefix compaction shifted indices
+        // downward.
+        legacy_indexed_assistant_index(history, expired, idx)
     } else if batch_start > turn_start
         && assistant_matches_checkpoint(&history[batch_start - 1], expired)
     {
@@ -1764,13 +1957,87 @@ fn batch_has_all_tool_results(assistant_msg: &Message, batch: &[Message]) -> boo
     !calls.is_empty() && calls.iter().all(|c| batch_has_tool_result(batch, &c.id))
 }
 
+/// Resolves the originating assistant message index for a legacy pre-upgrade checkpoint
+/// carrying `assistant_message_id: None` and `assistant_message_index: Some(idx)`.
+///
+/// Checks exact `history.get(idx)` first (rejecting entries already followed by a complete
+/// batch of tool results and a later message/turn). If `idx` is absent or no longer matches
+/// (for example after mid-turn prefix compaction shifted indices downward), falls back to a
+/// collision-safe scan over `turn_start..=min(idx, len - 1)` matching ONLY a uniquely
+/// identifiable trailing uncompacted assistant message whose tool calls match `cp` and which
+/// is neither followed by a complete batch + later message nor (for a `Pending` checkpoint)
+/// already carrying a non-expired tool result for `cp.tool_call.id`.
+fn legacy_indexed_assistant_index(
+    history: &[Message],
+    cp: &ApprovalCheckpoint,
+    idx: usize,
+) -> Option<usize> {
+    if let Some(msg) = history.get(idx)
+        && assistant_matches_checkpoint(msg, cp)
+    {
+        let batch = contiguous_result_batch(history, idx);
+        let batch_end = idx + 1 + batch.len();
+        let full_results_then_later =
+            batch_end < history.len() && batch_has_all_tool_results(msg, batch);
+        let only_final_reply_follows = batch_end + 1 == history.len()
+            && history
+                .get(batch_end)
+                .is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+        if !full_results_then_later || (!cp.stage.is_pending() && only_final_reply_follows) {
+            return Some(idx);
+        }
+    }
+    if history.is_empty() {
+        return None;
+    }
+    let turn_start = current_turn_start(history);
+    let upper = idx.min(history.len() - 1);
+    if turn_start > upper {
+        return None;
+    }
+    let mut matched: Option<usize> = None;
+    for cand_idx in turn_start..=upper {
+        let msg = &history[cand_idx];
+        if !assistant_matches_checkpoint(msg, cp) {
+            continue;
+        }
+        let batch = contiguous_result_batch(history, cand_idx);
+        let batch_end = cand_idx + 1 + batch.len();
+        let only_final_reply_follows = batch_end + 1 == history.len()
+            && history
+                .get(batch_end)
+                .is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+        let is_trailing = if cp.stage.is_pending() {
+            batch_end == history.len()
+        } else {
+            batch_end == history.len() || only_final_reply_follows
+        };
+        if !is_trailing {
+            continue;
+        }
+        if cp.stage.is_pending()
+            && !batch.is_empty()
+            && batch_has_tool_result(batch, &cp.tool_call.id)
+            && !batch_has_expired_tool_result(batch, &cp.tool_call.id)
+        {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(cand_idx);
+    }
+    matched
+}
+
 /// Locates `cp`'s originating assistant message index in `history`.
 ///
 /// When `cp.assistant_message_id` is `Some(target_id)`, finds the exact assistant message
 /// carrying `id == target_id` anywhere in `history` (surviving mid-turn prefix compaction
 /// that shifts absolute indices, while never colliding with an earlier identical same-turn
-/// step). Falls back to `cp.assistant_message_index` for legacy checkpoints lacking
-/// `assistant_message_id`, and finally to current-turn backward scanning when both are `None`.
+/// step). Falls back to `cp.assistant_message_index` (with collision-safe compaction fallback)
+/// for legacy checkpoints lacking `assistant_message_id`, and finally to current-turn backward
+/// scanning when both are `None`.
 fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> Option<usize> {
     if let Some(target_id) = cp.assistant_message_id.as_deref() {
         return history.iter().rposition(|msg| {
@@ -1778,10 +2045,7 @@ fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> 
         });
     }
     if let Some(idx) = cp.assistant_message_index {
-        return history
-            .get(idx)
-            .is_some_and(|msg| assistant_matches_checkpoint(msg, cp))
-            .then_some(idx);
+        return legacy_indexed_assistant_index(history, cp, idx);
     }
     let turn_start = current_turn_start(history);
     for idx in (turn_start..history.len()).rev() {
@@ -1971,10 +2235,11 @@ fn prepare_pending_calls(
         history
             .last()
             .is_some_and(|last| last.id.as_deref() == Some(target_id))
+    } else if let Some(idx) = checkpoint.assistant_message_index {
+        !history.is_empty()
+            && legacy_indexed_assistant_index(history, checkpoint, idx) == Some(history.len() - 1)
     } else {
-        checkpoint
-            .assistant_message_index
-            .is_none_or(|idx| history.len() == idx + 1)
+        true
     };
     if tail_matches
         && let Ok(calls) = pending_calls(history)

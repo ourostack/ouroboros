@@ -397,15 +397,21 @@ fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
         composed_ui: None,
         attachments: vec![],
     };
-    rig.store
-        .save_side_effect_payload(key, &serde_json::to_value(&params).unwrap())
-        .unwrap();
+    let payload = serde_json::to_value(&params).unwrap();
+    let digest: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(ouro_sense_sdk::canonical_json(&payload).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    rig.store.save_side_effect_payload(key, &payload).unwrap();
     rig.store
         .begin_side_effect(
             &ouro_arc::SideEffectAttempt {
                 idempotency_key: key,
                 action: "sense.outbound",
-                digest: "d",
+                digest: &digest,
                 supports_idempotency: supports,
                 can_reconcile: false,
             },

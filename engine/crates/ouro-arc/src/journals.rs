@@ -762,6 +762,32 @@ impl ArcStore {
         })
     }
 
+    /// Quarantines an `attempted` side-effect record as `unknown` (for example when crash
+    /// recovery detects a digest mismatch between `side_effect_journal` and its stored
+    /// payload) so subsequent restarts never schedule a same-key retry for it.
+    pub fn quarantine_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            match rec.status {
+                SideEffectStatus::Unknown => Ok(()),
+                SideEffectStatus::Attempted => {
+                    set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
+                    flight(
+                        tx,
+                        now_ms,
+                        "side_effect.unknown",
+                        &require_side_effect(tx, key)?,
+                    )
+                }
+                _ => Err(not_allowed(
+                    key,
+                    &rec,
+                    "only `attempted` records can be quarantined",
+                )),
+            }
+        })
+    }
+
     /// Journals the receipt after the write. Idempotent once a receipt exists.
     pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {
