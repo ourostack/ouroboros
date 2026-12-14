@@ -5,7 +5,8 @@ use crate::catalog;
 use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
 use ouro_core::exec::{
-    CancelToken, Effort, ModelError, ModelEvent, ModelRequest, ModelStream, ThinkingConfig, Usage,
+    CancelToken, Clock, Effort, ModelError, ModelEvent, ModelRequest, ModelStream, SystemClock,
+    ThinkingConfig, Usage,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -15,7 +16,12 @@ const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 const MESSAGE_LIMIT: usize = 300;
 const RETRY_MARKER: &str = " [retry_after_ms=";
 
-const QUOTA_HINTS: [&str; 9] = [
+/// The longest wait any response can ask for. A larger `Retry-After` (a typo, a far-future
+/// date, an adversarial proxy) is capped here so it can never park an account or a lane for
+/// days, or overflow a deadline.
+pub const MAX_RETRY_AFTER_MS: u64 = 60 * 60 * 1000;
+
+const QUOTA_HINTS: [&str; 10] = [
     "insufficient_quota",
     "exceeded your current quota",
     "credit balance",
@@ -25,6 +31,8 @@ const QUOTA_HINTS: [&str; 9] = [
     "credits exhausted",
     "insufficient funds",
     "billing",
+    // Anthropic's 429 once an organization reaches its monthly spend cap: no short wait fixes it.
+    "enforced_spend_limit_reached",
 ];
 
 /// Phrasings providers use when the request is larger than the model's context window:
@@ -69,13 +77,155 @@ pub fn is_context_overflow(err: &ModelError) -> bool {
     matches!(err, ModelError::ContextOverflow(_))
 }
 
-/// `Retry-After` (seconds) or `Retry-After-Ms`, as milliseconds.
+/// `Retry-After-Ms`, or `Retry-After` as delta-seconds or an HTTP-date, in milliseconds from
+/// the system clock's now. See [`retry_after_ms_at`].
 pub fn retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
-    if let Some(ms) = find_header(headers, "retry-after-ms").and_then(|v| v.trim().parse().ok()) {
-        return Some(ms);
+    retry_after_ms_at(headers, SystemClock.now_ms())
+}
+
+/// The wait a response asks for, in milliseconds, as of `now_ms` (Unix epoch milliseconds):
+/// `retry-after-ms` first, then `Retry-After` as delta-seconds or an HTTP-date (RFC 9110
+/// section 10.2.3). A date is measured from the response's own `Date` header when it has one,
+/// so a skewed local clock can neither stretch nor erase the wait; otherwise from `now_ms`. A
+/// date already past means retry now (0). Negative, non-finite or unparseable values are
+/// ignored, and every answer is capped at [`MAX_RETRY_AFTER_MS`].
+pub fn retry_after_ms_at(headers: &[(String, String)], now_ms: u64) -> Option<u64> {
+    if let Some(ms) = find_header(headers, "retry-after-ms").and_then(non_negative) {
+        return Some(capped_wait(ms));
     }
-    let secs: f64 = find_header(headers, "retry-after")?.trim().parse().ok()?;
-    (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as u64)
+    let raw = find_header(headers, "retry-after")?.trim();
+    if let Some(secs) = non_negative(raw) {
+        return Some(capped_wait(secs * 1000.0));
+    }
+    let at = parse_http_date_ms(raw)?;
+    let base = find_header(headers, "date")
+        .and_then(parse_http_date_ms)
+        .unwrap_or(now_ms);
+    Some(at.saturating_sub(base).min(MAX_RETRY_AFTER_MS))
+}
+
+fn non_negative(raw: &str) -> Option<f64> {
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn capped_wait(ms: f64) -> u64 {
+    if ms >= MAX_RETRY_AFTER_MS as f64 {
+        MAX_RETRY_AFTER_MS
+    } else {
+        ms as u64
+    }
+}
+
+/// Parses an HTTP-date (RFC 9110 section 5.6.7) into Unix epoch milliseconds: the IMF-fixdate
+/// form (`Sun, 06 Nov 1994 08:49:37 GMT`) senders must use, and the obsolete RFC 850
+/// (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) forms recipients
+/// must accept. Dates before 1970 read as 0. Anything else is `None`.
+pub fn parse_http_date_ms(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split([' ', ',']).filter(|p| !p.is_empty()).collect();
+    let gmt = |zone: &str| zone.eq_ignore_ascii_case("GMT") || zone.eq_ignore_ascii_case("UTC");
+    let (day, month, year, time): (&str, &str, i64, &str) = match parts.as_slice() {
+        [_, day, month, year, time, zone] if gmt(zone) => (day, month, year.parse().ok()?, time),
+        [_, date, time, zone] if gmt(zone) => {
+            let mut fields = date.split('-');
+            let (day, month, year) = (fields.next()?, fields.next()?, fields.next()?);
+            if fields.next().is_some() {
+                return None;
+            }
+            let year: i64 = year.parse().ok()?;
+            // A two-digit RFC 850 year: 70-99 is the 1900s, 00-69 the 2000s.
+            let year = match year {
+                0..=69 => 2000 + year,
+                70..=99 => 1900 + year,
+                _ => year,
+            };
+            (day, month, year, time)
+        }
+        [_, month, day, time, year] => (day, month, year.parse().ok()?, time),
+        _ => return None,
+    };
+    let month = month_number(month)?;
+    let day: i64 = day.parse().ok()?;
+    if !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let (h, m, s) = (hms.next()?, hms.next()?, hms.next()?);
+    if hms.next().is_some() {
+        return None;
+    }
+    let (h, m, s): (i64, i64, i64) = (h.parse().ok()?, m.parse().ok()?, s.parse().ok()?);
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..=60).contains(&s) {
+        return None;
+    }
+    let secs = days_from_civil(year, month, day) * 86_400 + h * 3_600 + m * 60 + s;
+    Some(u64::try_from(secs).unwrap_or(0).saturating_mul(1000))
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let lower = name.to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|m| *m == lower)
+        .map(|i| i as i64 + 1)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The wait until an exhausted request quota refills, from `x-ratelimit-remaining: 0` plus
+/// `x-ratelimit-reset` (GitHub sends epoch seconds; a small number is read as seconds from now).
+fn ratelimit_reset_wait_ms(headers: &[(String, String)], now_ms: u64) -> Option<u64> {
+    if find_header(headers, "x-ratelimit-remaining")?.trim() != "0" {
+        return None;
+    }
+    let reset: u64 = find_header(headers, "x-ratelimit-reset")?
+        .trim()
+        .parse()
+        .ok()?;
+    let wait = if reset < 1_000_000_000 {
+        reset.saturating_mul(1000)
+    } else {
+        reset.saturating_mul(1000).saturating_sub(now_ms)
+    };
+    Some(wait.min(MAX_RETRY_AFTER_MS))
+}
+
+/// GitHub answers a spent or secondary rate limit with 403 as well as 429. A 403 is a rate
+/// limit, not a refused credential, when `x-ratelimit-remaining` is 0, the response asks for a
+/// wait, or its message says so.
+fn forbidden_is_rate_limit(headers: &[(String, String)], lower_body: &str) -> bool {
+    find_header(headers, "x-ratelimit-remaining").is_some_and(|v| v.trim() == "0")
+        || find_header(headers, "retry-after").is_some()
+        || find_header(headers, "retry-after-ms").is_some()
+        || lower_body.contains("rate limit")
+        || lower_body.contains("rate_limit")
+}
+
+fn marker_ms(msg: &str) -> Option<u64> {
+    let start = msg.rfind(RETRY_MARKER)? + RETRY_MARKER.len();
+    let rest = &msg[start..];
+    rest[..rest.find(']')?].parse().ok()
 }
 
 /// The Retry-After carried by a `QuotaExhausted` error (`ModelError` has no field for it).
@@ -83,9 +233,18 @@ pub fn quota_retry_after_ms(err: &ModelError) -> Option<u64> {
     let ModelError::QuotaExhausted(msg) = err else {
         return None;
     };
-    let start = msg.rfind(RETRY_MARKER)? + RETRY_MARKER.len();
-    let rest = &msg[start..];
-    rest[..rest.find(']')?].parse().ok()
+    marker_ms(msg)
+}
+
+/// The wait the provider asked for along with an error: a rate limit's `retry_after_ms`, or the
+/// `Retry-After` a quota or 5xx (`Unavailable`) response carried. `None` when there was none,
+/// and always `None` for errors no wait can fix.
+pub fn retry_after_hint_ms(err: &ModelError) -> Option<u64> {
+    match err {
+        ModelError::RateLimited { retry_after_ms } => *retry_after_ms,
+        ModelError::QuotaExhausted(msg) | ModelError::Unavailable(msg) => marker_ms(msg),
+        _ => None,
+    }
 }
 
 fn message_from_body(body: &str) -> String {
@@ -104,31 +263,48 @@ fn message_from_body(body: &str) -> String {
 }
 
 /// Maps an HTTP failure to the provider-neutral error taxonomy. Never includes request data.
+/// An HTTP-date `Retry-After` is measured against the system clock; see [`map_http_error_at`].
 pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> ModelError {
+    map_http_error_at(status, headers, body, SystemClock.now_ms())
+}
+
+/// [`map_http_error`] as of `now_ms`. Only what a wait can fix is an outage: 429 (and a GitHub
+/// rate-limit 403) is `RateLimited` with the wait the response asked for, 408 and 5xx (529
+/// overloaded included) are `Unavailable` carrying any `Retry-After`, and a spent quota is
+/// `QuotaExhausted`. A refused credential (401, other 403s), a request too large for the
+/// context window and any other 4xx are terminal, so no retry or failover is spent on them.
+pub fn map_http_error_at(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    now_ms: u64,
+) -> ModelError {
     let lower = body.to_ascii_lowercase();
     let message = message_from_body(body);
-    let retry = retry_after_ms(headers);
-    let quota = |msg: &str| {
-        let mut m = format!("HTTP {status}: {msg}");
+    let retry = retry_after_ms_at(headers, now_ms);
+    let with_retry = |mut m: String| {
         if let Some(ms) = retry {
             m.push_str(&format!("{RETRY_MARKER}{ms}]"));
         }
-        ModelError::QuotaExhausted(m)
+        m
     };
     if status < 500 && (status == 402 || QUOTA_HINTS.iter().any(|h| lower.contains(h))) {
-        return quota(&message);
+        return ModelError::QuotaExhausted(with_retry(format!("HTTP {status}: {message}")));
     }
     if overflow_status(status) && (status == 413 || has_context_hint(&lower)) {
         return ModelError::ContextOverflow(message);
     }
     match status {
+        429 => ModelError::RateLimited {
+            retry_after_ms: retry.or_else(|| ratelimit_reset_wait_ms(headers, now_ms)),
+        },
+        403 if forbidden_is_rate_limit(headers, &lower) => ModelError::RateLimited {
+            retry_after_ms: retry.or_else(|| ratelimit_reset_wait_ms(headers, now_ms)),
+        },
         401 | 403 => ModelError::Invalid(format!(
             "authentication or authorization rejected (HTTP {status}): {message}"
         )),
-        429 => ModelError::RateLimited {
-            retry_after_ms: retry,
-        },
-        408 | 500..=599 => ModelError::Unavailable(format!("HTTP {status}: {message}")),
+        408 | 500..=599 => ModelError::Unavailable(with_retry(format!("HTTP {status}: {message}"))),
         _ => ModelError::Invalid(format!("HTTP {status}: {message}")),
     }
 }
@@ -156,17 +332,26 @@ pub fn send_checked(
 pub fn map_stream_error(kind: &str, message: &str) -> ModelError {
     let k = kind.to_ascii_lowercase();
     match k.as_str() {
-        "overloaded_error" | "api_error" | "server_error" | "service_unavailable" => {
-            ModelError::Unavailable(format!("{kind}: {message}"))
+        "overloaded_error"
+        | "api_error"
+        | "server_error"
+        | "service_unavailable"
+        | "internal_server_error"
+        | "timeout_error" => ModelError::Unavailable(format!("{kind}: {message}")),
+        "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => {
+            ModelError::RateLimited {
+                retry_after_ms: None,
+            }
         }
-        "rate_limit_error" | "rate_limit_exceeded" => ModelError::RateLimited {
-            retry_after_ms: None,
-        },
         "authentication_error" | "permission_error" | "invalid_api_key" => {
             ModelError::Invalid(format!("{kind}: {message}"))
         }
         // The code alone can say it (`context_length_exceeded` with a bare message).
         _ if has_context_hint(&k) => ModelError::ContextOverflow(format!("{kind}: {message}")),
+        // Likewise a spent quota (`insufficient_quota`, `billing_error`) with a bare message.
+        _ if QUOTA_HINTS.iter().any(|h| k.contains(h)) => {
+            ModelError::QuotaExhausted(format!("{kind}: {message}"))
+        }
         _ => {
             let mapped = map_http_error(400, &[], message);
             match mapped {
@@ -201,23 +386,150 @@ pub fn openai_effort(effort: Effort, model: &str) -> &'static str {
     }
 }
 
-/// Maps a unified [`Effort`] onto Anthropic `output_config.effort` values.
-/// Claude 4.x accepts `low | medium | high | max` (mapping `Xhigh` to `"high"`); Claude 5.x+
-/// passes all five tiers through verbatim.
+/// Maps a unified [`Effort`] onto Anthropic `output_config.effort` values, stepping down to the
+/// highest level the model accepts (see [`anthropic_effort_levels`]): Claude 4.7 and later take
+/// all five tiers verbatim, Opus/Sonnet 4.6 map `Xhigh` to `"high"`, Opus 4.5 caps at `"high"`.
+/// An id this table does not recognize passes the tier through verbatim.
 pub fn anthropic_effort(effort: Effort, model: &str) -> &'static str {
-    let lower = model.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    let claude_4 = base.starts_with("claude-opus-4")
-        || base.starts_with("claude-sonnet-4")
-        || base.starts_with("claude-haiku-4");
+    let Some(levels) = anthropic_effort_levels(model) else {
+        return effort_str(effort);
+    };
+    // A model without effort support gets no `output_config` at all (the provider checks
+    // `anthropic_effort_levels` first); a caller that asks anyway gets a 4.x-safe tier.
+    let levels = if levels.is_empty() {
+        &["low", "medium", "high"][..]
+    } else {
+        levels
+    };
+    effort_ladder(effort)
+        .iter()
+        .find(|tier| levels.contains(tier))
+        .copied()
+        .unwrap_or("low")
+}
+
+fn effort_str(effort: Effort) -> &'static str {
     match effort {
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
-        Effort::Xhigh if claude_4 => "high",
         Effort::Xhigh => "xhigh",
         Effort::Max => "max",
     }
+}
+
+fn effort_ladder(effort: Effort) -> &'static [&'static str] {
+    match effort {
+        Effort::Max => &["max", "xhigh", "high", "medium", "low"],
+        Effort::Xhigh => &["xhigh", "high", "medium", "low"],
+        Effort::High => &["high", "medium", "low"],
+        Effort::Medium => &["medium", "low"],
+        Effort::Low => &["low"],
+    }
+}
+
+const ALL_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORTS_4_6: &[&str] = &["low", "medium", "high", "max"];
+const EFFORTS_OPUS_4_5: &[&str] = &["low", "medium", "high"];
+
+/// The `output_config.effort` levels a Claude model accepts, from its id
+/// (`claude-opus-4-7`, `claude-sonnet-4-5-20250929`, `claude-opus-4.6`,
+/// `us.anthropic.claude-opus-4-1-20250805-v1:0`, ...): all five from 4.7 on (Fable and Mythos
+/// included), `low|medium|high|max` on Opus and Sonnet 4.6, `low|medium|high` on Opus 4.5, and
+/// none (an empty list: sending `effort` is a 400) on Sonnet/Haiku 4.5 and older models. `None`
+/// when the id is not a recognizable Claude model, so callers fall back to the catalog.
+pub fn anthropic_effort_levels(model: &str) -> Option<&'static [&'static str]> {
+    let claude = claude_model(model)?;
+    Some(match claude.version {
+        v if v >= (4, 7) => ALL_EFFORTS,
+        (4, 6) if matches!(claude.family, ClaudeFamily::Opus | ClaudeFamily::Sonnet) => EFFORTS_4_6,
+        (4, 5) if claude.family == ClaudeFamily::Opus => EFFORTS_OPUS_4_5,
+        _ => &[],
+    })
+}
+
+/// True when the Messages API accepts `output_config.effort` for `model` only behind the
+/// `effort-2025-11-24` beta (Opus 4.5; the parameter is GA from 4.6 on).
+pub(crate) fn anthropic_effort_needs_beta(model: &str) -> bool {
+    claude_model(model).is_some_and(|c| c.family == ClaudeFamily::Opus && c.version == (4, 5))
+}
+
+/// Which `thinking` shapes a Claude model accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThinkingShape {
+    /// Claude 4.7 and later (Fable and Mythos included): `budget_tokens` is a 400, so only
+    /// `{"type":"adaptive"}` (plus `output_config.effort` for depth).
+    AdaptiveOnly,
+    /// Opus and Sonnet 4.6: adaptive, or the deprecated `budget_tokens`.
+    Either,
+    /// Everything before 4.6: `{"type":"enabled","budget_tokens":N}` only.
+    BudgetOnly,
+}
+
+/// The thinking shape `model` accepts; `None` when the id is not a recognizable Claude model
+/// (the request's own shape is then sent as asked).
+pub(crate) fn anthropic_thinking_shape(model: &str) -> Option<ThinkingShape> {
+    let claude = claude_model(model)?;
+    Some(match claude.version {
+        v if v >= (4, 7) => ThinkingShape::AdaptiveOnly,
+        (4, 6) => ThinkingShape::Either,
+        _ => ThinkingShape::BudgetOnly,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeFamily {
+    Opus,
+    Sonnet,
+    Haiku,
+    Fable,
+    Mythos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaudeModel {
+    family: ClaudeFamily,
+    version: (u32, u32),
+}
+
+/// Parses a Claude model id, wherever it sits (`anthropic/claude-...`, Bedrock's
+/// `us.anthropic.claude-...-v1:0`, Vertex's `claude-...@20250929`), in either word order
+/// (`claude-3-7-sonnet`, `claude-sonnet-4-5`) and with dots or dashes (`claude-opus-4.6`). A
+/// date stamp ends the version; a lone two-digit number (`claude-opus-41`) is major and minor.
+/// Fable and Mythos ids without a number (`claude-mythos-preview`) count as 5.0.
+fn claude_model(model: &str) -> Option<ClaudeModel> {
+    let lower = model.to_ascii_lowercase();
+    let start = lower.rfind("claude-")? + "claude-".len();
+    let mut family = None;
+    let mut numbers: Vec<u32> = Vec::new();
+    let mut version_done = false;
+    for token in lower[start..].split(|c: char| !c.is_ascii_alphanumeric()) {
+        match token {
+            "opus" => family = family.or(Some(ClaudeFamily::Opus)),
+            "sonnet" => family = family.or(Some(ClaudeFamily::Sonnet)),
+            "haiku" => family = family.or(Some(ClaudeFamily::Haiku)),
+            "fable" => family = family.or(Some(ClaudeFamily::Fable)),
+            "mythos" => family = family.or(Some(ClaudeFamily::Mythos)),
+            t if !version_done && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => {
+                if t.len() > 2 {
+                    version_done = true;
+                } else {
+                    numbers.push(t.parse().ok()?);
+                    version_done = numbers.len() == 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    let family = family?;
+    let version = match numbers.as_slice() {
+        [major, minor] => (*major, *minor),
+        [both] if *both >= 10 => (both / 10, both % 10),
+        [major] => (*major, 0),
+        _ if matches!(family, ClaudeFamily::Fable | ClaudeFamily::Mythos) => (5, 0),
+        _ => return None,
+    };
+    Some(ClaudeModel { family, version })
 }
 
 /// Resolves the OpenAI wire effort string for a request, giving explicit `req.effort`
@@ -318,6 +630,19 @@ impl<D: Decoder + 'static> DecodedStream<D> {
 
     fn eof(&mut self) {
         let tail = self.parser.finish();
+        // The connection dropped partway through an event (its data cannot be a whole JSON
+        // value): an outage to retry, never a malformed event to give up on, and never a
+        // partial tool call to run. A complete last event without its blank line still counts.
+        if tail.iter().any(|ev| {
+            !ev.is_done() && serde_json::from_str::<serde::de::IgnoredAny>(&ev.data).is_err()
+        }) {
+            self.finished = true;
+            self.pending.push_back(Err(ModelError::Unavailable(
+                "stream ended mid-event: the connection dropped before the response finished"
+                    .into(),
+            )));
+            return;
+        }
         self.decode(tail);
         if self.finished {
             return;

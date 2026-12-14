@@ -6,11 +6,12 @@ use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, anthropic_effort, join_url, map_http_error, map_stream_error,
-    map_transport_error, parse_json,
+    DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
+    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_http_error,
+    map_stream_error, map_transport_error, parse_json,
 };
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     StopReason, SystemClock, Usage,
 };
 use ouro_core::message::{CacheControl, ContentBlock, Message, Role, strip_thinking};
@@ -25,6 +26,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const THINKING_PROVIDER: &str = "anthropic";
 const MAX_BREAKPOINTS: usize = 4;
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+/// The smallest `thinking.budget_tokens` the Messages API accepts.
+const MIN_THINKING_BUDGET: u32 = 1024;
+/// The beta Opus 4.5 needs before it accepts `output_config.effort` (GA from 4.6 on).
+const EFFORT_BETA: &str = "effort-2025-11-24";
 
 #[derive(Clone)]
 pub struct AnthropicConfig {
@@ -200,6 +205,11 @@ fn attempt(
 ) -> Result<ModelStream, ModelError> {
     let body = build_body_with_options(request, options)?;
     let mut h = headers.to_vec();
+    if body.pointer("/output_config/effort").is_some()
+        && anthropic_effort_needs_beta(&request.model)
+    {
+        add_beta(&mut h, EFFORT_BETA);
+    }
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = transport
         .send(HttpRequest::post_json(url, h, &body))
@@ -218,6 +228,23 @@ fn attempt(
         AnthropicDecoder::default(),
         cancel.clone(),
     ))
+}
+
+/// Adds `beta` to the request's `anthropic-beta` list (creating the header if needed) unless
+/// it is already there.
+fn add_beta(headers: &mut Vec<(String, String)>, beta: &str) {
+    match headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+    {
+        Some((_, v)) if v.split(',').any(|b| b.trim() == beta) => {}
+        Some((_, v)) if v.trim().is_empty() => *v = beta.to_string(),
+        Some((_, v)) => {
+            v.push(',');
+            v.push_str(beta);
+        }
+        None => headers.push(("anthropic-beta".into(), beta.into())),
+    }
 }
 
 /// Sends the request; on a stale thinking signature retries exactly once with thinking
@@ -493,22 +520,41 @@ pub(crate) fn build_body_with_options(
             .collect();
         body["tools"] = Value::Array(tools);
     }
+    // Thinking takes the one shape the model accepts: 4.7 and later reject `budget_tokens`, models
+    // before 4.6 know only `budget_tokens`, and a budget must be at least 1024 and below
+    // `max_tokens` (with no room for that, thinking is left off rather than sent to fail).
+    let shape = anthropic_thinking_shape(&req.model);
+    let mut effort = req.effort;
     if let Some(t) = &req.thinking {
-        body["thinking"] = if t.adaptive {
-            json!({ "type": "adaptive" })
-        } else {
-            let ceiling = effective_max_tokens.saturating_sub(1).max(1);
+        let adaptive = match shape {
+            Some(ThinkingShape::AdaptiveOnly) => true,
+            Some(ThinkingShape::BudgetOnly) => false,
+            Some(ThinkingShape::Either) | None => t.adaptive,
+        };
+        if adaptive {
+            body["thinking"] = json!({ "type": "adaptive" });
+            // A budget asked of an adaptive-only model becomes the effort it stands for, as on
+            // the OpenAI routes, unless an effort was asked for outright.
+            if !t.adaptive && effort.is_none() {
+                effort = Effort::parse(effort_for(t));
+            }
+        } else if effective_max_tokens > MIN_THINKING_BUDGET {
             let budget = t
                 .budget_tokens
                 .unwrap_or(effective_max_tokens / 2)
-                .clamp(1, ceiling);
-            json!({ "type": "enabled", "budget_tokens": budget })
-        };
+                .clamp(MIN_THINKING_BUDGET, effective_max_tokens - 1);
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+        }
     }
-    if let Some(effort) = req.effort {
-        let allowed_effort = options
-            .allow_effort
-            .unwrap_or_else(|| catalog::model_supports_effort(&req.model));
+    if let Some(effort) = effort {
+        // A known Claude model's own effort table decides (sending `effort` to Sonnet or Haiku
+        // 4.5 is a 400); the catalog decides for ids the table does not recognize.
+        let allowed_effort = options.allow_effort.unwrap_or_else(|| {
+            anthropic_effort_levels(&req.model).map_or_else(
+                || catalog::model_supports_effort(&req.model),
+                |levels| !levels.is_empty(),
+            )
+        });
         if allowed_effort {
             let wire_effort = match options.supported_efforts.as_deref() {
                 Some(supported) => negotiate_effort(effort, supported),
@@ -536,19 +582,69 @@ enum Partial {
     Ignored,
 }
 
+/// A tool call whose block closed, held until the message ends: only a finished message says
+/// whether the call is whole (a `max_tokens` stop cuts the last block short, and a dropped
+/// connection may never finish the message at all).
+struct HeldTool {
+    index: u64,
+    id: String,
+    name: String,
+    input: Result<Value, String>,
+}
+
 #[derive(Default)]
 pub struct AnthropicDecoder {
     blocks: BTreeMap<u64, Partial>,
+    tools: Vec<HeldTool>,
+    last_index: Option<u64>,
     usage: Usage,
     stop: Option<StopReason>,
     done: bool,
 }
 
 impl AnthropicDecoder {
-    fn finish_events(&mut self) -> Vec<ModelEvent> {
+    /// Ends the message: releases the held tool calls that are safe to run, then usage and the
+    /// stop reason. A `max_tokens` stop drops the call that was cut (the last block) and any
+    /// call whose arguments do not parse; a refusal drops every call. Otherwise a tool block
+    /// left open, or arguments that are not JSON, fail the response instead of running a
+    /// partial call.
+    fn finish_events(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.done = true;
         let stop = self.stop.take().unwrap_or(StopReason::EndTurn);
-        vec![ModelEvent::Usage(self.usage), ModelEvent::Stop(stop)]
+        let truncated = stop == StopReason::MaxTokens;
+        let refused = matches!(&stop, StopReason::Other(r) if r == "refusal");
+        let open_tool = self
+            .blocks
+            .values()
+            .any(|b| matches!(b, Partial::Tool { .. }));
+        if open_tool && !truncated && !refused {
+            return Err(ModelError::Unavailable(
+                "stream ended inside a tool call".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        for tool in std::mem::take(&mut self.tools) {
+            if refused || (truncated && Some(tool.index) == self.last_index) {
+                continue;
+            }
+            match tool.input {
+                Ok(input) => out.push(ModelEvent::Block(ContentBlock::ToolUse {
+                    id: tool.id,
+                    name: tool.name,
+                    input,
+                })),
+                Err(_) if truncated => {}
+                Err(e) => {
+                    return Err(ModelError::Invalid(format!(
+                        "tool `{}` arguments are not JSON: {e}",
+                        tool.name
+                    )));
+                }
+            }
+        }
+        out.push(ModelEvent::Usage(self.usage));
+        out.push(ModelEvent::Stop(stop));
+        Ok(out)
     }
 }
 
@@ -624,6 +720,7 @@ impl Decoder for AnthropicDecoder {
                     _ => Partial::Ignored,
                 };
                 self.blocks.insert(index, partial);
+                self.last_index = self.last_index.max(Some(index));
             }
             "content_block_delta" => {
                 let d = &v["delta"];
@@ -653,15 +750,16 @@ impl Decoder for AnthropicDecoder {
             "content_block_stop" => match self.blocks.remove(&index) {
                 Some(Partial::Tool { id, name, json }) => {
                     let input = if json.trim().is_empty() {
-                        json!({})
+                        Ok(json!({}))
                     } else {
-                        serde_json::from_str(&json).map_err(|e| {
-                            ModelError::Invalid(format!(
-                                "tool `{name}` arguments are not JSON: {e}"
-                            ))
-                        })?
+                        serde_json::from_str(&json).map_err(|e| e.to_string())
                     };
-                    out.push(ModelEvent::Block(ContentBlock::ToolUse { id, name, input }));
+                    self.tools.push(HeldTool {
+                        index,
+                        id,
+                        name,
+                        input,
+                    });
                 }
                 Some(Partial::Thinking { text, signature }) => {
                     out.push(ModelEvent::Block(ContentBlock::Thinking {
@@ -678,7 +776,7 @@ impl Decoder for AnthropicDecoder {
                 }
                 merge_usage(&mut self.usage, &v["usage"]);
             }
-            "message_stop" => out.extend(self.finish_events()),
+            "message_stop" => out.extend(self.finish_events()?),
             "error" => {
                 return Err(map_stream_error(
                     v["error"]["type"].as_str().unwrap_or("error"),
@@ -691,8 +789,11 @@ impl Decoder for AnthropicDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
+        // `message_delta` carried the stop reason, so every block had closed: only the bare
+        // `message_stop` went missing. Anything earlier is a dropped connection, and the held
+        // tool calls are discarded with it.
         if self.stop.is_some() {
-            return Ok(self.finish_events());
+            return self.finish_events();
         }
         Err(ModelError::Unavailable(
             "stream ended before message_stop".into(),
