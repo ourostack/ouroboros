@@ -1,6 +1,19 @@
-//! `acp-serve`'s agent: each ACP prompt runs as a streamed daemon turn that `session/cancel`
-//! can stop.
+//! `acp-serve`'s agent: each ACP session works in the folder its client opened, and each prompt
+//! runs as a streamed daemon turn that `session/cancel` can stop.
 //!
+//! - `session/new` resolves `cwd` to the real folder it names and opens a daemon for that
+//!   session alone, rooted there: its file and shell tools work in that folder, never in the
+//!   agent's bundle, and the MCP servers the client declared join its tools. It refuses a `cwd`
+//!   that is missing or not a folder, the root of the filesystem, or inside the agent's runtime
+//!   state. The reply's `_meta.ouro` names the folder and the MCP servers the session took.
+//! - Sessions share nothing but the bundle: each daemon has its own tools, MCP servers and
+//!   conversation, and uses the credentials, clock, sandbox and lane executors of the daemon
+//!   `acp-serve` opened, which runs no turns itself. A session's daemon opens the bundle's
+//!   database before `session/new` replies, one session at a time, so the sessions' turns
+//!   can run at once.
+//! - A client's MCP server joins as `mcp__<name>__<tool>`, started in the session's folder. Its
+//!   destructive tools ask the client first. A server whose name the agent's own MCP servers
+//!   already use, or whose `env` or `headers` name the agent's vault, is refused.
 //! - Text streams as `agent_message_chunk`s while the model writes. When the turn ends, only
 //!   text the client has not been sent yet is added.
 //! - `session/cancel` stops the running turn, model and tools, through the turn's cancel token,
@@ -19,24 +32,40 @@
 
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
-use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_daemon::mcp_client::{
+    McpEntryTransport, McpServerEntry, exposed_name, load_bundle_mcp_entries,
+};
+use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};
+use ouro_mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS};
 use ouro_mcp::{
-    AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome, ToolStatus, serve_acp,
+    AcpMcpServer, AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome,
+    NewSession, RpcError, ToolStatus, serve_acp,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The transport the turn is rendered as coming from.
 const TRANSPORT: &str = "acp";
 
+/// Opens the agent's bundle again, for a new session's daemon.
+type Reopen = dyn Fn() -> ouro_daemon::Result<Daemon> + Send + Sync;
+
 pub struct AcpDriver {
+    /// The daemon `acp-serve` opened on the bundle. It runs no turns: each session's daemon
+    /// shares its credentials, clock, sandbox and lane executors.
     daemon: Arc<Daemon>,
     model: Arc<dyn ModelExecutor>,
     lane: LaneName,
     trust: Trust,
+    reopen: Box<Reopen>,
+    /// Each session's daemon, rooted at the folder its client opened, by ACP session id.
+    sessions: Mutex<HashMap<String, Arc<Daemon>>>,
+    /// Held while a session's daemon opens the bundle's database.
+    opening: Mutex<()>,
     /// Approvals the client is being asked about, by checkpoint id.
     asked: Mutex<HashMap<String, Asked>>,
 }
@@ -55,18 +84,168 @@ impl AcpDriver {
         lane: LaneName,
         trust: Trust,
     ) -> Self {
+        let root = daemon.bundle().root().to_path_buf();
         Self {
             daemon,
             model,
             lane,
             trust,
+            reopen: Box::new(move || Daemon::open(&root)),
+            sessions: Mutex::new(HashMap::new()),
+            opening: Mutex::new(()),
             asked: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Opens each session's daemon with `reopen` instead of the bundle as it is on disk, so a
+    /// test can give sessions its own tools.
+    #[cfg(test)]
+    fn with_reopen(
+        mut self,
+        reopen: impl Fn() -> ouro_daemon::Result<Daemon> + Send + Sync + 'static,
+    ) -> Self {
+        self.reopen = Box::new(reopen);
+        self
     }
 
     /// The daemon session an ACP session's turns run in.
     fn session(session_id: &str) -> String {
         format!("{TRANSPORT}:{session_id}")
+    }
+
+    /// The daemon `session_id`'s turns run in; `None` for a session `session/new` never opened.
+    fn daemon_for(&self, session_id: &str) -> Option<Arc<Daemon>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    /// The folder a session works in: `cwd` resolved to the real folder it names. Refuses a
+    /// path that is missing or not a folder, the root of the filesystem, and the agent's own
+    /// runtime state, where its database and every conversation live.
+    fn workspace(&self, cwd: &str) -> Result<PathBuf, RpcError> {
+        let refuse = |problem: &str| {
+            RpcError::new(
+                INVALID_PARAMS,
+                format!(
+                    "cwd `{cwd}` {problem}: send the absolute path of the project folder this session works in"
+                ),
+            )
+            .with_data(json!({"field": "cwd", "cwd": cwd}))
+        };
+        let real = match std::fs::canonicalize(cwd) {
+            Ok(real) => plain(real),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(refuse("does not exist")),
+            Err(e) => return Err(refuse(&format!("cannot be opened ({e})"))),
+        };
+        if !real.is_dir() {
+            return Err(refuse("is not a folder"));
+        }
+        if real.parent().is_none() {
+            return Err(refuse("is the root of the filesystem"));
+        }
+        let state = self.daemon.bundle().root().join("state");
+        if std::fs::canonicalize(state)
+            .map(plain)
+            .is_ok_and(|state| real.starts_with(state))
+        {
+            return Err(refuse("is inside the agent's own runtime state"));
+        }
+        Ok(real)
+    }
+
+    /// The daemon's entries for the MCP servers a client declared, started in `workspace`.
+    /// Refuses a name the agent's own MCP servers already use, since its tools would share
+    /// their names, and an `env` or `headers` value that names the agent's vault, which the
+    /// daemon fills only for servers the agent's owner configured.
+    fn client_servers(
+        &self,
+        servers: &[AcpMcpServer],
+        workspace: &Path,
+    ) -> Result<Vec<McpServerEntry>, RpcError> {
+        let (own, _) = load_bundle_mcp_entries(self.daemon.bundle().root());
+        // Tool names are `mcp__<name>__<tool>` with the name sanitized, so compare that.
+        let mut taken: Vec<String> = own.iter().map(|e| exposed_name(&e.name, "")).collect();
+        servers
+            .iter()
+            .enumerate()
+            .map(|(i, server)| {
+                let at = format!("mcpServers[{i}]");
+                let key = exposed_name(server.name(), "");
+                if taken.contains(&key) {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        format!(
+                            "{at}.name `{}` gives its tools the names of an MCP server the agent already has: rename it",
+                            server.name()
+                        ),
+                    )
+                    .with_data(json!({"field": format!("{at}.name")})));
+                }
+                taken.push(key);
+                let transport = match server {
+                    AcpMcpServer::Stdio {
+                        command, args, env, ..
+                    } => {
+                        no_vault(env, &format!("{at}.env"))?;
+                        McpEntryTransport::Stdio {
+                            command: command.clone(),
+                            args: args.clone(),
+                            env: env.clone(),
+                            cwd: Some(workspace.to_path_buf()),
+                        }
+                    }
+                    AcpMcpServer::Http { url, headers, .. } => {
+                        no_vault(headers, &format!("{at}.headers"))?;
+                        McpEntryTransport::Http {
+                            url: url.clone(),
+                            headers: headers.clone(),
+                        }
+                    }
+                };
+                Ok(McpServerEntry {
+                    name: server.name().to_string(),
+                    transport,
+                    require_approval: true,
+                })
+            })
+            .collect()
+    }
+
+    /// A daemon for one session: the bundle opened again, rooted at `workspace`, with the
+    /// client's MCP servers `servers` and everything else the base daemon's.
+    fn open_daemon(
+        &self,
+        workspace: &Path,
+        servers: Vec<McpServerEntry>,
+    ) -> ouro_daemon::Result<Daemon> {
+        let base = &self.daemon;
+        let mut daemon = (self.reopen)()?
+            .with_workspace(workspace)
+            .with_clock(base.clock())
+            .with_sandbox(Arc::clone(base.sandbox()))
+            .with_credentials(Arc::clone(base.credentials()));
+        if !servers.is_empty() {
+            let tools = McpClientTools::from_entries(
+                base.bundle().root(),
+                servers,
+                Vec::new(),
+                Arc::clone(daemon.credentials()),
+                daemon.redactor(),
+            );
+            daemon = daemon.with_extra_tools(Arc::new(tools));
+        }
+        // The executors the base daemon would adopt on its first turn: its other lane looks
+        // its credential up the way `acp-serve` was told to.
+        daemon.set_lane_executors(base.lane_executors_for(self.lane, Arc::clone(&self.model)));
+        // Open the bundle's database and the session's tools now, one session at a time:
+        // daemons opening a new database at once race to create it ("database is locked"),
+        // and a session's turns run beside the others'.
+        let _one_at_a_time = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        daemon.arc_store()?;
+        Ok(daemon)
     }
 
     fn request(&self, session_id: &str, message: &str) -> TurnRequest {
@@ -77,10 +256,10 @@ impl AcpDriver {
         req
     }
 
-    /// What the daemon has saved for the session: its message count and last message. A turn
+    /// What `daemon` has saved for the session: its message count and last message. A turn
     /// changes it as soon as it saves a finished step.
-    fn saved(&self, session_id: &str) -> Value {
-        self.daemon
+    fn saved(daemon: &Daemon, session_id: &str) -> Value {
+        daemon
             .read_conversation(&Self::session(session_id))
             .map(|c| {
                 json!([
@@ -165,7 +344,7 @@ impl AcpDriver {
     /// Declines the approvals put to this session's client that it never answered, because
     /// it cancelled while asked. The cancelled token records each call as skipped and ends
     /// there, so nothing runs and the daemon's history pairs every tool call with a result.
-    fn decline_unanswered(&self, session_id: &str) {
+    fn decline_unanswered(&self, daemon: &Daemon, session_id: &str) {
         let unanswered: Vec<(String, String)> = {
             let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
             let ids: Vec<String> = asked
@@ -187,7 +366,7 @@ impl AcpDriver {
                 actor_trust: self.trust,
             };
             // A checkpoint that expired or was answered elsewhere has nothing left to close.
-            let _ = self.daemon.resume_with_cancel_arc(
+            let _ = daemon.resume_with_cancel_arc(
                 &self.request(session_id, ""),
                 &answer,
                 Arc::clone(&self.model),
@@ -197,7 +376,73 @@ impl AcpDriver {
     }
 }
 
+/// `path` without the `\\?\` prefix Windows gives canonical paths, spelled the way clients
+/// spell folders.
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    path
+}
+
+/// Refuses an `env` or `headers` value the daemon would fill from the agent's vault
+/// (`vault:` or `vault?:`); `at` names the list, as `mcpServers[0].env`.
+fn no_vault(pairs: &[(String, String)], at: &str) -> Result<(), RpcError> {
+    let Some(j) = pairs
+        .iter()
+        .position(|(_, value)| value.starts_with("vault:") || value.starts_with("vault?:"))
+    else {
+        return Ok(());
+    };
+    Err(RpcError::new(
+        INVALID_PARAMS,
+        format!(
+            "{at}[{j}] names a secret in the agent's vault, which the agent fills only for MCP servers its owner configured: send the value itself"
+        ),
+    )
+    .with_data(json!({"field": format!("{at}[{j}].value")})))
+}
+
+/// Ends a prompt for a session no `session/new` opened here, so no folder is bound to it.
+fn unbound(emit: &mut dyn FnMut(DriverEvent)) -> DriverOutcome {
+    emit(DriverEvent::Text(
+        "This session has no folder bound to it: start a new session.".into(),
+    ));
+    DriverOutcome::done(AcpStopReason::Refusal)
+}
+
 impl AgentDriver for AcpDriver {
+    fn open_session(
+        &self,
+        session_id: &str,
+        session: &NewSession,
+    ) -> Result<Option<Value>, RpcError> {
+        let workspace = self.workspace(&session.cwd)?;
+        let servers = self.client_servers(&session.mcp_servers, &workspace)?;
+        let daemon = self.open_daemon(&workspace, servers).map_err(|e| {
+            RpcError::new(
+                INTERNAL_ERROR,
+                format!("the agent's bundle could not be opened for this session: {e}"),
+            )
+        })?;
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.into(), Arc::new(daemon));
+        let names: Vec<&str> = session.mcp_servers.iter().map(AcpMcpServer::name).collect();
+        Ok(Some(json!({"ouro": {
+            "workspace": workspace.to_string_lossy(),
+            "mcpServers": names,
+        }})))
+    }
+
     fn prompt(
         &self,
         session_id: &str,
@@ -208,11 +453,14 @@ impl AgentDriver for AcpDriver {
         if cancel.is_cancelled() {
             return DriverOutcome::done(AcpStopReason::Cancelled);
         }
-        self.decline_unanswered(session_id);
-        let before = self.saved(session_id);
+        let Some(daemon) = self.daemon_for(session_id) else {
+            return unbound(emit);
+        };
+        self.decline_unanswered(&daemon, session_id);
+        let before = Self::saved(&daemon, session_id);
         let req = self.request(session_id, text);
         let mut streamed = String::new();
-        let report = self.daemon.run_turn_unjournaled_arc_streaming(
+        let report = daemon.run_turn_unjournaled_arc_streaming(
             &req,
             Arc::clone(&self.model),
             cancel.clone(),
@@ -231,7 +479,7 @@ impl AgentDriver for AcpDriver {
                 let lead = if streamed.is_empty() { "" } else { "\n\n" };
                 // Nothing saved means the prompt is not part of the conversation any more:
                 // what `refusal` tells the client. The steps a turn finished are kept with it.
-                if self.saved(session_id) == before {
+                if Self::saved(&daemon, session_id) == before {
                     emit(DriverEvent::Text(format!(
                         "{lead}The turn could not run: {e}"
                     )));
@@ -254,6 +502,9 @@ impl AgentDriver for AcpDriver {
         emit: &mut dyn FnMut(DriverEvent),
         cancel: &CancelToken,
     ) -> DriverOutcome {
+        let Some(daemon) = self.daemon_for(session_id) else {
+            return unbound(emit);
+        };
         let digest = self
             .asked
             .lock()
@@ -278,12 +529,8 @@ impl AgentDriver for AcpDriver {
             actor_trust: self.trust,
         };
         let req = self.request(session_id, "");
-        match self.daemon.resume_with_cancel_arc(
-            &req,
-            &answer,
-            Arc::clone(&self.model),
-            cancel.clone(),
-        ) {
+        match daemon.resume_with_cancel_arc(&req, &answer, Arc::clone(&self.model), cancel.clone())
+        {
             Ok(report) => {
                 if allowed && !cancel.is_cancelled() && report.status != "cancelled" {
                     emit(update(ToolStatus::Completed, None));
@@ -369,10 +616,9 @@ mod tests {
         ContentBlock, Effect, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason,
         ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
     };
-    use ouro_daemon::SyntheticModel;
+    use ouro_daemon::{DaemonError, SyntheticModel};
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
-    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -597,19 +843,69 @@ mod tests {
             .collect()
     }
 
-    fn with_editor<T>(
-        daemon: Arc<Daemon>,
-        model: Arc<dyn ModelExecutor>,
-        f: impl FnOnce(&mut Editor) -> T,
-    ) -> T {
+    /// `acp-serve`'s driver over a bundle made in `dir`, answering with `model`.
+    fn driver_in(dir: &Path, model: impl ModelExecutor + 'static) -> AcpDriver {
+        let daemon = Daemon::open(bundle(dir)).unwrap();
+        AcpDriver::new(
+            Arc::new(daemon),
+            Arc::new(model),
+            LaneName::Outward,
+            Trust::Family,
+        )
+    }
+
+    /// `driver_in`, its sessions' daemons given only the `Wire` tools, which count into `ran`.
+    fn wired_in(
+        dir: &Path,
+        model: impl ModelExecutor + 'static,
+        ran: &Arc<AtomicUsize>,
+    ) -> AcpDriver {
+        let ran = Arc::clone(ran);
+        let driver = driver_in(dir, model);
+        let root = driver.daemon.bundle().root().to_path_buf();
+        driver.with_reopen(move || {
+            Daemon::open(&root).map(|d| d.with_tools(Box::new(Wire(Arc::clone(&ran)))))
+        })
+    }
+
+    /// The folder beside the bundle that `with_editor`'s session works in.
+    fn workspace(driver: &AcpDriver) -> PathBuf {
+        let folder = driver.daemon.bundle().root().with_file_name("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// Opens a session the way `session/new` does, without a client.
+    fn open(
+        driver: &AcpDriver,
+        cwd: impl AsRef<Path>,
+        mcp_servers: Vec<AcpMcpServer>,
+    ) -> Result<Option<Value>, RpcError> {
+        let cwd = cwd.as_ref().to_string_lossy().into_owned();
+        driver.open_session("sess_direct", &NewSession { cwd, mcp_servers })
+    }
+
+    /// The messages the editor's session's daemon saved for it.
+    fn saved_messages(driver: &AcpDriver, editor: &Editor) -> u64 {
+        driver
+            .daemon_for(&editor.session)
+            .unwrap()
+            .read_conversation(&AcpDriver::session(&editor.session))
+            .unwrap()["message_count"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// Serves `driver` to an editor whose session works in `workspace(driver)`.
+    fn with_editor<T>(driver: &AcpDriver, f: impl FnOnce(&mut Editor) -> T) -> T {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let driver = AcpDriver::new(daemon, model, LaneName::Outward, Trust::Family);
+        let cwd = workspace(driver);
         std::thread::scope(|s| {
             s.spawn(|| {
                 let (conn, _) = listener.accept().unwrap();
                 let mut reader = conn.try_clone().unwrap();
-                serve(&driver, &mut reader, Box::new(conn)).unwrap();
+                serve(driver, &mut reader, Box::new(conn)).unwrap();
             });
             let stream = TcpStream::connect(addr).unwrap();
             stream
@@ -623,10 +919,11 @@ mod tests {
             };
             let id = editor.request("initialize", json!({"protocolVersion": 1}));
             editor.until(id);
-            let id = editor.request("session/new", json!({"cwd": "/work", "mcpServers": []}));
-            editor.session = editor.until(id).0["result"]["sessionId"]
+            let id = editor.request("session/new", json!({"cwd": cwd, "mcpServers": []}));
+            let (opened, _) = editor.until(id);
+            editor.session = opened["result"]["sessionId"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_else(|| panic!("{opened}"))
                 .to_string();
             let out = f(&mut editor);
             editor.stream.shutdown(std::net::Shutdown::Both).unwrap();
@@ -637,8 +934,7 @@ mod tests {
     #[test]
     fn text_streams_in_pieces_and_is_not_repeated_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::open(bundle(dir.path())).unwrap();
-        with_editor(Arc::new(daemon), Arc::new(Pieces), |editor| {
+        with_editor(&driver_in(dir.path(), Pieces), |editor| {
             let id = editor.prompt("hi");
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
@@ -649,8 +945,7 @@ mod tests {
     #[test]
     fn cancel_stops_the_running_turn_and_answers_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::open(bundle(dir.path())).unwrap();
-        with_editor(Arc::new(daemon), Arc::new(Pieces), |editor| {
+        with_editor(&driver_in(dir.path(), Pieces), |editor| {
             let id = editor.prompt("wait for a long job");
             let first = editor.recv();
             assert_eq!(
@@ -684,10 +979,7 @@ mod tests {
     fn an_approval_shows_the_tool_call_and_runs_it_only_when_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
-        let daemon = Daemon::open(bundle(dir.path()))
-            .unwrap()
-            .with_tools(Box::new(Wire(Arc::clone(&ran))));
-        with_editor(Arc::new(daemon), Arc::new(Strict), |editor| {
+        with_editor(&wired_in(dir.path(), Strict, &ran), |editor| {
             let id = editor.prompt(r#"/tool wire_money {"amount":5}"#);
             let (asked, before) = editor.answer_permission("allow_once");
             let calls = tool_updates(&before);
@@ -737,18 +1029,15 @@ mod tests {
     fn a_cancel_during_the_permission_request_leaves_the_session_usable() {
         let dir = tempfile::tempdir().unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
-        let daemon = Arc::new(
-            Daemon::open(bundle(dir.path()))
-                .unwrap()
-                .with_tools(Box::new(Wire(Arc::clone(&ran)))),
-        );
-        let pending = |daemon: &Daemon| {
+        let driver = wired_in(dir.path(), Strict, &ran);
+        let pending = |editor: &Editor| {
+            let daemon = driver.daemon_for(&editor.session).unwrap();
             daemon.approvals_snapshot().unwrap()["approvals"]
                 .as_array()
                 .unwrap()
                 .len()
         };
-        with_editor(Arc::clone(&daemon), Arc::new(Strict), |editor| {
+        with_editor(&driver, |editor| {
             let id = editor.prompt(r#"/tool wire_money {"amount":5}"#);
             while editor.recv()["method"] != "session/request_permission" {}
             let session = editor.session.clone();
@@ -756,7 +1045,7 @@ mod tests {
                 "params": {"sessionId": session}}));
             let (done, _) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
-            assert_eq!(pending(&daemon), 1, "the client never answered");
+            assert_eq!(pending(editor), 1, "the client never answered");
 
             let id = editor.prompt("hi again");
             let (done, updates) = editor.until(id);
@@ -765,7 +1054,7 @@ mod tests {
                 "{done} {updates:?}"
             );
             assert_eq!(texts(&updates).concat(), "synthetic reply: hi again");
-            assert_eq!(pending(&daemon), 0, "the unanswered approval was declined");
+            assert_eq!(pending(editor), 0, "the unanswered approval was declined");
             assert_eq!(
                 ran.load(Ordering::SeqCst),
                 0,
@@ -774,39 +1063,26 @@ mod tests {
         });
     }
 
-    /// The messages the daemon saved for the editor's session.
-    fn saved_messages(daemon: &Daemon, editor: &Editor) -> u64 {
-        daemon
-            .read_conversation(&AcpDriver::session(&editor.session))
-            .unwrap()["message_count"]
-            .as_u64()
-            .unwrap()
-    }
-
     #[test]
     fn a_turn_that_cannot_run_says_why() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
-        with_editor(Arc::clone(&daemon), Arc::new(Pieces), |editor| {
+        let driver = driver_in(dir.path(), Pieces);
+        with_editor(&driver, |editor| {
             let id = editor.prompt("fail please");
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "refusal", "{done}");
             let said = texts(&updates).concat();
             assert!(said.starts_with("The turn could not run: "), "{said}");
             assert!(said.contains("synthetic bad request"), "{said}");
-            assert_eq!(saved_messages(&daemon, editor), 0, "nothing of it was kept");
+            assert_eq!(saved_messages(&driver, editor), 0, "nothing of it was kept");
         });
     }
 
     #[test]
     fn a_turn_that_fails_partway_keeps_its_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Arc::new(
-            Daemon::open(bundle(dir.path()))
-                .unwrap()
-                .with_tools(Box::new(Wire(Arc::new(AtomicUsize::new(0))))),
-        );
-        with_editor(Arc::clone(&daemon), Arc::new(Pieces), |editor| {
+        let driver = wired_in(dir.path(), Pieces, &Arc::new(AtomicUsize::new(0)));
+        with_editor(&driver, |editor| {
             let id = editor.prompt("look up my balance");
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
@@ -814,10 +1090,185 @@ mod tests {
             assert!(said.starts_with("The turn stopped partway: "), "{said}");
             assert!(said.contains("synthetic outage"), "{said}");
             assert!(
-                saved_messages(&daemon, editor) > 0,
+                saved_messages(&driver, editor) > 0,
                 "the finished step was kept"
             );
         });
+    }
+
+    #[test]
+    fn a_session_works_in_the_real_folder_its_client_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), SyntheticModel);
+        let folder = workspace(&driver);
+        std::fs::write(folder.join("README.md"), "from the workspace").unwrap();
+        let bundle_readme = driver.daemon.bundle().root().join("README.md");
+        std::fs::write(bundle_readme, "from the bundle").unwrap();
+
+        // A path through `..` is bound as the folder it names.
+        let meta = open(&driver, folder.join("../workspace"), Vec::new())
+            .unwrap()
+            .unwrap();
+        let real = plain(std::fs::canonicalize(&folder).unwrap());
+        assert_eq!(meta["ouro"]["workspace"], real.to_str().unwrap());
+        assert_eq!(meta["ouro"]["mcpServers"], json!([]));
+
+        with_editor(&driver, |editor| {
+            let id = editor.prompt(r#"/tool read_file {"path":"README.md"}"#);
+            let (done, updates) = editor.until(id);
+            assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+            let said = texts(&updates).concat();
+            assert!(said.contains("from the workspace"), "{said}");
+            assert!(!said.contains("from the bundle"), "{said}");
+        });
+    }
+
+    #[test]
+    fn session_new_refuses_a_folder_no_session_can_work_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), SyntheticModel);
+        let folder = workspace(&driver);
+        std::fs::write(folder.join("README.md"), "notes").unwrap();
+        let state = driver.daemon.bundle().root().join("state/sessions");
+        std::fs::create_dir_all(&state).unwrap();
+        let top = dir.path().ancestors().last().unwrap().to_path_buf();
+        let unreadable = format!("{}/bad\0name", dir.path().display());
+        for (cwd, problem) in [
+            (dir.path().join("nowhere"), "does not exist"),
+            (folder.join("README.md"), "is not a folder"),
+            (top, "is the root of the filesystem"),
+            (state.clone(), "is inside the agent's own runtime state"),
+            (state.join(".."), "is inside the agent's own runtime state"),
+            (PathBuf::from(unreadable), "cannot be opened"),
+        ] {
+            let refused = open(&driver, &cwd, Vec::new()).unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS, "{cwd:?}");
+            assert!(refused.message.contains(problem), "{}", refused.message);
+            assert!(
+                refused.message.ends_with(
+                    "send the absolute path of the project folder this session works in"
+                ),
+                "{}",
+                refused.message
+            );
+            assert_eq!(refused.data.unwrap()["field"], "cwd", "{cwd:?}");
+        }
+        assert!(
+            driver.daemon_for("sess_direct").is_none(),
+            "a refused session is not kept"
+        );
+    }
+
+    #[test]
+    fn a_clients_mcp_servers_join_its_session_unless_they_reach_for_the_agents_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), SyntheticModel);
+        let folder = workspace(&driver);
+        let config = driver.daemon.bundle().root().join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        agent["mcpServers"] = json!({"github": {"command": "github-mcp"}});
+        std::fs::write(&config, agent.to_string()).unwrap();
+
+        let stdio = |name: &str, env: &[(&str, &str)]| AcpMcpServer::Stdio {
+            name: name.into(),
+            command: "peer-mcp".into(),
+            args: vec!["--stdio".into()],
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let http = |name: &str, headers: &[(&str, &str)]| AcpMcpServer::Http {
+            name: name.into(),
+            url: "https://docs.example/mcp".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        for (servers, field) in [
+            (vec![stdio("github", &[])], "mcpServers[0].name"),
+            (
+                vec![stdio("tools.local", &[]), http("tools_local", &[])],
+                "mcpServers[1].name",
+            ),
+            (
+                vec![stdio("peer", &[("TOKEN", "vault:peer/token")])],
+                "mcpServers[0].env[0].value",
+            ),
+            (
+                vec![http(
+                    "docs",
+                    &[("Accept", "json"), ("Authorization", "vault?:docs/token")],
+                )],
+                "mcpServers[0].headers[1].value",
+            ),
+        ] {
+            let refused = open(&driver, &folder, servers).unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS, "{field}");
+            assert_eq!(refused.data.unwrap()["field"], field, "{}", refused.message);
+        }
+        assert!(driver.daemon_for("sess_direct").is_none());
+
+        let servers = vec![stdio("peer", &[("MODE", "plain")]), http("docs", &[])];
+        let meta = open(&driver, &folder, servers).unwrap().unwrap();
+        assert_eq!(meta["ouro"]["mcpServers"], json!(["peer", "docs"]));
+        assert!(driver.daemon_for("sess_direct").is_some());
+    }
+
+    #[test]
+    fn a_session_whose_daemon_cannot_open_is_refused_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), SyntheticModel)
+            .with_reopen(|| Err(DaemonError::Hooks("unexpected token".into())));
+        let folder = workspace(&driver);
+        let refused = open(&driver, &folder, Vec::new()).unwrap_err();
+        assert_eq!(refused.code, INTERNAL_ERROR);
+        assert_eq!(
+            refused.message,
+            "the agent's bundle could not be opened for this session: hooks.json is invalid: unexpected token"
+        );
+        assert!(driver.daemon_for("sess_direct").is_none());
+    }
+
+    #[test]
+    fn a_session_no_session_new_opened_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), SyntheticModel);
+        let mut said = Vec::new();
+        let mut emit = |event: DriverEvent| {
+            if let DriverEvent::Text(text) = event {
+                said.push(text);
+            }
+        };
+        let cancel = CancelToken::new();
+        let prompted = driver.prompt("sess_ghost", "hi", &mut emit, &cancel);
+        let approval = ApprovalRequest {
+            id: "chk-1".into(),
+            title: "wire_money".into(),
+            detail: json!({}),
+        };
+        let answered = driver.answer_approval("sess_ghost", &approval, true, &mut emit, &cancel);
+        assert_eq!(prompted.stop, AcpStopReason::Refusal);
+        assert_eq!(answered.stop, AcpStopReason::Refusal);
+        assert_eq!(
+            said,
+            ["This session has no folder bound to it: start a new session."; 2]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_windows_paths_are_spelled_as_clients_spell_them() {
+        assert_eq!(
+            plain(PathBuf::from(r"\\?\C:\work")),
+            PathBuf::from(r"C:\work")
+        );
+        assert_eq!(
+            plain(PathBuf::from(r"\\?\UNC\server\share\work")),
+            PathBuf::from(r"\\server\share\work")
+        );
     }
 
     #[test]
