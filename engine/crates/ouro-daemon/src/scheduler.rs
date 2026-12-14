@@ -12,6 +12,13 @@
 //! 3. `habitPaidTurnsPerDay` daily cap defers recurring habits until the next UTC day and logs a
 //!    telemetry event while never silently dropping user one-shot reminders.
 //! 4. Per-session lock checks avoid colliding with active interactive turns.
+//!
+//! Two opt-in behaviors, both off by default:
+//! - Quiet hours ([`SchedulerConfig::quiet_hours`]) hold a due task that can wait, by its
+//!   [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
+//! - Idle reflection ([`SchedulerConfig::auto_reflect_idle_ms`]) reflects on a conversation once it
+//!   has been quiet that long, with the daemon's deterministic reflection: no model call, so no
+//!   paid turn.
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
@@ -22,9 +29,9 @@ use crate::{
     format_utc_iso8601, persist_session_history, sanitize,
 };
 use ouro_arc::{
-    ArcStore, DebouncedSnapshotExporter, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask,
-    bundle_db_path, day_from_ms, extract_habit_last_run_ms, extract_habit_schedule_str,
-    extract_habit_status, format_iso8601_utc, next_utc_day_start_ms,
+    ArcStore, DebouncedSnapshotExporter, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS,
+    ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms, extract_habit_last_run_ms,
+    extract_habit_schedule_str, extract_habit_status, format_iso8601_utc, next_utc_day_start_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -38,11 +45,12 @@ use ouro_mind::{Bundle, ContextBudget, LaneName};
 use ouro_providers::model_context_window;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
@@ -51,6 +59,178 @@ const MAX_SUMMARY_CHARS: usize = 1_000;
 pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
 /// How long an undelivered reminder waits before its second and third runs.
 const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
+/// Most conversations reflected on in one tick, so a tick stays short and shutdown prompt.
+const MAX_REFLECTIONS_PER_TICK: usize = 4;
+/// When idle reflection first sees a conversation's history, as the scheduler starts, how much
+/// longer ago than `auto_reflect_idle_ms` it may have last changed and still be reflected on. An
+/// older one counts as reflected on until it changes, so a restart doesn't reflect on every
+/// conversation ever saved.
+const RECENT_HISTORY_MS: u64 = 86_400_000;
+const MS_PER_HOUR: i64 = 3_600_000;
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Where a scheduled task's urgency is kept when `schedule_task` is given one: a record in
+/// `ouro.db`'s generic records under the task's id, `{"task_id", "urgency"}`, exported with the
+/// rest of `arc/`. It sits beside the task because the task record has no field for it, and one
+/// added there would be dropped the next time the task is claimed. A task without one has the
+/// urgency [`TaskUrgency::default_for`] gives it.
+pub const KIND_TASK_URGENCY: &str = "scheduled_task_urgency";
+
+/// The owner's quiet hours: a daily stretch of local time, from `start_hour` until `end_hour`,
+/// during which the scheduler holds a due task that can wait (see [`TaskUrgency`]) until it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuietHours {
+    start_hour: u8,
+    end_hour: u8,
+    utc_offset_minutes: i32,
+}
+
+impl QuietHours {
+    /// Quiet from `start_hour` until `end_hour` (each 0 to 23) in the local time
+    /// `utc_offset_minutes` from UTC (`0` for UTC, `-480` for UTC−8). Hours that start later than
+    /// they end run past midnight, as `22` to `7` does. The offset is fixed: it doesn't follow
+    /// daylight saving.
+    pub fn new(
+        start_hour: u8,
+        end_hour: u8,
+        utc_offset_minutes: i32,
+    ) -> std::result::Result<Self, String> {
+        if start_hour > 23 || end_hour > 23 {
+            return Err(format!(
+                "quiet hours start and end at an hour from 0 to 23, not {start_hour} to {end_hour}"
+            ));
+        }
+        if start_hour == end_hour {
+            return Err(format!(
+                "quiet hours from {start_hour} to {end_hour} are empty; give two different hours"
+            ));
+        }
+        if !(-720..=840).contains(&utc_offset_minutes) {
+            return Err(format!(
+                "a UTC offset of {utc_offset_minutes} minutes is outside UTC-12:00 to UTC+14:00"
+            ));
+        }
+        Ok(Self {
+            start_hour,
+            end_hour,
+            utc_offset_minutes,
+        })
+    }
+
+    pub fn start_hour(&self) -> u8 {
+        self.start_hour
+    }
+
+    pub fn end_hour(&self) -> u8 {
+        self.end_hour
+    }
+
+    pub fn utc_offset_minutes(&self) -> i32 {
+        self.utc_offset_minutes
+    }
+
+    /// When the quiet hours `at_ms` falls in end, or `None` when `at_ms` is outside them.
+    pub fn end_after(&self, at_ms: u64) -> Option<u64> {
+        let into_day = self.local_ms(at_ms).rem_euclid(MS_PER_DAY);
+        let start = i64::from(self.start_hour) * MS_PER_HOUR;
+        let end = i64::from(self.end_hour) * MS_PER_HOUR;
+        let wait = if start < end {
+            if !(start..end).contains(&into_day) {
+                return None;
+            }
+            end - into_day
+        } else if into_day >= start {
+            MS_PER_DAY - into_day + end
+        } else if into_day < end {
+            end - into_day
+        } else {
+            return None;
+        };
+        at_ms.checked_add(u64::try_from(wait).ok()?)
+    }
+
+    /// The local calendar day `at_ms` falls on, counted in days from 1970-01-01.
+    fn local_day(&self, at_ms: u64) -> i64 {
+        self.local_ms(at_ms).div_euclid(MS_PER_DAY)
+    }
+
+    fn local_ms(&self, at_ms: u64) -> i64 {
+        i64::try_from(at_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(self.utc_offset_minutes) * 60_000)
+    }
+}
+
+/// How long a due task may wait while the owner's quiet hours last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskUrgency {
+    /// Runs at its time, quiet hours or not: the default for a one-shot reminder, so an alarm
+    /// the owner set always goes off.
+    Now,
+    /// Waits out quiet hours when they end the same local day; otherwise it runs at its time, so
+    /// it still arrives that day.
+    Today,
+    /// Waits until quiet hours end: the default for a recurring task.
+    Batch,
+}
+
+impl TaskUrgency {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "now" => Ok(Self::Now),
+            "today" => Ok(Self::Today),
+            "batch" => Ok(Self::Batch),
+            _ => Err(format!(
+                "urgency `{}` is not `now`, `today` or `batch`",
+                raw.trim()
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::Today => "today",
+            Self::Batch => "batch",
+        }
+    }
+
+    /// The urgency of a task that `schedule_task` was given none for.
+    pub fn default_for(task: &ScheduledTask) -> Self {
+        if task.one_shot {
+            Self::Now
+        } else {
+            Self::Batch
+        }
+    }
+
+    /// The urgency kept for `task` under [`KIND_TASK_URGENCY`], else its default.
+    pub fn of(arc: &ArcStore, task: &ScheduledTask) -> std::result::Result<Self, String> {
+        let Some(record) = arc
+            .get_record(KIND_TASK_URGENCY, &task.id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(Self::default_for(task));
+        };
+        let kept = record
+            .body
+            .get("urgency")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Self::parse(kept).map_err(|e| format!("scheduled task `{}`: {e}", task.id))
+    }
+
+    /// When a task of this urgency that is due at `now_ms` runs instead: the end of the quiet
+    /// hours `now_ms` falls in, or `None` to run now.
+    pub fn hold_until(self, quiet: &QuietHours, now_ms: u64) -> Option<u64> {
+        let end_ms = quiet.end_after(now_ms)?;
+        match self {
+            Self::Now => None,
+            Self::Today => (quiet.local_day(end_ms) == quiet.local_day(now_ms)).then_some(end_ms),
+            Self::Batch => Some(end_ms),
+        }
+    }
+}
 
 /// Configuration for [`BackgroundScheduler`].
 #[derive(Debug, Clone)]
@@ -65,6 +245,14 @@ pub struct SchedulerConfig {
     pub max_runs_per_tick: usize,
     /// Whether to run an initial tick immediately when the background thread starts.
     pub run_on_start: bool,
+    /// The owner's quiet hours. While they last, a due scheduled task whose [`TaskUrgency`] lets
+    /// it wait is held until they end. `None` (the default) holds nothing.
+    pub quiet_hours: Option<QuietHours>,
+    /// Reflect on a conversation once its history has gone this many milliseconds without a
+    /// change, with [`Daemon::reflect_session`]: no model call, so no paid turn. As the scheduler
+    /// starts, a conversation that went quiet more than a day before that waits for its next
+    /// message. `None` (the default) leaves reflection to `POST /v1/sessions/{id}/reflect`.
+    pub auto_reflect_idle_ms: Option<u64>,
 }
 
 impl Default for SchedulerConfig {
@@ -75,6 +263,8 @@ impl Default for SchedulerConfig {
             habit_paid_turns_per_day: None,
             max_runs_per_tick: DEFAULT_MAX_RUNS_PER_TICK,
             run_on_start: true,
+            quiet_hours: None,
+            auto_reflect_idle_ms: None,
         }
     }
 }
@@ -89,6 +279,58 @@ pub struct TickReport {
     pub deferred_by_cap: usize,
     pub skipped_session_busy: usize,
     pub errors: Vec<String>,
+    /// Due tasks held until quiet hours end.
+    pub deferred_quiet_hours: usize,
+    /// Conversations reflected on because they went quiet, by canonical session id.
+    pub sessions_reflected: Vec<String>,
+    /// Quiet conversations left for a later tick because a turn was using them.
+    pub reflections_skipped_busy: usize,
+}
+
+/// What the scheduler saw of a conversation's history file: a change in either is activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistorySeen {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// One conversation's history as idle reflection last saw it.
+#[derive(Debug)]
+struct WatchedHistory {
+    seen: HistorySeen,
+    /// When, on the daemon's clock, the history was first seen as it is now.
+    since_ms: u64,
+    /// Reflected on as it is now, or never to be (a scheduler session, or a reflection that
+    /// failed and was reported once).
+    settled: bool,
+}
+
+/// Whether `session` is one this scheduler runs its habits or tasks in, not a conversation.
+fn is_scheduler_session(session: &str) -> bool {
+    session.starts_with("habit:") || session.starts_with("scheduled:")
+}
+
+/// Moves a due task's next run to `until_ms` in one generation-checked write. Unlike
+/// [`ArcStore::defer_scheduled_task`], which only defers recurring tasks, it holds one-shot
+/// reminders too. Returns `false`, changing nothing, when the task is gone or no longer active.
+fn hold_task_until(arc: &ArcStore, id: &str, until_ms: u64) -> ouro_arc::Result<bool> {
+    arc.transaction(|tx| {
+        let Some(record) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+            return Ok(false);
+        };
+        let mut task: ScheduledTask = serde_json::from_value(record.body)?;
+        if !task.enabled || task.status != "active" {
+            return Ok(false);
+        }
+        task.next_run_ms = Some(task.next_run_ms.map_or(until_ms, |next| next.max(until_ms)));
+        tx.cas_update(
+            KIND_SCHEDULED_TASKS,
+            id,
+            record.generation,
+            &serde_json::to_value(&task)?,
+        )?;
+        Ok(true)
+    })
 }
 
 /// Reads the stable local machine ID from `~/.ouro-cli/machine.json` without mutating disk.
@@ -365,6 +607,8 @@ pub struct BackgroundScheduler {
     reconciled: AtomicBool,
     ownership_logged: AtomicBool,
     deferred_logged: Mutex<HashMap<String, String>>,
+    /// Each conversation history by file name, as idle reflection last saw it.
+    watched: Mutex<HashMap<String, WatchedHistory>>,
 }
 
 impl BackgroundScheduler {
@@ -393,6 +637,7 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             ownership_logged: AtomicBool::new(false),
             deferred_logged: Mutex::new(HashMap::new()),
+            watched: Mutex::new(HashMap::new()),
         }
     }
 
@@ -474,8 +719,234 @@ impl BackgroundScheduler {
         None
     }
 
-    /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`.
+    /// Holds each due task whose urgency lets it wait until the quiet hours `now_ms` falls in
+    /// end, logging `scheduler.deferred_quiet_hours`. A recurring task is held only on the
+    /// machine that owns habits, the only one that runs it.
+    fn hold_for_quiet_hours(
+        &self,
+        arc: &ArcStore,
+        now_ms: u64,
+        owns_recurring: bool,
+        report: &mut TickReport,
+    ) {
+        let Some(quiet) = self.config.quiet_hours else {
+            return;
+        };
+        if quiet.end_after(now_ms).is_none() {
+            return;
+        }
+        let tasks = match arc.list_scheduled_tasks() {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                return;
+            }
+        };
+        for task in tasks {
+            let due = task.enabled
+                && task.status == "active"
+                && task.next_run_ms.is_some_and(|next| next <= now_ms);
+            if !due || (!task.one_shot && !owns_recurring) {
+                continue;
+            }
+            // An urgency that can't be read holds nothing: the task runs at its time, as before.
+            let urgency = match TaskUrgency::of(arc, &task) {
+                Ok(urgency) => urgency,
+                Err(e) => {
+                    report.errors.push(e);
+                    continue;
+                }
+            };
+            let Some(until_ms) = urgency.hold_until(&quiet, now_ms) else {
+                continue;
+            };
+            match hold_task_until(arc, &task.id, until_ms) {
+                Ok(true) => {
+                    report.deferred_quiet_hours += 1;
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "deferred_quiet_hours",
+                            Level::Info,
+                            now_ms,
+                        )
+                        .attr("task_id", task.id.as_str())
+                        .attr("urgency", urgency.as_str())
+                        .attr("one_shot", task.one_shot)
+                        .attr("deferred_until_ms", until_ms),
+                    );
+                }
+                // Claimed, cancelled or deleted since it was listed: nothing to hold.
+                Ok(false) => {}
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
+    }
+
+    /// Reflects on each conversation whose history has gone `auto_reflect_idle_ms` without a
+    /// change, once per change, with [`Daemon::reflect_session`]: deterministic, with no model
+    /// call, so no paid turn. A conversation a turn is using is left for a later tick. Quiet is
+    /// timed on the daemon's clock from when the scheduler first saw the history as it is. As the
+    /// scheduler starts, a history that changed within [`RECENT_HISTORY_MS`] beyond the idle
+    /// threshold is reflected on once more, which stores nothing twice; an older one waits for
+    /// its next change.
+    fn reflect_quiet_sessions(&self, report: &mut TickReport) {
+        let Some(idle_ms) = self.config.auto_reflect_idle_ms else {
+            return;
+        };
+        let now_ms = self.daemon.clock().now_ms();
+        let dir = self.daemon.bundle().root().join("state").join("sessions");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let histories: HashMap<String, HistorySeen> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name();
+                let name = file.to_str()?.strip_suffix(".history.json")?.to_string();
+                let meta = entry.metadata().ok()?;
+                let seen = HistorySeen {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                };
+                Some((name, seen))
+            })
+            .collect();
+
+        // How old a history may be, on the wall clock its modified time is on, to count as recent.
+        let wall_now = SystemTime::now();
+        let recent = Duration::from_millis(idle_ms.saturating_add(RECENT_HISTORY_MS));
+        let mut quiet: Vec<(u64, String, HistorySeen)> = Vec::new();
+        {
+            let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+            watched.retain(|name, _| histories.contains_key(name));
+            for (name, seen) in &histories {
+                let fresh = |settled| WatchedHistory {
+                    seen: *seen,
+                    since_ms: now_ms,
+                    settled,
+                };
+                let entry = match watched.entry(name.clone()) {
+                    Entry::Occupied(slot) => {
+                        let entry = slot.into_mut();
+                        // It changed since the last tick: quiet starts over.
+                        if entry.seen != *seen {
+                            *entry = fresh(false);
+                        }
+                        entry
+                    }
+                    // Seen for the first time. One that hasn't changed lately is taken as
+                    // reflected on already, until it changes.
+                    Entry::Vacant(slot) => {
+                        let stale = seen
+                            .modified
+                            .and_then(|at| wall_now.duration_since(at).ok())
+                            .is_some_and(|age| age > recent);
+                        slot.insert(fresh(stale))
+                    }
+                };
+                if !entry.settled && now_ms.saturating_sub(entry.since_ms) >= idle_ms {
+                    quiet.push((entry.since_ms, name.clone(), *seen));
+                }
+            }
+        }
+        quiet.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut reflected = 0usize;
+        for (since_ms, name, seen) in quiet {
+            if reflected >= MAX_REFLECTIONS_PER_TICK {
+                break;
+            }
+            if self.daemon.is_paused() {
+                report.skipped_paused = true;
+                return;
+            }
+            let session = self.daemon.canonical_session(&name).into_owned();
+            if is_scheduler_session(&session) {
+                self.settle_history(&name, seen);
+                continue;
+            }
+            if self.daemon.is_session_busy(&session) {
+                report.reflections_skipped_busy += 1;
+                self.emit(
+                    TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
+                        .attr("session_id", session.as_str())
+                        .attr("purpose", "auto_reflect"),
+                );
+                continue;
+            }
+            reflected += 1;
+            match self.daemon.reflect_session(&session) {
+                Ok(r) => {
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "session_auto_reflected",
+                            Level::Info,
+                            now_ms,
+                        )
+                        .attr("session_id", session.as_str())
+                        .attr("quiet_ms", now_ms.saturating_sub(since_ms))
+                        .attr("episodes_saved", r.episodes_saved.len())
+                        .attr("obligations_opened", r.obligations_opened.len())
+                        .attr("obligations_fulfilled", r.obligations_fulfilled.len()),
+                    );
+                    self.publish_event(
+                        "session_reflected",
+                        json!({
+                            "session": r.session,
+                            "episodes_saved": r.episodes_saved.len(),
+                            "promises": r.promises.len(),
+                            "obligations_opened": r.obligations_opened.len(),
+                            "obligations_fulfilled": r.obligations_fulfilled.len(),
+                            "psyche_proposals": r.psyche.proposals.len(),
+                            "automatic": true,
+                        }),
+                        now_ms,
+                    );
+                    report.sessions_reflected.push(session);
+                }
+                Err(e) => {
+                    let error = self.daemon.redactor().redact(&e.to_string());
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "auto_reflect_failed",
+                            Level::Warn,
+                            now_ms,
+                        )
+                        .attr("session_id", session.as_str())
+                        .attr("error", error.as_str()),
+                    );
+                    report.errors.push(error);
+                }
+            }
+            self.settle_history(&name, seen);
+        }
+    }
+
+    /// Marks the history saved under `name` as settled, unless it changed since it was `seen`.
+    fn settle_history(&self, name: &str, seen: HistorySeen) {
+        let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = watched.get_mut(name)
+            && entry.seen == seen
+        {
+            entry.settled = true;
+        }
+    }
+
+    /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`: due scheduled tasks
+    /// and habits, then reflection on conversations that went quiet when that is on.
     pub fn tick(&self) -> TickReport {
+        let mut report = self.run_due();
+        if !report.skipped_paused {
+            self.reflect_quiet_sessions(&mut report);
+        }
+        report
+    }
+
+    /// Runs the due scheduled tasks and habits.
+    fn run_due(&self) -> TickReport {
         let mut report = TickReport::default();
         let now_ms = self.daemon.clock().now_ms();
 
@@ -541,6 +1012,9 @@ impl BackgroundScheduler {
                 );
             }
         }
+
+        // Quiet hours: a due task that can wait is held until they end.
+        self.hold_for_quiet_hours(&arc, now_ms, owns_habits, &mut report);
 
         // Invariant 3: `habitPaidTurnsPerDay` daily budget tracking.
         let daily_cap = self.effective_daily_cap();
