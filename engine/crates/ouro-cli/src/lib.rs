@@ -11,6 +11,7 @@
 
 mod acp;
 pub mod ax;
+mod backup_cli;
 pub mod chat;
 mod doctor_fix;
 mod memory_cli;
@@ -671,6 +672,73 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 reflect cli --json",
     },
     Command {
+        name: "backup",
+        aliases: &[],
+        summary: "Back up the agent's database while it runs: a checked, hashed copy in state/backups/, keeping the newest 7",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "out",
+                "Write one backup to this file, or into this folder as ouro-<UTC time>.db, instead of state/backups/; removes no backup",
+            )
+            .shown_as("path"),
+            Flag::number(
+                "keep",
+                1,
+                ouro_arc::MAX_BACKUP_KEEP as u64,
+                "Backups state/backups/ keeps, the new one included, 1 to 100 (default: 7)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "arc_store_error",
+            "backup_failed",
+            "control_api_error",
+        ],
+        example: "ouro-v2 backup --keep 14 --json",
+    },
+    Command {
+        name: "backup list",
+        aliases: &[],
+        summary: "List the backups in state/backups/, newest first, with when each was taken and its size",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["agent_not_found", "bundle_unreadable", "backups_unreadable"],
+        example: "ouro-v2 backup list --json",
+    },
+    Command {
+        name: "backup verify",
+        aliases: &[],
+        summary: "Check a backup without changing it: SQLite's integrity check, its SHA-256 and its records; needs no bundle",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "path",
+            description: "The backup file, or the name of one in state/backups/ as `ouro-v2 backup list` shows it",
+            required: true,
+            rest: false,
+            listed_by: Some("backup list"),
+        }],
+        flags: &[BUNDLE, AGENT],
+        refusals: &[
+            "agent_not_found",
+            "backup_not_found",
+            "backup_unreadable",
+            "live_database",
+        ],
+        example: "ouro-v2 backup verify ouro-20261214T103000.123Z.db --json",
+    },
+    Command {
         name: "update",
         aliases: &[],
         summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
@@ -847,7 +915,7 @@ pub fn help_json() -> Value {
         "tool": TOOL_NAME,
         "name": TOOL_NAME,
         "about": [
-            "Ouroboros v2 engine CLI: run the daemon, inspect bundles, manage auth/senses/approvals, run turns, and search the agent's memory, promises and sessions."
+            "Ouroboros v2 engine CLI: run the daemon, inspect bundles, manage auth/senses/approvals, run turns, search the agent's memory, promises and sessions, and back up its database."
         ],
         "effects": {
             "private": "Only you see these",
@@ -1021,6 +1089,23 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
         }
     }
     if let Some(extra) = given.next() {
+        // `backup lst` reads as `backup list`: a word after a command that takes none may be one
+        // of its own subcommands, misspelt.
+        let typed = format!("{} {extra}", command.name);
+        let subcommand = did_you_mean(&typed, &all_command_names())
+            .filter(|s| s.starts_with(&format!("{} ", command.name)));
+        if command.args.is_empty()
+            && let Some(s) = subcommand
+        {
+            return Err(Usage {
+                thing: typed.clone(),
+                problem: format!("unknown command `{typed}`"),
+                fix: format!(
+                    "run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)"
+                ),
+                valid: valid_cmds,
+            });
+        }
         let problem = if command.args.is_empty() {
             format!("unexpected argument `{extra}`")
         } else {
@@ -2762,6 +2847,11 @@ fn execute(
         });
     }
 
+    // A backup is checked anywhere, before it is restored: no bundle needed.
+    if p.command == "backup verify" {
+        return backup_cli::verify(p);
+    }
+
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let bundle_dir = match resolve_bundle_dir(p) {
@@ -3639,6 +3729,8 @@ fn execute(
         "obligations" => memory_cli::obligations(p, &daemon, &agent),
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
         "reflect" => memory_cli::reflect(p, &daemon),
+        "backup" => backup_cli::backup(p, &daemon, &agent)?,
+        "backup list" => backup_cli::list(p, &daemon, &agent),
         "chat" => {
             let chat_trust = match flag(p, "trust") {
                 Some("friend") => Trust::Friend,
