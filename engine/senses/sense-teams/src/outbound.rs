@@ -1,6 +1,6 @@
 //! Outbound: Sense Protocol frames to Bot Framework activities.
 
-use crate::card::{ADAPTIVE_CARD_CONTENT_TYPE, adaptive_card, choices, fallback_text};
+use crate::card::{card_attachment, choices, summary};
 use crate::connector::{BotApi, ConversationRef, retry_after_ms};
 use crate::health::SendHealth;
 use crate::hub::{Bounded, Hub, emit, lock};
@@ -12,6 +12,7 @@ use ouro_sense_sdk::{
     AttachmentRef, ComposedUi, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
     SenseHandler, TypingParams, TypingState, code, now_ms,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -202,15 +203,14 @@ impl TeamsHandler {
         p: &OutboundParams,
         conv: &ConversationRef,
     ) -> Result<DeliveryReceipt, RpcError> {
-        let body = match &p.composed_ui {
-            Some(ui) => fallback_text(ui),
-            None => p.text.clone(),
-        };
+        // A card carries its own words, so nothing is written beside it but a note about
+        // attachments that could not be sent.
+        let ui = p.composed_ui.as_ref();
+        let body = if ui.is_some() { "" } else { p.text.as_str() };
         self.report_undelivered(p.attachments.len());
-        let text = with_attachment_note(&body, &p.attachments);
+        let text = with_attachment_note(body, &p.attachments);
         let parts = self.render(&text);
-        let card = p.composed_ui.as_ref().map(adaptive_card);
-        if card.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
+        if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
         let reply_to = self
@@ -218,21 +218,15 @@ impl TeamsHandler {
             .reply_to(&p.conversation_id, p.thread_id.as_deref());
         let mut ids = self.posted(&p.idempotency_key);
         for (i, part) in parts.iter().enumerate().skip(ids.len()) {
-            let attachments = match (&card, i + 1 == parts.len()) {
-                (Some(c), true) => {
-                    vec![serde_json::json!({
-                        "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
-                        "content": c,
-                    })]
-                }
-                _ => vec![],
-            };
-            let activity = BotApi::message_activity(
-                &p.conversation_id,
-                conv,
-                part,
-                reply_to.as_deref(),
-                attachments,
+            let activity = with_card(
+                BotApi::message_activity(
+                    &p.conversation_id,
+                    conv,
+                    part,
+                    reply_to.as_deref(),
+                    vec![],
+                ),
+                ui.filter(|_| i + 1 == parts.len()),
             );
             ids.push(
                 self.api
@@ -360,7 +354,8 @@ impl TeamsHandler {
         s.touched_ms = now;
         self.keep_undelivered(&mut s, &p.attachments);
         if let Some(ui) = &p.composed_ui {
-            s.latest = fallback_text(ui);
+            // The card replaces what was streamed and carries its own words.
+            s.latest.clear();
             s.composed_ui = Some(ui.clone());
         } else if !p.text.trim().is_empty() {
             s.latest = p.text.clone();
@@ -479,19 +474,15 @@ impl TeamsHandler {
         let Some(first) = parts.first() else {
             return Ok(());
         };
-        let card = s.composed_ui.as_ref().map(adaptive_card);
-        let card_on_first = card.is_some() && parts.len() == 1 && !s.card_sent;
+        let ui = s.composed_ui.clone();
+        let card_on_first = ui.is_some() && parts.len() == 1 && !s.card_sent;
         if (!first.trim().is_empty() && *first != s.on_screen) || card_on_first {
-            let attachments = if card_on_first && let Some(c) = &card {
-                vec![serde_json::json!({
-                    "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
-                    "content": c,
-                })]
-            } else {
-                vec![]
-            };
+            let activity = with_card(
+                BotApi::message_activity(&s.conv_id, &s.conv, first, None, vec![]),
+                ui.as_ref().filter(|_| card_on_first),
+            );
             self.api
-                .update_activity(&s.conv_id, &s.conv, &s.message_id, first, attachments)?;
+                .update_activity(&s.conv_id, &s.conv, &s.message_id, activity)?;
             s.on_screen = first.clone();
             if card_on_first {
                 s.card_sent = true;
@@ -501,23 +492,13 @@ impl TeamsHandler {
             let idx = s.extra_sent + 1;
             let part = &parts[idx];
             let attach_card = !s.card_sent && idx + 1 == parts.len();
-            let attachments = match (&card, attach_card) {
-                (Some(c), true) => vec![serde_json::json!({
-                    "contentType": ADAPTIVE_CARD_CONTENT_TYPE,
-                    "content": c,
-                })],
-                _ => vec![],
-            };
-            let activity = BotApi::message_activity(
-                &s.conv_id,
-                &s.conv,
-                part,
-                s.reply_to.as_deref(),
-                attachments,
+            let activity = with_card(
+                BotApi::message_activity(&s.conv_id, &s.conv, part, s.reply_to.as_deref(), vec![]),
+                ui.as_ref().filter(|_| attach_card),
             );
             self.api
                 .send(&s.conv_id, &s.conv, s.reply_to.as_deref(), &activity)?;
-            if attach_card && card.is_some() {
+            if attach_card && ui.is_some() {
                 s.card_sent = true;
             }
             s.extra_sent += 1;
@@ -593,6 +574,15 @@ impl TeamsHandler {
             }
         }
     }
+}
+
+/// `activity` carrying `ui` as its Adaptive Card, with a one-line `summary` of it.
+fn with_card(mut activity: Value, ui: Option<&ComposedUi>) -> Value {
+    if let Some(ui) = ui {
+        activity["attachments"] = json!([card_attachment(ui)]);
+        activity["summary"] = Value::from(summary(ui));
+    }
+    activity
 }
 
 /// `text` with the note for attachments Teams cannot receive from this sense under it.

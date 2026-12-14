@@ -31,6 +31,10 @@ pub struct Reply {
     pub status: u16,
     pub body: Option<String>,
     pub retry_after_secs: Option<u64>,
+    /// Why the request was turned away (invalid, unauthorized, or its token could not be
+    /// checked); `GET /health` reports the last one. `None` for accepted requests and for
+    /// back-pressure, where the host is only busy.
+    pub reason: Option<String>,
 }
 
 impl Reply {
@@ -39,6 +43,7 @@ impl Reply {
             status,
             body: None,
             retry_after_secs: None,
+            reason: None,
         }
     }
 
@@ -47,6 +52,17 @@ impl Reply {
             status,
             body: None,
             retry_after_secs: Some(secs),
+            reason: None,
+        }
+    }
+
+    /// A refusal: the request is invalid or unauthorized and resending it will not help.
+    pub fn refused(status: u16, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: None,
+            retry_after_secs: None,
+            reason: Some(reason.into()),
         }
     }
 }
@@ -96,10 +112,10 @@ impl Webhook {
     /// with attachments are acknowledged at once and finished on a worker.
     pub fn handle(&self, auth: Option<&str>, body: &[u8]) -> Reply {
         if body.len() > MAX_BODY_BYTES {
-            return Reply::status(413);
+            return Reply::refused(413, "payload too large");
         }
         let Ok(act) = serde_json::from_slice::<Activity>(body) else {
-            return Reply::status(400);
+            return Reply::refused(400, "body is not a Bot Framework activity");
         };
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -110,8 +126,12 @@ impl Webhook {
         {
             Ok(_) => {}
             Err(AuthError::KeysUnavailable(why)) => {
+                let reason = format!("signing keys unavailable: {why}");
                 self.emit("keys_unavailable", Level::Error, &[("reason", why.into())]);
-                return Reply::retry(503, 5);
+                return Reply {
+                    reason: Some(reason),
+                    ..Reply::retry(503, 5)
+                };
             }
             Err(e) => {
                 self.emit(
@@ -119,12 +139,12 @@ impl Webhook {
                     Level::Warn,
                     &[("reason", e.to_string().into())],
                 );
-                return Reply::status(401);
+                return Reply::refused(401, format!("unauthorized: {e}"));
             }
         }
         if !url_allowed(&act.service_url, self.cfg.allow_loopback_http) {
             self.emit("service_url_rejected", Level::Warn, &[]);
-            return Reply::status(403);
+            return Reply::refused(403, "serviceUrl is not allowed");
         }
         if !self.cfg.allowed_tenants.is_empty()
             && !act.tenant_id().is_some_and(|t| {
@@ -135,7 +155,7 @@ impl Webhook {
             })
         {
             self.emit("tenant_rejected", Level::Warn, &[]);
-            return Reply::status(403);
+            return Reply::refused(403, "tenant is not allowed");
         }
         self.dispatch(act)
     }
@@ -170,6 +190,7 @@ impl Webhook {
                     .to_string(),
                 ),
                 retry_after_secs: None,
+                reason: None,
             }
         } else {
             Reply::status(200)

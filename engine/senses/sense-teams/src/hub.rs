@@ -301,6 +301,23 @@ impl Hub {
         Some(choice)
     }
 
+    /// Checks a pressed card button against the latest card this sense sent into the
+    /// conversation. A match comes back as drawn, so the decision is the button's and not
+    /// whatever the payload claims, and the card's options are spent so neither another press
+    /// nor a typed number answers it twice. `None` when nothing offered matches (an older
+    /// card, or one sent before a restart); the host still checks the digest itself.
+    pub fn take_pressed(&self, conv_id: &str, pressed: &ApprovalChoice) -> Option<ApprovalChoice> {
+        let mut options = lock(&self.options);
+        let choice = options
+            .get(conv_id)?
+            .iter()
+            .flatten()
+            .find(|c| c.action_id == pressed.action_id && c.digest == pressed.digest)?
+            .clone();
+        options.remove(conv_id);
+        Some(choice)
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
     }
