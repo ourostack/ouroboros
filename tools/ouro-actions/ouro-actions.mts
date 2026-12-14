@@ -2,8 +2,10 @@
 //
 // One declaration per action (id, typed input and output, consent class, the person's label and description, the
 // agent's description) projects to: a defineCommand definition (CLI, --json, MCP, in web's AX kit), an MCP tool, a
-// WebMCP tool, web's defineComponentAx and bindAx entries with each control's props, an App Intent, a SwiftUI
-// Button(intent:) and a Reins action. A person-only action refuses on every agent door with one typed refusal.
+// WebMCP tool, web's defineComponentAx and bindAx entries with each control's props, an App Intent, a SwiftUI button
+// and a Reins action. A person-only action refuses on every agent door with one typed refusal. A call comes in by the
+// person's door (their press) or an agent's; a press also has an origin (pointer, keyboard or assistive technology),
+// which the call's record keeps and the handler never sees (PRESS_ORIGINS, docs/decisions/2026-12-13-press-origin.md).
 // Design: docs/superpowers/specs/2026-11-13-one-action-model-design.md. Adopter guide: docs/guides/actions.md.
 //
 // This file imports only node: modules, so an app vendors it as it is (dist/actions/ouro-actions.mts in a core
@@ -16,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The generator's version, written into every generated file; it is core's version. */
-export const ACTIONS_VERSION = "1.14.10";
+export const ACTIONS_VERSION = "1.15.0";
 const GENERATOR = `ouro-actions ${ACTIONS_VERSION}`;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -326,6 +328,119 @@ const WEB_RESERVED_IDS = Object.freeze(["unmute", "camera", "camera_on", "share"
 const flagName = (field: string) => field.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 const oneLine = (v: unknown): v is string => typeof v === "string" && v.trim() !== "" && !/[\r\n]/.test(v);
 
+// ---- Ouro HX's accessible-name rule (standard/hx/accessible-names.md). src/accessible-name.mts is its source, and
+// ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts and src/chat-choice.mts byte for byte. Begin.
+
+/** What can be wrong with an accessible name, in the order the rule checks it. */
+export type NameProblem = "empty" | "not-one-line" | "no-letter-or-number" | "machine-id" | "visible-words-missing";
+
+/** A machine id found in text: its kind, as Ouro check's `machine-id` rule names it, and the id. */
+export interface MachineId {
+  kind: "a GUID" | "a hex id" | "a token";
+  id: string;
+}
+
+// A line break, a tab or another control character: a name is read as one line.
+const NAME_BREAK = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+// A letter or a number, in any script: something a screen reader reads as a word and a person can say.
+const NAME_SAYABLE = /[\p{L}\p{N}]/u;
+// Web's machine-id detectors (Ouro check's `machine-id` rule), with \w written out so every kit's regex engine reads them alike.
+const NAME_GUID = /(?<![A-Za-z0-9_-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9_-])/i;
+const NAME_HEX = /(?<![A-Za-z0-9_#])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,}(?![A-Za-z0-9_])/i;
+const NAME_TOKEN = /(?<![A-Za-z0-9_+/=-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9_+/=-])/g;
+
+/**
+ * The first machine id in some text, or null (standard/hx/machine-ids.md): a GUID; a hex run of 7 or more characters
+ * with a letter and a digit, such as a commit hash; or a token of 20 or more letters and digits that switches between
+ * lowercase, uppercase and digits as a random string does. A colour (`#3b82f6`), a version, a path and a slug with a
+ * word in it pass.
+ */
+export function machineIdIn(text: string): MachineId | null {
+  const guid = NAME_GUID.exec(text);
+  if (guid) return { kind: "a GUID", id: guid[0] };
+  const hex = NAME_HEX.exec(text);
+  if (hex) return { kind: "a hex id", id: hex[0] };
+  for (const [t] of text.matchAll(NAME_TOKEN)) {
+    if (!/[0-9]/.test(t) || !/[a-z]/.test(t) || !/[A-Z]/.test(t)) continue;
+    if (t.includes("/") && !/[+=]/.test(t)) continue;
+    if (/[-_]/.test(t) && t.split(/[-_]/).some((part) => /^[A-Za-z]{4,}$/.test(part))) continue;
+    const kind = (c: string) => (/[0-9]/.test(c) ? 0 : /[a-z]/.test(c) ? 1 : /[A-Z]/.test(c) ? 2 : 3);
+    let switches = 0;
+    for (let i = 1; i < t.length; i++) if (kind(t.charAt(i)) !== kind(t.charAt(i - 1))) switches++;
+    if (switches >= 6 && switches / t.length >= 0.3) return { kind: "a token", id: t };
+  }
+  return null;
+}
+
+/**
+ * The words voice control listens for in some text, in order: W3C's label-in-name algorithm (ACT rule 2ee8b8), in the
+ * order axe-core runs it, made to give the same words on every kit. A symbol (™, ©, an emoji) becomes a space first, so
+ * it never turns into letters. Then the text is put in Unicode's NFKD form and lowercased, with ß read as ss, final ς
+ * as σ and dotless ı as i, as axe-core's case folding reads them; words in round brackets are left out, as people don't
+ * usually say them; and combining marks are dropped, so an accent, a point or a vowel sign doesn't change a word. A run
+ * of letters that have case, and digits, is a word. A letter of a script without case (Chinese, Japanese, Thai, Hebrew,
+ * Arabic) is a word by itself, since such a script may not put spaces between words, and anything else (a space, a
+ * hyphen, an apostrophe) ends a word.
+ */
+export function nameWords(text: string): string[] {
+  let folded = text.replace(/\p{S}/gu, " ").normalize("NFKD").toLowerCase();
+  folded = folded.replace(/\u00df/g, "ss").replace(/\u03c2/g, "\u03c3").replace(/\u0131/g, "i");
+  for (let before = ""; before !== folded; ) [before, folded] = [folded, folded.replace(/\([^()]*\)/g, " ")];
+  const words: string[] = [];
+  let word = "";
+  for (const c of folded.replace(/\p{M}/gu, "")) {
+    if (/[\p{Lu}\p{Ll}\p{Lt}\p{N}]/u.test(c)) word += c;
+    else {
+      if (word) words.push(word);
+      word = "";
+      if (/[\p{Lm}\p{Lo}]/u.test(c)) words.push(c);
+    }
+  }
+  if (word) words.push(word);
+  return words;
+}
+
+/** Whether `want` appears in `have` as a run of whole words, in its order; nothing to want is always there. */
+function nameIncludes(have: readonly string[], want: readonly string[]): boolean {
+  for (let i = 0; i + want.length <= have.length; i++) if (want.every((w, j) => have[i + j] === w)) return true;
+  return false;
+}
+
+/**
+ * Every way a name breaks the rule, in order; empty when it is well formed. `visible` is the words the control shows,
+ * when it shows any: the name includes them, in their order, so a person using voice control can say what they see.
+ * An empty name has only that problem.
+ */
+export function nameProblems(name: unknown, visible?: string): NameProblem[] {
+  if (typeof name !== "string" || name.trim() === "") return ["empty"];
+  const problems: NameProblem[] = [];
+  if (NAME_BREAK.test(name)) problems.push("not-one-line");
+  if (!NAME_SAYABLE.test(name)) problems.push("no-letter-or-number");
+  if (machineIdIn(name)) problems.push("machine-id");
+  if (visible !== undefined && !nameIncludes(nameWords(name), nameWords(visible))) problems.push("visible-words-missing");
+  return problems;
+}
+
+/**
+ * What is wrong with a name, as sentences a developer reads, each with its fix; undefined when it is well formed. It
+ * reads after the name's own field: `label is empty, so a screen reader says only what kind of thing it is. Fix: …`.
+ */
+export function nameFault(name: unknown, visible?: string): string | undefined {
+  const said = nameProblems(name, visible).map((p) => {
+    if (p === "empty") return "is empty, so a screen reader says only what kind of thing it is. Fix: the words a person sees on it, or a few words saying what it does.";
+    if (p === "not-one-line") return "breaks the line or holds a tab or another control character. Fix: one line of plain words.";
+    if (p === "no-letter-or-number") return "holds no letter or number, so a screen reader reads out symbols and a person using voice control has nothing to say. Fix: words, such as \"Close\" for ×.";
+    if (p === "machine-id") {
+      const found = machineIdIn(String(name));
+      return `holds ${found?.kind ?? "a machine id"}, ${JSON.stringify(found?.id ?? "")}, which no person can read or say (standard/hx/machine-ids.md). Fix: the thing's name, a title or plain words; keep the id in code.`;
+    }
+    return `leaves out ${JSON.stringify(visible)}, the words it shows, so voice control can't find it by what a person sees. Fix: include those words in their order, best at the start.`;
+  });
+  return said.length ? said.map((s, i) => (i ? `It also ${s}` : s)).join(" ") : undefined;
+}
+
+// ---- End of Ouro HX's accessible-name rule.
+
 /** The names an id derives: `add_shopping_list_item` is `add-shopping-list-item`, `addShoppingListItem`, `AddShoppingListItem`. */
 export function names(id: string): Names {
   const parts = id.split("_");
@@ -366,6 +481,9 @@ function checkDefault(at: string, f: Field, input: boolean): void {
 function checkField(at: string, f: Field, input: boolean, top: boolean): void {
   if (!KINDS.includes(f?.kind)) throw new Error(`${at}: has no kind. Fix: build it with field.string, field.number, field.integer, field.boolean, field.enum, field.list, field.group or field.oneOf.`);
   if (!oneLine(f.label)) throw new Error(`${at}: label is empty or more than one line. Fix: the person's word for it, such as "Quantity".`);
+  // A field's label names its input on every door a person meets: the form, the App Intent's parameter, the confirm sheet.
+  const fieldNameFault = nameFault(f.label);
+  if (fieldNameFault) throw new Error(`${at}: label ${fieldNameFault}`);
   if (!oneLine(f.description)) throw new Error(`${at}: description is empty or more than one line. Fix: one sentence for the agent.`);
   if (f.wire !== undefined && !WIRE_NAME.test(f.wire)) throw new Error(`${at}: wire is not a JSON property name. Fix: letters, digits and underscores, starting with a letter, such as "has_instructions".`);
   if (!top) {
@@ -533,6 +651,10 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
   for (const key of ["label", "description", "agent"] as const) {
     if (!oneLine(def[key])) throw new Error(`${at}: ${key} is empty or more than one line. Fix: write it in one line.`);
   }
+  // The label is the name of every control built from the action (the button, the App Intent, the Windows App Action,
+  // the AppFunction, the confirm sheet's title), so Ouro HX's accessible-name rule holds it before any is generated.
+  const labelNameFault = nameFault(def.label);
+  if (labelNameFault) throw new Error(`${at}: label ${labelNameFault}`);
   if (def.confirm !== undefined) {
     if (def.consent !== "consequential") throw new Error(`${at}: confirm is only for consent "consequential", the one that asks. Fix: drop confirm, or make the consent "consequential".`);
     if (!oneLine(def.confirm) || def.confirm.length > CONFIRM_MAX) throw new Error(`${at}: confirm is empty, more than one line or over ${CONFIRM_MAX} characters. Fix: ask the person in one short line.`);
@@ -655,6 +777,55 @@ export function refusal(a: Action): Refusal {
     next: [],
     error: { code: "person-only", exit: 2, thing, problem, fix: null, message },
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A call's door, and how a person's press arrived
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * How a person's press reached a control:
+ * - `pointer`: a mouse, trackpad, pen or finger on the control;
+ * - `keyboard`: a key on the focused control, such as Enter or Space, or its keyboard shortcut;
+ * - `assistive-technology`: an assistive technology's activate through the platform's accessibility API, such as a
+ *   screen reader's, voice control's or a switch's (UI Automation's Invoke, NSAccessibility's press, Android's click
+ *   action).
+ *
+ * Every origin runs the same operation with the same input: the handler never gets the origin, only the call's record
+ * does (its audit entry and work event). An origin is a hint, not proof that a person acted: a program can move the
+ * pointer, send keystrokes or drive the accessibility API, so nothing decides who acted, or what they may do, from it.
+ * A kit that can't tell two origins apart records one of them, and its component spec's deviation says which.
+ */
+export const PRESS_ORIGINS = Object.freeze(["pointer", "keyboard", "assistive-technology"] as const);
+export type PressOrigin = (typeof PRESS_ORIGINS)[number];
+
+/**
+ * The door a call came in by: `person` is the person's own press in the app; `agent` is any agent door (MCP, WebMCP,
+ * the CLI, an App Intent, a Windows App Action, an Android AppFunction), which has no press and so no origin.
+ */
+export const CALL_DOORS = Object.freeze(["person", "agent"] as const);
+export type CallDoor = (typeof CALL_DOORS)[number];
+
+/** One call of an action as its record keeps it, beside the outcome: the action's id, its door, and a press's origin. */
+export type ActionCall = { action: string; door: "person"; origin: PressOrigin } | { action: string; door: "agent"; origin: null };
+
+/**
+ * Every way `call` breaks ActionCall's rules, each with its fix; none when it keeps them. It reads only `action`,
+ * `door` and `origin`, so an audit entry or another record that carries more passes too. An agent's call may leave
+ * `origin` out, which means null.
+ */
+export function actionCallProblems(call: unknown): string[] {
+  const shape = 'Fix: { action: "<id>", door: "person", origin: "pointer" }, or { action: "<id>", door: "agent", origin: null }.';
+  if (typeof call !== "object" || call === null || Array.isArray(call)) return [`a call is ${JSON.stringify(call) ?? "undefined"}, not an object. ${shape}`];
+  const c = call as Record<string, unknown>;
+  const problems: string[] = [];
+  if (typeof c["action"] !== "string" || !ID.test(c["action"])) problems.push(`action is ${JSON.stringify(c["action"]) ?? "missing"}. Fix: the action's snake_case id, such as "add_shopping_list_item".`);
+  if (c["door"] === "person") {
+    if (!(PRESS_ORIGINS as readonly unknown[]).includes(c["origin"])) problems.push(`a press at the person's door has origin ${JSON.stringify(c["origin"]) ?? "missing"}. Fix: one of ${PRESS_ORIGINS.join(", ")}, the one the kit saw.`);
+  } else if (c["door"] === "agent") {
+    if (c["origin"] !== undefined && c["origin"] !== null) problems.push(`an agent's call has origin ${JSON.stringify(c["origin"])}, and only a person's press has one. Fix: origin: null.`);
+  } else problems.push(`door is ${JSON.stringify(c["door"]) ?? "missing"}. Fix: "person" for the person's own press, or "agent" for any agent door.`);
+  return problems;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -878,7 +1049,7 @@ function renderWeb(set: ActionSet): string {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Swift projections: App Intents, Button(intent:), Reins
+// Swift projections: App Intents, the person's button, Reins
 // ---------------------------------------------------------------------------------------------------------------
 
 const swiftLit = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
@@ -933,14 +1104,62 @@ function renderSwift(set: ActionSet): string {
     `// Generated by ${GENERATOR} from the "${set.name}" action set. Don't edit; run generate.`,
     "//",
     "// Each action has an Input and an Output, a handler the app sets once at launch (`<Action>Action.perform`), and a",
-    "// SwiftUI button. An agent door gets an App Intent whose perform() calls the same handler, and the button is",
-    "// Button(_:intent:), so a press, Siri, Shortcuts and Reins all take one path. A person-only action gets no App",
-    "// Intent, so no agent can reach it, and OuroActions.refusal(for:) answers a bridge that asks for it.",
+    "// SwiftUI button. The button is the person's door: a pointer, the keyboard and assistive technology each press it",
+    "// through `<Action>Action.press(_:origin:)`, which runs the handler with the input alone and tells",
+    "// `OuroActions.called` the door and the press's origin. An agent door gets an App Intent, for Siri and Shortcuts,",
+    "// whose perform() runs the same handler through the agent's door; Reins calls it too. A person-only action gets no",
+    "// App Intent, so no agent can reach it, and OuroActions.refusal(for:) answers a bridge that asks for it.",
     "import AppIntents",
     "import SwiftUI",
+    "#if os(macOS)",
+    "import AppKit",
+    "#endif",
     "",
     "public enum OuroActionConsent: String, Sendable {",
     '    case read, write, consequential, personOnly = "person-only"',
+    "}",
+    "",
+    "/// How a person's press reached the button: a pointer (a click or a tap), the keyboard (a key on the focused button)",
+    "/// or assistive technology (an activate through the accessibility API, such as VoiceOver's). A hint, not proof that",
+    "/// a person acted: a program can post events or drive the accessibility API.",
+    "public enum OuroPressOrigin: String, Codable, Sendable, Hashable, CaseIterable {",
+    "    case pointer, keyboard",
+    '    case assistiveTechnology = "assistive-technology"',
+    "",
+    "    /// The origin of a Button's action as it runs: on macOS the keyboard when a key press ran it, else a pointer.",
+    "    /// Other platforms don't say, so there it is a pointer. The button's accessibility action records assistive",
+    "    /// technology's activate itself.",
+    "    @MainActor public static func ofButtonAction() -> OuroPressOrigin {",
+    "        #if os(macOS)",
+    "        return NSApp?.currentEvent?.type == .keyDown ? .keyboard : .pointer",
+    "        #else",
+    "        return .pointer",
+    "        #endif",
+    "    }",
+    "}",
+    "",
+    "/// The door a call came in by: the person's own press, with how it arrived, or an agent's (an App Intent, which",
+    "/// Siri, Shortcuts and widgets run).",
+    "public enum OuroActionDoor: Sendable, Hashable {",
+    "    case person(OuroPressOrigin)",
+    "    case agent",
+    "}",
+    "",
+    "/// One call of an action, as the app's audit entry and work event record it: the action's id and its door.",
+    "public struct OuroActionCall: Sendable, Hashable {",
+    "    public let action: String",
+    "    public let door: OuroActionDoor",
+    "",
+    "    public init(action: String, door: OuroActionDoor) {",
+    "        self.action = action",
+    "        self.door = door",
+    "    }",
+    "",
+    "    /// How a person's press arrived; nil for an agent's call.",
+    "    public var origin: OuroPressOrigin? {",
+    "        guard case .person(let origin) = door else { return nil }",
+    "        return origin",
+    "    }",
     "}",
     "",
     "/// The typed refusal of a person-only action: the error fields of web's refused outcome (code, exit, thing,",
@@ -966,6 +1185,11 @@ function renderSwift(set: ActionSet): string {
     ...set.actions.map((a) => `        ${swiftLit(a.id)}: .${a.consent === "person-only" ? "personOnly" : a.consent},`),
     "    ]",
     "",
+    "    /// Told of each call through a door once its handler has run: the call (the action, its door and a press's",
+    "    /// origin) and the handler's error, nil when it succeeded. The app writes them into its audit entry and work event.",
+    "    /// The handler never sees the door or the origin, so every door and origin runs the same operation.",
+    "    @MainActor public static var called: (@MainActor @Sendable (OuroActionCall, (any Error)?) -> Void)?",
+    "",
     "    /// The refusal for a person-only action, by its id, kebab or camel name; nil for any other action.",
     "    public static func refusal(for action: String) -> OuroActionRefusal? {",
     "        switch action {",
@@ -987,7 +1211,7 @@ function renderSwift(set: ActionSet): string {
     L.push(`/// ${a.label}: ${a.description}`);
     L.push("@MainActor", `public enum ${P}Action {`);
     L.push(`    public static let id = ${swiftLit(a.id)}`);
-    L.push(`    /// The app's handler; every door calls it.`);
+    L.push(`    /// The app's handler; every door calls it, with the input alone.`);
     L.push(`    public static var perform: (@MainActor @Sendable (${P}Input) async throws -> ${P}Output)?`);
     if (agentDoor && a.consent === "consequential") {
       L.push(`    /// The question the person is asked, the declaration's confirm: the same words as the confirm sheet and the card.`);
@@ -996,13 +1220,23 @@ function renderSwift(set: ActionSet): string {
       L.push("    /// confirm, or throw to cancel, and the handler never runs. The app can also set it to ask in its own way.");
       L.push(`    public static var confirm: (@MainActor @Sendable (${P}Input) async throws -> Void)?`);
     }
-    if (!agentDoor) L.push("    /// Called with the error when the person's press fails, since a plain button has nowhere to show it.", "    public static var failed: (@MainActor @Sendable (any Error) -> Void)?");
-    else {
+    L.push("    /// Called with the error when the person's press fails, since a button has nowhere to show it.", "    public static var failed: (@MainActor @Sendable (any Error) -> Void)?");
+    if (agentDoor) {
       L.push("    /// What Siri and Shortcuts say when the App Intent finishes or fails: the result in words, or an error turned into");
       L.push("    /// words (rethrow to let the system show it). Unset, the intent says \"Done.\" and a failure throws.");
       L.push(`    public static var dialog: (@MainActor @Sendable (${P}Input, Result<${P}Output, any Error>) async throws -> IntentDialog)?`);
     }
     L.push("");
+    L.push("    /// The person's door: their press, by any origin. It runs the handler with the input alone, so a pointer, the");
+    L.push("    /// keyboard and assistive technology make the same call; only the origin OuroActions.called hears differs.");
+    L.push(`    public static func press(_ input: ${P}Input, origin: OuroPressOrigin) async throws -> ${P}Output {`);
+    L.push("        try await run(input, door: .person(origin))", "    }", "");
+    L.push("    /// Runs the handler for a call through `door`, then tells OuroActions.called the call and the handler's error.");
+    L.push(`    public static func run(_ input: ${P}Input, door: OuroActionDoor) async throws -> ${P}Output {`);
+    L.push("        let call = OuroActionCall(action: id, door: door)");
+    L.push("        do {", "            let output = try await run(input)", "            OuroActions.called?(call, nil)", "            return output");
+    L.push("        } catch {", "            OuroActions.called?(call, error)", "            throw error", "        }", "    }", "");
+    L.push("    /// The handler alone, with no door and no record: what Reins, the test door, calls.");
     L.push(`    public static func run(_ input: ${P}Input) async throws -> ${P}Output {`);
     L.push(`        guard let perform else { throw OuroActionNotBound(action: id) }`);
     L.push("        return try await perform(input)", "    }", "}", "");
@@ -1034,9 +1268,27 @@ function renderSwift(set: ActionSet): string {
       const returned = Object.entries(a.output).find(([, f]) => f.returned);
       const returns = ["IntentResult", ...(returned ? [`ReturnsValue<${swiftType(a, returned[0], returned[1])}>`] : []), "ProvidesDialog"].join(" & ");
       L.push("    @MainActor", `    public func perform() async throws -> some ${returns} {`);
-      if (a.consent === "consequential") L.push("        // Consequential: the person says yes before it acts.", `        if let confirm = ${P}Action.confirm { try await confirm(self.input) } else { try await requestConfirmation(result: .result(dialog: IntentDialog(${P}Action.confirmation))) }`);
+      if (a.consent === "consequential") {
+        // Xcode 27.2's SDKs deprecate requestConfirmation(result:) on every version, and its replacement,
+        // requestConfirmation(dialog:), starts at iOS 18, macOS 15, watchOS 11, tvOS 18 and visionOS 2 (#214). Swift
+        // doesn't warn about an #available else that can't run at the app's deployment target, so from those versions
+        // the file builds with no warning. Below them, the else warns once. scripts/apple-check.sh builds both.
+        const question = `IntentDialog(${P}Action.confirmation)`;
+        L.push(
+          "        // Consequential: the person says yes before it acts.",
+          `        if let confirm = ${P}Action.confirm {`,
+          "            try await confirm(self.input)",
+          "        } else if #available(iOS 18.0, macOS 15.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {",
+          `            try await requestConfirmation(dialog: ${question})`,
+          "        } else {",
+          "            // Before iOS 18 and macOS 15, every form that asks in the app's words is deprecated (Xcode 27.2), so an",
+          "            // app that supports those systems gets this one warning.",
+          `            try await requestConfirmation(result: .result(dialog: ${question}))`,
+          "        }",
+        );
+      }
       L.push("        let input = self.input", `        let result: Result<${P}Output, any Error>`);
-      L.push(`        do { result = .success(try await ${P}Action.run(input)) } catch { result = .failure(error) }`);
+      L.push(`        do { result = .success(try await ${P}Action.run(input, door: .agent)) } catch { result = .failure(error) }`);
       if (returned) {
         // A failure still throws: there is no value to hand on, and the dialog may rethrow a better error first.
         L.push(`        let said: IntentDialog = try await ${P}Action.dialog?(input, result) ?? "Done."`);
@@ -1047,15 +1299,19 @@ function renderSwift(set: ActionSet): string {
       }
       L.push("    }", "}", "");
     }
-    L.push(`/// The control for ${a.id}: ${agentDoor ? "Button(_:intent:), the same intent Siri and Shortcuts run" : "a plain Button, since no agent may start it"}.`);
+    L.push(`/// The control for ${a.id}: the person's door. A pointer, the keyboard and assistive technology each press it,`);
+    L.push(`/// and every press calls ${P}Action.press with the same input.${agentDoor ? ` Siri and Shortcuts run ${P}Intent.` : " No agent may start it."}`);
     L.push("@available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)");
     L.push(`public struct ${P}Button<Label: View>: View {`);
     L.push(`    public let input: ${P}Input`, "    let label: Label", "");
     L.push(`    public init(_ input: ${P}Input, @ViewBuilder label: () -> Label) {`, "        self.input = input", "        self.label = label()", "    }", "");
     L.push("    public var body: some View {");
-    if (agentDoor) L.push(`        Button(intent: ${P}Intent(input)) { label }`);
-    else L.push(`        Button { Task { do { _ = try await ${P}Action.run(input) } catch { ${P}Action.failed?(error) } } } label: { label }`);
-    L.push(`            .accessibilityHint(Text(verbatim: ${swiftLit(a.description)}))`, "    }", "}", "");
+    L.push("        Button {", "            let origin = OuroPressOrigin.ofButtonAction()", "            Task { await press(origin) }", "        } label: {", "            label", "        }");
+    L.push("        .accessibilityAction { Task { await press(.assistiveTechnology) } }");
+    L.push(`        .accessibilityHint(Text(verbatim: ${swiftLit(a.description)}))`, "    }", "");
+    L.push(`    /// One press, from any origin, with this button's input. A failure goes to ${P}Action.failed.`);
+    L.push("    public func press(_ origin: OuroPressOrigin) async {");
+    L.push(`        do { _ = try await ${P}Action.press(input, origin: origin) } catch { ${P}Action.failed?(error) }`, "    }", "}", "");
     L.push("@available(iOS 17.0, macOS 14.0, watchOS 10.0, tvOS 17.0, *)");
     L.push(`extension ${P}Button where Label == Text {`);
     L.push(`    public init(_ input: ${P}Input) {`, `        self.init(input) { Text(verbatim: ${swiftLit(a.label)}) }`, "    }", "}", "");
@@ -1073,7 +1329,8 @@ function renderReins(set: ActionSet): string {
     `// Generated by ${GENERATOR} from the "${set.name}" action set. Don't edit; run generate.`,
     "//",
     "// Reins actions from the same declarations: each calls the handler a press and an App Intent call. Reins is the",
-    "// test door that stands in for the person's finger, so person-only actions are here too.",
+    "// test door that stands in for the person's finger, so person-only actions are here too, and it calls the handler",
+    "// alone, with no door, origin or record.",
     "import OuroReins",
     "",
   ];
@@ -1114,10 +1371,35 @@ export function renderActions(set: ActionSet): Map<string, string> {
   return files;
 }
 
-/** Every way `found` differs from what the set generates: a missing, extra or different file, at its first differing line. `only` checks just those files. */
-/** A projection without its generator's version, so files a newer ouro-actions would stamp differently still match. */
-const unstamped = (text: string) => text.replace(/\bouro-actions \d+\.\d+\.\d+\b/g, "ouro-actions");
+/**
+ * A generated file without its generator's version: `ouro-actions 1.4.0`, `ouro-actions-windows 1.4.0` and the A2UI
+ * catalog's `ouro-a2ui 1.4.0` read as their names alone.
+ */
+const unstamped = (text: string) => text.replace(/\b(ouro-actions(?:-[a-z]+)*|ouro-a2ui) \d+\.\d+\.\d+\b/g, "$1");
 
+/**
+ * How a generated file differs from what its generator writes, at its first line that differs once the generator's
+ * stamp is set aside, or undefined when they match. A file that differs only by an older release's stamp matches, and a
+ * real drift is named at its own line, not the stamp's (ouro-ui-core#123). `words` say what the file drifted from and
+ * how to fix it; the default is an action projection's. Every projection's check uses it (this file's, Windows',
+ * Android's and the in-turn tools'), and so does the A2UI catalog's, with its own words (ouro-ui-core#209).
+ */
+export function driftOf(
+  path: string,
+  expected: string,
+  found: string,
+  words: { from: string; fix: string } = { from: "its declaration", fix: "change the declaration and run generate; never edit a generated file" },
+): string | undefined {
+  if (found === expected || unstamped(found) === unstamped(expected)) return undefined;
+  // Line numbers are the same either way: a stamp is within one line.
+  const a = expected.split("\n");
+  const b = found.split("\n");
+  let i = 0;
+  while (i < a.length && b[i] !== undefined && unstamped(a[i]!) === unstamped(b[i]!)) i++;
+  return `${path}:${i + 1}: drifted from ${words.from}: expected ${JSON.stringify(a[i] ?? "<end of file>")}, found ${JSON.stringify(b[i] ?? "<end of file>")}. Fix: ${words.fix}.`;
+}
+
+/** Every way `found` differs from what the set generates: a missing, extra or different file, at its first differing line. `only` checks just those files. */
 export function checkGenerated(set: ActionSet, found: ReadonlyMap<string, string>, only?: ReadonlySet<string>): string[] {
   const expected = renderActions(set);
   const problems: string[] = [];
@@ -1128,14 +1410,8 @@ export function checkGenerated(set: ActionSet, found: ReadonlyMap<string, string
       problems.push(`${path}: missing. Fix: run generate.`);
       continue;
     }
-    if (have === text || unstamped(have) === unstamped(text)) continue;
-    // The first line that differs once the stamps are set aside, so a file an older ouro-actions stamped is reported where
-    // it really drifted, not at its generator line (#123). Line numbers are the same either way: the stamp is within one line.
-    const a = text.split("\n");
-    const b = have.split("\n");
-    let i = 0;
-    while (i < a.length && b[i] !== undefined && unstamped(a[i]!) === unstamped(b[i]!)) i++;
-    problems.push(`${path}:${i + 1}: drifted from its declaration: expected ${JSON.stringify(a[i] ?? "<end of file>")}, found ${JSON.stringify(b[i] ?? "<end of file>")}. Fix: change the declaration and run generate; never edit a generated file.`);
+    const drift = driftOf(path, text, have);
+    if (drift) problems.push(drift);
   }
   for (const path of found.keys()) if (!expected.has(path)) problems.push(`${path}: not generated from any declaration. Fix: delete it, or declare what it holds.`);
   return problems;
