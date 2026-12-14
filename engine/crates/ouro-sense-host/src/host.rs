@@ -9,6 +9,10 @@
 //!
 //! A turn the model could not answer is replayed after a backoff wait while its sense stays
 //! connected, not only when the sense reconnects (see [`crate::outage_replay`]).
+//!
+//! A choice card the agent sends ([`Host::send_choice_card`]) stays open in its conversation
+//! for a day: the reply that picks one of its options reaches that conversation's turn marked
+//! with the option picked, once.
 
 use crate::auth::Authenticator;
 use crate::compose;
@@ -56,6 +60,41 @@ pub const QUOTE_SNIPPET_CHARS: usize = 240;
 
 /// Longest message id the host looks up when quoting a reply; longer ones are not ids.
 const MAX_QUOTED_ID_CHARS: usize = 512;
+
+/// How long a choice card answers after it is sent: a day.
+pub const CHOICE_OPEN_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Most choice cards one conversation keeps, open or answered. One more forgets the oldest
+/// answered card, or else closes the oldest open one.
+pub const MAX_CHOICE_CARDS: usize = 5;
+
+/// The letter the host's own choice card codes start with: `Q1`, `Q2` and on. It is no hex
+/// digit, so however high a conversation counts, a code never reads as a machine id.
+const CHOICE_CODE_LETTER: char = 'Q';
+
+/// A choice card for [`Host::send_choice_card`] to send: the fields [`compose::choice_card`]
+/// checks, with the code left to the host when `code` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceCard {
+    pub code: Option<String>,
+    pub title: String,
+    /// One line of context under the title; empty for none.
+    pub prompt: String,
+    pub options: Vec<compose::ChoiceOption>,
+}
+
+/// A choice card the host delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceSent {
+    pub message_id: String,
+    /// The card as sent, its code included.
+    pub choice: compose::Choice,
+    /// Whether the sense drew it with buttons, rather than as its numbered text form.
+    pub buttons: bool,
+    /// The codes of older open cards in the conversation that this one closed, to keep at most
+    /// [`MAX_CHOICE_CARDS`] there.
+    pub closed: Vec<String>,
+}
 
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +316,19 @@ struct PendingApproval {
     ui: ComposedUi,
 }
 
+/// A choice card the agent sent into a conversation. It answers once, until [`CHOICE_OPEN_MS`]
+/// after it was sent. An answered card is kept until then too, so a second press of one of its
+/// buttons is told apart from a new message.
+struct PendingChoice {
+    choice: compose::Choice,
+    ui: ComposedUi,
+    /// The idempotency key it was sent under.
+    key: String,
+    open_until_ms: u64,
+    /// The number of the option picked, once one is.
+    picked: Option<usize>,
+}
+
 struct ActionEntry {
     sense_id: String,
     request: ActionRequest,
@@ -308,6 +360,8 @@ struct Inner {
     queued: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
+    /// Each conversation's choice cards, oldest first, by `{transport}:{conversation_id}`.
+    choices: Mutex<HashMap<String, Vec<PendingChoice>>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -361,6 +415,7 @@ impl Host {
                 queued: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
+                choices: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
@@ -946,6 +1001,7 @@ impl Host {
         if let Some((request_id, digest, decision)) = answer {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
         }
+        let mut choice_note = None;
         if has_words {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
             if one_text
@@ -954,11 +1010,19 @@ impl Host {
             {
                 return self.handle_control(ctx, intent);
             }
-            let pending = lock(&self.inner.approvals).get(&ck).cloned();
-            if let Some(pending) = pending
-                && let Some(action) = compose::match_reply(&pending.ui, &text)
+            let approval = lock(&self.inner.approvals)
+                .get(&ck)
+                .cloned()
+                .and_then(|pending| {
+                    let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
+                    Some((pending, granted))
+                });
+            // A reply that fits the approval and a choice card too answers neither.
+            choice_note = self.answer_choice(&ck, &text, approval.is_some());
+            if choice_note.is_none()
+                && let Some((pending, granted)) = approval
             {
-                let decision = if action.id == "approve" {
+                let decision = if granted {
                     Decision::Granted
                 } else {
                     Decision::Denied
@@ -975,6 +1039,10 @@ impl Host {
         if !has_words && media_notes.is_empty() {
             // A bare reaction is evidence, not a reason to wake the model.
             return true;
+        }
+        // The person's own words stay as they wrote them, after the line saying what they picked.
+        if let Some(note) = choice_note {
+            text = format!("{note}\n{text}");
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
         if let Some(marker) = self.reply_marker(p)
@@ -1325,16 +1393,352 @@ impl Host {
         self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), None)
     }
 
+    // ---- choice cards --------------------------------------------------------------------
+
+    /// Sends a choice card into a conversation through a connected sense, journaled and paused
+    /// like [`Host::send_proactive`], and keeps it open there for [`CHOICE_OPEN_MS`]. The reply
+    /// that picks one of its options (a button press, the option's number, label or id, or the
+    /// card's code and the number, "Q1 2") reaches the conversation's turn after a line saying
+    /// what was picked, and closes the card. A sense without cards gets its numbered text form.
+    ///
+    /// `card.code` must be new to the conversation, so an old card's buttons never answer a new
+    /// one; without one, the card gets the conversation's next free `Q<n>`. A card the checks of
+    /// [`compose::choice_card`] refuse uses no code up. A retry under the same `idempotency_key`
+    /// sends nothing and returns the first delivery, its code included.
+    pub fn send_choice_card(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        card: &ChoiceCard,
+        idempotency_key: &str,
+    ) -> Result<ChoiceSent, String> {
+        if sense_id.trim().is_empty() {
+            return Err("sense_id must not be empty".into());
+        }
+        if conversation_id.trim().is_empty() {
+            return Err("conversation_id must not be empty".into());
+        }
+        if idempotency_key.trim().is_empty() {
+            return Err("idempotency_key must not be empty".into());
+        }
+        if let Some(sent) = self.choice_already_sent(card, idempotency_key)? {
+            return Ok(sent);
+        }
+        let transport = self.unprompted_transport(sense_id);
+        let ck = conv_key(&transport, conversation_id);
+        let conv = choice_conv(&ck);
+        // Checked before a code is taken. A card without its own code is checked under the one
+        // it would get now, so a refusal names the code the fixed card will most likely have.
+        let probe = match &card.code {
+            Some(code) => code.clone(),
+            None => self.choice_code_after(&conv)?,
+        };
+        build_choice(&probe, card)?;
+        self.check_unprompted(sense_id)?;
+        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let code = match &card.code {
+            Some(code) => self.claim_choice_code(&conv, code)?,
+            None => self.next_choice_code(&conv)?,
+        };
+        let (ui, choice) = build_choice(&code, card)?;
+        let buttons = link.capabilities.composed_ui;
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: idempotency_key.into(),
+            transport: transport.clone(),
+            conversation_id: conversation_id.into(),
+            thread_id: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: compose::text_fallback(&ui),
+            composed_ui: buttons.then(|| ui.clone()),
+            attachments: Vec::new(),
+        };
+        // Open before it goes out, so even a press that beats the send's receipt finds it.
+        lock(&self.inner.choices)
+            .entry(ck.clone())
+            .or_default()
+            .push(PendingChoice {
+                choice: choice.clone(),
+                ui,
+                key: idempotency_key.into(),
+                open_until_ms: self.now().saturating_add(CHOICE_OPEN_MS),
+                picked: None,
+            });
+        let message_id = match self.send_unprompted(&link, &params) {
+            Ok(message_id) => message_id,
+            Err(e) => {
+                self.drop_choice(&ck, idempotency_key);
+                return Err(e);
+            }
+        };
+        let closed = self.trim_choices(&ck);
+        self.emit(
+            "choice_card_sent",
+            Level::Info,
+            &[
+                ("sense_id", json!(sense_id)),
+                ("transport", json!(transport)),
+                ("code", json!(choice.code)),
+                ("options", json!(choice.options.len())),
+                ("buttons", json!(buttons)),
+                ("closed", json!(closed.len())),
+            ],
+        );
+        Ok(ChoiceSent {
+            message_id,
+            choice,
+            buttons,
+            closed,
+        })
+    }
+
+    /// The first delivery of the choice card sent under `key`, when one was: a retry sends
+    /// nothing. The code the first send gave the card is read back from the text it journaled,
+    /// which starts with it.
+    fn choice_already_sent(
+        &self,
+        card: &ChoiceCard,
+        key: &str,
+    ) -> Result<Option<ChoiceSent>, String> {
+        let store = &self.inner.store;
+        let Some(record) = store
+            .get_side_effect(key)
+            .map_err(|e| format!("failed to read the outbound journal: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let Some(receipt) = record.receipt else {
+            return Err(format!(
+                "outbound `{key}` already attempted without receipt; refusing duplicate send"
+            ));
+        };
+        let sent = store
+            .side_effect_payload(key)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok());
+        let code: Option<String> = sent.as_ref().map(|s| {
+            s.text
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        });
+        let same = sent.as_ref().zip(code).and_then(|(sent, code)| {
+            let (ui, choice) = build_choice(&code, card).ok()?;
+            (compose::text_fallback(&ui) == sent.text).then_some(choice)
+        });
+        let (Some(sent), Some(choice)) = (sent, same) else {
+            return Err(format!(
+                "idempotency key `{key}` was already used for a different message"
+            ));
+        };
+        Ok(Some(ChoiceSent {
+            message_id: receipt_message_id(&receipt, key),
+            choice,
+            buttons: sent.composed_ui.is_some(),
+            closed: Vec::new(),
+        }))
+    }
+
+    /// The code the conversation's next card gets unless it is taken first: `Q<n>`, one past
+    /// the last the host handed out there.
+    fn choice_code_after(&self, conv: &str) -> Result<String, String> {
+        let n = self
+            .inner
+            .store
+            .counter(&choice_count_name(conv))
+            .map_err(|e| format!("failed to read choice card codes: {e}"))?;
+        Ok(format!("{CHOICE_CODE_LETTER}{}", n.saturating_add(1)))
+    }
+
+    /// Hands out the conversation's next free code, `Q1`, `Q2` and on. The count is kept in the
+    /// store, so after a restart no new card gets a code an earlier card's buttons still send.
+    fn next_choice_code(&self, conv: &str) -> Result<String, String> {
+        loop {
+            let n = self
+                .inner
+                .store
+                .incr_counter(&choice_count_name(conv), 1)
+                .map_err(|e| format!("failed to count choice card codes: {e}"))?;
+            let code = format!("{CHOICE_CODE_LETTER}{n}");
+            if self.take_choice_code(conv, &code)? {
+                return Ok(code);
+            }
+        }
+    }
+
+    /// Takes `code`, a card's own, in the conversation: refused when a card there had it
+    /// before, since that card's buttons would answer this one.
+    fn claim_choice_code(&self, conv: &str, code: &str) -> Result<String, String> {
+        if self.take_choice_code(conv, code)? {
+            return Ok(code.to_string());
+        }
+        Err(format!(
+            "choice card code \"{code}\" was used in this conversation before, and that card's \
+             buttons still send \"{code} 1\" and on, which would answer this one. Fix: leave the \
+             code out to get a fresh one, or use a code not used here."
+        ))
+    }
+
+    /// Marks `code` used in the conversation, and says whether it was free.
+    fn take_choice_code(&self, conv: &str, code: &str) -> Result<bool, String> {
+        let uses = self
+            .inner
+            .store
+            .incr_counter(&format!("choice_code:{conv}:{code}"), 1)
+            .map_err(|e| format!("failed to mark choice card code {code} used: {e}"))?;
+        Ok(uses == 1)
+    }
+
+    fn drop_choice(&self, ck: &str, key: &str) {
+        let mut choices = lock(&self.inner.choices);
+        if let Some(cards) = choices.get_mut(ck) {
+            cards.retain(|c| c.key != key);
+            if cards.is_empty() {
+                choices.remove(ck);
+            }
+        }
+    }
+
+    /// Forgets every conversation's expired cards, then, while `ck` keeps more than
+    /// [`MAX_CHOICE_CARDS`], its oldest answered ones, then closes its oldest open ones. Returns
+    /// the codes of the cards it closed.
+    fn trim_choices(&self, ck: &str) -> Vec<String> {
+        let now = self.now();
+        let mut choices = lock(&self.inner.choices);
+        choices.retain(|_, cards| {
+            cards.retain(|c| c.open_until_ms > now);
+            !cards.is_empty()
+        });
+        let Some(cards) = choices.get_mut(ck) else {
+            return Vec::new();
+        };
+        while cards.len() > MAX_CHOICE_CARDS
+            && let Some(answered) = cards.iter().position(|c| c.picked.is_some())
+        {
+            cards.remove(answered);
+        }
+        let excess = cards.len().saturating_sub(MAX_CHOICE_CARDS);
+        cards.drain(..excess).map(|c| c.choice.code).collect()
+    }
+
+    /// What a person's reply does to the conversation's choice cards, as the line its turn's
+    /// text starts with; `None` when it does nothing to them. A reply that picks an option on
+    /// exactly one open card, and fits no approval waiting there (`approval_fits`), answers that
+    /// card: the card closes, and the line says what was picked. A reply that fits more than one
+    /// card, the approval included, answers none of them and says so, rather than guess. A
+    /// coded answer ("Q1 2") to a card already answered, as a second press of one of its
+    /// buttons sends, picks nothing and says so.
+    fn answer_choice(&self, ck: &str, text: &str, approval_fits: bool) -> Option<String> {
+        let now = self.now();
+        let transport = ck.split_once(':').map_or(ck, |(t, _)| t);
+        let mut choices = lock(&self.inner.choices);
+        let cards = choices.get_mut(ck)?;
+        cards.retain(|c| c.open_until_ms > now);
+        if cards.is_empty() {
+            choices.remove(ck);
+            return None;
+        }
+        let fits: Vec<(usize, usize)> = cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.picked.is_none())
+            .filter_map(|(i, c)| picked_number(c, text).map(|n| (i, n)))
+            .collect();
+        let (event, code, note) = match fits.as_slice() {
+            [] => {
+                let card = cards.iter().find(|c| {
+                    c.picked.is_some()
+                        && starts_with_code(text, &c.choice.code)
+                        && picked_number(c, text).is_some()
+                })?;
+                let earlier = card
+                    .picked
+                    .and_then(|n| Some((n, card.choice.options.get(n.checked_sub(1)?)?)))
+                    .map(|(n, o)| format!(" ({n} {})", o.label))
+                    .unwrap_or_default();
+                (
+                    "choice_card_answered_again",
+                    card.choice.code.clone(),
+                    format!(
+                        "[your choice card {} was already answered{earlier}, so this picked nothing]",
+                        card.choice.code
+                    ),
+                )
+            }
+            [(i, number)] if !approval_fits => {
+                let card = cards.get_mut(*i)?;
+                let option = number
+                    .checked_sub(1)
+                    .and_then(|n| card.choice.options.get(n))?;
+                let note = format!(
+                    "[picked on your choice card {} \"{}\": {}]",
+                    card.choice.code,
+                    card.choice.title,
+                    option_line(*number, option)
+                );
+                card.picked = Some(*number);
+                ("choice_card_answered", card.choice.code.clone(), note)
+            }
+            _ => {
+                let codes: Vec<String> = fits
+                    .iter()
+                    .filter_map(|(i, _)| cards.get(*i))
+                    .map(|c| c.choice.code.clone())
+                    .collect();
+                let fitted = approval_fits
+                    .then(|| "the approval card".to_string())
+                    .into_iter()
+                    .chain(codes.iter().map(|c| format!("choice card {c}")))
+                    .collect::<Vec<_>>();
+                let fitted = match fitted.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => {
+                        format!("{} and {last}", rest.join(", "))
+                    }
+                    _ => fitted.join(""),
+                };
+                (
+                    "choice_card_unclear",
+                    codes.join(","),
+                    format!("[this reply fits {fitted}, so it answered none of them]"),
+                )
+            }
+        };
+        drop(choices);
+        self.emit(
+            event,
+            Level::Info,
+            &[("transport", json!(transport)), ("code", json!(code))],
+        );
+        Some(note)
+    }
+
+    /// Whether a reply is for one of the conversation's choice cards: it picks an option on an
+    /// open one, or is a coded answer to one already answered.
+    fn choice_takes(&self, ck: &str, text: &str) -> bool {
+        let now = self.now();
+        lock(&self.inner.choices).get(ck).is_some_and(|cards| {
+            cards.iter().any(|c| {
+                c.open_until_ms > now
+                    && picked_number(c, text).is_some()
+                    && (c.picked.is_none() || starts_with_code(text, &c.choice.code))
+            })
+        })
+    }
+
     // ---- steering ------------------------------------------------------------------------
 
     /// The words an inbound message steers with (see [`steer::guidance`]), framed like a turn's
-    /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card.
+    /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card or
+    /// one of the conversation's choice cards, which its own turn reads.
     fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let answers_card = lock(&self.inner.approvals)
             .get(&ck)
-            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some());
+            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some())
+            || self.choice_takes(&ck, &words);
         if answers_card {
             return None;
         }
@@ -1725,17 +2129,7 @@ impl Host {
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
         }
-        if self.inner.notices.is_paused().unwrap_or(false) {
-            return Err("outbound messaging is paused".into());
-        }
-        if self
-            .inner
-            .store
-            .flag(&sense_pause_flag(sense_id))
-            .unwrap_or(false)
-        {
-            return Err(format!("sense `{sense_id}` is paused"));
-        }
+        self.check_unprompted(sense_id)?;
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
         if !attachments.is_empty() && !link.capabilities.media_upload {
             return Err(format!(
@@ -1746,15 +2140,10 @@ impl Host {
             media::check_staged(&self.inner.config.media, m)
                 .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
         }
-        let binding = self.inner.config.binding(sense_id);
-        let transport = binding
-            .and_then(|b| b.transports.first().map(|t| t.transport.clone()))
-            .unwrap_or_else(|| sense_id.to_string());
-        let supports_idempotency = binding.is_some_and(|b| b.idempotent_outbound);
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
-            transport,
+            transport: self.unprompted_transport(sense_id),
             conversation_id: conversation_id.into(),
             thread_id: None,
             kind: OutboundKind::Message,
@@ -1766,7 +2155,50 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        let payload = serde_json::to_value(&params).unwrap_or(Value::Null);
+        self.send_unprompted(&link, &params)
+    }
+
+    /// Refuses a message the agent sends unprompted while its outbound, or the sense's, is
+    /// paused.
+    fn check_unprompted(&self, sense_id: &str) -> Result<(), String> {
+        if self.inner.notices.is_paused().unwrap_or(false) {
+            return Err("outbound messaging is paused".into());
+        }
+        if self
+            .inner
+            .store
+            .flag(&sense_pause_flag(sense_id))
+            .unwrap_or(false)
+        {
+            return Err(format!("sense `{sense_id}` is paused"));
+        }
+        Ok(())
+    }
+
+    /// The transport a message the agent sends unprompted through `sense_id` goes out on: the
+    /// first its binding names.
+    fn unprompted_transport(&self, sense_id: &str) -> String {
+        self.inner
+            .config
+            .binding(sense_id)
+            .and_then(|b| b.transports.first().map(|t| t.transport.clone()))
+            .unwrap_or_else(|| sense_id.to_string())
+    }
+
+    /// Journals `params` as attempted under its idempotency key, sends it through `link` and
+    /// records the receipt, returning the sense's message id. A key already in the journal sends
+    /// nothing: it answers with the first delivery's message id, or refuses when that delivery
+    /// never confirmed.
+    fn send_unprompted(&self, link: &SenseLink, params: &OutboundParams) -> Result<String, String> {
+        let sense_id = link.sense_id.as_str();
+        let idempotency_key = params.idempotency_key.as_str();
+        let conversation_id = params.conversation_id.as_str();
+        let supports_idempotency = self
+            .inner
+            .config
+            .binding(sense_id)
+            .is_some_and(|b| b.idempotent_outbound);
+        let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
         store
@@ -1802,10 +2234,10 @@ impl Host {
                 ("sense_id", json!(sense_id)),
                 ("conversation_id", json!(conversation_id)),
                 ("key", json!(idempotency_key)),
-                ("attachments", json!(attachments.len())),
+                ("attachments", json!(params.attachments.len())),
             ],
         );
-        match link.request(method::OUTBOUND, &params, SEND_TIMEOUT) {
+        match link.request(method::OUTBOUND, params, SEND_TIMEOUT) {
             Ok(v) => {
                 let _ = store.record_receipt(idempotency_key, &v, self.now());
                 let msg_id = receipt_message_id(&v, idempotency_key);
@@ -2432,6 +2864,74 @@ fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
             },
         ],
     }
+}
+
+/// A choice card as the agent's history keeps it: its code and title, its prompt, and each
+/// option by number, label, id and what picking it does, one line each. `send_choice_card`
+/// records this in the conversation the card went to.
+pub fn choice_summary(choice: &compose::Choice) -> String {
+    let mut lines = vec![format!(
+        "choice card {} \u{b7} {}",
+        choice.code, choice.title
+    )];
+    lines.extend(choice.prompt.clone());
+    lines.extend(
+        choice
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| option_line(i + 1, o)),
+    );
+    lines.join("\n")
+}
+
+/// An option as the agent reads it: "2 Ouro (id "ouro") — Ship as Ouro."
+fn option_line(number: usize, option: &compose::ChoiceOption) -> String {
+    format!(
+        "{number} {} (id \"{}\") \u{2014} {}",
+        option.label, option.id, option.effect
+    )
+}
+
+/// The card `card` asks for under `code`, as a sense draws it and as its fields were checked.
+fn build_choice(code: &str, card: &ChoiceCard) -> Result<(ComposedUi, compose::Choice), String> {
+    let ui = compose::choice_card(code, &card.title, &card.prompt, &card.options)
+        .map_err(|e| e.to_string())?;
+    let choice = compose::read_choice(&ui)
+        .ok_or_else(|| format!("choice card {code} does not read back as the card it is"))?;
+    Ok((ui, choice))
+}
+
+/// A conversation as choice card counters name it: a digest of its key, so no counter holds a
+/// person's handle or chat id.
+fn choice_conv(ck: &str) -> String {
+    Sha256::digest(ck.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The counter of the choice card codes the host handed out in a conversation.
+fn choice_count_name(conv: &str) -> String {
+    format!("choice_cards:{conv}")
+}
+
+/// The number of the option a reply picks on `card`, when it picks one.
+fn picked_number(card: &PendingChoice, text: &str) -> Option<usize> {
+    match compose::read_reply(&card.ui, text) {
+        compose::ReplyMatch::Picked { number, .. } => Some(number),
+        _ => None,
+    }
+}
+
+/// Whether a reply starts with `code` as a word, as a coded answer ("Q1 2") and a press of a
+/// card's button do.
+fn starts_with_code(text: &str, code: &str) -> bool {
+    text.trim_start()
+        .trim_start_matches(['"', '\'', '\u{201C}', '\u{2018}'])
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case(code))
 }
 
 /// The tenant a plugin reported in `transport_meta`; evidence only, used to narrow identity matches.
