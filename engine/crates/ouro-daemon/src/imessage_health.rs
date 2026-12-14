@@ -11,6 +11,12 @@
 //!   was started with, `--listen`) and warns when nothing answers there, when the sense is not
 //!   connected to the daemon, when it reports a problem, or when it refused frames
 //!   (`failed_frames > 0`).
+//! - **sense-teams `/health`.** When `senses.teams.enabled` is true, `doctor` probes the Teams
+//!   sense's loopback `GET /health` at the address `senses.teams.listen` names (the `--listen`
+//!   sense-teams was started with; `0.0.0.0:<port>` is probed at `127.0.0.1:<port>`) and warns
+//!   when nothing answers there, when the sense is not connected to the daemon
+//!   (`connected == false`), when it refused webhook requests (`rejected_webhooks > 0`), or when
+//!   its sends to Teams are failing (`consecutive_send_failures > 0`).
 //! - **Runtime self-healing scorecard.** Counts read from `state/ouro.db` through a read-only
 //!   SQLite connection: sense turns still incomplete, outbound sends with no receipt, and active
 //!   habits whose last runs all failed, beside the live senses' rejected webhooks and send
@@ -45,6 +51,20 @@ pub mod codes {
     pub const AHP_FRAMES_FAILING: &str = "ahp_frames_failing";
     /// `senses.ahp` is enabled but names no fixed loopback address, so `/health` cannot be found.
     pub const AHP_HEALTH_UNCONFIGURED: &str = "ahp_health_unconfigured";
+    /// Nothing answered sense-teams' `/health` at the address `senses.teams` names.
+    pub const TEAMS_SENSE_UNREACHABLE: &str = "teams_sense_unreachable";
+    /// sense-teams answered, but its link to the daemon is down.
+    pub const TEAMS_SENSE_DISCONNECTED: &str = "teams_sense_disconnected";
+    /// sense-teams answered not ok, and neither its link nor its sends say why.
+    pub const TEAMS_SENSE_UNHEALTHY: &str = "teams_sense_unhealthy";
+    /// sense-teams refused webhook requests: a token that did not verify, a path other than
+    /// `/api/messages`, a tenant it does not allow.
+    pub const TEAMS_WEBHOOK_REJECTED: &str = "teams_webhook_rejected";
+    /// sense-teams' sends to Teams are failing, the latest ones in a row.
+    pub const TEAMS_SEND_FAILING: &str = "teams_send_failing";
+    /// `senses.teams` is enabled but names no address on this machine, so `/health` cannot be
+    /// found.
+    pub const TEAMS_HEALTH_UNCONFIGURED: &str = "teams_health_unconfigured";
     /// Sense turns stayed incomplete past the stuck-turn threshold.
     pub const TURN_STUCK: &str = "turn_stuck";
     /// Outbound sends stayed without a receipt past the stuck-send threshold.
@@ -59,6 +79,8 @@ pub const DEFAULT_IMESSAGE_HEALTH_URL: &str = "http://127.0.0.1:18790/health";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The Copilot app sense's id: its key under `senses` and the id it registers with the host.
 pub const AHP_SENSE_ID: &str = "ahp";
+/// The Teams sense's id: its key under `senses` and the id it registers with the host.
+pub const TEAMS_SENSE_ID: &str = "teams";
 /// The `schema` of [`SelfHealingScorecard::to_json`].
 pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
 
@@ -76,8 +98,10 @@ const FAILED_RUN_OUTCOMES: [&str; 6] = [
     "undelivered",
 ];
 
+/// The last webhook request a sense refused, as its `/health` reports it. sense-imessage and
+/// sense-teams report the same shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IMessageWebhookRejection {
+pub struct WebhookRejection {
     pub status: u16,
     pub path: String,
     pub reason: String,
@@ -100,7 +124,7 @@ pub struct IMessageHealthSnapshot {
     #[serde(default)]
     pub rejected_webhooks: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_webhook_rejection: Option<IMessageWebhookRejection>,
+    pub last_webhook_rejection: Option<WebhookRejection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,15 +388,10 @@ fn redact_snapshot(
         .last_error
         .as_deref()
         .map(|s| sanitize_diagnostic(s, redactor, "BlueBubbles outbound send failed"));
-    let last_webhook_rejection =
-        snap.last_webhook_rejection
-            .as_ref()
-            .map(|rej| IMessageWebhookRejection {
-                status: rej.status,
-                path: sanitize_path(&rej.path, redactor),
-                reason: sanitize_diagnostic(&rej.reason, redactor, "webhook rejected"),
-                at_ms: rej.at_ms,
-            });
+    let last_webhook_rejection = snap
+        .last_webhook_rejection
+        .as_ref()
+        .map(|rej| redact_rejection(rej, redactor));
     IMessageHealthSnapshot {
         ok: snap.ok,
         consecutive_send_failures: snap.consecutive_send_failures,
@@ -577,13 +596,18 @@ pub fn build_ahp_report(
     AhpHealthReport { probe, diagnostics }
 }
 
+/// Where the daemon keeps sense `id`'s token, as a repair names it.
+fn token_file_text(bundle_root: &Path, id: &str) -> String {
+    sense_token_path(bundle_root, id).map_or_else(
+        |_| format!("<bundle>/state/sense-tokens/{id}.token"),
+        |p| p.display().to_string(),
+    )
+}
+
 fn ahp_diagnostics(bundle_root: &Path, probe: &AhpProbe) -> Vec<Diagnostic> {
     let root = bundle_root.display();
     let socket = default_sense_socket_path(bundle_root);
-    let token = sense_token_path(bundle_root, AHP_SENSE_ID).map_or_else(
-        |_| "<bundle>/state/sense-tokens/ahp.token".to_string(),
-        |p| p.display().to_string(),
-    );
+    let token = token_file_text(bundle_root, AHP_SENSE_ID);
     let state_file = bundle_root
         .join("state")
         .join("senses")
@@ -662,6 +686,334 @@ fn ahp_diagnostics(bundle_root: &Path, probe: &AhpProbe) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+// ---- sense-teams /health ----------------------------------------------------------------------
+
+/// sense-teams' `GET /health` report. `connected` and `persisted_routes` are `None` from a
+/// sense-teams too old to report them, so an older sense reads as silent on its link, not down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamsHealthSnapshot {
+    pub ok: bool,
+    /// Its link to the daemon is up.
+    #[serde(default)]
+    pub connected: Option<bool>,
+    /// Conversations it can still reach after a restart.
+    #[serde(default)]
+    pub persisted_routes: Option<u64>,
+    pub consecutive_send_failures: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_failure_ms: Option<u64>,
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    /// When Teams last delivered a request the webhook accepted.
+    #[serde(default)]
+    pub last_inbound_ms: Option<u64>,
+    /// Webhook deliveries it refused since it started.
+    #[serde(default)]
+    pub rejected_webhooks: u64,
+    #[serde(default)]
+    pub last_webhook_rejection: Option<WebhookRejection>,
+}
+
+/// What probing sense-teams' `/health` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamsProbe {
+    /// `senses.teams` names no address on this machine's loopback, so there was nothing to probe.
+    Unconfigured,
+    /// Nothing answered at `url` with sense-teams' report; `reason` says what happened.
+    Unreachable { url: String, reason: String },
+    /// sense-teams answered at `url`.
+    Reachable {
+        url: String,
+        snapshot: TeamsHealthSnapshot,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsHealthReport {
+    pub probe: TeamsProbe,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl TeamsHealthReport {
+    /// Whether `senses.teams` named an address to probe.
+    pub fn probed(&self) -> bool {
+        !matches!(self.probe, TeamsProbe::Unconfigured)
+    }
+
+    /// Whether the probe found nothing at `Warning` or worse.
+    pub fn healthy(&self) -> bool {
+        !self.diagnostics.iter().any(is_finding)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match &self.probe {
+            TeamsProbe::Unconfigured => json!({"probed": false}),
+            TeamsProbe::Unreachable { url, reason } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": false,
+                "reason": reason,
+            }),
+            TeamsProbe::Reachable { url, snapshot: s } => json!({
+                "probed": true,
+                "url": url,
+                "reachable": true,
+                "ok": s.ok,
+                "connected": s.connected,
+                "persisted_routes": s.persisted_routes,
+                "consecutive_send_failures": s.consecutive_send_failures,
+                "last_error": s.last_error,
+                "last_failure_ms": s.last_failure_ms,
+                "last_success_ms": s.last_success_ms,
+                "last_inbound_ms": s.last_inbound_ms,
+                "rejected_webhooks": s.rejected_webhooks,
+                "last_webhook_rejection": s.last_webhook_rejection,
+            }),
+        }
+    }
+}
+
+/// The loopback `/health` URL `senses.teams` names: its `health_url`, the `--listen` address
+/// sense-teams runs with (`0.0.0.0:<port>` is probed at `127.0.0.1:<port>` and `[::]:<port>` at
+/// `[::1]:<port>`), or its `port`. `None` when it names none, or none on this machine's
+/// loopback. sense-teams has no default port, so there is nothing to fall back on.
+pub fn resolve_teams_health_url(bundle: &Bundle) -> Option<String> {
+    bundle
+        .agent
+        .senses
+        .get(TEAMS_SENSE_ID)
+        .and_then(configured_health_url)
+        .flatten()
+}
+
+/// The `--listen` address a sense's settings name, as written; `None` when they name none, or
+/// name a URL rather than an `addr:port`.
+fn configured_listen(sc: &SenseConfig) -> Option<&str> {
+    ["listen", "listen_addr", "listenAddr"]
+        .into_iter()
+        .find_map(|key| sc.settings.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|listen| !listen.is_empty() && !listen.contains("://"))
+}
+
+/// Probes sense-teams' loopback `GET /health`, which answers `200` when ok and `503` with the
+/// same report when not. `Err` says why there is no report: nothing listening, no answer in
+/// time, or an answer that is not sense-teams' report, such as the `403` it gives a request
+/// that came through a proxy.
+pub fn probe_teams_health(url: &str, timeout: Duration) -> Result<TeamsHealthSnapshot, String> {
+    let raw = fetch_loopback_health_json(url, timeout)?;
+    let not_teams = || "something answered, but not with sense-teams' health report".to_string();
+    let shaped = raw.get("ok").is_some_and(Value::is_boolean)
+        && raw
+            .get("consecutive_send_failures")
+            .is_some_and(Value::is_u64);
+    if !shaped {
+        return Err(match raw.get("problem").and_then(Value::as_str) {
+            Some(problem) => format!("{} (it said: {problem})", not_teams()),
+            None => not_teams(),
+        });
+    }
+    serde_json::from_value(raw).map_err(|_| not_teams())
+}
+
+/// Checks sense-teams' `/health` when `senses.teams.enabled` is true; `None` otherwise.
+pub fn check_bundle_teams_health(
+    bundle: &Bundle,
+    redactor: &SecretRedactor,
+) -> Option<TeamsHealthReport> {
+    let sense = bundle
+        .agent
+        .senses
+        .get(TEAMS_SENSE_ID)
+        .filter(|sc| sc.enabled)?;
+    let probe = match resolve_teams_health_url(bundle) {
+        None => TeamsProbe::Unconfigured,
+        Some(url) => match probe_teams_health(&url, DEFAULT_PROBE_TIMEOUT) {
+            Ok(snapshot) => TeamsProbe::Reachable { url, snapshot },
+            Err(reason) => TeamsProbe::Unreachable { url, reason },
+        },
+    };
+    Some(build_teams_report(
+        bundle.root(),
+        configured_listen(sense),
+        probe,
+        redactor,
+    ))
+}
+
+/// Redacts what the probe brought back (the last send error, the refused request's path and
+/// reason, and why nothing usable answered) and turns the probe into diagnostics whose repairs
+/// name this bundle's sense socket and token, and `listen` as sense-teams' `--listen` (the
+/// probed address when `listen` is `None`).
+pub fn build_teams_report(
+    bundle_root: &Path,
+    listen: Option<&str>,
+    probe: TeamsProbe,
+    redactor: &SecretRedactor,
+) -> TeamsHealthReport {
+    let probe = match probe {
+        TeamsProbe::Reachable { url, mut snapshot } => {
+            snapshot.last_error = snapshot
+                .last_error
+                .as_deref()
+                .map(|e| sanitize_diagnostic(e, redactor, "Teams outbound send failed"));
+            snapshot.last_webhook_rejection = snapshot
+                .last_webhook_rejection
+                .as_ref()
+                .map(|rej| redact_rejection(rej, redactor));
+            TeamsProbe::Reachable { url, snapshot }
+        }
+        TeamsProbe::Unreachable { url, reason } => TeamsProbe::Unreachable {
+            url,
+            reason: sanitize_diagnostic(&reason, redactor, "no reason given"),
+        },
+        TeamsProbe::Unconfigured => TeamsProbe::Unconfigured,
+    };
+    let diagnostics = teams_diagnostics(bundle_root, listen, &probe);
+    TeamsHealthReport { probe, diagnostics }
+}
+
+fn teams_diagnostics(
+    bundle_root: &Path,
+    listen: Option<&str>,
+    probe: &TeamsProbe,
+) -> Vec<Diagnostic> {
+    let root = bundle_root.display();
+    let socket = default_sense_socket_path(bundle_root);
+    let token = token_file_text(bundle_root, TEAMS_SENSE_ID);
+    let staging = bundle_root
+        .join("state")
+        .join("senses")
+        .join("teams-staging");
+    let start = |url: &str| {
+        format!(
+            "`sense-teams --sense-socket {} --token-file {token} --listen {} --app-id <bot-app-id> --app-secret-file <vault-rendered-secret-file> --staging-dir {}`",
+            socket.display(),
+            listen.unwrap_or_else(|| url_authority(url)),
+            staging.display()
+        )
+    };
+    let mut out = Vec::new();
+    match probe {
+        TeamsProbe::Unconfigured => out.push(Diagnostic::new(
+            Severity::Info,
+            codes::TEAMS_HEALTH_UNCONFIGURED,
+            "`senses.teams` is enabled but names no address on this machine, so doctor cannot read sense-teams' /health (sense-teams has no default port, and /health answers loopback callers only)",
+            RepairActor::AgentRunnable,
+            "set `senses.teams.listen` in agent.json to the `--listen` address sense-teams runs with, such as `127.0.0.1:3978` or `0.0.0.0:3978`",
+        )),
+        TeamsProbe::Unreachable { url, reason } => out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::TEAMS_SENSE_UNREACHABLE,
+            format!(
+                "sense-teams did not answer at {url}: {reason}; if it is not running, messages from Teams cannot reach the agent"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "start the daemon (`ouro-v2 up --bundle {root}`), then sense-teams: {}; if a proxy or tunnel answers at this address, set `senses.teams.listen` to sense-teams' own `--listen` address",
+                start(url)
+            ),
+        )),
+        TeamsProbe::Reachable { url, snapshot: s } => {
+            let disconnected = s.connected == Some(false);
+            if disconnected {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::TEAMS_SENSE_DISCONNECTED,
+                    format!(
+                        "sense-teams at {url} is running but not connected to the daemon, so messages from Teams cannot reach the agent"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "start the daemon (`ouro-v2 up --bundle {root}`) and run doctor again; if sense-teams is still not connected, restart it: {}",
+                        start(url)
+                    ),
+                ));
+            }
+            if s.rejected_webhooks > 0 {
+                out.push(teams_webhook_rejected(url, s));
+            }
+            if s.consecutive_send_failures > 0 {
+                let message = match &s.last_error {
+                    Some(err) => format!(
+                        "sense-teams at {url} has {} consecutive outbound send failure(s); last error: {err}",
+                        s.consecutive_send_failures
+                    ),
+                    None => format!(
+                        "sense-teams at {url} has {} consecutive outbound send failure(s)",
+                        s.consecutive_send_failures
+                    ),
+                };
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::TEAMS_SEND_FAILING,
+                    message,
+                    RepairActor::AgentRunnable,
+                    "check that the secret in `--app-secret-file` is the Azure Bot's current client secret, and that this machine reaches login.microsoftonline.com and the conversation's service URL; the count clears at the next send that succeeds",
+                ));
+            }
+            if !s.ok && !disconnected && s.consecutive_send_failures == 0 {
+                out.push(Diagnostic::new(
+                    Severity::Warning,
+                    codes::TEAMS_SENSE_UNHEALTHY,
+                    format!(
+                        "sense-teams at {url} reports it is not ok, and neither its link to the daemon nor its sends say why"
+                    ),
+                    RepairActor::AgentRunnable,
+                    format!(
+                        "restart sense-teams: {}; if it stays not ok, its stderr has a JSON line for each event that says what failed",
+                        start(url)
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The warning for webhook deliveries sense-teams refused, with the repair the last refusal's
+/// status points at.
+fn teams_webhook_rejected(url: &str, s: &TeamsHealthSnapshot) -> Diagnostic {
+    let message = match &s.last_webhook_rejection {
+        Some(rej) => format!(
+            "sense-teams at {url} refused {} webhook request(s); the last: HTTP {} on `{}` ({}) at {}ms",
+            s.rejected_webhooks, rej.status, rej.path, rej.reason, rej.at_ms
+        ),
+        None => format!(
+            "sense-teams at {url} refused {} webhook request(s)",
+            s.rejected_webhooks
+        ),
+    };
+    let fix = match s.last_webhook_rejection.as_ref().map(|rej| rej.status) {
+        Some(401) => {
+            "check that `--app-id` is the Azure Bot's Microsoft App ID (Teams signs each request for that app) and that this machine's clock is right; a request Teams did not sign, such as a scanner's, needs no fix"
+        }
+        Some(403) => {
+            "if the refused tenant is one the agent serves, add it with `--allowed-tenant <tenant-id>` and restart sense-teams; a service URL that is not public HTTPS (the Bot Framework Emulator's localhost one) is refused on purpose"
+        }
+        Some(404) => {
+            "set the Azure Bot's messaging endpoint to `https://<public host>/api/messages`; a path Teams never uses, such as a scanner's, needs no fix"
+        }
+        Some(503) => {
+            "check that this machine reaches login.botframework.com, where sense-teams fetches the keys Teams signs requests with"
+        }
+        _ => {
+            "check that the Azure Bot's messaging endpoint is `https://<public host>/api/messages` and that only Teams posts to it"
+        }
+    };
+    Diagnostic::new(
+        Severity::Warning,
+        codes::TEAMS_WEBHOOK_REJECTED,
+        message,
+        RepairActor::AgentRunnable,
+        format!(
+            "{fix}; the count resets only when sense-teams restarts, so run doctor again to see whether it still rises"
+        ),
+    )
 }
 
 // ---- runtime self-healing counters -------------------------------------------------------------
@@ -1150,6 +1502,35 @@ impl SenseCheck<AhpLive> {
     }
 }
 
+/// The counts sense-teams' `/health` reported. `connected` and `persisted_routes` are `None`
+/// from a sense-teams too old to report them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamsLive {
+    pub ok: bool,
+    pub connected: Option<bool>,
+    pub persisted_routes: Option<u64>,
+    pub rejected_webhooks: u64,
+    pub consecutive_send_failures: u32,
+}
+
+impl SenseCheck<TeamsLive> {
+    /// The check a sense-teams report amounts to: `Off` when there is no report.
+    pub fn of_teams(report: Option<&TeamsHealthReport>) -> Self {
+        match report.map(|r| &r.probe) {
+            None => SenseCheck::Off,
+            Some(TeamsProbe::Unconfigured) => SenseCheck::NotProbed,
+            Some(TeamsProbe::Unreachable { .. }) => SenseCheck::Unreachable,
+            Some(TeamsProbe::Reachable { snapshot: s, .. }) => SenseCheck::Live(TeamsLive {
+                ok: s.ok,
+                connected: s.connected,
+                persisted_routes: s.persisted_routes,
+                rejected_webhooks: s.rejected_webhooks,
+                consecutive_send_failures: s.consecutive_send_failures,
+            }),
+        }
+    }
+}
+
 /// A diagnostic code at `Warning` or worse, and who repairs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breach {
@@ -1166,6 +1547,8 @@ pub struct SelfHealingScorecard {
     pub runtime: RuntimeCounters,
     pub imessage: SenseCheck<IMessageLive>,
     pub ahp: SenseCheck<AhpLive>,
+    /// `Off` unless set with [`Self::with_teams`].
+    pub teams: SenseCheck<TeamsLive>,
     /// One entry per code at `Warning` or worse among the diagnostics, in the order raised.
     pub breaches: Vec<Breach>,
 }
@@ -1196,8 +1579,17 @@ impl SelfHealingScorecard {
             runtime,
             imessage,
             ahp,
+            teams: SenseCheck::Off,
             breaches,
         }
+    }
+
+    /// The scorecard with sense-teams' check in it. Its breaches still come from the
+    /// diagnostics given to [`Self::new`], so pass sense-teams' diagnostics there.
+    #[must_use]
+    pub fn with_teams(mut self, teams: SenseCheck<TeamsLive>) -> Self {
+        self.teams = teams;
+        self
     }
 
     /// No counter is past its threshold.
@@ -1220,6 +1612,7 @@ impl SelfHealingScorecard {
     fn breach_phrase(&self, code: &str) -> String {
         let imessage = self.imessage.live();
         let ahp = self.ahp.live();
+        let teams = self.teams.live();
         match code {
             codes::TURN_STUCK => format!("{} stuck sense turn(s)", self.runtime.turns.stuck),
             codes::OUTBOUND_SEND_UNRESOLVED => {
@@ -1245,14 +1638,58 @@ impl SelfHealingScorecard {
                 "{} refused sense-ahp frame(s)",
                 ahp.map_or(0, |c| c.failed_frames)
             ),
+            codes::TEAMS_SENSE_UNREACHABLE => "sense-teams unreachable".into(),
+            codes::TEAMS_SENSE_DISCONNECTED => "sense-teams not connected to the daemon".into(),
+            codes::TEAMS_SENSE_UNHEALTHY => "sense-teams unhealthy".into(),
+            codes::TEAMS_WEBHOOK_REJECTED => format!(
+                "{} rejected Teams webhook(s)",
+                teams.map_or(0, |c| c.rejected_webhooks)
+            ),
+            codes::TEAMS_SEND_FAILING => format!(
+                "{} failed Teams send(s) in a row",
+                teams.map_or(0, |c| c.consecutive_send_failures)
+            ),
             other => other.replace('_', " "),
         }
     }
 
+    /// The scorecard as `ouro.self_healing.v1` JSON. `senses.imessage` and `senses.ahp` are
+    /// always there (`null` when off); `senses.teams` is there only when sense-teams is enabled.
     pub fn to_json(&self) -> Value {
         let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
         let runtime = &self.runtime;
         let imessage = self.imessage.live();
+        let mut senses = Map::new();
+        senses.insert(
+            "imessage".into(),
+            self.imessage.to_json(|c| json!({"ok": c.ok})),
+        );
+        senses.insert(
+            "ahp".into(),
+            self.ahp.to_json(|c| {
+                json!({
+                    "ok": c.ok,
+                    "host_connected": c.host_connected,
+                    "clients": c.clients,
+                    "active_sessions": c.active_sessions,
+                    "failed_frames": c.failed_frames,
+                })
+            }),
+        );
+        if !matches!(self.teams, SenseCheck::Off) {
+            senses.insert(
+                "teams".into(),
+                self.teams.to_json(|c| {
+                    json!({
+                        "ok": c.ok,
+                        "connected": c.connected,
+                        "persisted_routes": c.persisted_routes,
+                        "rejected_webhooks": c.rejected_webhooks,
+                        "consecutive_send_failures": c.consecutive_send_failures,
+                    })
+                }),
+            );
+        }
         json!({
             "schema": SELF_HEALING_SCHEMA,
             "healthy": self.healthy(),
@@ -1285,16 +1722,7 @@ impl SelfHealingScorecard {
             },
             "rejected_webhooks": imessage.map(|c| c.rejected_webhooks),
             "consecutive_send_failures": imessage.map(|c| c.consecutive_send_failures),
-            "senses": {
-                "imessage": self.imessage.to_json(|c| json!({"ok": c.ok})),
-                "ahp": self.ahp.to_json(|c| json!({
-                    "ok": c.ok,
-                    "host_connected": c.host_connected,
-                    "clients": c.clients,
-                    "active_sessions": c.active_sessions,
-                    "failed_frames": c.failed_frames,
-                })),
-            },
+            "senses": senses,
             "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
         })
     }
@@ -1310,6 +1738,7 @@ fn is_finding(d: &Diagnostic) -> bool {
 struct SelfHealingRun {
     scorecard: SelfHealingScorecard,
     ahp: Option<AhpHealthReport>,
+    teams: Option<TeamsHealthReport>,
     runtime_diagnostics: Vec<Diagnostic>,
 }
 
@@ -1323,11 +1752,13 @@ fn run_self_healing(
     let now_ms = daemon.clock().now_ms();
     let thresholds = SelfHealingThresholds::default();
     let ahp = check_bundle_ahp_health(bundle, &redactor);
+    let teams = check_bundle_teams_health(bundle, &redactor);
     let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), now_ms, &thresholds);
     let runtime_diagnostics =
         runtime_diagnostics(&runtime, bundle.root(), now_ms, &thresholds, &redactor);
     let mut diagnostics = imessage_diagnostics;
     diagnostics.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+    diagnostics.extend(teams.iter().flat_map(|r| r.diagnostics.iter().cloned()));
     diagnostics.extend(runtime_diagnostics.iter().cloned());
     let scorecard = SelfHealingScorecard::new(
         now_ms,
@@ -1336,17 +1767,19 @@ fn run_self_healing(
         imessage,
         SenseCheck::of_ahp(ahp.as_ref()),
         &diagnostics,
-    );
+    )
+    .with_teams(SenseCheck::of_teams(teams.as_ref()));
     SelfHealingRun {
         scorecard,
         ahp,
+        teams,
         runtime_diagnostics,
     }
 }
 
-/// Adds the sense-ahp `/health` check and the runtime self-healing scorecard to a report from
-/// [`Daemon::doctor`], then recomputes its `ok` and `summary`. The iMessage counts are read back
-/// from the report's own `imessage_health`, so `sense-imessage` is probed once.
+/// Adds the sense-ahp and sense-teams `/health` checks and the runtime self-healing scorecard to
+/// a report from [`Daemon::doctor`], then recomputes its `ok` and `summary`. The iMessage counts
+/// are read back from the report's own `imessage_health`, so `sense-imessage` is probed once.
 pub fn extend_doctor(daemon: &Daemon, doctor: &mut Value) {
     let reported = doctor
         .get("imessage_health")
@@ -1399,6 +1832,13 @@ fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
         diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
         obj.insert("ahp_health".into(), report.to_json());
     }
+    if let Some(report) = &run.teams {
+        if report.probed() {
+            checks.push(json!({"check": "teams_sense_health", "ok": report.healthy()}));
+        }
+        diagnostics.extend(report.diagnostics.iter().map(|d| json!(d)));
+        obj.insert("teams_health".into(), report.to_json());
+    }
     checks.push(json!({
         "check": "runtime_self_healing",
         "ok": !run.runtime_diagnostics.iter().any(is_finding),
@@ -1436,6 +1876,16 @@ fn severity_counts(diagnostics: Option<&Value>) -> Value {
             .count()
     };
     json!({"error": n("error"), "warning": n("warning"), "info": n("info")})
+}
+
+/// A refused webhook request with its path's query dropped and its path and reason redacted.
+fn redact_rejection(rej: &WebhookRejection, redactor: &SecretRedactor) -> WebhookRejection {
+    WebhookRejection {
+        status: rej.status,
+        path: sanitize_path(&rej.path, redactor),
+        reason: sanitize_diagnostic(&rej.reason, redactor, "webhook rejected"),
+        at_ms: rej.at_ms,
+    }
 }
 
 fn sanitize_path(raw: &str, redactor: &SecretRedactor) -> String {
@@ -2492,8 +2942,17 @@ mod tests {
         runtime_diagnostics: Vec<Diagnostic>,
         ahp: Option<AhpHealthReport>,
     ) -> SelfHealingRun {
+        run_with_teams(runtime_diagnostics, ahp, None)
+    }
+
+    fn run_with_teams(
+        runtime_diagnostics: Vec<Diagnostic>,
+        ahp: Option<AhpHealthReport>,
+        teams: Option<TeamsHealthReport>,
+    ) -> SelfHealingRun {
         let mut all = runtime_diagnostics.clone();
         all.extend(ahp.iter().flat_map(|r| r.diagnostics.iter().cloned()));
+        all.extend(teams.iter().flat_map(|r| r.diagnostics.iter().cloned()));
         let scorecard = SelfHealingScorecard::new(
             NOW,
             SelfHealingThresholds::default(),
@@ -2501,10 +2960,12 @@ mod tests {
             SenseCheck::Off,
             SenseCheck::of_ahp(ahp.as_ref()),
             &all,
-        );
+        )
+        .with_teams(SenseCheck::of_teams(teams.as_ref()));
         SelfHealingRun {
             scorecard,
             ahp,
+            teams,
             runtime_diagnostics,
         }
     }
@@ -2599,6 +3060,132 @@ mod tests {
         );
         assert_eq!(doctor["summary"]["info"], 2);
         assert_eq!(doctor["ahp_health"], json!({"probed": false}));
+    }
+
+    #[test]
+    fn teams_findings_land_between_ahp_and_the_runtime_check() {
+        let mut doctor = doctor_report();
+        let ahp = build_ahp_report(
+            Path::new(ROOT),
+            AhpProbe::Unconfigured,
+            &SecretRedactor::new(),
+        );
+        let teams = build_teams_report(
+            Path::new(ROOT),
+            None,
+            TeamsProbe::Unreachable {
+                url: "http://127.0.0.1:3978/health".into(),
+                reason: "could not connect".into(),
+            },
+            &SecretRedactor::new(),
+        );
+        merge_into_doctor(
+            &mut doctor,
+            &run_with_teams(Vec::new(), Some(ahp), Some(teams)),
+        );
+
+        assert_eq!(doctor["ok"], false);
+        let checks: Vec<&str> = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["check"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            checks,
+            ["bundle_loads", "teams_sense_health", "runtime_self_healing"]
+        );
+        let found: Vec<&str> = doctor["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            found[1..],
+            [
+                codes::AHP_HEALTH_UNCONFIGURED,
+                codes::TEAMS_SENSE_UNREACHABLE
+            ]
+        );
+        assert_eq!(doctor["teams_health"]["reachable"], false);
+        assert_eq!(
+            doctor["self_healing"]["senses"]["teams"],
+            json!({"probed": true, "reachable": false})
+        );
+        assert_eq!(
+            doctor["summary"],
+            json!({"error": 0, "warning": 1, "info": 2})
+        );
+    }
+
+    #[test]
+    fn a_live_ahp_check_shows_its_counts_and_an_off_teams_check_shows_nothing() {
+        let card = SelfHealingScorecard::new(
+            NOW,
+            SelfHealingThresholds::default(),
+            RuntimeCounters::default(),
+            SenseCheck::Off,
+            SenseCheck::Live(AhpLive {
+                ok: true,
+                host_connected: true,
+                clients: 2,
+                active_sessions: 1,
+                failed_frames: 0,
+            }),
+            &[],
+        );
+        assert_eq!(
+            card.to_json()["senses"],
+            json!({
+                "imessage": null,
+                "ahp": {
+                    "probed": true,
+                    "reachable": true,
+                    "ok": true,
+                    "host_connected": true,
+                    "clients": 2,
+                    "active_sessions": 1,
+                    "failed_frames": 0,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_repair_names_a_placeholder_token_for_an_id_with_no_token_path() {
+        assert_eq!(
+            token_file_text(Path::new(ROOT), "teams"),
+            Path::new(ROOT)
+                .join("state")
+                .join("sense-tokens")
+                .join("teams.token")
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            token_file_text(Path::new(ROOT), ""),
+            "<bundle>/state/sense-tokens/.token"
+        );
+    }
+
+    #[test]
+    fn the_listen_a_repair_echoes_is_the_configured_addr_port() {
+        let listen = |settings: Value| {
+            let sc = sense(settings);
+            configured_listen(&sc).map(str::to_string)
+        };
+        assert_eq!(
+            listen(json!({"listen": " 0.0.0.0:3978 "})).as_deref(),
+            Some("0.0.0.0:3978")
+        );
+        assert_eq!(
+            listen(json!({"listenAddr": "127.0.0.1:3978"})).as_deref(),
+            Some("127.0.0.1:3978")
+        );
+        assert_eq!(listen(json!({"listen": "http://127.0.0.1:3978"})), None);
+        assert_eq!(listen(json!({"listen": "  "})), None);
+        assert_eq!(listen(json!({"port": 3978})), None);
     }
 
     #[test]

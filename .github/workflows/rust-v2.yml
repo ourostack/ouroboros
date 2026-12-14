@@ -73,3 +73,54 @@ jobs:
           cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
+
+  # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
+  # job builds nothing and runs in seconds. It fails on any vulnerability not ignored below and
+  # prints yanked crates as warnings.
+  audit:
+    name: rustsec advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. From
+        # the repository root that is the runner's cargo; under engine/ it would first install
+        # the toolchain engine/rust-toolchain.toml pins.
+        working-directory: .
+    steps:
+      - name: Checkout the lockfile
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: engine/Cargo.lock
+          sparse-checkout-cone-mode: false
+
+      # The release binary, pinned by its SHA-256: about a second to fetch, where building it
+      # takes minutes. Nothing is cached: a cold run, advisory database included, takes about
+      # 3 seconds, and restoring a cache would take about as long.
+      - name: Install cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "$name/cargo-audit"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      # Each ignored advisory needs a change beyond the lockfile; the pull request that makes it
+      # deletes its line here.
+      # RUSTSEC-2026-0459: libsqlite3-sys 0.35 bundles SQLite before 3.54.0. Fixed in 0.39, which
+      #   comes with rusqlite 0.41 (the workspace `rusqlite` in engine/Cargo.toml).
+      # RUSTSEC-2023-0071: rsa 0.9 has no fixed release; the fix is rsa 0.10. sense-mail decrypts
+      #   with it; sense-teams only verifies signatures.
+      # RUSTSEC-2026-0620: curve25519-dalek 4.1 builds its AVX-512 backend only on nightly, and
+      #   engine/rust-toolchain.toml pins stable. Fixed in 5.1, which needs new ed25519-dalek and
+      #   x25519-dalek majors (sense-a2a).
+      - name: Audit engine/Cargo.lock
+        run: >-
+          cargo-audit audit --file engine/Cargo.lock
+          --ignore RUSTSEC-2026-0459
+          --ignore RUSTSEC-2023-0071
+          --ignore RUSTSEC-2026-0620
