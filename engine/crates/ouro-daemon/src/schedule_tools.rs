@@ -3,11 +3,11 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use crate::scheduler::resolve_habit_trust;
+use crate::scheduler::{KIND_TASK_URGENCY, TaskUrgency, resolve_habit_trust};
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask, day_from_ms,
-    extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
-    format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduleExpr,
+    ScheduledTask, day_from_ms, extract_habit_last_run_ms, extract_habit_schedule_str,
+    extract_habit_status, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -206,6 +206,16 @@ impl ScheduleTools {
                 "`target_sense` and `target_conversation_id` must be provided together".into(),
             );
         }
+        let urgency = match input.get("urgency") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) if raw.trim().is_empty() => None,
+            Some(Value::String(raw)) => Some(TaskUrgency::parse(raw)?),
+            Some(other) => {
+                return Err(format!(
+                    "`urgency` must be `now`, `today` or `batch`, not {other}"
+                ));
+            }
+        };
 
         let now_ms = self.clock.now_ms();
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
@@ -272,16 +282,27 @@ impl ScheduleTools {
             trust: Some(trust_str(ctx.trust).into()),
         };
 
+        // The task and the urgency it was given are kept together or not at all.
+        let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
+        let urgency_body = urgency.map(|u| json!({"task_id": id, "urgency": u.as_str()}));
         self.store
-            .create_scheduled_task(&task)
+            .transaction(|tx| {
+                tx.put_record(KIND_SCHEDULED_TASKS, &id, &task_body)?;
+                if let Some(body) = &urgency_body {
+                    tx.put_record(KIND_TASK_URGENCY, &id, body)?;
+                }
+                Ok(())
+            })
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
 
+        let urgency = urgency.unwrap_or_else(|| TaskUrgency::default_for(&task));
         let payload = json!({
             "scheduled": true,
             "task": task,
+            "urgency": urgency.as_str(),
             "next_run_utc": format_iso8601_utc(next_run_ms),
         });
         let scrubbed = self.redactor.redact_value(&payload);
@@ -315,6 +336,9 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
+            let urgency = TaskUrgency::of(&self.store, &task)
+                .ok()
+                .map(TaskUrgency::as_str);
             scheduled_tasks.push(json!({
                 "id": task.id,
                 "title": task.title,
@@ -326,6 +350,7 @@ impl ScheduleTools {
                 "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                 "enabled": task.enabled,
                 "one_shot": task.one_shot,
+                "urgency": urgency,
                 "status": task.status,
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
@@ -479,7 +504,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a durable one-shot reminder or recurring autonomous task in `state/ouro.db` that wakes the agent on the background scheduler. Accepts required `title` and `prompt`, exactly one timing selector (`run_at` ISO-8601 UTC timestamp, `in_minutes` delay, `every_minutes` interval, or 5-field UTC `cron`), plus optional `target_sense` and `target_conversation_id` so the woken turn can deliver updates proactively via `send_message`. Mutates `scheduled_tasks` in `ouro.db`, triggers background turns later, and requires Friend or Family trust. Use this for reminders and recurring follow-ups; use `list_scheduled_tasks` to inspect upcoming runs and `cancel_scheduled_task` to stop one.",
+                "Schedule a durable one-shot reminder or recurring autonomous task in `state/ouro.db` that wakes the agent on the background scheduler. Accepts required `title` and `prompt`, exactly one timing selector (`run_at` ISO-8601 UTC timestamp, `in_minutes` delay, `every_minutes` interval, or 5-field UTC `cron`), plus optional `target_sense` and `target_conversation_id` so the woken turn can deliver updates proactively via `send_message`, and optional `urgency`, which says whether it may wait out the owner's quiet hours: `now` (the default for one-shot reminders) runs on time regardless, `today` waits only when they end the same day, and `batch` (the default for recurring tasks) waits until they end. Mutates `scheduled_tasks` in `ouro.db`, triggers background turns later, and requires Friend or Family trust. Use this for reminders and recurring follow-ups; use `list_scheduled_tasks` to inspect upcoming runs and `cancel_scheduled_task` to stop one.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -491,14 +516,15 @@ impl ToolExecutor for ScheduleTools {
                         "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Mutually exclusive with `run_at`, `in_minutes`, and `cron`."},
                         "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Mutually exclusive with `run_at`, `in_minutes`, and `every_minutes`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
-                        "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."}
+                        "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
+                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out the owner's quiet hours. `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). Has no effect when no quiet hours are set."}
                     }
                 }),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List all active and completed `scheduled_tasks` plus synced bundle `habits` from `state/ouro.db`, including each item's computed `next_run_ms`, latest execution receipt from `habit_receipts`, pause flag state, and today's remaining `habitPaidTurnsPerDay` budget. Accepts an optional `include_completed` boolean (default `true`) and returns a redacted JSON summary. Read-only with no side effects and available at all trust levels. Use this to inspect upcoming reminders, habit cadences, and recent background run outcomes instead of querying SQLite tables manually.",
+                "List all active and completed `scheduled_tasks` plus synced bundle `habits` from `state/ouro.db`, including each item's computed `next_run_ms`, each task's `urgency`, latest execution receipt from `habit_receipts`, pause flag state, and today's remaining `habitPaidTurnsPerDay` budget. Accepts an optional `include_completed` boolean (default `true`) and returns a redacted JSON summary. Read-only with no side effects and available at all trust levels. Use this to inspect upcoming reminders, habit cadences, and recent background run outcomes instead of querying SQLite tables manually.",
                 json!({
                     "type": "object",
                     "properties": {
