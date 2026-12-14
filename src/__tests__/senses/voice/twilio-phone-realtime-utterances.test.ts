@@ -29,7 +29,9 @@ const CALLER = "+15551234567"
 const AUDIO = Buffer.alloc(160, 0x7f).toString("base64")
 
 const cleanups: Array<() => Promise<void> | void> = []
+const beforeCleanups: Array<() => void> = []
 afterEach(async () => {
+  while (beforeCleanups.length) beforeCleanups.pop()!()
   vi.restoreAllMocks()
   while (cleanups.length) await cleanups.pop()!()
 })
@@ -784,8 +786,76 @@ describe("Realtime and SIP utterances a stopped process left", () => {
   })
 })
 
+function localAudioPhaseDiagnostics() {
+  const start = performance.now()
+  const timeline: string[] = []
+  const restore: Array<() => void> = []
+  let frozen: string | undefined
+  const mark = (label: string, since?: number): void => {
+    if (frozen !== undefined) return
+    const now = performance.now()
+    timeline.push(`${label} +${Math.round(now - start)}ms${since === undefined ? "" : ` duration=${Math.round(now - since)}ms`}`)
+  }
+  const report = (): string => frozen ?? `local audio phases at +${Math.round(performance.now() - start)}ms:\n${timeline.join("\n")}`
+  const finish = (): void => {
+    if (frozen !== undefined) return
+    frozen = report()
+    for (const undo of restore.splice(0).reverse()) undo()
+    const index = beforeCleanups.indexOf(finish)
+    if (index >= 0) beforeCleanups.splice(index, 1)
+  }
+  // Vitest can run afterEach before onTestFailed; freeze before session shutdown changes the evidence.
+  beforeCleanups.push(finish)
+  onTestFinished(finish)
+  onTestFailed(() => process.stderr.write(`${report()}\n`))
+  return {
+    mark, report, finish,
+    observe(target: object, key: "appendTranscript" | "settle"): void {
+      if (frozen !== undefined) return
+      const descriptor = Object.getOwnPropertyDescriptor(target, key)
+      const original = Reflect.get(target, key)
+      if (typeof original !== "function" || vi.isMockFunction(original) || (descriptor && (!descriptor.configurable || !("value" in descriptor)))) {
+        mark(`${key} not instrumented`)
+        return
+      }
+      const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+        const entered = performance.now()
+        mark(`${key} started`)
+        try {
+          const result: unknown = Reflect.apply(original, this, args)
+          if (result instanceof Promise) {
+            // Observe a side chain; return the original promise, including its original rejection.
+            void result.then(
+              () => mark(`${key} settled`, entered),
+              () => mark(`${key} rejected`, entered),
+            )
+          } else {
+            mark(`${key} returned`, entered)
+          }
+          return result
+        } catch (error) {
+          mark(`${key} threw`, entered)
+          throw error
+        }
+      }
+      Object.defineProperty(target, key, descriptor
+        ? { ...descriptor, value: wrapped }
+        : { configurable: true, writable: true, value: wrapped })
+      restore.push(() => {
+        if (Reflect.get(target, key) !== wrapped) return
+        if (descriptor) Object.defineProperty(target, key, descriptor)
+        else Reflect.deleteProperty(target, key)
+      })
+    },
+  }
+}
+
 /** A Realtime local audio room session, past its opening disclosure (or joined silently on consent). */
-async function localAudioCall(options: { disclosure?: "spoken" | "silent"; ownerAlone?: boolean } = {}) {
+async function localAudioCall(
+  options: { disclosure?: "spoken" | "silent"; ownerAlone?: boolean } = {},
+  diagnostics?: ReturnType<typeof localAudioPhaseDiagnostics>,
+) {
+  diagnostics?.mark("fixture started")
   const disclosure = options.disclosure ?? "spoken"
   const openai = await fakeOpenAI()
   const { outputDir, agentRoot } = await outputFolder()
@@ -813,6 +883,7 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
     },
   }
   const session = new TwilioOpenAIRealtimeMediaStreamSession(socket.socket, identity, bridgeOptions, { utteranceBridge: bridge })
+  diagnostics?.observe(session, "appendTranscript")
   session.attach()
   cleanups.push(() => session.end())
   session.handleRawMessage(JSON.stringify({ event: "start", start: { streamSid: "MZlocal-audio-room1", callSid: "local-audio-room1", customParameters: {} } }))
@@ -828,23 +899,125 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
     await vi.waitFor(() => expect(openai.received.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
   }
   const journal = voiceUtterances(outputDir)
+  diagnostics?.observe(journal, "settle")
+  diagnostics?.mark("fixture ready")
   return {
     openai, socket, session, outputDir, journal, bridge,
     async roomSays(itemId: string, transcript = "Hey Slugger, what do you think?") {
       const before = openai.creates().length
       openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: itemId, transcript })
+      diagnostics?.mark("transcript sent")
       await vi.waitFor(() => expect(journal.get(`local-audio-local-audio-room1-${itemId}`)).not.toBeNull())
+      diagnostics?.mark("transcript recorded")
       await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1), { timeout: 5_000 })
+      diagnostics?.mark("response request observed")
     },
     async replies(responseId: string) {
       const marks = socket.marks().length
       openai.send({ type: "response.created", response: { id: responseId } })
       openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
+      diagnostics?.mark("reply sent")
       await vi.waitFor(() => expect(socket.marks()).toHaveLength(marks + 1))
+      diagnostics?.mark("reply mark observed")
       return socket.marks().at(-1)!
     },
   }
 }
+
+describe("local audio phase diagnostics", () => {
+  it("preserves receivers, arguments, return values and thrown errors without recording their contents", () => {
+    const diagnostics = localAudioPhaseDiagnostics()
+    const secret = { text: "private transcript" }
+    const failure = new Error("private write error")
+    const target = {
+      appendTranscript(this: unknown, ...args: unknown[]) {
+        expect(this).toBe(target)
+        expect(args).toEqual(["user", secret])
+        return secret
+      },
+      settle() { throw failure },
+    }
+    const append = target.appendTranscript
+    const settle = target.settle
+    diagnostics.observe(target, "appendTranscript")
+    diagnostics.observe(target, "settle")
+    expect(target.appendTranscript("user", secret)).toBe(secret)
+    try {
+      target.settle()
+      expect.unreachable("settle must throw")
+    } catch (error) {
+      expect(error).toBe(failure)
+    }
+    diagnostics.finish()
+    expect(target.appendTranscript).toBe(append)
+    expect(target.settle).toBe(settle)
+    expect(diagnostics.report()).toContain("appendTranscript returned")
+    expect(diagnostics.report()).toContain("settle threw")
+    expect(diagnostics.report()).not.toContain("private")
+  })
+
+  it("returns the original promises, distinguishes rejection, and ignores settlement after capture ends", async () => {
+    const diagnostics = localAudioPhaseDiagnostics()
+    const pending = Promise.withResolvers<void>()
+    const failure = new Error("private rejection")
+    const rejected = Promise.reject(failure)
+    const target = { appendTranscript: () => pending.promise, settle: () => rejected }
+    diagnostics.observe(target, "appendTranscript")
+    diagnostics.observe(target, "settle")
+    expect(target.appendTranscript()).toBe(pending.promise)
+    const returned = target.settle()
+    expect(returned).toBe(rejected)
+    await expect(returned).rejects.toBe(failure)
+    expect(diagnostics.report()).toContain("settle rejected")
+    diagnostics.finish()
+    const frozen = diagnostics.report()
+    pending.resolve()
+    await pending.promise
+    expect(diagnostics.report()).toBe(frozen)
+    expect(frozen).toContain("appendTranscript started")
+    expect(frozen).not.toContain("appendTranscript settled")
+  })
+
+  it("leaves existing and replacement doubles alone and restores inherited methods", () => {
+    const diagnostics = localAudioPhaseDiagnostics()
+    const double = vi.fn()
+    const target = new class {
+      appendTranscript() {}
+      settle = double
+    }()
+    const original = target.appendTranscript
+    diagnostics.observe(target, "appendTranscript")
+    diagnostics.observe(target, "settle")
+    expect(target.settle).toBe(double)
+    diagnostics.finish()
+    expect(Object.hasOwn(target, "appendTranscript")).toBe(false)
+    expect(target.appendTranscript).toBe(original)
+    const next = localAudioPhaseDiagnostics()
+    next.observe(target, "appendTranscript")
+    target.appendTranscript = double
+    next.finish()
+    expect(target.appendTranscript).toBe(double)
+  })
+
+  it("observes fulfillment quietly and stops before teardown touches the same objects", async () => {
+    const diagnostics = localAudioPhaseDiagnostics()
+    const result = Promise.resolve("private result")
+    const target = { appendTranscript: () => result }
+    const original = target.appendTranscript
+    const stderr = vi.spyOn(process.stderr, "write")
+    diagnostics.observe(target, "appendTranscript")
+    expect(target.appendTranscript()).toBe(result)
+    await result
+    expect(diagnostics.report()).toContain("appendTranscript settled")
+    diagnostics.finish()
+    const frozen = diagnostics.report()
+    expect(target.appendTranscript).toBe(original)
+    target.appendTranscript()
+    diagnostics.mark("after teardown")
+    expect(diagnostics.report()).toBe(frozen)
+    expect(stderr).not.toHaveBeenCalled()
+  })
+})
 
 describe("Local audio room Realtime utterance outcomes", () => {
   it("records local-audio transport, waits for async speech note before playback, and settles answered only after mark echo", async () => {
@@ -960,47 +1133,66 @@ describe("Local audio room Realtime utterance outcomes", () => {
   })
 
   it("settles local-audio failures honestly on barge-in, response error, disconnect, and quiet leave with unplayed speech", async () => {
-    const call = await localAudioCall({ disclosure: "silent" })
+    const diagnostics = localAudioPhaseDiagnostics()
+    try {
+      const call = await localAudioCall({ disclosure: "silent" }, diagnostics)
 
-    // Barge-in before audio played fails with room-specific wording.
-    await call.roomSays("item-barge", "Slugger, explain this.")
-    await call.replies("resp-barge")
-    for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
-    call.openai.send({ type: "input_audio_buffer.speech_started" })
-    await vi.waitFor(() => expect(call.socket.sent.some((event) => event.event === "clear")).toBe(true))
-    call.openai.send({ type: "response.done", response: { id: "resp-barge", status: "cancelled" } })
-    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-barge")).toMatchObject({
-      outcome: "failed", detail: "someone in the room spoke before the reply was played",
-    }))
+      // Barge-in before audio played fails with room-specific wording.
+      diagnostics.mark("barge-in started")
+      await call.roomSays("item-barge", "Slugger, explain this.")
+      await call.replies("resp-barge")
+      for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
+      call.openai.send({ type: "input_audio_buffer.speech_started" })
+      diagnostics.mark("waiting for clear")
+      await vi.waitFor(() => expect(call.socket.sent.some((event) => event.event === "clear")).toBe(true))
+      call.openai.send({ type: "response.done", response: { id: "resp-barge", status: "cancelled" } })
+      diagnostics.mark("waiting for barge-in outcome")
+      await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-barge")).toMatchObject({
+        outcome: "failed", detail: "someone in the room spoke before the reply was played",
+      }))
+      diagnostics.mark("barge-in outcome observed")
 
-    // Response failure without audio settles as failed (not silent).
-    await call.roomSays("item-err", "Slugger, try again.")
-    call.openai.send({ type: "response.created", response: { id: "resp-err" } })
-    call.openai.send({ type: "response.done", response: { id: "resp-err", status: "failed", output: [] } })
-    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-err")).toMatchObject({
-      outcome: "failed", detail: "the Realtime response failed before audio played",
-    }))
+      // Response failure without audio settles as failed (not silent).
+      diagnostics.mark("response failure started")
+      await call.roomSays("item-err", "Slugger, try again.")
+      call.openai.send({ type: "response.created", response: { id: "resp-err" } })
+      call.openai.send({ type: "response.done", response: { id: "resp-err", status: "failed", output: [] } })
+      diagnostics.mark("waiting for failed response outcome")
+      await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-err")).toMatchObject({
+        outcome: "failed", detail: "the Realtime response failed before audio played",
+      }))
+      diagnostics.mark("failed response outcome observed")
 
-    // Quiet leave settles unstarted utterances as silent and unplayed speech as failed.
-    await call.roomSays("item-unplayed", "Slugger, one more thing.")
-    await call.replies("resp-unplayed")
-    call.openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-waiting", transcript: "Actually never mind." })
-    await vi.waitFor(() => expect(call.journal.get("local-audio-local-audio-room1-item-waiting")).not.toBeNull())
-    call.session.leave("the local audio session left without a spoken reply")
-    expect(call.journal.outcome("local-audio-local-audio-room1-item-unplayed")).toMatchObject({
-      outcome: "failed", detail: "the local audio session ended before the reply was played",
-    })
-    expect(call.journal.outcome("local-audio-local-audio-room1-item-waiting")).toMatchObject({
-      outcome: "silent", detail: "the local audio session left without a spoken reply",
-    })
+      // Quiet leave settles unstarted utterances as silent and unplayed speech as failed.
+      diagnostics.mark("quiet leave started")
+      await call.roomSays("item-unplayed", "Slugger, one more thing.")
+      await call.replies("resp-unplayed")
+      call.openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-waiting", transcript: "Actually never mind." })
+      diagnostics.mark("waiting for unanswered transcript")
+      await vi.waitFor(() => expect(call.journal.get("local-audio-local-audio-room1-item-waiting")).not.toBeNull())
+      diagnostics.mark("leave called")
+      call.session.leave("the local audio session left without a spoken reply")
+      expect(call.journal.outcome("local-audio-local-audio-room1-item-unplayed")).toMatchObject({
+        outcome: "failed", detail: "the local audio session ended before the reply was played",
+      })
+      expect(call.journal.outcome("local-audio-local-audio-room1-item-waiting")).toMatchObject({
+        outcome: "silent", detail: "the local audio session left without a spoken reply",
+      })
+      diagnostics.mark("leave outcomes observed")
 
-    // Disconnect before reply settles as failed.
-    const disconnected = await localAudioCall({ disclosure: "silent" })
-    await disconnected.roomSays("item-drop", "Slugger?")
-    disconnected.openai.sockets[0]!.close()
-    await vi.waitFor(() => expect(disconnected.journal.outcome("local-audio-local-audio-room1-item-drop")).toMatchObject({
-      outcome: "failed", detail: "the local audio session ended before this was answered",
-    }))
+      // Disconnect before reply settles as failed.
+      diagnostics.mark("disconnect started")
+      const disconnected = await localAudioCall({ disclosure: "silent" }, diagnostics)
+      await disconnected.roomSays("item-drop", "Slugger?")
+      disconnected.openai.sockets[0]!.close()
+      diagnostics.mark("waiting for disconnect outcome")
+      await vi.waitFor(() => expect(disconnected.journal.outcome("local-audio-local-audio-room1-item-drop")).toMatchObject({
+        outcome: "failed", detail: "the local audio session ended before this was answered",
+      }))
+      diagnostics.mark("disconnect outcome observed")
+    } finally {
+      diagnostics.finish()
+    }
   })
 
   it("handles leave() cleanly even before a session has started", async () => {
