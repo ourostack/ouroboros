@@ -1174,10 +1174,10 @@ fn deliver_steering(deps: &TurnDeps, cfg: &TurnConfig, history: &mut Vec<Message
     true
 }
 
-struct DriveContext<'a, 'b> {
+struct DriveContext<'a, 'b, 'c> {
     prior_tool_effect: bool,
     observer: &'a mut TurnObserver<'b>,
-    commit_history: &'a mut Option<OnHistoryCommit<'b>>,
+    commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
 }
 
@@ -1186,7 +1186,7 @@ fn drive(
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     usage: &mut Usage,
-    dctx: &mut DriveContext<'_, '_>,
+    dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::new(cfg.breaker.clone());
     let mut ran_tool = dctx.prior_tool_effect;
