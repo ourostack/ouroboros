@@ -3,6 +3,7 @@
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::agent_json_diagnostics;
+use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -178,6 +179,9 @@ pub struct AgentConfig {
     pub habit_paid_turns_per_day: Option<u32>,
     /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
     pub presence: PresenceConfig,
+    /// The owner's quiet hours and idle reflection (`scheduler` in `agent.json`), each off unless
+    /// set.
+    pub scheduler: SchedulerSettings,
 }
 
 impl AgentConfig {
@@ -1028,6 +1032,7 @@ impl Bundle {
                 .unwrap_or_default(),
             habit_paid_turns_per_day: parse_habit_paid_turns_per_day(&obj),
             presence: parse_presence(&obj),
+            scheduler: parse_scheduler(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
 
