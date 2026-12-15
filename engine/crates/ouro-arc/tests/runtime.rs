@@ -2897,9 +2897,17 @@ fn ordinary_and_fenced_history_cas_reject_stale_generation_across_sqlite_connect
 
     // Fenced commit against an unreconciled legacy `authoritative = 0` row MUST fail closed
     // without invoking `write_mirror`!
-    store_a
-        .seed_legacy_unreconciled_session_history("s-legacy-fenced", pending_json)
+    {
+        let conn = rusqlite::Connection::open(bundle_db_path(b.path())).unwrap();
+        conn.execute(
+            "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
+             VALUES ('session_history:s-legacy-fenced', ?1, 1, 0) \
+             ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
+             generation = 1, authoritative = 0",
+            rusqlite::params![pending_json],
+        )
         .unwrap();
+    }
     assert!(
         store_a
             .commit_history_if_owned(
@@ -3078,4 +3086,325 @@ fn retire_and_update_approvals_atomic_commits_retire_a_and_unhold_b_or_rolls_bac
     assert_eq!(b_final.generation, gen_b + 1);
     assert!(b_final.checkpoint.stage.is_pending());
     assert_eq!(b_final.checkpoint.pending_hold, None);
+}
+
+#[test]
+fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authoritative_rows() {
+    use rusqlite::Connection;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    // Part A: Deterministic two-connection lock-held v6 -> v7 race!
+    // Connection 1 holds BEGIN IMMEDIATE on a v6 DB while Connection 2 enters `ArcStore::open`.
+    // Connection 2 reads `user_version == 6` before acquiring its IMMEDIATE lock; Connection 1
+    // upgrades v6 -> v7, promotes the v6 session to `authoritative = 1`, AND inserts a brand-new
+    // v7 `authoritative = 1` session history row before committing. When Connection 2 acquires
+    // IMMEDIATE, it MUST re-check `PRAGMA user_version` inside the IMMEDIATE transaction, observe
+    // v7, and leave BOTH authoritative rows strictly `authoritative = 1`!
+    let b1 = bundle();
+    let v6_db = bundle_db_path(b1.path());
+    std::fs::create_dir_all(v6_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&v6_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runtime_blobs (
+                 key TEXT PRIMARY KEY,
+                 body TEXT NOT NULL CHECK (json_valid(body)),
+                 generation INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO runtime_blobs (key, body, generation)
+             VALUES ('session_history:v6-sess', '[\"legacy\"]', 1);
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+
+    let mut conn1 = Connection::open(&v6_db).unwrap();
+    conn1.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx1 = conn1
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+
+    // Thread 2 runs full `ArcStore::open` while `tx1` still holds the v6 write lock.
+    let db_for_t2 = v6_db.clone();
+    let t2 = std::thread::spawn(move || ArcStore::open(&db_for_t2).unwrap());
+
+    // Give Thread 2 enough time to open SQLite, read `user_version == 6` under WAL, and block on
+    // `BEGIN IMMEDIATE` waiting for `tx1`.
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Connection 1 completes v6 -> v7 migration, reconciles `v6-sess` to `authoritative = 1`,
+    // AND writes a brand-new v7 `authoritative = 1` session history row, then commits!
+    tx1.execute_batch(
+        "ALTER TABLE runtime_blobs ADD COLUMN authoritative INTEGER NOT NULL DEFAULT 1 CHECK (authoritative IN (0,1));
+         UPDATE runtime_blobs SET authoritative = 0 WHERE substr(key, 1, 16) = 'session_history:';
+         PRAGMA user_version = 7;
+         UPDATE runtime_blobs
+            SET body = '[\"reconciled\"]', generation = 2, authoritative = 1
+          WHERE key = 'session_history:v6-sess';
+         INSERT INTO runtime_blobs (key, body, generation, authoritative)
+         VALUES ('session_history:v7-fresh', '[\"fresh-v7\"]', 1, 1);",
+    )
+    .unwrap();
+    tx1.commit().unwrap();
+
+    // Thread 2 unblocks and finishes `ArcStore::open`: MUST NOT re-run migration v7!
+    let store2 = t2.join().unwrap();
+    assert_eq!(store2.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        store2
+            .session_history_blob_with_generation("v6-sess")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: "[\"reconciled\"]".to_string(),
+            generation: 2,
+            authoritative: true,
+        }),
+        "delayed second opener must NOT reset reconciled v6->v7 session back to authoritative = 0"
+    );
+    assert_eq!(
+        store2
+            .session_history_blob_with_generation("v7-fresh")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: "[\"fresh-v7\"]".to_string(),
+            generation: 1,
+            authoritative: true,
+        }),
+        "delayed second opener must NOT reset fresh v7 session back to authoritative = 0"
+    );
+
+    // Part B: Two threads concurrently running full `ArcStore::open` on the same v6 file, with
+    // one thread reconciling the migrated row and inserting a fresh v7 row immediately on open.
+    let b2 = bundle();
+    let v6_concurrent_db = bundle_db_path(b2.path());
+    std::fs::create_dir_all(v6_concurrent_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&v6_concurrent_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runtime_blobs (
+                 key TEXT PRIMARY KEY,
+                 body TEXT NOT NULL CHECK (json_valid(body)),
+                 generation INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO runtime_blobs (key, body, generation)
+             VALUES ('session_history:v6-race', '[]', 1);
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let db_a = v6_concurrent_db.clone();
+    let bar_a = Arc::clone(&barrier);
+    let ta = std::thread::spawn(move || {
+        bar_a.wait();
+        let store = ArcStore::open(&db_a).unwrap();
+        let promoted = store
+            .reconcile_legacy_session_history_cas("v6-race", "[\"promoted\"]", 1)
+            .unwrap();
+        assert_eq!(promoted, Some(2));
+        let fresh = store
+            .put_session_history_blob_cas("v7-concurrent-fresh", "[\"new\"]", 0)
+            .unwrap();
+        assert_eq!(fresh, Some(1));
+        store
+    });
+    let db_b = v6_concurrent_db.clone();
+    let bar_b = Arc::clone(&barrier);
+    let tb = std::thread::spawn(move || {
+        bar_b.wait();
+        ArcStore::open(&db_b).unwrap()
+    });
+    let store_a = ta.join().unwrap();
+    let store_b = tb.join().unwrap();
+    assert_eq!(store_a.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(store_b.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        store_b
+            .session_history_blob_with_generation("v6-race")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: "[\"promoted\"]".to_string(),
+            generation: 2,
+            authoritative: true,
+        })
+    );
+    assert_eq!(
+        store_b
+            .session_history_blob_with_generation("v7-concurrent-fresh")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: "[\"new\"]".to_string(),
+            generation: 1,
+            authoritative: true,
+        })
+    );
+}
+
+#[test]
+fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+    let session = "sess-outbound-defer";
+
+    // Gen 1: Pending approval committed on `session`.
+    let gen1_json = r#"[{"role":"user","content":[{"type":"text","text":"deploy"}]}]"#;
+    assert_eq!(
+        store_a
+            .put_session_history_blob_cas(session, gen1_json, 0)
+            .unwrap(),
+        Some(1)
+    );
+
+    let mut cp = checkpoint(10_000);
+    cp.id = "appr-outbound-defer".into();
+    cp.session_id = session.into();
+    store_a.put(&cp).unwrap();
+
+    // 1. Pending checkpoint blocks proactive outbound append on `session`, while an unrelated
+    //    session without active approvals commits cleanly!
+    let proactive_json = r#"[{"role":"assistant","content":[{"type":"text","text":"ping"}],"proactive_outbound":true}]"#;
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(session, proactive_json, 1)
+            .unwrap(),
+        OutboundHistoryCommit::DeferredActiveApproval
+    );
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval("sess-other", proactive_json, 0)
+            .unwrap(),
+        OutboundHistoryCommit::Committed { generation: 1 }
+    );
+    assert_eq!(
+        store_a
+            .session_history_blob_with_generation(session)
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: gen1_json.to_string(),
+            generation: 1,
+            authoritative: true,
+        })
+    );
+
+    // 2. Executing checkpoint ALSO blocks proactive outbound append on `session`.
+    cp.stage = ApprovalStage::executing(true, 101, "host-a", "claim-a", 99_999);
+    store_a.put(&cp).unwrap();
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(session, proactive_json, 1)
+            .unwrap(),
+        OutboundHistoryCommit::DeferredActiveApproval
+    );
+
+    // 3. Executed checkpoint + Gen 2 tool result committed under fence: proactive outbound append
+    //    holding expected_gen = 2 MUST STILL defer atomically (never advancing Gen 2 -> Gen 3!).
+    cp.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        101,
+        "host-a",
+        "claim-a",
+        99_999,
+    );
+    store_a.put(&cp).unwrap();
+    let gen2_json = r#"[{"role":"user","content":[{"type":"text","text":"deploy"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"ok","is_error":false}]}]"#;
+    assert_eq!(
+        store_a
+            .commit_history_if_owned(
+                session,
+                gen2_json,
+                1,
+                &[(cp.id.as_str(), "claim-a")],
+                |_| { Ok(()) }
+            )
+            .unwrap(),
+        FencedHistoryCommit::Committed { generation: 2 }
+    );
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(session, proactive_json, 2)
+            .unwrap(),
+        OutboundHistoryCommit::DeferredActiveApproval
+    );
+    assert_eq!(
+        store_a
+            .session_history_blob_with_generation(session)
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: gen2_json.to_string(),
+            generation: 2,
+            authoritative: true,
+        })
+    );
+
+    // 4. Genuine approval reply commits cleanly as Gen 3 and retires the checkpoint.
+    let gen3_json = r#"[{"role":"user","content":[{"type":"text","text":"deploy"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"ok","is_error":false}]},{"role":"assistant","content":[{"type":"text","text":"done"}]}]"#;
+    assert_eq!(
+        store_a
+            .commit_history_if_owned(
+                session,
+                gen3_json,
+                2,
+                &[(cp.id.as_str(), "claim-a")],
+                |_| { Ok(()) }
+            )
+            .unwrap(),
+        FencedHistoryCommit::Committed { generation: 3 }
+    );
+    store_a
+        .retire_approval_with_disposition(&cp.id, ApprovalDisposition::Executed)
+        .unwrap();
+
+    // 5. After retirement: stale generation fails with StaleGeneration; fresh expected_gen = 3
+    //    commits cleanly as Gen 4!
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(session, proactive_json, 2)
+            .unwrap(),
+        OutboundHistoryCommit::StaleGeneration
+    );
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(session, proactive_json, 3)
+            .unwrap(),
+        OutboundHistoryCommit::Committed { generation: 4 }
+    );
+    assert_eq!(
+        store_a
+            .session_history_blob_with_generation(session)
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: proactive_json.to_string(),
+            generation: 4,
+            authoritative: true,
+        })
+    );
+
+    // 6. Unreconciled legacy `authoritative = 0` row is refused with Err even with zero approvals.
+    {
+        let conn = rusqlite::Connection::open(bundle_db_path(b.path())).unwrap();
+        conn.execute(
+            "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
+             VALUES ('session_history:sess-legacy-outbound', '[]', 1, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        store_b
+            .put_session_history_blob_cas_if_no_active_approval(
+                "sess-legacy-outbound",
+                proactive_json,
+                1,
+            )
+            .is_err()
+    );
 }

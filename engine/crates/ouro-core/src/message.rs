@@ -142,6 +142,10 @@ impl ContentBlock {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -151,6 +155,11 @@ pub struct Message {
     /// prefix compaction that shifts absolute array indices. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
+    /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
+    /// and never treated by approval recovery as a completed turn assistant reply.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proactive_outbound: bool,
 }
 
 impl Message {
@@ -159,6 +168,7 @@ impl Message {
             role: Role::User,
             content: vec![ContentBlock::text(text)],
             id: None,
+            proactive_outbound: false,
         }
     }
 
@@ -167,6 +177,7 @@ impl Message {
             role: Role::Assistant,
             content: vec![ContentBlock::text(text)],
             id: None,
+            proactive_outbound: false,
         }
     }
 
@@ -175,6 +186,7 @@ impl Message {
             role: Role::Assistant,
             content,
             id: None,
+            proactive_outbound: false,
         }
     }
 
@@ -183,11 +195,17 @@ impl Message {
             role: Role::User,
             content,
             id: None,
+            proactive_outbound: false,
         }
     }
 
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_proactive_outbound(mut self) -> Self {
+        self.proactive_outbound = true;
         self
     }
 
@@ -269,6 +287,7 @@ pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
                 .cloned()
                 .collect(),
             id: m.id.clone(),
+            proactive_outbound: m.proactive_outbound,
         })
         .filter(|m| !m.content.is_empty())
         .collect()

@@ -1802,6 +1802,19 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                if history
+                    .last()
+                    .is_some_and(|m| m.role == Role::Assistant && m.proactive_outbound)
+                {
+                    return ResumeReport::failed(
+                        Some(disposition),
+                        false,
+                        TurnError::NotResumable(
+                            "history ends in proactive outbound message after executing approval"
+                                .into(),
+                        ),
+                    );
+                }
                 let batch_results: Vec<ContentBlock> = batch
                     .iter()
                     .flat_map(|m| m.content.iter().cloned())
@@ -2034,6 +2047,19 @@ pub fn resume_turn_durable_with_liveness(
                         false,
                         TurnError::NotResumable(
                             "history ends in unanswered tool calls after executed approval".into(),
+                        ),
+                    );
+                }
+                if history
+                    .last()
+                    .is_some_and(|m| m.role == Role::Assistant && m.proactive_outbound)
+                {
+                    return ResumeReport::failed(
+                        Some(disposition),
+                        false,
+                        TurnError::NotResumable(
+                            "history ends in proactive outbound message after executed approval"
+                                .into(),
                         ),
                     );
                 }
@@ -5040,7 +5066,7 @@ fn legacy_indexed_assistant_index(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+                .is_some_and(is_completed_assistant_reply);
         let has_non_expired_result = !batch.is_empty()
             && batch_has_tool_result(batch, &cp.tool_call.id)
             && !batch_has_expired_tool_result(batch, &cp.tool_call.id);
@@ -5069,7 +5095,7 @@ fn legacy_indexed_assistant_index(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+                .is_some_and(is_completed_assistant_reply);
         let is_executed_stage = matches!(cp.stage, ApprovalStage::Executed { .. });
         let is_trailing = if is_executed_stage {
             batch_end == history.len() || only_final_reply_follows
@@ -5124,9 +5150,8 @@ fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> 
         let batch = contiguous_result_batch(history, idx);
         let batch_end = idx + 1 + batch.len();
         if batch_end < history.len() && batch_has_all_tool_results(&history[idx], batch) {
-            let only_final_reply_follows = batch_end + 1 == history.len()
-                && history[batch_end].role == Role::Assistant
-                && !history[batch_end].has_tool_use();
+            let only_final_reply_follows =
+                batch_end + 1 == history.len() && is_completed_assistant_reply(&history[batch_end]);
             if unexecuted || !only_final_reply_follows {
                 continue;
             }
@@ -5173,7 +5198,7 @@ fn unambiguous_completed_result_batch<'a>(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+                .is_some_and(is_completed_assistant_reply);
         if full_results_then_later && !only_final_reply_follows {
             return None;
         }
@@ -5304,10 +5329,12 @@ fn derive_successor_predecessor_disposition(
     .unwrap_or(ApprovalDisposition::Executed)
 }
 
+fn is_completed_assistant_reply(msg: &Message) -> bool {
+    msg.role == Role::Assistant && !msg.has_tool_use() && !msg.proactive_outbound
+}
+
 fn has_completed_assistant_reply(history: &[Message]) -> bool {
-    history
-        .last()
-        .is_some_and(|last| last.role == Role::Assistant && !last.has_tool_use())
+    history.last().is_some_and(is_completed_assistant_reply)
 }
 
 fn completed_assistant_reply(
@@ -5315,7 +5342,7 @@ fn completed_assistant_reply(
     observer: &mut TurnObserver<'_>,
 ) -> Option<TurnOutcome> {
     let last = history.last()?;
-    if last.role != Role::Assistant || last.has_tool_use() {
+    if !is_completed_assistant_reply(last) {
         return None;
     }
     let text = last.text();

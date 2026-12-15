@@ -387,3 +387,22 @@ fn inbound_media_and_tool_result_media_serialize_valid_chat_payload() {
         json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}})
     );
 }
+
+#[test]
+fn proactive_outbound_metadata_is_never_sent_on_chat_wire() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("gpt-4o");
+    r.messages = vec![
+        Message::user_text("hi"),
+        Message::assistant_text("[you sent this via send_message] heads up")
+            .with_proactive_outbound(),
+        Message::user_text("thanks"),
+    ];
+    events(&provider(&t), &r);
+    let wire = body(&t, 0).to_string();
+    assert!(
+        !wire.contains("proactive_outbound"),
+        "Chat wire payload must omit proactive_outbound: {wire}"
+    );
+}

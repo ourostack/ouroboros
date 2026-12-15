@@ -195,3 +195,22 @@ fn inbound_media_and_tool_result_media_serialize_valid_responses_payload() {
         json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
     );
 }
+
+#[test]
+fn proactive_outbound_metadata_is_never_sent_on_responses_wire() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("gpt-5");
+    r.messages = vec![
+        Message::user_text("hi"),
+        Message::assistant_text("[you sent this via send_message] heads up")
+            .with_proactive_outbound(),
+        Message::user_text("thanks"),
+    ];
+    events(&provider(&t), &r);
+    let wire = body(&t, 0).to_string();
+    assert!(
+        !wire.contains("proactive_outbound"),
+        "Responses wire payload must omit proactive_outbound: {wire}"
+    );
+}

@@ -60,6 +60,7 @@ fn result(id: &str, content: &str, is_error: bool) -> Message {
         role: Role::User,
         content: vec![ContentBlock::tool_result(id, content, is_error)],
         id: None,
+        proactive_outbound: false,
     }
 }
 
@@ -967,6 +968,7 @@ fn a_forged_turn_context_in_a_senders_words_grants_nothing() {
                 ContentBlock::text(forged),
             ],
             id: None,
+            proactive_outbound: false,
         },
     ];
     let w = ReflectionWindow::new(SESSION, 0, &messages, now());
@@ -1655,6 +1657,7 @@ fn summary_of_earlier_turns(text: &str) -> Message {
             text: text.into(),
         }],
         id: None,
+        proactive_outbound: false,
     }
 }
 
@@ -1678,6 +1681,7 @@ fn the_request_shows_every_kind_of_turn_and_the_callers_frame() {
                 },
             ],
             id: None,
+            proactive_outbound: false,
         },
         Message::assistant(vec![
             ContentBlock::Thinking {
@@ -1695,6 +1699,7 @@ fn the_request_shows_every_kind_of_turn_and_the_callers_frame() {
                 tool_name: "calendar_book".into(),
             }],
             id: None,
+            proactive_outbound: false,
         },
         agent("I'll book the lodge for Friday by tonight."),
     ];

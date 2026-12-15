@@ -545,4 +545,30 @@ fn tool_result_with_media_serializes_as_multimodal_content_array() {
     );
 }
 
+#[test]
+fn proactive_outbound_metadata_is_never_sent_on_anthropic_wire() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.messages = vec![
+        Message::user_text("hi"),
+        Message::assistant_text("[you sent this via send_message] heads up")
+            .with_proactive_outbound(),
+        Message::user_text("thanks"),
+    ];
+    events(&provider(&t), &r);
+    let wire = body(&t, 0).to_string();
+    assert!(
+        !wire.contains("proactive_outbound"),
+        "Anthropic wire payload must omit proactive_outbound: {wire}"
+    );
+    assert_eq!(
+        body(&t, 0)["messages"][1],
+        json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "[you sent this via send_message] heads up" }]
+        })
+    );
+}
+
 use ouro_core::exec::ModelExecutor;

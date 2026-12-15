@@ -48,6 +48,22 @@ pub enum FencedHistoryCommit {
     StaleGeneration,
 }
 
+/// Outcome of an expected-generation CAS proactive outbound history commit gated on the absence
+/// of any active approval checkpoint for the target session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundHistoryCommit {
+    /// Zero active approval checkpoints existed for the session and expected-generation CAS
+    /// matched; SQLite committed first and advanced history to `generation`.
+    Committed { generation: u64 },
+    /// At least one unresolved approval checkpoint (`Pending`, `Executing`, or `Executed`) exists
+    /// for the session; the transaction rolled back without modifying SQLite so pending outbound
+    /// records remain deferred until the approval retires.
+    DeferredActiveApproval,
+    /// Authoritative session history generation advanced concurrently past `expected_generation`;
+    /// zero bytes were written to SQLite.
+    StaleGeneration,
+}
+
 enum HistoryCasOutcome {
     Committed(u64),
     Stale,
@@ -563,6 +579,64 @@ impl ArcStore {
         }
     }
 
+    /// Persists proactive outbound session history JSON under `session_history:<session_id>`
+    /// inside ONE SQLite `IMMEDIATE` transaction iff:
+    ///
+    /// 1. ZERO unresolved approval checkpoints exist in `approvals` for `session_id` (checked
+    ///    inside the SAME `IMMEDIATE` transaction under the exclusive write lock, serialized
+    ///    against approval creation, stage transitions, fenced history commits, and retirement);
+    /// 2. Strict expected-generation CAS matches (`authoritative = 1` and `generation ==
+    ///    expected_generation`, or no row exists when `expected_generation == 0`).
+    ///
+    /// - If ANY unresolved approval checkpoint exists for `session_id`, rolls back immediately and
+    ///   returns `Ok(OutboundHistoryCommit::DeferredActiveApproval)` while writing ZERO bytes.
+    /// - If `expected_generation` is stale, rolls back immediately and returns
+    ///   `Ok(OutboundHistoryCommit::StaleGeneration)` while writing ZERO bytes.
+    /// - If SQLite holds an unreconciled legacy (`authoritative = 0`) row, returns `Err(...)`.
+    pub fn put_session_history_blob_cas_if_no_active_approval(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        expected_generation: u64,
+    ) -> std::result::Result<OutboundHistoryCommit, String> {
+        if session_id.is_empty() {
+            return Err("session_id must not be empty".to_string());
+        }
+        let blob_key = session_history_blob_key(session_id);
+        let mut guard = self.lock_conn();
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let active_approval: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM approvals WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if active_approval.is_some() {
+            let _ = tx.rollback();
+            return Ok(OutboundHistoryCommit::DeferredActiveApproval);
+        }
+        match apply_session_history_cas_in_tx(
+            &tx,
+            session_id,
+            &blob_key,
+            history_json,
+            expected_generation,
+        )? {
+            HistoryCasOutcome::Committed(generation) => {
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(OutboundHistoryCommit::Committed { generation })
+            }
+            HistoryCasOutcome::Stale => {
+                let _ = tx.rollback();
+                Ok(OutboundHistoryCommit::StaleGeneration)
+            }
+        }
+    }
+
     /// Atomically promotes an unreconciled pre-v7 legacy `session_history:<session_id>` row
     /// (`authoritative = 0`) at `expected_generation` to `authoritative = 1` with `history_json`
     /// inside an `IMMEDIATE` SQLite transaction, advancing its monotonic generation.
@@ -605,25 +679,6 @@ impl ArcStore {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Some(next_gen))
-    }
-
-    #[doc(hidden)]
-    pub fn seed_legacy_unreconciled_session_history(
-        &self,
-        session_id: &str,
-        history_json: &str,
-    ) -> Result<()> {
-        let key = session_history_blob_key(session_id);
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
-                 VALUES (?1, ?2, 1, 0) \
-                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
-                 generation = 1, authoritative = 0",
-                params![key, history_json],
-            )?;
-            Ok(())
-        })
     }
 
     /// Removes the session history JSON blob for `session_id` from `runtime_blobs`, if present.

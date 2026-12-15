@@ -1820,6 +1820,7 @@ fn prepare_media_compacted_history<'a>(
                 .filter_map(|b| compact_media_block(bundle_root, b, true, &mut dropped))
                 .collect(),
             id: m.id.clone(),
+            proactive_outbound: m.proactive_outbound,
         })
         .collect();
     for reason in dropped {
@@ -4093,24 +4094,52 @@ impl Daemon {
             Arc::clone(&self.clock),
             via,
         );
-        if let Some(shared) = self.state.get() {
-            return recorder.with_store(Arc::clone(&shared.arc));
+        match self.ensure_state() {
+            Ok(shared) => recorder.with_store(Arc::clone(&shared.arc)),
+            Err(error) => recorder.with_store_error(error.to_string()),
         }
-        if ouro_arc::bundle_db_path(self.bundle().root()).exists()
-            && let Ok(shared) = self.ensure_state()
-        {
-            return recorder.with_store(Arc::clone(&shared.arc));
-        }
-        recorder
     }
 
     /// Appends proactive sends that waited for `session` while a turn held it. The caller holds
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
-        let arc = self.state.get().map(|s| s.arc.as_ref());
+        match outbound_record::has_pending_records(self.bundle().root(), session) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "outbound_record_failed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", session)
+                    .attr("error", error.as_str()),
+                );
+                return;
+            }
+        }
+        let shared = match self.ensure_state() {
+            Ok(shared) => shared,
+            Err(err) => {
+                let error = err.to_string();
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "outbound_record_failed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", session)
+                    .attr("error", error.as_str()),
+                );
+                return;
+            }
+        };
         if let Err(error) =
-            outbound_record::drain_pending_with_store(self.bundle().root(), arc, session)
+            outbound_record::drain_pending_with_store(self.bundle().root(), &shared.arc, session)
         {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -6151,6 +6180,24 @@ mod approval_durability_tests {
         assert_eq!(read_session_history(&history_path).unwrap(), sqlite_history);
     }
 
+    fn seed_legacy_unreconciled_session_history_sql(
+        bundle_root: &Path,
+        session: &str,
+        history_json: &str,
+    ) {
+        let db_path = ouro_arc::bundle_db_path(bundle_root);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let key = format!("session_history:{session}");
+        conn.execute(
+            "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
+             VALUES (?1, ?2, 1, 0) \
+             ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
+             generation = 1, authoritative = 0",
+            rusqlite::params![key, history_json],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn daemon_reconciles_legacy_v5_sqlite_history_when_disk_or_sqlite_strictly_extends() {
         let dir = tempfile::tempdir().unwrap();
@@ -6171,13 +6218,11 @@ mod approval_durability_tests {
             Message::user_text("u2"),
             Message::assistant_text("a2"),
         ];
-        shared
-            .arc
-            .seed_legacy_unreconciled_session_history(
-                sess_disk_ahead,
-                &serde_json::to_string(&sqlite_base).unwrap(),
-            )
-            .unwrap();
+        seed_legacy_unreconciled_session_history_sql(
+            &root,
+            sess_disk_ahead,
+            &serde_json::to_string(&sqlite_base).unwrap(),
+        );
         let path_disk_ahead = daemon.history_path(sess_disk_ahead);
         write_session_history(&path_disk_ahead, &disk_extended).unwrap();
 
@@ -6208,13 +6253,11 @@ mod approval_durability_tests {
             Message::assistant_text("a1"),
             Message::user(vec![ContentBlock::tool_result("call-1", "tool-res", false)]),
         ];
-        shared
-            .arc
-            .seed_legacy_unreconciled_session_history(
-                sess_sqlite_ahead,
-                &serde_json::to_string(&sqlite_extended).unwrap(),
-            )
-            .unwrap();
+        seed_legacy_unreconciled_session_history_sql(
+            &root,
+            sess_sqlite_ahead,
+            &serde_json::to_string(&sqlite_extended).unwrap(),
+        );
         let path_sqlite_ahead = daemon.history_path(sess_sqlite_ahead);
         write_session_history(&path_sqlite_ahead, &disk_lagging).unwrap();
 
@@ -6293,10 +6336,7 @@ mod approval_durability_tests {
         ];
         let disk_divergent = vec![Message::user_text("u1"), Message::assistant_text("a1_disk")];
         let sqlite_divergent_json = serde_json::to_string(&sqlite_divergent).unwrap();
-        shared
-            .arc
-            .seed_legacy_unreconciled_session_history(session, &sqlite_divergent_json)
-            .unwrap();
+        seed_legacy_unreconciled_session_history_sql(&root, session, &sqlite_divergent_json);
         let history_path = daemon.history_path(session);
         write_session_history(&history_path, &disk_divergent).unwrap();
 
@@ -6342,5 +6382,193 @@ mod approval_durability_tests {
             shared.arc.get(&cp_id).unwrap().is_some(),
             "Executed checkpoint must NOT be retired on divergent legacy history"
         );
+    }
+
+    #[test]
+    fn daemon_outbound_drain_retains_pending_when_arc_store_unavailable_and_commits_via_cas_once_healthy()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let session = "teams:daemon-outage";
+        let history_path = session_history_path(&root, session);
+        let initial = vec![Message::user_text("hey"), Message::assistant_text("hi")];
+        write_session_history(&history_path, &initial).unwrap();
+
+        // Replace `state/ouro.db` with a directory so `Daemon::ensure_state` fails to open SQLite.
+        let db_path = ouro_arc::bundle_db_path(&root);
+        std::fs::create_dir_all(&db_path).unwrap();
+
+        // Stage a pending outbound record on disk directly as `OutboundRecorder` does on send.
+        let pending_dir = root
+            .join("state")
+            .join("outbound-records")
+            .join(sanitize(session));
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(
+            pending_dir.join("pending-1.json"),
+            serde_json::to_string(&json!({
+                "session": session,
+                "delivery_id": "deliv-outage-1",
+                "via": "the Control API",
+                "text": "reminder sent during outage",
+                "sent_at_ms": 1000
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(7_000_000)));
+        // Attempting to drain while `ArcStore` cannot open MUST retain the pending file, MUST NOT
+        // overwrite disk JSON, and MUST emit `outbound_record_failed`.
+        daemon.drain_outbound_records(session);
+        assert!(outbound_record::has_pending_records(&root, session).unwrap());
+        assert_eq!(read_session_history(&history_path).unwrap(), initial);
+        assert!(
+            daemon
+                .telemetry()
+                .iter()
+                .any(|ev| ev.name == "outbound_record_failed"),
+            "store-open outage must emit outbound_record_failed"
+        );
+
+        // Once `state/ouro.db` is healthy, `drain_outbound_records` opens `ArcStore` cleanly and
+        // commits the retained pending record via SQLite CAS with `proactive_outbound = true`.
+        std::fs::remove_dir_all(&db_path).unwrap();
+        daemon.drain_outbound_records(session);
+        assert!(!outbound_record::has_pending_records(&root, session).unwrap());
+        let shared = daemon.ensure_state().unwrap();
+        let stored = shared
+            .arc
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .expect("outbound drain must commit authoritatively to SQLite");
+        assert!(stored.authoritative);
+        assert_eq!(stored.generation, 1);
+        let msgs: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[2].text(),
+            "[you sent this via the Control API] reminder sent during outage"
+        );
+        assert!(msgs[2].proactive_outbound);
+    }
+
+    #[test]
+    fn daemon_cross_process_outbound_drain_defers_during_executed_approval_and_commits_after_resume()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon_a = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(8_000_000)))
+            .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs))));
+        let daemon_b = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(8_000_100)));
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+
+        // 1. Daemon A suspends on an approval (Gen 1) and enters Executed with tool result at Gen 2
+        //    (simulating post-tool model outage before the genuine approval reply commits).
+        let session = "teams:approval-outbound-e2e";
+        let mut req = TurnRequest::new(session, "ship prod");
+        req.trust = Trust::Family;
+        let suspended = daemon_a
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        assert_eq!(suspended.status, "awaiting_approval");
+        let approval = suspended.approval.expect("approval payload");
+        let cp_id = approval["checkpoint_id"].as_str().unwrap().to_string();
+        let digest = approval["digest"].as_str().unwrap().to_string();
+
+        let shared_a = daemon_a.ensure_state().unwrap();
+        let mut cp = shared_a.arc.get(&cp_id).unwrap().unwrap();
+        let tool_res = ContentBlock::tool_result("call-deploy", "deployed-ok", false);
+        cp.stage = ApprovalStage::executed_unowned(
+            true,
+            vec![tool_res.clone()],
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        shared_a.arc.put(&cp).unwrap();
+
+        let mut gen2_history = daemon_a.load_history(session).unwrap();
+        gen2_history.push(Message::user(vec![tool_res]));
+        let gen2 = daemon_a
+            .save_history_cas(session, &gen2_history, 1)
+            .unwrap();
+        assert_eq!(gen2, 2);
+
+        // 2. Daemon B attempts to drain a proactive outbound record for `session` while the
+        //    Executed checkpoint is still active at Gen 2: MUST defer without advancing SQLite!
+        let pending_dir = root
+            .join("state")
+            .join("outbound-records")
+            .join(sanitize(session));
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(
+            pending_dir.join("proactive-during-approval.json"),
+            serde_json::to_string(&json!({
+                "session": session,
+                "delivery_id": "proactive-during-approval",
+                "via": "send_message",
+                "text": "status ping",
+                "sent_at_ms": 8_000_100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        daemon_b.drain_outbound_records(session);
+        assert!(
+            outbound_record::has_pending_records(&root, session).unwrap(),
+            "pending proactive record must stay deferred while Executed approval checkpoint is active"
+        );
+        let still_gen2 = shared_a
+            .arc
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_gen2.generation, 2);
+
+        // 3. Daemon A resumes the Executed approval: commits the genuine approval reply as Gen 3,
+        //    retires the checkpoint, AND drains the deferred proactive outbound record as Gen 4!
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp_id.clone(),
+            digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resume_req = TurnRequest::new(session, "");
+        let resumed = daemon_a.resume_with_cancel_arc_detailed(
+            &resume_req,
+            &answer,
+            model,
+            CancelToken::new(),
+        );
+        assert!(resumed.checkpoint_retired, "{:?}", resumed.result);
+        let report = resumed.result.unwrap();
+        assert_eq!(report.text, "done");
+        assert!(shared_a.arc.get(&cp_id).unwrap().is_none());
+        assert!(!outbound_record::has_pending_records(&root, session).unwrap());
+
+        let gen4 = shared_a
+            .arc
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen4.generation, 4);
+        let final_msgs: Vec<Message> = serde_json::from_str(&gen4.body).unwrap();
+        assert_eq!(final_msgs.len(), 5);
+        assert_eq!(final_msgs[3].text(), "done");
+        assert!(!final_msgs[3].proactive_outbound);
+        assert_eq!(
+            final_msgs[4].text(),
+            "[you sent this via send_message] status ping"
+        );
+        assert!(final_msgs[4].proactive_outbound);
     }
 }

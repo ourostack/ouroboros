@@ -736,6 +736,7 @@ dependencies = [
  "ouro-sense-host",
  "ouro-sense-sdk",
  "ouro-tools",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha1",
