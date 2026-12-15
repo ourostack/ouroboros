@@ -2351,6 +2351,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         .commit_history_if_owned(
             "s-fenced",
             initial_json,
+            0,
             &[
                 (cp_a.id.as_str(), "claim-p1"),
                 (cp_b.id.as_str(), "claim-p1"),
@@ -2360,19 +2361,27 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
                     store_p2
                         .session_history_blob_with_generation("s-fenced")
                         .unwrap(),
-                    Some((initial_json.to_string(), 1)),
+                    Some(StoredSessionHistory {
+                        body: initial_json.to_string(),
+                        generation: 1,
+                        authoritative: true,
+                    }),
                     "SQLite MUST already be committed before write_mirror runs"
                 );
                 std::fs::write(&disk_path, raw).map_err(|e| e.to_string())
             },
         )
         .unwrap();
-    assert!(committed);
+    assert_eq!(committed, FencedHistoryCommit::Committed { generation: 1 });
     assert_eq!(
         store_p2
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((initial_json.to_string(), 1))
+        Some(StoredSessionHistory {
+            body: initial_json.to_string(),
+            generation: 1,
+            authoritative: true,
+        })
     );
     assert_eq!(std::fs::read_to_string(&disk_path).unwrap(), initial_json);
 
@@ -2395,6 +2404,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
     let sqlite_err = store_p1.commit_history_if_owned(
         "s-fenced",
         aborted_json,
+        1,
         &[(cp_a.id.as_str(), "claim-p1")],
         |raw| {
             mirror_calls.fetch_add(1, Ordering::SeqCst);
@@ -2411,7 +2421,11 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         store_p2
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((initial_json.to_string(), 1))
+        Some(StoredSessionHistory {
+            body: initial_json.to_string(),
+            generation: 1,
+            authoritative: true,
+        })
     );
     assert_eq!(std::fs::read_to_string(&disk_path).unwrap(), initial_json);
     {
@@ -2422,6 +2436,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
     let invalid_json_err = store_p1.commit_history_if_owned(
         "s-fenced",
         "{not valid json",
+        1,
         &[(cp_a.id.as_str(), "claim-p1")],
         |_raw| {
             mirror_calls.fetch_add(1, Ordering::SeqCst);
@@ -2438,6 +2453,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
     let mirror_err = store_p1.commit_history_if_owned(
         "s-fenced",
         post_commit_json,
+        1,
         &[(cp_a.id.as_str(), "claim-p1")],
         |_raw| Err("simulated mirror crash after SQLite commit".into()),
     );
@@ -2446,7 +2462,11 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         store_p2
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((post_commit_json.to_string(), 2)),
+        Some(StoredSessionHistory {
+            body: post_commit_json.to_string(),
+            generation: 2,
+            authoritative: true,
+        }),
         "SQLite runtime_blobs MUST already hold the committed history even when post-commit mirror fails"
     );
     assert_eq!(
@@ -2475,32 +2495,39 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
             .unwrap()
     );
     let p2_json = r#"[{"role":"user","content":[{"type":"text","text":"winner-p2"}]}]"#;
-    assert!(
+    assert_eq!(
         store_p2
             .commit_history_if_owned(
                 "s-fenced",
                 p2_json,
+                2,
                 &[(cp_a.id.as_str(), "claim-p2")],
                 |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
             )
-            .unwrap()
+            .unwrap(),
+        FencedHistoryCommit::Committed { generation: 3 }
     );
     assert_eq!(
         store_p2
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((p2_json.to_string(), 3))
+        Some(StoredSessionHistory {
+            body: p2_json.to_string(),
+            generation: 3,
+            authoritative: true,
+        })
     );
 
     // 5. Stalled Process 1 wakes up and attempts `commit_history_if_owned` with stale `claim-p1`:
-    //    MUST return `Ok(false)` (OwnershipLost), NEVER invoke `write_mirror`, and leave BOTH
-    //    SQLite and disk containing Process 2's exact newer history untouched!
+    //    MUST return `OwnershipLost`, NEVER invoke `write_mirror`, and leave BOTH SQLite and disk
+    //    containing Process 2's exact newer history untouched!
     let stale_disk_writes = AtomicUsize::new(0);
     let stale_json = r#"[{"role":"user","content":[{"type":"text","text":"stale-p1"}]}]"#;
-    let p1_ok = store_p1
+    let p1_outcome = store_p1
         .commit_history_if_owned(
             "s-fenced",
             stale_json,
+            2,
             &[(cp_a.id.as_str(), "claim-p1")],
             |raw| {
                 stale_disk_writes.fetch_add(1, Ordering::SeqCst);
@@ -2508,8 +2535,9 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
             },
         )
         .unwrap();
-    assert!(
-        !p1_ok,
+    assert_eq!(
+        p1_outcome,
+        FencedHistoryCommit::OwnershipLost,
         "stale claim_id must fail closed inside SQLite IMMEDIATE transaction"
     );
     assert_eq!(
@@ -2521,7 +2549,11 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         store_p2
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((p2_json.to_string(), 3)),
+        Some(StoredSessionHistory {
+            body: p2_json.to_string(),
+            generation: 3,
+            authoritative: true,
+        }),
         "SQLite must retain Process 2's newer history untouched"
     );
     assert_eq!(
@@ -2539,11 +2571,12 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
             .compare_and_swap(seen_b.generation, &unheld_b)
             .unwrap()
     );
-    assert!(
-        !store_p2
+    assert_eq!(
+        store_p2
             .commit_history_if_owned(
                 "s-fenced",
                 stale_json,
+                3,
                 &[
                     (cp_a.id.as_str(), "claim-p2"),
                     (cp_b.id.as_str(), "claim-p1")
@@ -2554,27 +2587,43 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
                 },
             )
             .unwrap(),
+        FencedHistoryCommit::OwnershipLost,
         "mismatch on secondary fence entry must roll back with zero mirror writes"
     );
     assert_eq!(stale_disk_writes.load(Ordering::SeqCst), 0);
 
-    // 7. Ordinary `save_session_history_blob` advances generation monotonically and
-    //    `delete_session_history_blob` removes the row cleanly.
+    // 7. Ordinary `put_session_history_blob_cas` advances generation monotonically under strict
+    //    expected-generation CAS, rejects stale expectations, and `delete_session_history_blob`
+    //    removes the row cleanly.
     let ordinary_json = r#"[{"role":"user","content":[{"type":"text","text":"ordinary"}]}]"#;
     let gen4 = store_p2
-        .save_session_history_blob("s-fenced", ordinary_json)
+        .put_session_history_blob_cas("s-fenced", ordinary_json, 3)
         .unwrap();
-    assert_eq!(gen4, 4);
+    assert_eq!(gen4, Some(4));
+    assert_eq!(
+        store_p1
+            .put_session_history_blob_cas("s-fenced", stale_json, 3)
+            .unwrap(),
+        None,
+        "stale expected_generation must be rejected without modifying SQLite"
+    );
     assert_eq!(
         store_p1
             .session_history_blob_with_generation("s-fenced")
             .unwrap(),
-        Some((ordinary_json.to_string(), 4))
+        Some(StoredSessionHistory {
+            body: ordinary_json.to_string(),
+            generation: 4,
+            authoritative: true,
+        })
     );
     store_p2.delete_session_history_blob("s-fenced").unwrap();
     assert_eq!(store_p1.session_history_blob("s-fenced").unwrap(), None);
 
-    // 8. Upgrading a v5 database whose `runtime_blobs` table lacks `generation` succeeds cleanly.
+    // 8. Upgrading a real v5 database whose `runtime_blobs` table lacks `generation` and
+    //    `authoritative` marks pre-existing `session_history:*` rows `authoritative = 0` (NOT
+    //    blindly promoted!), refuses ordinary/fenced writes until reconciled, and promotes cleanly
+    //    via `reconcile_legacy_session_history_cas`.
     let v5_bundle = bundle();
     let v5_db = bundle_db_path(v5_bundle.path());
     std::fs::create_dir_all(v5_db.parent().unwrap()).unwrap();
@@ -2587,7 +2636,8 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
                  body TEXT NOT NULL CHECK (json_valid(body))
              );
              INSERT INTO runtime_blobs (key, body)
-             VALUES ('session_history:v5-sess', '[]');
+             VALUES ('session_history:v5-sess', '[]'),
+                    ('other_blob:keep-auth', '{\"ok\":true}');
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -2598,8 +2648,274 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         upgraded
             .session_history_blob_with_generation("v5-sess")
             .unwrap(),
-        Some(("[]".to_string(), 1))
+        Some(StoredSessionHistory {
+            body: "[]".to_string(),
+            generation: 1,
+            authoritative: false,
+        }),
+        "v5 -> v7 migration MUST mark pre-existing session_history rows authoritative = false"
     );
+    assert_eq!(
+        upgraded.session_history_blob("v5-sess").unwrap(),
+        None,
+        "unreconciled legacy session history must NOT be returned as authoritative"
+    );
+    assert!(
+        upgraded
+            .put_session_history_blob_cas("v5-sess", ordinary_json, 0)
+            .is_err(),
+        "ordinary CAS write with expected_generation=0 must NOT bypass legacy reconciliation"
+    );
+    assert!(
+        upgraded
+            .put_session_history_blob_cas("v5-sess", ordinary_json, 1)
+            .is_err(),
+        "ordinary CAS write with expected_generation=1 must NOT bypass legacy reconciliation"
+    );
+    assert_eq!(
+        upgraded
+            .reconcile_legacy_session_history_cas("v5-sess", ordinary_json, 1)
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        upgraded
+            .reconcile_legacy_session_history_cas("v5-sess", stale_json, 1)
+            .unwrap(),
+        None,
+        "second concurrent reconciliation against an already-promoted row must return None"
+    );
+    assert_eq!(
+        upgraded
+            .session_history_blob_with_generation("v5-sess")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: ordinary_json.to_string(),
+            generation: 2,
+            authoritative: true,
+        })
+    );
+    {
+        let conn = Connection::open(&v5_db).unwrap();
+        let non_history_auth: i64 = conn
+            .query_row(
+                "SELECT authoritative FROM runtime_blobs WHERE key = 'other_blob:keep-auth'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            non_history_auth, 1,
+            "non-session_history runtime_blobs rows retain authoritative = 1"
+        );
+    }
+
+    // 9. Upgrading a v6 database (which may carry an unreconciled v5 row at generation = 1)
+    //    likewise marks existing `session_history:*` rows `authoritative = false` for one-time
+    //    reconciliation.
+    let v6_bundle = bundle();
+    let v6_db = bundle_db_path(v6_bundle.path());
+    std::fs::create_dir_all(v6_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&v6_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runtime_blobs (
+                 key TEXT PRIMARY KEY,
+                 body TEXT NOT NULL CHECK (json_valid(body)),
+                 generation INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO runtime_blobs (key, body, generation)
+             VALUES ('session_history:v6-sess', '[]', 1);
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+    let upgraded_v6 = ArcStore::open(&v6_db).unwrap();
+    assert_eq!(upgraded_v6.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        upgraded_v6
+            .session_history_blob_with_generation("v6-sess")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: "[]".to_string(),
+            generation: 1,
+            authoritative: false,
+        })
+    );
+}
+
+#[test]
+fn ordinary_and_fenced_history_cas_reject_stale_generation_across_sqlite_connections() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let b = bundle();
+    let store_a = store_in(b.path());
+    let store_b = store_in(b.path());
+    let disk_path = b
+        .path()
+        .join("state")
+        .join("sessions")
+        .join("s-cas-race.json");
+    std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+
+    // Gen 1: Pending approval committed; Writer A holds expected_gen = 1.
+    let pending_json = r#"[{"role":"user","content":[{"type":"text","text":"ship"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"deploy","input":{}}]}]"#;
+    assert_eq!(
+        store_a
+            .put_session_history_blob_cas("s-cas-race", pending_json, 0)
+            .unwrap(),
+        Some(1)
+    );
+    // Concurrent insert with expected_gen = 0 loses CAS without overwriting.
+    assert_eq!(
+        store_b
+            .put_session_history_blob_cas("s-cas-race", "[]", 0)
+            .unwrap(),
+        None
+    );
+    std::fs::write(&disk_path, pending_json).unwrap();
+
+    // Seed approval checkpoint owned by Writer B (`claim-b`).
+    let mut cp = checkpoint(1_000);
+    cp.id = "appr-cas-race".into();
+    cp.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        202,
+        "host-b",
+        "claim-b",
+        99_999,
+    );
+    store_b.put(&cp).unwrap();
+
+    // Gen 2: Writer B commits executed tool result under fence + expected_gen = 1 -> 2.
+    let tool_result_json = r#"[{"role":"user","content":[{"type":"text","text":"ship"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"deploy","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"deployed","is_error":false}]}]"#;
+    assert_eq!(
+        store_b
+            .commit_history_if_owned(
+                "s-cas-race",
+                tool_result_json,
+                1,
+                &[(cp.id.as_str(), "claim-b")],
+                |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
+            )
+            .unwrap(),
+        FencedHistoryCommit::Committed { generation: 2 }
+    );
+
+    // Gen 3: Writer B commits completed reply under fence + expected_gen = 2 -> 3 and retires checkpoint.
+    let completed_json = r#"[{"role":"user","content":[{"type":"text","text":"ship"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"deploy","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"deployed","is_error":false}]},{"role":"assistant","content":[{"type":"text","text":"done"}]}]"#;
+    assert_eq!(
+        store_b
+            .commit_history_if_owned(
+                "s-cas-race",
+                completed_json,
+                2,
+                &[(cp.id.as_str(), "claim-b")],
+                |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
+            )
+            .unwrap(),
+        FencedHistoryCommit::Committed { generation: 3 }
+    );
+    store_b
+        .retire_approval_with_disposition(&cp.id, ApprovalDisposition::Executed)
+        .unwrap();
+
+    // Delayed Writer A attempts ordinary save of stale pending-approval history with expected_gen = 1:
+    // MUST be rejected (Ok(None)), leaving SQLite at Gen 3 and disk mirror untouched!
+    assert_eq!(
+        store_a
+            .put_session_history_blob_cas("s-cas-race", pending_json, 1)
+            .unwrap(),
+        None,
+        "stale ordinary writer holding expected_gen=1 MUST be rejected when SQLite is at Gen 3"
+    );
+    assert_eq!(
+        store_b
+            .session_history_blob_with_generation("s-cas-race")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: completed_json.to_string(),
+            generation: 3,
+            authoritative: true,
+        }),
+        "SQLite must remain at Gen 3 with completed reply intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&disk_path).unwrap(),
+        completed_json,
+        "disk mirror must remain untouched with completed reply intact"
+    );
+
+    // Even when a fenced checkpoint's claim IS valid, a stale expected_generation MUST still fail
+    // closed with `StaleGeneration` and invoke `write_mirror` ZERO times!
+    let mut cp_valid = checkpoint(2_000);
+    cp_valid.id = "appr-cas-stale-gen".into();
+    cp_valid.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        303,
+        "host-c",
+        "claim-c",
+        99_999,
+    );
+    store_b.put(&cp_valid).unwrap();
+    let mirror_writes = AtomicUsize::new(0);
+    assert_eq!(
+        store_a
+            .commit_history_if_owned(
+                "s-cas-race",
+                pending_json,
+                1,
+                &[(cp_valid.id.as_str(), "claim-c")],
+                |raw| {
+                    mirror_writes.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(&disk_path, raw).map_err(|e| e.to_string())
+                },
+            )
+            .unwrap(),
+        FencedHistoryCommit::StaleGeneration,
+        "fenced commit with valid claim but stale expected_generation MUST fail closed"
+    );
+    assert_eq!(mirror_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store_b
+            .session_history_blob_with_generation("s-cas-race")
+            .unwrap(),
+        Some(StoredSessionHistory {
+            body: completed_json.to_string(),
+            generation: 3,
+            authoritative: true,
+        })
+    );
+
+    // Fenced commit against an unreconciled legacy `authoritative = 0` row MUST fail closed
+    // without invoking `write_mirror`!
+    store_a
+        .seed_legacy_unreconciled_session_history("s-legacy-fenced", pending_json)
+        .unwrap();
+    assert!(
+        store_a
+            .commit_history_if_owned(
+                "s-legacy-fenced",
+                completed_json,
+                1,
+                &[(cp_valid.id.as_str(), "claim-c")],
+                |_raw| {
+                    mirror_writes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .is_err(),
+        "fenced commit must refuse writing to an unreconciled legacy row"
+    );
+    assert_eq!(mirror_writes.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -215,8 +215,21 @@ fn migration_6() -> String {
         .to_string()
 }
 
+/// Adds an explicit `authoritative` flag to `runtime_blobs` so fresh v7+ session history commits
+/// are immediately authoritative (`authoritative = 1`) while pre-v7 SQLite session history rows
+/// are explicitly marked `authoritative = 0` for one-time ordered reconciliation against disk.
+fn migration_7() -> String {
+    "CREATE TABLE IF NOT EXISTS runtime_blobs (
+        key TEXT PRIMARY KEY,
+        body TEXT NOT NULL CHECK (json_valid(body)),
+        generation INTEGER NOT NULL DEFAULT 1,
+        authoritative INTEGER NOT NULL DEFAULT 1 CHECK (authoritative IN (0,1))
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 pub(crate) fn migrations() -> Vec<String> {
     vec![
@@ -226,6 +239,7 @@ pub(crate) fn migrations() -> Vec<String> {
         migration_4(),
         migration_5(),
         migration_6(),
+        migration_7(),
     ]
 }
 
@@ -282,6 +296,19 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
                 "runtime_blobs",
                 "generation",
                 "INTEGER NOT NULL DEFAULT 1",
+            )?;
+        }
+        if version == 7 {
+            ensure_column(
+                &tx,
+                "runtime_blobs",
+                "authoritative",
+                "INTEGER NOT NULL DEFAULT 1 CHECK (authoritative IN (0,1))",
+            )?;
+            tx.execute(
+                "UPDATE runtime_blobs SET authoritative = 0 \
+                 WHERE substr(key, 1, 16) = 'session_history:'",
+                [],
             )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
