@@ -901,13 +901,14 @@ pub fn resume_turn_durable_with_liveness(
             // FIRST — BEFORE any legacy history inference — failing closed when ambiguous so
             // identical consecutive batches can never reverse `A` (`Executed`) and `B` (`Expired`).
             if let ApprovalStage::Expiring {
-                ref claim_id,
+                claim_id,
                 preserved_disposition,
                 expiring_role: None,
                 ..
-            } = checkpoint.stage
+            } = &checkpoint.stage
             {
                 let claim_id_owned = claim_id.clone();
+                let preserved_disposition = *preserved_disposition;
                 if let Some(pred_disp) = preserved_disposition {
                     return match find_untagged_expiring_successor_by_claim(
                         deps.approvals,
@@ -3480,11 +3481,11 @@ fn find_untagged_expiring_successor_by_claim(
             continue;
         }
         let ApprovalStage::Expiring {
-            claim_id: ref peer_claim,
+            claim_id: peer_claim,
             preserved_disposition,
-            ref expiring_role,
+            expiring_role,
             ..
-        } = peer.stage
+        } = &peer.stage
         else {
             continue;
         };
@@ -3512,19 +3513,19 @@ fn find_untagged_expiring_successor_by_claim(
         return Ok(None);
     }
     let still_valid = matches!(
-        stored.checkpoint.stage,
+        &stored.checkpoint.stage,
         ApprovalStage::Expiring {
-            claim_id: ref c,
+            claim_id: c,
             preserved_disposition: None,
             expiring_role: None,
             ..
         } if c == claim_id
     ) || matches!(
-        stored.checkpoint.stage,
+        &stored.checkpoint.stage,
         ApprovalStage::Expiring {
-            claim_id: ref c,
+            claim_id: c,
             preserved_disposition: None,
-            expiring_role: Some(ExpiringRole::Successor { ref predecessor_id }),
+            expiring_role: Some(ExpiringRole::Successor { predecessor_id }),
             ..
         } if c == claim_id && predecessor_id == pred_id
     );
@@ -3552,9 +3553,9 @@ fn find_untagged_expiring_predecessor_by_claim(
             continue;
         }
         let ApprovalStage::Expiring {
-            claim_id: ref peer_claim,
+            claim_id: peer_claim,
             ..
-        } = peer.stage
+        } = &peer.stage
         else {
             continue;
         };
@@ -3596,13 +3597,13 @@ fn find_untagged_expiring_predecessor_by_claim(
     }
     let refreshed_disp = match &stored.checkpoint.stage {
         ApprovalStage::Expiring {
-            claim_id: ref c,
+            claim_id: c,
             preserved_disposition: Some(disp),
             expiring_role: None,
             ..
         } if c == claim_id => Some(*disp),
         ApprovalStage::Expiring {
-            claim_id: ref c,
+            claim_id: c,
             expiring_role:
                 Some(ExpiringRole::Predecessor {
                     successor_id,
@@ -6204,12 +6205,13 @@ fn process_calls(
         cp.predecessor_id = predecessor_id.map(str::to_string);
         cp.predecessor_disposition = forced_disposition.or(predecessor_disposition);
         if let Some(fence) = ownership_fence {
+            let hold_predecessor_id = cp.predecessor_id.clone();
             cp = cp.with_pending_hold(ExecutionOwner {
                 owner_pid: std::process::id(),
                 owner_host: local_host_id().to_string(),
                 claim_id: fence.claim_id.to_string(),
                 lease_expires_at_ms: now_ms.saturating_add(cfg.execution_lease_ms.max(100)),
-                predecessor_id: cp.predecessor_id.clone(),
+                predecessor_id: hold_predecessor_id,
             });
         }
         if let Err(e) = deps.approvals.put(&cp) {
