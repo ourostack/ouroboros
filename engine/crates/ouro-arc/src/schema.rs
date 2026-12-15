@@ -204,8 +204,19 @@ fn migration_5() -> String {
         .to_string()
 }
 
+/// Adds monotonic `generation` to `runtime_blobs` so authoritative SQLite session history rows
+/// carry a strict monotonic revision alongside every commit.
+fn migration_6() -> String {
+    "CREATE TABLE IF NOT EXISTS runtime_blobs (
+        key TEXT PRIMARY KEY,
+        body TEXT NOT NULL CHECK (json_valid(body)),
+        generation INTEGER NOT NULL DEFAULT 1
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 pub(crate) fn migrations() -> Vec<String> {
     vec![
@@ -214,6 +225,7 @@ pub(crate) fn migrations() -> Vec<String> {
         migration_3(),
         migration_4(),
         migration_5(),
+        migration_6(),
     ]
 }
 
@@ -263,6 +275,14 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
             ensure_column(&tx, "side_effect_payloads", "approval_digest", "TEXT")?;
             ensure_column(&tx, "side_effect_payloads", "payload_kind", "TEXT")?;
+        }
+        if version == 6 {
+            ensure_column(
+                &tx,
+                "runtime_blobs",
+                "generation",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
         tx.commit()?;

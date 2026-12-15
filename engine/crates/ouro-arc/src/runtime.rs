@@ -368,8 +368,8 @@ impl ArcStore {
         Ok(true)
     }
 
-    /// Reads the latest fenced session history JSON blob persisted in SQLite (`runtime_blobs`)
-    /// for `session_id`, if any.
+    /// Reads the latest authoritative session history JSON blob persisted in SQLite
+    /// (`runtime_blobs`) for `session_id`, if any.
     pub fn session_history_blob(&self, session_id: &str) -> Result<Option<String>> {
         let key = session_history_blob_key(session_id);
         self.read_transaction(|tx| {
@@ -385,23 +385,95 @@ impl ArcStore {
         })
     }
 
+    /// Reads the latest authoritative session history JSON blob together with its monotonic
+    /// SQLite generation from `runtime_blobs` for `session_id`, if any.
+    pub fn session_history_blob_with_generation(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            let row: Option<(String, i64)> = tx
+                .conn()
+                .query_row(
+                    "SELECT body, generation FROM runtime_blobs WHERE key = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(body, generation)| {
+                let generation = from_i64(generation, "runtime_blobs", &key, "generation")?;
+                Ok((body, generation))
+            })
+            .transpose()
+        })
+    }
+
+    /// Persists authoritative session history JSON under `session_history:<session_id>` inside
+    /// an `IMMEDIATE` SQLite transaction, advancing its monotonic generation and returning the
+    /// committed generation.
+    pub fn save_session_history_blob(
+        &self,
+        session_id: &str,
+        history_json: &str,
+    ) -> std::result::Result<u64, String> {
+        if session_id.is_empty() {
+            return Err("session_id must not be empty".to_string());
+        }
+        let blob_key = session_history_blob_key(session_id);
+        let mut guard = self.lock_conn();
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO runtime_blobs (key, body, generation) VALUES (?1, ?2, 1) \
+             ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
+             generation = runtime_blobs.generation + 1",
+            params![blob_key, history_json],
+        )
+        .map_err(|e| e.to_string())?;
+        let generation: i64 = tx
+            .query_row(
+                "SELECT generation FROM runtime_blobs WHERE key = ?1",
+                params![blob_key],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        u64::try_from(generation)
+            .map_err(|_| format!("invalid runtime_blobs generation {generation}"))
+    }
+
+    /// Removes the authoritative session history JSON blob for `session_id` from `runtime_blobs`,
+    /// if present.
+    pub fn delete_session_history_blob(&self, session_id: &str) -> Result<()> {
+        let key = session_history_blob_key(session_id);
+        self.transaction(|tx| {
+            tx.conn()
+                .execute("DELETE FROM runtime_blobs WHERE key = ?1", params![key])?;
+            Ok(())
+        })
+    }
+
     /// Atomically verifies EVERY `(checkpoint_id, expected_claim_id)` entry in `fence` inside a
     /// single SQLite `IMMEDIATE` transaction (serialized under the exact same exclusive write
-    /// lock as `compare_and_swap` / `compare_and_swap_many` / checkpoint retirement), persists
-    /// `history_json` under `session_history:<session_id>` in `runtime_blobs`, AND invokes
-    /// `write_disk` BEFORE calling `COMMIT`.
+    /// lock as `compare_and_swap` / `compare_and_swap_many` / checkpoint retirement), upserts
+    /// authoritative `history_json` under `session_history:<session_id>` in `runtime_blobs`
+    /// (advancing its monotonic SQLite generation), and **commits SQLite FIRST**.
     ///
     /// - If ANY fence entry is missing/retired or no longer carries `expected_claim_id`, rolls
     ///   back immediately and returns `Ok(false)` while writing ZERO bytes to SQLite and NEVER
-    ///   invoking `write_disk`.
-    /// - If `write_disk` fails, rolls back the SQLite transaction so SQLite and disk never
-    ///   diverge, and returns `Err(detail)`.
+    ///   invoking `write_mirror`.
+    /// - If SQLite fails or rolls back before `COMMIT`, `write_mirror` is NEVER invoked.
+    /// - ONLY AFTER SQLite `COMMIT` succeeds is `write_mirror` invoked to update the best-effort
+    ///   on-disk JSON mirror. Because SQLite is strictly authoritative, a mirror failure or crash
+    ///   after `COMMIT` leaves SQLite holding the committed history.
     pub fn commit_history_if_owned<F>(
         &self,
         session_id: &str,
         history_json: &str,
         fence: &[(&str, &str)],
-        write_disk: F,
+        write_mirror: F,
     ) -> std::result::Result<bool, String>
     where
         F: FnOnce(&str) -> std::result::Result<(), String>,
@@ -412,45 +484,46 @@ impl ArcStore {
         if fence.is_empty() {
             return Err("ownership fence must not be empty".to_string());
         }
-        let mut guard = self.lock_conn();
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        for &(checkpoint_id, expected_claim_id) in fence {
-            if checkpoint_id.is_empty() || expected_claim_id.is_empty() {
-                let _ = tx.rollback();
-                return Ok(false);
-            }
-            let body: Option<String> = tx
-                .query_row(
-                    "SELECT body FROM approvals WHERE id = ?1",
-                    params![checkpoint_id],
-                    |r| r.get(0),
-                )
-                .optional()
+        {
+            let mut guard = self.lock_conn();
+            let tx = guard
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            let Some(raw) = body else {
-                let _ = tx.rollback();
-                return Ok(false);
-            };
-            let cp: ApprovalCheckpoint = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            if cp.active_claim_id() != Some(expected_claim_id) {
-                let _ = tx.rollback();
-                return Ok(false);
+            for &(checkpoint_id, expected_claim_id) in fence {
+                if checkpoint_id.is_empty() || expected_claim_id.is_empty() {
+                    let _ = tx.rollback();
+                    return Ok(false);
+                }
+                let body: Option<String> = tx
+                    .query_row(
+                        "SELECT body FROM approvals WHERE id = ?1",
+                        params![checkpoint_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(raw) = body else {
+                    let _ = tx.rollback();
+                    return Ok(false);
+                };
+                let cp: ApprovalCheckpoint =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                if cp.active_claim_id() != Some(expected_claim_id) {
+                    let _ = tx.rollback();
+                    return Ok(false);
+                }
             }
+            let blob_key = session_history_blob_key(session_id);
+            tx.execute(
+                "INSERT INTO runtime_blobs (key, body, generation) VALUES (?1, ?2, 1) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
+                 generation = runtime_blobs.generation + 1",
+                params![blob_key, history_json],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
         }
-        let blob_key = session_history_blob_key(session_id);
-        tx.execute(
-            "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET body = excluded.body",
-            params![blob_key, history_json],
-        )
-        .map_err(|e| e.to_string())?;
-        if let Err(err) = write_disk(history_json) {
-            let _ = tx.rollback();
-            return Err(err);
-        }
-        tx.commit().map_err(|e| e.to_string())?;
+        write_mirror(history_json)?;
         Ok(true)
     }
 

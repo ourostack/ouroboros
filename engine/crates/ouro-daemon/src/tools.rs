@@ -307,12 +307,15 @@ impl DaemonTools {
             text,
             &attachments,
         );
-        let recorder = OutboundRecorder::new(
+        let mut recorder = OutboundRecorder::new(
             &self.bundle_root,
             Arc::clone(&self.session_locks),
             Arc::clone(&self.clock),
             "send_message",
         );
+        if let Some(store) = &self.store {
+            recorder = recorder.with_store(Arc::clone(store));
+        }
         let sent = recorder.send_with_attachments(
             &host,
             sense,
@@ -403,12 +406,15 @@ impl DaemonTools {
             asked.push_str(&format!("\0{}\0{}\0{}", o.id, o.label, o.effect));
         }
         let key = self.call_key("send_choice_card", &ctx.session_id, call_id, &asked);
-        let recorder = OutboundRecorder::new(
+        let mut recorder = OutboundRecorder::new(
             &self.bundle_root,
             Arc::clone(&self.session_locks),
             Arc::clone(&self.clock),
             "send_choice_card",
         );
+        if let Some(store) = &self.store {
+            recorder = recorder.with_store(Arc::clone(store));
+        }
         let mut delivered_card = None;
         let sent = recorder.send_through(&host, &key, Some(&ctx.session_id), |host| {
             let sent = host.send_choice_card(sense, conversation_id, &card, &key)?;

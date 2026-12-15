@@ -34,7 +34,7 @@ use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
     SyntheticModel, TurnReport, TurnRequest, append_volatile_block, format_trust,
-    format_utc_iso8601, persist_session_history, sanitize,
+    format_utc_iso8601, load_session_history_authoritative, persist_session_history, sanitize,
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
@@ -1848,10 +1848,9 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         let hist_path = self.history_path(&session);
-        let mut history: Vec<Message> = std::fs::read_to_string(&hist_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut history: Vec<Message> =
+            load_session_history_authoritative(&self.store, &session, &hist_path)
+                .unwrap_or_default();
 
         let hooks = match std::fs::read_to_string(self.bundle.root().join("hooks.json")) {
             Ok(text) => {
@@ -1950,6 +1949,7 @@ impl HabitRunner for LiveHabitRunner {
         // Saved after every finished step, so a run that fails keeps what it did.
         let mut checkpoint = |history: &[Message]| {
             if let Err(error) = persist_session_history(
+                &self.store,
                 self.bundle.root(),
                 &hist_path,
                 history,

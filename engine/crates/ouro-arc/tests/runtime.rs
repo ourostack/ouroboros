@@ -2300,13 +2300,15 @@ fn compare_and_swap_approvals_atomic_races_two_connections_and_rolls_back_partia
 }
 
 #[test]
-fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failure() {
+fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_takeover() {
     use ouro_core::policy::{ApprovalDisposition, ApprovalStage, ExecutionOwner};
+    use rusqlite::Connection;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let b = bundle();
     let store_p1 = store_in(b.path());
     let store_p2 = store_in(b.path());
+    let db_path = bundle_db_path(b.path());
     let disk_path = b
         .path()
         .join("state")
@@ -2341,7 +2343,9 @@ fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failu
     store_p1.put(&cp_a).unwrap();
     store_p1.put(&cp_b).unwrap();
 
-    // 1. Both entries match `claim-p1` -> commits SQLite `runtime_blobs` AND writes disk file.
+    // 1. Both entries match `claim-p1` -> SQLite commits FIRST BEFORE `write_mirror` runs!
+    //    Prove inside the `write_mirror` callback itself that a second SQLite connection ALREADY
+    //    observes the committed history and generation 1 before any disk mirror write occurs.
     let initial_json = r#"[{"role":"user","content":[{"type":"text","text":"initial"}]}]"#;
     let committed = store_p1
         .commit_history_if_owned(
@@ -2351,39 +2355,108 @@ fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failu
                 (cp_a.id.as_str(), "claim-p1"),
                 (cp_b.id.as_str(), "claim-p1"),
             ],
-            |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
+            |raw| {
+                assert_eq!(
+                    store_p2
+                        .session_history_blob_with_generation("s-fenced")
+                        .unwrap(),
+                    Some((initial_json.to_string(), 1)),
+                    "SQLite MUST already be committed before write_mirror runs"
+                );
+                std::fs::write(&disk_path, raw).map_err(|e| e.to_string())
+            },
         )
         .unwrap();
     assert!(committed);
     assert_eq!(
         store_p2
-            .session_history_blob("s-fenced")
-            .unwrap()
-            .as_deref(),
-        Some(initial_json)
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((initial_json.to_string(), 1))
     );
     assert_eq!(std::fs::read_to_string(&disk_path).unwrap(), initial_json);
 
-    // 2. Disk write error rolls back SQLite `runtime_blobs` so SQLite and disk never diverge.
-    let failed_json = r#"[{"role":"user","content":[{"type":"text","text":"should-rollback"}]}]"#;
-    let disk_err = store_p1.commit_history_if_owned(
+    // 2. If SQLite fails/rolls back (trigger abort OR invalid JSON), `write_mirror` runs ZERO
+    //    times and neither SQLite nor disk is mutated!
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_runtime_blob_update
+             BEFORE UPDATE ON runtime_blobs
+             WHEN NEW.key = 'session_history:s-fenced'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated sqlite commit abort');
+             END;",
+        )
+        .unwrap();
+    }
+    let mirror_calls = AtomicUsize::new(0);
+    let aborted_json = r#"[{"role":"user","content":[{"type":"text","text":"sqlite-aborted"}]}]"#;
+    let sqlite_err = store_p1.commit_history_if_owned(
         "s-fenced",
-        failed_json,
+        aborted_json,
         &[(cp_a.id.as_str(), "claim-p1")],
-        |_raw| Err("simulated disk full".into()),
+        |raw| {
+            mirror_calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(&disk_path, raw).map_err(|e| e.to_string())
+        },
     );
-    assert!(disk_err.is_err());
+    assert!(sqlite_err.is_err(), "SQLite trigger must abort transaction");
+    assert_eq!(
+        mirror_calls.load(Ordering::SeqCst),
+        0,
+        "write_mirror MUST run ZERO times when SQLite fails or rolls back"
+    );
     assert_eq!(
         store_p2
-            .session_history_blob("s-fenced")
-            .unwrap()
-            .as_deref(),
-        Some(initial_json),
-        "SQLite runtime_blobs must roll back when disk write fails"
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((initial_json.to_string(), 1))
+    );
+    assert_eq!(std::fs::read_to_string(&disk_path).unwrap(), initial_json);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_runtime_blob_update;")
+            .unwrap();
+    }
+    let invalid_json_err = store_p1.commit_history_if_owned(
+        "s-fenced",
+        "{not valid json",
+        &[(cp_a.id.as_str(), "claim-p1")],
+        |_raw| {
+            mirror_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert!(invalid_json_err.is_err());
+    assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
+
+    // 3. If `write_mirror` fails/crashes AFTER SQLite commit, authoritative `session_history_blob`
+    //    ALREADY holds the committed history with incremented generation 2!
+    let post_commit_json =
+        r#"[{"role":"user","content":[{"type":"text","text":"committed-before-mirror-fail"}]}]"#;
+    let mirror_err = store_p1.commit_history_if_owned(
+        "s-fenced",
+        post_commit_json,
+        &[(cp_a.id.as_str(), "claim-p1")],
+        |_raw| Err("simulated mirror crash after SQLite commit".into()),
+    );
+    assert!(mirror_err.is_err());
+    assert_eq!(
+        store_p2
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((post_commit_json.to_string(), 2)),
+        "SQLite runtime_blobs MUST already hold the committed history even when post-commit mirror fails"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&disk_path).unwrap(),
+        initial_json,
+        "stale disk mirror remains behind authoritative SQLite after mirror crash"
     );
 
-    // 3. Process 2 takes over A on a second SQLite connection (`claim-p2`) and publishes newer
-    //    history via `commit_history_if_owned`.
+    // 4. Process 2 takes over A on a second SQLite connection (`claim-p2`) and publishes newer
+    //    history via `commit_history_if_owned` (advancing generation to 3).
     let seen_a = store_p2.get_with_generation(&cp_a.id).unwrap().unwrap();
     let mut cp_a_p2 = seen_a.checkpoint;
     cp_a_p2.stage = ApprovalStage::executed(
@@ -2412,10 +2485,16 @@ fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failu
             )
             .unwrap()
     );
+    assert_eq!(
+        store_p2
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((p2_json.to_string(), 3))
+    );
 
-    // 4. Stalled Process 1 wakes up and attempts `commit_history_if_owned` with stale `claim-p1`:
-    //    MUST return `Ok(false)` (OwnershipLost), NEVER invoke `write_disk`, and leave BOTH SQLite
-    //    and disk containing Process 2's exact newer history untouched!
+    // 5. Stalled Process 1 wakes up and attempts `commit_history_if_owned` with stale `claim-p1`:
+    //    MUST return `Ok(false)` (OwnershipLost), NEVER invoke `write_mirror`, and leave BOTH
+    //    SQLite and disk containing Process 2's exact newer history untouched!
     let stale_disk_writes = AtomicUsize::new(0);
     let stale_json = r#"[{"role":"user","content":[{"type":"text","text":"stale-p1"}]}]"#;
     let p1_ok = store_p1
@@ -2436,23 +2515,22 @@ fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failu
     assert_eq!(
         stale_disk_writes.load(Ordering::SeqCst),
         0,
-        "write_disk must NEVER be invoked after ownership loss"
+        "write_mirror must NEVER be invoked after ownership loss"
     );
     assert_eq!(
         store_p2
-            .session_history_blob("s-fenced")
-            .unwrap()
-            .as_deref(),
-        Some(p2_json),
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((p2_json.to_string(), 3)),
         "SQLite must retain Process 2's newer history untouched"
     );
     assert_eq!(
         std::fs::read_to_string(&disk_path).unwrap(),
         p2_json,
-        "on-disk file must retain Process 2's newer history untouched"
+        "on-disk mirror must retain Process 2's newer history untouched"
     );
 
-    // 5. Fence fails closed if ANY secondary entry (`B`'s `pending_hold`) was cleared or taken over.
+    // 6. Fence fails closed if ANY secondary entry (`B`'s `pending_hold`) was cleared or taken over.
     let seen_b = store_p2.get_with_generation(&cp_b.id).unwrap().unwrap();
     let mut unheld_b = seen_b.checkpoint;
     unheld_b.pending_hold = None;
@@ -2476,9 +2554,52 @@ fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failu
                 },
             )
             .unwrap(),
-        "mismatch on secondary fence entry must roll back with zero disk writes"
+        "mismatch on secondary fence entry must roll back with zero mirror writes"
     );
     assert_eq!(stale_disk_writes.load(Ordering::SeqCst), 0);
+
+    // 7. Ordinary `save_session_history_blob` advances generation monotonically and
+    //    `delete_session_history_blob` removes the row cleanly.
+    let ordinary_json = r#"[{"role":"user","content":[{"type":"text","text":"ordinary"}]}]"#;
+    let gen4 = store_p2
+        .save_session_history_blob("s-fenced", ordinary_json)
+        .unwrap();
+    assert_eq!(gen4, 4);
+    assert_eq!(
+        store_p1
+            .session_history_blob_with_generation("s-fenced")
+            .unwrap(),
+        Some((ordinary_json.to_string(), 4))
+    );
+    store_p2.delete_session_history_blob("s-fenced").unwrap();
+    assert_eq!(store_p1.session_history_blob("s-fenced").unwrap(), None);
+
+    // 8. Upgrading a v5 database whose `runtime_blobs` table lacks `generation` succeeds cleanly.
+    let v5_bundle = bundle();
+    let v5_db = bundle_db_path(v5_bundle.path());
+    std::fs::create_dir_all(v5_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&v5_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runtime_blobs (
+                 key TEXT PRIMARY KEY,
+                 body TEXT NOT NULL CHECK (json_valid(body))
+             );
+             INSERT INTO runtime_blobs (key, body)
+             VALUES ('session_history:v5-sess', '[]');
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    }
+    let upgraded = ArcStore::open(&v5_db).unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        upgraded
+            .session_history_blob_with_generation("v5-sess")
+            .unwrap(),
+        Some(("[]".to_string(), 1))
+    );
 }
 
 #[test]

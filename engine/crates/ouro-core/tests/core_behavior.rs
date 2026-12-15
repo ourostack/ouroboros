@@ -10866,3 +10866,704 @@ fn parallel_read_workers_verify_ownership_fence_before_each_tool_execute() {
     );
     assert_eq!(shared_store.disposition(&cp_a.id).unwrap(), None);
 }
+
+#[test]
+fn freshly_created_successor_carries_pending_hold_until_atomic_retire_and_unhold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct CountingPayTool(Arc<AtomicUsize>);
+    impl ToolExecutor for CountingPayTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+        }
+    }
+
+    // Exercise BOTH suspension paths where an owned predecessor A mints a brand-new successor B:
+    // 1. Same-assistant-batch (`Executing` -> `Step::Suspended` -> dual heartbeat + atomic retire/unhold).
+    // 2. Next-assistant-step (`Executed` -> `drive` -> `Step::Suspended` -> dual heartbeat + atomic retire/unhold).
+    for (label, same_batch) in [
+        ("same-batch-executing", true),
+        ("next-step-executed", false),
+    ] {
+        let pay_runs = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(MemoryApprovalStore::default());
+        let hooks = Hooks::empty();
+        let policy = PolicyEngine::default();
+        let sink = MemorySink::default();
+        let redactor = SecretRedactor::new();
+        let clock = ManualClock::new(1_000);
+        let rng = Arc::new(SeqRng::default());
+        let cancel = CancelToken::new();
+
+        let step_1 = if same_batch {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "call-a",
+                    "send_money",
+                    json!({"amount": 10}),
+                )),
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "call-b",
+                    "send_money",
+                    json!({"amount": 20}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            call("call-a", "send_money", json!({"amount": 10}))
+        };
+        let setup_model = Scripted::new(vec![step_1]);
+        let setup_tool = CountingPayTool(Arc::clone(&pay_runs));
+        let setup_deps = TurnDeps {
+            model: &setup_model,
+            tools: &setup_tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: store.as_ref(),
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: rng.as_ref(),
+            cancel: &cancel,
+        };
+
+        // Start with ONLY predecessor A (`Pending`) in the store — B does NOT exist yet!
+        let mut history = Vec::new();
+        let TurnOutcome::AwaitingApproval(cp_a) = run_turn(
+            &setup_deps,
+            &cfg(),
+            &mut history,
+            Message::user_text("pay both"),
+        )
+        .unwrap() else {
+            panic!("{label}: expected initial approval A");
+        };
+        assert_eq!(store.list_session(&cfg().session_id).unwrap().len(), 1);
+        assert_eq!(cp_a.pending_hold, None);
+
+        let ans_a = ApprovalAnswer {
+            checkpoint_id: cp_a.id.clone(),
+            digest: cp_a.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let p1_store = Arc::clone(&store);
+        let p1_pay_runs = Arc::clone(&pay_runs);
+        let p1_rng = Arc::clone(&rng);
+        let p1_ans_a = ans_a.clone();
+        let mut p1_h = history.clone();
+        let p1_seen_fence = Arc::new(Mutex::new(None));
+        let p1_seen_fence_ref = Arc::clone(&p1_seen_fence);
+        let p1_cp_a_id = cp_a.id.clone();
+
+        let p1 = std::thread::spawn(move || {
+            let responses = if same_batch {
+                vec![]
+            } else {
+                vec![call("call-b", "send_money", json!({"amount": 20}))]
+            };
+            let model = Scripted::new(responses);
+            let tool = CountingPayTool(p1_pay_runs);
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let sink = MemorySink::default();
+            let redactor = SecretRedactor::new();
+            let clock = ManualClock::new(2_000);
+            let cancel = CancelToken::new();
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tool,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: p1_store.as_ref(),
+                telemetry: &sink,
+                redactor: &redactor,
+                clock: &clock,
+                rng: p1_rng.as_ref(),
+                cancel: &cancel,
+            };
+            let mut commit = |_msgs: &[Message],
+                              fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
+                // Pause specifically on the commit that fires AFTER newly created B was put
+                // into the store and BEFORE A retires.
+                let has_new_b = p1_store
+                    .list_session(&cfg().session_id)
+                    .unwrap()
+                    .iter()
+                    .any(|cp| cp.id != p1_cp_a_id);
+                if has_new_b {
+                    *p1_seen_fence_ref.lock().unwrap() = fence.cloned();
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release Process 1 commit_history");
+                }
+                Ok(())
+            };
+            let report = resume_turn_durable_with_liveness(
+                &deps,
+                &cfg(),
+                &mut p1_h,
+                &p1_ans_a,
+                TurnObserver::default(),
+                Some(&mut commit),
+                &|_| true,
+            );
+            (report, p1_h)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| {
+                panic!("{label}: Process 1 did not reach post-put(B) commit_history: {e}")
+            });
+
+        // Process 2 discovers newly created B while Process 1 is paused inside commit_history!
+        let all_mid = store.list_session(&cfg().session_id).unwrap();
+        assert_eq!(all_mid.len(), 2, "{label}: both A and new B must exist");
+        let mid_a = store.get_with_generation(&cp_a.id).unwrap().unwrap();
+        let raw_b = all_mid
+            .into_iter()
+            .find(|cp| cp.id != cp_a.id)
+            .expect("newly minted successor B");
+        let mid_b = store.get_with_generation(&raw_b.id).unwrap().unwrap();
+
+        // Newly created B MUST already carry `pending_hold: Some(owner_A)` from birth!
+        let holder = mid_b
+            .checkpoint
+            .pending_hold
+            .as_ref()
+            .expect("newly created B must carry pending_hold BEFORE A commits & retires");
+        assert_eq!(
+            mid_a.checkpoint.active_claim_id(),
+            Some(holder.claim_id.as_str()),
+            "{label}: B.pending_hold must share A's active claim_id"
+        );
+        assert_eq!(
+            holder.predecessor_id.as_deref(),
+            Some(cp_a.id.as_str()),
+            "{label}"
+        );
+        let fence = p1_seen_fence
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("fenced history commit must carry HistoryOwnershipFence");
+        assert_eq!(fence.checkpoint_id, cp_a.id, "{label}");
+        assert_eq!(
+            fence.secondary_checkpoint_id.as_deref(),
+            Some(mid_b.checkpoint.id.as_str()),
+            "{label}: history ownership fence must cover BOTH A and newly created B"
+        );
+        assert_eq!(
+            pay_runs.load(Ordering::SeqCst),
+            1,
+            "{label}: only A has run"
+        );
+
+        // Process 2 attempts to approve & execute newly created B while Process 1 is paused:
+        // MUST fail immediately with AlreadyClaimed (0 tool runs for B, 0 history writes!).
+        let ans_b = ApprovalAnswer {
+            checkpoint_id: mid_b.checkpoint.id.clone(),
+            digest: mid_b.checkpoint.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let p2_commits = AtomicUsize::new(0);
+        let p2_tool = CountingPayTool(Arc::clone(&pay_runs));
+        let p2_model = Scripted::new(vec![say("must never execute while held")]);
+        let p2_clock = ManualClock::new(2_000);
+        let p2_deps = TurnDeps {
+            model: &p2_model,
+            tools: &p2_tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: store.as_ref(),
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &p2_clock,
+            rng: rng.as_ref(),
+            cancel: &cancel,
+        };
+        let mut p2_commit = |_msgs: &[Message],
+                             _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            p2_commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let mut p2_h = history.clone();
+        let p2_report = resume_turn_durable_with_liveness(
+            &p2_deps,
+            &cfg(),
+            &mut p2_h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut p2_commit),
+            &|_| true,
+        );
+        assert!(
+            matches!(
+                p2_report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id)))
+                    if id == &mid_b.checkpoint.id
+            ),
+            "{label}: Process 2 approving held new B must fail with AlreadyClaimed, got {:?}",
+            p2_report.result
+        );
+        assert!(!p2_report.checkpoint_retired, "{label}");
+        assert_eq!(p2_report.disposition, None, "{label}");
+        assert_eq!(
+            pay_runs.load(Ordering::SeqCst),
+            1,
+            "{label}: B's tool must run ZERO times while Process 1 holds pending_hold"
+        );
+        assert_eq!(p2_commits.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(
+            store.get_with_generation(&mid_b.checkpoint.id).unwrap(),
+            Some(mid_b.clone()),
+            "{label}: held B must remain untouched"
+        );
+
+        // Process 3 trying to expire held B while Process 1 is paused is also blocked immediately!
+        let p3_clock = ManualClock::new(mid_b.checkpoint.expires_at_ms + 1);
+        let p3_deps = TurnDeps {
+            clock: &p3_clock,
+            ..p2_deps
+        };
+        let mut p3_h = history.clone();
+        let p3_report = resume_turn_durable_with_liveness(
+            &p3_deps,
+            &cfg(),
+            &mut p3_h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut p2_commit),
+            &|_| true,
+        );
+        assert!(matches!(
+            p3_report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id)))
+                if id == &mid_b.checkpoint.id
+        ));
+        assert_eq!(p2_commits.load(Ordering::SeqCst), 0, "{label}");
+
+        // Release Process 1: finishes fenced commit and atomically retires A + unholds B!
+        let _ = release_tx.send(());
+        let (p1_report, p1_final_h) = p1.join().unwrap();
+        assert!(
+            matches!(
+                p1_report.result,
+                Ok(TurnOutcome::AwaitingApproval(ref out_b))
+                    if out_b.id == mid_b.checkpoint.id && out_b.pending_hold.is_none()
+            ),
+            "{label}: Process 1 must return unheld B after atomic retire+unhold: {p1_report:?}"
+        );
+        assert!(p1_report.checkpoint_retired, "{label}");
+        assert_eq!(
+            p1_report.disposition,
+            Some(ApprovalDisposition::Executed),
+            "{label}"
+        );
+        assert!(store.get(&cp_a.id).unwrap().is_none(), "{label}");
+        assert_eq!(
+            store.disposition(&cp_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed),
+            "{label}"
+        );
+        let b_after = store
+            .get_with_generation(&mid_b.checkpoint.id)
+            .unwrap()
+            .expect("B remains Pending and unheld after A retires");
+        assert!(b_after.checkpoint.stage.is_pending(), "{label}");
+        assert_eq!(b_after.checkpoint.pending_hold, None, "{label}");
+
+        // NOW Process 2 approves unheld B cleanly and succeeds!
+        let p2_ok_model = Scripted::new(vec![say("both paid cleanly")]);
+        let p2_ok_deps = TurnDeps {
+            model: &p2_ok_model,
+            tools: &p2_tool,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: store.as_ref(),
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &p2_clock,
+            rng: rng.as_ref(),
+            cancel: &cancel,
+        };
+        let mut p2_ok_h = p1_final_h;
+        let p2_ok = resume_turn_durable_with_liveness(
+            &p2_ok_deps,
+            &cfg(),
+            &mut p2_ok_h,
+            &ans_b,
+            TurnObserver::default(),
+            None,
+            &|_| true,
+        );
+        assert!(
+            matches!(
+                p2_ok.result,
+                Ok(TurnOutcome::Completed { ref text, .. }) if text == "both paid cleanly"
+            ),
+            "{label}: Process 2 must execute unheld B cleanly after A retires: {p2_ok:?}"
+        );
+        assert!(p2_ok.checkpoint_retired, "{label}");
+        assert_eq!(
+            p2_ok.disposition,
+            Some(ApprovalDisposition::Executed),
+            "{label}"
+        );
+        assert_eq!(
+            pay_runs.load(Ordering::SeqCst),
+            2,
+            "{label}: A and B each ran exactly once"
+        );
+        assert!(
+            store.get(&mid_b.checkpoint.id).unwrap().is_none(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn pre_upgrade_untagged_dual_expiring_identical_batches_recover_from_shared_claim_without_reversal()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ReadAndPayTools(AtomicUsize);
+    impl ToolExecutor for ReadAndPayTools {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("read_file", "read", json!({}))
+                    .with_effect(Effect::Read, false),
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            match call.name.as_str() {
+                "read_file" => ToolOutcome::ok(format!("contents of {}", call.input["path"])),
+                "send_money" => {
+                    if !ctx.approved {
+                        return ToolOutcome::error("not approved");
+                    }
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+                }
+                other => ToolOutcome::error(format!("unknown tool {other}")),
+            }
+        }
+    }
+
+    // Build two identical consecutive tool batches `[read_file(call_1), send_money(call_2)]` so
+    // history-only legacy heuristics CANNOT distinguish A from B without risking reversal!
+    let identical_batch = || {
+        vec![
+            ModelEvent::Block(ContentBlock::tool_use(
+                "call_1",
+                "read_file",
+                json!({"path": "ledger.txt"}),
+            )),
+            ModelEvent::Block(ContentBlock::tool_use(
+                "call_2",
+                "send_money",
+                json!({"amount": 10}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+
+    let setup_model = Scripted::new(vec![identical_batch(), identical_batch(), say("done")]);
+    let setup_tools = ReadAndPayTools(AtomicUsize::new(0));
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let setup_store = MemoryApprovalStore::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(1_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+    let setup_deps = TurnDeps {
+        model: &setup_model,
+        tools: &setup_tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &setup_store,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) = run_turn(
+        &setup_deps,
+        &cfg(),
+        &mut history,
+        Message::user_text("read and pay twice"),
+    )
+    .unwrap() else {
+        panic!("expected Step 1 approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &setup_deps,
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected Step 2 identical-batch successor B: {step_a:?}");
+    };
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    assert_eq!(cp_a.tool_call, cp_b.tool_call);
+    assert_eq!(history.len(), 4);
+    let results_a = history[2].content.clone();
+
+    // Strip ALL modern linkage fields (`expiring_role: None`, `assistant_message_id: None`,
+    // `assistant_message_index: None`, `predecessor_id: None`, `predecessor_disposition: None`,
+    // `created_at_ms: None`) and manually seed TWO pre-upgrade untagged `Expiring` rows sharing
+    // the exact same dead-owner `claim_id`:
+    //   - `A` carries `preserved_disposition: Some(Executed)`
+    //   - `B` carries `preserved_disposition: None`
+    let expired_now = cp_b.expires_at_ms + 1;
+    let dead_pid = std::process::id().wrapping_add(55_555).max(2);
+    let shared_claim = "pre-upgrade-shared-claim";
+
+    let mut untagged_a = (*cp_a).clone();
+    untagged_a.stage = ApprovalStage::expiring_predecessor(
+        dead_pid,
+        local_host_id(),
+        shared_claim,
+        expired_now + 60_000,
+        Some(ApprovalDisposition::Executed),
+        results_a,
+    );
+    untagged_a.assistant_message_id = None;
+    untagged_a.assistant_message_index = None;
+    untagged_a.created_at_ms = None;
+    untagged_a.predecessor_id = None;
+    untagged_a.predecessor_disposition = None;
+    if let Some(msg) = untagged_a.assistant_message.as_mut() {
+        msg.id = None;
+    }
+
+    let mut untagged_b = (*cp_b).clone();
+    untagged_b.stage = ApprovalStage::expiring(
+        dead_pid,
+        local_host_id(),
+        shared_claim,
+        expired_now + 60_000,
+    );
+    untagged_b.assistant_message_id = None;
+    untagged_b.assistant_message_index = None;
+    untagged_b.created_at_ms = None;
+    untagged_b.predecessor_id = None;
+    untagged_b.predecessor_disposition = None;
+    if let Some(msg) = untagged_b.assistant_message.as_mut() {
+        msg.id = None;
+    }
+
+    let mut legacy_history = history;
+    for msg in &mut legacy_history {
+        msg.id = None;
+    }
+
+    // 1. Test BOTH entry points (recovering starting from A AND recovering starting from B):
+    //    BOTH MUST retire A as `Executed` and B as `Expired` (NEVER reversed!).
+    for (label, start_from_a) in [("start-from-A", true), ("start-from-B", false)] {
+        let store = MemoryApprovalStore::default();
+        store.put(&untagged_a).unwrap();
+        store.put(&untagged_b).unwrap();
+
+        let model = Scripted::new(vec![]);
+        let recovery_clock = ManualClock::new(expired_now);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &setup_tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &store,
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &recovery_clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut h = legacy_history.clone();
+        let ans = if start_from_a { &ans_a } else { &ans_b };
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            ans,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::Expired))
+            ),
+            "{label}: expected Expired dual recovery, got {:?}",
+            report.result
+        );
+        assert!(report.checkpoint_retired, "{label}");
+        assert_eq!(
+            report.disposition,
+            Some(if start_from_a {
+                ApprovalDisposition::Executed
+            } else {
+                ApprovalDisposition::Expired
+            }),
+            "{label}"
+        );
+        assert!(store.get(&untagged_a.id).unwrap().is_none(), "{label}");
+        assert!(store.get(&untagged_b.id).unwrap().is_none(), "{label}");
+        assert_eq!(
+            store.disposition(&untagged_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed),
+            "{label}: A must retire as Executed (NEVER reversed to Expired)"
+        );
+        assert_eq!(
+            store.disposition(&untagged_b.id).unwrap(),
+            Some(ApprovalDisposition::Expired),
+            "{label}: B must retire as Expired (NEVER reversed to Executed)"
+        );
+    }
+
+    // 2. Ambiguous untagged pair: BOTH A and B share `claim_id` with `preserved_disposition: None`
+    //    -> BOTH entry points MUST fail closed (`AlreadyClaimed`), inventing ZERO `Executed`
+    //    dispositions and retiring NEITHER checkpoint.
+    for (label, start_from_a) in [("ambiguous-from-A", true), ("ambiguous-from-B", false)] {
+        let mut ambig_a = untagged_a.clone();
+        ambig_a.stage = ApprovalStage::expiring(
+            dead_pid,
+            local_host_id(),
+            "ambiguous-shared-claim",
+            expired_now + 60_000,
+        );
+        let mut ambig_b = untagged_b.clone();
+        ambig_b.stage = ApprovalStage::expiring(
+            dead_pid,
+            local_host_id(),
+            "ambiguous-shared-claim",
+            expired_now + 60_000,
+        );
+        let store = MemoryApprovalStore::default();
+        store.put(&ambig_a).unwrap();
+        store.put(&ambig_b).unwrap();
+
+        let model = Scripted::new(vec![]);
+        let recovery_clock = ManualClock::new(expired_now);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &setup_tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &store,
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &recovery_clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut h = legacy_history.clone();
+        let ans = if start_from_a { &ans_a } else { &ans_b };
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            ans,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(_)))
+            ),
+            "{label}: ambiguous untagged pair must fail closed, got {:?}",
+            report.result
+        );
+        assert!(!report.checkpoint_retired, "{label}");
+        assert_eq!(report.disposition, None, "{label}");
+        assert!(store.get(&ambig_a.id).unwrap().is_some(), "{label}");
+        assert!(store.get(&ambig_b.id).unwrap().is_some(), "{label}");
+        assert_eq!(store.disposition(&ambig_a.id).unwrap(), None, "{label}");
+        assert_eq!(store.disposition(&ambig_b.id).unwrap(), None, "{label}");
+    }
+
+    // 3. Lone untagged predecessor A (`preserved_disposition: Some(Executed)`) with NO companion
+    //    sharing its `claim_id` MUST fail closed rather than retiring A as `Expired`.
+    {
+        let store = MemoryApprovalStore::default();
+        store.put(&untagged_a).unwrap();
+        let model = Scripted::new(vec![]);
+        let recovery_clock = ManualClock::new(expired_now);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &setup_tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &store,
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &recovery_clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut h = legacy_history;
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            &ans_a,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id)))
+                if id == &untagged_a.id
+        ));
+        assert!(!report.checkpoint_retired);
+        assert!(store.get(&untagged_a.id).unwrap().is_some());
+        assert_eq!(store.disposition(&untagged_a.id).unwrap(), None);
+    }
+}

@@ -319,6 +319,10 @@ impl World {
             .join("sessions")
             .join(format!("{session}.history.json"));
         std::fs::remove_file(&path).unwrap();
+        ouro_arc::ArcStore::open_bundle(&self.root)
+            .unwrap()
+            .delete_session_history_blob(session)
+            .unwrap();
     }
 }
 

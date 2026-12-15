@@ -25,9 +25,10 @@
 //! - `failed`: the record could not be written; the delivery itself stands.
 
 use crate::{
-    SessionLocks, lock_for_session, read_session_history, sanitize, session_history_path,
-    write_session_history,
+    SessionLocks, load_session_history_authoritative, lock_for_session, read_session_history,
+    sanitize, session_history_path, write_session_history, write_session_history_raw,
 };
+use ouro_arc::ArcStore;
 use ouro_core::{Clock, Message, Role};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -135,6 +136,7 @@ pub struct OutboundRecorder {
     session_locks: SessionLocks,
     clock: Arc<dyn Clock>,
     via: String,
+    store: Option<Arc<ArcStore>>,
 }
 
 impl OutboundRecorder {
@@ -151,7 +153,15 @@ impl OutboundRecorder {
             session_locks,
             clock,
             via: via.to_string(),
+            store: None,
         }
+    }
+
+    /// Attaches the bundle's authoritative SQLite store so recorded outbound messages stay
+    /// consistent with SQLite-authoritative session history.
+    pub fn with_store(mut self, store: Arc<ArcStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Delivers `text` through `host`, then records it in the conversation it went to. Only the
@@ -254,7 +264,7 @@ impl OutboundRecorder {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return SessionRecord::Deferred,
         };
-        match drain_pending(&self.bundle_root, session) {
+        match drain_pending_with_store(&self.bundle_root, self.store.as_deref(), session) {
             Ok(appended) if appended.iter().any(|id| id == delivery_id) => SessionRecord::Recorded,
             Ok(_) => SessionRecord::Deferred,
             Err(error) => SessionRecord::Failed(error),
@@ -295,7 +305,11 @@ fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), Stri
 /// delivery ids. The caller must hold the session's lock. While the history ends in a tool call
 /// still waiting for its result (an approval), the records keep waiting, because resuming that
 /// call needs it to stay last. A record file that can't be read is set aside as `.unreadable`.
-pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<String>, String> {
+pub(crate) fn drain_pending_with_store(
+    bundle_root: &Path,
+    arc: Option<&ArcStore>,
+    session: &str,
+) -> Result<Vec<String>, String> {
     let dir = pending_dir(bundle_root, session);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -323,7 +337,11 @@ pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<Str
         return Ok(Vec::new());
     }
     let history_path = session_history_path(bundle_root, session);
-    let mut history = read_session_history(&history_path).map_err(|e| {
+    let mut history = match arc {
+        Some(store) => load_session_history_authoritative(store, session, &history_path),
+        None => read_session_history(&history_path),
+    }
+    .map_err(|e| {
         format!(
             "session history at `{}` is unreadable: {e}",
             history_path.display()
@@ -342,8 +360,16 @@ pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<Str
             &record.text,
         )));
     }
-    write_session_history(&history_path, &history)
-        .map_err(|e| format!("cannot write {}: {e}", history_path.display()))?;
+    if let Some(store) = arc {
+        let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+        store
+            .save_session_history_blob(session, &text)
+            .map_err(|e| format!("cannot save authoritative history for `{session}`: {e}"))?;
+        let _ = write_session_history_raw(&history_path, &text);
+    } else {
+        write_session_history(&history_path, &history)
+            .map_err(|e| format!("cannot write {}: {e}", history_path.display()))?;
+    }
     for (path, _) in &pending {
         let _ = std::fs::remove_file(path);
     }
@@ -351,6 +377,11 @@ pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<Str
         .into_iter()
         .map(|(_, record)| record.delivery_id)
         .collect())
+}
+
+#[cfg(test)]
+pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<String>, String> {
+    drain_pending_with_store(bundle_root, None, session)
 }
 
 #[cfg(test)]
