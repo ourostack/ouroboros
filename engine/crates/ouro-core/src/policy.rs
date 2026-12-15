@@ -101,7 +101,12 @@ pub enum ApprovalStage {
         lease_expires_at_ms: u64,
     },
     /// The approved (or denied) step finished and produced `results`; the post-tool reply may
-    /// still need to finish before the checkpoint is removed.
+    /// still need to finish before the checkpoint is removed. Carries cross-process ownership
+    /// and lease metadata so competing processes never concurrently drive post-tool steps or
+    /// commit competing history while a live owner is finishing the turn; dead owners or
+    /// expired leases can be taken over atomically via `Executed -> Executed` CAS. Legacy
+    /// blobs lacking lease fields deserialize with zeros/empty strings and are treated as
+    /// unowned/expired.
     Executed {
         approved: bool,
         results: Vec<ContentBlock>,
@@ -114,6 +119,14 @@ pub enum ApprovalStage {
         /// `(approved, interrupted, results)`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disposition: Option<ApprovalDisposition>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        owner_pid: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        owner_host: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        claim_id: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        lease_expires_at_ms: u64,
     },
 }
 
@@ -172,6 +185,49 @@ impl ApprovalStage {
     ) -> Self {
         Self::Executing {
             approved,
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+        }
+    }
+
+    /// Constructs an unowned/expired `Executed` stage (matching legacy pre-owner rows).
+    pub fn executed_unowned(
+        approved: bool,
+        results: Vec<ContentBlock>,
+        interrupted: bool,
+        disposition: Option<ApprovalDisposition>,
+    ) -> Self {
+        Self::Executed {
+            approved,
+            results,
+            interrupted,
+            disposition,
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: String::new(),
+            lease_expires_at_ms: 0,
+        }
+    }
+
+    /// Constructs a lease-owned `Executed` stage for a live claimant process.
+    #[allow(clippy::too_many_arguments)]
+    pub fn executed(
+        approved: bool,
+        results: Vec<ContentBlock>,
+        interrupted: bool,
+        disposition: Option<ApprovalDisposition>,
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+    ) -> Self {
+        Self::Executed {
+            approved,
+            results,
+            interrupted,
+            disposition,
             owner_pid,
             owner_host: owner_host.into(),
             claim_id: claim_id.into(),

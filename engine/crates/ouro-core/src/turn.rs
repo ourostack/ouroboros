@@ -332,16 +332,16 @@ impl Drop for HeartbeatStop<'_> {
     }
 }
 
-/// Returns `true` when an [`ApprovalStage::Executing`] or [`ApprovalStage::Expiring`]
-/// checkpoint's owning claimant is still live, meaning competing processes MUST NOT enter crash
-/// recovery or concurrently mutate session history.
+/// Returns `true` when an [`ApprovalStage::Executing`], [`ApprovalStage::Expiring`], or
+/// [`ApprovalStage::Executed`] checkpoint's owning claimant is still live, meaning competing
+/// processes MUST NOT enter crash recovery or concurrently mutate session history.
 ///
 /// Positive local liveness is checked BEFORE lease expiry: an active in-process claim guard or
 /// a demonstrably live same-host `owner_pid` is never superseded merely because a lease
 /// timestamp passed (e.g. during transient SQLite busy contention). Conversely, a dead
 /// same-host `owner_pid` allows immediate crash recovery without waiting for lease expiry.
 /// Lease expiry governs only remote-host owners (whose PID cannot be probed locally) and legacy
-/// unowned `Executing`/`Expiring` rows.
+/// unowned `Executing`/`Expiring`/`Executed` rows.
 pub fn is_execution_owner_live(
     owner_pid: u32,
     owner_host: &str,
@@ -381,6 +381,13 @@ pub fn is_execution_owner_live_default(stage: &ApprovalStage, now_ms: u64) -> bo
             owner_host,
             claim_id,
             lease_expires_at_ms,
+        }
+        | ApprovalStage::Executed {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            ..
         } => is_execution_owner_live(
             *owner_pid,
             owner_host,
@@ -390,7 +397,7 @@ pub fn is_execution_owner_live_default(stage: &ApprovalStage, now_ms: u64) -> bo
             local_host_id(),
             &is_os_pid_alive,
         ),
-        ApprovalStage::Pending | ApprovalStage::Executed { .. } => false,
+        ApprovalStage::Pending => false,
     }
 }
 
@@ -747,6 +754,13 @@ pub fn resume_turn_durable_with_liveness(
                 claim_id,
                 lease_expires_at_ms,
                 ..
+            }
+            | ApprovalStage::Executed {
+                owner_pid,
+                owner_host,
+                claim_id,
+                lease_expires_at_ms,
+                ..
             } = &predecessor.stage
                 && is_execution_owner_live(
                     *owner_pid,
@@ -902,6 +916,7 @@ pub fn resume_turn_durable_with_liveness(
     }
     let mut usage = Usage::default();
     let disposition: ApprovalDisposition;
+    let executed_reservation: ExecutedReservation;
     match checkpoint.stage.clone() {
         ApprovalStage::Expiring { .. } => {
             return ResumeReport::failed(None, false, TurnError::Approval(ApprovalError::Expired));
@@ -938,7 +953,7 @@ pub fn resume_turn_durable_with_liveness(
             let claim_id = next_claim_id(deps.rng);
             let lease_ms = cfg.execution_lease_ms.max(100);
             let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
-            let _claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+            let executing_guard = ActiveClaimGuard::enter(claim_id.clone());
             let claimed = match cas_checkpoint_stage(
                 deps.approvals,
                 &checkpoint,
@@ -1143,18 +1158,31 @@ pub fn resume_turn_durable_with_liveness(
             });
             match call_step.step {
                 Step::Done(results) | Step::Steered(results) => {
+                    let next_stage = ApprovalStage::executed(
+                        answer.approved,
+                        results.clone(),
+                        false,
+                        Some(disposition),
+                        owner_pid,
+                        owner_host,
+                        claim_id.clone(),
+                        deps.clock.now_ms().saturating_add(lease_ms),
+                    );
                     match cas_checkpoint_stage(
                         deps.approvals,
                         &checkpoint,
                         generation,
-                        ApprovalStage::Executed {
-                            approved: answer.approved,
-                            results: results.clone(),
-                            interrupted: false,
-                            disposition: Some(disposition),
-                        },
+                        next_stage.clone(),
                     ) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            checkpoint.stage = next_stage;
+                            generation = generation.saturating_add(1);
+                            executed_reservation = ExecutedReservation {
+                                generation,
+                                claim_id,
+                                _claim_guard: executing_guard,
+                            };
+                        }
                         Ok(false) => {
                             return ResumeReport::failed(
                                 Some(disposition),
@@ -1174,31 +1202,48 @@ pub fn resume_turn_durable_with_liveness(
                     if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
                         return ResumeReport::failed(Some(disposition), false, err);
                     }
-                    if let Err(err) = deps
-                        .approvals
-                        .retire_with_disposition(&checkpoint.id, disposition)
-                    {
-                        return ResumeReport::failed(Some(disposition), false, err.into());
-                    }
-                    return ResumeReport::ok(
-                        Some(disposition),
-                        true,
-                        TurnOutcome::AwaitingApproval(cp),
+                    let retired = deps.approvals.retire_if_generation_with_disposition(
+                        &checkpoint.id,
+                        generation,
+                        disposition,
                     );
+                    drop(executing_guard);
+                    match retired {
+                        Ok(true) => {
+                            return ResumeReport::ok(
+                                Some(disposition),
+                                true,
+                                TurnOutcome::AwaitingApproval(cp),
+                            );
+                        }
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => {
+                            return ResumeReport::failed(Some(disposition), false, err.into());
+                        }
+                    }
                 }
                 Step::Broken(reason, results) => {
-                    match cas_checkpoint_stage(
-                        deps.approvals,
-                        &checkpoint,
-                        generation,
-                        ApprovalStage::Executed {
-                            approved: answer.approved,
-                            results: results.clone(),
-                            interrupted: false,
-                            disposition: Some(disposition),
-                        },
-                    ) {
-                        Ok(true) => {}
+                    let next_stage = ApprovalStage::executed(
+                        answer.approved,
+                        results.clone(),
+                        false,
+                        Some(disposition),
+                        owner_pid,
+                        owner_host,
+                        claim_id,
+                        deps.clock.now_ms().saturating_add(lease_ms),
+                    );
+                    match cas_checkpoint_stage(deps.approvals, &checkpoint, generation, next_stage)
+                    {
+                        Ok(true) => {
+                            generation = generation.saturating_add(1);
+                        }
                         Ok(false) => {
                             return ResumeReport::failed(
                                 Some(disposition),
@@ -1212,31 +1257,48 @@ pub fn resume_turn_durable_with_liveness(
                     if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
                         return ResumeReport::failed(Some(disposition), false, err);
                     }
-                    if let Err(err) = deps
-                        .approvals
-                        .retire_with_disposition(&checkpoint.id, disposition)
-                    {
-                        return ResumeReport::failed(Some(disposition), false, err.into());
-                    }
-                    return ResumeReport::ok(
-                        Some(disposition),
-                        true,
-                        TurnOutcome::LoopBroken { reason, usage },
+                    let retired = deps.approvals.retire_if_generation_with_disposition(
+                        &checkpoint.id,
+                        generation,
+                        disposition,
                     );
+                    drop(executing_guard);
+                    match retired {
+                        Ok(true) => {
+                            return ResumeReport::ok(
+                                Some(disposition),
+                                true,
+                                TurnOutcome::LoopBroken { reason, usage },
+                            );
+                        }
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => {
+                            return ResumeReport::failed(Some(disposition), false, err.into());
+                        }
+                    }
                 }
                 Step::Cancelled(results) => {
-                    match cas_checkpoint_stage(
-                        deps.approvals,
-                        &checkpoint,
-                        generation,
-                        ApprovalStage::Executed {
-                            approved: answer.approved,
-                            results: results.clone(),
-                            interrupted: false,
-                            disposition: Some(disposition),
-                        },
-                    ) {
-                        Ok(true) => {}
+                    let next_stage = ApprovalStage::executed(
+                        answer.approved,
+                        results.clone(),
+                        false,
+                        Some(disposition),
+                        owner_pid,
+                        owner_host,
+                        claim_id,
+                        deps.clock.now_ms().saturating_add(lease_ms),
+                    );
+                    match cas_checkpoint_stage(deps.approvals, &checkpoint, generation, next_stage)
+                    {
+                        Ok(true) => {
+                            generation = generation.saturating_add(1);
+                        }
                         Ok(false) => {
                             return ResumeReport::failed(
                                 Some(disposition),
@@ -1250,13 +1312,31 @@ pub fn resume_turn_durable_with_liveness(
                     if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
                         return ResumeReport::failed(Some(disposition), false, err);
                     }
-                    if let Err(err) = deps
-                        .approvals
-                        .retire_with_disposition(&checkpoint.id, disposition)
-                    {
-                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    let retired = deps.approvals.retire_if_generation_with_disposition(
+                        &checkpoint.id,
+                        generation,
+                        disposition,
+                    );
+                    drop(executing_guard);
+                    match retired {
+                        Ok(true) => {
+                            return ResumeReport::ok(
+                                Some(disposition),
+                                true,
+                                TurnOutcome::Cancelled,
+                            );
+                        }
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                Some(disposition),
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => {
+                            return ResumeReport::failed(Some(disposition), false, err.into());
+                        }
                     }
-                    return ResumeReport::ok(Some(disposition), true, TurnOutcome::Cancelled);
                 }
             }
         }
@@ -1300,7 +1380,8 @@ pub fn resume_turn_durable_with_liveness(
             match find_successor(
                 deps.approvals,
                 &cfg.session_id,
-                &checkpoint.id,
+                &checkpoint,
+                history,
                 deps.clock.now_ms(),
             ) {
                 Ok(Successor::Live(successor)) => {
@@ -1316,7 +1397,9 @@ pub fn resume_turn_durable_with_liveness(
                         deps,
                         cfg,
                         DualRecovery {
-                            predecessor: &checkpoint,
+                            predecessor: &mut checkpoint,
+                            predecessor_generation: generation,
+                            predecessor_results: None,
                             successor,
                             disposition: disp,
                         },
@@ -1360,14 +1443,29 @@ pub fn resume_turn_durable_with_liveness(
                 disposition =
                     disposition_from_batch(approved, false, batch, &checkpoint.tool_call.id)
                         .unwrap_or(ApprovalDisposition::InterruptedUnknown);
-                if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                    if let Err(err) = deps
-                        .approvals
-                        .retire_with_disposition(&checkpoint.id, disposition)
-                    {
-                        return ResumeReport::failed(Some(disposition), false, err.into());
+                if has_completed_assistant_reply(history) {
+                    match deps.approvals.retire_if_generation_with_disposition(
+                        &checkpoint.id,
+                        generation,
+                        disposition,
+                    ) {
+                        Ok(true) => {
+                            if let Some(outcome) = completed_assistant_reply(history, &mut observer)
+                            {
+                                return ResumeReport::ok(Some(disposition), true, outcome);
+                            }
+                        }
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                None,
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => {
+                            return ResumeReport::failed(Some(disposition), false, err.into());
+                        }
                     }
-                    return ResumeReport::ok(Some(disposition), true, outcome);
                 }
                 if history
                     .last()
@@ -1381,6 +1479,32 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                let batch_results: Vec<ContentBlock> = batch
+                    .iter()
+                    .flat_map(|m| m.content.iter().cloned())
+                    .collect();
+                let reserved = match reserve_executed_ownership(
+                    deps,
+                    cfg,
+                    &mut checkpoint,
+                    generation,
+                    approved,
+                    batch_results,
+                    false,
+                    disposition,
+                    deps.clock.now_ms(),
+                    pid_alive,
+                ) {
+                    Ok(reserved) => reserved,
+                    Err(err) => {
+                        return ResumeReport::failed(
+                            error_report_disposition(&err, disposition),
+                            false,
+                            err,
+                        );
+                    }
+                };
+                executed_reservation = reserved;
             } else {
                 let (calls, needs_restore) = match prepare_pending_calls(history, &checkpoint) {
                     Ok(prepared) => prepared,
@@ -1409,27 +1533,28 @@ pub fn resume_turn_durable_with_liveness(
                 } else {
                     ApprovalDisposition::Denied
                 };
-                match cas_checkpoint_stage(
-                    deps.approvals,
-                    &checkpoint,
+                let reserved = match reserve_executed_ownership(
+                    deps,
+                    cfg,
+                    &mut checkpoint,
                     generation,
-                    ApprovalStage::Executed {
-                        approved,
-                        results: results.clone(),
-                        interrupted,
-                        disposition: Some(disposition),
-                    },
+                    approved,
+                    results.clone(),
+                    interrupted,
+                    disposition,
+                    deps.clock.now_ms(),
+                    pid_alive,
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(reserved) => reserved,
+                    Err(err) => {
                         return ResumeReport::failed(
-                            Some(disposition),
+                            error_report_disposition(&err, disposition),
                             false,
-                            TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            err,
                         );
                     }
-                    Err(err) => return ResumeReport::failed(Some(disposition), false, err),
-                }
+                };
+                executed_reservation = reserved;
                 if needs_restore {
                     if let Some(msg) = checkpoint_assistant_message(&checkpoint) {
                         history.push(msg);
@@ -1456,6 +1581,10 @@ pub fn resume_turn_durable_with_liveness(
             results,
             interrupted,
             disposition: stored_disposition,
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
         } => {
             if answer.approved != approved {
                 return ResumeReport::failed(
@@ -1464,6 +1593,27 @@ pub fn resume_turn_durable_with_liveness(
                     TurnError::NotResumable(
                         "approval was already resolved with a different decision".into(),
                     ),
+                );
+            }
+            if is_execution_owner_live(
+                owner_pid,
+                &owner_host,
+                &claim_id,
+                lease_expires_at_ms,
+                deps.clock.now_ms(),
+                local_host_id(),
+                pid_alive,
+            ) {
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_execution_in_progress", Level::Warn)
+                        .attr("approval_id", checkpoint.id.as_str())
+                        .attr("owner_pid", owner_pid)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+                return ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
                 );
             }
             disposition = stored_disposition.unwrap_or_else(|| {
@@ -1478,30 +1628,21 @@ pub fn resume_turn_durable_with_liveness(
             match find_successor(
                 deps.approvals,
                 &cfg.session_id,
-                &checkpoint.id,
+                &checkpoint,
+                history,
                 deps.clock.now_ms(),
             ) {
                 Ok(Successor::Live(successor)) => {
-                    if !predecessor_has_tool_result_in_current_turn(
-                        history,
-                        &checkpoint,
-                        &successor,
-                    ) && let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint)
-                    {
-                        if needs_restore
-                            && let Some(msg) = checkpoint_assistant_message(&checkpoint)
-                        {
-                            history.push(msg);
-                        }
-                        history.push(Message::user(results));
-                    }
+                    let disp = successor.predecessor_disposition.unwrap_or(disposition);
                     return finish_dual_checkpoint_recovery(
                         deps,
                         cfg,
                         DualRecovery {
-                            predecessor: &checkpoint,
+                            predecessor: &mut checkpoint,
+                            predecessor_generation: generation,
+                            predecessor_results: Some(results),
                             successor,
-                            disposition,
+                            disposition: disp,
                         },
                         history,
                         &mut observer,
@@ -1509,6 +1650,10 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
                 Ok(Successor::Expired(stored_successor)) => {
+                    let disp = stored_successor
+                        .checkpoint
+                        .predecessor_disposition
+                        .unwrap_or(disposition);
                     return finish_expired_dual_checkpoint_recovery(
                         deps,
                         cfg,
@@ -1517,7 +1662,7 @@ pub fn resume_turn_durable_with_liveness(
                             predecessor_generation: generation,
                             predecessor_results: Some(results),
                             successor: stored_successor,
-                            disposition,
+                            disposition: disp,
                         },
                         history,
                         &mut observer,
@@ -1526,22 +1671,43 @@ pub fn resume_turn_durable_with_liveness(
                     );
                 }
                 Ok(Successor::None) => {}
-                Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+                Err(err) => {
+                    return ResumeReport::failed(
+                        error_report_disposition(&err, disposition),
+                        false,
+                        err,
+                    );
+                }
             }
-            deps.telemetry.emit(
-                event(deps, cfg, "approval_resumed_from_executed", Level::Info)
-                    .attr("approved", approved)
-                    .attr("tool", checkpoint.tool_call.name.as_str()),
-            );
             if current_turn_has_tool_result_for(history, &checkpoint) {
-                if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                    if let Err(err) = deps
-                        .approvals
-                        .retire_with_disposition(&checkpoint.id, disposition)
-                    {
-                        return ResumeReport::failed(Some(disposition), false, err.into());
+                if has_completed_assistant_reply(history) {
+                    match deps.approvals.retire_if_generation_with_disposition(
+                        &checkpoint.id,
+                        generation,
+                        disposition,
+                    ) {
+                        Ok(true) => {
+                            deps.telemetry.emit(
+                                event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                                    .attr("approved", approved)
+                                    .attr("tool", checkpoint.tool_call.name.as_str()),
+                            );
+                            if let Some(outcome) = completed_assistant_reply(history, &mut observer)
+                            {
+                                return ResumeReport::ok(Some(disposition), true, outcome);
+                            }
+                        }
+                        Ok(false) => {
+                            return ResumeReport::failed(
+                                None,
+                                false,
+                                TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                            );
+                        }
+                        Err(err) => {
+                            return ResumeReport::failed(Some(disposition), false, err.into());
+                        }
                     }
-                    return ResumeReport::ok(Some(disposition), true, outcome);
                 }
                 if history
                     .last()
@@ -1555,7 +1721,61 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                let reserved = match reserve_executed_ownership(
+                    deps,
+                    cfg,
+                    &mut checkpoint,
+                    generation,
+                    approved,
+                    results,
+                    interrupted,
+                    disposition,
+                    deps.clock.now_ms(),
+                    pid_alive,
+                ) {
+                    Ok(reserved) => reserved,
+                    Err(err) => {
+                        return ResumeReport::failed(
+                            error_report_disposition(&err, disposition),
+                            false,
+                            err,
+                        );
+                    }
+                };
+                executed_reservation = reserved;
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                        .attr("approved", approved)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
             } else if let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint) {
+                let reserved = match reserve_executed_ownership(
+                    deps,
+                    cfg,
+                    &mut checkpoint,
+                    generation,
+                    approved,
+                    results.clone(),
+                    interrupted,
+                    disposition,
+                    deps.clock.now_ms(),
+                    pid_alive,
+                ) {
+                    Ok(reserved) => reserved,
+                    Err(err) => {
+                        return ResumeReport::failed(
+                            error_report_disposition(&err, disposition),
+                            false,
+                            err,
+                        );
+                    }
+                };
+                executed_reservation = reserved;
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                        .attr("approved", approved)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
                 if needs_restore {
                     if let Some(msg) = checkpoint_assistant_message(&checkpoint) {
                         history.push(msg);
@@ -1570,19 +1790,71 @@ pub fn resume_turn_durable_with_liveness(
                 if let Err(err) = commit_step(history, &mut observer, &mut commit_history) {
                     return ResumeReport::failed(Some(disposition), false, err);
                 }
-            } else if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
-                if let Err(err) = deps
-                    .approvals
-                    .retire_with_disposition(&checkpoint.id, disposition)
-                {
-                    return ResumeReport::failed(Some(disposition), false, err.into());
+            } else if has_completed_assistant_reply(history) {
+                match deps.approvals.retire_if_generation_with_disposition(
+                    &checkpoint.id,
+                    generation,
+                    disposition,
+                ) {
+                    Ok(true) => {
+                        deps.telemetry.emit(
+                            event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                                .attr("approved", approved)
+                                .attr("tool", checkpoint.tool_call.name.as_str()),
+                        );
+                        if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                            return ResumeReport::ok(Some(disposition), true, outcome);
+                        }
+                    }
+                    Ok(false) => {
+                        return ResumeReport::failed(
+                            None,
+                            false,
+                            TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                        );
+                    }
+                    Err(err) => {
+                        return ResumeReport::failed(Some(disposition), false, err.into());
+                    }
                 }
-                return ResumeReport::ok(Some(disposition), true, outcome);
+                return ResumeReport::failed(
+                    Some(disposition),
+                    false,
+                    TurnError::NotResumable("pending call no longer matches history".into()),
+                );
             } else if !history.last().is_some_and(|m| m.role == Role::User) {
                 return ResumeReport::failed(
                     Some(disposition),
                     false,
                     TurnError::NotResumable("pending call no longer matches history".into()),
+                );
+            } else {
+                let reserved = match reserve_executed_ownership(
+                    deps,
+                    cfg,
+                    &mut checkpoint,
+                    generation,
+                    approved,
+                    results,
+                    interrupted,
+                    disposition,
+                    deps.clock.now_ms(),
+                    pid_alive,
+                ) {
+                    Ok(reserved) => reserved,
+                    Err(err) => {
+                        return ResumeReport::failed(
+                            error_report_disposition(&err, disposition),
+                            false,
+                            err,
+                        );
+                    }
+                };
+                executed_reservation = reserved;
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_resumed_from_executed", Level::Info)
+                        .attr("approved", approved)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
                 );
             }
         }
@@ -1594,29 +1866,53 @@ pub fn resume_turn_durable_with_liveness(
         predecessor_id: Some(checkpoint.id.as_str()),
         predecessor_disposition: Some(disposition),
     };
-    match drive(deps, cfg, history, &mut usage, &mut dctx) {
+    let (drive_res, final_gen) = drive_with_executed_heartbeat(
+        deps,
+        cfg,
+        &checkpoint,
+        &executed_reservation,
+        history,
+        &mut usage,
+        &mut dctx,
+    );
+    match drive_res {
         Ok(outcome) => {
-            if let Err(err) = deps
-                .approvals
-                .retire_with_disposition(&checkpoint.id, disposition)
-            {
-                return ResumeReport::failed(Some(disposition), false, err.into());
+            let retired = deps.approvals.retire_if_generation_with_disposition(
+                &checkpoint.id,
+                final_gen,
+                disposition,
+            );
+            drop(executed_reservation);
+            match retired {
+                Ok(true) => ResumeReport::ok(Some(disposition), true, outcome),
+                Ok(false) => ResumeReport::failed(
+                    None,
+                    false,
+                    TurnError::Approval(ApprovalError::AlreadyClaimed(checkpoint.id)),
+                ),
+                Err(err) => ResumeReport::failed(Some(disposition), false, err.into()),
             }
-            ResumeReport::ok(Some(disposition), true, outcome)
         }
         Err(err) => {
             if matches!(err, TurnError::HistoryPersist(_)) {
+                drop(executed_reservation);
                 // History commit failed: retain the checkpoint so retry never loses the
                 // executed or interrupted tool result.
                 return ResumeReport::failed(Some(disposition), false, err);
             }
             // The tool result (or interrupted recovery result) is already committed in
             // `history`; record the authoritative shared disposition and retire the spent
-            // checkpoint while preserving the model error for outage retry handling.
-            let retired = deps
-                .approvals
-                .retire_with_disposition(&checkpoint.id, disposition)
-                .is_ok();
+            // checkpoint conditionally on our generation while preserving the model error
+            // for outage retry handling.
+            let retired = matches!(
+                deps.approvals.retire_if_generation_with_disposition(
+                    &checkpoint.id,
+                    final_gen,
+                    disposition,
+                ),
+                Ok(true)
+            );
+            drop(executed_reservation);
             ResumeReport::failed(Some(disposition), retired, err)
         }
     }
@@ -1723,40 +2019,318 @@ fn cas_checkpoint_stage(
     Ok(store.compare_and_swap(expected_generation, &updated)?)
 }
 
+fn error_report_disposition(
+    err: &TurnError,
+    disposition: ApprovalDisposition,
+) -> Option<ApprovalDisposition> {
+    if matches!(err, TurnError::Approval(ApprovalError::AlreadyClaimed(_))) {
+        None
+    } else {
+        Some(disposition)
+    }
+}
+
+struct ExecutedReservation {
+    generation: u64,
+    claim_id: String,
+    _claim_guard: ActiveClaimGuard,
+}
+
+/// Atomically reserves exclusive recoverable [`ApprovalStage::Executed`] ownership on
+/// `checkpoint` before mutating or committing session history or entering post-tool `drive`.
+///
+/// - `Executing`: CAS `Executing(old_gen) -> Executed(this_owner, new_gen)` and hold an
+///   in-process [`ActiveClaimGuard`] until retirement completes.
+/// - `Executed(existing_owner)`: if `existing_owner` is live, immediately fails with
+///   [`ApprovalError::AlreadyClaimed`] without touching history or invoking `drive`; if dead
+///   or expired (or legacy unowned), requires winning an atomic
+///   `Executed(old_gen) -> Executed(this_owner, new_gen)` takeover CAS before mutating history
+///   or invoking `drive`.
+#[allow(clippy::too_many_arguments)]
+fn reserve_executed_ownership(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    checkpoint: &mut ApprovalCheckpoint,
+    generation: u64,
+    approved: bool,
+    results: Vec<ContentBlock>,
+    interrupted: bool,
+    disposition: ApprovalDisposition,
+    now_ms: u64,
+    pid_alive: PidLiveness<'_>,
+) -> Result<ExecutedReservation, TurnError> {
+    match &checkpoint.stage {
+        ApprovalStage::Executing { .. } => {}
+        ApprovalStage::Executed {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            ..
+        } => {
+            if is_execution_owner_live(
+                *owner_pid,
+                owner_host,
+                claim_id,
+                *lease_expires_at_ms,
+                now_ms,
+                local_host_id(),
+                pid_alive,
+            ) {
+                deps.telemetry.emit(
+                    event(deps, cfg, "approval_execution_in_progress", Level::Warn)
+                        .attr("approval_id", checkpoint.id.as_str())
+                        .attr("owner_pid", *owner_pid)
+                        .attr("tool", checkpoint.tool_call.name.as_str()),
+                );
+                return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+                    checkpoint.id.clone(),
+                )));
+            }
+        }
+        ApprovalStage::Pending | ApprovalStage::Expiring { .. } => {
+            return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+                checkpoint.id.clone(),
+            )));
+        }
+    }
+    let owner_pid = std::process::id();
+    let owner_host = local_host_id().to_string();
+    let claim_id = next_claim_id(deps.rng);
+    let lease_ms = cfg.execution_lease_ms.max(100);
+    let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let next_stage = ApprovalStage::executed(
+        approved,
+        results,
+        interrupted,
+        Some(disposition),
+        owner_pid,
+        owner_host,
+        claim_id.clone(),
+        lease_expires_at_ms,
+    );
+    match cas_checkpoint_stage(deps.approvals, checkpoint, generation, next_stage.clone()) {
+        Ok(true) => {
+            checkpoint.stage = next_stage;
+            Ok(ExecutedReservation {
+                generation: generation.saturating_add(1),
+                claim_id,
+                _claim_guard: claim_guard,
+            })
+        }
+        Ok(false) => Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+            checkpoint.id.clone(),
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
+/// Runs post-tool `drive` while periodically renewing the checkpoint's [`ApprovalStage::Executed`]
+/// lease in a scoped background heartbeat thread, returning the `drive` result alongside the
+/// latest store generation observed for our `claim_id`.
+fn drive_with_executed_heartbeat(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    checkpoint: &ApprovalCheckpoint,
+    reservation: &ExecutedReservation,
+    history: &mut Vec<Message>,
+    usage: &mut Usage,
+    dctx: &mut DriveContext<'_, '_, '_>,
+) -> (Result<TurnOutcome, TurnError>, u64) {
+    let lease_ms = cfg.execution_lease_ms.max(100);
+    let renew_interval = Duration::from_millis((lease_ms / 3).clamp(50, 30_000));
+    let retry_base = Duration::from_millis(
+        (u64::try_from(renew_interval.as_millis()).unwrap_or(u64::MAX) / 2).clamp(20, 250),
+    );
+    let retry_cap = Duration::from_secs(1).min(renew_interval.max(retry_base));
+    let gen_state = Mutex::new((reservation.generation, false));
+    let stop_cv = (Mutex::new(false), Condvar::new());
+    let outcome = std::thread::scope(|scope| {
+        let _stop_guard = HeartbeatStop(&stop_cv);
+        let approvals_ref = deps.approvals;
+        let clock_ref = deps.clock;
+        let cp_ref = checkpoint;
+        let claim_ref = reservation.claim_id.as_str();
+        let gen_ref = &gen_state;
+        let stop_ref = &stop_cv;
+        scope.spawn(move || {
+            let (lock, cv) = stop_ref;
+            let mut next_wait = renew_interval;
+            let mut backoff = retry_base;
+            loop {
+                let stopped = {
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (guard, _) = cv
+                        .wait_timeout_while(guard, next_wait, |s| !*s)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *guard
+                };
+                if stopped {
+                    break;
+                }
+                let mut state = gen_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                if *lock.lock().unwrap_or_else(PoisonError::into_inner) {
+                    break;
+                }
+                let (current_gen, gen_uncertain) = &mut *state;
+                if *gen_uncertain {
+                    match approvals_ref.get_with_generation(&cp_ref.id) {
+                        Ok(Some(stored)) => {
+                            let still_ours = matches!(
+                                &stored.checkpoint.stage,
+                                ApprovalStage::Executed {
+                                    claim_id: stored_claim,
+                                    ..
+                                } if stored_claim == claim_ref
+                            );
+                            if !still_ours {
+                                break;
+                            }
+                            *current_gen = stored.generation;
+                            *gen_uncertain = false;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            next_wait = backoff;
+                            backoff = backoff.saturating_mul(2).min(retry_cap);
+                            continue;
+                        }
+                    }
+                }
+                let mut renewed_stage = cp_ref.stage.clone();
+                if let ApprovalStage::Executed {
+                    lease_expires_at_ms,
+                    ..
+                } = &mut renewed_stage
+                {
+                    *lease_expires_at_ms = clock_ref.now_ms().saturating_add(lease_ms);
+                } else {
+                    break;
+                }
+                match cas_checkpoint_stage(approvals_ref, cp_ref, *current_gen, renewed_stage) {
+                    Ok(true) => {
+                        *current_gen = current_gen.saturating_add(1);
+                        next_wait = renew_interval;
+                        backoff = retry_base;
+                    }
+                    Ok(false) => match approvals_ref.get_with_generation(&cp_ref.id) {
+                        Ok(Some(stored)) => {
+                            let still_ours = matches!(
+                                &stored.checkpoint.stage,
+                                ApprovalStage::Executed {
+                                    claim_id: stored_claim,
+                                    ..
+                                } if stored_claim == claim_ref
+                            );
+                            if !still_ours {
+                                break;
+                            }
+                            *current_gen = stored.generation;
+                            *gen_uncertain = false;
+                            next_wait = backoff;
+                            backoff = backoff.saturating_mul(2).min(retry_cap);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            *gen_uncertain = true;
+                            next_wait = backoff;
+                            backoff = backoff.saturating_mul(2).min(retry_cap);
+                        }
+                    },
+                    Err(_) => {
+                        *gen_uncertain = true;
+                        next_wait = backoff;
+                        backoff = backoff.saturating_mul(2).min(retry_cap);
+                    }
+                }
+            }
+        });
+        drive(deps, cfg, history, usage, dctx)
+    });
+    let (mut final_gen, gen_uncertain) = *gen_state.lock().unwrap_or_else(PoisonError::into_inner);
+    if gen_uncertain
+        && let Ok(Some(stored)) = deps.approvals.get_with_generation(&checkpoint.id)
+        && matches!(
+            &stored.checkpoint.stage,
+            ApprovalStage::Executed {
+                claim_id: stored_claim,
+                ..
+            } if stored_claim.as_str() == reservation.claim_id
+        )
+    {
+        final_gen = stored.generation;
+    }
+    (outcome, final_gen)
+}
+
 enum Successor {
     None,
     Live(ApprovalCheckpoint),
     Expired(StoredApproval),
 }
 
+/// Strictly symmetric successor lookup matching [`find_retained_predecessor`]:
+/// 1. Matches any checkpoint `B` in `session_id` with explicit `B.predecessor_id == Some(A.id)`.
+/// 2. If none carries an explicit link, checks checkpoints `B` with `B.predecessor_id == None`
+///    whose causal predecessor (via the shared [`predecessor_causal_rank`] /
+///    [`is_legacy_retained_predecessor`] check) is `A`.
+/// 3. Re-fetches `B` via `get_with_generation`: if an observed successor `B` disappeared between
+///    `list_session` and `get_with_generation` (or has already moved to `Executing`/`Executed`),
+///    returns `Err(ApprovalError::AlreadyClaimed)` immediately rather than `Successor::None`.
 fn find_successor(
     store: &dyn ApprovalStore,
     session_id: &str,
-    predecessor_id: &str,
+    predecessor: &ApprovalCheckpoint,
+    history: &[Message],
     now_ms: u64,
 ) -> Result<Successor, TurnError> {
     let all = store.list_session(session_id)?;
-    let Some(cp) = all.into_iter().find(|cp| {
-        cp.id != predecessor_id
-            && (cp.stage.is_pending() || cp.stage.is_expiring())
-            && cp.predecessor_id.as_deref() == Some(predecessor_id)
-    }) else {
+    let explicit_match = all.iter().find(|cp| {
+        cp.id != predecessor.id && cp.predecessor_id.as_deref() == Some(predecessor.id.as_str())
+    });
+    let matched = explicit_match.or_else(|| {
+        let turn_start = current_turn_start(history);
+        all.iter().find(|cp| {
+            if cp.id == predecessor.id || cp.predecessor_id.is_some() {
+                return false;
+            }
+            if cp.stage.is_pending() || cp.stage.is_expiring() {
+                return is_legacy_retained_predecessor(&all, predecessor, cp, history);
+            }
+            if !is_legacy_retained_predecessor(&all, predecessor, cp, history) {
+                return false;
+            }
+            let same_batch = predecessor_causal_rank(predecessor, cp, history)
+                .is_some_and(|rank| rank.same_batch);
+            same_batch
+                || originating_assistant_index(history, cp).is_some_and(|idx| idx >= turn_start)
+        })
+    });
+    let Some(cp) = matched else {
         return Ok(Successor::None);
     };
-    if cp.stage.is_expiring() || now_ms >= cp.expires_at_ms {
-        let Some(stored) = store.get_with_generation(&cp.id)? else {
-            return Ok(Successor::None);
-        };
-        if stored.checkpoint.stage.is_expiring()
-            || (stored.checkpoint.stage.is_pending() && now_ms >= stored.checkpoint.expires_at_ms)
-        {
-            return Ok(Successor::Expired(stored));
-        }
+    if !(cp.stage.is_pending() || cp.stage.is_expiring()) {
         return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
-            stored.checkpoint.id,
+            cp.id.clone(),
         )));
     }
-    Ok(Successor::Live(cp))
+    let Some(stored) = store.get_with_generation(&cp.id)? else {
+        return Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+            cp.id.clone(),
+        )));
+    };
+    if stored.checkpoint.stage.is_expiring()
+        || (stored.checkpoint.stage.is_pending() && now_ms >= stored.checkpoint.expires_at_ms)
+    {
+        return Ok(Successor::Expired(stored));
+    }
+    if stored.checkpoint.stage.is_pending() {
+        return Ok(Successor::Live(stored.checkpoint));
+    }
+    Err(TurnError::Approval(ApprovalError::AlreadyClaimed(
+        stored.checkpoint.id,
+    )))
 }
 
 fn is_executed_or_executing(stage: &ApprovalStage) -> bool {
@@ -1989,6 +2563,51 @@ fn predecessor_causal_rank(
     })
 }
 
+/// Returns legacy candidate predecessor IDs for `successor` (`predecessor_id == None`) within
+/// `all`, ordered strictly by causal proximity descending (higher is causally nearer).
+fn ranked_legacy_predecessors(
+    all: &[ApprovalCheckpoint],
+    successor: &ApprovalCheckpoint,
+    history: &[Message],
+) -> Vec<(PredecessorRank, String)> {
+    let mut candidates: Vec<(PredecessorRank, String)> = all
+        .iter()
+        .filter_map(|cand| {
+            if cand.id == successor.id {
+                return None;
+            }
+            let rank = predecessor_causal_rank(cand, successor, history)?;
+            Some((rank, cand.id.clone()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.cmp(a));
+    candidates
+}
+
+/// Returns `true` iff legacy unlinked `successor` (`predecessor_id == None`) causally identifies
+/// `predecessor` as its highest-ranked retained predecessor among `all`, strictly symmetric with
+/// [`find_retained_predecessor`].
+fn is_legacy_retained_predecessor(
+    all: &[ApprovalCheckpoint],
+    predecessor: &ApprovalCheckpoint,
+    successor: &ApprovalCheckpoint,
+    history: &[Message],
+) -> bool {
+    if successor.id == predecessor.id || successor.predecessor_id.is_some() {
+        return false;
+    }
+    let Some(pred_rank) = predecessor_causal_rank(predecessor, successor, history) else {
+        return false;
+    };
+    !all.iter().any(|other| {
+        other.id != successor.id
+            && other.id != predecessor.id
+            && predecessor_causal_rank(other, successor, history).is_some_and(|other_rank| {
+                (other_rank, other.id.as_str()) > (pred_rank, predecessor.id.as_str())
+            })
+    })
+}
+
 /// Locates any retained predecessor checkpoint A left on disk when successor checkpoint B is
 /// targeted directly (for example via delayed CLI or control-API expiry), returning both the
 /// checkpoint and its store generation for generation-checked atomic dual retirement. Uses B's
@@ -2010,18 +2629,8 @@ fn find_retained_predecessor(
                 && is_executed_or_executing(&stored.checkpoint.stage)
         }));
     }
-    let mut candidates: Vec<(PredecessorRank, String)> = store
-        .list_session(session_id)?
-        .into_iter()
-        .filter_map(|cand| {
-            if cand.id == successor.id {
-                return None;
-            }
-            let rank = predecessor_causal_rank(&cand, successor, history)?;
-            Some((rank, cand.id))
-        })
-        .collect();
-    candidates.sort_by(|a, b| b.cmp(a));
+    let all = store.list_session(session_id)?;
+    let candidates = ranked_legacy_predecessors(&all, successor, history);
     for (_, cand_id) in candidates {
         if let Some(stored) = store.get_with_generation(&cand_id)?
             && stored.checkpoint.session_id == session_id
@@ -2047,6 +2656,7 @@ fn resolve_predecessor_disposition(
             results,
             interrupted,
             disposition,
+            ..
         } => disposition.unwrap_or_else(|| {
             if !*approved {
                 return ApprovalDisposition::Denied;
@@ -2202,7 +2812,9 @@ fn preserve_expired_checkpoint_in_history(
 }
 
 struct DualRecovery<'a> {
-    predecessor: &'a ApprovalCheckpoint,
+    predecessor: &'a mut ApprovalCheckpoint,
+    predecessor_generation: u64,
+    predecessor_results: Option<Vec<ContentBlock>>,
     successor: ApprovalCheckpoint,
     disposition: ApprovalDisposition,
 }
@@ -2217,9 +2829,76 @@ fn finish_dual_checkpoint_recovery(
 ) -> ResumeReport {
     let DualRecovery {
         predecessor,
+        predecessor_generation,
+        predecessor_results,
         successor,
         disposition,
     } = recovery;
+    let owner_pid = std::process::id();
+    let owner_host = local_host_id().to_string();
+    let claim_id = next_claim_id(deps.rng);
+    let lease_ms = cfg.execution_lease_ms.max(100);
+    let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
+    let next_stage = match &predecessor.stage {
+        ApprovalStage::Executing { approved, .. } => ApprovalStage::executing(
+            *approved,
+            owner_pid,
+            owner_host,
+            claim_id.clone(),
+            lease_expires_at_ms,
+        ),
+        ApprovalStage::Executed {
+            approved,
+            results,
+            interrupted,
+            ..
+        } => ApprovalStage::executed(
+            *approved,
+            results.clone(),
+            *interrupted,
+            Some(disposition),
+            owner_pid,
+            owner_host,
+            claim_id.clone(),
+            lease_expires_at_ms,
+        ),
+        ApprovalStage::Pending | ApprovalStage::Expiring { .. } => {
+            return ResumeReport::failed(
+                None,
+                false,
+                TurnError::Approval(ApprovalError::AlreadyClaimed(predecessor.id.clone())),
+            );
+        }
+    };
+    let claim_guard = ActiveClaimGuard::enter(claim_id);
+    match cas_checkpoint_stage(
+        deps.approvals,
+        predecessor,
+        predecessor_generation,
+        next_stage.clone(),
+    ) {
+        Ok(true) => {
+            predecessor.stage = next_stage;
+        }
+        Ok(false) => {
+            return ResumeReport::failed(
+                None,
+                false,
+                TurnError::Approval(ApprovalError::AlreadyClaimed(predecessor.id.clone())),
+            );
+        }
+        Err(err) => return ResumeReport::failed(Some(disposition), false, err),
+    }
+    let pred_gen = predecessor_generation.saturating_add(1);
+    if let Some(results) = predecessor_results
+        && !predecessor_has_tool_result_in_current_turn(history, predecessor, &successor)
+        && let Ok((_, needs_restore)) = prepare_pending_calls(history, predecessor)
+    {
+        if needs_restore && let Some(msg) = checkpoint_assistant_message(predecessor) {
+            history.push(msg);
+        }
+        history.push(Message::user(results));
+    }
     if let Some(msg) = checkpoint_assistant_message(&successor)
         && originating_assistant_index(history, &successor).is_none()
         && history.last().is_some_and(|m| m.role == Role::User)
@@ -2229,11 +2908,22 @@ fn finish_dual_checkpoint_recovery(
     if let Err(err) = commit_step(history, observer, commit_history) {
         return ResumeReport::failed(Some(disposition), false, err);
     }
-    if let Err(err) = deps
-        .approvals
-        .retire_with_disposition(&predecessor.id, disposition)
-    {
-        return ResumeReport::failed(Some(disposition), false, err.into());
+    let retired = deps.approvals.retire_if_generation_with_disposition(
+        &predecessor.id,
+        pred_gen,
+        disposition,
+    );
+    drop(claim_guard);
+    match retired {
+        Ok(true) => {}
+        Ok(false) => {
+            return ResumeReport::failed(
+                None,
+                false,
+                TurnError::Approval(ApprovalError::AlreadyClaimed(predecessor.id.clone())),
+            );
+        }
+        Err(err) => return ResumeReport::failed(Some(disposition), false, err.into()),
     }
     deps.telemetry.emit(
         event(deps, cfg, "approval_dual_checkpoint_recovered", Level::Info)
@@ -2706,6 +3396,12 @@ fn derive_successor_predecessor_disposition(
         )
     })
     .unwrap_or(ApprovalDisposition::Executed)
+}
+
+fn has_completed_assistant_reply(history: &[Message]) -> bool {
+    history
+        .last()
+        .is_some_and(|last| last.role == Role::Assistant && !last.has_tool_use())
 }
 
 fn completed_assistant_reply(
