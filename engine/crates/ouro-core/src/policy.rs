@@ -60,6 +60,40 @@ pub enum ApprovalDisposition {
     InterruptedUnknown,
 }
 
+/// Cross-process lease ownership metadata used to reserve a `Pending` successor checkpoint
+/// while its predecessor is completing live-successor recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionOwner {
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub owner_pid: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claim_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lease_expires_at_ms: u64,
+    /// Optional predecessor checkpoint ID whose live-successor recovery placed this hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_id: Option<String>,
+}
+
+/// Explicit role stamped onto an [`ApprovalStage::Expiring`] checkpoint so dead-owner crash
+/// recovery of dual-`Expiring` checkpoints never relies on legacy history heuristics that could
+/// reverse predecessor `A` and successor `B`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum ExpiringRole {
+    /// Standalone expired checkpoint with no paired predecessor or successor.
+    Standalone,
+    /// Retained predecessor checkpoint (`A`) reserved alongside an expired successor (`B`).
+    Predecessor {
+        successor_id: String,
+        disposition: ApprovalDisposition,
+    },
+    /// Expired successor checkpoint (`B`) reserved alongside its retained predecessor (`A`).
+    Successor { predecessor_id: String },
+}
+
 /// Durable progress of a suspended approval checkpoint across crash-restart boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
@@ -94,6 +128,10 @@ pub enum ApprovalStage {
         /// `commit_history` can still persist the predecessor's completed tool output.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preserved_results: Vec<ContentBlock>,
+        /// Explicit role stamped during expiry reservation so dead-owner recovery can never
+        /// reverse predecessor `A` and successor `B`. Legacy rows deserialize as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expiring_role: Option<ExpiringRole>,
     },
     /// The approved (or denied) step is currently executing; never start it a second time.
     /// Carries cross-process ownership and lease metadata so competing processes never treat
@@ -158,6 +196,7 @@ impl ApprovalStage {
             lease_expires_at_ms: 0,
             preserved_disposition: None,
             preserved_results: Vec::new(),
+            expiring_role: None,
         }
     }
 
@@ -175,6 +214,48 @@ impl ApprovalStage {
             lease_expires_at_ms,
             preserved_disposition: None,
             preserved_results: Vec::new(),
+            expiring_role: None,
+        }
+    }
+
+    /// Constructs a lease-owned standalone `Expiring` stage stamped with
+    /// [`ExpiringRole::Standalone`].
+    pub fn expiring_standalone(
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+    ) -> Self {
+        Self::Expiring {
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
+            expiring_role: Some(ExpiringRole::Standalone),
+        }
+    }
+
+    /// Constructs a lease-owned successor `Expiring` stage stamped with
+    /// [`ExpiringRole::Successor`].
+    pub fn expiring_successor(
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+        predecessor_id: impl Into<String>,
+    ) -> Self {
+        Self::Expiring {
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
+            expiring_role: Some(ExpiringRole::Successor {
+                predecessor_id: predecessor_id.into(),
+            }),
         }
     }
 
@@ -196,6 +277,34 @@ impl ApprovalStage {
             lease_expires_at_ms,
             preserved_disposition,
             preserved_results,
+            expiring_role: None,
+        }
+    }
+
+    /// Constructs a lease-owned predecessor `Expiring` stage stamped with explicit
+    /// [`ExpiringRole::Predecessor`] metadata so dead-owner crash recovery can never reverse
+    /// predecessor `A` and successor `B`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expiring_predecessor_for(
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+        successor_id: impl Into<String>,
+        disposition: ApprovalDisposition,
+        preserved_results: Vec<ContentBlock>,
+    ) -> Self {
+        Self::Expiring {
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+            preserved_disposition: Some(disposition),
+            preserved_results,
+            expiring_role: Some(ExpiringRole::Predecessor {
+                successor_id: successor_id.into(),
+                disposition,
+            }),
         }
     }
 
@@ -318,6 +427,11 @@ pub struct ApprovalCheckpoint {
     /// `is_error`, enabling truthful dual-checkpoint crash recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor_disposition: Option<ApprovalDisposition>,
+    /// Optional recoverable reservation placed on a `Pending` successor checkpoint while its
+    /// predecessor is completing live-successor recovery. Cleared atomically in the same
+    /// transaction that retires the predecessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hold: Option<ExecutionOwner>,
 }
 
 impl ApprovalCheckpoint {
@@ -352,6 +466,7 @@ impl ApprovalCheckpoint {
             assistant_message_index: None,
             predecessor_id: None,
             predecessor_disposition: None,
+            pending_hold: None,
         }
     }
 
@@ -363,6 +478,27 @@ impl ApprovalCheckpoint {
             &self.tool_call.input,
             &self.nonce,
         )
+    }
+
+    /// Returns the active lease `claim_id` currently owning this checkpoint, whether via an
+    /// active lifecycle stage (`Executing`, `Executed`, `Expiring`) or a live-successor
+    /// `pending_hold` on a `Pending` checkpoint.
+    pub fn active_claim_id(&self) -> Option<&str> {
+        match &self.stage {
+            ApprovalStage::Executing { claim_id, .. }
+            | ApprovalStage::Executed { claim_id, .. }
+            | ApprovalStage::Expiring { claim_id, .. }
+                if !claim_id.is_empty() =>
+            {
+                Some(claim_id.as_str())
+            }
+            ApprovalStage::Pending => self
+                .pending_hold
+                .as_ref()
+                .filter(|h| !h.claim_id.is_empty())
+                .map(|h| h.claim_id.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -493,6 +629,23 @@ pub trait ApprovalStore: Send + Sync {
     fn retire_many_with_dispositions(
         &self,
         entries: &[(&str, u64, ApprovalDisposition)],
+    ) -> Result<bool, ApprovalError>;
+
+    /// Atomically retires EVERY checkpoint in `retirements` (deleting each iff its stored
+    /// generation equals `expected_generation` and recording its [`ApprovalDisposition`]) AND
+    /// updates EVERY checkpoint in `updates` (swapping each iff its stored generation equals
+    /// `expected_generation`, advancing its generation by 1) inside ONE single all-or-nothing
+    /// transaction (or under a single store lock).
+    ///
+    /// Implementations MUST guarantee all-or-nothing atomicity across BOTH `retirements` and
+    /// `updates`: if any checkpoint ID appears more than once (within either slice or across
+    /// both), is missing, or has a generation different from `expected_generation`, ZERO
+    /// checkpoints may be deleted, ZERO checkpoints may be updated, ZERO dispositions may be
+    /// recorded, and the method must return `Ok(false)`.
+    fn retire_and_update_atomic(
+        &self,
+        retirements: &[(&str, u64, ApprovalDisposition)],
+        updates: &[(u64, &ApprovalCheckpoint)],
     ) -> Result<bool, ApprovalError>;
 }
 
@@ -707,15 +860,23 @@ impl ApprovalStore for MemoryApprovalStore {
         &self,
         entries: &[(&str, u64, ApprovalDisposition)],
     ) -> Result<bool, ApprovalError> {
-        if entries.is_empty() {
+        self.retire_and_update_atomic(entries, &[])
+    }
+
+    fn retire_and_update_atomic(
+        &self,
+        retirements: &[(&str, u64, ApprovalDisposition)],
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> Result<bool, ApprovalError> {
+        if retirements.is_empty() && updates.is_empty() {
             return Ok(true);
         }
         let mut guard = self
             .state
             .lock()
             .map_err(|e| ApprovalError::Store(e.to_string()))?;
-        let mut seen = HashSet::with_capacity(entries.len());
-        for &(id, expected_generation, _) in entries {
+        let mut seen = HashSet::with_capacity(retirements.len() + updates.len());
+        for &(id, expected_generation, _) in retirements {
             if id.is_empty() {
                 return Err(ApprovalError::Store(
                     "checkpoint id must not be empty".into(),
@@ -732,12 +893,35 @@ impl ApprovalStore for MemoryApprovalStore {
                 return Ok(false);
             }
         }
-        for &(id, _, disposition) in entries {
+        for &(expected_generation, updated) in updates {
+            if updated.id.is_empty() {
+                return Err(ApprovalError::Store(
+                    "checkpoint id must not be empty".into(),
+                ));
+            }
+            if !seen.insert(updated.id.as_str()) {
+                return Ok(false);
+            }
+            let matches = guard
+                .approvals
+                .get(&updated.id)
+                .is_some_and(|existing| existing.generation == expected_generation);
+            if !matches {
+                return Ok(false);
+            }
+        }
+        for &(id, _, disposition) in retirements {
             guard.approvals.remove(id);
             guard
                 .dispositions
                 .entry(id.to_string())
                 .or_insert(disposition);
+        }
+        for &(_, updated) in updates {
+            if let Some(existing) = guard.approvals.get_mut(&updated.id) {
+                existing.checkpoint = updated.clone();
+                existing.generation = existing.generation.saturating_add(1);
+            }
         }
         Ok(true)
     }
@@ -788,6 +972,9 @@ pub fn peek_answer_with_generation(
     let checkpoint = &stored.checkpoint;
     if checkpoint.stage.is_expiring() {
         return Err(ApprovalError::Expired);
+    }
+    if checkpoint.stage.is_pending() && checkpoint.pending_hold.is_some() {
+        return Err(ApprovalError::AlreadyClaimed(checkpoint.id.clone()));
     }
     if checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms {
         let removed = store.retire_if_generation_with_disposition(

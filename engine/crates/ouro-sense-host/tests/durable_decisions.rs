@@ -23,8 +23,8 @@ use ouro_core::policy::{
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{MemorySink, NullSink, TelemetryEvent};
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
-    resume_turn_observed, run_turn_observed,
+    HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps, TurnError, TurnObserver,
+    TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
 use ouro_sense_host::compose::{ChoiceOption, choice_card};
 use ouro_sense_host::friends::StaticFriends;
@@ -401,7 +401,9 @@ impl TurnRunner for CoreRunner {
             .get(session_id)
             .cloned()
             .unwrap_or_default();
-        let mut commit = |h: &[Message]| -> Result<(), String> {
+        let mut commit = |h: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             self.save(session_id, h);
             Ok(())
         };
@@ -1832,7 +1834,9 @@ impl TurnRunner for ChainDiskRunner {
         };
         let pred_snapshot = ApprovalStore::get(&self.store, &decision.checkpoint_id).unwrap();
         let mut history = self.load(session_id);
-        let mut commit = |h: &[Message]| -> Result<(), String> {
+        let mut commit = |h: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             self.save(session_id, h);
             Ok(())
         };
@@ -2323,7 +2327,11 @@ impl TurnRunner for TruthfulDiskRunner {
             actor_trust: decision.actor_trust,
         };
         let mut history = self.load(session_id);
-        let mut commit = |h: &[Message]| self.save(session_id, h);
+        let mut commit = |h: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            self.save(session_id, h).map_err(HistoryCommitError::Io)
+        };
         let report = resume_turn_durable(
             &deps,
             &cfg,
@@ -2883,7 +2891,12 @@ fn cross_process_cli_interrupted_recovery_persists_shared_disposition_for_sense_
         actor_trust: Trust::Family,
     };
     let mut cli_history = runner1.load("chat-dm:c1");
-    let mut cli_commit = |h: &[Message]| runner1.save("chat-dm:c1", h);
+    let mut cli_commit =
+        |h: &[Message], _fence: Option<&HistoryOwnershipFence>| -> Result<(), HistoryCommitError> {
+            runner1
+                .save("chat-dm:c1", h)
+                .map_err(HistoryCommitError::Io)
+        };
     let cli_report = resume_turn_durable(
         &cli_deps,
         &cli_cfg,
@@ -3665,7 +3678,9 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
                 .get(session_id)
                 .cloned()
                 .unwrap_or_default();
-            let mut commit = |h: &[Message]| -> Result<(), String> {
+            let mut commit = |h: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 self.histories
                     .lock()
                     .unwrap()
@@ -4491,7 +4506,9 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
                 .get(session_id)
                 .cloned()
                 .unwrap_or_default();
-            let mut commit = |h: &[Message]| -> Result<(), String> {
+            let mut commit = |h: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 self.histories
                     .lock()
                     .unwrap()
@@ -5096,6 +5113,13 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
             entries: &[(&str, u64, ApprovalDisposition)],
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 

@@ -1760,6 +1760,13 @@ fn resume_turn_cas_rejects_losing_concurrent_claimant_without_double_execution()
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 50}))]);
@@ -1869,7 +1876,9 @@ fn resume_turn_restores_missing_successor_assistant_message_and_handles_dual_che
 
     // Resume A -> yields successor checkpoint B carrying M2 and predecessor link.
     let mut committed_steps: Vec<Vec<Message>> = Vec::new();
-    let mut commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut commit = |msgs: &[Message],
+                      _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         committed_steps.push(msgs.to_vec());
         Ok(())
     };
@@ -1987,7 +1996,11 @@ fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoin
 
     // 1. Simulated history-persistence failure: checkpoint MUST be retained with interrupted
     // recovery evidence so retry does not lose it.
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io("disk full".into()))
+    };
     let mut failed_history = history.clone();
     let outage = OutageModel;
     let deps = TurnDeps {
@@ -2025,7 +2038,9 @@ fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoin
     // 2. Once history commit succeeds and the post-recovery model call hits an outage,
     // resume reports InterruptedUnknown so outage replay never misrepresents it as executed.
     let mut persisted: Vec<Message> = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -2387,7 +2402,11 @@ fn expired_dual_checkpoint_recovery_preserves_completed_predecessor_evidence_and
     // 1. Failing commit_history MUST retain BOTH B and A (never destroy A's completed evidence).
     let pre_crash_disk_history = vec![Message::user_text("pay both")];
     let mut failed_history = pre_crash_disk_history.clone();
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io("disk full".into()))
+    };
     let failed_report = resume_turn_durable(
         &rig.deps(),
         &cfg(),
@@ -2413,7 +2432,9 @@ fn expired_dual_checkpoint_recovery_preserves_completed_predecessor_evidence_and
     // 2. Succeeding commit_history durably preserves A's real completed output AND records B
     // as expired/skipped, without re-executing A, then cleanly retires both checkpoints.
     let mut persisted: Vec<Message> = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -2510,7 +2531,11 @@ fn expired_single_checkpoint_with_completed_results_preserves_evidence_before_de
     rig.clock.advance(cfg().approval_ttl_ms + 1);
 
     // Failing commit_history retains the expired checkpoint so completed read output isn't lost.
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("io error".into()) };
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io("io error".into()))
+    };
     let failed = resume_turn_durable(
         &rig.deps(),
         &cfg(),
@@ -2525,7 +2550,9 @@ fn expired_single_checkpoint_with_completed_results_preserves_evidence_before_de
 
     // Succeeding commit_history preserves the earlier completed result, records Expired, and retires.
     let mut persisted = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -2790,6 +2817,13 @@ fn heartbeat_renewal_retries_transient_store_errors_and_continues_renewing() {
             entries: &[(&str, u64, ApprovalDisposition)],
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -3205,7 +3239,11 @@ fn approved_checkpoint_tool_error_records_failed_disposition_across_post_tool_cr
         model: &outage,
         ..deps
     };
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io("disk full".into()))
+    };
     let mut failed_history = history.clone();
     let first = resume_turn_durable(
         &outage_deps,
@@ -3236,7 +3274,9 @@ fn approved_checkpoint_tool_error_records_failed_disposition_across_post_tool_cr
     // 2. Post-tool crash recovery: tool must NOT re-run, and disposition stays Failed when
     //    history commits and the checkpoint retires during a model outage.
     let mut persisted = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -3565,7 +3605,11 @@ fn post_tool_use_hook_blocking_succeeded_tool_still_records_executed_disposition
         model: &outage,
         ..deps
     };
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> { Err("disk full".into()) };
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io("disk full".into()))
+    };
     let mut failed_history = history.clone();
     let first = resume_turn_durable(
         &outage_deps,
@@ -3612,7 +3656,9 @@ fn post_tool_use_hook_blocking_succeeded_tool_still_records_executed_disposition
     // Post-tool crash recovery preserves Executed without re-running the tool and records
     // Executed in the shared store when retiring the checkpoint on model outage.
     let mut persisted = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -3947,6 +3993,13 @@ fn expired_dual_checkpoint_with_hook_blocked_predecessor_retires_both_atomically
             }
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     struct PayTool(AtomicUsize);
@@ -4239,6 +4292,13 @@ fn direct_expiry_of_successor_retires_stale_hook_blocked_predecessor_atomically_
                 ));
             }
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -4918,6 +4978,13 @@ fn expiry_reserves_expiring_ownership_blocks_concurrent_claim_and_recovers_crash
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     struct PayTool(AtomicUsize);
@@ -5023,7 +5090,9 @@ fn expiry_reserves_expiring_ownership_blocks_concurrent_claim_and_recovers_crash
         ..setup_deps
     };
     let commit_calls = AtomicUsize::new(0);
-    let mut spy_commit = |_msgs: &[Message]| -> Result<(), String> {
+    let mut spy_commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         commit_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -5082,8 +5151,12 @@ fn expiry_reserves_expiring_ownership_blocks_concurrent_claim_and_recovers_crash
         approvals: &crash_store,
         ..setup_deps
     };
-    let mut fail_commit = |_msgs: &[Message]| -> Result<(), String> {
-        Err("simulated crash after Expiring CAS before commit_history".into())
+    let mut fail_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        Err(HistoryCommitError::Io(
+            "simulated crash after Expiring CAS before commit_history".into(),
+        ))
     };
     let mut h_crash = history.clone();
     let crashed = resume_turn_durable_with_liveness(
@@ -5136,7 +5209,9 @@ fn expiry_reserves_expiring_ownership_blocks_concurrent_claim_and_recovers_crash
         ..setup_deps
     };
     let mut persisted = Vec::new();
-    let mut ok_commit = |msgs: &[Message]| -> Result<(), String> {
+    let mut ok_commit = |msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         persisted = msgs.to_vec();
         Ok(())
     };
@@ -5271,6 +5346,13 @@ fn direct_expiry_resolves_legacy_predecessor_across_intermediate_completed_tool_
                     .collect(),
             );
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -5615,6 +5697,13 @@ fn legacy_missing_step2_crash_after_pending_to_executing_cas_recovers_interrupte
             entries: &[(&str, u64, ApprovalDisposition)],
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -6011,7 +6100,9 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
             rng: &rng,
             cancel: &cancel,
         };
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             let _ = entered_tx.send(());
             release_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -6066,7 +6157,9 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
 
     // Process 2 attempts direct expired recovery on B while Process 1 holds live Expiring.
     let p2_commits = AtomicUsize::new(0);
-    let mut p2_commit = |_msgs: &[Message]| -> Result<(), String> {
+    let mut p2_commit = |_msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         p2_commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -6098,7 +6191,9 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
 
     // Process 3 attempts dual-expired recovery via predecessor A while Process 1 holds live Expiring on B.
     let p3_commits = AtomicUsize::new(0);
-    let mut p3_commit = |_msgs: &[Message]| -> Result<(), String> {
+    let mut p3_commit = |_msgs: &[Message],
+                         _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         p3_commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -6240,7 +6335,9 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
             rng: &rng,
             cancel: &cancel,
         };
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             let _ = solo_entered_tx.send(());
             solo_release_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -6264,7 +6361,9 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
         .expect("standalone Process 1 reserved Pending -> Expiring");
 
     let solo_p2_commits = AtomicUsize::new(0);
-    let mut solo_p2_commit = |_msgs: &[Message]| -> Result<(), String> {
+    let mut solo_p2_commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         solo_p2_commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -6388,6 +6487,13 @@ fn concurrent_dead_expiring_takeover_allows_single_history_writer() {
             entries: &[(&str, u64, ApprovalDisposition)],
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -6527,7 +6633,9 @@ fn concurrent_dead_expiring_takeover_allows_single_history_writer() {
                 cancel: &cancel,
             };
             let local_commits = AtomicUsize::new(0);
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 local_commits.fetch_add(1, Ordering::SeqCst);
                 total.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -6692,6 +6800,13 @@ fn legacy_predecessor_order_uses_current_turn_history_and_created_at_never_expir
                     .collect(),
             );
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -7158,7 +7273,9 @@ fn legacy_unlinked_successor_blocks_concurrent_predecessor_recovery() {
                 rng: &rng,
                 cancel: &cancel,
             };
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 let _ = p1_entered_tx.send(());
                 p1_release_rx
                     .recv_timeout(Duration::from_secs(5))
@@ -7201,7 +7318,9 @@ fn legacy_unlinked_successor_blocks_concurrent_predecessor_recovery() {
         let p2_model = Scripted::new(vec![say("competing reply must never run")]);
         let p2_clock = ManualClock::new(expired_now);
         let p2_commits = AtomicUsize::new(0);
-        let mut p2_commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut p2_commit = |_msgs: &[Message],
+                             _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             p2_commits.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -7364,6 +7483,13 @@ fn disappearing_successor_between_list_and_get_returns_already_claimed() {
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     let rig = Rig::new(vec![
@@ -7448,7 +7574,9 @@ fn disappearing_successor_between_list_and_get_returns_already_claimed() {
             cancel: &cancel,
         };
         let commits = AtomicUsize::new(0);
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             commits.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -7576,6 +7704,13 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     struct BarrierExecutedStore {
@@ -7648,6 +7783,13 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
             entries: &[(&str, u64, ApprovalDisposition)],
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
         }
     }
 
@@ -7745,7 +7887,9 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
             cancel: &cancel,
         };
         let commits = AtomicUsize::new(0);
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             commits.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -7840,7 +7984,9 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
                 cancel: &cancel,
             };
             let local_commits = AtomicUsize::new(0);
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 local_commits.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             };
@@ -7954,7 +8100,9 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
         cancel: &rig.cancel,
     };
     let live_commits = AtomicUsize::new(0);
-    let mut live_commit = |_msgs: &[Message]| -> Result<(), String> {
+    let mut live_commit = |_msgs: &[Message],
+                           _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
         live_commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -8065,6 +8213,13 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     let rig = Rig::new(vec![
@@ -8156,7 +8311,9 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
                 rng: &rng,
                 cancel: &cancel,
             };
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 p2_commits_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             };
@@ -8205,7 +8362,9 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
                 rng: &rng,
                 cancel: &cancel,
             };
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 let _ = p1_in_commit_tx.send(());
                 p1_release_rx
                     .recv_timeout(Duration::from_secs(5))
@@ -8330,7 +8489,9 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
                 rng: &rng,
                 cancel: &cancel,
             };
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 p1_commits_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             };
@@ -8379,7 +8540,9 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
                 rng: &rng,
                 cancel: &cancel,
             };
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 let _ = p2_in_commit_tx.send(());
                 p2_release_rx
                     .recv_timeout(Duration::from_secs(5))
@@ -8411,6 +8574,10 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
             ApprovalStage::Executed { .. }
         ));
         assert!(mid_b.checkpoint.stage.is_pending());
+        assert!(
+            mid_b.checkpoint.pending_hold.is_some(),
+            "live-successor pair CAS must reserve B with pending_hold while A commits history"
+        );
 
         // Release Process 1 against stale (B@1, A@1): must lose pair CAS immediately.
         let _ = p1_release_tx.send(());
@@ -8458,8 +8625,12 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
             .get_with_generation(&cp_b.id)
             .unwrap()
             .expect("B must remain cleanly Pending after live-successor recovery retires A");
-        assert_eq!(b_final.generation, 2);
+        assert_eq!(
+            b_final.generation, 3,
+            "atomic retire-A + unhold-B advances B from gen 2 (held) to gen 3 (unheld)"
+        );
         assert!(b_final.checkpoint.stage.is_pending());
+        assert_eq!(b_final.checkpoint.pending_hold, None);
         assert_eq!(shared_store.disposition(&cp_b.id).unwrap(), None);
     }
 
@@ -8651,6 +8822,13 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     let rig = Rig::new(vec![
@@ -8711,7 +8889,9 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
 
         let commit_calls = AtomicUsize::new(0);
         let clock_for_commit = Arc::clone(&clock);
-        let mut slow_initial_commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut slow_initial_commit = |_msgs: &[Message],
+                                       _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             let n = commit_calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 // Advance clock to 1_100 (original lease expires at 1_150) and wait for the
@@ -8806,7 +8986,9 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
             };
             let mut turn_cfg = cfg();
             turn_cfg.execution_lease_ms = 150;
-            let mut stalled_commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut stalled_commit = |_msgs: &[Message],
+                                      _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 let n = p1_commit_calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     let _ = entered_tx.send(());
@@ -9071,6 +9253,13 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
         ) -> Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     let rig = Rig::new(vec![
@@ -9161,7 +9350,9 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             };
             let mut turn_cfg = cfg();
             turn_cfg.execution_lease_ms = 150;
-            let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+            let mut commit = |_msgs: &[Message],
+                              _fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
                 p1_commits.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             };
@@ -9264,7 +9455,9 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             cancel: &rig.cancel,
         };
         let commit_calls = AtomicUsize::new(0);
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             commit_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -9390,7 +9583,9 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
         let mut turn_cfg = cfg();
         turn_cfg.max_parallel_reads = 1;
         let commit_calls = AtomicUsize::new(0);
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             commit_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -9461,7 +9656,9 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             cancel: &rig.cancel,
         };
         let commit_calls = AtomicUsize::new(0);
-        let mut commit = |_msgs: &[Message]| -> Result<(), String> {
+        let mut commit = |_msgs: &[Message],
+                          _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
             commit_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -9506,4 +9703,1166 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
         assert_eq!(shared_store.disposition(&cp_b.id).unwrap(), None);
         assert_eq!(shared_store.disposition(&cp_a.id).unwrap(), None);
     }
+}
+
+#[test]
+fn commit_history_receives_ownership_fence_and_maps_ownership_lost_to_already_claimed() {
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 10})),
+        call("t2", "send_money", json!({"amount": 20})),
+        say("done"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected successor B: {step_a:?}");
+    };
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let results_a = history[2].content.clone();
+    let pre_commit_history = history[..2].to_vec();
+
+    // 1. Single-checkpoint Executed commit receives the exact active `HistoryOwnershipFence`
+    //    matching the live store claim, and `HistoryCommitError::OwnershipLost` maps directly
+    //    to `ApprovalError::AlreadyClaimed` without entering `drive()` or retiring `A`.
+    {
+        let store = MemoryApprovalStore::default();
+        let mut unowned_a = (*cp_a).clone();
+        unowned_a.stage = ApprovalStage::executed_unowned(
+            true,
+            results_a.clone(),
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        store.put(&unowned_a).unwrap();
+
+        let model = Scripted::new(vec![say("must never run after OwnershipLost")]);
+        let clock = ManualClock::new(2_000);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &rig.tools,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: &store,
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+        let mut seen_fences: Vec<HistoryOwnershipFence> = Vec::new();
+        let mut commit = |_msgs: &[Message],
+                          fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            let f = fence
+                .expect("resume_turn_durable must pass active HistoryOwnershipFence")
+                .clone();
+            let stored = store.get(&cp_a.id).unwrap().unwrap();
+            assert_eq!(f.checkpoint_id, cp_a.id);
+            assert_eq!(f.secondary_checkpoint_id, None);
+            assert_eq!(stored.active_claim_id(), Some(f.claim_id.as_str()));
+            seen_fences.push(f);
+            Err(HistoryCommitError::OwnershipLost)
+        };
+        let mut h = pre_commit_history;
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            &ans_a,
+            TurnObserver::default(),
+            Some(&mut commit),
+            &|_| false,
+        );
+        assert_eq!(seen_fences.len(), 1);
+        assert!(
+            matches!(
+                report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_a.id
+            ),
+            "OwnershipLost must map directly to AlreadyClaimed, got {:?}",
+            report.result
+        );
+        assert!(!report.checkpoint_retired);
+        assert_eq!(report.disposition, None);
+        assert!(
+            model.seen.lock().unwrap().is_empty(),
+            "model must never run after OwnershipLost in commit_history"
+        );
+        assert!(store.get(&cp_a.id).unwrap().is_some());
+        assert_eq!(store.disposition(&cp_a.id).unwrap(), None);
+    }
+
+    // 2. Dual-Expiring commit passes BOTH `(B, A)` in `HistoryOwnershipFence` and maps
+    //    `OwnershipLost` directly to `AlreadyClaimed` without retiring either row.
+    {
+        let store = MemoryApprovalStore::default();
+        let mut unowned_a = (*cp_a).clone();
+        unowned_a.stage = ApprovalStage::executed_unowned(
+            true,
+            results_a,
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        store.put(&unowned_a).unwrap();
+        store.put(&cp_b).unwrap();
+
+        let model = Scripted::new(vec![]);
+        let clock = ManualClock::new(cp_b.expires_at_ms + 1);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &rig.tools,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: &store,
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+        let mut seen_fences: Vec<HistoryOwnershipFence> = Vec::new();
+        let mut commit = |_msgs: &[Message],
+                          fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            let f = fence
+                .expect("dual-Expiring commit must carry HistoryOwnershipFence")
+                .clone();
+            assert_eq!(f.checkpoint_id, cp_b.id);
+            assert_eq!(f.secondary_checkpoint_id.as_deref(), Some(cp_a.id.as_str()));
+            assert_eq!(f.entries().len(), 2);
+            seen_fences.push(f);
+            Err(HistoryCommitError::OwnershipLost)
+        };
+        let mut h = history;
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut commit),
+            &|_| false,
+        );
+        assert_eq!(seen_fences.len(), 1);
+        assert!(matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id
+        ));
+        assert!(!report.checkpoint_retired);
+        assert_eq!(report.disposition, None);
+        assert!(store.get(&cp_a.id).unwrap().is_some());
+        assert!(store.get(&cp_b.id).unwrap().is_some());
+        assert_eq!(store.disposition(&cp_a.id).unwrap(), None);
+        assert_eq!(store.disposition(&cp_b.id).unwrap(), None);
+    }
+}
+
+#[test]
+fn live_successor_pending_hold_blocks_fresh_generation_claim_until_atomic_retire_and_unhold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct CountingPayTool(Arc<AtomicUsize>);
+    impl ToolExecutor for CountingPayTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            if !ctx.approved {
+                return ToolOutcome::error("not approved");
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok(format!("wired {}", call.input["amount"]))
+        }
+    }
+
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 10})),
+        call("t2", "send_money", json!({"amount": 20})),
+        say("both done"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected successor B: {step_a:?}");
+    };
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let results_a = history[2].content.clone();
+
+    // Part 1: Process 1 reserves `(A@2 Executed(owner1), B@2 Pending { pending_hold: Some(owner1) })`
+    // and pauses inside `commit_history`. Process 2 reads the FRESH generation `B@2` and tries to
+    // approve/claim `B` (and Process 3 tries to expire `B@2`): BOTH must fail immediately with
+    // `AlreadyClaimed` (ZERO execution of B's tool, ZERO history writes!). Once Process 1 finishes
+    // atomic retire-A + unhold-B (`B@3`), Process 2 reading `B@3` approves and executes B cleanly.
+    {
+        let store = Arc::new(MemoryApprovalStore::default());
+        let mut unowned_a = (*cp_a).clone();
+        unowned_a.stage = ApprovalStage::executed_unowned(
+            true,
+            results_a.clone(),
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        store.put(&unowned_a).unwrap();
+        store.put(&cp_b).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let p1_store = Arc::clone(&store);
+        let p1_ans_a = ans_a.clone();
+        let mut p1_h = history[..2].to_vec();
+        let p1_seen_fence = Arc::new(Mutex::new(None));
+        let p1_seen_fence_ref = Arc::clone(&p1_seen_fence);
+
+        let p1 = std::thread::spawn(move || {
+            let model = Scripted::new(vec![]);
+            let tools = Tools::new();
+            let hooks = Hooks::empty();
+            let policy = PolicyEngine::default();
+            let sink = MemorySink::default();
+            let redactor = SecretRedactor::new();
+            let clock = ManualClock::new(2_000);
+            let rng = SeqRng::default();
+            let cancel = CancelToken::new();
+            let deps = TurnDeps {
+                model: &model,
+                tools: &tools,
+                hooks: &hooks,
+                policy: &policy,
+                approvals: p1_store.as_ref(),
+                telemetry: &sink,
+                redactor: &redactor,
+                clock: &clock,
+                rng: &rng,
+                cancel: &cancel,
+            };
+            let mut commit = |_msgs: &[Message],
+                              fence: Option<&HistoryOwnershipFence>|
+             -> Result<(), HistoryCommitError> {
+                *p1_seen_fence_ref.lock().unwrap() = fence.cloned();
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release Process 1 live-successor commit");
+                Ok(())
+            };
+            let report = resume_turn_durable_with_liveness(
+                &deps,
+                &cfg(),
+                &mut p1_h,
+                &p1_ans_a,
+                TurnObserver::default(),
+                Some(&mut commit),
+                &|_| false,
+            );
+            (report, p1_h)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Process 1 reserved (A@2, B@2 with pending_hold) and entered commit_history");
+
+        let mid_a = store.get_with_generation(&cp_a.id).unwrap().unwrap();
+        let mid_b = store.get_with_generation(&cp_b.id).unwrap().unwrap();
+        assert_eq!(mid_a.generation, 2);
+        assert_eq!(mid_b.generation, 2);
+        let holder = mid_b
+            .checkpoint
+            .pending_hold
+            .as_ref()
+            .expect("B@2 must carry active pending_hold while Process 1 commits A");
+        assert_eq!(
+            mid_a.checkpoint.active_claim_id(),
+            Some(holder.claim_id.as_str())
+        );
+        assert_eq!(holder.predecessor_id.as_deref(), Some(cp_a.id.as_str()));
+
+        // Process 2 reads FRESH generation `B@2` and tries to approve/claim B right now!
+        let b_runs = Arc::new(AtomicUsize::new(0));
+        let p2_commits = AtomicUsize::new(0);
+        let p2_tool = CountingPayTool(Arc::clone(&b_runs));
+        let p2_model = Scripted::new(vec![say("should not run while B is held")]);
+        let p2_clock = ManualClock::new(2_000);
+        let p2_deps = TurnDeps {
+            model: &p2_model,
+            tools: &p2_tool,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: store.as_ref(),
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &p2_clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+        let mut p2_commit = |_msgs: &[Message],
+                             _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            p2_commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let mut p2_h = history.clone();
+        let p2_report = resume_turn_durable_with_liveness(
+            &p2_deps,
+            &cfg(),
+            &mut p2_h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut p2_commit),
+            &|_| true,
+        );
+        assert!(
+            matches!(
+                p2_report.result,
+                Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id
+            ),
+            "approving held B@2 must fail immediately with AlreadyClaimed, got {:?}",
+            p2_report.result
+        );
+        assert!(!p2_report.checkpoint_retired);
+        assert_eq!(p2_report.disposition, None);
+        assert_eq!(
+            b_runs.load(Ordering::SeqCst),
+            0,
+            "B's consequential tool MUST NOT execute while B is held by A's live-successor recovery"
+        );
+        assert_eq!(p2_commits.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get_with_generation(&cp_b.id).unwrap().unwrap(), mid_b);
+
+        // Process 3 reads FRESH `B@2` with an expired clock and tries direct expiry: also blocked!
+        let p3_clock = ManualClock::new(cp_b.expires_at_ms + 1);
+        let p3_deps = TurnDeps {
+            clock: &p3_clock,
+            ..p2_deps
+        };
+        let mut p3_h = history.clone();
+        let p3_report = resume_turn_durable_with_liveness(
+            &p3_deps,
+            &cfg(),
+            &mut p3_h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut p2_commit),
+            &|_| true,
+        );
+        assert!(matches!(
+            p3_report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_b.id
+        ));
+        assert_eq!(p2_commits.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get_with_generation(&cp_b.id).unwrap().unwrap(), mid_b);
+
+        // Release Process 1: finishes fenced commit (carrying both A and B!) and atomically
+        // retires A + unholds B (`B@3`).
+        let _ = release_tx.send(());
+        let (p1_report, p1_final_h) = p1.join().unwrap();
+        assert!(
+            matches!(
+                p1_report.result,
+                Ok(TurnOutcome::AwaitingApproval(ref out_b)) if out_b.id == cp_b.id && out_b.pending_hold.is_none()
+            ),
+            "Process 1 must finish live-successor recovery cleanly: {p1_report:?}"
+        );
+        assert!(p1_report.checkpoint_retired);
+        assert_eq!(p1_report.disposition, Some(ApprovalDisposition::Executed));
+        let fence = p1_seen_fence.lock().unwrap().clone().unwrap();
+        assert_eq!(fence.checkpoint_id, cp_a.id);
+        assert_eq!(
+            fence.secondary_checkpoint_id.as_deref(),
+            Some(cp_b.id.as_str())
+        );
+        assert!(store.get(&cp_a.id).unwrap().is_none());
+        assert_eq!(
+            store.disposition(&cp_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed)
+        );
+        let b_unheld = store.get_with_generation(&cp_b.id).unwrap().unwrap();
+        assert_eq!(b_unheld.generation, 3);
+        assert!(b_unheld.checkpoint.stage.is_pending());
+        assert_eq!(b_unheld.checkpoint.pending_hold, None);
+
+        // NOW Process 2 reading unheld `B@3` approves and executes B cleanly!
+        let p2_model_ok = Scripted::new(vec![say("both done")]);
+        let p2_deps_ok = TurnDeps {
+            model: &p2_model_ok,
+            tools: &p2_tool,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: store.as_ref(),
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &p2_clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+        let mut p2_h_ok = p1_final_h;
+        let p2_ok = resume_turn_durable_with_liveness(
+            &p2_deps_ok,
+            &cfg(),
+            &mut p2_h_ok,
+            &ans_b,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                p2_ok.result,
+                Ok(TurnOutcome::Completed { ref text, .. }) if text == "both done"
+            ),
+            "unheld B@3 must execute cleanly after A retires: {p2_ok:?}"
+        );
+        assert!(p2_ok.checkpoint_retired);
+        assert_eq!(p2_ok.disposition, Some(ApprovalDisposition::Executed));
+        assert_eq!(b_runs.load(Ordering::SeqCst), 1);
+        assert!(store.get(&cp_b.id).unwrap().is_none());
+    }
+
+    // Part 2: Holder crashed mid-recovery while holding `(A, B)`: approving B directly sees the
+    // dead `pending_hold`, recovers & atomically retires A + unholds B first, and executes B!
+    {
+        let dead_pid = std::process::id().wrapping_add(77_777).max(2);
+        let store = MemoryApprovalStore::default();
+        let mut dead_a = (*cp_a).clone();
+        dead_a.stage = ApprovalStage::executed(
+            true,
+            results_a,
+            false,
+            Some(ApprovalDisposition::Executed),
+            dead_pid,
+            local_host_id(),
+            "dead-hold-claim",
+            999_999,
+        );
+        let mut held_b = (*cp_b).clone();
+        held_b.pending_hold = Some(ExecutionOwner {
+            owner_pid: dead_pid,
+            owner_host: local_host_id().to_string(),
+            claim_id: "dead-hold-claim".into(),
+            lease_expires_at_ms: 999_999,
+            predecessor_id: Some(cp_a.id.clone()),
+        });
+        store.put(&dead_a).unwrap();
+        store.put(&held_b).unwrap();
+
+        let b_runs = Arc::new(AtomicUsize::new(0));
+        let tool = CountingPayTool(Arc::clone(&b_runs));
+        let model = Scripted::new(vec![say("recovered dead hold")]);
+        let clock = ManualClock::new(2_000);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tool,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: &store,
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+        let mut h = history[..2].to_vec();
+        let report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut h,
+            &ans_b,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                report.result,
+                Ok(TurnOutcome::Completed { ref text, .. }) if text == "recovered dead hold"
+            ),
+            "dead pending_hold must recover A first and then execute B cleanly: {report:?}"
+        );
+        assert!(report.checkpoint_retired);
+        assert_eq!(report.disposition, Some(ApprovalDisposition::Executed));
+        assert_eq!(b_runs.load(Ordering::SeqCst), 1);
+        assert!(store.get(&cp_a.id).unwrap().is_none());
+        assert!(store.get(&cp_b.id).unwrap().is_none());
+        assert_eq!(
+            store.disposition(&cp_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed)
+        );
+        assert_eq!(
+            store.disposition(&cp_b.id).unwrap(),
+            Some(ApprovalDisposition::Executed)
+        );
+    }
+}
+
+#[test]
+fn expiring_role_prevents_reversal_on_identical_consecutive_legacy_batches() {
+    // Identical consecutive legacy batches scenario:
+    // Step 1 (`A`) and Step 2 (`B`) emit the EXACT same tool call (`t1`, `send_money`, amount 10),
+    // with ALL modern linkage/step-ID fields stripped (`assistant_message_id`,
+    // `assistant_message_index`, `created_at_ms`, `predecessor_id`, `predecessor_disposition`).
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 10})),
+        call("t1", "send_money", json!({"amount": 10})),
+        say("done"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let step_a = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &ans_a,
+        TurnObserver::default(),
+        None,
+    );
+    let Ok(TurnOutcome::AwaitingApproval(cp_b)) = step_a.result else {
+        panic!("expected identical-batch successor B: {step_a:?}");
+    };
+    let ans_b = ApprovalAnswer {
+        checkpoint_id: cp_b.id.clone(),
+        digest: cp_b.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    assert_eq!(cp_a.tool_call, cp_b.tool_call);
+    assert_eq!(history.len(), 4);
+    let results_a = history[2].content.clone();
+
+    // Strip all modern fields to produce legacy pre-upgrade checkpoints + legacy un-ID'd history.
+    let mut legacy_a = (*cp_a).clone();
+    legacy_a.stage = ApprovalStage::executed_unowned(
+        true,
+        results_a,
+        false,
+        Some(ApprovalDisposition::Executed),
+    );
+    legacy_a.assistant_message_id = None;
+    legacy_a.assistant_message_index = None;
+    legacy_a.created_at_ms = None;
+    if let Some(msg) = legacy_a.assistant_message.as_mut() {
+        msg.id = None;
+    }
+
+    let mut legacy_b = (*cp_b).clone();
+    legacy_b.predecessor_id = None;
+    legacy_b.predecessor_disposition = None;
+    legacy_b.assistant_message_id = None;
+    legacy_b.assistant_message_index = None;
+    legacy_b.created_at_ms = None;
+    if let Some(msg) = legacy_b.assistant_message.as_mut() {
+        msg.id = None;
+    }
+
+    let mut legacy_history = history;
+    for msg in &mut legacy_history {
+        msg.id = None;
+    }
+    let expired_now = legacy_b.expires_at_ms + 1;
+    let dead_pid = std::process::id().wrapping_add(66_666).max(2);
+
+    // Test BOTH Process 2 entry points after Process 1 crashes post-Expiring-CAS:
+    // entering via A AND entering via B MUST BOTH retire A as Executed and B as Expired!
+    for (label, target_predecessor) in [("recover-via-A", true), ("recover-via-B", false)] {
+        let store = MemoryApprovalStore::default();
+        store.put(&legacy_a).unwrap();
+        store.put(&legacy_b).unwrap();
+
+        let model = Scripted::new(vec![]);
+        let clock = ManualClock::new(expired_now);
+        let deps = TurnDeps {
+            model: &model,
+            tools: &rig.tools,
+            hooks: &rig.hooks,
+            policy: &rig.policy,
+            approvals: &store,
+            telemetry: &rig.sink,
+            redactor: &rig.redactor,
+            clock: &clock,
+            rng: &rig.rng,
+            cancel: &rig.cancel,
+        };
+
+        // Process 1 reserves `(A, B)` into `Expiring` (stamping explicit `ExpiringRole` on BOTH)
+        // and simulates a crash in `commit_history` before retiring them.
+        let mut fail_commit = |_msgs: &[Message],
+                               _fence: Option<&HistoryOwnershipFence>|
+         -> Result<(), HistoryCommitError> {
+            Err(HistoryCommitError::Io(
+                "simulated Process 1 crash after dual Expiring CAS".into(),
+            ))
+        };
+        let mut p1_h = legacy_history.clone();
+        let p1_report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut p1_h,
+            &ans_b,
+            TurnObserver::default(),
+            Some(&mut fail_commit),
+            &|_| false,
+        );
+        assert!(matches!(
+            p1_report.result,
+            Err(TurnError::HistoryPersist(_))
+        ));
+        assert!(!p1_report.checkpoint_retired);
+
+        // Verify Process 1 stamped explicit `ExpiringRole::Predecessor` on A and
+        // `ExpiringRole::Successor` on B, then mark Process 1's PID dead.
+        let mut crashed_a = store.get(&legacy_a.id).unwrap().unwrap();
+        let mut crashed_b = store.get(&legacy_b.id).unwrap().unwrap();
+        assert!(
+            matches!(
+                crashed_a.stage,
+                ApprovalStage::Expiring {
+                    expiring_role: Some(ExpiringRole::Predecessor {
+                        ref successor_id,
+                        disposition: ApprovalDisposition::Executed,
+                    }),
+                    ..
+                } if successor_id == &legacy_b.id
+            ),
+            "{label}: A must carry ExpiringRole::Predecessor, got {:?}",
+            crashed_a.stage
+        );
+        assert!(
+            matches!(
+                crashed_b.stage,
+                ApprovalStage::Expiring {
+                    expiring_role: Some(ExpiringRole::Successor { ref predecessor_id }),
+                    ..
+                } if predecessor_id == &legacy_a.id
+            ),
+            "{label}: B must carry ExpiringRole::Successor, got {:?}",
+            crashed_b.stage
+        );
+        if let ApprovalStage::Expiring {
+            ref mut owner_pid, ..
+        } = crashed_a.stage
+        {
+            *owner_pid = dead_pid;
+        }
+        if let ApprovalStage::Expiring {
+            ref mut owner_pid, ..
+        } = crashed_b.stage
+        {
+            *owner_pid = dead_pid;
+        }
+        store.put(&crashed_a).unwrap();
+        store.put(&crashed_b).unwrap();
+
+        // Process 2 recovers from the crashed dual-Expiring pair starting from A or from B.
+        let mut p2_h = legacy_history.clone();
+        let ans = if target_predecessor { &ans_a } else { &ans_b };
+        let p2_report = resume_turn_durable_with_liveness(
+            &deps,
+            &cfg(),
+            &mut p2_h,
+            ans,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                p2_report.result,
+                Err(TurnError::Approval(ApprovalError::Expired))
+            ),
+            "{label}: Process 2 must complete dual-Expiring recovery cleanly, got {:?}",
+            p2_report.result
+        );
+        assert!(p2_report.checkpoint_retired, "{label}");
+        assert_eq!(
+            p2_report.disposition,
+            Some(if target_predecessor {
+                ApprovalDisposition::Executed
+            } else {
+                ApprovalDisposition::Expired
+            }),
+            "{label}: reported disposition must match targeted checkpoint's true role"
+        );
+        assert!(store.get(&legacy_a.id).unwrap().is_none(), "{label}");
+        assert!(store.get(&legacy_b.id).unwrap().is_none(), "{label}");
+        assert_eq!(
+            store.disposition(&legacy_a.id).unwrap(),
+            Some(ApprovalDisposition::Executed),
+            "{label}: predecessor A MUST ALWAYS retire as Executed (NEVER reversed to Expired)"
+        );
+        assert_eq!(
+            store.disposition(&legacy_b.id).unwrap(),
+            Some(ApprovalDisposition::Expired),
+            "{label}: successor B MUST ALWAYS retire as Expired (NEVER reversed to Executed)"
+        );
+    }
+}
+
+#[test]
+fn executing_stage_ownership_fence_blocks_subsequent_tool_in_approved_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TakeoverOnApprovedTool {
+        executed: Mutex<Vec<String>>,
+        store: Arc<MemoryApprovalStore>,
+        checkpoint_id: String,
+    }
+
+    impl ToolExecutor for TakeoverOnApprovedTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("send_money", "pay", json!({}))
+                    .with_effect(Effect::Consequential, true),
+                ToolDescriptor::new("read_file", "read", json!({})),
+            ]
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            self.executed.lock().unwrap().push(call.id.clone());
+            if call.id == "pay-1" {
+                assert!(ctx.approved);
+                // Another host takes over the `Executing` checkpoint between tool 1 and tool 2!
+                let cur = self
+                    .store
+                    .get_with_generation(&self.checkpoint_id)
+                    .unwrap()
+                    .unwrap();
+                let mut remote = cur.checkpoint.clone();
+                remote.stage = ApprovalStage::executing(
+                    true,
+                    77_777,
+                    "remote-host-exec",
+                    "remote-exec-claim",
+                    999_999,
+                );
+                assert!(
+                    self.store
+                        .compare_and_swap(cur.generation, &remote)
+                        .unwrap()
+                );
+            }
+            ToolOutcome::ok("ok")
+        }
+    }
+
+    let store = Arc::new(MemoryApprovalStore::default());
+    let two_tools = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "pay-1",
+            "send_money",
+            json!({"amount": 10}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "read-2",
+            "read_file",
+            json!({"path": "secret.txt"}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let model = Scripted::new(vec![two_tools, say("step 2 must never run")]);
+    let hooks = Hooks::empty();
+    let policy = PolicyEngine::default();
+    let sink = MemorySink::default();
+    let redactor = SecretRedactor::new();
+    let clock = ManualClock::new(2_000);
+    let rng = SeqRng::default();
+    let cancel = CancelToken::new();
+
+    let setup_tools = TakeoverOnApprovedTool {
+        executed: Mutex::new(Vec::new()),
+        store: Arc::clone(&store),
+        checkpoint_id: String::new(),
+    };
+    let setup_deps = TurnDeps {
+        model: &model,
+        tools: &setup_tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: store.as_ref(),
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &setup_deps,
+        &cfg(),
+        &mut history,
+        Message::user_text("pay then read"),
+    )
+    .unwrap() else {
+        panic!("expected approval checkpoint");
+    };
+
+    let tools = TakeoverOnApprovedTool {
+        executed: Mutex::new(Vec::new()),
+        store: Arc::clone(&store),
+        checkpoint_id: cp.id.clone(),
+    };
+    let deps = TurnDeps {
+        tools: &tools,
+        ..setup_deps
+    };
+    let ans = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let commit_calls = AtomicUsize::new(0);
+    let mut commit = |_msgs: &[Message],
+                      _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        commit_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let report = resume_turn_durable_with_liveness(
+        &deps,
+        &cfg(),
+        &mut history,
+        &ans,
+        TurnObserver::default(),
+        Some(&mut commit),
+        &|_| false,
+    );
+    assert!(
+        matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp.id
+        ),
+        "mid-batch takeover during Executing must return AlreadyClaimed, got {:?}",
+        report.result
+    );
+    assert!(!report.checkpoint_retired);
+    assert_eq!(report.disposition, None);
+    assert_eq!(
+        *tools.executed.lock().unwrap(),
+        vec!["pay-1".to_string()],
+        "tool 2 MUST NOT execute after Executing ownership takeover"
+    );
+    assert_eq!(commit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(model.seen.lock().unwrap().len(), 1);
+    let after = store.get_with_generation(&cp.id).unwrap().unwrap();
+    assert_eq!(
+        after.checkpoint.active_claim_id(),
+        Some("remote-exec-claim")
+    );
+    assert_eq!(store.disposition(&cp.id).unwrap(), None);
+}
+
+#[test]
+fn parallel_read_workers_verify_ownership_fence_before_each_tool_execute() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ParallelWorkerFenceStore {
+        inner: Arc<MemoryApprovalStore>,
+        takeover_done_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        worker_checked_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl ApprovalStore for ParallelWorkerFenceStore {
+        fn put(&self, c: &ApprovalCheckpoint) -> Result<(), ApprovalError> {
+            self.inner.put(c)
+        }
+        fn get(&self, id: &str) -> Result<Option<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.get(id)
+        }
+        fn get_with_generation(&self, id: &str) -> Result<Option<StoredApproval>, ApprovalError> {
+            // Pause the spawned parallel worker thread (`ouro-tool`) right inside its per-worker
+            // `ownership_fence.verify_still_owner()` call until the other worker finishes the
+            // remote takeover, proving per-worker verification catches the takeover synchronously
+            // between heartbeat ticks and refuses to dispatch the stale read!
+            if std::thread::current().name() == Some("ouro-tool") {
+                if let Some(rx) = self.takeover_done_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                if let Some(tx) = self.worker_checked_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            self.inner.get_with_generation(id)
+        }
+        fn compare_and_swap(
+            &self,
+            expected_generation: u64,
+            updated: &ApprovalCheckpoint,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap(expected_generation, updated)
+        }
+        fn compare_and_swap_many(
+            &self,
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap_many(updates)
+        }
+        fn remove_if_generation(
+            &self,
+            id: &str,
+            expected_generation: u64,
+        ) -> Result<bool, ApprovalError> {
+            self.inner.remove_if_generation(id, expected_generation)
+        }
+        fn list_session(&self, session_id: &str) -> Result<Vec<ApprovalCheckpoint>, ApprovalError> {
+            self.inner.list_session(session_id)
+        }
+        fn remove(&self, id: &str) -> Result<(), ApprovalError> {
+            self.inner.remove(id)
+        }
+        fn record_disposition(
+            &self,
+            checkpoint_id: &str,
+            disposition: ApprovalDisposition,
+        ) -> Result<(), ApprovalError> {
+            self.inner.record_disposition(checkpoint_id, disposition)
+        }
+        fn disposition(
+            &self,
+            checkpoint_id: &str,
+        ) -> Result<Option<ApprovalDisposition>, ApprovalError> {
+            self.inner.disposition(checkpoint_id)
+        }
+        fn retire_many_with_dispositions(
+            &self,
+            entries: &[(&str, u64, ApprovalDisposition)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_many_with_dispositions(entries)
+        }
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
+    }
+
+    struct TakeoverOnFirstParallelRead {
+        executed: Mutex<Vec<String>>,
+        took_over: AtomicBool,
+        store: Arc<MemoryApprovalStore>,
+        checkpoint_id: String,
+        results: Vec<ContentBlock>,
+        takeover_done_tx: Mutex<Option<mpsc::Sender<()>>>,
+        worker_checked_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ToolExecutor for TakeoverOnFirstParallelRead {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("read_file", "read", json!({}))]
+        }
+
+        fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+            self.executed.lock().unwrap().push(call.id.clone());
+            if !self.took_over.swap(true, Ordering::SeqCst) {
+                let cur = self
+                    .store
+                    .get_with_generation(&self.checkpoint_id)
+                    .unwrap()
+                    .unwrap();
+                let mut remote = cur.checkpoint.clone();
+                remote.stage = ApprovalStage::executed(
+                    true,
+                    self.results.clone(),
+                    false,
+                    Some(ApprovalDisposition::Executed),
+                    91_919,
+                    "remote-host-parallel",
+                    "remote-claim-parallel",
+                    999_999,
+                );
+                assert!(
+                    self.store
+                        .compare_and_swap(cur.generation, &remote)
+                        .unwrap()
+                );
+                if let Some(tx) = self.takeover_done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.worker_checked_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_millis(200));
+                }
+            }
+            ToolOutcome::ok("read-ok")
+        }
+    }
+
+    let rig = Rig::new(vec![
+        call("t1", "send_money", json!({"amount": 10})),
+        say("done"),
+    ]);
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp_a) =
+        run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+    else {
+        panic!("expected approval A");
+    };
+    let ans_a = ApprovalAnswer {
+        checkpoint_id: cp_a.id.clone(),
+        digest: cp_a.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let results_a = vec![ContentBlock::tool_result("t1", "wired 10", false)];
+    let mut history_with_result = history;
+    history_with_result.push(Message::user(results_a.clone()));
+
+    let shared_store = Arc::new(MemoryApprovalStore::default());
+    let mut unowned_executed = (*cp_a).clone();
+    unowned_executed.stage = ApprovalStage::executed_unowned(
+        true,
+        results_a.clone(),
+        false,
+        Some(ApprovalDisposition::Executed),
+    );
+    shared_store.put(&unowned_executed).unwrap();
+
+    let (takeover_done_tx, takeover_done_rx) = mpsc::channel();
+    let (worker_checked_tx, worker_checked_rx) = mpsc::channel();
+    let fenced_store = ParallelWorkerFenceStore {
+        inner: Arc::clone(&shared_store),
+        takeover_done_rx: Mutex::new(Some(takeover_done_rx)),
+        worker_checked_tx: Mutex::new(Some(worker_checked_tx)),
+    };
+    let parallel_reads = vec![
+        ModelEvent::Block(ContentBlock::tool_use(
+            "read-1",
+            "read_file",
+            json!({"path": "a.txt"}),
+        )),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "read-2",
+            "read_file",
+            json!({"path": "b.txt"}),
+        )),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ];
+    let model = Scripted::new(vec![parallel_reads, say("step 2 must never run")]);
+    let tools = TakeoverOnFirstParallelRead {
+        executed: Mutex::new(Vec::new()),
+        took_over: AtomicBool::new(false),
+        store: Arc::clone(&shared_store),
+        checkpoint_id: cp_a.id.clone(),
+        results: results_a,
+        takeover_done_tx: Mutex::new(Some(takeover_done_tx)),
+        worker_checked_rx: Mutex::new(Some(worker_checked_rx)),
+    };
+    let clock = ManualClock::new(2_000);
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tools,
+        hooks: &rig.hooks,
+        policy: &rig.policy,
+        approvals: &fenced_store,
+        telemetry: &rig.sink,
+        redactor: &rig.redactor,
+        clock: &clock,
+        rng: &rig.rng,
+        cancel: &rig.cancel,
+    };
+    let mut turn_cfg = cfg();
+    // Explicitly test real parallel worker dispatch (`max_parallel_reads >= 2`, NOT 1!).
+    turn_cfg.max_parallel_reads = 2;
+    let commit_calls = AtomicUsize::new(0);
+    let mut commit = |_msgs: &[Message],
+                      _fence: Option<&HistoryOwnershipFence>|
+     -> Result<(), HistoryCommitError> {
+        commit_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let mut h = history_with_result;
+    let report = resume_turn_durable_with_liveness(
+        &deps,
+        &turn_cfg,
+        &mut h,
+        &ans_a,
+        TurnObserver::default(),
+        Some(&mut commit),
+        &|_| false,
+    );
+    assert!(
+        matches!(
+            report.result,
+            Err(TurnError::Approval(ApprovalError::AlreadyClaimed(ref id))) if id == &cp_a.id
+        ),
+        "per-worker parallel read fence must catch takeover synchronously, got {:?}",
+        report.result
+    );
+    assert!(!report.checkpoint_retired);
+    assert_eq!(report.disposition, None);
+    assert_eq!(
+        tools.executed.lock().unwrap().len(),
+        1,
+        "only the first parallel read may execute before takeover; the second parallel read worker MUST abort before invoking tools.execute"
+    );
+    assert_eq!(commit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(model.seen.lock().unwrap().len(), 1);
+    let after = shared_store.get_with_generation(&cp_a.id).unwrap().unwrap();
+    assert_eq!(
+        after.checkpoint.active_claim_id(),
+        Some("remote-claim-parallel")
+    );
+    assert_eq!(shared_store.disposition(&cp_a.id).unwrap(), None);
 }
