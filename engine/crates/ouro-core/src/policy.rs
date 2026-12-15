@@ -84,6 +84,16 @@ pub enum ApprovalStage {
         claim_id: String,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         lease_expires_at_ms: u64,
+        /// Preserved authoritative disposition when a retained predecessor checkpoint transitions
+        /// into `Expiring` during atomic dual-checkpoint expiry, so crash recovery never loses
+        /// the predecessor's true outcome (`Executed`, `Denied`, `Failed`, etc.).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preserved_disposition: Option<ApprovalDisposition>,
+        /// Preserved completed tool results when an `Executed` predecessor transitions into
+        /// `Expiring` during atomic dual-checkpoint expiry, so crash recovery before
+        /// `commit_history` can still persist the predecessor's completed tool output.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserved_results: Vec<ContentBlock>,
     },
     /// The approved (or denied) step is currently executing; never start it a second time.
     /// Carries cross-process ownership and lease metadata so competing processes never treat
@@ -146,6 +156,8 @@ impl ApprovalStage {
             owner_host: String::new(),
             claim_id: String::new(),
             lease_expires_at_ms: 0,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
         }
     }
 
@@ -161,6 +173,29 @@ impl ApprovalStage {
             owner_host: owner_host.into(),
             claim_id: claim_id.into(),
             lease_expires_at_ms,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
+        }
+    }
+
+    /// Constructs a lease-owned `Expiring` stage for a retained predecessor checkpoint reserved
+    /// alongside an expired successor, preserving its authoritative disposition and any
+    /// uncommitted tool results across crash recovery.
+    pub fn expiring_predecessor(
+        owner_pid: u32,
+        owner_host: impl Into<String>,
+        claim_id: impl Into<String>,
+        lease_expires_at_ms: u64,
+        preserved_disposition: Option<ApprovalDisposition>,
+        preserved_results: Vec<ContentBlock>,
+    ) -> Self {
+        Self::Expiring {
+            owner_pid,
+            owner_host: owner_host.into(),
+            claim_id: claim_id.into(),
+            lease_expires_at_ms,
+            preserved_disposition,
+            preserved_results,
         }
     }
 
@@ -376,6 +411,18 @@ pub trait ApprovalStore: Send + Sync {
         expected_generation: u64,
         updated: &ApprovalCheckpoint,
     ) -> Result<bool, ApprovalError>;
+    /// Atomically updates EVERY listed `(expected_generation, updated)` checkpoint iff EVERY
+    /// checkpoint exists and its stored generation equals `expected_generation`, advancing
+    /// every updated row's generation by 1 inside a single all-or-nothing transaction (or
+    /// under a single store lock).
+    ///
+    /// Implementations MUST guarantee all-or-nothing atomicity across all entries: if any
+    /// entry is duplicated, missing, or has a generation different from `expected_generation`,
+    /// no checkpoint may be mutated and the method must return `Ok(false)`.
+    fn compare_and_swap_many(
+        &self,
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> Result<bool, ApprovalError>;
     /// Atomically removes `id` only if its stored row is still at `expected_generation`.
     fn remove_if_generation(
         &self,
@@ -515,6 +562,44 @@ impl ApprovalStore for MemoryApprovalStore {
         }
         existing.checkpoint = updated.clone();
         existing.generation = existing.generation.saturating_add(1);
+        Ok(true)
+    }
+
+    fn compare_and_swap_many(
+        &self,
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> Result<bool, ApprovalError> {
+        if updates.is_empty() {
+            return Ok(true);
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| ApprovalError::Store(e.to_string()))?;
+        let mut seen = HashSet::with_capacity(updates.len());
+        for &(expected_generation, updated) in updates {
+            if updated.id.is_empty() {
+                return Err(ApprovalError::Store(
+                    "checkpoint id must not be empty".into(),
+                ));
+            }
+            if !seen.insert(updated.id.as_str()) {
+                return Ok(false);
+            }
+            let matches = guard
+                .approvals
+                .get(&updated.id)
+                .is_some_and(|existing| existing.generation == expected_generation);
+            if !matches {
+                return Ok(false);
+            }
+        }
+        for &(_, updated) in updates {
+            if let Some(existing) = guard.approvals.get_mut(&updated.id) {
+                existing.checkpoint = updated.clone();
+                existing.generation = existing.generation.saturating_add(1);
+            }
+        }
         Ok(true)
     }
 

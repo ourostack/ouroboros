@@ -12,6 +12,31 @@ use std::time::{Duration, Instant};
 struct TurnSignals {
     cancelled: AtomicBool,
     steering: Mutex<Vec<String>>,
+    parent: Option<Arc<TurnSignals>>,
+}
+
+impl TurnSignals {
+    fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut cur = self.parent.as_deref();
+        while let Some(parent) = cur {
+            if parent.cancelled.load(Ordering::SeqCst) {
+                return true;
+            }
+            cur = parent.parent.as_deref();
+        }
+        false
+    }
+
+    fn root(&self) -> &TurnSignals {
+        let mut cur = self;
+        while let Some(parent) = cur.parent.as_deref() {
+            cur = parent;
+        }
+        cur
+    }
 }
 
 /// The control handle a host shares with a running turn (clones share one state). `cancel`
@@ -25,12 +50,23 @@ impl CancelToken {
         Self::default()
     }
 
+    /// Returns a child token that observes cancellation from `self` and shares `self`'s
+    /// steering queue, while allowing local cancellation (such as ownership-fence loss)
+    /// without cancelling `self`.
+    pub fn child(&self) -> Self {
+        Self(Arc::new(TurnSignals {
+            cancelled: AtomicBool::new(false),
+            steering: Mutex::new(Vec::new()),
+            parent: Some(Arc::clone(&self.0)),
+        }))
+    }
+
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::SeqCst)
+        self.0.is_cancelled()
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.
@@ -54,6 +90,7 @@ impl CancelToken {
 
     fn steering(&self) -> MutexGuard<'_, Vec<String>> {
         self.0
+            .root()
             .steering
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

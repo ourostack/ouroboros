@@ -762,6 +762,13 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
             self.inner.compare_and_swap(expected_generation, updated)
         }
 
+        fn compare_and_swap_many(
+            &self,
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> std::result::Result<bool, ApprovalError> {
+            self.inner.compare_and_swap_many(updates)
+        }
+
         fn remove_if_generation(
             &self,
             id: &str,
@@ -2154,5 +2161,132 @@ fn retire_approval_checkpoints_atomic_rolls_back_on_concurrent_generation_mismat
             .get_approval_checkpoint_and_disposition(&cp_b.id)
             .unwrap(),
         (None, Some(ApprovalDisposition::Executed))
+    );
+}
+
+#[test]
+fn compare_and_swap_approvals_atomic_races_two_connections_and_rolls_back_partial_mismatch() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
+    use std::sync::{Arc, Barrier};
+
+    let b = bundle();
+    let store_p1 = store_in(b.path());
+    let store_p2 = store_in(b.path());
+
+    let mut cp_a = checkpoint(1_000);
+    cp_a.id = "appr-cas-many-a".into();
+    cp_a.stage = ApprovalStage::executing_unowned(true);
+    let mut cp_b = checkpoint(2_000);
+    cp_b.id = "appr-cas-many-b".into();
+    cp_b.predecessor_id = Some(cp_a.id.clone());
+    cp_b.predecessor_disposition = Some(ApprovalDisposition::Executed);
+    store_p1.put(&cp_a).unwrap();
+    store_p1.put(&cp_b).unwrap();
+
+    // 1. Two independent SQLite connections read (A@1, B@1) and race `compare_and_swap_many`:
+    //    strictly ONE succeeds (`Ok(true)`, both rows reach gen 2) and ONE rolls back (`Ok(false)`).
+    let barrier = Arc::new(Barrier::new(2));
+    let p1_store = store_p1.clone();
+    let p2_store = store_p2.clone();
+    let p1_barrier = Arc::clone(&barrier);
+    let p2_barrier = Arc::clone(&barrier);
+    let a_id = cp_a.id.clone();
+    let b_id = cp_b.id.clone();
+
+    let t1 = std::thread::spawn(move || {
+        let seen_a = p1_store.get_with_generation(&a_id).unwrap().unwrap();
+        let seen_b = p1_store.get_with_generation(&b_id).unwrap().unwrap();
+        assert_eq!(seen_a.generation, 1);
+        assert_eq!(seen_b.generation, 1);
+        let mut next_a = seen_a.checkpoint;
+        next_a.stage = ApprovalStage::expiring_predecessor(
+            101,
+            "host-1",
+            "claim-p1",
+            99_001,
+            Some(ApprovalDisposition::Executed),
+            vec![],
+        );
+        let mut next_b = seen_b.checkpoint;
+        next_b.stage = ApprovalStage::expiring(101, "host-1", "claim-p1", 99_001);
+        p1_barrier.wait();
+        p1_store
+            .compare_and_swap_many(&[(seen_a.generation, &next_a), (seen_b.generation, &next_b)])
+            .unwrap()
+    });
+
+    let a_id2 = cp_a.id.clone();
+    let b_id2 = cp_b.id.clone();
+    let t2 = std::thread::spawn(move || {
+        let seen_a = p2_store.get_with_generation(&a_id2).unwrap().unwrap();
+        let seen_b = p2_store.get_with_generation(&b_id2).unwrap().unwrap();
+        assert_eq!(seen_a.generation, 1);
+        assert_eq!(seen_b.generation, 1);
+        let mut next_a = seen_a.checkpoint;
+        next_a.stage = ApprovalStage::executing(true, 202, "host-2", "claim-p2", 99_002);
+        let next_b = seen_b.checkpoint;
+        p2_barrier.wait();
+        p2_store
+            .compare_and_swap_many(&[(seen_a.generation, &next_a), (seen_b.generation, &next_b)])
+            .unwrap()
+    });
+
+    let won1 = t1.join().unwrap();
+    let won2 = t2.join().unwrap();
+    assert_ne!(
+        won1, won2,
+        "strictly one racing SQLite connection must win compare_and_swap_many"
+    );
+
+    let a_after = store_p1.get_with_generation(&cp_a.id).unwrap().unwrap();
+    let b_after = store_p1.get_with_generation(&cp_b.id).unwrap().unwrap();
+    assert_eq!(a_after.generation, 2);
+    assert_eq!(b_after.generation, 2);
+    if won1 {
+        assert!(matches!(
+            a_after.checkpoint.stage,
+            ApprovalStage::Expiring { ref claim_id, .. } if claim_id == "claim-p1"
+        ));
+        assert!(matches!(
+            b_after.checkpoint.stage,
+            ApprovalStage::Expiring { ref claim_id, .. } if claim_id == "claim-p1"
+        ));
+    } else {
+        assert!(matches!(
+            a_after.checkpoint.stage,
+            ApprovalStage::Executing { ref claim_id, .. } if claim_id == "claim-p2"
+        ));
+        assert!(b_after.checkpoint.stage.is_pending());
+    }
+
+    // 2. Partial mismatch (A matches gen 2, B stale gen 1) MUST roll back A completely!
+    let mut mutated_a = a_after.checkpoint.clone();
+    mutated_a.stage = ApprovalStage::executing(true, 303, "host-3", "claim-partial", 99_003);
+    let mut mutated_b = b_after.checkpoint.clone();
+    mutated_b.stage = ApprovalStage::expiring(303, "host-3", "claim-partial", 99_003);
+    assert!(
+        !store_p1
+            .compare_and_swap_many(&[(a_after.generation, &mutated_a), (1, &mutated_b)])
+            .unwrap(),
+        "partial mismatch (A matches first, B stale second) must return Ok(false) and roll back A"
+    );
+    let a_after_partial = store_p2.get_with_generation(&cp_a.id).unwrap().unwrap();
+    let b_after_partial = store_p2.get_with_generation(&cp_b.id).unwrap().unwrap();
+    assert_eq!(a_after_partial, a_after, "A must be completely rolled back");
+    assert_eq!(b_after_partial, b_after, "B must remain untouched");
+
+    // 3. Duplicate checkpoint IDs in one batch MUST be rejected cleanly with zero mutations.
+    assert!(
+        !store_p1
+            .compare_and_swap_many(&[
+                (a_after.generation, &mutated_a),
+                (a_after.generation + 1, &mutated_a),
+            ])
+            .unwrap(),
+        "duplicate checkpoint IDs must fail closed with zero mutations"
+    );
+    assert_eq!(
+        store_p2.get_with_generation(&cp_a.id).unwrap().unwrap(),
+        a_after
     );
 }
