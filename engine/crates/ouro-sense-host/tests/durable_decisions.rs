@@ -1851,12 +1851,12 @@ impl TurnRunner for ChainDiskRunner {
             {
                 if let Some(mut pred) = pred_snapshot {
                     let results_a = history[history.len() - 2].content.clone();
-                    pred.stage = ApprovalStage::Executed {
-                        approved: true,
-                        results: results_a,
-                        interrupted: false,
-                        disposition: Some(ApprovalDisposition::Executed),
-                    };
+                    pred.stage = ApprovalStage::executed_unowned(
+                        true,
+                        results_a,
+                        false,
+                        Some(ApprovalDisposition::Executed),
+                    );
                     self.store.put(&pred).unwrap();
                 }
                 self.save(session_id, &history[..history.len() - 1]);

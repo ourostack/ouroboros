@@ -2132,12 +2132,8 @@ fn retire_approval_checkpoints_atomic_rolls_back_on_concurrent_generation_mismat
 
     // Process 2's completion CAS (Executing -> Executed at generation 2) STILL succeeds!
     let mut executed_b = b_after.checkpoint.clone();
-    executed_b.stage = ApprovalStage::Executed {
-        approved: true,
-        results: vec![],
-        interrupted: false,
-        disposition: Some(ApprovalDisposition::Executed),
-    };
+    executed_b.stage =
+        ApprovalStage::executed_unowned(true, vec![], false, Some(ApprovalDisposition::Executed));
     assert!(
         store_p2
             .compare_and_swap_approval(b_after.generation, &executed_b)
