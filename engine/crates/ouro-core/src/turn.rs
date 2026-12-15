@@ -952,6 +952,7 @@ pub fn resume_turn_durable_with_liveness(
                         &claim_id_owned,
                     ) {
                         Ok(UntaggedExpiringPeer::MatchedPredecessor(stored_pred, pred_disp)) => {
+                            let stored_pred = *stored_pred;
                             let mut predecessor = stored_pred.checkpoint;
                             let pred_generation = stored_pred.generation;
                             let pred_results = predecessor_stage_results(&predecessor.stage);
@@ -3456,7 +3457,7 @@ fn is_successor_candidate_stage(stage: &ApprovalStage) -> bool {
 }
 
 enum UntaggedExpiringPeer {
-    MatchedPredecessor(StoredApproval, ApprovalDisposition),
+    MatchedPredecessor(Box<StoredApproval>, ApprovalDisposition),
     Ambiguous,
     None,
 }
@@ -3614,7 +3615,10 @@ fn find_untagged_expiring_predecessor_by_claim(
         _ => None,
     };
     match refreshed_disp {
-        Some(disp) => Ok(UntaggedExpiringPeer::MatchedPredecessor(stored, disp)),
+        Some(disp) => Ok(UntaggedExpiringPeer::MatchedPredecessor(
+            Box::new(stored),
+            disp,
+        )),
         None => Ok(UntaggedExpiringPeer::Ambiguous),
     }
 }
