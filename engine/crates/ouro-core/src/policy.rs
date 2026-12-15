@@ -470,6 +470,14 @@ impl ApprovalCheckpoint {
         }
     }
 
+    /// Attaches an initial recoverable [`ExecutionOwner`] hold to this checkpoint before it is
+    /// persisted so no competing process can claim or expire a newly minted successor until its
+    /// predecessor commits history and atomically retires.
+    pub fn with_pending_hold(mut self, hold: ExecutionOwner) -> Self {
+        self.pending_hold = Some(hold);
+        self
+    }
+
     pub fn recompute_digest(&self) -> String {
         approval_digest(
             &self.bundle_id,

@@ -348,14 +348,16 @@ impl World {
 
     /// Loses `session`'s history, as when a turn dies before saving it.
     fn forget(&self, session: &str) {
-        let path = self
-            .daemon
-            .bundle()
-            .root()
+        let root = self.daemon.bundle().root();
+        let path = root
             .join("state")
             .join("sessions")
             .join(format!("{session}.history.json"));
         std::fs::remove_file(&path).unwrap();
+        ouro_arc::ArcStore::open_bundle(root)
+            .unwrap()
+            .delete_session_history_blob(session)
+            .unwrap();
     }
 }
 
