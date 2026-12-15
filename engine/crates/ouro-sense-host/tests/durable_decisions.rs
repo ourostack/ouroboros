@@ -5043,6 +5043,12 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
         ) -> Result<bool, ApprovalError> {
             self.inner.compare_and_swap(expected_generation, updated)
         }
+        fn compare_and_swap_many(
+            &self,
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> Result<bool, ApprovalError> {
+            self.inner.compare_and_swap_many(updates)
+        }
         fn remove_if_generation(
             &self,
             id: &str,

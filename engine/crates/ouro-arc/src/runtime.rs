@@ -66,6 +66,14 @@ impl ApprovalStore for ArcStore {
             .map_err(store_err)
     }
 
+    fn compare_and_swap_many(
+        &self,
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.compare_and_swap_approvals_atomic(updates)
+            .map_err(store_err)
+    }
+
     fn remove_if_generation(
         &self,
         id: &str,
@@ -372,6 +380,55 @@ impl ArcStore {
             )?;
             Ok(n == 1)
         })
+    }
+
+    /// Atomically updates every listed approval checkpoint iff EVERY checkpoint exists and its
+    /// stored generation matches its `expected_generation`, advancing every updated row's
+    /// generation by 1 inside ONE single SQLite `IMMEDIATE` transaction. If ANY entry is
+    /// duplicated, missing, or has a different generation (`rows_affected != 1`), rolls back
+    /// the ENTIRE transaction (mutating zero rows) and returns `Ok(false)`.
+    pub fn compare_and_swap_approvals_atomic(
+        &self,
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> Result<bool> {
+        if updates.is_empty() {
+            return Ok(true);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(updates.len());
+        let mut prepared = Vec::with_capacity(updates.len());
+        for &(expected_generation, updated) in updates {
+            if updated.id.is_empty() {
+                return Err(ArcError::Invalid {
+                    what: "approval checkpoint id",
+                    detail: "checkpoint id must not be empty".into(),
+                });
+            }
+            if !seen.insert(updated.id.as_str()) {
+                return Ok(false);
+            }
+            prepared.push((
+                updated.session_id.as_str(),
+                to_i64(updated.expires_at_ms, "expires_at_ms")?,
+                serde_json::to_string(updated)?,
+                updated.id.as_str(),
+                to_i64(expected_generation, "generation")?,
+            ));
+        }
+        let mut guard = self.lock_conn();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (session_id, expires_at_ms, body, id, expected_gen) in &prepared {
+            let changed = tx.execute(
+                "UPDATE approvals SET session_id = ?1, expires_at_ms = ?2, body = ?3, \
+                 generation = generation + 1 WHERE id = ?4 AND generation = ?5",
+                params![session_id, expires_at_ms, body, id, expected_gen],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Atomically deletes an approval checkpoint iff its stored generation matches
