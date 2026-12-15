@@ -193,11 +193,28 @@ fn migration_4() -> String {
         .to_string()
 }
 
+/// Machine-local runtime blobs (such as fenced session history snapshots) stored inside
+/// SQLite so cross-process fenced history publication serializes atomically with approval CAS
+/// transitions under the same `IMMEDIATE` write lock.
+fn migration_5() -> String {
+    "CREATE TABLE IF NOT EXISTS runtime_blobs (
+        key TEXT PRIMARY KEY,
+        body TEXT NOT NULL CHECK (json_valid(body))
+    );\n"
+        .to_string()
+}
+
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 pub(crate) fn migrations() -> Vec<String> {
-    vec![migration_1(), migration_2(), migration_3(), migration_4()]
+    vec![
+        migration_1(),
+        migration_2(),
+        migration_3(),
+        migration_4(),
+        migration_5(),
+    ]
 }
 
 pub(crate) fn read_version(conn: &Connection) -> Result<u32> {

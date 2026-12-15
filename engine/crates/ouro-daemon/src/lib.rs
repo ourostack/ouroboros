@@ -45,8 +45,8 @@ use ouro_core::subagent::{
 };
 use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
-    resume_turn_durable, run_turn_observed,
+    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
+    TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -78,6 +78,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1220,6 +1221,38 @@ fn session_id_record_path(bundle_root: &Path, name: &str) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
+static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".to_string());
+    path.with_file_name(format!(".{stem}.{pid}.{seq}.tmp"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_fail_next_history_write() -> bool {
+    TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.replace(false))
+}
+
+#[cfg(test)]
+fn run_test_before_fenced_history_commit(session: &str) {
+    let hook = TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| cell.borrow_mut().take());
+    if let Some(mut cb) = hook {
+        cb(session);
+    }
+}
+
 /// Records `session`'s own id in `state/session-ids/` when its history's file name is a hashed
 /// stand-in, so listing can give the id back and an id read off a file name resolves to it. A
 /// session whose id is its file name needs no record.
@@ -1236,9 +1269,16 @@ fn record_session_id(bundle_root: &Path, session: &str) -> std::result::Result<(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = json!({"session_id": session}).to_string();
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let tmp = unique_temp_path(&path);
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// The canonical id of the session saved under file name `name`: the id recorded for it, when
@@ -1272,19 +1312,39 @@ pub(crate) fn read_session_history(path: &Path) -> std::result::Result<Vec<Messa
     }
 }
 
-/// Replaces a session's history in one step (a temporary file renamed over it). The error names
-/// what went wrong, not the path, which the caller adds.
-pub(crate) fn write_session_history(
+/// Atomically writes pre-serialized session history JSON to `path` via a unique temporary file
+/// (PID + monotonic sequence number), removing the temp file on any write or rename error.
+pub(crate) fn write_session_history_raw(
     path: &Path,
-    history: &[Message],
+    text: &str,
 ) -> std::result::Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
+    #[cfg(test)]
+    if take_test_fail_next_history_write() {
+        return Err("simulated session history write failure".to_string());
+    }
+    let tmp = unique_temp_path(path);
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Replaces a session's history in one step (a unique temporary file renamed over it). The error
+/// names what went wrong, not the path, which the caller adds.
+pub(crate) fn write_session_history(
+    path: &Path,
+    history: &[Message],
+) -> std::result::Result<(), String> {
     let text = serde_json::to_string(history).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    write_session_history_raw(path, &text)
 }
 
 pub(crate) fn format_trust(trust: Trust) -> &'static str {
@@ -1535,7 +1595,18 @@ pub(crate) fn persist_session_history(
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
 ) -> std::result::Result<(), String> {
-    write_media_compacted_history(bundle_root, path, history, session, sink, clock)?;
+    let compacted = prepare_media_compacted_history(bundle_root, history, session, sink, clock);
+    write_session_history(path, compacted.as_ref())?;
+    record_session_id_logged(bundle_root, session, sink, clock);
+    Ok(())
+}
+
+fn record_session_id_logged(
+    bundle_root: &Path,
+    session: &str,
+    sink: &dyn TelemetrySink,
+    clock: &dyn Clock,
+) {
     if let Err(error) = record_session_id(bundle_root, session) {
         sink.emit(
             TelemetryEvent::new(
@@ -1548,23 +1619,21 @@ pub(crate) fn persist_session_history(
             .attr("error", error),
         );
     }
-    Ok(())
 }
 
-fn write_media_compacted_history(
+fn prepare_media_compacted_history<'a>(
     bundle_root: &Path,
-    path: &Path,
-    history: &[Message],
+    history: &'a [Message],
     session: &str,
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
-) -> std::result::Result<(), String> {
+) -> Cow<'a, [Message]> {
     if !history
         .iter()
         .flat_map(|m| &m.content)
         .any(block_has_inline_media)
     {
-        return write_session_history(path, history);
+        return Cow::Borrowed(history);
     }
     let mut dropped = Vec::new();
     let saved: Vec<Message> = history
@@ -1591,7 +1660,7 @@ fn write_media_compacted_history(
             .attr("reason", reason),
         );
     }
-    write_session_history(path, &saved)
+    Cow::Owned(saved)
 }
 
 /// The tokens context estimates miss for saved image handles: core counts an inline image as
@@ -4011,6 +4080,48 @@ impl Daemon {
         .map_err(|detail| DaemonError::History { path, detail })
     }
 
+    fn save_history_fenced(
+        &self,
+        shared: &SharedState,
+        session: &str,
+        history: &[Message],
+        fence: Option<&HistoryOwnershipFence>,
+    ) -> std::result::Result<(), HistoryCommitError> {
+        let path = self.history_path(session);
+        let compacted = prepare_media_compacted_history(
+            self.bundle().root(),
+            history,
+            session,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
+        let text = serde_json::to_string(compacted.as_ref())
+            .map_err(|e| HistoryCommitError::Io(e.to_string()))?;
+        if let Some(fence) = fence {
+            #[cfg(test)]
+            run_test_before_fenced_history_commit(session);
+            let entries = fence.entries();
+            let committed = shared
+                .arc
+                .commit_history_if_owned(session, &text, &entries, |raw| {
+                    write_session_history_raw(&path, raw)
+                })
+                .map_err(HistoryCommitError::Io)?;
+            if !committed {
+                return Err(HistoryCommitError::OwnershipLost);
+            }
+        } else {
+            write_session_history_raw(&path, &text).map_err(HistoryCommitError::Io)?;
+        }
+        record_session_id_logged(
+            self.bundle().root(),
+            session,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        );
+        Ok(())
+    }
+
     /// Saves `history` after a completed step of a running turn, so a turn that fails later
     /// keeps the steps it finished. A save that fails is reported (`history_checkpoint_failed`)
     /// and the turn goes on; the save at the end of the turn tries again.
@@ -5078,23 +5189,27 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        // History persistence during approval resume is fatal: never retire a checkpoint or
-        // recovery evidence if persisting the updated session history fails.
-        let mut commit_history = |history: &[Message]| {
+        // History persistence during approval resume is fatal and serialized with SQLite
+        // checkpoint ownership: never retire a checkpoint if persisting fails, and never let a
+        // stalled writer overwrite history after another process took over ownership.
+        let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let saved = looped.saved(history);
-            self.save_history(&req.session, &saved).map_err(|error| {
-                self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "history_checkpoint_failed",
-                        Level::Error,
-                        self.clock.now_ms(),
-                    )
-                    .attr("session_id", req.session.as_str())
-                    .attr("error", error.to_string()),
-                );
-                error.to_string()
-            })
+            self.save_history_fenced(shared, &req.session, &saved, fence)
+                .map_err(|error| {
+                    if let HistoryCommitError::Io(ref detail) = error {
+                        self.sink.emit(
+                            TelemetryEvent::new(
+                                "daemon",
+                                "history_checkpoint_failed",
+                                Level::Error,
+                                self.clock.now_ms(),
+                            )
+                            .attr("session_id", req.session.as_str())
+                            .attr("error", detail.as_str()),
+                        );
+                    }
+                    error
+                })
         };
         let observer = TurnObserver {
             on_delta: None,
@@ -5133,13 +5248,6 @@ impl Daemon {
             }
         };
         let saved = looped.saved(&history);
-        if let Err(err) = self.save_history(&req.session, &saved) {
-            return DaemonResumeOutcome {
-                disposition,
-                checkpoint_retired,
-                result: Err(err),
-            };
-        }
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
@@ -5334,10 +5442,8 @@ mod approval_durability_tests {
             actor_trust: Trust::Family,
         };
 
-        // 1. Block session-history atomic write by placing a directory at the `.json.tmp` path.
-        let history_path = daemon.history_path("sess-durability");
-        let tmp_blocker = history_path.with_extension("json.tmp");
-        std::fs::create_dir_all(&tmp_blocker).unwrap();
+        // 1. Block session-history atomic write so persistence fails cleanly on all platforms.
+        TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.set(true));
 
         model.outage.store(true, Ordering::SeqCst);
         let resume_req = TurnRequest::new("sess-durability", "");
@@ -5372,7 +5478,6 @@ mod approval_durability_tests {
 
         // 2. Restore writability; post-recovery model call still hits an outage.
         // History now persists the interrupted ToolResult and daemon propagates InterruptedUnknown.
-        std::fs::remove_dir(&tmp_blocker).unwrap();
         let outage_outcome =
             daemon.resume_with_cancel_arc_detailed(&resume_req, &answer, model, CancelToken::new());
         assert!(outage_outcome.checkpoint_retired);
@@ -5403,5 +5508,150 @@ mod approval_durability_tests {
                     )
                 })
         }));
+    }
+
+    #[test]
+    fn daemon_fenced_history_commit_prevents_stalled_writer_from_overwriting_winner_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(2_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock)
+            .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs))));
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+
+        let session = "sess-fenced-overwrite";
+        let mut req = TurnRequest::new(session, "ship v10");
+        req.trust = Trust::Family;
+        let suspended = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        assert_eq!(suspended.status, "awaiting_approval");
+        let approval = suspended.approval.expect("approval payload");
+        let cp_id = approval["checkpoint_id"].as_str().unwrap().to_string();
+        let digest = approval["digest"].as_str().unwrap().to_string();
+
+        // Seed an unowned Executed checkpoint (Process 1 will take ownership and attempt to commit
+        // its stale history, pausing right BEFORE `ArcStore::commit_history_if_owned`).
+        let shared = daemon.ensure_state().unwrap();
+        let mut cp = shared.arc.get(&cp_id).unwrap().unwrap();
+        cp.stage = ApprovalStage::executed_unowned(
+            true,
+            vec![ContentBlock::tool_result(
+                "call-deploy",
+                "stale-p1-result",
+                false,
+            )],
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        shared.arc.put(&cp).unwrap();
+
+        let history_path = daemon.history_path(session);
+        let base_history = read_session_history(&history_path).unwrap();
+        assert_eq!(base_history.len(), 2);
+
+        let mut winner_history = base_history;
+        winner_history.push(Message::user(vec![ContentBlock::tool_result(
+            "call-deploy",
+            "winner-p2-result",
+            false,
+        )]));
+        let winner_history_for_hook = winner_history.clone();
+        let root_for_hook = root.clone();
+        let cp_id_for_hook = cp_id.clone();
+        let history_path_for_hook = history_path.clone();
+
+        // Process 1 passes `commit_step`'s pre-check and pauses RIGHT BEFORE the SQLite-fenced
+        // write boundary. Process 2 opens a SECOND SQLite connection, takes over ownership of `cp`,
+        // and publishes Process 2's newer history (`[user, assistant, winner_result]`).
+        TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |sess: &str| {
+                let store_p2 = ArcStore::open_bundle(&root_for_hook).unwrap();
+                let current = store_p2
+                    .get_with_generation(&cp_id_for_hook)
+                    .unwrap()
+                    .expect("checkpoint exists when Process 1 pauses before fenced commit");
+                let mut p2_cp = current.checkpoint;
+                p2_cp.stage = ApprovalStage::executed(
+                    true,
+                    vec![ContentBlock::tool_result(
+                        "call-deploy",
+                        "winner-p2-result",
+                        false,
+                    )],
+                    false,
+                    Some(ApprovalDisposition::Executed),
+                    88_888,
+                    "remote-winner-host",
+                    "claim-winner-p2",
+                    9_999_999,
+                );
+                assert!(
+                    store_p2
+                        .compare_and_swap(current.generation, &p2_cp)
+                        .unwrap(),
+                    "Process 2 must take over ownership on a second SQLite connection"
+                );
+                let winner_json = serde_json::to_string(&winner_history_for_hook).unwrap();
+                assert!(
+                    store_p2
+                        .commit_history_if_owned(
+                            sess,
+                            &winner_json,
+                            &[(cp_id_for_hook.as_str(), "claim-winner-p2")],
+                            |raw| write_session_history_raw(&history_path_for_hook, raw),
+                        )
+                        .unwrap(),
+                    "Process 2's fenced commit must succeed"
+                );
+            }));
+        });
+
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp_id.clone(),
+            digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resume_req = TurnRequest::new(session, "");
+        let p1_outcome =
+            daemon.resume_with_cancel_arc_detailed(&resume_req, &answer, model, CancelToken::new());
+        assert!(
+            matches!(
+                p1_outcome.result,
+                Err(DaemonError::Turn(TurnError::Approval(
+                    ouro_core::policy::ApprovalError::AlreadyClaimed(ref id)
+                ))) if id == &cp_id
+            ),
+            "stalled Process 1 must fail closed with AlreadyClaimed at the SQLite write boundary, got {:?}",
+            p1_outcome.result
+        );
+        assert!(!p1_outcome.checkpoint_retired);
+        assert_eq!(p1_outcome.disposition, None);
+
+        // Verify BOTH the on-disk session history file AND SQLite STILL contain Process 2's exact
+        // newer history untouched (zero bytes overwritten by stalled Process 1).
+        let disk_history = read_session_history(&history_path).unwrap();
+        assert_eq!(
+            disk_history, winner_history,
+            "on-disk session history file must retain Process 2's exact newer history untouched"
+        );
+        let sqlite_blob = shared
+            .arc
+            .session_history_blob(session)
+            .unwrap()
+            .expect("SQLite runtime_blobs must hold Process 2's history");
+        let sqlite_history: Vec<Message> = serde_json::from_str(&sqlite_blob).unwrap();
+        assert_eq!(
+            sqlite_history, winner_history,
+            "SQLite runtime_blobs must retain Process 2's exact newer history untouched"
+        );
+        let cp_after = shared.arc.get(&cp_id).unwrap().unwrap();
+        assert_eq!(cp_after.active_claim_id(), Some("claim-winner-p2"));
     }
 }

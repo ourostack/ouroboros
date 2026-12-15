@@ -828,6 +828,14 @@ fn concurrent_sqlite_resume_turn_executes_consequential_tool_at_most_once() {
         ) -> std::result::Result<bool, ApprovalError> {
             self.inner.retire_many_with_dispositions(entries)
         }
+
+        fn retire_and_update_atomic(
+            &self,
+            retirements: &[(&str, u64, ouro_core::policy::ApprovalDisposition)],
+            updates: &[(u64, &ApprovalCheckpoint)],
+        ) -> std::result::Result<bool, ApprovalError> {
+            self.inner.retire_and_update_atomic(retirements, updates)
+        }
     }
 
     struct DeployModel;
@@ -2289,4 +2297,348 @@ fn compare_and_swap_approvals_atomic_races_two_connections_and_rolls_back_partia
         store_p2.get_with_generation(&cp_a.id).unwrap().unwrap(),
         a_after
     );
+}
+
+#[test]
+fn commit_history_if_owned_serializes_with_takeover_and_rolls_back_on_disk_failure() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage, ExecutionOwner};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let b = bundle();
+    let store_p1 = store_in(b.path());
+    let store_p2 = store_in(b.path());
+    let disk_path = b
+        .path()
+        .join("state")
+        .join("sessions")
+        .join("s-fenced.json");
+    std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+
+    // Seed checkpoint A owned by Process 1 (`claim-p1`) and live successor B with `pending_hold`
+    // also owned by `claim-p1`.
+    let mut cp_a = checkpoint(1_000);
+    cp_a.id = "appr-hist-a".into();
+    cp_a.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        101,
+        "host-1",
+        "claim-p1",
+        99_999,
+    );
+    let mut cp_b = checkpoint(2_000);
+    cp_b.id = "appr-hist-b".into();
+    cp_b.predecessor_id = Some(cp_a.id.clone());
+    cp_b.pending_hold = Some(ExecutionOwner {
+        owner_pid: 101,
+        owner_host: "host-1".into(),
+        claim_id: "claim-p1".into(),
+        lease_expires_at_ms: 99_999,
+        predecessor_id: Some(cp_a.id.clone()),
+    });
+    store_p1.put(&cp_a).unwrap();
+    store_p1.put(&cp_b).unwrap();
+
+    // 1. Both entries match `claim-p1` -> commits SQLite `runtime_blobs` AND writes disk file.
+    let initial_json = r#"[{"role":"user","content":[{"type":"text","text":"initial"}]}]"#;
+    let committed = store_p1
+        .commit_history_if_owned(
+            "s-fenced",
+            initial_json,
+            &[
+                (cp_a.id.as_str(), "claim-p1"),
+                (cp_b.id.as_str(), "claim-p1"),
+            ],
+            |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+    assert!(committed);
+    assert_eq!(
+        store_p2
+            .session_history_blob("s-fenced")
+            .unwrap()
+            .as_deref(),
+        Some(initial_json)
+    );
+    assert_eq!(std::fs::read_to_string(&disk_path).unwrap(), initial_json);
+
+    // 2. Disk write error rolls back SQLite `runtime_blobs` so SQLite and disk never diverge.
+    let failed_json = r#"[{"role":"user","content":[{"type":"text","text":"should-rollback"}]}]"#;
+    let disk_err = store_p1.commit_history_if_owned(
+        "s-fenced",
+        failed_json,
+        &[(cp_a.id.as_str(), "claim-p1")],
+        |_raw| Err("simulated disk full".into()),
+    );
+    assert!(disk_err.is_err());
+    assert_eq!(
+        store_p2
+            .session_history_blob("s-fenced")
+            .unwrap()
+            .as_deref(),
+        Some(initial_json),
+        "SQLite runtime_blobs must roll back when disk write fails"
+    );
+
+    // 3. Process 2 takes over A on a second SQLite connection (`claim-p2`) and publishes newer
+    //    history via `commit_history_if_owned`.
+    let seen_a = store_p2.get_with_generation(&cp_a.id).unwrap().unwrap();
+    let mut cp_a_p2 = seen_a.checkpoint;
+    cp_a_p2.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        202,
+        "host-2",
+        "claim-p2",
+        199_999,
+    );
+    assert!(
+        store_p2
+            .compare_and_swap(seen_a.generation, &cp_a_p2)
+            .unwrap()
+    );
+    let p2_json = r#"[{"role":"user","content":[{"type":"text","text":"winner-p2"}]}]"#;
+    assert!(
+        store_p2
+            .commit_history_if_owned(
+                "s-fenced",
+                p2_json,
+                &[(cp_a.id.as_str(), "claim-p2")],
+                |raw| std::fs::write(&disk_path, raw).map_err(|e| e.to_string()),
+            )
+            .unwrap()
+    );
+
+    // 4. Stalled Process 1 wakes up and attempts `commit_history_if_owned` with stale `claim-p1`:
+    //    MUST return `Ok(false)` (OwnershipLost), NEVER invoke `write_disk`, and leave BOTH SQLite
+    //    and disk containing Process 2's exact newer history untouched!
+    let stale_disk_writes = AtomicUsize::new(0);
+    let stale_json = r#"[{"role":"user","content":[{"type":"text","text":"stale-p1"}]}]"#;
+    let p1_ok = store_p1
+        .commit_history_if_owned(
+            "s-fenced",
+            stale_json,
+            &[(cp_a.id.as_str(), "claim-p1")],
+            |raw| {
+                stale_disk_writes.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(&disk_path, raw).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+    assert!(
+        !p1_ok,
+        "stale claim_id must fail closed inside SQLite IMMEDIATE transaction"
+    );
+    assert_eq!(
+        stale_disk_writes.load(Ordering::SeqCst),
+        0,
+        "write_disk must NEVER be invoked after ownership loss"
+    );
+    assert_eq!(
+        store_p2
+            .session_history_blob("s-fenced")
+            .unwrap()
+            .as_deref(),
+        Some(p2_json),
+        "SQLite must retain Process 2's newer history untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&disk_path).unwrap(),
+        p2_json,
+        "on-disk file must retain Process 2's newer history untouched"
+    );
+
+    // 5. Fence fails closed if ANY secondary entry (`B`'s `pending_hold`) was cleared or taken over.
+    let seen_b = store_p2.get_with_generation(&cp_b.id).unwrap().unwrap();
+    let mut unheld_b = seen_b.checkpoint;
+    unheld_b.pending_hold = None;
+    assert!(
+        store_p2
+            .compare_and_swap(seen_b.generation, &unheld_b)
+            .unwrap()
+    );
+    assert!(
+        !store_p2
+            .commit_history_if_owned(
+                "s-fenced",
+                stale_json,
+                &[
+                    (cp_a.id.as_str(), "claim-p2"),
+                    (cp_b.id.as_str(), "claim-p1")
+                ],
+                |_| {
+                    stale_disk_writes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap(),
+        "mismatch on secondary fence entry must roll back with zero disk writes"
+    );
+    assert_eq!(stale_disk_writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn retire_and_update_approvals_atomic_commits_retire_a_and_unhold_b_or_rolls_back_all() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage, ExecutionOwner};
+    use rusqlite::Connection;
+
+    let b = bundle();
+    let store_p1 = store_in(b.path());
+    let store_p2 = store_in(b.path());
+    let db_path = bundle_db_path(b.path());
+
+    let mut cp_a = checkpoint(1_000);
+    cp_a.id = "appr-retire-unhold-a".into();
+    cp_a.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        101,
+        "host-1",
+        "claim-p1",
+        99_999,
+    );
+    let mut cp_b = checkpoint(2_000);
+    cp_b.id = "appr-retire-unhold-b".into();
+    cp_b.predecessor_id = Some(cp_a.id.clone());
+    cp_b.pending_hold = Some(ExecutionOwner {
+        owner_pid: 101,
+        owner_host: "host-1".into(),
+        claim_id: "claim-p1".into(),
+        lease_expires_at_ms: 99_999,
+        predecessor_id: Some(cp_a.id.clone()),
+    });
+    store_p1.put(&cp_a).unwrap();
+    store_p1.put(&cp_b).unwrap();
+
+    let gen_a = store_p1
+        .get_approval_with_generation(&cp_a.id)
+        .unwrap()
+        .unwrap()
+        .generation;
+    let gen_b = store_p1
+        .get_approval_with_generation(&cp_b.id)
+        .unwrap()
+        .unwrap()
+        .generation;
+    let mut unheld_b = cp_b.clone();
+    unheld_b.pending_hold = None;
+
+    // 1. Generation mismatch on B (after A would have deleted inside the tx) rolls back ALL changes.
+    assert!(
+        !store_p1
+            .retire_and_update_atomic(
+                &[(cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed)],
+                &[(gen_b + 99, &unheld_b)],
+            )
+            .unwrap()
+    );
+    assert!(store_p2.get(&cp_a.id).unwrap().is_some());
+    assert_eq!(store_p2.approval_disposition(&cp_a.id).unwrap(), None);
+    assert!(
+        store_p2
+            .get(&cp_b.id)
+            .unwrap()
+            .unwrap()
+            .pending_hold
+            .is_some(),
+        "B's pending_hold must remain intact after rollback on B generation mismatch"
+    );
+
+    // 2. Generation mismatch on A rolls back ALL changes without clearing B's pending_hold.
+    assert!(
+        !store_p1
+            .retire_and_update_atomic(
+                &[(cp_a.id.as_str(), gen_a + 99, ApprovalDisposition::Executed)],
+                &[(gen_b, &unheld_b)],
+            )
+            .unwrap()
+    );
+    assert!(store_p2.get(&cp_a.id).unwrap().is_some());
+    assert_eq!(store_p2.approval_disposition(&cp_a.id).unwrap(), None);
+    assert!(
+        store_p2
+            .get(&cp_b.id)
+            .unwrap()
+            .unwrap()
+            .pending_hold
+            .is_some(),
+        "B's pending_hold must remain intact after rollback on A generation mismatch"
+    );
+
+    // 3. Overlapping ID across retirements and updates is rejected cleanly with zero mutations.
+    assert!(
+        !store_p1
+            .retire_and_update_atomic(
+                &[(cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed)],
+                &[(gen_a, &cp_a)],
+            )
+            .unwrap()
+    );
+    assert!(store_p2.get(&cp_a.id).unwrap().is_some());
+    assert_eq!(store_p2.approval_disposition(&cp_a.id).unwrap(), None);
+
+    // 4. SQLite abort while updating B AFTER A deleted rolls back A's delete + disposition too.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_unhold_b
+             BEFORE UPDATE ON approvals
+             WHEN NEW.id = 'appr-retire-unhold-b'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated crash unholding B after retiring A');
+             END;",
+        )
+        .unwrap();
+    }
+    assert!(
+        store_p1
+            .retire_and_update_approvals_atomic(
+                &[(cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed)],
+                &[(gen_b, &unheld_b)],
+            )
+            .is_err()
+    );
+    assert!(store_p2.get(&cp_a.id).unwrap().is_some());
+    assert_eq!(store_p2.approval_disposition(&cp_a.id).unwrap(), None);
+    assert!(
+        store_p2
+            .get(&cp_b.id)
+            .unwrap()
+            .unwrap()
+            .pending_hold
+            .is_some()
+    );
+
+    // 5. Removing the fault commits BOTH retire-A (with disposition) AND unhold-B atomically.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_unhold_b;").unwrap();
+    }
+    assert!(
+        store_p1
+            .retire_and_update_atomic(
+                &[(cp_a.id.as_str(), gen_a, ApprovalDisposition::Executed)],
+                &[(gen_b, &unheld_b)],
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store_p2
+            .get_approval_checkpoint_and_disposition(&cp_a.id)
+            .unwrap(),
+        (None, Some(ApprovalDisposition::Executed))
+    );
+    let b_final = store_p2
+        .get_approval_with_generation(&cp_b.id)
+        .unwrap()
+        .expect("B remains Pending after A retires");
+    assert_eq!(b_final.generation, gen_b + 1);
+    assert!(b_final.checkpoint.stage.is_pending());
+    assert_eq!(b_final.checkpoint.pending_hold, None);
 }

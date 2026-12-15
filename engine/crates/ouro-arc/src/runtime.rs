@@ -12,8 +12,16 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 /// `checkpoint_id` (machine-local runtime state, never exported into git).
 const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
 
+/// Key prefix in `runtime_blobs` for fenced session history JSON snapshots keyed by `session_id`
+/// (machine-local runtime state, never exported into git).
+const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
+
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
+}
+
+fn session_history_blob_key(session_id: &str) -> String {
+    format!("{SESSION_HISTORY_BLOB_PREFIX}{session_id}")
 }
 
 fn store_err(e: ArcError) -> ApprovalError {
@@ -141,6 +149,15 @@ impl ApprovalStore for ArcStore {
         self.retire_approval_checkpoints_atomic(entries)
             .map_err(store_err)
     }
+
+    fn retire_and_update_atomic(
+        &self,
+        retirements: &[(&str, u64, ApprovalDisposition)],
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> std::result::Result<bool, ApprovalError> {
+        self.retire_and_update_approvals_atomic(retirements, updates)
+            .map_err(store_err)
+    }
 }
 
 impl ArcStore {
@@ -263,28 +280,65 @@ impl ArcStore {
         &self,
         entries: &[(&str, u64, ApprovalDisposition)],
     ) -> Result<bool> {
-        if entries.is_empty() {
+        self.retire_and_update_approvals_atomic(entries, &[])
+    }
+
+    /// Atomically retires EVERY checkpoint in `retirements` (deleting each iff its stored
+    /// generation matches `expected_generation` and recording its write-once disposition) AND
+    /// updates EVERY checkpoint in `updates` (swapping each iff its stored generation matches
+    /// `expected_generation`, advancing its generation by 1) inside ONE single SQLite
+    /// `IMMEDIATE` transaction.
+    ///
+    /// If ANY ID is duplicated (within either slice or across both), missing, or has a
+    /// generation mismatch (`rows_affected != 1`), rolls back the ENTIRE transaction (zero
+    /// deletions, zero dispositions, zero updates) and returns `Ok(false)`.
+    pub fn retire_and_update_approvals_atomic(
+        &self,
+        retirements: &[(&str, u64, ApprovalDisposition)],
+        updates: &[(u64, &ApprovalCheckpoint)],
+    ) -> Result<bool> {
+        if retirements.is_empty() && updates.is_empty() {
             return Ok(true);
         }
-        let prepared: Vec<(&str, i64, String, String)> = entries
-            .iter()
-            .map(|&(id, expected_generation, disposition)| {
-                if id.is_empty() {
-                    return Err(ArcError::Invalid {
-                        what: "approval checkpoint id",
-                        detail: "checkpoint id must not be empty".into(),
-                    });
-                }
-                let gen_i64 = to_i64(expected_generation, "generation")?;
-                let key = approval_disposition_key(id);
-                let body =
-                    serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
-                Ok((id, gen_i64, key, body))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut seen = std::collections::HashSet::with_capacity(retirements.len() + updates.len());
+        let mut prepared_retirements = Vec::with_capacity(retirements.len());
+        for &(id, expected_generation, disposition) in retirements {
+            if id.is_empty() {
+                return Err(ArcError::Invalid {
+                    what: "approval checkpoint id",
+                    detail: "checkpoint id must not be empty".into(),
+                });
+            }
+            if !seen.insert(id) {
+                return Ok(false);
+            }
+            let gen_i64 = to_i64(expected_generation, "generation")?;
+            let key = approval_disposition_key(id);
+            let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+            prepared_retirements.push((id, gen_i64, key, body));
+        }
+        let mut prepared_updates = Vec::with_capacity(updates.len());
+        for &(expected_generation, updated) in updates {
+            if updated.id.is_empty() {
+                return Err(ArcError::Invalid {
+                    what: "approval checkpoint id",
+                    detail: "checkpoint id must not be empty".into(),
+                });
+            }
+            if !seen.insert(updated.id.as_str()) {
+                return Ok(false);
+            }
+            prepared_updates.push((
+                updated.session_id.as_str(),
+                to_i64(updated.expires_at_ms, "expires_at_ms")?,
+                serde_json::to_string(updated)?,
+                updated.id.as_str(),
+                to_i64(expected_generation, "generation")?,
+            ));
+        }
         let mut guard = self.lock_conn();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (id, expected_gen, key, body) in &prepared {
+        for (id, expected_gen, key, body) in &prepared_retirements {
             let deleted = tx.execute(
                 "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
                 params![id, expected_gen],
@@ -299,7 +353,104 @@ impl ArcStore {
                 params![key, body],
             )?;
         }
+        for (session_id, expires_at_ms, body, id, expected_gen) in &prepared_updates {
+            let changed = tx.execute(
+                "UPDATE approvals SET session_id = ?1, expires_at_ms = ?2, body = ?3, \
+                 generation = generation + 1 WHERE id = ?4 AND generation = ?5",
+                params![session_id, expires_at_ms, body, id, expected_gen],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
         tx.commit()?;
+        Ok(true)
+    }
+
+    /// Reads the latest fenced session history JSON blob persisted in SQLite (`runtime_blobs`)
+    /// for `session_id`, if any.
+    pub fn session_history_blob(&self, session_id: &str) -> Result<Option<String>> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            let body: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM runtime_blobs WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(body)
+        })
+    }
+
+    /// Atomically verifies EVERY `(checkpoint_id, expected_claim_id)` entry in `fence` inside a
+    /// single SQLite `IMMEDIATE` transaction (serialized under the exact same exclusive write
+    /// lock as `compare_and_swap` / `compare_and_swap_many` / checkpoint retirement), persists
+    /// `history_json` under `session_history:<session_id>` in `runtime_blobs`, AND invokes
+    /// `write_disk` BEFORE calling `COMMIT`.
+    ///
+    /// - If ANY fence entry is missing/retired or no longer carries `expected_claim_id`, rolls
+    ///   back immediately and returns `Ok(false)` while writing ZERO bytes to SQLite and NEVER
+    ///   invoking `write_disk`.
+    /// - If `write_disk` fails, rolls back the SQLite transaction so SQLite and disk never
+    ///   diverge, and returns `Err(detail)`.
+    pub fn commit_history_if_owned<F>(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        fence: &[(&str, &str)],
+        write_disk: F,
+    ) -> std::result::Result<bool, String>
+    where
+        F: FnOnce(&str) -> std::result::Result<(), String>,
+    {
+        if session_id.is_empty() {
+            return Err("session_id must not be empty".to_string());
+        }
+        if fence.is_empty() {
+            return Err("ownership fence must not be empty".to_string());
+        }
+        let mut guard = self.lock_conn();
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        for &(checkpoint_id, expected_claim_id) in fence {
+            if checkpoint_id.is_empty() || expected_claim_id.is_empty() {
+                let _ = tx.rollback();
+                return Ok(false);
+            }
+            let body: Option<String> = tx
+                .query_row(
+                    "SELECT body FROM approvals WHERE id = ?1",
+                    params![checkpoint_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(raw) = body else {
+                let _ = tx.rollback();
+                return Ok(false);
+            };
+            let cp: ApprovalCheckpoint = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if cp.active_claim_id() != Some(expected_claim_id) {
+                let _ = tx.rollback();
+                return Ok(false);
+            }
+        }
+        let blob_key = session_history_blob_key(session_id);
+        tx.execute(
+            "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET body = excluded.body",
+            params![blob_key, history_json],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Err(err) = write_disk(history_json) {
+            let _ = tx.rollback();
+            return Err(err);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }
 
