@@ -1234,9 +1234,12 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+type BeforeFencedCommitHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+    static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<BeforeFencedCommitHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
