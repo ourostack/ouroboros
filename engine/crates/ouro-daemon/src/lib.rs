@@ -3967,17 +3967,22 @@ impl Daemon {
             Arc::clone(&self.clock),
             via,
         );
-        match self.ensure_state() {
-            Ok(shared) => recorder.with_store(Arc::clone(&shared.arc)),
-            Err(_) => recorder,
+        if let Some(shared) = self.state.get() {
+            return recorder.with_store(Arc::clone(&shared.arc));
         }
+        if ouro_arc::bundle_db_path(self.bundle().root()).exists()
+            && let Ok(shared) = self.ensure_state()
+        {
+            return recorder.with_store(Arc::clone(&shared.arc));
+        }
+        recorder
     }
 
     /// Appends proactive sends that waited for `session` while a turn held it. The caller holds
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
-        let arc = self.ensure_state().ok().map(|s| s.arc.as_ref());
+        let arc = self.state.get().map(|s| s.arc.as_ref());
         if let Err(error) =
             outbound_record::drain_pending_with_store(self.bundle().root(), arc, session)
         {
@@ -4121,9 +4126,16 @@ impl Daemon {
 
     fn load_history(&self, session: &str) -> Result<Vec<Message>> {
         let path = self.history_path(session);
-        let shared = self.ensure_state()?;
-        load_session_history_authoritative(&shared.arc, session, &path)
-            .map_err(|detail| DaemonError::History { path, detail })
+        if let Some(shared) = self.state.get() {
+            return load_session_history_authoritative(&shared.arc, session, &path)
+                .map_err(|detail| DaemonError::History { path, detail });
+        }
+        if ouro_arc::bundle_db_path(self.bundle().root()).exists() {
+            let shared = self.ensure_state()?;
+            return load_session_history_authoritative(&shared.arc, session, &path)
+                .map_err(|detail| DaemonError::History { path, detail });
+        }
+        read_session_history(&path).map_err(|detail| DaemonError::History { path, detail })
     }
 
     fn save_history(&self, session: &str, history: &[Message]) -> Result<()> {
