@@ -6497,15 +6497,16 @@ mod approval_durability_tests {
         );
         shared_a.arc.put(&cp).unwrap();
 
-        let mut gen2_history = daemon_a.load_history(session).unwrap();
-        gen2_history.push(Message::user(vec![tool_res]));
-        let gen2 = daemon_a
-            .save_history_cas(session, &gen2_history, 1)
+        let loaded = daemon_a.load_history_with_generation(session).unwrap();
+        let mut tool_result_history = loaded.messages;
+        tool_result_history.push(Message::user(vec![tool_res]));
+        let tool_res_gen = daemon_a
+            .save_history_cas(session, &tool_result_history, loaded.generation)
             .unwrap();
-        assert_eq!(gen2, 2);
+        assert_eq!(tool_res_gen, loaded.generation + 1);
 
         // 2. Daemon B attempts to drain a proactive outbound record for `session` while the
-        //    Executed checkpoint is still active at Gen 2: MUST defer without advancing SQLite!
+        //    Executed checkpoint is still active: MUST defer without advancing SQLite!
         let pending_dir = root
             .join("state")
             .join("outbound-records")
@@ -6528,15 +6529,15 @@ mod approval_durability_tests {
             outbound_record::has_pending_records(&root, session).unwrap(),
             "pending proactive record must stay deferred while Executed approval checkpoint is active"
         );
-        let still_gen2 = shared_a
+        let still_tool_res = shared_a
             .arc
             .session_history_blob_with_generation(session)
             .unwrap()
             .unwrap();
-        assert_eq!(still_gen2.generation, 2);
+        assert_eq!(still_tool_res.generation, tool_res_gen);
 
-        // 3. Daemon A resumes the Executed approval: commits the genuine approval reply as Gen 3,
-        //    retires the checkpoint, AND drains the deferred proactive outbound record as Gen 4!
+        // 3. Daemon A resumes the Executed approval: commits the genuine approval reply (+1),
+        //    retires the checkpoint, AND drains the deferred proactive outbound record (+2)!
         let answer = ApprovalAnswer {
             checkpoint_id: cp_id.clone(),
             digest,
@@ -6556,13 +6557,13 @@ mod approval_durability_tests {
         assert!(shared_a.arc.get(&cp_id).unwrap().is_none());
         assert!(!outbound_record::has_pending_records(&root, session).unwrap());
 
-        let gen4 = shared_a
+        let final_stored = shared_a
             .arc
             .session_history_blob_with_generation(session)
             .unwrap()
             .unwrap();
-        assert_eq!(gen4.generation, 4);
-        let final_msgs: Vec<Message> = serde_json::from_str(&gen4.body).unwrap();
+        assert_eq!(final_stored.generation, tool_res_gen + 2);
+        let final_msgs: Vec<Message> = serde_json::from_str(&final_stored.body).unwrap();
         assert_eq!(final_msgs.len(), 5);
         assert_eq!(final_msgs[3].text(), "done");
         assert!(!final_msgs[3].proactive_outbound);
