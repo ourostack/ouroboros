@@ -33,9 +33,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, EpisodeRecord, ExportOptions, ExportReceipt,
-    HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
-    import_v1_arc, update_bundle_runtime_version,
+    FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::{HookRun, Hooks};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -75,6 +75,7 @@ use ouro_tools::{JobManager, SkillTools, with_subagents};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -1237,9 +1238,14 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 type BeforeFencedCommitHook = Box<dyn FnMut(&str)>;
 
 #[cfg(test)]
+type BeforeOrdinarySaveHook = Box<dyn FnMut(&str, u64) -> bool>;
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<BeforeFencedCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_ORDINARY_HISTORY_SAVE: std::cell::RefCell<Option<BeforeOrdinarySaveHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1253,6 +1259,19 @@ fn run_test_before_fenced_history_commit(session: &str) {
     let hook = TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| cell.borrow_mut().take());
     if let Some(mut cb) = hook {
         cb(session);
+    }
+}
+
+#[cfg(test)]
+fn run_test_before_ordinary_history_save(session: &str, expected_generation: u64) {
+    let hook = TEST_BEFORE_ORDINARY_HISTORY_SAVE.with(|cell| cell.borrow_mut().take());
+    if let Some(mut cb) = hook {
+        let keep = cb(session, expected_generation);
+        if keep {
+            TEST_BEFORE_ORDINARY_HISTORY_SAVE.with(|cell| {
+                *cell.borrow_mut() = Some(cb);
+            });
+        }
     }
 }
 
@@ -1311,6 +1330,20 @@ pub(crate) fn read_session_history(path: &Path) -> std::result::Result<Vec<Messa
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Reads an on-disk session history file when present, returning `Ok(None)` when missing so
+/// legacy reconciliation can distinguish a missing disk file from an existing empty/corrupt file.
+fn read_session_history_if_exists(
+    path: &Path,
+) -> std::result::Result<Option<Vec<Message>>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1586,21 +1619,91 @@ fn compact_media_block(
     }
 }
 
-/// Loads authoritative session history from SQLite (`runtime_blobs`) FIRST, falling back to
-/// the on-disk JSON file ONLY when SQLite has no row for `session` yet (pre-upgrade bundles
-/// or tests that seeded `state/sessions/<id>.history.json` before any history write).
+/// Loaded session history paired with its authoritative SQLite row generation (`0` when no
+/// authoritative SQLite row exists yet; `>= 1` for an authoritative SQLite `runtime_blobs` row).
+pub(crate) struct LoadedHistory {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) generation: u64,
+}
+
+/// Loads authoritative session history from SQLite (`runtime_blobs`) FIRST, together with its
+/// monotonic SQLite generation (`0` when no SQLite row exists yet).
+///
+/// - If SQLite holds an `authoritative = 1` row, SQLite is strictly authoritative: the on-disk
+///   JSON mirror is never read and can never override SQLite.
+/// - If SQLite holds a pre-v7 legacy `authoritative = 0` row, performs one-time ordered prefix
+///   reconciliation against disk JSON, promoting equal or strictly extended history atomically via
+///   CAS to `authoritative = 1`, and fails closed without mutating SQLite or disk on divergence.
+/// - If SQLite has no row yet, falls back to reading the on-disk JSON file at generation `0`.
 pub(crate) fn load_session_history_authoritative(
     arc: &ArcStore,
     session: &str,
     path: &Path,
-) -> std::result::Result<Vec<Message>, String> {
-    if let Some(blob) = arc
-        .session_history_blob(session)
-        .map_err(|e| e.to_string())?
-    {
-        return serde_json::from_str(&blob).map_err(|e| e.to_string());
+) -> std::result::Result<LoadedHistory, String> {
+    const MAX_RECONCILE_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_RECONCILE_ATTEMPTS {
+        let Some(stored) = arc
+            .session_history_blob_with_generation(session)
+            .map_err(|e| e.to_string())?
+        else {
+            let messages = read_session_history(path)?;
+            return Ok(LoadedHistory {
+                messages,
+                generation: 0,
+            });
+        };
+        let sqlite_msgs: Vec<Message> =
+            serde_json::from_str(&stored.body).map_err(|e| e.to_string())?;
+        if stored.authoritative {
+            return Ok(LoadedHistory {
+                messages: sqlite_msgs,
+                generation: stored.generation,
+            });
+        }
+        let disk_opt = read_session_history_if_exists(path).map_err(|err| {
+            format!(
+                "cannot reconcile legacy SQLite session history for `{session}` because \
+                 on-disk history is unreadable: {err}"
+            )
+        })?;
+        let (winning_msgs, winning_json, update_disk_mirror) = match disk_opt {
+            None => (sqlite_msgs, stored.body, true),
+            Some(disk_msgs) if disk_msgs == sqlite_msgs => (sqlite_msgs, stored.body, false),
+            Some(disk_msgs)
+                if disk_msgs.len() > sqlite_msgs.len() && disk_msgs.starts_with(&sqlite_msgs) =>
+            {
+                let json = serde_json::to_string(&disk_msgs).map_err(|e| e.to_string())?;
+                (disk_msgs, json, false)
+            }
+            Some(disk_msgs)
+                if sqlite_msgs.len() > disk_msgs.len() && sqlite_msgs.starts_with(&disk_msgs) =>
+            {
+                (sqlite_msgs, stored.body, true)
+            }
+            Some(disk_msgs) => {
+                return Err(format!(
+                    "divergent legacy SQLite ({} message(s)) and disk ({} message(s)) \
+                     session history for `{session}`; manual reconciliation required",
+                    sqlite_msgs.len(),
+                    disk_msgs.len()
+                ));
+            }
+        };
+        if let Some(new_gen) =
+            arc.reconcile_legacy_session_history_cas(session, &winning_json, stored.generation)?
+        {
+            if update_disk_mirror {
+                let _ = write_session_history_raw(path, &winning_json);
+            }
+            return Ok(LoadedHistory {
+                messages: winning_msgs,
+                generation: new_gen,
+            });
+        }
     }
-    read_session_history(path)
+    Err(format!(
+        "failed to reconcile legacy session history for `{session}` after concurrent updates"
+    ))
 }
 
 fn best_effort_write_session_history_mirror(
@@ -1626,29 +1729,50 @@ fn best_effort_write_session_history_mirror(
 
 /// Writes a session's history with every inline image stored under `state/session-media/` and
 /// named by handle, reporting each image that couldn't be kept (`session_media_dropped`).
-/// Commits authoritative history JSON to SQLite (`runtime_blobs`) FIRST, then updates the
-/// best-effort on-disk JSON mirror. A session whose file name is a hashed stand-in gets its id
-/// recorded beside it; a record that can't be written is reported (`session_id_record_failed`)
-/// and the history is still saved.
-pub(crate) fn persist_session_history(
+/// Commits authoritative history JSON to SQLite (`runtime_blobs`) FIRST under strict
+/// expected-generation CAS (`expected_generation`), then updates the best-effort on-disk JSON
+/// mirror only after SQLite commits. Returns the new committed SQLite generation, or fails with
+/// an explicit stale-history error while writing ZERO bytes to SQLite and disk if another writer
+/// advanced history concurrently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_session_history_cas(
     arc: &ArcStore,
     bundle_root: &Path,
     path: &Path,
     history: &[Message],
     session: &str,
+    expected_generation: u64,
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<u64, String> {
     let compacted = prepare_media_compacted_history(bundle_root, history, session, sink, clock);
     let text = serde_json::to_string(compacted.as_ref()).map_err(|e| e.to_string())?;
     #[cfg(test)]
     if take_test_fail_next_history_write() {
         return Err("simulated session history write failure".to_string());
     }
-    arc.save_session_history_blob(session, &text)?;
+    #[cfg(test)]
+    run_test_before_ordinary_history_save(session, expected_generation);
+    let Some(new_gen) = arc.put_session_history_blob_cas(session, &text, expected_generation)?
+    else {
+        sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "history_save_stale_conflict",
+                Level::Warn,
+                clock.now_ms(),
+            )
+            .attr("session_id", session)
+            .attr("expected_generation", expected_generation),
+        );
+        return Err(format!(
+            "stale session history generation {expected_generation} for `{session}`; \
+             another writer advanced history concurrently"
+        ));
+    };
     best_effort_write_session_history_mirror(path, &text, session, sink, clock);
     record_session_id_logged(bundle_root, session, sink, clock);
-    Ok(())
+    Ok(new_gen)
 }
 
 fn record_session_id_logged(
@@ -2694,7 +2818,9 @@ impl Daemon {
         let session: &str = &canonical;
         let session_lock = self.session_lock(session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut history = self.load_history(session)?;
+        let loaded = self.load_history_with_generation(session)?;
+        let mut history = loaded.messages;
+        let history_gen = loaded.generation;
         let before_messages = history.len();
         let before_tokens = estimate_tokens(&history);
         if before_messages <= 2 {
@@ -2751,7 +2877,7 @@ impl Daemon {
             &report.hook_runs,
         );
         if report.triggered {
-            self.save_history(session, &history)?;
+            let _ = self.save_history_cas(session, &history, history_gen)?;
         }
         let after_messages = history.len();
         let after_tokens = estimate_tokens(&history);
@@ -4124,7 +4250,7 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
-    fn load_history(&self, session: &str) -> Result<Vec<Message>> {
+    fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if let Some(shared) = self.state.get() {
             return load_session_history_authoritative(&shared.arc, session, &path)
@@ -4135,18 +4261,33 @@ impl Daemon {
             return load_session_history_authoritative(&shared.arc, session, &path)
                 .map_err(|detail| DaemonError::History { path, detail });
         }
-        read_session_history(&path).map_err(|detail| DaemonError::History { path, detail })
+        let messages =
+            read_session_history(&path).map_err(|detail| DaemonError::History { path, detail })?;
+        Ok(LoadedHistory {
+            messages,
+            generation: 0,
+        })
     }
 
-    fn save_history(&self, session: &str, history: &[Message]) -> Result<()> {
+    fn load_history(&self, session: &str) -> Result<Vec<Message>> {
+        Ok(self.load_history_with_generation(session)?.messages)
+    }
+
+    fn save_history_cas(
+        &self,
+        session: &str,
+        history: &[Message],
+        expected_generation: u64,
+    ) -> Result<u64> {
         let path = self.history_path(session);
         let shared = self.ensure_state()?;
-        persist_session_history(
+        persist_session_history_cas(
             &shared.arc,
             self.bundle().root(),
             &path,
             history,
             session,
+            expected_generation,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )
@@ -4158,8 +4299,9 @@ impl Daemon {
         shared: &SharedState,
         session: &str,
         history: &[Message],
+        expected_generation: u64,
         fence: Option<&HistoryOwnershipFence>,
-    ) -> std::result::Result<(), HistoryCommitError> {
+    ) -> std::result::Result<u64, HistoryCommitError> {
         let path = self.history_path(session);
         let compacted = prepare_media_compacted_history(
             self.bundle().root(),
@@ -4176,13 +4318,13 @@ impl Daemon {
                 "simulated session history write failure".to_string(),
             ));
         }
-        if let Some(fence) = fence {
+        let new_gen = if let Some(fence) = fence {
             #[cfg(test)]
             run_test_before_fenced_history_commit(session);
             let entries = fence.entries();
-            let committed = shared
+            match shared
                 .arc
-                .commit_history_if_owned(session, &text, &entries, |raw| {
+                .commit_history_if_owned(session, &text, expected_generation, &entries, |raw| {
                     best_effort_write_session_history_mirror(
                         &path,
                         raw,
@@ -4192,15 +4334,21 @@ impl Daemon {
                     );
                     Ok(())
                 })
-                .map_err(HistoryCommitError::Io)?;
-            if !committed {
-                return Err(HistoryCommitError::OwnershipLost);
+                .map_err(HistoryCommitError::Io)?
+            {
+                FencedHistoryCommit::Committed { generation } => generation,
+                FencedHistoryCommit::OwnershipLost | FencedHistoryCommit::StaleGeneration => {
+                    return Err(HistoryCommitError::OwnershipLost);
+                }
             }
         } else {
-            shared
+            let Some(new_gen) = shared
                 .arc
-                .save_session_history_blob(session, &text)
-                .map_err(HistoryCommitError::Io)?;
+                .put_session_history_blob_cas(session, &text, expected_generation)
+                .map_err(HistoryCommitError::Io)?
+            else {
+                return Err(HistoryCommitError::OwnershipLost);
+            };
             best_effort_write_session_history_mirror(
                 &path,
                 &text,
@@ -4208,31 +4356,37 @@ impl Daemon {
                 self.sink.as_ref(),
                 self.clock.as_ref(),
             );
-        }
+            new_gen
+        };
         record_session_id_logged(
             self.bundle().root(),
             session,
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
-        Ok(())
+        Ok(new_gen)
     }
 
-    /// Saves `history` after a completed step of a running turn, so a turn that fails later
-    /// keeps the steps it finished. A save that fails is reported (`history_checkpoint_failed`)
-    /// and the turn goes on; the save at the end of the turn tries again.
-    fn checkpoint_history(&self, session: &str, history: &[Message]) {
-        if let Err(error) = self.save_history(session, history) {
-            self.sink.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "history_checkpoint_failed",
-                    Level::Warn,
-                    self.clock.now_ms(),
-                )
-                .attr("session_id", session)
-                .attr("error", error.to_string()),
-            );
+    /// Saves `history` after a completed step of a running turn under expected-generation CAS,
+    /// advancing `history_gen` on commit so sequential steps within the same healthy turn succeed
+    /// while a stale writer never overwrites newer history. A save that fails is reported
+    /// (`history_checkpoint_failed`) and the turn goes on; the post-turn save tries again under
+    /// the same expected generation (so a stale conflict still fails cleanly at turn end).
+    fn checkpoint_history(&self, session: &str, history: &[Message], history_gen: &Cell<u64>) {
+        match self.save_history_cas(session, history, history_gen.get()) {
+            Ok(new_gen) => history_gen.set(new_gen),
+            Err(error) => {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "history_checkpoint_failed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", session)
+                    .attr("error", error.to_string()),
+                );
+            }
         }
     }
 
@@ -4850,7 +5004,9 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         self.drain_outbound_records(&req.session);
-        let mut history = self.load_history(&req.session)?;
+        let loaded = self.load_history_with_generation(&req.session)?;
+        let mut history = loaded.messages;
+        let history_gen = Cell::new(loaded.generation);
         let hooks = Arc::new(self.hooks()?);
         let mut evidence = self.turn_evidence(req);
         let active_tools = self.tools_with_subagents(
@@ -4934,8 +5090,9 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        let mut checkpoint =
-            |history: &[Message]| self.checkpoint_history(&req.session, &looped.saved(history));
+        let mut checkpoint = |history: &[Message]| {
+            self.checkpoint_history(&req.session, &looped.saved(history), &history_gen)
+        };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
@@ -4946,7 +5103,8 @@ impl Daemon {
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let outcome = outcome?;
         let saved = looped.saved(&history);
-        self.save_history(&req.session, &saved)?;
+        let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
+        history_gen.set(new_gen);
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, compaction.triggered);
@@ -5229,10 +5387,12 @@ impl Daemon {
         };
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut history = match self.load_history(&req.session) {
-            Ok(history) => history,
+        let loaded = match self.load_history_with_generation(&req.session) {
+            Ok(loaded) => loaded,
             Err(err) => return early_err(err),
         };
+        let mut history = loaded.messages;
+        let history_gen = Cell::new(loaded.generation);
         if history.is_empty() {
             return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
@@ -5286,12 +5446,17 @@ impl Daemon {
             &rng,
         );
         // History persistence during approval resume is fatal and serialized with SQLite
-        // checkpoint ownership: never retire a checkpoint if persisting fails, and never let a
-        // stalled writer overwrite history after another process took over ownership.
+        // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
+        // persisting fails, and never let a stalled writer overwrite history after another
+        // process took over ownership or advanced history generation.
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let saved = looped.saved(history);
-            self.save_history_fenced(shared, &req.session, &saved, fence)
-                .map_err(|error| {
+            match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
+                Ok(new_gen) => {
+                    history_gen.set(new_gen);
+                    Ok(())
+                }
+                Err(error) => {
                     if let HistoryCommitError::Io(ref detail) = error {
                         self.sink.emit(
                             TelemetryEvent::new(
@@ -5304,8 +5469,9 @@ impl Daemon {
                             .attr("error", detail.as_str()),
                         );
                     }
-                    error
-                })
+                    Err(error)
+                }
+            }
         };
         let observer = TurnObserver {
             on_delta: None,
@@ -5694,15 +5860,24 @@ mod approval_durability_tests {
                     "Process 2 must take over ownership on a second SQLite connection"
                 );
                 let winner_json = serde_json::to_string(&winner_history_for_hook).unwrap();
-                assert!(
+                let current_hist_gen = store_p2
+                    .session_history_blob_with_generation(sess)
+                    .unwrap()
+                    .expect("suspended turn already wrote SQLite history")
+                    .generation;
+                assert_eq!(
                     store_p2
                         .commit_history_if_owned(
                             sess,
                             &winner_json,
+                            current_hist_gen,
                             &[(cp_id_for_hook.as_str(), "claim-winner-p2")],
                             |raw| write_session_history_raw(&history_path_for_hook, raw),
                         )
                         .unwrap(),
+                    FencedHistoryCommit::Committed {
+                        generation: current_hist_gen + 1,
+                    },
                     "Process 2's fenced commit must succeed"
                 );
             }));
@@ -5790,9 +5965,12 @@ mod approval_durability_tests {
         );
         shared.arc.put(&cp).unwrap();
 
-        let mut h_committed = daemon.load_history(session).unwrap();
+        let loaded_committed = daemon.load_history_with_generation(session).unwrap();
+        let mut h_committed = loaded_committed.messages;
         h_committed.push(Message::user(tool_results));
-        daemon.save_history(session, &h_committed).unwrap();
+        daemon
+            .save_history_cas(session, &h_committed, loaded_committed.generation)
+            .unwrap();
 
         // Overwrite the on-disk JSON mirror with a divergent UNCOMMITTED history containing a
         // fabricated completed assistant reply (simulating a stale mirror or rename-before-commit
@@ -5839,6 +6017,330 @@ mod approval_durability_tests {
             read_session_history(&history_path).unwrap(),
             final_history,
             "disk mirror is refreshed after authoritative SQLite commit"
+        );
+    }
+
+    #[test]
+    fn daemon_delayed_ordinary_save_with_stale_generation_never_overwrites_fenced_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(4_000_000));
+        let daemon_a = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock))
+            .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs))));
+        let model_a = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+
+        let session = "sess-delayed-ordinary-stale";
+        let root_for_hook = root.clone();
+        let runs_for_hook = Arc::clone(&runs);
+        let clock_for_hook = Arc::clone(&clock);
+
+        // Step observer saves pending-approval history at generation 0 -> 1. Right BEFORE the
+        // delayed post-`turn_end` ordinary save fires with stale `expected_generation = 1`, a
+        // second daemon process approves and resumes the checkpoint through Gen 2 (tool result)
+        // and Gen 3 (completed `"done"` reply) and retires the checkpoint.
+        TEST_BEFORE_ORDINARY_HISTORY_SAVE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |sess: &str, expected_gen: u64| {
+                if expected_gen == 0 {
+                    return true;
+                }
+                assert_eq!(expected_gen, 1);
+                let daemon_b = Daemon::open(&root_for_hook)
+                    .unwrap()
+                    .with_clock(Arc::clone(&clock_for_hook))
+                    .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs_for_hook))));
+                let model_b = Arc::new(SuspendThenOutageModel {
+                    outage: AtomicBool::new(false),
+                });
+                let shared_b = daemon_b.ensure_state().unwrap();
+                let cps = shared_b.arc.list_session(sess).unwrap();
+                assert_eq!(cps.len(), 1);
+                let cp = &cps[0];
+                let answer = ApprovalAnswer {
+                    checkpoint_id: cp.id.clone(),
+                    digest: cp.digest.clone(),
+                    approved: true,
+                    actor_trust: Trust::Family,
+                };
+                let resume_req = TurnRequest::new(sess, "");
+                let resumed = daemon_b.resume_with_cancel_arc_detailed(
+                    &resume_req,
+                    &answer,
+                    model_b,
+                    CancelToken::new(),
+                );
+                assert!(resumed.checkpoint_retired);
+                assert_eq!(resumed.disposition, Some(ApprovalDisposition::Executed));
+                let report = resumed.result.expect("process B approval resume succeeds");
+                assert_eq!(report.status, "completed");
+                assert_eq!(report.text, "done");
+                false
+            }));
+        });
+
+        let mut req = TurnRequest::new(session, "ship v12");
+        req.trust = Trust::Family;
+        let delayed_err = daemon_a
+            .run_turn_unjournaled_arc(&req, model_a, CancelToken::new())
+            .expect_err("delayed post-turn_end ordinary save with stale generation 1 MUST fail");
+        assert!(
+            matches!(&delayed_err, DaemonError::History { detail, .. } if detail.contains("stale session history generation 1")),
+            "expected stale-generation DaemonError::History, got {delayed_err:?}"
+        );
+        assert!(
+            daemon_a
+                .telemetry()
+                .iter()
+                .any(|e| e.component == "daemon" && e.name == "history_save_stale_conflict"),
+            "stale ordinary save conflict must emit daemon.history_save_stale_conflict telemetry"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let shared_a = daemon_a.ensure_state().unwrap();
+        let stored = shared_a
+            .arc
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .expect("SQLite history exists at Gen 3");
+        assert_eq!(stored.generation, 3);
+        assert!(stored.authoritative);
+        let sqlite_history: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+        assert_eq!(sqlite_history.last().unwrap().text(), "done");
+        assert!(sqlite_history.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error: false,
+                            ..
+                        } if tool_use_id == "call-deploy" && content == "deployed"
+                    )
+                })
+        }));
+
+        let history_path = daemon_a.history_path(session);
+        let disk_history = read_session_history(&history_path).unwrap();
+        assert_eq!(
+            disk_history, sqlite_history,
+            "on-disk JSON mirror must still hold the executed tool result and completed reply"
+        );
+
+        // Direct ordinary `save_history_cas` with stale generation 1 also fails closed without
+        // mutating SQLite or disk JSON.
+        let stale_pending = vec![Message::user_text("stale-overwrite")];
+        let direct_err = daemon_a
+            .save_history_cas(session, &stale_pending, 1)
+            .expect_err("direct stale save_history_cas must fail");
+        assert!(matches!(direct_err, DaemonError::History { .. }));
+        assert_eq!(
+            shared_a
+                .arc
+                .session_history_blob_with_generation(session)
+                .unwrap()
+                .unwrap()
+                .generation,
+            3
+        );
+        assert_eq!(read_session_history(&history_path).unwrap(), sqlite_history);
+    }
+
+    #[test]
+    fn daemon_reconciles_legacy_v5_sqlite_history_when_disk_or_sqlite_strictly_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(5_000_000)));
+        let shared = daemon.ensure_state().unwrap();
+
+        // Case 1: Legacy v5 SQLite snapshot `[u1, a1]` + disk JSON `[u1, a1, u2, a2]`
+        // (ordinary turns accumulated on disk after a v5 fenced resume).
+        // `load_history` MUST promote `[u1, a1, u2, a2]` to `authoritative = true` in SQLite!
+        let sess_disk_ahead = "sess-v5-disk-ahead";
+        let sqlite_base = vec![Message::user_text("u1"), Message::assistant_text("a1")];
+        let disk_extended = vec![
+            Message::user_text("u1"),
+            Message::assistant_text("a1"),
+            Message::user_text("u2"),
+            Message::assistant_text("a2"),
+        ];
+        shared
+            .arc
+            .seed_legacy_unreconciled_session_history(
+                sess_disk_ahead,
+                &serde_json::to_string(&sqlite_base).unwrap(),
+            )
+            .unwrap();
+        let path_disk_ahead = daemon.history_path(sess_disk_ahead);
+        write_session_history(&path_disk_ahead, &disk_extended).unwrap();
+
+        let loaded_1 = daemon
+            .load_history_with_generation(sess_disk_ahead)
+            .unwrap();
+        assert_eq!(loaded_1.messages, disk_extended);
+        assert_eq!(loaded_1.generation, 2);
+        let stored_1 = shared
+            .arc
+            .session_history_blob_with_generation(sess_disk_ahead)
+            .unwrap()
+            .unwrap();
+        assert!(stored_1.authoritative);
+        assert_eq!(stored_1.generation, 2);
+        assert_eq!(
+            serde_json::from_str::<Vec<Message>>(&stored_1.body).unwrap(),
+            disk_extended
+        );
+
+        // Case 2: Legacy v5 SQLite snapshot `[u1, a1, tool_res]` + lagging disk JSON `[u1, a1]`.
+        // `load_history` MUST promote `[u1, a1, tool_res]` to `authoritative = true` AND refresh
+        // the lagging disk mirror!
+        let sess_sqlite_ahead = "sess-v5-sqlite-ahead";
+        let disk_lagging = vec![Message::user_text("u1"), Message::assistant_text("a1")];
+        let sqlite_extended = vec![
+            Message::user_text("u1"),
+            Message::assistant_text("a1"),
+            Message::user(vec![ContentBlock::tool_result("call-1", "tool-res", false)]),
+        ];
+        shared
+            .arc
+            .seed_legacy_unreconciled_session_history(
+                sess_sqlite_ahead,
+                &serde_json::to_string(&sqlite_extended).unwrap(),
+            )
+            .unwrap();
+        let path_sqlite_ahead = daemon.history_path(sess_sqlite_ahead);
+        write_session_history(&path_sqlite_ahead, &disk_lagging).unwrap();
+
+        let loaded_2 = daemon
+            .load_history_with_generation(sess_sqlite_ahead)
+            .unwrap();
+        assert_eq!(loaded_2.messages, sqlite_extended);
+        assert_eq!(loaded_2.generation, 2);
+        let stored_2 = shared
+            .arc
+            .session_history_blob_with_generation(sess_sqlite_ahead)
+            .unwrap()
+            .unwrap();
+        assert!(stored_2.authoritative);
+        assert_eq!(stored_2.generation, 2);
+        assert_eq!(
+            read_session_history(&path_sqlite_ahead).unwrap(),
+            sqlite_extended,
+            "lagging disk mirror must be refreshed after SQLite promotion"
+        );
+
+        // Case 4: Once `authoritative = true` (after reconciliation), overwriting the disk JSON
+        // mirror with divergent uncommitted messages MUST still be ignored!
+        let divergent_uncommitted = vec![
+            Message::user_text("u1"),
+            Message::assistant_text("divergent-uncommitted-disk-override"),
+        ];
+        write_session_history(&path_disk_ahead, &divergent_uncommitted).unwrap();
+        assert_eq!(
+            daemon.load_history(sess_disk_ahead).unwrap(),
+            disk_extended,
+            "authoritative SQLite row must ignore divergent disk mirror overwrites"
+        );
+    }
+
+    #[test]
+    fn daemon_fails_closed_on_divergent_legacy_v5_sqlite_and_disk_history_without_retiring_checkpoint()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(6_000_000)))
+            .with_tools(Box::new(DeployOnceTool(Arc::clone(&runs))));
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+
+        let session = "sess-v5-divergent";
+        let mut req = TurnRequest::new(session, "ship v13");
+        req.trust = Trust::Family;
+        let suspended = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        assert_eq!(suspended.status, "awaiting_approval");
+        let approval = suspended.approval.expect("approval payload");
+        let cp_id = approval["checkpoint_id"].as_str().unwrap().to_string();
+        let digest = approval["digest"].as_str().unwrap().to_string();
+
+        // Mark checkpoint Executed (simulating an in-flight checkpoint across upgrade).
+        let shared = daemon.ensure_state().unwrap();
+        let mut cp = shared.arc.get(&cp_id).unwrap().unwrap();
+        cp.stage = ApprovalStage::executed_unowned(
+            true,
+            vec![ContentBlock::tool_result("call-deploy", "deployed", false)],
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        shared.arc.put(&cp).unwrap();
+
+        // Seed divergent legacy v5 SQLite snapshot `[u1, a1_sqlite]` vs disk JSON `[u1, a1_disk]`.
+        let sqlite_divergent = vec![
+            Message::user_text("u1"),
+            Message::assistant_text("a1_sqlite"),
+        ];
+        let disk_divergent = vec![Message::user_text("u1"), Message::assistant_text("a1_disk")];
+        let sqlite_divergent_json = serde_json::to_string(&sqlite_divergent).unwrap();
+        shared
+            .arc
+            .seed_legacy_unreconciled_session_history(session, &sqlite_divergent_json)
+            .unwrap();
+        let history_path = daemon.history_path(session);
+        write_session_history(&history_path, &disk_divergent).unwrap();
+
+        // 1. `load_history` MUST fail closed with `DaemonError::History`.
+        let load_err = daemon
+            .load_history(session)
+            .expect_err("divergent legacy SQLite vs disk history MUST fail closed");
+        assert!(
+            matches!(&load_err, DaemonError::History { detail, .. } if detail.contains("divergent")),
+            "expected divergent DaemonError::History, got {load_err:?}"
+        );
+
+        // 2. Resuming the Executed checkpoint MUST ALSO fail closed without retiring it!
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp_id.clone(),
+            digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resume_req = TurnRequest::new(session, "");
+        let outcome =
+            daemon.resume_with_cancel_arc_detailed(&resume_req, &answer, model, CancelToken::new());
+        assert!(!outcome.checkpoint_retired);
+        assert_eq!(outcome.disposition, None);
+        assert!(
+            matches!(&outcome.result, Err(DaemonError::History { detail, .. }) if detail.contains("divergent")),
+            "resume MUST fail closed on divergent legacy history, got {:?}",
+            outcome.result
+        );
+
+        // 3. Both SQLite (`authoritative = false`), disk JSON, and the Executed checkpoint remain
+        //    completely untouched!
+        let still_legacy = shared
+            .arc
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .expect("legacy SQLite row remains intact");
+        assert!(!still_legacy.authoritative);
+        assert_eq!(still_legacy.generation, 1);
+        assert_eq!(still_legacy.body, sqlite_divergent_json);
+        assert_eq!(read_session_history(&history_path).unwrap(), disk_divergent);
+        assert!(
+            shared.arc.get(&cp_id).unwrap().is_some(),
+            "Executed checkpoint must NOT be retired on divergent legacy history"
         );
     }
 }

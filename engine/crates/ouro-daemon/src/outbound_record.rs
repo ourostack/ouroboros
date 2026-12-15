@@ -336,37 +336,70 @@ pub(crate) fn drain_pending_with_store(
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    let history_path = session_history_path(bundle_root, session);
-    let mut history = match arc {
-        Some(store) => load_session_history_authoritative(store, session, &history_path),
-        None => read_session_history(&history_path),
-    }
-    .map_err(|e| {
-        format!(
-            "session history at `{}` is unreadable: {e}",
-            history_path.display()
-        )
-    })?;
-    if history
-        .last()
-        .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
-    {
-        return Ok(Vec::new());
-    }
     pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
-    for (_, record) in &pending {
-        history.push(Message::assistant_text(recorded_text(
-            &record.via,
-            &record.text,
-        )));
-    }
+    let history_path = session_history_path(bundle_root, session);
     if let Some(store) = arc {
-        let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
-        store
-            .save_session_history_blob(session, &text)
-            .map_err(|e| format!("cannot save authoritative history for `{session}`: {e}"))?;
-        let _ = write_session_history_raw(&history_path, &text);
+        const MAX_CAS_RETRIES: usize = 8;
+        let mut committed = false;
+        for _ in 0..MAX_CAS_RETRIES {
+            let loaded = load_session_history_authoritative(store, session, &history_path)
+                .map_err(|e| {
+                    format!(
+                        "session history at `{}` is unreadable: {e}",
+                        history_path.display()
+                    )
+                })?;
+            let mut history = loaded.messages;
+            if history
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
+            {
+                return Ok(Vec::new());
+            }
+            for (_, record) in &pending {
+                history.push(Message::assistant_text(recorded_text(
+                    &record.via,
+                    &record.text,
+                )));
+            }
+            let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+            match store
+                .put_session_history_blob_cas(session, &text, loaded.generation)
+                .map_err(|e| format!("cannot save authoritative history for `{session}`: {e}"))?
+            {
+                Some(_new_gen) => {
+                    let _ = write_session_history_raw(&history_path, &text);
+                    committed = true;
+                    break;
+                }
+                None => continue,
+            }
+        }
+        if !committed {
+            return Err(format!(
+                "cannot save authoritative history for `{session}`: \
+                 concurrent history updates exceeded CAS retries"
+            ));
+        }
     } else {
+        let mut history = read_session_history(&history_path).map_err(|e| {
+            format!(
+                "session history at `{}` is unreadable: {e}",
+                history_path.display()
+            )
+        })?;
+        if history
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
+        {
+            return Ok(Vec::new());
+        }
+        for (_, record) in &pending {
+            history.push(Message::assistant_text(recorded_text(
+                &record.via,
+                &record.text,
+            )));
+        }
         write_session_history(&history_path, &history)
             .map_err(|e| format!("cannot write {}: {e}", history_path.display()))?;
     }

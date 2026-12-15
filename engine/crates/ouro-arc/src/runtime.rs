@@ -24,6 +24,102 @@ fn session_history_blob_key(session_id: &str) -> String {
     format!("{SESSION_HISTORY_BLOB_PREFIX}{session_id}")
 }
 
+/// A session history JSON row stored in SQLite `runtime_blobs`, carrying its monotonic
+/// generation and whether it is authoritative (`true` for v7+ commits and reconciled rows;
+/// `false` for pre-v7 legacy rows requiring one-time ordered reconciliation against disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSessionHistory {
+    pub body: String,
+    pub generation: u64,
+    pub authoritative: bool,
+}
+
+/// Outcome of an ownership-fenced, expected-generation CAS session history commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencedHistoryCommit {
+    /// Both the approval ownership fence and expected-generation CAS matched; SQLite committed
+    /// first and advanced history to `generation`.
+    Committed { generation: u64 },
+    /// At least one fenced checkpoint was retired or taken over by another claimant; zero bytes
+    /// were written to SQLite or disk.
+    OwnershipLost,
+    /// Authoritative session history generation advanced concurrently past `expected_generation`;
+    /// zero bytes were written to SQLite or disk.
+    StaleGeneration,
+}
+
+enum HistoryCasOutcome {
+    Committed(u64),
+    Stale,
+}
+
+fn apply_session_history_cas_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    blob_key: &str,
+    history_json: &str,
+    expected_generation: u64,
+) -> std::result::Result<HistoryCasOutcome, String> {
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT generation, authoritative FROM runtime_blobs WHERE key = ?1",
+            params![blob_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((gen_raw, auth_raw)) = existing {
+        if auth_raw == 0 {
+            return Err(format!(
+                "session history for `{session_id}` is an unreconciled legacy snapshot; \
+                 reconcile before writing"
+            ));
+        }
+        if auth_raw != 1 {
+            return Err(format!(
+                "invalid runtime_blobs authoritative flag {auth_raw} for `{session_id}`"
+            ));
+        }
+        let current_gen = u64::try_from(gen_raw)
+            .map_err(|_| format!("invalid runtime_blobs generation {gen_raw}"))?;
+        if expected_generation == 0 || expected_generation != current_gen {
+            return Ok(HistoryCasOutcome::Stale);
+        }
+        let next_gen = expected_generation
+            .checked_add(1)
+            .ok_or_else(|| "session history generation overflow".to_string())?;
+        let expected_i64 = to_i64(expected_generation, "generation").map_err(|e| e.to_string())?;
+        let _ = to_i64(next_gen, "generation").map_err(|e| e.to_string())?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_blobs \
+                 SET body = ?1, generation = generation + 1, authoritative = 1 \
+                 WHERE key = ?2 AND generation = ?3 AND authoritative = 1",
+                params![history_json, blob_key, expected_i64],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Ok(HistoryCasOutcome::Stale);
+        }
+        return Ok(HistoryCasOutcome::Committed(next_gen));
+    }
+    if expected_generation != 0 {
+        return Ok(HistoryCasOutcome::Stale);
+    }
+    let inserted = tx
+        .execute(
+            "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
+             VALUES (?1, ?2, 1, 1) \
+             ON CONFLICT(key) DO NOTHING",
+            params![blob_key, history_json],
+        )
+        .map_err(|e| e.to_string())?;
+    if inserted != 1 {
+        return Ok(HistoryCasOutcome::Stale);
+    }
+    Ok(HistoryCasOutcome::Committed(1))
+}
+
 fn store_err(e: ArcError) -> ApprovalError {
     ApprovalError::Store(e.to_string())
 }
@@ -368,55 +464,79 @@ impl ArcStore {
         Ok(true)
     }
 
-    /// Reads the latest authoritative session history JSON blob persisted in SQLite
-    /// (`runtime_blobs`) for `session_id`, if any.
+    /// Reads the latest authoritative (`authoritative = 1`) session history JSON blob persisted
+    /// in SQLite (`runtime_blobs`) for `session_id`, if any. Returns `Ok(None)` when no row
+    /// exists or when only an unreconciled legacy (`authoritative = 0`) row exists.
     pub fn session_history_blob(&self, session_id: &str) -> Result<Option<String>> {
-        let key = session_history_blob_key(session_id);
-        self.read_transaction(|tx| {
-            let body: Option<String> = tx
-                .conn()
-                .query_row(
-                    "SELECT body FROM runtime_blobs WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(body)
-        })
+        Ok(self
+            .session_history_blob_with_generation(session_id)?
+            .filter(|row| row.authoritative)
+            .map(|row| row.body))
     }
 
-    /// Reads the latest authoritative session history JSON blob together with its monotonic
-    /// SQLite generation from `runtime_blobs` for `session_id`, if any.
+    /// Reads the stored session history JSON blob together with its monotonic SQLite generation
+    /// and `authoritative` flag from `runtime_blobs` for `session_id`, if any.
     pub fn session_history_blob_with_generation(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, u64)>> {
+    ) -> Result<Option<StoredSessionHistory>> {
         let key = session_history_blob_key(session_id);
         self.read_transaction(|tx| {
-            let row: Option<(String, i64)> = tx
+            let row: Option<(String, i64, i64)> = tx
                 .conn()
                 .query_row(
-                    "SELECT body, generation FROM runtime_blobs WHERE key = ?1",
+                    "SELECT body, generation, authoritative FROM runtime_blobs WHERE key = ?1",
                     params![key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            row.map(|(body, generation)| {
+            row.map(|(body, generation, authoritative)| {
                 let generation = from_i64(generation, "runtime_blobs", &key, "generation")?;
-                Ok((body, generation))
+                if generation == 0 {
+                    return Err(ArcError::CorruptRow {
+                        table: "runtime_blobs".into(),
+                        id: key.clone(),
+                        detail: "generation must be >= 1".into(),
+                    });
+                }
+                let authoritative = match authoritative {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(ArcError::CorruptRow {
+                            table: "runtime_blobs".into(),
+                            id: key.clone(),
+                            detail: format!("invalid authoritative flag {other}"),
+                        });
+                    }
+                };
+                Ok(StoredSessionHistory {
+                    body,
+                    generation,
+                    authoritative,
+                })
             })
             .transpose()
         })
     }
 
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
-    /// an `IMMEDIATE` SQLite transaction, advancing its monotonic generation and returning the
-    /// committed generation.
-    pub fn save_session_history_blob(
+    /// an `IMMEDIATE` SQLite transaction using strict expected-generation CAS:
+    ///
+    /// - When `expected_generation == 0`, inserts the initial authoritative row (`generation = 1`,
+    ///   `authoritative = 1`) iff no row exists yet.
+    /// - When `expected_generation > 0`, updates the row iff it exists with `generation ==
+    ///   expected_generation` and `authoritative == 1`, advancing `generation` by 1.
+    /// - Refuses writes against an unreconciled legacy (`authoritative = 0`) row with `Err(...)`
+    ///   so no caller can bypass one-time reconciliation.
+    /// - Returns `Ok(Some(new_gen))` on win, or `Ok(None)` on stale generation conflict while
+    ///   writing ZERO bytes to SQLite.
+    pub fn put_session_history_blob_cas(
         &self,
         session_id: &str,
         history_json: &str,
-    ) -> std::result::Result<u64, String> {
+        expected_generation: u64,
+    ) -> std::result::Result<Option<u64>, String> {
         if session_id.is_empty() {
             return Err("session_id must not be empty".to_string());
         }
@@ -425,27 +545,88 @@ impl ArcStore {
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO runtime_blobs (key, body, generation) VALUES (?1, ?2, 1) \
-             ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
-             generation = runtime_blobs.generation + 1",
-            params![blob_key, history_json],
-        )
-        .map_err(|e| e.to_string())?;
-        let generation: i64 = tx
-            .query_row(
-                "SELECT generation FROM runtime_blobs WHERE key = ?1",
-                params![blob_key],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        u64::try_from(generation)
-            .map_err(|_| format!("invalid runtime_blobs generation {generation}"))
+        match apply_session_history_cas_in_tx(
+            &tx,
+            session_id,
+            &blob_key,
+            history_json,
+            expected_generation,
+        )? {
+            HistoryCasOutcome::Committed(new_gen) => {
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(Some(new_gen))
+            }
+            HistoryCasOutcome::Stale => {
+                let _ = tx.rollback();
+                Ok(None)
+            }
+        }
     }
 
-    /// Removes the authoritative session history JSON blob for `session_id` from `runtime_blobs`,
-    /// if present.
+    /// Atomically promotes an unreconciled pre-v7 legacy `session_history:<session_id>` row
+    /// (`authoritative = 0`) at `expected_generation` to `authoritative = 1` with `history_json`
+    /// inside an `IMMEDIATE` SQLite transaction, advancing its monotonic generation.
+    ///
+    /// Returns `Ok(Some(new_gen))` on win, or `Ok(None)` if another writer already reconciled or
+    /// modified the row concurrently.
+    pub fn reconcile_legacy_session_history_cas(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        expected_generation: u64,
+    ) -> std::result::Result<Option<u64>, String> {
+        if session_id.is_empty() {
+            return Err("session_id must not be empty".to_string());
+        }
+        if expected_generation == 0 {
+            return Err("legacy reconciliation requires expected_generation >= 1".to_string());
+        }
+        let next_gen = expected_generation
+            .checked_add(1)
+            .ok_or_else(|| "session history generation overflow".to_string())?;
+        let expected_i64 = to_i64(expected_generation, "generation").map_err(|e| e.to_string())?;
+        let _ = to_i64(next_gen, "generation").map_err(|e| e.to_string())?;
+        let blob_key = session_history_blob_key(session_id);
+        let mut guard = self.lock_conn();
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_blobs \
+                 SET body = ?1, generation = generation + 1, authoritative = 1 \
+                 WHERE key = ?2 AND generation = ?3 AND authoritative = 0",
+                params![history_json, blob_key, expected_i64],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            let _ = tx.rollback();
+            return Ok(None);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(next_gen))
+    }
+
+    #[doc(hidden)]
+    pub fn seed_legacy_unreconciled_session_history(
+        &self,
+        session_id: &str,
+        history_json: &str,
+    ) -> Result<()> {
+        let key = session_history_blob_key(session_id);
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
+                 VALUES (?1, ?2, 1, 0) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
+                 generation = 1, authoritative = 0",
+                params![key, history_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Removes the session history JSON blob for `session_id` from `runtime_blobs`, if present.
     pub fn delete_session_history_blob(&self, session_id: &str) -> Result<()> {
         let key = session_history_blob_key(session_id);
         self.transaction(|tx| {
@@ -455,16 +636,22 @@ impl ArcStore {
         })
     }
 
-    /// Atomically verifies EVERY `(checkpoint_id, expected_claim_id)` entry in `fence` inside a
-    /// single SQLite `IMMEDIATE` transaction (serialized under the exact same exclusive write
-    /// lock as `compare_and_swap` / `compare_and_swap_many` / checkpoint retirement), upserts
-    /// authoritative `history_json` under `session_history:<session_id>` in `runtime_blobs`
-    /// (advancing its monotonic SQLite generation), and **commits SQLite FIRST**.
+    /// Atomically verifies EVERY `(checkpoint_id, expected_claim_id)` entry in `fence` AND
+    /// expected-generation CAS (`expected_generation`) inside a single SQLite `IMMEDIATE`
+    /// transaction (serialized under the exact same exclusive write lock as `compare_and_swap` /
+    /// `compare_and_swap_many` / checkpoint retirement / ordinary CAS saves), writes authoritative
+    /// `history_json` under `session_history:<session_id>` in `runtime_blobs` (advancing its
+    /// monotonic SQLite generation), and **commits SQLite FIRST**.
     ///
     /// - If ANY fence entry is missing/retired or no longer carries `expected_claim_id`, rolls
-    ///   back immediately and returns `Ok(false)` while writing ZERO bytes to SQLite and NEVER
-    ///   invoking `write_mirror`.
-    /// - If SQLite fails or rolls back before `COMMIT`, `write_mirror` is NEVER invoked.
+    ///   back immediately and returns `Ok(FencedHistoryCommit::OwnershipLost)` while writing ZERO
+    ///   bytes to SQLite and NEVER invoking `write_mirror`.
+    /// - If `expected_generation` does not match the live authoritative row's generation (or a row
+    ///   already exists when `expected_generation == 0`), rolls back immediately and returns
+    ///   `Ok(FencedHistoryCommit::StaleGeneration)` while writing ZERO bytes and NEVER invoking
+    ///   `write_mirror`.
+    /// - If SQLite has an unreconciled legacy (`authoritative = 0`) row or fails/rolls back before
+    ///   `COMMIT`, returns `Err(...)` and NEVER invokes `write_mirror`.
     /// - ONLY AFTER SQLite `COMMIT` succeeds is `write_mirror` invoked to update the best-effort
     ///   on-disk JSON mirror. Because SQLite is strictly authoritative, a mirror failure or crash
     ///   after `COMMIT` leaves SQLite holding the committed history.
@@ -472,9 +659,10 @@ impl ArcStore {
         &self,
         session_id: &str,
         history_json: &str,
+        expected_generation: u64,
         fence: &[(&str, &str)],
         write_mirror: F,
-    ) -> std::result::Result<bool, String>
+    ) -> std::result::Result<FencedHistoryCommit, String>
     where
         F: FnOnce(&str) -> std::result::Result<(), String>,
     {
@@ -484,7 +672,7 @@ impl ArcStore {
         if fence.is_empty() {
             return Err("ownership fence must not be empty".to_string());
         }
-        {
+        let new_gen = {
             let mut guard = self.lock_conn();
             let tx = guard
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -492,7 +680,7 @@ impl ArcStore {
             for &(checkpoint_id, expected_claim_id) in fence {
                 if checkpoint_id.is_empty() || expected_claim_id.is_empty() {
                     let _ = tx.rollback();
-                    return Ok(false);
+                    return Ok(FencedHistoryCommit::OwnershipLost);
                 }
                 let body: Option<String> = tx
                     .query_row(
@@ -504,27 +692,37 @@ impl ArcStore {
                     .map_err(|e| e.to_string())?;
                 let Some(raw) = body else {
                     let _ = tx.rollback();
-                    return Ok(false);
+                    return Ok(FencedHistoryCommit::OwnershipLost);
                 };
                 let cp: ApprovalCheckpoint =
                     serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 if cp.active_claim_id() != Some(expected_claim_id) {
                     let _ = tx.rollback();
-                    return Ok(false);
+                    return Ok(FencedHistoryCommit::OwnershipLost);
                 }
             }
             let blob_key = session_history_blob_key(session_id);
-            tx.execute(
-                "INSERT INTO runtime_blobs (key, body, generation) VALUES (?1, ?2, 1) \
-                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, \
-                 generation = runtime_blobs.generation + 1",
-                params![blob_key, history_json],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-        }
+            match apply_session_history_cas_in_tx(
+                &tx,
+                session_id,
+                &blob_key,
+                history_json,
+                expected_generation,
+            )? {
+                HistoryCasOutcome::Committed(committed_gen) => {
+                    tx.commit().map_err(|e| e.to_string())?;
+                    committed_gen
+                }
+                HistoryCasOutcome::Stale => {
+                    let _ = tx.rollback();
+                    return Ok(FencedHistoryCommit::StaleGeneration);
+                }
+            }
+        };
         write_mirror(history_json)?;
-        Ok(true)
+        Ok(FencedHistoryCommit::Committed {
+            generation: new_gen,
+        })
     }
 
     /// Atomically deletes `id` iff its stored generation equals `expected_generation`, and

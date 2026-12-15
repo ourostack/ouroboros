@@ -74,7 +74,7 @@ pub use query::{
     MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TableLookupFilter,
     inspect_db_stats, query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
-pub use runtime::{NoticeDecision, NoticePolicy};
+pub use runtime::{FencedHistoryCommit, NoticeDecision, NoticePolicy, StoredSessionHistory};
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitReceipt, ScheduleExpr, ScheduledTask, UtcDateTime,
     extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,

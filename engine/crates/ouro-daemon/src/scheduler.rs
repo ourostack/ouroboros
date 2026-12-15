@@ -34,7 +34,7 @@ use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
     SyntheticModel, TurnReport, TurnRequest, append_volatile_block, format_trust,
-    format_utc_iso8601, load_session_history_authoritative, persist_session_history, sanitize,
+    format_utc_iso8601, load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
@@ -1848,9 +1848,9 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         let hist_path = self.history_path(&session);
-        let mut history: Vec<Message> =
-            load_session_history_authoritative(&self.store, &session, &hist_path)
-                .unwrap_or_default();
+        let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
+        let mut history: Vec<Message> = loaded.messages;
+        let history_gen = std::cell::Cell::new(loaded.generation);
 
         let hooks = match std::fs::read_to_string(self.bundle.root().join("hooks.json")) {
             Ok(text) => {
@@ -1946,17 +1946,20 @@ impl HabitRunner for LiveHabitRunner {
         if !injected.is_empty() {
             append_volatile_block(&mut cfg.system, &injected.join("\n"));
         }
-        // Saved after every finished step, so a run that fails keeps what it did.
-        let mut checkpoint = |history: &[Message]| {
-            if let Err(error) = persist_session_history(
-                &self.store,
-                self.bundle.root(),
-                &hist_path,
-                history,
-                &session,
-                self.sink.as_ref(),
-                self.clock.as_ref(),
-            ) {
+        // Saved after every finished step under expected-generation CAS, so a run that fails
+        // keeps what it did while a stale writer never overwrites newer history.
+        let mut checkpoint = |history: &[Message]| match persist_session_history_cas(
+            &self.store,
+            self.bundle.root(),
+            &hist_path,
+            history,
+            &session,
+            history_gen.get(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        ) {
+            Ok(new_gen) => history_gen.set(new_gen),
+            Err(error) => {
                 self.sink.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -1981,7 +1984,17 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         )
         .map_err(|e| e.to_string())?;
-        checkpoint(&history);
+        let new_gen = persist_session_history_cas(
+            &self.store,
+            self.bundle.root(),
+            &hist_path,
+            &history,
+            &session,
+            history_gen.get(),
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+        )?;
+        history_gen.set(new_gen);
 
         let (status, raw_text, steps, paid_turn) = match outcome {
             TurnOutcome::Completed {
