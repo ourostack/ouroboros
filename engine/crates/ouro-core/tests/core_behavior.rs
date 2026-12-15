@@ -11693,12 +11693,13 @@ fn executed_and_executing_recovery_never_mistake_proactive_outbound_for_complete
     assert!(rig.approvals.get(&cp.id).unwrap().is_some());
     assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
 
-    // 3. Contrast: a genuine turn-generated assistant reply (`proactive_outbound: false`) after
-    //    the executed tool result DOES complete and retire the checkpoint cleanly!
+    // 3. Contrast: a genuine turn-generated assistant reply (`proactive_outbound: false`, stamped
+    //    with a distinct model step id) after the executed tool result DOES complete and retire
+    //    the checkpoint cleanly!
     rig.approvals.put(&executed_cp).unwrap();
     let mut genuine_history = base_history;
     genuine_history.push(Message::user(vec![tool_res]));
-    genuine_history.push(Message::assistant_text("Payment of 42 completed."));
+    genuine_history.push(Message::assistant_text("Payment of 42 completed.").with_id("step_reply"));
     let report_genuine = resume_turn_durable(
         &rig.deps(),
         &cfg(),
@@ -11717,4 +11718,276 @@ fn executed_and_executing_recovery_never_mistake_proactive_outbound_for_complete
         rig.approvals.disposition(&cp.id).unwrap(),
         Some(ApprovalDisposition::Executed)
     );
+}
+
+#[test]
+fn executed_and_executing_recovery_fail_closed_on_untagged_legacy_proactive_and_unidd_assistant() {
+    let legacy_proactive_send: Message = serde_json::from_str(
+        r#"{"role":"assistant","content":[{"type":"text","text":"[you sent this via send_message] heads up"}]}"#,
+    )
+    .unwrap();
+    assert!(!legacy_proactive_send.proactive_outbound);
+    assert!(legacy_proactive_send.id.is_none());
+
+    let legacy_proactive_control: Message = serde_json::from_str(
+        r#"{"role":"assistant","content":[{"type":"text","text":"[you sent this via the Control API] reminder"}]}"#,
+    )
+    .unwrap();
+    assert!(!legacy_proactive_control.proactive_outbound);
+    assert!(legacy_proactive_control.id.is_none());
+
+    let rig = Rig::new(vec![
+        call("call-pay", "send_money", json!({"amount": 42})),
+        say("unused model reply"),
+    ]);
+    let mut base_history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut base_history,
+        Message::user_text("pay 42"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    assert!(cp.assistant_message_id.is_some());
+    let model_calls_after_suspend = rig.model.seen.lock().unwrap().len();
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let tool_res = ContentBlock::tool_result("call-pay", "sent 42", false);
+
+    let mut executed_cp = (*cp).clone();
+    executed_cp.stage = ApprovalStage::executed_unowned(
+        true,
+        vec![tool_res.clone()],
+        false,
+        Some(ApprovalDisposition::Executed),
+    );
+    let mut executing_cp = (*cp).clone();
+    executing_cp.stage = ApprovalStage::executing_unowned(true);
+
+    let mut legacy_base_history = base_history.clone();
+    legacy_base_history[1].id = None;
+    let mut legacy_executed_cp = executed_cp.clone();
+    legacy_executed_cp.assistant_message_id = None;
+    legacy_executed_cp.assistant_message_index = Some(1);
+    if let Some(msg) = legacy_executed_cp.assistant_message.as_mut() {
+        msg.id = None;
+    }
+    let mut legacy_executing_cp = executing_cp.clone();
+    legacy_executing_cp.assistant_message_id = None;
+    legacy_executing_cp.assistant_message_index = Some(1);
+    if let Some(msg) = legacy_executing_cp.assistant_message.as_mut() {
+        msg.id = None;
+    }
+
+    // 1. Modern Executed checkpoint + deserialized pre-PR untagged `[you sent this via send_message] heads up`
+    //    must fail closed without retiring or calling the model.
+    rig.approvals.put(&executed_cp).unwrap();
+    let mut h_modern_exec = base_history.clone();
+    h_modern_exec.push(Message::user(vec![tool_res.clone()]));
+    h_modern_exec.push(legacy_proactive_send.clone());
+    let report = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut h_modern_exec,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(
+        matches!(report.result, Err(TurnError::NotResumable(_))),
+        "modern Executed must fail closed on untagged legacy proactive message: {report:?}"
+    );
+    assert!(!report.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+    assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+    assert_eq!(
+        rig.model.seen.lock().unwrap().len(),
+        model_calls_after_suspend
+    );
+
+    // 2. Legacy Executed checkpoint (`assistant_message_id: None`, both indexed and unindexed)
+    //    + deserialized pre-PR untagged proactive outbound messages (`send_message` and `the Control API`)
+    //    must fail closed without retiring or calling the model.
+    let mut legacy_unindexed_executed_cp = legacy_executed_cp.clone();
+    legacy_unindexed_executed_cp.assistant_message_index = None;
+    for (label, target_cp, trailing) in [
+        ("send_message", &legacy_executed_cp, &legacy_proactive_send),
+        (
+            "control_api",
+            &legacy_executed_cp,
+            &legacy_proactive_control,
+        ),
+        (
+            "unindexed_send_message",
+            &legacy_unindexed_executed_cp,
+            &legacy_proactive_send,
+        ),
+    ] {
+        rig.approvals.put(target_cp).unwrap();
+        let mut h_legacy_exec = legacy_base_history.clone();
+        h_legacy_exec.push(Message::user(vec![tool_res.clone()]));
+        h_legacy_exec.push(trailing.clone());
+        let report = resume_turn_durable(
+            &rig.deps(),
+            &cfg(),
+            &mut h_legacy_exec,
+            &answer,
+            TurnObserver::default(),
+            None,
+        );
+        assert!(
+            matches!(report.result, Err(TurnError::NotResumable(_))),
+            "legacy Executed ({label}) must fail closed on untagged legacy proactive message: {report:?}"
+        );
+        assert!(!report.checkpoint_retired);
+        assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+        assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+        assert_eq!(
+            rig.model.seen.lock().unwrap().len(),
+            model_calls_after_suspend
+        );
+    }
+
+    // 3. Executing checkpoint (dead owner, BOTH modern AND legacy `assistant_message_id: None`)
+    //    with unambiguous completed tool result batch + deserialized pre-PR untagged proactive
+    //    message must fail closed with zero model calls and without retiring.
+    for (label, target_cp, base) in [
+        ("modern_executing", &executing_cp, &base_history),
+        (
+            "legacy_executing",
+            &legacy_executing_cp,
+            &legacy_base_history,
+        ),
+    ] {
+        rig.approvals.put(target_cp).unwrap();
+        let mut h_executing = base.clone();
+        h_executing.push(Message::user(vec![tool_res.clone()]));
+        h_executing.push(legacy_proactive_send.clone());
+        let report = resume_turn_durable_with_liveness(
+            &rig.deps(),
+            &cfg(),
+            &mut h_executing,
+            &answer,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(report.result, Err(TurnError::NotResumable(_))),
+            "{label} must fail closed on untagged legacy proactive message: {report:?}"
+        );
+        assert!(!report.checkpoint_retired);
+        assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+        assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+        assert_eq!(
+            rig.model.seen.lock().unwrap().len(),
+            model_calls_after_suspend
+        );
+    }
+
+    // 4. Modern Executed AND Executing checkpoints + arbitrary un-ID'd non-model assistant message
+    //    (`id: None`, arbitrary prose) or reply reusing the checkpoint's originating step id must
+    //    fail closed without retiring or calling the model.
+    let unidd_note = Message::assistant_text("some non-model note");
+    assert!(unidd_note.id.is_none());
+    assert!(!unidd_note.proactive_outbound);
+    let same_origin_id_note = Message::assistant_text("reused origin id")
+        .with_id(cp.assistant_message_id.clone().unwrap());
+    for (label, target_cp, trailing) in [
+        ("modern_executed_unidd", &executed_cp, &unidd_note),
+        ("modern_executing_unidd", &executing_cp, &unidd_note),
+        (
+            "modern_executed_same_origin_id",
+            &executed_cp,
+            &same_origin_id_note,
+        ),
+    ] {
+        rig.approvals.put(target_cp).unwrap();
+        let mut h_unidd = base_history.clone();
+        h_unidd.push(Message::user(vec![tool_res.clone()]));
+        h_unidd.push(trailing.clone());
+        let report = resume_turn_durable_with_liveness(
+            &rig.deps(),
+            &cfg(),
+            &mut h_unidd,
+            &answer,
+            TurnObserver::default(),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(report.result, Err(TurnError::NotResumable(_))),
+            "{label} must fail closed on non-model or colliding assistant message: {report:?}"
+        );
+        assert!(!report.checkpoint_retired);
+        assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+        assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+        assert_eq!(
+            rig.model.seen.lock().unwrap().len(),
+            model_calls_after_suspend
+        );
+    }
+
+    // 5a. Contrast (modern): Executed checkpoint + model-generated reply carrying a distinct
+    //     step id (`id: Some("step_reply")`, `proactive_outbound: false`) completes & retires cleanly.
+    rig.approvals.put(&executed_cp).unwrap();
+    let mut h_modern_ok = base_history;
+    h_modern_ok.push(Message::user(vec![tool_res.clone()]));
+    h_modern_ok.push(Message::assistant_text("Payment of 42 completed.").with_id("step_reply"));
+    let report_modern_ok = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut h_modern_ok,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        report_modern_ok.result,
+        Ok(TurnOutcome::Completed { ref text, steps: 0, .. }) if text == "Payment of 42 completed."
+    ));
+    assert!(report_modern_ok.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+    assert_eq!(
+        rig.model.seen.lock().unwrap().len(),
+        model_calls_after_suspend
+    );
+
+    // 5b. Contrast (legacy): Legacy Executed checkpoint (`assistant_message_id: None`) + genuine
+    //     pre-upgrade prose reply (`id: None`, `"Payment of 42 completed."`) still completes &
+    //     retires as Executed cleanly.
+    let legacy_rig = Rig::new(vec![say("unused model reply")]);
+    legacy_rig.approvals.put(&legacy_executed_cp).unwrap();
+    let mut h_legacy_ok = legacy_base_history;
+    h_legacy_ok.push(Message::user(vec![tool_res]));
+    h_legacy_ok.push(Message::assistant_text("Payment of 42 completed."));
+    let report_legacy_ok = resume_turn_durable(
+        &legacy_rig.deps(),
+        &cfg(),
+        &mut h_legacy_ok,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        report_legacy_ok.result,
+        Ok(TurnOutcome::Completed { ref text, steps: 0, .. }) if text == "Payment of 42 completed."
+    ));
+    assert!(report_legacy_ok.checkpoint_retired);
+    assert!(legacy_rig.approvals.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        legacy_rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+    assert_eq!(legacy_rig.model.seen.lock().unwrap().len(), 0);
 }

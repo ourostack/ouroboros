@@ -1766,14 +1766,15 @@ pub fn resume_turn_durable_with_liveness(
                 disposition =
                     disposition_from_batch(approved, false, batch, &checkpoint.tool_call.id)
                         .unwrap_or(ApprovalDisposition::InterruptedUnknown);
-                if has_completed_assistant_reply(history) {
+                if has_completed_assistant_reply_for(history, &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
                         disposition,
                     ) {
                         Ok(true) => {
-                            if let Some(outcome) = completed_assistant_reply(history, &mut observer)
+                            if let Some(outcome) =
+                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
                             {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
@@ -1802,15 +1803,12 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
-                if history
-                    .last()
-                    .is_some_and(|m| m.role == Role::Assistant && m.proactive_outbound)
-                {
+                if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
                         false,
                         TurnError::NotResumable(
-                            "history ends in proactive outbound message after executing approval"
+                            "history ends in proactive or non-model assistant message after executing approval"
                                 .into(),
                         ),
                     );
@@ -2009,7 +2007,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
             }
             if current_turn_has_tool_result_for(history, &checkpoint) {
-                if has_completed_assistant_reply(history) {
+                if has_completed_assistant_reply_for(history, &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
@@ -2021,7 +2019,8 @@ pub fn resume_turn_durable_with_liveness(
                                     .attr("approved", approved)
                                     .attr("tool", checkpoint.tool_call.name.as_str()),
                             );
-                            if let Some(outcome) = completed_assistant_reply(history, &mut observer)
+                            if let Some(outcome) =
+                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
                             {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
@@ -2050,15 +2049,12 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
-                if history
-                    .last()
-                    .is_some_and(|m| m.role == Role::Assistant && m.proactive_outbound)
-                {
+                if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
                         false,
                         TurnError::NotResumable(
-                            "history ends in proactive outbound message after executed approval"
+                            "history ends in proactive or non-model assistant message after executed approval"
                                 .into(),
                         ),
                     );
@@ -2124,7 +2120,7 @@ pub fn resume_turn_durable_with_liveness(
                     results,
                     interrupted_recovered_approved: None,
                 });
-            } else if has_completed_assistant_reply(history) {
+            } else if has_completed_assistant_reply_for(history, &checkpoint) {
                 match deps.approvals.retire_if_generation_with_disposition(
                     &checkpoint.id,
                     generation,
@@ -2136,7 +2132,9 @@ pub fn resume_turn_durable_with_liveness(
                                 .attr("approved", approved)
                                 .attr("tool", checkpoint.tool_call.name.as_str()),
                         );
-                        if let Some(outcome) = completed_assistant_reply(history, &mut observer) {
+                        if let Some(outcome) =
+                            completed_assistant_reply_for(history, &checkpoint, &mut observer)
+                        {
                             return ResumeReport::ok(Some(disposition), true, outcome);
                         }
                     }
@@ -5066,7 +5064,7 @@ fn legacy_indexed_assistant_index(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(is_completed_assistant_reply);
+                .is_some_and(|m| is_completed_assistant_reply_for(m, cp));
         let has_non_expired_result = !batch.is_empty()
             && batch_has_tool_result(batch, &cp.tool_call.id)
             && !batch_has_expired_tool_result(batch, &cp.tool_call.id);
@@ -5095,7 +5093,7 @@ fn legacy_indexed_assistant_index(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(is_completed_assistant_reply);
+                .is_some_and(|m| is_completed_assistant_reply_for(m, cp));
         let is_executed_stage = matches!(cp.stage, ApprovalStage::Executed { .. });
         let is_trailing = if is_executed_stage {
             batch_end == history.len() || only_final_reply_follows
@@ -5150,8 +5148,8 @@ fn originating_assistant_index(history: &[Message], cp: &ApprovalCheckpoint) -> 
         let batch = contiguous_result_batch(history, idx);
         let batch_end = idx + 1 + batch.len();
         if batch_end < history.len() && batch_has_all_tool_results(&history[idx], batch) {
-            let only_final_reply_follows =
-                batch_end + 1 == history.len() && is_completed_assistant_reply(&history[batch_end]);
+            let only_final_reply_follows = batch_end + 1 == history.len()
+                && is_completed_assistant_reply_for(&history[batch_end], cp);
             if unexecuted || !only_final_reply_follows {
                 continue;
             }
@@ -5198,7 +5196,7 @@ fn unambiguous_completed_result_batch<'a>(
         let only_final_reply_follows = batch_end + 1 == history.len()
             && history
                 .get(batch_end)
-                .is_some_and(is_completed_assistant_reply);
+                .is_some_and(|m| is_completed_assistant_reply_for(m, cp));
         if full_results_then_later && !only_final_reply_follows {
             return None;
         }
@@ -5329,20 +5327,51 @@ fn derive_successor_predecessor_disposition(
     .unwrap_or(ApprovalDisposition::Executed)
 }
 
-fn is_completed_assistant_reply(msg: &Message) -> bool {
-    msg.role == Role::Assistant && !msg.has_tool_use() && !msg.proactive_outbound
+const LEGACY_PROACTIVE_OUTBOUND_PREFIX: &str = "[you sent this via ";
+
+fn is_legacy_proactive_outbound(msg: &Message) -> bool {
+    if msg.role != Role::Assistant || msg.has_tool_use() || msg.id.is_some() {
+        return false;
+    }
+    let text = msg.text();
+    let Some(rest) = text.strip_prefix(LEGACY_PROACTIVE_OUTBOUND_PREFIX) else {
+        return false;
+    };
+    rest.find(']').is_some_and(|end| end > 0)
 }
 
-fn has_completed_assistant_reply(history: &[Message]) -> bool {
-    history.last().is_some_and(is_completed_assistant_reply)
+fn is_proactive_outbound_message(msg: &Message) -> bool {
+    msg.role == Role::Assistant
+        && !msg.has_tool_use()
+        && (msg.proactive_outbound || is_legacy_proactive_outbound(msg))
 }
 
-fn completed_assistant_reply(
+fn is_completed_assistant_reply_for(msg: &Message, checkpoint: &ApprovalCheckpoint) -> bool {
+    if msg.role != Role::Assistant || msg.has_tool_use() || is_proactive_outbound_message(msg) {
+        return false;
+    }
+    if let Some(origin_id) = checkpoint.assistant_message_id.as_deref() {
+        return msg
+            .id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != origin_id);
+    }
+    true
+}
+
+fn has_completed_assistant_reply_for(history: &[Message], checkpoint: &ApprovalCheckpoint) -> bool {
+    history
+        .last()
+        .is_some_and(|msg| is_completed_assistant_reply_for(msg, checkpoint))
+}
+
+fn completed_assistant_reply_for(
     history: &[Message],
+    checkpoint: &ApprovalCheckpoint,
     observer: &mut TurnObserver<'_>,
 ) -> Option<TurnOutcome> {
     let last = history.last()?;
-    if !is_completed_assistant_reply(last) {
+    if !is_completed_assistant_reply_for(last, checkpoint) {
         return None;
     }
     let text = last.text();
