@@ -11,8 +11,8 @@
 //! ([`ouro_sense_host::host::choice_summary`]).
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
-//! [`drain_pending`] under that session's lock, oldest first, so history keeps the order things
-//! were sent and each delivery is appended once. A send reports how it was recorded:
+//! [`drain_pending_with_store`] under that session's lock, oldest first, so history keeps the order
+//! things were sent and each delivery is appended once. A send reports how it was recorded:
 //!
 //! - `recorded`: appended now.
 //! - `deferred`: a turn holds that conversation, or its history ends in a tool call waiting for
@@ -25,10 +25,10 @@
 //! - `failed`: the record could not be written; the delivery itself stands.
 
 use crate::{
-    SessionLocks, load_session_history_authoritative, lock_for_session, read_session_history,
-    sanitize, session_history_path, write_session_history, write_session_history_raw,
+    SessionLocks, load_session_history_authoritative, lock_for_session, sanitize,
+    session_history_path, write_session_history_raw,
 };
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, OutboundHistoryCommit};
 use ouro_core::{Clock, Message, Role};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -137,6 +137,7 @@ pub struct OutboundRecorder {
     clock: Arc<dyn Clock>,
     via: String,
     store: Option<Arc<ArcStore>>,
+    store_error: Option<String>,
 }
 
 impl OutboundRecorder {
@@ -154,6 +155,7 @@ impl OutboundRecorder {
             clock,
             via: via.to_string(),
             store: None,
+            store_error: None,
         }
     }
 
@@ -161,6 +163,15 @@ impl OutboundRecorder {
     /// consistent with SQLite-authoritative session history.
     pub fn with_store(mut self, store: Arc<ArcStore>) -> Self {
         self.store = Some(store);
+        self.store_error = None;
+        self
+    }
+
+    /// Records a failure opening the bundle's authoritative SQLite store so `record` retains
+    /// pending outbound records on disk without attempting any storeless disk-only overwrite.
+    pub(crate) fn with_store_error(mut self, error: impl Into<String>) -> Self {
+        self.store = None;
+        self.store_error = Some(error.into());
         self
     }
 
@@ -264,7 +275,27 @@ impl OutboundRecorder {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return SessionRecord::Deferred,
         };
-        match drain_pending_with_store(&self.bundle_root, self.store.as_deref(), session) {
+        let opened_store;
+        let store: &ArcStore = if let Some(store) = self.store.as_deref() {
+            store
+        } else if let Some(error) = self.store_error.as_deref() {
+            return SessionRecord::Failed(format!(
+                "cannot open authoritative store for `{session}`: {error}"
+            ));
+        } else {
+            match ArcStore::open_bundle(&self.bundle_root) {
+                Ok(store) => {
+                    opened_store = store;
+                    &opened_store
+                }
+                Err(error) => {
+                    return SessionRecord::Failed(format!(
+                        "cannot open authoritative store for `{session}`: {error}"
+                    ));
+                }
+            }
+        };
+        match drain_pending_with_store(&self.bundle_root, store, session) {
             Ok(appended) if appended.iter().any(|id| id == delivery_id) => SessionRecord::Recorded,
             Ok(_) => SessionRecord::Deferred,
             Err(error) => SessionRecord::Failed(error),
@@ -301,13 +332,31 @@ fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), Stri
     std::fs::rename(&tmp, &path).map_err(fail)
 }
 
-/// Appends every record waiting for `session` to its history, oldest first, and returns their
-/// delivery ids. The caller must hold the session's lock. While the history ends in a tool call
-/// still waiting for its result (an approval), the records keep waiting, because resuming that
-/// call needs it to stay last. A record file that can't be read is set aside as `.unreadable`.
+/// Returns `true` when at least one pending outbound record file exists for `session`.
+pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<bool, String> {
+    let dir = pending_dir(bundle_root, session);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
+/// and returns their delivery ids. The caller must hold the session's lock. While the history
+/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
+/// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
+/// needs the turn boundary and history generation to stay intact. A record file that can't be
+/// read is set aside as `.unreadable`.
 pub(crate) fn drain_pending_with_store(
     bundle_root: &Path,
-    arc: Option<&ArcStore>,
+    arc: &ArcStore,
     session: &str,
 ) -> Result<Vec<String>, String> {
     let dir = pending_dir(bundle_root, session);
@@ -338,56 +387,17 @@ pub(crate) fn drain_pending_with_store(
     }
     pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
     let history_path = session_history_path(bundle_root, session);
-    if let Some(store) = arc {
-        const MAX_CAS_RETRIES: usize = 8;
-        let mut committed = false;
-        for _ in 0..MAX_CAS_RETRIES {
-            let loaded = load_session_history_authoritative(store, session, &history_path)
-                .map_err(|e| {
-                    format!(
-                        "session history at `{}` is unreadable: {e}",
-                        history_path.display()
-                    )
-                })?;
-            let mut history = loaded.messages;
-            if history
-                .last()
-                .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
-            {
-                return Ok(Vec::new());
-            }
-            for (_, record) in &pending {
-                history.push(Message::assistant_text(recorded_text(
-                    &record.via,
-                    &record.text,
-                )));
-            }
-            let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
-            match store
-                .put_session_history_blob_cas(session, &text, loaded.generation)
-                .map_err(|e| format!("cannot save authoritative history for `{session}`: {e}"))?
-            {
-                Some(_new_gen) => {
-                    let _ = write_session_history_raw(&history_path, &text);
-                    committed = true;
-                    break;
-                }
-                None => continue,
-            }
-        }
-        if !committed {
-            return Err(format!(
-                "cannot save authoritative history for `{session}`: \
-                 concurrent history updates exceeded CAS retries"
-            ));
-        }
-    } else {
-        let mut history = read_session_history(&history_path).map_err(|e| {
-            format!(
-                "session history at `{}` is unreadable: {e}",
-                history_path.display()
-            )
-        })?;
+    const MAX_CAS_RETRIES: usize = 8;
+    let mut committed = false;
+    for _ in 0..MAX_CAS_RETRIES {
+        let loaded =
+            load_session_history_authoritative(arc, session, &history_path).map_err(|e| {
+                format!(
+                    "session history at `{}` is unreadable: {e}",
+                    history_path.display()
+                )
+            })?;
+        let mut history = loaded.messages;
         if history
             .last()
             .is_some_and(|m| m.role == Role::Assistant && m.has_tool_use())
@@ -395,13 +405,32 @@ pub(crate) fn drain_pending_with_store(
             return Ok(Vec::new());
         }
         for (_, record) in &pending {
-            history.push(Message::assistant_text(recorded_text(
-                &record.via,
-                &record.text,
-            )));
+            history.push(
+                Message::assistant_text(recorded_text(&record.via, &record.text))
+                    .with_proactive_outbound(),
+            );
         }
-        write_session_history(&history_path, &history)
-            .map_err(|e| format!("cannot write {}: {e}", history_path.display()))?;
+        let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+        match arc
+            .put_session_history_blob_cas_if_no_active_approval(session, &text, loaded.generation)
+            .map_err(|e| format!("cannot save authoritative history for `{session}`: {e}"))?
+        {
+            OutboundHistoryCommit::Committed { .. } => {
+                let _ = write_session_history_raw(&history_path, &text);
+                committed = true;
+                break;
+            }
+            OutboundHistoryCommit::DeferredActiveApproval => {
+                return Ok(Vec::new());
+            }
+            OutboundHistoryCommit::StaleGeneration => continue,
+        }
+    }
+    if !committed {
+        return Err(format!(
+            "cannot save authoritative history for `{session}`: \
+             concurrent history updates exceeded CAS retries"
+        ));
     }
     for (path, _) in &pending {
         let _ = std::fs::remove_file(path);
@@ -413,14 +442,12 @@ pub(crate) fn drain_pending_with_store(
 }
 
 #[cfg(test)]
-pub(crate) fn drain_pending(bundle_root: &Path, session: &str) -> Result<Vec<String>, String> {
-    drain_pending_with_store(bundle_root, None, session)
-}
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::{read_session_history, write_session_history};
+    use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition, ApprovalStage};
+    use ouro_core::{ContentBlock, ToolCall};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -446,6 +473,7 @@ mod tests {
     fn drain_appends_oldest_first_once_and_sets_aside_unreadable_or_foreign_records() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
         let session = "imessage:chat-1";
         write_pending(root, &record(session, "late", "second", 20)).unwrap();
         write_pending(root, &record(session, "early", "first", 10)).unwrap();
@@ -458,7 +486,7 @@ mod tests {
         )
         .unwrap();
 
-        let drained = drain_pending(root, session).unwrap();
+        let drained = drain_pending_with_store(root, &store, session).unwrap();
         assert_eq!(drained, vec!["early".to_string(), "late".to_string()]);
         assert_eq!(
             history_texts(root, session),
@@ -467,9 +495,17 @@ mod tests {
                 "[you sent this via send_message] second"
             ]
         );
+        let stored_msgs: Vec<Message> =
+            serde_json::from_str(&store.session_history_blob(session).unwrap().unwrap()).unwrap();
+        assert_eq!(stored_msgs.len(), 2);
+        assert!(stored_msgs.iter().all(|m| m.proactive_outbound));
         assert!(folder.join("broken.unreadable").exists());
         assert!(folder.join("foreign.json").exists());
-        assert!(drain_pending(root, session).unwrap().is_empty());
+        assert!(
+            drain_pending_with_store(root, &store, session)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(history_texts(root, session).len(), 2);
     }
 
@@ -477,6 +513,7 @@ mod tests {
     fn drain_waits_behind_a_tool_call_awaiting_approval_and_never_clobbers_bad_history() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
         let session = "teams:conv-1";
         let path = session_history_path(root, session);
         let awaiting = vec![
@@ -489,11 +526,15 @@ mod tests {
         ];
         write_session_history(&path, &awaiting).unwrap();
         write_pending(root, &record(session, "d1", "heads up", 1)).unwrap();
-        assert!(drain_pending(root, session).unwrap().is_empty());
+        assert!(
+            drain_pending_with_store(root, &store, session)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(read_session_history(&path).unwrap(), awaiting);
 
         std::fs::write(&path, "[not history").unwrap();
-        let err = drain_pending(root, session).unwrap_err();
+        let err = drain_pending_with_store(root, &store, session).unwrap_err();
         assert!(err.contains("history"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[not history");
         assert_eq!(
@@ -507,9 +548,11 @@ mod tests {
     #[test]
     fn record_recovers_a_poisoned_session_lock_and_defers_behind_a_held_one() {
         let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
         let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
         let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(7));
-        let recorder = OutboundRecorder::new(dir.path(), Arc::clone(&locks), clock, "send_message");
+        let recorder = OutboundRecorder::new(dir.path(), Arc::clone(&locks), clock, "send_message")
+            .with_store(Arc::clone(&store));
 
         let poisoned = lock_for_session(&locks, "teams:poisoned");
         let _ = std::thread::spawn(move || {
@@ -529,7 +572,10 @@ mod tests {
             SessionRecord::Deferred
         );
         drop(guard);
-        assert_eq!(drain_pending(dir.path(), "teams:busy").unwrap(), vec!["b1"]);
+        assert_eq!(
+            drain_pending_with_store(dir.path(), &store, "teams:busy").unwrap(),
+            vec!["b1"]
+        );
     }
 
     #[test]
@@ -544,5 +590,198 @@ mod tests {
         };
         assert!(error.contains("cannot write"), "{error}");
         assert_eq!(SessionRecord::Failed(error).status(), "failed");
+    }
+
+    #[test]
+    fn record_retains_pending_when_store_unavailable_then_drains_via_sqlite_cas_once_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let session = "teams:store-outage";
+        let history_path = session_history_path(root, session);
+        let initial_disk = vec![Message::user_text("hi"), Message::assistant_text("hello")];
+        write_session_history(&history_path, &initial_disk).unwrap();
+
+        // Corrupt `state/ouro.db` (replace it with a directory so SQLite open fails).
+        let db_path = ouro_arc::bundle_db_path(root);
+        std::fs::create_dir_all(&db_path).unwrap();
+
+        let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(100));
+        let recorder =
+            OutboundRecorder::new(root, Arc::clone(&locks), Arc::clone(&clock), "send_message");
+        let SessionRecord::Failed(err) = recorder.record(session, "d-outage", "urgent ping") else {
+            panic!("expected Failed when ArcStore cannot open");
+        };
+        assert!(err.contains("cannot open authoritative store"), "{err}");
+
+        // Pending record MUST stay untouched on disk and disk JSON MUST NOT be overwritten!
+        assert!(has_pending_records(root, session).unwrap());
+        assert_eq!(
+            std::fs::read_dir(pending_dir(root, session))
+                .unwrap()
+                .count(),
+            1,
+            "pending outbound record must be retained when ArcStore cannot open"
+        );
+        assert_eq!(
+            read_session_history(&history_path).unwrap(),
+            initial_disk,
+            "disk-only JSON must NEVER be overwritten without SQLite CAS"
+        );
+
+        // Restore `state/ouro.db` health and drain through `ArcStore` CAS!
+        std::fs::remove_dir_all(&db_path).unwrap();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let drained = drain_pending_with_store(root, &store, session).unwrap();
+        assert_eq!(drained, vec!["d-outage".to_string()]);
+        assert!(!has_pending_records(root, session).unwrap());
+        let stored = store
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .expect("history committed authoritatively in SQLite");
+        assert!(stored.authoritative);
+        assert_eq!(stored.generation, 1);
+        let msgs: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[2].text(),
+            "[you sent this via send_message] urgent ping"
+        );
+        assert!(msgs[2].proactive_outbound);
+    }
+
+    #[test]
+    fn drain_defers_while_executed_approval_active_then_commits_as_gen4_after_retirement() {
+        use ouro_core::policy::ApprovalStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store_a = Arc::new(ArcStore::open_bundle(root).unwrap());
+        let store_b = Arc::new(ArcStore::open_bundle(root).unwrap());
+        let session = "teams:approval-race";
+        let history_path = session_history_path(root, session);
+
+        // Gen 1: Pending approval tool call.
+        let gen1_msgs = vec![
+            Message::user_text("ship"),
+            Message::assistant(vec![ContentBlock::tool_use(
+                "call-1",
+                "deploy",
+                json!({"env": "prod"}),
+            )])
+            .with_id("step-1"),
+        ];
+        let gen1_json = serde_json::to_string(&gen1_msgs).unwrap();
+        assert_eq!(
+            store_a
+                .put_session_history_blob_cas(session, &gen1_json, 0)
+                .unwrap(),
+            Some(1)
+        );
+        // Active Executed approval checkpoint for `session`.
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "deploy".into(),
+            input: json!({"env": "prod"}),
+        };
+        let mut cp = ApprovalCheckpoint::new(
+            &ouro_core::SeqRng::default(),
+            "bundle",
+            session,
+            &call,
+            100,
+            99_999,
+            0,
+            vec![],
+        );
+        cp.assistant_message_id = Some("step-1".into());
+        cp.stage = ApprovalStage::executed(
+            true,
+            vec![ContentBlock::tool_result("call-1", "deployed", false)],
+            false,
+            Some(ApprovalDisposition::Executed),
+            101,
+            "host-a",
+            "claim-a",
+            99_999,
+        );
+        store_a.put(&cp).unwrap();
+
+        // Gen 2: Executed tool result committed under fence.
+        let mut gen2_msgs = gen1_msgs.clone();
+        gen2_msgs.push(Message::user(vec![ContentBlock::tool_result(
+            "call-1", "deployed", false,
+        )]));
+        let gen2_json = serde_json::to_string(&gen2_msgs).unwrap();
+        assert_eq!(
+            store_a
+                .commit_history_if_owned(
+                    session,
+                    &gen2_json,
+                    1,
+                    &[(cp.id.as_str(), "claim-a")],
+                    |raw| write_session_history_raw(&history_path, raw),
+                )
+                .unwrap(),
+            ouro_arc::FencedHistoryCommit::Committed { generation: 2 }
+        );
+
+        // Daemon B (separate lock map & SQLite connection) attempts proactive outbound record:
+        // MUST defer atomically, keeping Gen 2 intact and retaining the pending record!
+        let locks_b: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let clock_b: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(200));
+        let recorder_b = OutboundRecorder::new(root, locks_b, clock_b, "send_message")
+            .with_store(Arc::clone(&store_b));
+        assert_eq!(
+            recorder_b.record(session, "proactive-1", "heads up"),
+            SessionRecord::Deferred
+        );
+        assert!(has_pending_records(root, session).unwrap());
+        let still_gen2 = store_a
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_gen2.generation, 2);
+        assert_eq!(still_gen2.body, gen2_json);
+
+        // Daemon A commits the genuine approval reply as Gen 3 and retires the checkpoint.
+        let mut gen3_msgs = gen2_msgs.clone();
+        gen3_msgs.push(Message::assistant_text("Deployment succeeded."));
+        let gen3_json = serde_json::to_string(&gen3_msgs).unwrap();
+        assert_eq!(
+            store_a
+                .commit_history_if_owned(
+                    session,
+                    &gen3_json,
+                    2,
+                    &[(cp.id.as_str(), "claim-a")],
+                    |raw| write_session_history_raw(&history_path, raw),
+                )
+                .unwrap(),
+            ouro_arc::FencedHistoryCommit::Committed { generation: 3 }
+        );
+        store_a
+            .retire_approval_with_disposition(&cp.id, ApprovalDisposition::Executed)
+            .unwrap();
+
+        // Subsequent outbound drain NOW succeeds cleanly and commits as Gen 4!
+        let drained = drain_pending_with_store(root, &store_b, session).unwrap();
+        assert_eq!(drained, vec!["proactive-1".to_string()]);
+        assert!(!has_pending_records(root, session).unwrap());
+        let gen4 = store_a
+            .session_history_blob_with_generation(session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen4.generation, 4);
+        assert!(gen4.authoritative);
+        let final_msgs: Vec<Message> = serde_json::from_str(&gen4.body).unwrap();
+        assert_eq!(final_msgs.len(), 5);
+        assert_eq!(final_msgs[3].text(), "Deployment succeeded.");
+        assert!(!final_msgs[3].proactive_outbound);
+        assert_eq!(
+            final_msgs[4].text(),
+            "[you sent this via send_message] heads up"
+        );
+        assert!(final_msgs[4].proactive_outbound);
     }
 }

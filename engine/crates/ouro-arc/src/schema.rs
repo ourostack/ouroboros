@@ -268,17 +268,31 @@ fn ensure_column(
 }
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let found = read_version(conn)?;
-    if found > SCHEMA_VERSION {
+    let initial = read_version(conn)?;
+    if initial > SCHEMA_VERSION {
         return Err(ArcError::SchemaTooNew {
-            found,
+            found: initial,
             supported: SCHEMA_VERSION,
         });
     }
+    if initial == SCHEMA_VERSION {
+        return Ok(());
+    }
     let all = migrations();
-    for (idx, sql) in all.iter().enumerate().skip(found as usize) {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let live = read_version(&tx)?;
+    if live > SCHEMA_VERSION {
+        return Err(ArcError::SchemaTooNew {
+            found: live,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if live >= SCHEMA_VERSION {
+        tx.commit()?;
+        return Ok(());
+    }
+    for (idx, sql) in all.iter().enumerate().skip(live as usize) {
         let version = idx + 1;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
         if version == 4 {
             ensure_column(
@@ -312,7 +326,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }

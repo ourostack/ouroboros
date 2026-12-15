@@ -11567,3 +11567,154 @@ fn pre_upgrade_untagged_dual_expiring_identical_batches_recover_from_shared_clai
         assert_eq!(store.disposition(&untagged_a.id).unwrap(), None);
     }
 }
+
+#[test]
+fn executed_and_executing_recovery_never_mistake_proactive_outbound_for_completed_reply() {
+    // 1. Durable serde provenance: `proactive_outbound: true` persists across JSON round-trip,
+    //    while ordinary messages (`proactive_outbound: false`) omit the key completely.
+    let ordinary = Message::assistant_text("real reply");
+    let ordinary_json = serde_json::to_string(&ordinary).unwrap();
+    assert!(
+        !ordinary_json.contains("proactive_outbound"),
+        "ordinary messages must omit proactive_outbound: {ordinary_json}"
+    );
+    let proactive =
+        Message::assistant_text("[you sent this via send_message] ping").with_proactive_outbound();
+    let proactive_json = serde_json::to_string(&proactive).unwrap();
+    assert!(
+        proactive_json.contains("\"proactive_outbound\":true"),
+        "proactive outbound messages must persist provenance: {proactive_json}"
+    );
+    let round_tripped: Message = serde_json::from_str(&proactive_json).unwrap();
+    assert!(round_tripped.proactive_outbound);
+
+    // 2. Set up a turn suspended on a consequential tool call and transition it to `Executed`.
+    let rig = Rig::new(vec![
+        call("call-pay", "send_money", json!({"amount": 42})),
+        say("unused model reply"),
+    ]);
+    let mut base_history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut base_history,
+        Message::user_text("pay 42"),
+    )
+    .unwrap() else {
+        panic!("expected awaiting approval");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let tool_res = ContentBlock::tool_result("call-pay", "sent 42", false);
+
+    // Synthetic history with an out-of-band proactive outbound assistant message appended after
+    // the executed tool result: `[user, assistant(tool_call), tool_result, assistant(proactive_outbound: true, "ping")]`.
+    let mut synthetic_with_proactive = base_history.clone();
+    synthetic_with_proactive.push(Message::user(vec![tool_res.clone()]));
+    synthetic_with_proactive.push(Message::assistant_text("ping").with_proactive_outbound());
+
+    // 2a. Modern `Executed` checkpoint (with `assistant_message_id`) MUST NOT treat the proactive
+    //     outbound message as the completed approval reply and MUST NOT retire the checkpoint!
+    let mut executed_cp = (*cp).clone();
+    executed_cp.stage = ApprovalStage::executed_unowned(
+        true,
+        vec![tool_res.clone()],
+        false,
+        Some(ApprovalDisposition::Executed),
+    );
+    rig.approvals.put(&executed_cp).unwrap();
+    let mut h_exec = synthetic_with_proactive.clone();
+    let report_exec = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut h_exec,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(
+        matches!(report_exec.result, Err(TurnError::NotResumable(_))),
+        "Executed recovery must fail closed instead of treating proactive_outbound as completed reply: {report_exec:?}"
+    );
+    assert!(!report_exec.checkpoint_retired);
+    assert!(
+        rig.approvals.get(&cp.id).unwrap().is_some(),
+        "Executed checkpoint must NOT be retired from a proactive_outbound message"
+    );
+    assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+
+    // 2b. Legacy `Executed` checkpoint (`assistant_message_id: None`, `assistant_message_index: Some(1)`)
+    //     likewise MUST NOT treat the proactive outbound message as completed reply or retire!
+    let mut legacy_executed = executed_cp.clone();
+    legacy_executed.assistant_message_id = None;
+    legacy_executed.assistant_message_index = Some(1);
+    rig.approvals.put(&legacy_executed).unwrap();
+    let mut h_legacy = synthetic_with_proactive.clone();
+    let report_legacy = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut h_legacy,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(
+        matches!(report_legacy.result, Err(TurnError::NotResumable(_))),
+        "legacy Executed recovery must fail closed on proactive_outbound: {report_legacy:?}"
+    );
+    assert!(!report_legacy.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+    assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+
+    // 2c. `Executing` checkpoint recovery (dead owner) with unambiguous completed batch likewise
+    //     MUST NOT mistake proactive_outbound for the completed reply or retire!
+    let mut executing_cp = (*cp).clone();
+    executing_cp.stage = ApprovalStage::executing_unowned(true);
+    rig.approvals.put(&executing_cp).unwrap();
+    let mut h_executing = synthetic_with_proactive;
+    let report_executing = resume_turn_durable_with_liveness(
+        &rig.deps(),
+        &cfg(),
+        &mut h_executing,
+        &answer,
+        TurnObserver::default(),
+        None,
+        &|_| false,
+    );
+    assert!(
+        matches!(report_executing.result, Err(TurnError::NotResumable(_))),
+        "Executing recovery must fail closed on proactive_outbound: {report_executing:?}"
+    );
+    assert!(!report_executing.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_some());
+    assert_eq!(rig.approvals.disposition(&cp.id).unwrap(), None);
+
+    // 3. Contrast: a genuine turn-generated assistant reply (`proactive_outbound: false`) after
+    //    the executed tool result DOES complete and retire the checkpoint cleanly!
+    rig.approvals.put(&executed_cp).unwrap();
+    let mut genuine_history = base_history;
+    genuine_history.push(Message::user(vec![tool_res]));
+    genuine_history.push(Message::assistant_text("Payment of 42 completed."));
+    let report_genuine = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut genuine_history,
+        &answer,
+        TurnObserver::default(),
+        None,
+    );
+    assert!(matches!(
+        report_genuine.result,
+        Ok(TurnOutcome::Completed { ref text, .. }) if text == "Payment of 42 completed."
+    ));
+    assert!(report_genuine.checkpoint_retired);
+    assert!(rig.approvals.get(&cp.id).unwrap().is_none());
+    assert_eq!(
+        rig.approvals.disposition(&cp.id).unwrap(),
+        Some(ApprovalDisposition::Executed)
+    );
+}
