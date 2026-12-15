@@ -1,5 +1,5 @@
-export { actorOf, checkWorkEvent, foldWork, WORK_EVENT_VERSION, WORK_KINDS, workEventOf };
-export type { WorkActor, WorkEvent, WorkFold, WorkKind };
+export { actorOf, checkWorkEvent, foldWork, PRESS_ORIGINS, WORK_EVENT_VERSION, WORK_KINDS, workEventOf };
+export type { PressOrigin, WorkActor, WorkEvent, WorkFold, WorkKind };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
@@ -22,10 +22,17 @@ const WORK_KINDS = Object.freeze(["action", "handoff", "wait", "attention", "ret
 type WorkKind = (typeof WORK_KINDS)[number];
 
 /**
+ * How a person's press arrived: a pointer (mouse, pen or touch), the keyboard, or assistive technology's virtual click.
+ * An origin is a hint, not proof that a person acted: a program can also click, send keys or drive the screen through assistive technology.
+ */
+const PRESS_ORIGINS = Object.freeze(["pointer", "keyboard", "assistive-technology"] as const);
+type PressOrigin = (typeof PRESS_ORIGINS)[number];
+
+/**
  * One work event. `actor` is `agent:<name>`, `agent` or `person`; `onBehalfOf` names the person an agent acts for
  * (null when the person acts). `why` is the stated reason. `receipt` is the action's receipt id; `correlation` ties the
  * events of one piece of work together. `detail` carries a wait's `phase` (`start` or `end`), a return's `cause` or a
- * done's `evidence`.
+ * done's `evidence`. `origin` says how the person's press that started the work arrived; only a person's event has one.
  */
 interface WorkEvent {
   ax: typeof WORK_EVENT_VERSION;
@@ -41,6 +48,7 @@ interface WorkEvent {
   correlation: string | null;
   verb?: string;
   detail?: Record<string, unknown>;
+  origin?: PressOrigin;
 }
 
 /** An actor string read as who acts: a named agent, an unnamed agent, or the person. */
@@ -73,6 +81,10 @@ function checkWorkEvent(v: unknown): { ok: true; event: WorkEvent } | { ok: fals
   if (t !== null && !isAxRefShape(t)) return no("target is not { kind, id } or null", 'target: { kind: "conversation", id: "<id>" }');
   if (!textOrNull(v["why"])) return no("why is not text or null", "why: \"<the stated reason>\" or null");
   if (v["effect"] !== "private" && v["effect"] !== "others") return no(`effect is ${JSON.stringify(v["effect"])}`, 'effect: "private" or "others"');
+  if (v["origin"] !== undefined && v["origin"] !== null) {
+    if (!(PRESS_ORIGINS as readonly unknown[]).includes(v["origin"])) return no(`origin is ${JSON.stringify(v["origin"])}`, `origin: one of ${PRESS_ORIGINS.join(", ")}, or left out`);
+    if (who.kind !== "person") return no("an agent's event has an origin, and only a person's press has one", "leave origin out of an agent's event");
+  }
   if (!textOrNull(v["receipt"])) return no("receipt is not text or null", 'receipt: "<the action\'s receipt id>" or null');
   if (!textOrNull(v["correlation"])) return no("correlation is not text or null", 'correlation: "<the id that ties this work together>" or null');
   const detail = v["detail"];
@@ -86,7 +98,7 @@ function checkWorkEvent(v: unknown): { ok: true; event: WorkEvent } | { ok: fals
  *
  * @claim "so it makes none" registry/ouro/ax/work-event.test.mts verify:testExists(registry/ouro/ax/work-event.test.mts::workEventOf: an action or handoff from an outcome, attributed; nothing for a plan or a refusal)
  */
-function workEventOf(o: Outcome, who: { id: string; actor: string; onBehalfOf: string | null; correlation?: string | null; at?: string }): WorkEvent | null {
+function workEventOf(o: Outcome, who: { id: string; actor: string; onBehalfOf: string | null; correlation?: string | null; at?: string; origin?: PressOrigin }): WorkEvent | null {
   if (o.state === "planned" || o.state === "refused") return null;
   return {
     ax: WORK_EVENT_VERSION,
@@ -102,6 +114,7 @@ function workEventOf(o: Outcome, who: { id: string; actor: string; onBehalfOf: s
     correlation: who.correlation ?? null,
     verb: o.action,
     detail: { state: o.state },
+    ...(who.origin ? { origin: who.origin } : {}),
   };
 }
 
