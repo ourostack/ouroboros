@@ -1375,6 +1375,7 @@ pub(crate) fn write_session_history_raw(
 
 /// Replaces a session's history in one step (a unique temporary file renamed over it). The error
 /// names what went wrong, not the path, which the caller adds.
+#[cfg(test)]
 pub(crate) fn write_session_history(
     path: &Path,
     history: &[Message],
