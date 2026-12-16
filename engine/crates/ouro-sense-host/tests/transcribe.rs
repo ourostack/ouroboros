@@ -148,12 +148,39 @@ fn failures_come_back_as_reasons() {
 #[test]
 fn a_stuck_tool_is_stopped_at_the_timeout() {
     let rig = Rig::new();
-    let mut w = rig.whisper("ffmpeg", "sleep 10", "ggml-base.en.bin");
+    let mut w = rig.whisper(
+        "ffmpeg",
+        r#"echo "$@" >> "$(dirname "$0")/whisper.args"; sleep 10"#,
+        "ggml-base.en.bin",
+    );
     w.timeout = Duration::from_millis(200);
     let started = std::time::Instant::now();
     let err = w.transcribe(&rig.audio).unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5), "{err}");
-    assert!(err.contains("whisper-cli took over 200ms"), "{err}");
+    assert_eq!(
+        err, "whisper-cli took over 200ms",
+        "a hung GPU run is not retried"
+    );
+    assert_eq!(
+        rig.read("whisper.args").lines().count(),
+        1,
+        "one run, on the GPU"
+    );
+
+    let mut stuck_convert = rig.whisper("ffmpeg", "echo never", "ggml-base.en.bin");
+    stuck_convert.converter = script(rig.dir.path(), "ffmpeg", "sleep 10");
+    stuck_convert.timeout = Duration::from_millis(200);
+    let err = stuck_convert.transcribe(&rig.audio).unwrap_err();
+    assert_eq!(err, "ffmpeg took over 200ms");
+}
+
+#[test]
+fn silence_is_no_speech() {
+    let rig = Rig::new();
+    let w = rig.whisper("ffmpeg", "echo ' [BLANK_AUDIO]'", "ggml-base.en.bin");
+    let heard = w.transcribe(&rig.audio);
+    assert_eq!(heard, Ok(String::new()));
+    assert_eq!(voice_note_line(&heard), "[voice note: no speech heard]");
 }
 
 #[test]
@@ -193,7 +220,7 @@ fn discovery_finds_tools_and_the_best_model_or_says_what_is_missing() {
     assert_eq!(w.model, models.join("ggml-large-v3-turbo-q5_0.bin"));
     assert!(w.converter.ends_with("ffmpeg"));
     assert_eq!(w.whisper_cli, bin.join("whisper-cli"));
-    assert_eq!(w.timeout, Duration::from_secs(600));
+    assert_eq!(w.timeout, Duration::from_secs(180));
 
     // The real lookup also searches PATH and the usual tool folders; with no model it says so.
     let err = WhisperCpp::discover(std::slice::from_ref(&empty)).map(drop);

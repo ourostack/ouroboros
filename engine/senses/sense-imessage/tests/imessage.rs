@@ -1632,8 +1632,11 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
             // The iPhone voice note's real head: an ISO media file of brand `M4A `.
-            let body: &[u8] = if req.url().starts_with("/api/v1/attachment/att-voice/") {
+            let url = req.url();
+            let body: &[u8] = if url.starts_with("/api/v1/attachment/att-voice/") {
                 b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00voice"
+            } else if url.starts_with("/api/v1/attachment/att-mp42/") {
+                b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x00"
             } else {
                 b"caff\x00\x01\x00\x00desc"
             };
@@ -1663,7 +1666,8 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
             "text": "",
             "attachments": [
                 {"guid": "att-voice", "mimeType": "audio/mpeg", "totalBytes": 21, "transferName": "Audio Message.mp3.mp3"},
-                {"guid": "att-caf", "mimeType": "application/octet-stream", "totalBytes": 12}
+                {"guid": "att-caf", "mimeType": "application/octet-stream", "totalBytes": 12},
+                {"guid": "att-mp42", "mimeType": "audio/mp4", "totalBytes": 16, "transferName": "a-very-long-forwarded-voice-memo-name-that-goes-on-and-on-and-on-and-on.m4a"}
             ]
         }
     });
@@ -1679,7 +1683,7 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
         panic!("expected request");
     };
     let atts = params["attachments"].as_array().unwrap();
-    assert_eq!(atts.len(), 2, "{params}");
+    assert_eq!(atts.len(), 3, "{params}");
     assert_eq!(atts[0]["mime"], "audio/mp4");
     assert_eq!(atts[0]["name"], "Audio Message.m4a");
     let voice = atts[0]["path"].as_str().unwrap();

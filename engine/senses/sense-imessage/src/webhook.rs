@@ -313,9 +313,6 @@ impl Webhook {
 
 /// The file's type: what its bytes show, else what BlueBubbles said, else its extension.
 fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
-    if let Some(sniffed) = media::sniff_mime(&bytes[..bytes.len().min(16)]) {
-        return sniffed.to_string();
-    }
     let norm = declared
         .split(';')
         .next()
@@ -323,6 +320,13 @@ fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
         .trim()
         .to_ascii_lowercase()
         .replace("image/jpg", "image/jpeg");
+    if let Some(sniffed) = media::sniff_mime(&bytes[..bytes.len().min(16)]) {
+        // A generic MP4 brand says nothing of video; audio BlueBubbles calls audio stays audio.
+        if sniffed == "video/mp4" && norm.starts_with("audio/") {
+            return "audio/mp4".into();
+        }
+        return sniffed.to_string();
+    }
     if !norm.is_empty() && norm != "application/octet-stream" {
         return norm;
     }
@@ -335,11 +339,12 @@ fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
 /// The staged file's name: a hash of the attachment guid, then its name as kept for the agent
 /// with only safe characters.
 fn sanitize_filename(guid: &str, name: &str) -> String {
-    let clean: String = name
+    let safe: Vec<char> = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(64)
         .collect();
+    // The end of a long name, so its extension survives.
+    let clean: String = safe[safe.len().saturating_sub(64)..].iter().collect();
     let hash: String = Sha256::digest(guid.as_bytes())
         .iter()
         .take(8)

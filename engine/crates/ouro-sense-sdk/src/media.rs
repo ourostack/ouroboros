@@ -44,14 +44,24 @@ pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"#!AMR") {
         return Some("audio/amr");
     }
-    if head.starts_with(b"ID3") || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE6 == 0xE2) {
-        // An MPEG audio frame: layer III, not the AAC (ADTS) sync word below.
+    if head.starts_with(b"ID3") || mpeg_layer3_frame(head) {
         return Some("audio/mpeg");
     }
     if head.len() >= 2 && head[0] == 0xFF && head[1] & 0xF6 == 0xF0 {
         return Some("audio/aac");
     }
     None
+}
+
+/// An MPEG audio frame header: sync, a real version, layer III, and a bitrate and sample rate
+/// that aren't the reserved values, so a stray `0xFF` byte isn't taken for music.
+fn mpeg_layer3_frame(head: &[u8]) -> bool {
+    head.len() >= 3
+        && head[0] == 0xFF
+        && head[1] & 0xE6 == 0xE2
+        && head[1] & 0x18 != 0x08
+        && head[2] & 0xF0 != 0xF0
+        && head[2] & 0x0C != 0x0C
 }
 
 /// The type a file extension (with or without its dot) names, when it is one senses carry.
@@ -114,12 +124,18 @@ pub fn name_for_type(name: &str, mime: &str) -> String {
         };
     }
     let mut stem = name;
+    let mut kept = None;
     while let Some(e) = Path::new(stem).extension().and_then(|e| e.to_str()) {
-        if mime_for_extension(e).is_none() {
+        let Some(named) = mime_for_extension(e) else {
             break;
+        };
+        // The last extension stays when it already names the type (`notes.md`, `a.jpeg`).
+        if kept.is_none() && named == mime {
+            kept = Some(e);
         }
         stem = &stem[..stem.len() - e.len() - 1];
     }
+    let ext = kept.unwrap_or(ext);
     if stem.is_empty() {
         format!("attachment.{ext}")
     } else {

@@ -10,7 +10,6 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How the agent reads a voice note's text: a machine transcript, which can mishear.
@@ -89,11 +88,11 @@ impl WhisperCpp {
             whisper_cli,
             model,
             converter,
-            timeout: Duration::from_secs(600),
+            timeout: Duration::from_secs(180),
         })
     }
 
-    fn convert(&self, audio: &Path, wav: &Path, work: &Path) -> Result<(), String> {
+    fn convert(&self, audio: &Path, wav: &Path, work: &Path) -> Result<(), Failure> {
         let ffmpeg = self.converter.file_name().is_some_and(|n| n == "ffmpeg");
         let args: Vec<OsString> = if ffmpeg {
             let mut a: Vec<OsString> = ["-nostdin", "-y", "-loglevel", "error", "-i"]
@@ -114,7 +113,7 @@ impl WhisperCpp {
         run(&self.converter, &args, self.timeout, work).map(drop)
     }
 
-    fn whisper(&self, wav: &Path, work: &Path, gpu: bool) -> Result<String, String> {
+    fn whisper(&self, wav: &Path, work: &Path, gpu: bool) -> Result<String, Failure> {
         let english_only = self.model.to_string_lossy().contains(".en.");
         let mut args: Vec<OsString> = vec!["-m".into(), self.model.clone().into()];
         args.extend(["-f".into(), wav.into()]);
@@ -128,44 +127,36 @@ impl WhisperCpp {
             args.push("-ng".into());
         }
         let out = run(&self.whisper_cli, &args, self.timeout, work)?;
-        Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
+        // whisper.cpp marks silence `[BLANK_AUDIO]`; that is no speech, not words.
+        Ok(out
+            .replace("[BLANK_AUDIO]", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "))
     }
 }
 
 impl Transcriber for WhisperCpp {
     fn transcribe(&self, audio: &Path) -> Result<String, String> {
-        let work = WorkDir::new()?;
-        let wav = work.0.join("audio.wav");
-        self.convert(audio, &wav, &work.0)?;
-        self.whisper(&wav, &work.0, true).or_else(|gpu| {
-            self.whisper(&wav, &work.0, false)
-                .map_err(|cpu| format!("{gpu}; on the CPU: {cpu}"))
-        })
+        let work = tempfile::Builder::new()
+            .prefix("ouro-voice-")
+            .tempdir()
+            .map_err(|e| format!("no scratch folder: {e}"))?;
+        let wav = work.path().join("audio.wav");
+        self.convert(audio, &wav, work.path()).map_err(|f| f.0)?;
+        match self.whisper(&wav, work.path(), true) {
+            Ok(text) => Ok(text),
+            // A run that hung on the GPU is not tried again: the conversation waits on it.
+            Err(Failure(gpu, true)) => Err(gpu),
+            Err(Failure(gpu, false)) => self
+                .whisper(&wav, work.path(), false)
+                .map_err(|cpu| format!("{gpu}; on the CPU: {}", cpu.0)),
+        }
     }
 }
 
-static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// A scratch folder removed when dropped.
-struct WorkDir(PathBuf);
-
-impl WorkDir {
-    fn new() -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!(
-            "ouro-voice-{}-{}",
-            std::process::id(),
-            WORK_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("no scratch folder: {e}"))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+/// What went wrong running a tool, and whether it was stopped at the timeout.
+struct Failure(String, bool);
 
 /// Runs `program` to the end or `timeout`, its output in files (a pipe that fills would stall
 /// it). Returns what it printed, or what went wrong in a few words.
@@ -174,20 +165,21 @@ fn run(
     args: &[OsString],
     timeout: Duration,
     work: &Path,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let name = program.file_name().map_or_else(
         || program.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
     let (out_path, err_path) = (work.join("stdout"), work.join("stderr"));
-    let file = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{name} output: {e}"));
+    let fail = |msg: String| Failure(msg, false);
+    let file = |p: &Path| std::fs::File::create(p).map_err(|e| fail(format!("{name} output: {e}")));
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(file(&out_path)?)
         .stderr(file(&err_path)?)
         .spawn()
-        .map_err(|e| format!("{name} could not start: {e}"))?;
+        .map_err(|e| fail(format!("{name} could not start: {e}")))?;
     let deadline = Instant::now() + timeout;
     let status: ExitStatus = loop {
         match child.try_wait() {
@@ -196,9 +188,9 @@ fn run(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{name} took over {timeout:?}"));
+                return Err(Failure(format!("{name} took over {timeout:?}"), true));
             }
-            Err(e) => return Err(format!("{name}: {e}")),
+            Err(e) => return Err(fail(format!("{name}: {e}"))),
         }
     };
     let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
@@ -212,9 +204,9 @@ fn run(
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
-    Err(if last.is_empty() {
+    Err(fail(if last.is_empty() {
         format!("{name} failed ({status})")
     } else {
         format!("{name} failed ({status}): {last}")
-    })
+    }))
 }

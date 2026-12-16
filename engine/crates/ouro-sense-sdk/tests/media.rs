@@ -35,6 +35,10 @@ fn bytes_tell_audio_from_images() {
         (vec![0xFF, 0xD8, 0xFF, 0xE0], Some("image/jpeg")),
         (b"\x89PNG\r\n\x1a\n".to_vec(), Some("image/png")),
         (vec![0xFF], None),
+        // Stray bytes that only look like a frame: a reserved version, bitrate or sample rate.
+        (vec![0xFF, 0xEB, 0x90, 0x64], None),
+        (vec![0xFF, 0xFB, 0xF0, 0x64], None),
+        (vec![0xFF, 0xFB, 0x9C, 0x64], None),
         (vec![], None),
     ];
     for (bytes, want) in cases {
@@ -77,6 +81,9 @@ fn names_carry_one_extension_true_to_the_type() {
         ("IMG_0001.HEIC", "image/jpeg", "IMG_0001.jpg"),
         ("song.mp3", "audio/mpeg", "song.mp3"),
         ("notes", "text/plain", "notes.txt"),
+        ("notes.md", "text/plain", "notes.md"),
+        ("a.jpeg", "image/jpeg", "a.jpeg"),
+        ("x.mp3.mp3", "audio/mpeg", "x.mp3"),
         ("report.final.pdf", "application/pdf", "report.final.pdf"),
         ("  .mp3.mp3 ", "audio/mp4", ".mp3.m4a"),
         ("", "audio/mp4", "attachment.m4a"),
