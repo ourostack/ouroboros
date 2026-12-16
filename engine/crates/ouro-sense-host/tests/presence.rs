@@ -305,8 +305,11 @@ fn a_follow_up_during_a_long_tool_call_is_answered_at_once_without_cancelling_it
     r.client
         .send_inbound(&steering(dm("k2", "also check disk space")))
         .unwrap();
-    // No poll from the test: the follow-up itself brings the reply.
-    wait_for("the presence reply", || r.rec.texts().len() == 1);
+    // No poll from the test: the follow-up itself brings the reply. The event comes once the
+    // reply is out and the turn has its note.
+    wait_for("the presence reply", || {
+        !host_events(&r.rig, "presence_reply_sent").is_empty()
+    });
     assert_eq!(
         r.rec.texts(),
         vec!["Still on the Mac mini check; I'll add disk space to it."]
@@ -592,6 +595,8 @@ fn a_new_follow_up_after_a_presence_reply_gets_its_own_up_to_the_per_turn_limit(
         });
         r.clock.advance(20 * SECOND);
         r.rig.host.poll_presence();
+        // The follow-up's own poll may be the one that sends; wait for whichever did.
+        wait_for("the update", || r.rec.texts().len() == 2);
     }
     assert_eq!(r.rec.texts(), vec!["update 1", "update 2"]);
     // This runner never reads guidance, so each follow-up runs next as its own turn.
