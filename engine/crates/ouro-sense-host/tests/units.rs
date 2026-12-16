@@ -11,7 +11,9 @@ use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
     BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
 };
-use ouro_sense_host::identity::{BindError, bind, bind_in_tenant};
+use ouro_sense_host::identity::{
+    BindError, GroupChat, Participant, bind, bind_in_tenant, group_chat,
+};
 use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
 use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
 use ouro_sense_sdk::{AttachmentRef, Capabilities, ComposedUi, UiAction, UiFact, UiStyle};
@@ -674,5 +676,54 @@ fn a_file_staged_under_any_configured_root_is_accepted() {
     assert_eq!(
         refused,
         Err(MediaError::Unreadable("no staging root exists".into()))
+    );
+}
+
+#[test]
+fn group_chat_resolves_participants_through_bundle_friends() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/ari.json"),
+        r#"{"id":"ari","name":"Ari","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"(973) 508-0289"}]}"#,
+    )
+    .unwrap();
+    let friends = BundleFriends::new(dir.path());
+    let meta = json!({
+        "is_group": true,
+        "chat_name": "  Trip  ",
+        "participants": ["+19735080289", "+18452742204", " ", "+18452742204", 7],
+    });
+    let group = group_chat(&friends, "imessage", None, &meta).unwrap();
+    assert_eq!(
+        group,
+        GroupChat {
+            name: Some("Trip".into()),
+            participants: vec![
+                Participant {
+                    handle: "+19735080289".into(),
+                    friend: Some(("Ari".into(), "ari".into())),
+                },
+                Participant {
+                    handle: "+18452742204".into(),
+                    friend: None,
+                },
+            ],
+        }
+    );
+    let labels: Vec<_> = group.participants.iter().map(Participant::label).collect();
+    assert_eq!(labels, ["Ari (friend_id: ari)", "+18452742204"]);
+    // Handles only match within their own transport.
+    let other = group_chat(&friends, "teams", None, &meta).unwrap();
+    assert!(other.participants.iter().all(|p| p.friend.is_none()));
+    // A one-to-one chat, or a sense that says nothing, has no group.
+    assert_eq!(
+        group_chat(&friends, "imessage", None, &json!({"is_group": false})),
+        None
+    );
+    assert_eq!(group_chat(&friends, "imessage", None, &json!({})), None);
+    assert_eq!(
+        group_chat(&friends, "imessage", None, &json!({"is_group": true})),
+        Some(GroupChat::default())
     );
 }

@@ -205,6 +205,8 @@ pub struct TurnRequest {
     pub friend_id: Option<String>,
     /// Validated `vlm_safe` staged image attachments to embed as multimodal `ContentBlock::Media`.
     pub media: Vec<StagedMedia>,
+    /// The group the turn came from, rendered into `<turn_context>` as `chat:` and `participants:`.
+    pub group: Option<ouro_sense_host::identity::GroupChat>,
 }
 
 impl TurnRequest {
@@ -219,6 +221,7 @@ impl TurnRequest {
             sender_name: None,
             friend_id: None,
             media: Vec::new(),
+            group: None,
         }
     }
 }
@@ -4602,6 +4605,25 @@ impl Daemon {
             (None, Some(id)) => lines.push(format!("sender: friend_id: {id}")),
             (None, None) if req.transport.is_some() => lines.push("sender: unknown".into()),
             (None, None) => {}
+        }
+        if let Some(group) = &req.group {
+            // Group names are chosen by anyone in the group: one line, no look-alike tags.
+            let clean = |s: &str| {
+                let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.redactor.redact(&neutralize_turn_context_tags(&flat))
+            };
+            lines.push(match &group.name {
+                Some(name) => format!("chat: group ({})", clean(name)),
+                None => "chat: group".into(),
+            });
+            if !group.participants.is_empty() {
+                let who: Vec<_> = group
+                    .participants
+                    .iter()
+                    .map(|p| clean(&p.label()))
+                    .collect();
+                lines.push(format!("participants: {}", who.join(", ")));
+            }
         }
         lines.push(format!("trust: {}", format_trust(req.trust)));
         lines.join("\n")
