@@ -1287,3 +1287,154 @@ fn recovery_stops_resending_a_send_that_failed_every_attempt() {
     );
     client.shutdown();
 }
+
+struct GatedSink {
+    target: &'static str,
+    inner: Arc<MemorySink>,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl ouro_core::telemetry::TelemetrySink for GatedSink {
+    fn emit(&self, event: ouro_core::telemetry::TelemetryEvent) {
+        if event.name == self.target
+            && let Some(entered) = self.entered.lock().unwrap().take()
+        {
+            let _ = entered.send(());
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv_timeout(T);
+            }
+        }
+        self.inner.emit(event);
+    }
+}
+
+struct GatedOutbound {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl SenseHandler for GatedOutbound {
+    fn outbound(&self, _p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv_timeout(T);
+            }
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "ext-retry".into(),
+            delivered_at: 2,
+        })
+    }
+}
+
+#[test]
+fn wait_idle_waits_for_already_answered_recovery_to_emit_before_returning() {
+    use ouro_core::exec::SystemClock;
+    use ouro_core::telemetry::MemorySink;
+    use ouro_sense_host::friends::StaticFriends;
+    use ouro_sense_host::host::{Host, HostParts};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let sink = Arc::new(MemorySink::default());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gated = Arc::new(GatedSink {
+        target: "turn_already_answered",
+        inner: sink.clone(),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
+    let host = Host::new(HostParts {
+        config: common::config(dir.path()),
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![common::friend(
+            "alice",
+            Trust::Family,
+            "chat-dm",
+            "alice-ext",
+        )])),
+        runner,
+        clock: Arc::new(SystemClock),
+        telemetry: gated,
+    });
+    let rig = Rig {
+        dir,
+        host,
+        store,
+        sink,
+    };
+
+    let key = journal_turn(&rig, "chat", &dm("answered-gated", "hi"));
+    rig.store.begin_turn(&key, 3, 1).unwrap();
+    let out = format!("out:{key}:1");
+    seed_attempted(&rig, &out, "chat-dm", true);
+    rig.store
+        .record_receipt(&out, &json!({"external_message_id": "ext-0"}), 2)
+        .unwrap();
+
+    let (client, _rec) = connected(&rig, text_caps());
+    // Park recovery right after `complete_turn` committed and before `turn_already_answered` is
+    // recorded — the exact interleaving that raced callers polling `turn_status` + `wait_idle`.
+    entered_rx.recv_timeout(T).unwrap();
+    let status_while_gated = turn_status(&rig, &key);
+    let idle_while_gated = rig.host.wait_idle(Duration::from_millis(20));
+
+    let h = rig.host.clone();
+    let waiter = std::thread::spawn(move || h.wait_idle(T));
+    release_tx.send(()).unwrap();
+    assert!(waiter.join().unwrap());
+    assert_eq!(status_while_gated, Some(TurnStatus::Completed));
+    assert!(
+        !idle_while_gated,
+        "wait_idle must not return while crash recovery is still running"
+    );
+    assert!(
+        rig.sink
+            .names()
+            .contains(&"turn_already_answered".to_string())
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    client.shutdown();
+}
+
+#[test]
+fn wait_idle_waits_for_recovery_same_key_retry_before_returning() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
+    let rig = rig_with(runner, |_| {});
+    let key = journal_turn(&rig, "chat", &dm("retry-gated", "hi"));
+    rig.store.begin_turn(&key, 3, 1).unwrap();
+    let out = format!("out:{key}:1");
+    seed_attempted(&rig, &out, "chat-dm", true);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handler = Arc::new(GatedOutbound {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let client = connected_with(&rig, handler);
+    entered_rx.recv_timeout(T).unwrap();
+    let idle_while_gated = rig.host.wait_idle(Duration::from_millis(20));
+
+    let h = rig.host.clone();
+    let waiter = std::thread::spawn(move || h.wait_idle(T));
+    release_tx.send(()).unwrap();
+    assert!(waiter.join().unwrap());
+    assert!(
+        !idle_while_gated,
+        "wait_idle must wait for in-flight recovery outbound retries"
+    );
+    assert_eq!(turn_status(&rig, &key), Some(TurnStatus::Completed));
+    assert!(
+        rig.sink
+            .names()
+            .contains(&"turn_already_answered".to_string())
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    client.shutdown();
+}
