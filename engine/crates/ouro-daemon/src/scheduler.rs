@@ -30,6 +30,7 @@
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
+use crate::friction::{Backlog, DRAIN_COOLDOWN_MS, DRAIN_HABIT_ID};
 use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
@@ -1499,6 +1500,15 @@ impl BackgroundScheduler {
             return report;
         }
 
+        // The friction drain, a built-in habit due when the friction backlog is, not by cadence.
+        if !daily_cap.is_some_and(|cap| used_today >= cap)
+            && !self.daemon.is_paused()
+            && let Some(paid_turn) = self.drain_friction(&arc, now_ms, &mut report)
+        {
+            used_today = used_today.saturating_add(u32::from(paid_turn));
+            runs += 1;
+        }
+
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
@@ -1617,74 +1627,133 @@ impl BackgroundScheduler {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let mut req = TurnRequest::new(
-                &run_session,
-                &build_habit_prompt(&rec.id, &title, Some(&sched_str), &body, now_ms),
-            );
-            req.lane = scheduler_lane(&self.daemon);
-            req.trust = trust;
-            req.transport = Some("habit".into());
-            req.inbound_key = Some(format!("habit:{}:{due_ms}", rec.id));
-
-            let (outcome_str, steps, summary, paid_turn) = match self
-                .daemon
-                .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
-            {
-                Ok(Some(r)) => {
-                    let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
-                    let paid = report_is_paid_turn(&r);
-                    (r.status, r.steps, summary, paid)
-                }
-                Ok(None) => {
-                    report.skipped_session_busy += 1;
-                    continue;
-                }
-                Err(e) => {
-                    let err_msg = self.daemon.redactor().redact(&e.to_string());
-                    report.errors.push(err_msg.clone());
-                    ("failed".to_string(), 0, truncate_summary(&err_msg), false)
-                }
+            let prompt = build_habit_prompt(&rec.id, &title, Some(&sched_str), &body, now_ms);
+            let inbound_key = format!("habit:{}:{due_ms}", rec.id);
+            let Some(paid_turn) = self.run_habit_turn(
+                &arc,
+                &rec.id,
+                &title,
+                &prompt,
+                trust,
+                inbound_key,
+                &mut report,
+            ) else {
+                continue;
             };
-
-            let finished_ms = self.daemon.clock().now_ms();
-            let receipt = HabitReceipt::new(
-                format!("rcpt-{}-{finished_ms}-{}", rec.id, random_hex(&OsRng, 4)),
-                rec.id.clone(),
-                "habit",
-                finished_ms,
-                outcome_str.clone(),
-                steps,
-                summary,
-                paid_turn,
-            );
-            if let Err(e) = arc.record_habit_receipt(&receipt) {
-                report.errors.push(e.to_string());
-            }
-            self.daemon.mark_snapshots_dirty();
             if paid_turn {
                 used_today = used_today.saturating_add(1);
             }
-            self.emit(
-                TelemetryEvent::new("scheduler", "habit_ran", Level::Info, finished_ms)
-                    .attr("habit_id", rec.id.as_str())
-                    .attr("outcome", outcome_str.as_str())
-                    .attr("steps", steps),
-            );
-            self.publish_event(
-                "scheduler_habit_ran",
-                json!({
-                    "habit_id": rec.id,
-                    "title": title,
-                    "outcome": outcome_str,
-                    "steps": steps,
-                }),
-                finished_ms,
-            );
-            report.habits_ran.push(rec.id);
             runs += 1;
         }
 
         report
+    }
+
+    /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
+    /// session turned out busy; otherwise whether the turn was paid.
+    #[allow(clippy::too_many_arguments)]
+    fn run_habit_turn(
+        &self,
+        arc: &ArcStore,
+        habit_id: &str,
+        title: &str,
+        prompt: &str,
+        trust: Trust,
+        inbound_key: String,
+        report: &mut TickReport,
+    ) -> Option<bool> {
+        let mut req = TurnRequest::new(&format!("habit:{habit_id}"), prompt);
+        req.lane = scheduler_lane(&self.daemon);
+        req.trust = trust;
+        req.transport = Some("habit".into());
+        req.inbound_key = Some(inbound_key);
+
+        let (outcome_str, steps, summary, paid_turn) = match self
+            .daemon
+            .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
+        {
+            Ok(Some(r)) => {
+                let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
+                let paid = report_is_paid_turn(&r);
+                (r.status, r.steps, summary, paid)
+            }
+            Ok(None) => {
+                report.skipped_session_busy += 1;
+                return None;
+            }
+            Err(e) => {
+                let err_msg = self.daemon.redactor().redact(&e.to_string());
+                report.errors.push(err_msg.clone());
+                ("failed".to_string(), 0, truncate_summary(&err_msg), false)
+            }
+        };
+
+        let finished_ms = self.daemon.clock().now_ms();
+        let receipt = HabitReceipt::new(
+            format!("rcpt-{habit_id}-{finished_ms}-{}", random_hex(&OsRng, 4)),
+            habit_id.to_string(),
+            "habit",
+            finished_ms,
+            outcome_str.clone(),
+            steps,
+            summary,
+            paid_turn,
+        );
+        if let Err(e) = arc.record_habit_receipt(&receipt) {
+            report.errors.push(e.to_string());
+        }
+        self.daemon.mark_snapshots_dirty();
+        self.emit(
+            TelemetryEvent::new("scheduler", "habit_ran", Level::Info, finished_ms)
+                .attr("habit_id", habit_id)
+                .attr("outcome", outcome_str.as_str())
+                .attr("steps", steps),
+        );
+        self.publish_event(
+            "scheduler_habit_ran",
+            json!({
+                "habit_id": habit_id,
+                "title": title,
+                "outcome": outcome_str,
+                "steps": steps,
+            }),
+            finished_ms,
+        );
+        report.habits_ran.push(habit_id.to_string());
+        Some(paid_turn)
+    }
+
+    /// Wakes the agent to drain its friction queue when the open records in `desk/_friction/`
+    /// cross Desk's drain thresholds ([`Backlog`]), at most once per [`DRAIN_COOLDOWN_MS`], as a
+    /// Family-trust habit turn in `habit:friction-drain`. `None` when it didn't run; otherwise
+    /// whether the turn was paid.
+    fn drain_friction(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) -> Option<bool> {
+        let backlog = Backlog::scan(self.daemon.bundle().root(), now_ms);
+        if !backlog.config.autonomous_drain || !backlog.drain_due() {
+            return None;
+        }
+        let last = arc
+            .latest_habit_receipt(DRAIN_HABIT_ID)
+            .ok()
+            .flatten()
+            .map(|r| r.ran_at_ms);
+        if last.is_some_and(|t| now_ms.saturating_sub(t) < DRAIN_COOLDOWN_MS) {
+            return None;
+        }
+        self.emit(
+            TelemetryEvent::new("scheduler", "friction_drain_due", Level::Info, now_ms)
+                .attr("open", backlog.open.len() as u64)
+                .attr("reasons", backlog.reasons.join("; ")),
+        );
+        self.run_habit_turn(
+            arc,
+            DRAIN_HABIT_ID,
+            "Friction drain",
+            &backlog.drain_prompt(now_ms),
+            Trust::Family,
+            format!("habit:{DRAIN_HABIT_ID}:{now_ms}"),
+            report,
+        )
     }
 
     /// Spawns the scheduler on a dedicated background thread (`"ouro-scheduler"`) and returns a

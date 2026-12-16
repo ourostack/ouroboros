@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `arc_upsert`, `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting (`report_friction`), proactive sense messaging (`send_message`, and
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`, and
 //! `send_choice_card` to ask a person to pick one of a few options), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_tools::ShellTools`), confined filesystem tools (`ouro_tools::FsTools`),
@@ -59,7 +59,6 @@ use std::time::Duration;
 
 pub const SUBAGENT_ARC_KIND: &str = "subagents";
 const MAX_SEARCH_MATCHES: usize = 50;
-const MAX_FRICTION_EVIDENCE: usize = 20;
 const ALLOWED_SANDBOX_PROFILES: &[&str] = &["inherit", "workspace", "strict", "default"];
 
 /// Static runtime metadata surfaced safely by `sense_status`.
@@ -136,56 +135,6 @@ fn infer_session_sense(session_id: &str) -> String {
         return root.to_string();
     }
     "cli".into()
-}
-
-fn severity_rank(sev: &str) -> Option<u8> {
-    match sev {
-        "low" => Some(1),
-        "medium" => Some(2),
-        "high" => Some(3),
-        "critical" => Some(4),
-        _ => None,
-    }
-}
-
-fn canonical_friction_fingerprint(
-    provided: Option<&str>,
-    component: &str,
-    symptom: &str,
-) -> String {
-    if let Some(raw) = provided.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean: String = raw
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .take(56)
-            .collect();
-        let trimmed = clean.trim_matches(['-', '_', '.']).to_string();
-        if !trimmed.is_empty() && trimmed == raw.to_ascii_lowercase() && raw.len() <= 56 {
-            return trimmed;
-        }
-        let hash = Sha256::digest(raw.as_bytes());
-        let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
-        if trimmed.is_empty() {
-            return format!("fp-{suffix}");
-        }
-        return format!("{trimmed}-{suffix}");
-    }
-    let norm_component = component.trim().to_ascii_lowercase();
-    let norm_symptom: String = symptom
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let digest = Sha256::digest(format!("{norm_component}\0{norm_symptom}").as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("fp-{hex}")
 }
 
 impl DaemonTools {
@@ -693,6 +642,7 @@ impl DaemonTools {
                 "entries": sense_entries,
             },
             "mcp_servers": mcp_snapshot,
+            "friction": crate::friction::Backlog::scan(&self.bundle_root, self.clock.now_ms()).summary(),
             "extensions": {
                 "plugins_count": self.runtime_info.plugins.len(),
                 "plugins": self.runtime_info.plugins,
@@ -723,7 +673,7 @@ impl DaemonTools {
             .get("severity")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| severity_rank(s).is_some())
+            .filter(|s| crate::friction::severity_rank(s).is_some())
             .ok_or_else(|| {
                 "`severity` must be one of `low`, `medium`, `high`, or `critical`".to_string()
             })?;
@@ -733,7 +683,6 @@ impl DaemonTools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "`symptom` (non-empty string) is required".to_string())?;
-        let provided_fp = input.get("fingerprint").and_then(Value::as_str);
         let evidence = input
             .get("evidence")
             .and_then(Value::as_str)
@@ -747,99 +696,63 @@ impl DaemonTools {
             .filter(|s| !s.is_empty())
             .map(|s| self.redactor.redact(s));
 
-        let clean_component = self.redactor.redact(component);
-        let clean_symptom = self.redactor.redact(symptom);
-        let fingerprint =
-            canonical_friction_fingerprint(provided_fp, &clean_component, &clean_symptom);
-        let now = self.clock.now_ms();
-        let dir = self.bundle_root.join("desk").join("_friction");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create desk/_friction: {e}"))?;
-        let file_name = format!("{fingerprint}.json");
-        let path = dir.join(&file_name);
-
-        let (entry, deduplicated) = if path.is_file()
-            && let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(mut existing) = serde_json::from_str::<Value>(&text)
-            && existing.is_object()
-        {
-            let occurrences = existing["occurrences"]
-                .as_u64()
-                .unwrap_or(1)
-                .saturating_add(1);
-            let old_sev = existing["severity"].as_str().unwrap_or("low");
-            let merged_sev =
-                if severity_rank(&severity).unwrap_or(1) >= severity_rank(old_sev).unwrap_or(1) {
-                    severity.clone()
-                } else {
-                    old_sev.to_string()
-                };
-            let mut ev_list: Vec<String> = existing["evidence"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(ev) = evidence
-                && !ev_list.contains(&ev)
-            {
-                if ev_list.len() >= MAX_FRICTION_EVIDENCE {
-                    ev_list.remove(0);
-                }
-                ev_list.push(ev);
-            }
-            existing["occurrences"] = json!(occurrences);
-            existing["severity"] = json!(merged_sev);
-            existing["last_seen_ms"] = json!(now);
-            existing["last_session_id"] = json!(ctx.session_id);
-            existing["evidence"] = json!(ev_list);
-            if let Some(fix) = suggested_fix {
-                existing["suggested_fix"] = json!(fix);
-            }
-            (existing, true)
-        } else {
-            let ev_list: Vec<String> = evidence.into_iter().collect();
-            let fresh = json!({
-                "schema": "friction/1",
-                "fingerprint": fingerprint,
-                "component": clean_component,
-                "severity": severity,
-                "symptom": clean_symptom,
-                "occurrences": 1,
-                "first_seen_ms": now,
-                "last_seen_ms": now,
-                "first_session_id": ctx.session_id,
-                "last_session_id": ctx.session_id,
-                "evidence": ev_list,
-                "suggested_fix": suggested_fix,
-            });
-            (fresh, false)
+        let report = crate::friction::Report {
+            component: self.redactor.redact(component),
+            severity,
+            symptom: self.redactor.redact(symptom),
+            fingerprint: input
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            evidence,
+            suggested_fix,
         };
+        let now = self.clock.now_ms();
+        crate::friction::record(&self.bundle_root, report, &ctx.session_id, now)
+            .map(|v| v.to_string())
+    }
 
-        let pretty = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?
-        );
-        let tmp = dir.join(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            random_hex(&OsRng, 4)
-        ));
-        std::fs::write(&tmp, pretty.as_bytes())
-            .map_err(|e| format!("failed writing friction entry: {e}"))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed committing friction entry: {e}"))?;
-
-        Ok(json!({
-            "recorded": true,
-            "deduplicated": deduplicated,
-            "fingerprint": entry["fingerprint"],
-            "occurrences": entry["occurrences"],
-            "severity": entry["severity"],
-            "path": format!("desk/_friction/{file_name}"),
-        })
-        .to_string())
+    fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Friend {
+            return Err(format!(
+                "`resolve_friction` requires Friend or Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let fingerprints: Vec<String> = input
+            .get("fingerprints")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .ok_or_else(|| {
+                "`fingerprints` (non-empty array of record fingerprints) is required".to_string()
+            })?;
+        let status = input.get("status").and_then(Value::as_str).unwrap_or("");
+        let resolution = input
+            .get("resolution")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "`resolution` is required: name the fix, or link the issue, pull request or task \
+                 that tracks it"
+                    .to_string()
+            })?;
+        let resolution = self.redactor.redact(resolution);
+        crate::friction::close(
+            &self.bundle_root,
+            &fingerprints,
+            status,
+            &resolution,
+            self.clock.now_ms(),
+        )
+        .map(|v| v.to_string())
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records.
@@ -987,7 +900,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "sense_status",
-                "Inspect the daemon's live runtime state in one structured JSON snapshot: connected senses on `sense.sock`, pause switches, configured and connected `mcpServers` with diagnostics, loaded plugins and skill count, current session sense and effective trust level, active outward/inner model lanes, and `state/ouro.db` size and table row counts. Takes no required arguments and redacts all outputs through SecretRedactor without exposing tokens or credentials. Read-only and available at all trust levels with no side effects. Use this for self-diagnostics instead of running `ps`, inspecting sockets, or reading redacted config files through shell.",
+                "Inspect the daemon's live runtime state in one structured JSON snapshot: connected senses on `sense.sock`, pause switches, configured and connected `mcpServers` with diagnostics, loaded plugins and skill count, current session sense and effective trust level, active outward/inner model lanes, the friction backlog and whether a drain is due, and `state/ouro.db` size and table row counts. Takes no required arguments and redacts all outputs through SecretRedactor without exposing tokens or credentials. Read-only and available at all trust levels with no side effects. Use this for self-diagnostics instead of running `ps`, inspecting sockets, or reading redacted config files through shell.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -996,7 +909,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Record a structured, deduplicated friction report under `desk/_friction/` whenever a tool, sense, MCP server, skill, or sandbox environment behaves unexpectedly or blocks a task. Accepts component, severity (`low`, `medium`, `high`, or `critical`), symptom, plus optional fingerprint, evidence pointer, and suggested_fix; repeated reports with the same fingerprint increment occurrences, keep the higher severity, and merge unique evidence pointers while scrubbing secrets. Writes local bundle state under `desk/_friction/` and requires Friend or Family trust. Use this to log harness or environment defects for closed-loop improvement rather than burying bug reports in diary entries.",
+                "Record a deduplicated friction report under `desk/_friction/` when a tool, sense, MCP server, skill, or sandbox environment gets in the way, so recurring drag is fixed in batches. Accepts component, severity (`low`, `medium`, `high`, or `critical`), symptom, plus optional fingerprint, evidence pointer, and suggested_fix; a repeat with the same fingerprint adds an occurrence, keeps the higher severity, merges evidence, and reopens a record that was closed. Writes local bundle state, scrubs secrets, and requires Friend or Family trust; open records drain on their own once they cross the bundle's friction-drain thresholds. A clear bug that is breaking work now is not one to park here: start its fix first (a coding agent or a pull request), then report it and close it with resolve_friction naming the fix.",
                 json!({
                     "type": "object",
                     "required": ["component", "severity", "symptom"],
@@ -1007,6 +920,20 @@ impl ToolExecutor for DaemonTools {
                         "fingerprint": {"type": "string", "description": "Optional stable deduplication key; derived deterministically from component and symptom when omitted."},
                         "evidence": {"type": "string", "description": "Optional non-secret pointer to evidence (tool call id, file path, exit code, or session id)."},
                         "suggested_fix": {"type": "string", "description": "Optional concrete diagnosis or workaround hypothesis."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "resolve_friction",
+                "Close friction records in `desk/_friction/` so the queue stays honest and closed records stop triggering a drain. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when tracked work such as an issue, pull request or task now owns it), and a resolution naming the fix or linking the tracked work. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
+                json!({
+                    "type": "object",
+                    "required": ["fingerprints", "status", "resolution"],
+                    "properties": {
+                        "fingerprints": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Fingerprints of the records to close (the file names in `desk/_friction/` without `.json`)."},
+                        "status": {"type": "string", "enum": ["resolved", "drained"], "description": "`resolved`: fixed, or it no longer happens. `drained`: handed to tracked work."},
+                        "resolution": {"type": "string", "description": "The fix (commit, pull request, release or change), or the link to the issue, pull request or task that tracks it."}
                     }
                 }),
             )
@@ -1110,6 +1037,7 @@ impl ToolExecutor for DaemonTools {
             "arc_query" => self.arc_query(&call.input, ctx),
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
+            "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx),
             "send_choice_card" => self.send_choice_card(&call.input, &call.id, ctx),
             other => Err(format!(

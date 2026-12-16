@@ -1228,3 +1228,141 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
         drop_start.elapsed()
     );
 }
+
+fn write_friction(root: &Path, fp: &str, component: &str, first_seen_ms: u64) {
+    write_file(
+        root,
+        &format!("desk/_friction/{fp}.json"),
+        &json!({
+            "schema": "friction/1",
+            "fingerprint": fp,
+            "component": component,
+            "severity": "medium",
+            "symptom": format!("{fp} went wrong"),
+            "occurrences": 1,
+            "first_seen_ms": first_seen_ms,
+            "last_seen_ms": first_seen_ms,
+        })
+        .to_string(),
+    );
+}
+
+#[test]
+fn friction_drain_wakes_the_agent_once_the_backlog_crosses_desk_thresholds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "drain-agent", json!({}));
+    let t0 = parse_iso8601_utc_ms("2026-12-16T10:00:00Z").unwrap();
+    // Two open records in different components: below every threshold.
+    write_friction(&root, "audio-mime", "sense:imessage", t0);
+    write_friction(&root, "seatbelt-home", "env:sandbox", t0);
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let _ = daemon.arc_store().unwrap();
+
+    assert!(scheduler.tick().habits_ran.is_empty());
+    assert_eq!(model.count(), 0);
+
+    // A third record in the same component makes a cluster: the drain runs once, as Family.
+    write_friction(&root, "audio-transcribe", "sense:imessage", t0);
+    write_friction(&root, "audio-name", "sense:imessage", t0);
+    clock.advance(60_000);
+    let r = scheduler.tick();
+    assert_eq!(r.habits_ran, vec!["friction-drain"], "{r:?}");
+    assert_eq!(model.lanes(), vec!["inner"]);
+    let prompt = &model.prompts()[0];
+    assert!(
+        prompt.starts_with("[Habit: Friction drain (id: friction-drain)]"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("3 open records share `sense:imessage` (drain at 3)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- `audio-mime` [sense:imessage, medium, seen 1x"),
+        "{prompt}"
+    );
+    assert_eq!(model.habit_trusts(), vec!["Family"]);
+    let store = daemon.arc_store().unwrap();
+    assert_eq!(
+        store
+            .list_habit_receipts(Some("friction-drain"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Still due (nothing was closed), but the cooldown holds the next drain for 6 hours.
+    clock.advance(5 * 3_600_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    clock.advance(3_600_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["friction-drain"]);
+
+    // Once the records are closed, no drain is due.
+    for fp in ["audio-mime", "audio-transcribe", "audio-name"] {
+        let path = root.join(format!("desk/_friction/{fp}.json"));
+        let mut entry: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        entry["status"] = json!("resolved");
+        std::fs::write(&path, entry.to_string()).unwrap();
+    }
+    clock.advance(7 * 3_600_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+
+    // The oldest open record reaching max_age_hours makes a drain due on its own.
+    clock.advance(60 * 3_600_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["friction-drain"]);
+    assert!(model.prompts()[2].contains("the oldest open record is 73h old (drain at 72h)"));
+}
+
+#[test]
+fn friction_drain_honors_the_opt_out_and_the_daily_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "drain-off", json!({"habitPaidTurnsPerDay": 1}));
+    let t0 = parse_iso8601_utc_ms("2026-12-16T10:00:00Z").unwrap();
+    for i in 0..8 {
+        write_friction(&root, &format!("f{i}"), &format!("c{i}"), t0);
+    }
+    write_file(
+        &root,
+        "desk/_meta/friction-drain.json",
+        r#"{"autonomous_drain": false}"#,
+    );
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let _ = daemon.arc_store().unwrap();
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    // Due (8 open) but turned off.
+    assert!(scheduler.tick().habits_ran.is_empty());
+    assert_eq!(model.count(), 0);
+
+    // Turned on, but today's paid-turn budget is spent: it waits for tomorrow.
+    write_file(&root, "desk/_meta/friction-drain.json", "{}");
+    let store = daemon.arc_store().unwrap();
+    store
+        .record_habit_receipt(&ouro_arc::HabitReceipt::new(
+            "rcpt-other",
+            "other",
+            "habit",
+            t0,
+            "completed",
+            1,
+            "",
+            true,
+        ))
+        .unwrap();
+    assert!(scheduler.tick().habits_ran.is_empty());
+    clock.advance(24 * 3_600_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["friction-drain"]);
+}
