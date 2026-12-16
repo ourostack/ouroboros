@@ -59,7 +59,7 @@ fn trust_str(trust: Trust) -> &'static str {
 
 /// The friend `raw` names in the bundle's `friends/`: its id, its name (any case), or a
 /// `local` external id (with or without `local-`, or before an `@`), as v1 matched them.
-/// An id no record has is kept as given, as v1 kept it.
+/// An id no record has is kept as given, as v1 kept it, at a stranger's trust.
 pub fn resolve_friend(bundle_root: &Path, raw: &str) -> FriendBinding {
     let raw = raw.trim();
     let local = raw.strip_prefix("local-").unwrap_or(raw);
@@ -92,10 +92,12 @@ pub fn resolve_friend(bundle_root: &Path, raw: &str) -> FriendBinding {
             };
         }
     }
+    // No record vouches for this id, so it gets a stranger's trust unless `--trust` says
+    // otherwise.
     FriendBinding {
         id: raw.to_string(),
         name: None,
-        trust: None,
+        trust: Some(Trust::Stranger),
     }
 }
 
@@ -167,6 +169,66 @@ fn one_line(text: &str, max: usize) -> String {
         let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
         cut.push('…');
         cut
+    }
+}
+
+/// What a turn's reply status means for the caller. A turn the daemon reports it already
+/// handled (`duplicate`) is a resend after the first daemon died before answering: its reply
+/// is saved in the conversation, not in this answer, so the caller is pointed to
+/// check_response rather than handed the daemon's note as the agent's reply.
+fn settled(status: &str, text: &str) -> Result<(), LinkError> {
+    match status {
+        "duplicate" => Err(LinkError::Unknown(format!(
+            "The daemon had already handled this message before it restarted ({text}); its \
+             reply is in the conversation: call check_response."
+        ))),
+        "abandoned" => Err(LinkError::Failed(format!(
+            "The daemon gave up on this message: {text}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Where check_response last stopped: how many messages it had seen, and a digest of the last
+/// of them, so a history that compaction rewrote is noticed rather than misread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cursor {
+    seen: usize,
+    last: String,
+}
+
+fn message_digest(m: &(String, String)) -> String {
+    let mut h = Sha256::new();
+    h.update(m.0.as_bytes());
+    h.update([0]);
+    h.update(m.1.as_bytes());
+    h.finalize()
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn cursor_of(seen: &[(String, String)]) -> Cursor {
+    Cursor {
+        seen: seen.len(),
+        last: seen.last().map(message_digest).unwrap_or_default(),
+    }
+}
+
+/// The first message check_response has not returned. Without a cursor, or when the history
+/// no longer matches it (compaction rewrote it), that is the first message after the last one
+/// the agent was sent.
+fn pending_start(all: &[(String, String)], cursor: Option<&Cursor>) -> usize {
+    let holds = |c: &&Cursor| {
+        c.seen <= all.len() && (c.seen == 0 || message_digest(&all[c.seen - 1]) == c.last)
+    };
+    match cursor.filter(holds) {
+        Some(c) => c.seen,
+        None => all
+            .iter()
+            .rposition(|(role, _)| role == "user")
+            .map_or(0, |i| i + 1),
     }
 }
 
@@ -297,19 +359,24 @@ impl V1Link {
             .join(format!("{name}.json"))
     }
 
-    fn seen(&self) -> Option<usize> {
+    fn cursor(&self) -> Option<Cursor> {
         let text = std::fs::read_to_string(self.cursor_path()).ok()?;
         let v: Value = serde_json::from_str(&text).ok()?;
-        v["seen"].as_u64().map(|n| n as usize)
+        Some(Cursor {
+            seen: v["seen"].as_u64()? as usize,
+            last: v["last"].as_str()?.to_string(),
+        })
     }
 
-    fn mark_seen(&self, count: usize) -> Result<(), String> {
+    fn mark_seen(&self, all: &[(String, String)]) -> Result<(), String> {
+        let cursor = cursor_of(all);
         let path = self.cursor_path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let tmp = path.with_extension("json.tmp");
-        let body = json!({"session": self.session, "seen": count}).to_string();
+        let body =
+            json!({"session": self.session, "seen": cursor.seen, "last": cursor.last}).to_string();
         std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -419,10 +486,11 @@ impl V1Driver for V1Link {
             c.post_message(&self.session, &body)
         })?;
         let status = v["status"].as_str().unwrap_or("completed").to_string();
+        settled(&status, v["text"].as_str().unwrap_or_default())?;
         if status != "in_progress" {
             // The reply comes back here, so check_response does not return it again.
             if let Ok(all) = self.messages() {
-                let _ = self.mark_seen(all.len());
+                let _ = self.mark_seen(&all);
             }
         }
         Ok(TurnResult {
@@ -434,20 +502,13 @@ impl V1Driver for V1Link {
 
     fn pending(&self) -> Result<Vec<String>, String> {
         let all = self.messages()?;
-        let start = match self.seen() {
-            Some(seen) => seen.min(all.len()),
-            // Never checked: what the agent said after the last message it was sent.
-            None => all
-                .iter()
-                .rposition(|(role, _)| role == "user")
-                .map_or(0, |i| i + 1),
-        };
+        let start = pending_start(&all, self.cursor().as_ref());
         let fresh = all[start..]
             .iter()
             .filter(|(role, text)| role == "assistant" && !text.trim().is_empty())
             .map(|(_, text)| text.clone())
             .collect();
-        self.mark_seen(all.len())?;
+        self.mark_seen(&all)?;
         Ok(fresh)
     }
 
@@ -460,15 +521,17 @@ impl V1Driver for V1Link {
                 // say): say so rather than calling it not running.
                 let (state, reason) = match e {
                     LinkError::Failed(d) => ("answering-with-errors", d),
-                    LinkError::DaemonDown(d) | LinkError::Unknown(d) => ("not-running", d),
+                    // It took the connection but sent nothing back in time.
+                    LinkError::Unknown(d) => ("not-answering", d),
+                    LinkError::DaemonDown(d) => ("not-running", d),
                 };
                 let text = [
                     format!("agent={}\tdaemon={state}", self.agent),
                     reason.clone(),
                     if state == "not-running" {
                         format!(
-                            "fix: start it with `ouro-v2 up --agent {}` (or restart its launchd \
-                             job); until then the conversation tools answer daemon-not-running",
+                            "fix: start it with `ouro-v2 up --agent {}` (or restart the service that \
+                             runs it); until then the conversation tools answer daemon-not-running",
                             self.agent
                         )
                     } else {
@@ -600,11 +663,17 @@ impl V1Driver for V1Link {
                 }
                 json!({"daemon": "running", "active_turns": turns, "running_jobs": jobs})
             }
-            Err(_) => {
+            Err(LinkError::DaemonDown(_)) => {
                 lines.push(
                     "The daemon is not running, so no background work is running now.".into(),
                 );
                 json!({"daemon": "not-running"})
+            }
+            Err(LinkError::Unknown(e) | LinkError::Failed(e)) => {
+                lines.push(format!(
+                    "The daemon answered with an error, so what is running now is unknown: {e}"
+                ));
+                json!({"daemon": "answering-with-errors", "error": e})
             }
         };
         Ok(ReadReply {
@@ -767,8 +836,91 @@ mod tests {
             FriendBinding {
                 id: "f-999".into(),
                 name: None,
-                trust: None
+                trust: Some(Trust::Stranger)
             }
+        );
+    }
+
+    #[test]
+    fn a_resent_turn_the_daemon_already_handled_is_not_taken_as_the_reply() {
+        assert!(settled("completed", "hi").is_ok());
+        assert!(settled("in_progress", "").is_ok());
+        match settled(
+            "duplicate",
+            "already handled; the model was not called again",
+        ) {
+            Err(LinkError::Unknown(d)) => assert!(d.contains("check_response"), "{d}"),
+            other => panic!("{other:?}"),
+        }
+        match settled("abandoned", "gave up after 3 attempts") {
+            Err(LinkError::Failed(d)) => assert!(d.contains("gave up after 3 attempts"), "{d}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_check_response_cursor_survives_a_compacted_history() {
+        let m = |r: &str, t: &str| (r.to_string(), t.to_string());
+        let all = vec![
+            m("user", "a"),
+            m("assistant", "b"),
+            m("user", "c"),
+            m("assistant", "d"),
+        ];
+        assert_eq!(pending_start(&all, None), 3);
+        assert_eq!(pending_start(&all, Some(&cursor_of(&all[..2]))), 2);
+        assert_eq!(pending_start(&all, Some(&cursor_of(&all))), 4);
+        // Compaction rewrote the history: the saved place is gone, so start after the last
+        // message the agent was sent.
+        let compacted = vec![m("system", "summary"), m("user", "c"), m("assistant", "d")];
+        assert_eq!(pending_start(&compacted, Some(&cursor_of(&all))), 2);
+        assert_eq!(pending_start(&compacted, Some(&cursor_of(&all[..2]))), 2);
+    }
+
+    #[test]
+    fn status_tells_a_daemon_that_answers_with_errors_from_one_that_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        ouro_daemon::write_descriptor(
+            &root,
+            &DaemonDescriptor {
+                pid: 1,
+                addr,
+                token: "stale".into(),
+                agent: "keeper".into(),
+                started_at_ms: 1,
+                sense_socket: None,
+            },
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let link = V1Link::new(daemon, None, "k", LaneName::Outward, None);
+        let status = link.status();
+        assert!(
+            status
+                .text
+                .starts_with("agent=keeper\tdaemon=answering-with-errors\n"),
+            "{}",
+            status.text
+        );
+        assert!(!status.text.contains("ouro-v2 up"), "{}", status.text);
+        let catchup = link.catchup().unwrap();
+        assert!(
+            catchup.text.contains("The daemon answered with an error"),
+            "{}",
+            catchup.text
         );
     }
 
