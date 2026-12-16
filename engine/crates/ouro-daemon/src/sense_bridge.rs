@@ -357,6 +357,10 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     cfg
 }
 
+/// How often the accept loop checks for `stop()` while no sense is connecting.
+#[cfg(unix)]
+const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`.
 pub struct SenseSocketServer {
     path: PathBuf,
@@ -412,20 +416,24 @@ impl SenseSocketServer {
             let listener = UnixListener::bind(&path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
 
+            // Accept without blocking and check `stop` between tries: `stop()` must not depend on
+            // the socket file still existing, since nothing else can wake a blocked `accept`.
+            listener.set_nonblocking(true)?;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = Arc::clone(&stop);
             let accept_host = Arc::clone(&host);
             let thread = std::thread::spawn(move || {
-                for incoming in listener.incoming() {
-                    if stop_flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let Ok(stream) = incoming else {
-                        if stop_flag.load(Ordering::SeqCst) {
-                            return;
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(_) => {
+                            std::thread::sleep(ACCEPT_POLL);
+                            continue;
                         }
-                        continue;
                     };
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let Ok(reader) = stream.try_clone() else {
                         continue;
                     };
@@ -472,10 +480,7 @@ impl SenseSocketServer {
     pub fn stop(&mut self) {
         #[cfg(unix)]
         {
-            use std::os::unix::net::UnixStream;
-            if !self.stop.swap(true, Ordering::SeqCst) {
-                let _ = UnixStream::connect(&self.path);
-            }
+            self.stop.store(true, Ordering::SeqCst);
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }

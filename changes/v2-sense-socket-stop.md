@@ -1,0 +1,1 @@
+`ouro-v2 down` no longer leaves a daemon running. When the sense socket file was gone by the time the daemon stopped (a deleted temporary folder, or a newer daemon reusing the path), the daemon hung on exit forever and ignored further stop signals. Test runs left about 90 of them behind on one Mac. The daemon now stops whether or not the file is still there.
