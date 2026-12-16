@@ -75,6 +75,10 @@ impl BlueBubblesApi {
             .timeout_write(cfg.timeout)
             .timeout(cfg.timeout)
             .redirects(0)
+            // One connection per request. BlueBubbles closes idle keep-alive sockets on its own
+            // clock, and ureq never resends a POST with a body, so a reused socket the server
+            // closed mid-request failed sends (most often a large attachment) as an I/O error.
+            .max_idle_connections(0)
             .build();
         send_health.register_secret(&cfg.password);
         Ok(Self {
@@ -424,7 +428,27 @@ fn is_timeout_transport(t: &ureq::Transport) -> bool {
     false
 }
 
+/// The OS's reason under a transport failure (`Connection reset by peer`, `Broken pipe`), so a
+/// failed send says why instead of only where.
+fn transport_cause(t: &ureq::Transport) -> Option<String> {
+    let mut cur = std::error::Error::source(t);
+    let mut cause = None;
+    while let Some(err) = cur {
+        cause = Some(err.to_string());
+        cur = err.source();
+    }
+    cause.map(|c| sanitize_error_message(&c, &[]))
+}
+
 fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
+    let mut err = classify_transport_kind(path, t);
+    if let Some(cause) = transport_cause(t) {
+        err.message = format!("{}: {cause}", err.message);
+    }
+    err
+}
+
+fn classify_transport_kind(path: &str, t: &ureq::Transport) -> RpcError {
     if is_timeout_transport(t) {
         return RpcError::new(
             code::RETRYABLE,
