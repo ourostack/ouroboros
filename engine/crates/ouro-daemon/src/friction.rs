@@ -12,7 +12,7 @@
 //! [`Backlog::drain_prompt`], unless the file sets `autonomous_drain: false`.
 
 use ouro_core::{OsRng, random_hex};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -138,20 +138,21 @@ pub(crate) fn record(
     let file_name = format!("{fingerprint}.json");
     let existing = std::fs::read_to_string(dir.join(&file_name))
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object);
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
 
     let (entry, deduplicated, reopened) = if let Some(mut existing) = existing {
-        let occurrences = existing["occurrences"]
-            .as_u64()
+        let occurrences = existing
+            .get("occurrences")
+            .and_then(Value::as_u64)
             .unwrap_or(1)
             .saturating_add(1);
-        let old_sev = existing["severity"].as_str().unwrap_or("low");
-        if severity_rank(&report.severity) >= severity_rank(old_sev) {
-            existing["severity"] = json!(report.severity);
+        let old_sev = existing.get("severity").and_then(Value::as_str);
+        if severity_rank(&report.severity) >= old_sev.and_then(severity_rank) {
+            existing.insert("severity".into(), json!(report.severity));
         }
-        let mut evidence: Vec<String> = existing["evidence"]
-            .as_array()
+        let mut evidence: Vec<String> = existing
+            .get("evidence")
+            .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
@@ -166,27 +167,26 @@ pub(crate) fn record(
             }
             evidence.push(ev);
         }
-        existing["occurrences"] = json!(occurrences);
-        existing["last_seen_ms"] = json!(now_ms);
-        existing["last_session_id"] = json!(session_id);
-        existing["evidence"] = json!(evidence);
+        existing.insert("occurrences".into(), json!(occurrences));
+        existing.insert("last_seen_ms".into(), json!(now_ms));
+        existing.insert("last_session_id".into(), json!(session_id));
+        existing.insert("evidence".into(), json!(evidence));
         if let Some(fix) = report.suggested_fix {
-            existing["suggested_fix"] = json!(fix);
+            existing.insert("suggested_fix".into(), json!(fix));
         }
-        let reopened = !is_open(&existing);
-        if let Some(obj) = existing.as_object_mut() {
-            if reopened {
-                let previous = json!({
-                    "status": obj.remove("status"),
-                    "resolution": obj.remove("resolution"),
-                    "resolved_ms": obj.remove("resolved_ms"),
-                });
-                obj.insert("previous_resolution".into(), previous);
-                obj.insert("reopened_ms".into(), json!(now_ms));
-            }
-            obj.insert("status".into(), json!("open"));
+        let status = existing.get("status").and_then(Value::as_str);
+        let reopened = status.is_some_and(|s| CLOSED_STATUSES.contains(&s));
+        if reopened {
+            let previous = json!({
+                "status": existing.remove("status"),
+                "resolution": existing.remove("resolution"),
+                "resolved_ms": existing.remove("resolved_ms"),
+            });
+            existing.insert("previous_resolution".into(), previous);
+            existing.insert("reopened_ms".into(), json!(now_ms));
         }
-        (existing, true, reopened)
+        existing.insert("status".into(), json!("open"));
+        (Value::Object(existing), true, reopened)
     } else {
         let fresh = json!({
             "schema": "friction/1",
