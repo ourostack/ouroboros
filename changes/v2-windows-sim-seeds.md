@@ -1,0 +1,1 @@
+Engine pull requests get their Rust checks about two minutes sooner. The Windows Rust job, the slowest required check, ran the whole 16-seed fault simulation, which takes 160 seconds on Windows because every database commit waits for the disk there. It now runs every scenario with 4 seeds; the dedicated simulation check still runs 16 seeds on every pull request, and 400 on main.
