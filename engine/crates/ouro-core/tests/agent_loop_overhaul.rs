@@ -127,6 +127,7 @@ impl Rendezvous {
 /// Tools that log when each call starts and ends, so tests can see what overlapped.
 struct Lab {
     log: Mutex<Vec<String>>,
+    log_changed: Condvar,
     approved: Mutex<Vec<(String, bool)>>,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -139,12 +140,31 @@ impl Lab {
     fn new(turn: CancelToken) -> Self {
         Self {
             log: Mutex::default(),
+            log_changed: Condvar::new(),
             approved: Mutex::default(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             rendezvous: Rendezvous::default(),
             turn,
         }
+    }
+
+    fn record(&self, entry: String) {
+        self.log.lock().unwrap().push(entry);
+        self.log_changed.notify_all();
+    }
+
+    fn wait_for_log(&self, entry: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut log = self.log.lock().unwrap();
+        while !log.iter().any(|e| e == entry) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            log = self.log_changed.wait_timeout(log, left).unwrap().0;
+        }
+        true
     }
 
     fn log(&self) -> Vec<String> {
@@ -197,7 +217,7 @@ impl ToolExecutor for Lab {
     ) -> ToolOutcome {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
-        self.log.lock().unwrap().push(format!("start:{}", call.id));
+        self.record(format!("start:{}", call.id));
         self.approved
             .lock()
             .unwrap()
@@ -218,7 +238,12 @@ impl ToolExecutor for Lab {
                 if let Some(ms) = input.get("sleep_ms").and_then(Value::as_u64) {
                     std::thread::sleep(Duration::from_millis(ms));
                 }
-                ToolOutcome::ok(format!("{}:{met}", input["tag"].as_str().unwrap()))
+                match input.get("after").and_then(Value::as_str) {
+                    Some(entry) if !self.wait_for_log(entry) => {
+                        ToolOutcome::error(format!("timed out waiting for `{entry}`"))
+                    }
+                    _ => ToolOutcome::ok(format!("{}:{met}", input["tag"].as_str().unwrap())),
+                }
             }
             "poll_status" => ToolOutcome::ok("pending"),
             "steer" => {
@@ -245,7 +270,7 @@ impl ToolExecutor for Lab {
             "send_money" => ToolOutcome::ok("sent"),
             other => ToolOutcome::error(format!("no tool `{other}`")),
         };
-        self.log.lock().unwrap().push(format!("end:{}", call.id));
+        self.record(format!("end:{}", call.id));
         self.active.fetch_sub(1, Ordering::SeqCst);
         out
     }
@@ -351,12 +376,12 @@ fn consecutive_reads_run_together_and_land_in_call_order() {
             (
                 "r1",
                 "read",
-                json!({"tag": "one", "meet": "all", "of": 3, "sleep_ms": 200}),
+                json!({"tag": "one", "meet": "all", "of": 3, "after": "end:r2"}),
             ),
             (
                 "r2",
                 "read",
-                json!({"tag": "two", "meet": "all", "of": 3, "sleep_ms": 100}),
+                json!({"tag": "two", "meet": "all", "of": 3, "after": "end:r3"}),
             ),
             (
                 "r3",
