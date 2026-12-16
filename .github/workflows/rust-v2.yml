@@ -141,6 +141,10 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
+      # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
+      # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
+      # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
+      OURO_SIM_SEEDS: ${{ matrix.os == 'windows-latest' && '4' || '16' }}
     strategy:
       fail-fast: false
       matrix:
