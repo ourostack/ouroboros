@@ -1351,7 +1351,7 @@ class Context:
 
 def imessage_turn_key(guid: str) -> str:
     """The turn journal's key for an inbound iMessage: `<sense>:<transport>:<sense's key>`."""
-    return f"imessage:imessage:bb:new-message:{guid}"
+    return f"imessage:imessage:bb:msg:{guid}"
 
 
 def imessage_reaction_key(guid: str) -> str:
