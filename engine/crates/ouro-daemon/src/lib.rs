@@ -205,6 +205,8 @@ pub struct TurnRequest {
     pub friend_id: Option<String>,
     /// Validated `vlm_safe` staged image attachments to embed as multimodal `ContentBlock::Media`.
     pub media: Vec<StagedMedia>,
+    /// Who is in a group conversation, one label each; shown as the turn's `participants:` line.
+    pub participants: Vec<String>,
 }
 
 impl TurnRequest {
@@ -219,6 +221,7 @@ impl TurnRequest {
             sender_name: None,
             friend_id: None,
             media: Vec::new(),
+            participants: Vec::new(),
         }
     }
 }
@@ -4603,13 +4606,16 @@ impl Daemon {
             (None, None) if req.transport.is_some() => lines.push("sender: unknown".into()),
             (None, None) => {}
         }
+        if !req.participants.is_empty() {
+            lines.push(format!("participants: {}", req.participants.join(", ")));
+        }
         lines.push(format!("trust: {}", format_trust(req.trust)));
         lines.join("\n")
     }
 
-    /// This turn's evidence: time, sense, sender and trust, then (redacted) the sender's
-    /// continuity: who they are, what is still open with them, and the past episodes with them
-    /// most relevant to what they just wrote, each cited with its record id
+    /// This turn's evidence: time, sense, sender, group participants and trust, then (redacted)
+    /// the sender's continuity: who they are, what is still open with them, and the past
+    /// episodes with them most relevant to what they just wrote, each cited with its record id
     /// ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.

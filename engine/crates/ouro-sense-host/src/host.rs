@@ -80,6 +80,10 @@ pub const QUOTE_SNIPPET_CHARS: usize = 240;
 
 /// Longest message id the host looks up when quoting a reply; longer ones are not ids.
 const MAX_QUOTED_ID_CHARS: usize = 512;
+/// Most group participants named in a turn's context; a bigger group is cut to this many.
+const MAX_PARTICIPANTS: usize = 32;
+/// Longest participant label kept, in characters.
+const MAX_PARTICIPANT_CHARS: usize = 120;
 
 /// How long a choice card answers after it is sent: a day.
 pub const CHOICE_OPEN_MS: u64 = 24 * 60 * 60 * 1000;
@@ -1310,6 +1314,7 @@ impl Host {
             attempt: ctx.attempt,
             cancel: cancel.clone(),
             media,
+            participants: self.participants(&job.params),
         };
         let mut stream = StreamState::default();
         let reply = self.inner.runner.run(&req, &mut |d| {
@@ -2546,6 +2551,39 @@ impl Host {
         };
         let raw = rows.first()?.get("payload")?.as_str()?;
         serde_json::from_str(raw).ok()
+    }
+
+    /// The people a group conversation's sense listed in `transport_meta.participants`, each
+    /// named from the friend directory when a friend record claims the handle.
+    fn participants(&self, p: &InboundParams) -> Vec<String> {
+        let Some(list) = p
+            .transport_meta
+            .get("participants")
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(id_text)
+            .take(MAX_PARTICIPANTS)
+            .map(|id| {
+                match self
+                    .inner
+                    .friends
+                    .lookup_in_tenant(&p.transport, &id, tenant_of(p))
+                    .map(|f| f.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                {
+                    Some(name) => format!("{name} ({id})"),
+                    None => id,
+                }
+            })
+            // One line each: a label is harness evidence, so it must never start a line of its own.
+            .map(|label| {
+                let line = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                line.chars().take(MAX_PARTICIPANT_CHARS).collect()
+            })
+            .collect()
     }
 
     /// Who wrote a quoted message, as the turn text names them.

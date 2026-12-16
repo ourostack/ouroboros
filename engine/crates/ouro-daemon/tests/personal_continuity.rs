@@ -705,6 +705,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
                 attempt: 1,
                 cancel: CancelToken::new(),
                 media: Vec::new(),
+                participants: Vec::new(),
             },
             &mut |_| {},
         );

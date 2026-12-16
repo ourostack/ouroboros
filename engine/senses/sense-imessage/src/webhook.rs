@@ -1,5 +1,6 @@
 //! Authenticated BlueBubbles webhook processor: verifies shared secret in constant time,
-//! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
+//! deduplicates deliveries, stages attachments safely to disk, fills in a group chat's
+//! participants when the webhook leaves them out, and forwards `InboundParams`.
 
 use crate::api::BlueBubblesApi;
 use crate::event::{ParsedEvent, parse_webhook_event};
@@ -8,7 +9,7 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
@@ -87,7 +88,14 @@ pub struct Webhook {
     sink: Arc<dyn InboundSink>,
     telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
+    /// Each group chat's handles as BlueBubbles last listed them, and when.
+    participants: Mutex<HashMap<String, (u64, Vec<String>)>>,
 }
+
+/// How long a group chat's fetched participant list is reused before it is asked for again.
+const PARTICIPANTS_TTL_MS: u64 = 10 * 60 * 1000;
+/// Most group chats whose participant lists are remembered at once.
+const MAX_CACHED_CHATS: usize = 256;
 
 impl Webhook {
     pub fn new(
@@ -104,6 +112,40 @@ impl Webhook {
             sink,
             telemetry,
             seen: Mutex::new(DedupeRing::new(4096)),
+            participants: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A group chat's handles: the cached list while fresh, else BlueBubbles' own, else none
+    /// (the message still goes through; the failure is reported).
+    fn group_participants(&self, chat_guid: &str) -> Vec<String> {
+        let now = now_ms();
+        if let Some((at, list)) = lock(&self.participants).get(chat_guid)
+            && now.saturating_sub(*at) < PARTICIPANTS_TTL_MS
+        {
+            return list.clone();
+        }
+        match self.api.chat_participants(chat_guid) {
+            Ok(list) => {
+                let mut cache = lock(&self.participants);
+                if cache.len() >= MAX_CACHED_CHATS {
+                    cache.clear();
+                }
+                cache.insert(chat_guid.to_string(), (now, list.clone()));
+                list
+            }
+            Err(e) => {
+                self.telemetry.emit(
+                    TelemetryEvent::new(
+                        "sense_imessage",
+                        "participants_unavailable",
+                        Level::Warn,
+                        now,
+                    )
+                    .attr("error", e.message),
+                );
+                Vec::new()
+            }
         }
     }
 
@@ -150,6 +192,20 @@ impl Webhook {
                 params.thread_id.as_deref(),
                 msg_guid,
             );
+        }
+        let is_group = params
+            .transport_meta
+            .get("is_group")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let listed = params
+            .transport_meta
+            .get("participants")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty());
+        if is_group && !listed {
+            let list = self.group_participants(&params.conversation_id);
+            params.transport_meta["participants"] = serde_json::json!(list);
         }
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();

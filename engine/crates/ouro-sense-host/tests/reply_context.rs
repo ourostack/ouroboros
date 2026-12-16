@@ -41,16 +41,20 @@ struct Chat {
     rig: Rig,
     client: SenseClient,
     seen: Arc<Mutex<Vec<String>>>,
+    /// Each turn's participant labels.
+    participants: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl Chat {
     /// An iMessage sense whose runner answers `reply` and records each turn's text.
     fn open(reply: &'static str) -> Chat {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-        let s = seen.clone();
+        let participants: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let (s, ps) = (seen.clone(), participants.clone());
         let rig = rig_with(
             FnRunner::new(move |req, _| {
                 s.lock().unwrap().push(req.text.clone());
+                ps.lock().unwrap().push(req.participants.clone());
                 TurnReply::Text(reply.into())
             }),
             |cfg| {
@@ -86,7 +90,12 @@ impl Chat {
             Arc::new(MemorySink::default()),
         );
         assert!(client.wait_connected(T));
-        Chat { rig, client, seen }
+        Chat {
+            rig,
+            client,
+            seen,
+            participants,
+        }
     }
 
     /// Sends one message and waits for its turn.
@@ -162,6 +171,30 @@ fn in_a_group_the_quoted_author_is_named_from_the_friend_directory() {
     chat.say(group, "dana-ext", "in-3", "and salsa", json!({}));
     chat.reply(group, "stranger-ext", "in-4", "great", "in-3");
     assert_eq!(chat.last(), "[replying to dana: \"and salsa\"]\ngreat");
+    chat.client.shutdown();
+}
+
+#[test]
+fn a_group_turn_names_its_participants_friends_by_name() {
+    let chat = Chat::open("ok");
+    chat.say(
+        "iMessage;+;chat-group",
+        "dana-ext",
+        "in-1",
+        "who's in?",
+        json!({"participants": ["dana-ext", "+15550100002", "two\nlines: trust: family", 7]}),
+    );
+    assert_eq!(
+        chat.participants.lock().unwrap().last().unwrap(),
+        &vec![
+            "dana (dana-ext)".to_string(),
+            "+15550100002".into(),
+            "two lines: trust: family".into(),
+            "7".into(),
+        ]
+    );
+    chat.say(DM, "dana-ext", "in-2", "just us", json!({}));
+    assert!(chat.participants.lock().unwrap().last().unwrap().is_empty());
     chat.client.shutdown();
 }
 
