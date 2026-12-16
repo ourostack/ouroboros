@@ -681,7 +681,7 @@ class HelperTests(unittest.TestCase):
             self.assertIn(f"--bin {name}", li.BUILD_COMMAND)
 
     def test_imessage_turn_keys_follow_the_hosts_scheme(self) -> None:
-        self.assertEqual(li.imessage_turn_key("li-b-1"), "imessage:imessage:bb:new-message:li-b-1")
+        self.assertEqual(li.imessage_turn_key("li-b-1"), "imessage:imessage:bb:msg:li-b-1")
         self.assertEqual(li.imessage_reaction_key("li-m-tap-1"),
                          "imessage:imessage:bb:reaction:li-m-tap-1")
 
@@ -830,7 +830,7 @@ class HelperTests(unittest.TestCase):
             "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT);"
             "INSERT INTO turn_attempts VALUES ('habit:lived-in-check:1000', 'completed'),"
             " ('habit:lived-in-check:2000', 'pending'), ('habit:other:3000', 'running'),"
-            " ('bb:new-message:x', 'running');")
+            " ('bb:msg:x', 'running');")
         self.assertEqual(world.habit_turn_status(li.HABIT_ID), "pending")
         self.assertIsNone(world.habit_turn_status("never-ran"))
         self.assertIsNone(self.world_with_db("").habit_turn_status(li.HABIT_ID))
@@ -838,13 +838,13 @@ class HelperTests(unittest.TestCase):
     JOURNAL = (
         "CREATE TABLE turn_attempts (inbound_key TEXT, status TEXT, attempts INTEGER);"
         "CREATE TABLE side_effect_journal (idempotency_key TEXT, status TEXT, attempts INTEGER);"
-        "INSERT INTO turn_attempts VALUES ('imessage:imessage:bb:new-message:li-x-1', 'completed', 1),"
-        " ('imessage:imessage:bb:new-message:li-x-10', 'running', 2);"
+        "INSERT INTO turn_attempts VALUES ('imessage:imessage:bb:msg:li-x-1', 'completed', 1),"
+        " ('imessage:imessage:bb:msg:li-x-10', 'running', 2);"
         "INSERT INTO side_effect_journal VALUES"
-        " ('out:imessage:imessage:bb:new-message:li-x-1:2', 'attempted', 1),"
-        " ('out:imessage:imessage:bb:new-message:li-x-1:1', 'receipt', 1),"
-        " ('out:imessage:imessage:bb:new-message:li-x-10:1', 'unknown', 3),"
-        " ('notice:imessage:imessage:bb:new-message:li-x-1:1:1', 'receipt', 1);")
+        " ('out:imessage:imessage:bb:msg:li-x-1:2', 'attempted', 1),"
+        " ('out:imessage:imessage:bb:msg:li-x-1:1', 'receipt', 1),"
+        " ('out:imessage:imessage:bb:msg:li-x-10:1', 'unknown', 3),"
+        " ('notice:imessage:imessage:bb:msg:li-x-1:1:1', 'receipt', 1);")
 
     def test_a_turns_row_and_its_answer_sends_come_from_the_journal(self) -> None:
         world = self.world_with_db(self.JOURNAL)
