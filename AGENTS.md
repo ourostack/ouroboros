@@ -112,6 +112,8 @@ When working on the harness itself, `ouro dev` auto-builds from source, disables
 
 Hook events are fire-and-forget — they never block the dev tool. If the daemon isn't running, hooks exit silently.
 
+For an agent that runs on the v2 daemon (`ouro-v2 up`), register `ouro-v2 mcp-serve --agent <name>` (add `--friend <id>` to speak for a friend) instead: it serves the same tool names (`send_message`, `request_decision`, `report_blocker`, `status`, ...) through the v2 daemon. `ouro setup --tool` writes the v1 command, whose turns go to the v1 daemon only.
+
 ### Shipping Speed (Required)
 
 - From opening a pull request to npm and the container registry is under 10 minutes. A pull request waits for its slowest check, so keep every job under about 5 minutes: add coverage shards (`strategy.matrix.shard` and the two `--count` arguments in `coverage.yml` move together), move a check beside the shards (lint and the changelog gate run in `static-checks` for that reason) or split a lane before accepting a wait.
