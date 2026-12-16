@@ -351,7 +351,17 @@ impl IMessageHandler {
                     let temp_guid = format!("ouro:att:{idempotency_key}:{idx}");
                     let guid = self
                         .api
-                        .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)?;
+                        .send_attachment(chat_guid, path, &label, &att.mime, &temp_guid)
+                        .map_err(|mut e| {
+                            e.message = format!(
+                                "attachment `{label}` ({} of {}) not sent: {}",
+                                idx + 1,
+                                attachments.len(),
+                                e.message
+                            );
+                            self.emit("attachment_send_failed", Level::Warn, &e.message);
+                            e
+                        })?;
                     self.record_receipt(&progress_key, &guid);
                     guid
                 }

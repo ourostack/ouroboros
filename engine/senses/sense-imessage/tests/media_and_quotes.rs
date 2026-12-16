@@ -343,3 +343,143 @@ fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
     );
     assert_eq!(bb.calls().len(), before);
 }
+
+/// A BlueBubbles stand-in that answers each request with `Connection: keep-alive`, then drops the
+/// socket the moment anything else arrives on it: a keep-alive timeout landing just as the next
+/// request starts. Returns its address and how many uploads it answered.
+fn start_closing_bb() -> (std::net::SocketAddr, Arc<Mutex<usize>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let uploads: Arc<Mutex<usize>> = Arc::default();
+    let count = Arc::clone(&uploads);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let count = Arc::clone(&count);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                *count.lock().unwrap() += 1;
+                let n = *count.lock().unwrap();
+                let reply = json!({"status": 200, "data": {"guid": format!("bb-file-{n}")}});
+                let reply = reply.to_string();
+                let mut conn = conn;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = conn.flush();
+                // The next request on this socket is met with a close, unread.
+                let mut peek = [0u8; 1];
+                let _ = reader.get_mut().peek(&mut peek);
+            });
+        }
+    });
+    (addr, uploads)
+}
+
+#[test]
+fn several_large_photos_go_out_even_when_bluebubbles_drops_idle_connections() {
+    let (addr, uploads) = start_closing_bb();
+    let dir = tempfile::tempdir().unwrap();
+    let big = vec![0xA5u8; 320 * 1024];
+    let paths: Vec<_> = (1..=4)
+        .map(|i| {
+            let p = dir.path().join(format!("shot-{i}.jpg"));
+            std::fs::write(&p, &big).unwrap();
+            p
+        })
+        .collect();
+    let files: Vec<(String, &Path)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("shot-{}.jpg", i + 1), p.as_path()))
+        .collect();
+    let files: Vec<(&str, &Path)> = files.iter().map(|(n, p)| (n.as_str(), *p)).collect();
+    let handler = IMessageHandler::new(
+        Arc::new(
+            BlueBubblesApi::new(BlueBubblesConfig {
+                base_url: format!("http://{addr}"),
+                password: "pass".into(),
+                allow_loopback_http: true,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        ),
+        OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+
+    let receipt = handler
+        .outbound(message_with("k-four", "", &files))
+        .unwrap();
+    assert_eq!(receipt.external_message_id, "bb-file-1");
+    assert_eq!(*uploads.lock().unwrap(), 4);
+}
+
+#[test]
+fn a_failed_upload_names_the_file_and_why() {
+    // Nothing listens here once the listener is dropped, so the upload is refused by the OS.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    let handler = IMessageHandler::new(
+        Arc::new(
+            BlueBubblesApi::new(BlueBubblesConfig {
+                base_url: format!("http://{addr}"),
+                password: "bb-secret-77".into(),
+                allow_loopback_http: true,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        ),
+        OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+
+    let err = handler
+        .outbound(message_with(
+            "k-refused",
+            "",
+            &[("a.png", &photo), ("b.png", &photo)],
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, code::RETRYABLE);
+    assert!(
+        err.message.starts_with(
+            "attachment `a.png` (1 of 2) not sent: BlueBubbles connection failed on api/v1/message/attachment: "
+        ),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.to_lowercase().contains("refused"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("bb-secret-77"), "{}", err.message);
+}
