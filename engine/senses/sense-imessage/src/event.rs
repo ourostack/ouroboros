@@ -78,8 +78,8 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         .filter(|s| !s.is_empty() && *s != guid)
         .map(str::to_string);
 
+    let is_group = is_group_chat(data, &chat_guid);
     let participants = extract_participants(data);
-    let is_group = is_group_chat(&chat_guid, &participants);
 
     // Check if this event is an iMessage tapback reaction.
     if let Some(tapback) = data.get("associatedMessageType").and_then(decode_tapback) {
@@ -247,23 +247,24 @@ fn extract_sender_handle(data: &serde_json::Map<String, Value>) -> Option<String
     (!norm.is_empty()).then_some(norm)
 }
 
-fn is_group_chat(chat_guid: &str, participants: &[String]) -> bool {
-    chat_guid.contains(";+;") || participants.len() > 1
+fn is_group_chat(data: &serde_json::Map<String, Value>, chat_guid: &str) -> bool {
+    if chat_guid.contains(";+;") {
+        return true;
+    }
+    data.get("chats")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("participants"))
+        .and_then(Value::as_array)
+        .is_some_and(|p| p.len() > 1)
 }
 
 fn extract_participants(data: &serde_json::Map<String, Value>) -> Vec<String> {
-    participant_handles(
-        data.get("chats")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("participants")),
-    )
-}
-
-/// The normalized handles in a BlueBubbles `participants` array, as a webhook's chat or
-/// `api/v1/chat/<guid>?with=participants` lists them.
-pub fn participant_handles(list: Option<&Value>) -> Vec<String> {
-    list.and_then(Value::as_array)
+    data.get("chats")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("participants"))
+        .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|p| p.get("address").and_then(Value::as_str))

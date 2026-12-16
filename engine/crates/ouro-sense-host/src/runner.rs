@@ -32,9 +32,6 @@ pub struct TurnRequest {
     pub cancel: CancelToken,
     /// Validated `vlm_safe` image attachments ready for multimodal vision encoding.
     pub media: Vec<StagedMedia>,
-    /// Who is in a group conversation, as the sense listed them in `transport_meta.participants`:
-    /// a friend's name with their handle, else the handle. Empty outside group chats.
-    pub participants: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

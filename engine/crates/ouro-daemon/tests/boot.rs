@@ -684,7 +684,6 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         attempt: 1,
         cancel: CancelToken::new(),
         media: Vec::new(),
-        participants: vec!["Sam (+15550100002)".into(), "+15550100003".into()],
     };
     let reply = runner.run(&sense_req, &mut |_| {});
     assert!(matches!(reply, TurnReply::Text(ref t) if t.contains("ping from teams")));
@@ -703,10 +702,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
     );
-    assert!(
-        volatile.contains("participants: Sam (+15550100002), +15550100003\ntrust: Family"),
-        "{volatile}"
-    );
+    assert!(volatile.contains("trust: Family"), "{volatile}");
 }
 
 #[test]
@@ -965,7 +961,6 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
                 vlm_safe: false,
             },
         ],
-        participants: Vec::new(),
     };
 
     let mut streamed_chunks = Vec::new();

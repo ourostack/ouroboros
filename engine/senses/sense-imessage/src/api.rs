@@ -301,19 +301,6 @@ impl BlueBubblesApi {
         Ok(out)
     }
 
-    /// The handles in a chat, from `api/v1/chat/<guid>?with=participants`, normalized.
-    pub fn chat_participants(&self, chat_guid: &str) -> Result<Vec<String>, RpcError> {
-        let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
-        let mut url = Url::parse(&self.endpoint(&path)?)
-            .map_err(|e| RpcError::new(code::TERMINAL, format!("invalid endpoint: {e}")))?;
-        url.query_pairs_mut().append_pair("with", "participants");
-        let body =
-            handle_json_response(&path, self.agent.get(url.as_str()).call(), &self.password)?;
-        Ok(crate::event::participant_handles(
-            body.get("data").and_then(|d| d.get("participants")),
-        ))
-    }
-
     pub fn check_health(&self) -> Result<(), RpcError> {
         let path = "api/v1/server/info";
         let url = self.endpoint(path)?;
