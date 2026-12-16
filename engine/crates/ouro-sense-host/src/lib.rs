@@ -14,6 +14,8 @@
 //! * [`steer`]: live steering of a running turn, barge-in, and the active-turn status snapshot.
 //! * [`outage_replay`]: replaying a turn the model could not answer once a backoff wait is
 //!   over, while its sense stays connected.
+//! * [`presence`]: a person who writes while a turn is deep in long work hears back within
+//!   seconds, and the typing indicator stays on while the turn runs.
 
 pub mod auth;
 pub mod compose;
@@ -26,6 +28,7 @@ pub mod link;
 pub mod media;
 pub mod notice;
 pub mod outage_replay;
+pub mod presence;
 pub mod runner;
 pub mod steer;
 pub mod transcribe;

@@ -19,7 +19,7 @@ Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, `pani
 | **Cold startup latency (p95)** | **15.5 ms** | `<= 150 ms` daemon / `<= 25 ms` CLI | `ouro-eval bench --iterations 7 --settle-ms 500` |
 | **Stripped `ouro-v2` release binary** | **8.9 MB** | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
 | **Distroless OCI container** (`Dockerfile.v2`, `nonroot`, zero exposed ports) | **13.4 MB** | Minimal non-root image | `docker build -f engine/Dockerfile.v2 engine` |
-| **Deterministic fault injection (`ouro-sim`)** | **400 seeds × 6 scenarios = 2,400 runs** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
+| **Deterministic fault injection (`ouro-sim`)** | **400 seeds × 10 scenarios = 4,000 runs** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
 | **Workspace safety & DAG** | **22 acyclic crates** | `unsafe_code = "forbid"`, 0 production `unwrap`/`expect`/`panic`, `crates.io` lockfile only | `python3 engine/tools/check-dag.py` + `cargo clippy -- -D warnings` |
 
 ## Workspace Layout (22 Crates, Layers 0–5)

@@ -96,6 +96,26 @@ impl NoticeRouter {
         }
     }
 
+    /// Whether the host may send a presence reply into `channel` now (see [`crate::presence`]):
+    /// never while outbound is paused, and within the channel's notice rate limit, which it
+    /// shares with every other note the host sends there. `Sent` carries no text.
+    pub fn admit_presence(&self, channel: &str, now_ms: u64) -> Result<NoticeOutcome, ArcError> {
+        if self.is_paused()? {
+            return Ok(NoticeOutcome::Paused);
+        }
+        if self
+            .store
+            .admit_notice(channel, "rate:presence", now_ms, &self.rate)?
+            == NoticeDecision::RateLimited
+        {
+            return Ok(NoticeOutcome::RateLimited);
+        }
+        Ok(NoticeOutcome::Sent {
+            text: String::new(),
+            summarized: 0,
+        })
+    }
+
     /// The condition cleared; the next occurrence is announced immediately again.
     pub fn resolve(&self, channel: &str, dedupe_key: &str) -> Result<bool, ArcError> {
         self.store.clear_backoff(channel, dedupe_key)

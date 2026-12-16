@@ -1,5 +1,6 @@
 use crate::media::MediaPolicy;
 use crate::outage_replay::OutageReplayPolicy;
+use crate::presence::PresencePolicy;
 use ouro_arc::BackoffPolicy;
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::Limits;
@@ -70,6 +71,8 @@ pub struct HostConfig {
     pub media: MediaPolicy,
     /// When a turn the model could not answer is tried again while its sense stays connected.
     pub outage_replay: OutageReplayPolicy,
+    /// When the host replies for a turn busy in long work, and keeps its typing indicator on.
+    pub presence: PresencePolicy,
 }
 
 impl HostConfig {
@@ -85,6 +88,7 @@ impl HostConfig {
             notice_backoff: BackoffPolicy::default(),
             media,
             outage_replay: OutageReplayPolicy::default(),
+            presence: PresencePolicy::default(),
         }
     }
 

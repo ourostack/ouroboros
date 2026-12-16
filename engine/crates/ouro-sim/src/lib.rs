@@ -29,9 +29,10 @@ pub enum Scenario {
     ApprovalCrashRestartReplay,
     ProviderFailoverMultiLane,
     SenseDisconnectReconnectQueue,
+    PresenceDuringLongTool,
 }
 
-pub const ALL_SCENARIOS: [Scenario; 9] = [
+pub const ALL_SCENARIOS: [Scenario; 10] = [
     Scenario::SqliteWalCrashRecovery,
     Scenario::SideEffectCrashReconcile,
     Scenario::ProviderOutagePauseCompaction,
@@ -41,6 +42,7 @@ pub const ALL_SCENARIOS: [Scenario; 9] = [
     Scenario::ApprovalCrashRestartReplay,
     Scenario::ProviderFailoverMultiLane,
     Scenario::SenseDisconnectReconnectQueue,
+    Scenario::PresenceDuringLongTool,
 ];
 
 impl Scenario {
@@ -55,6 +57,7 @@ impl Scenario {
             Scenario::ApprovalCrashRestartReplay => "approval_crash_restart_replay",
             Scenario::ProviderFailoverMultiLane => "provider_failover_multi_lane",
             Scenario::SenseDisconnectReconnectQueue => "sense_disconnect_reconnect_queue",
+            Scenario::PresenceDuringLongTool => "presence_during_long_tool",
         }
     }
 
