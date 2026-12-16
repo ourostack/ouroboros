@@ -766,7 +766,11 @@ fn guidance_that_arrives_with_the_final_reply_stays_queued_for_the_host() {
 fn a_host_note_reaches_the_next_step_without_preempting_a_consequential_call() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[
-            ("n1", "host_note", json!({"text": "[host] you already told them: on it"})),
+            (
+                "n1",
+                "host_note",
+                json!({"text": "[host] you already told them: on it"}),
+            ),
             ("d1", "deploy", json!({})),
         ]),
         say("deployed"),
@@ -810,7 +814,10 @@ fn the_step_log_shows_the_running_call_with_a_redacted_gist_and_ends_it() {
     assert_eq!(peeked.len(), 1);
     assert_eq!(peeked[0].tool, "peek_steps");
     assert_eq!(peeked[0].gist, "ssh mini 'uptime'");
-    assert_eq!(peeked[0].ended_ms, None, "it was still running when it looked");
+    assert_eq!(
+        peeked[0].ended_ms, None,
+        "it was still running when it looked"
+    );
     let steps = rig.cancel.steps();
     assert_eq!(
         steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>(),

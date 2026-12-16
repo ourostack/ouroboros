@@ -870,3 +870,41 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
     let quiet = c.daemon.reflect_session("imessage:chat-quiet").unwrap();
     assert!(quiet.episodes_saved.is_empty() && quiet.promises.is_empty());
 }
+
+#[test]
+fn a_presence_reply_is_written_from_the_conversation_without_the_harness_context() {
+    let c = Conversation::new(&[
+        "Found two places; checking the patio one next.",
+        "Heard you. I'm still checking the patio place and will add parking to it.",
+    ]);
+    c.sam_says("Find us a table for Friday");
+    let brief = ouro_sense_host::presence::PresenceBrief {
+        agent: "slugger".into(),
+        session_id: SAM_SESSION.into(),
+        person: Some("Sam Rivera".into()),
+        unanswered: vec!["is there parking?".into()],
+        steps: Vec::new(),
+        turn_started_ms: NOW,
+        now_ms: NOW + 90_000,
+        already_said: Vec::new(),
+        reason: ouro_sense_host::presence::PresenceReason::Window,
+    };
+    let reply = c.runner.presence_reply(&brief, &CancelToken::new());
+    assert_eq!(
+        reply.as_deref(),
+        Some("Heard you. I'm still checking the patio place and will add parking to it.")
+    );
+    let asked = &c.model.requests()[1];
+    assert!(asked.tools.is_empty(), "a presence reply never calls tools");
+    let prompt = asked.messages[0].text();
+    assert!(
+        prompt.contains("Sam Rivera: Find us a table for Friday"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("You: Found two places; checking the patio one next."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("- is there parking?"), "{prompt}");
+    assert!(!prompt.contains("turn_context"), "{prompt}");
+}

@@ -152,12 +152,14 @@ fn running(brief: &PresenceBrief) -> Option<&StepNote> {
     brief.steps.iter().rev().find(|s| s.ended_ms.is_none())
 }
 
+/// How every note the host leaves a turn about a presence reply begins.
+pub const NOTE_PREFIX: &str = "[Note from your host, not from the person:";
+
 /// What the host tells the running turn after it spoke for it.
 pub fn note_for_turn(sent: &str) -> String {
     format!(
-        "[Note from your host, not from the person: while you were working, it already sent \
-         them this on your behalf: \"{sent}\". Don't repeat it. Carry on, and answer anything \
-         new they said.]"
+        "{NOTE_PREFIX} while you were working, it already sent them this on your behalf: \
+         \"{sent}\". Don't repeat it. Carry on, and answer anything new they said.]"
     )
 }
 
@@ -186,7 +188,7 @@ pub fn prompt(brief: &PresenceBrief, recent: &[Message]) -> (String, String) {
         .iter()
         .filter_map(|m| {
             let text = one_line(&m.text(), RECENT_CHARS);
-            (!text.is_empty()).then(|| match m.role {
+            (!text.is_empty() && !text.starts_with(NOTE_PREFIX)).then(|| match m.role {
                 Role::User => format!("{person}: {text}"),
                 Role::Assistant => format!("You: {text}"),
             })
