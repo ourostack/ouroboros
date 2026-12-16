@@ -1411,8 +1411,11 @@ impl Host {
     }
 
     fn on_delta(&self, ctx: &Ctx<'_>, stream: &mut StreamState, delta: &str) {
-        if !ctx.link.capabilities.streaming_edits {
-            stream.buffer.push_str(delta);
+        stream.buffer.push_str(delta);
+        // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
+        if !ctx.link.capabilities.streaming_edits
+            || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
+        {
             return;
         }
         let kind = if stream.id.is_none() {
@@ -1421,7 +1424,6 @@ impl Host {
         } else {
             OutboundKind::StreamUpdate
         };
-        stream.buffer.push_str(delta);
         // Streamed pieces are display only: the journaled final carries the whole text.
         let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
     }

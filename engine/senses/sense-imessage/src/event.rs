@@ -194,7 +194,9 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
 
     Ok(ParsedEvent::Inbound {
         params: Box::new(InboundParams {
-            idempotency_key: format!("bb:{event_type}:{guid}"),
+            // One key for `new-message` and its read/delivered `updated-message` echoes, as for
+            // tapbacks above, so an echo never starts a second turn.
+            idempotency_key: format!("bb:msg:{guid}"),
             transport: TRANSPORT.into(),
             conversation_id: chat_guid,
             thread_id,

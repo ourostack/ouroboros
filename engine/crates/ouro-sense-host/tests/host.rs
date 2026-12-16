@@ -381,6 +381,58 @@ fn streams_always_finish_even_when_the_turn_fails() {
     client.shutdown();
 }
 
+#[test]
+fn a_no_reply_turn_sends_nothing_even_while_streaming_and_still_completes() {
+    let rig = rig_with(
+        FnRunner::new(|req, on_delta| {
+            // A closing "👍" gets the sentinel, streamed in pieces; anything else is an answer.
+            let text = if req.text == "👍" {
+                "no_reply\n"
+            } else {
+                "Nope, sorry"
+            };
+            for piece in [&text[..2], &text[2..4], &text[4..]] {
+                on_delta(piece);
+            }
+            TurnReply::from_text(text.into())
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("ack-1", "👍")).unwrap();
+    wait_for("turn completed", || {
+        turn_status(&rig, "chat:chat-dm:ack-1") == Some(TurnStatus::Completed)
+    });
+    assert!(
+        rec.outbound.lock().unwrap().is_empty(),
+        "silence sends nothing"
+    );
+
+    // An answer that starts like the sentinel is held back only until it can't be one.
+    client.send_inbound(&dm("ask-1", "got a minute?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let outs: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| (o.kind, o.text.clone()))
+        .collect();
+    assert_eq!(
+        outs,
+        vec![
+            (OutboundKind::StreamStart, "Nope".into()),
+            (OutboundKind::StreamUpdate, "Nope, sorry".into()),
+            (OutboundKind::StreamFinal, "Nope, sorry".into()),
+        ]
+    );
+    client.shutdown();
+}
+
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
         meta: HostMeta {

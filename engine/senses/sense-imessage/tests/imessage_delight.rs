@@ -655,6 +655,26 @@ fn a_tapback_resent_as_updated_message_is_not_recorded_twice() {
 }
 
 #[test]
+fn a_message_resent_as_updated_message_keeps_one_key() {
+    let key = |event_type| {
+        let data = json!({
+            "guid": "msg-1",
+            "isFromMe": false,
+            "chatGuid": CHAT,
+            "handle": {"address": "+1 (555) 010-0123"},
+            "text": "See you at 6?",
+        });
+        let parsed = parse_webhook_event(&json!({"type": event_type, "data": data}), 1_000);
+        let Ok(ParsedEvent::Inbound { params, .. }) = parsed else {
+            panic!("expected a message, got {parsed:?}");
+        };
+        params.idempotency_key
+    };
+    assert_eq!(key("new-message"), "bb:msg:msg-1");
+    assert_eq!(key("updated-message"), "bb:msg:msg-1");
+}
+
+#[test]
 fn stickers_still_arrive_as_messages_about_the_one_they_sit_on() {
     for kind in [json!(1000), json!("sticker"), json!(2007), json!("2007")] {
         let parsed = tapback(
