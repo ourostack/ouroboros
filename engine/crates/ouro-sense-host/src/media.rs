@@ -8,9 +8,13 @@
 //! hash under `<staging_root>/outbound/`, so the sense uploads a file the host vetted and a
 //! retried send finds it still there.
 
+use crate::transcribe::Transcriber;
 use ouro_sense_sdk::AttachmentRef;
+pub use ouro_sense_sdk::media::sniff_mime;
+use ouro_sense_sdk::media::{extension_for_mime, mime_for_extension};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default maximum size (5 MiB) for an image forwarded directly to a vision model.
@@ -27,6 +31,8 @@ pub struct MediaPolicy {
     /// Images above this size are kept but not shown to a vision model as-is.
     pub max_vlm_bytes: u64,
     pub allowed_mimes: Vec<String>,
+    /// Hears audio attachments before the turn; none means they arrive as attachments only.
+    pub transcriber: Option<Arc<dyn Transcriber>>,
 }
 
 impl MediaPolicy {
@@ -46,11 +52,16 @@ impl MediaPolicy {
                 "text/plain",
                 "audio/mpeg",
                 "audio/mp4",
+                "audio/aac",
+                "audio/x-caf",
+                "audio/ogg",
+                "audio/amr",
                 "audio/wav",
                 "video/mp4",
             ]
             .map(String::from)
             .to_vec(),
+            transcriber: None,
         }
     }
 }
@@ -202,7 +213,8 @@ pub fn magic_matches(mime: &str, head: &[u8]) -> bool {
         "image/png" => head.starts_with(&[0x89, b'P', b'N', b'G']),
         "image/gif" => head.starts_with(b"GIF8"),
         "image/webp" => head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP",
-        "image/heic" => head.len() >= 12 && &head[4..8] == b"ftyp",
+        // Every ISO media file starts `....ftyp`; only an image brand is HEIC.
+        "image/heic" => sniff_mime(head) == Some("image/heic"),
         "application/pdf" => head.starts_with(b"%PDF"),
         // Text, audio and video containers vary too much to sniff here.
         _ => true,
@@ -411,7 +423,12 @@ fn outbound_mime(file: &OutboundFile, given: &Path, content: &[u8]) -> Result<St
         })
         .filter(|m| !m.is_empty() && m != "application/octet-stream");
     let mime = claimed
-        .or_else(|| mime_for_extension(given).map(str::to_string))
+        .or_else(|| {
+            given
+                .extension()
+                .and_then(|e| mime_for_extension(&e.to_string_lossy()))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "application/octet-stream".into());
     let head = &content[..content.len().min(16)];
     let text_ok =
@@ -420,76 +437,6 @@ fn outbound_mime(file: &OutboundFile, given: &Path, content: &[u8]) -> Result<St
         return Err(MediaError::ContentMismatch(mime));
     }
     Ok(mime)
-}
-
-/// The type a file's first bytes show, for the formats senses send.
-pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
-    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some("image/png");
-    }
-    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if head.starts_with(b"%PDF-") {
-        return Some("application/pdf");
-    }
-    if head.len() >= 12 && &head[..4] == b"RIFF" {
-        match &head[8..12] {
-            b"WEBP" => return Some("image/webp"),
-            b"WAVE" => return Some("audio/wav"),
-            _ => {}
-        }
-    }
-    if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        return match &head[8..12] {
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" => Some("image/heic"),
-            b"M4A " => Some("audio/mp4"),
-            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => Some("video/mp4"),
-            _ => None,
-        };
-    }
-    if head.starts_with(b"ID3") {
-        return Some("audio/mpeg");
-    }
-    None
-}
-
-fn mime_for_extension(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "heic" | "heif" => "image/heic",
-        "pdf" => "application/pdf",
-        "txt" | "md" => "text/plain",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "wav" => "audio/wav",
-        "mp4" | "m4v" => "video/mp4",
-        _ => return None,
-    })
-}
-
-fn extension_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "audio/wav" => "wav",
-        "video/mp4" => "mp4",
-        _ => "bin",
-    }
 }
 
 /// The name a recipient sees: the agent's, else the file's own; no path separators, quotes or

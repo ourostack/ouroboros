@@ -34,6 +34,7 @@ use crate::runner::{
     is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
+use crate::transcribe;
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectStatus,
@@ -677,6 +678,30 @@ impl Host {
         self.inner.telemetry.emit(e);
     }
 
+    /// The transcript line for an audio attachment, when the host has a transcriber.
+    fn hear(&self, m: &StagedMedia) -> Option<String> {
+        if !m.mime.starts_with("audio/") {
+            return None;
+        }
+        let transcriber = self.inner.config.media.transcriber.as_ref()?;
+        let started = std::time::Instant::now();
+        let heard = transcriber.transcribe(&m.original);
+        let ms = json!(started.elapsed().as_millis() as u64);
+        match &heard {
+            Ok(text) => self.emit(
+                "voice_note_transcribed",
+                Level::Info,
+                &[("chars", json!(text.trim().len())), ("ms", ms)],
+            ),
+            Err(e) => self.emit(
+                "voice_note_transcript_failed",
+                Level::Warn,
+                &[("error", json!(e)), ("ms", ms)],
+            ),
+        }
+        Some(transcribe::voice_note_line(&heard))
+    }
+
     fn alert(&self, kind: &str, key: &str, detail: &str) {
         self.emit(
             "alert",
@@ -1175,6 +1200,9 @@ impl Host {
             match media::validate(&self.inner.config.media, &p.transport, att) {
                 Ok(m) => {
                     media_notes.push(m.describe());
+                    if let Some(note) = self.hear(&m) {
+                        media_notes.push(note);
+                    }
                     if m.vlm_safe {
                         staged_media.push(m);
                     }

@@ -4,6 +4,7 @@
 use crate::api::{BlueBubblesApi, ChatInfo};
 use crate::event::{ParsedEvent, parse_webhook_event};
 use crate::outbound::{IMessageHandler, lock};
+use ouro_sense_sdk::media;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
 use serde_json::{Value, json};
@@ -174,12 +175,18 @@ impl Webhook {
                     {
                         Ok(bytes) => {
                             let mime = resolve_mime(&desc.mime, desc.name.as_deref(), &bytes);
-                            let safe_name =
-                                sanitize_filename(&desc.guid, desc.name.as_deref(), &mime);
-                            let path = self.cfg.staging_dir.join(safe_name);
+                            let name = media::name_for_type(
+                                desc.name.as_deref().unwrap_or_default(),
+                                &mime,
+                            );
+                            let path = self
+                                .cfg
+                                .staging_dir
+                                .join(sanitize_filename(&desc.guid, &name));
                             match std::fs::write(&path, &bytes) {
                                 Ok(()) => {
                                     slot.mime = mime;
+                                    slot.name = Some(name);
                                     slot.bytes = bytes.len() as u64;
                                     slot.path = Some(path.to_string_lossy().into_owned());
                                     staged.push(slot);
@@ -304,8 +311,9 @@ impl Webhook {
     }
 }
 
+/// The file's type: what its bytes show, else what BlueBubbles said, else its extension.
 fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
-    if let Some(sniffed) = detect_mime_from_bytes(bytes) {
+    if let Some(sniffed) = media::sniff_mime(&bytes[..bytes.len().min(16)]) {
         return sniffed.to_string();
     }
     let norm = declared
@@ -313,70 +321,21 @@ fn resolve_mime(declared: &str, name: Option<&str>, bytes: &[u8]) -> String {
         .next()
         .unwrap_or("")
         .trim()
-        .to_ascii_lowercase();
-    let norm = if norm == "image/jpg" {
-        "image/jpeg".to_string()
-    } else {
-        norm
-    };
+        .to_ascii_lowercase()
+        .replace("image/jpg", "image/jpeg");
     if !norm.is_empty() && norm != "application/octet-stream" {
         return norm;
     }
-    if let Some(ext) = name
-        .and_then(|n| std::path::Path::new(n).extension())
-        .and_then(|e| e.to_str())
-    {
-        return mime_for_extension(ext).to_string();
-    }
-    "application/octet-stream".to_string()
+    name.and_then(|n| std::path::Path::new(n).extension())
+        .and_then(|e| media::mime_for_extension(&e.to_string_lossy()))
+        .unwrap_or("application/octet-stream")
+        .to_string()
 }
 
-fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        Some("image/heic")
-    } else if bytes.starts_with(b"%PDF") {
-        Some("application/pdf")
-    } else {
-        None
-    }
-}
-
-fn mime_for_extension(ext: &str) -> &'static str {
-    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "heic" | "heif" => "image/heic",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        _ => "application/octet-stream",
-    }
-}
-
-fn extension_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-}
-
-fn sanitize_filename(guid: &str, name: Option<&str>, mime: &str) -> String {
-    let raw = name.unwrap_or(guid);
-    let clean: String = raw
+/// The staged file's name: a hash of the attachment guid, then its name as kept for the agent
+/// with only safe characters.
+fn sanitize_filename(guid: &str, name: &str) -> String {
+    let clean: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .take(64)
@@ -386,9 +345,5 @@ fn sanitize_filename(guid: &str, name: Option<&str>, mime: &str) -> String {
         .take(8)
         .map(|b| format!("{b:02x}"))
         .collect();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        format!("{hash}.{}", extension_for_mime(mime))
-    } else {
-        format!("{hash}-{clean}")
-    }
+    format!("{hash}-{clean}")
 }

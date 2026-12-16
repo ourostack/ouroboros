@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod gate;
+pub mod media;
 pub mod protocol;
 pub mod testing;
 pub mod transport;
