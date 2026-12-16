@@ -7,7 +7,7 @@ use ouro_daemon::credentials::{CredentialManager, MemoryVaultBackend, VaultSecre
 use ouro_daemon::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, classify_tool_effect,
 };
-use ouro_daemon::{Daemon, ENGINE_VERSION, SyntheticModel, TurnRequest};
+use ouro_daemon::{Daemon, DaemonTools, ENGINE_VERSION, SyntheticModel, TurnRequest};
 use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, serve_stdio};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -887,4 +887,101 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             );
         }
     }
+}
+
+#[test]
+fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = base_bundle(dir.path(), json!({}));
+    write(
+        &root,
+        "desk/_meta/friction-drain.json",
+        r#"{"min_cluster_size": 2}"#,
+    );
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let call = |session: &str, text: &str, trust: Trust| {
+        clock.advance(10);
+        let mut req = TurnRequest::new(session, text);
+        req.trust = trust;
+        let out = d.run_turn(&req, &SyntheticModel).unwrap();
+        (out, last_tool_result_from_sessions(&root))
+    };
+
+    for fp in ["audio-mime", "audio-transcribe"] {
+        let (_, (raw, err)) = call(
+            "teams:conv-1",
+            &format!(
+                r#"/tool report_friction {{"component":"sense:imessage","severity":"medium","symptom":"{fp}","fingerprint":"{fp}"}}"#
+            ),
+            Trust::Family,
+        );
+        assert!(!err, "{raw}");
+    }
+    let (_, (raw, _)) = call("teams:conv-1", "/tool sense_status {}", Trust::Family);
+    let status: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(status["friction"]["open"], 2);
+    assert_eq!(status["friction"]["drain_due"], true);
+    assert_eq!(
+        status["friction"]["reasons"][0],
+        "2 open records share `sense:imessage` (drain at 2)"
+    );
+
+    // Bad input names what's wrong.
+    let (_, (raw, err)) = call(
+        "teams:conv-1",
+        r#"/tool resolve_friction {"fingerprints":[],"status":"resolved","resolution":"x"}"#,
+        Trust::Family,
+    );
+    assert!(err && raw.contains("`fingerprints`"), "{raw}");
+    let (_, (raw, err)) = call(
+        "teams:conv-1",
+        r#"/tool resolve_friction {"fingerprints":["audio-mime"],"status":"resolved","resolution":"  "}"#,
+        Trust::Family,
+    );
+    assert!(err && raw.contains("`resolution`"), "{raw}");
+    let (_, (raw, err)) = call(
+        "teams:conv-1",
+        r#"/tool resolve_friction {"fingerprints":["audio-mime"],"resolution":"x"}"#,
+        Trust::Family,
+    );
+    assert!(err && raw.contains("`drained`"), "{raw}");
+    let (out, _) = call(
+        "zz-stranger-r",
+        r#"/tool resolve_friction {"fingerprints":["audio-mime"],"status":"resolved","resolution":"x"}"#,
+        Trust::Stranger,
+    );
+    assert!(out.text.contains("needs friend trust"), "{}", out.text);
+    // The tool refuses on its own too, for a caller that skips the turn's policy.
+    let direct = DaemonTools::new(root.clone(), clock.clone()).execute(
+        &ToolCall {
+            id: "r1".into(),
+            name: "resolve_friction".into(),
+            input: json!({"fingerprints":["audio-mime"],"status":"resolved","resolution":"x"}),
+        },
+        &tool_ctx(Trust::Acquaintance),
+    );
+    assert!(direct.is_error);
+    assert!(
+        direct.content.contains("Friend or Family trust"),
+        "{}",
+        direct.content
+    );
+
+    // Close both as one root cause; the secret in the resolution is scrubbed.
+    d.redactor().add_vault_value("resolve-secret-456");
+    let (_, (raw, err)) = call(
+        "teams:conv-1",
+        r#"/tool resolve_friction {"fingerprints":["audio-mime","audio-transcribe","ghost"],"status":"drained","resolution":"https://github.com/ourostack/ouroboros/pull/1 resolve-secret-456"}"#,
+        Trust::Family,
+    );
+    assert!(!err, "{raw}");
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["closed"], json!(["audio-mime", "audio-transcribe"]));
+    assert_eq!(out["missing"], json!(["ghost"]));
+    assert_eq!(out["backlog"]["open"], 0);
+    assert_eq!(out["backlog"]["drain_due"], false);
+    let on_disk = std::fs::read_to_string(root.join("desk/_friction/audio-mime.json")).unwrap();
+    assert!(!on_disk.contains("resolve-secret-456"), "{on_disk}");
+    assert!(on_disk.contains("\"status\": \"drained\""), "{on_disk}");
 }

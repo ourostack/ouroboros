@@ -6,6 +6,7 @@
 pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
+pub mod friction;
 pub mod friend_context;
 pub mod imessage_health;
 pub mod mcp_bridge;
