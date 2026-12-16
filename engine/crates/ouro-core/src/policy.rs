@@ -1115,6 +1115,10 @@ pub struct OwnerExecution {
     /// Every file is readable. Writes stay within the declared roots, and the network keeps its
     /// own setting.
     pub unrestricted_read: bool,
+    /// The owner's login session answers: `HOME` is set, the login Keychain hands out the
+    /// secrets the owner's tools keep there (`gh`, `hey`), and the per-user temp folder resolves.
+    /// Writes and the network keep their own settings.
+    pub keychain: bool,
 }
 
 impl OwnerExecution {
@@ -1123,6 +1127,7 @@ impl OwnerExecution {
         process_list: false,
         inherit_path: false,
         unrestricted_read: false,
+        keychain: false,
     };
 
     /// Everything this capability can grant.
@@ -1130,6 +1135,7 @@ impl OwnerExecution {
         process_list: true,
         inherit_path: true,
         unrestricted_read: true,
+        keychain: true,
     };
 
     pub fn is_sandboxed(self) -> bool {

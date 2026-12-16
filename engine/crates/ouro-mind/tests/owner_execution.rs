@@ -86,6 +86,7 @@ fn explicit_flags_grant_each_capability_on_its_own() {
             process_list: true,
             inherit_path: true,
             unrestricted_read: false,
+            keychain: false,
         }
     );
     assert_eq!(
@@ -102,6 +103,16 @@ fn explicit_flags_grant_each_capability_on_its_own() {
             ..OwnerExecution::SANDBOXED
         }
     );
+    for spelling in ["allowKeychain", "allow_keychain"] {
+        assert_eq!(
+            owner(json!({"ownerExecution": {spelling: true}})),
+            OwnerExecution {
+                keychain: true,
+                ..OwnerExecution::SANDBOXED
+            },
+            "{spelling}"
+        );
+    }
     // An empty object grants nothing.
     assert_eq!(
         owner(json!({"ownerExecution": {}})),

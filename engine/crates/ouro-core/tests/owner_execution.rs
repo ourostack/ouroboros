@@ -12,7 +12,7 @@ const EVERY_TRUST: [Trust; 4] = [
     Trust::Family,
 ];
 
-fn single_grants() -> [OwnerExecution; 3] {
+fn single_grants() -> [OwnerExecution; 4] {
     [
         OwnerExecution {
             process_list: true,
@@ -26,6 +26,10 @@ fn single_grants() -> [OwnerExecution; 3] {
             unrestricted_read: true,
             ..OwnerExecution::SANDBOXED
         },
+        OwnerExecution {
+            keychain: true,
+            ..OwnerExecution::SANDBOXED
+        },
     ]
 }
 
@@ -34,9 +38,9 @@ fn the_default_grants_nothing() {
     assert_eq!(OwnerExecution::default(), OwnerExecution::SANDBOXED);
     assert!(OwnerExecution::SANDBOXED.is_sandboxed());
     let s = OwnerExecution::SANDBOXED;
-    assert!(!s.process_list && !s.inherit_path && !s.unrestricted_read);
+    assert!(!s.process_list && !s.inherit_path && !s.unrestricted_read && !s.keychain);
     let f = OwnerExecution::FULL;
-    assert!(f.process_list && f.inherit_path && f.unrestricted_read);
+    assert!(f.process_list && f.inherit_path && f.unrestricted_read && f.keychain);
     for grant in single_grants() {
         assert!(!grant.is_sandboxed(), "{grant:?}");
     }

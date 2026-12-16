@@ -149,7 +149,7 @@ fn the_description_says_what_the_grant_adds() {
     let all = shell_description(&shell(Some(OwnerExecution::FULL)).tools);
     assert!(
         all.contains(&format!(
-            "{NOTE} see other processes (ps, pgrep, top), run tools from Homebrew and ~/.local/bin by name, and read any file;"
+            "{NOTE} see other processes (ps, pgrep, top), run tools from Homebrew and ~/.local/bin by name, read any file, and use the owner's login Keychain (gh, hey);"
         )),
         "{all}"
     );
