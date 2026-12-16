@@ -1302,3 +1302,33 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
 
     server_handle.join().unwrap();
 }
+
+/// A daemon must stop even when its sense socket file is already gone (a test's temp folder
+/// deleted, a newer daemon taking the path). Waking the accept loop through the file hung
+/// `stop()` forever, leaving `ouro-v2 up --foreground` processes running after `down`.
+#[cfg(unix)]
+#[test]
+fn the_sense_socket_stops_after_its_file_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
+
+    // Still accepting sense connections before it stops.
+    std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+
+    std::fs::remove_file(&sock_path).unwrap();
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        server.stop();
+        let _ = done.send(());
+    });
+    assert!(
+        stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "stop() hung after the socket file was removed"
+    );
+}
