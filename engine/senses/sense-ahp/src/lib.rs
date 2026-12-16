@@ -256,11 +256,9 @@ impl AhpSense {
     pub fn shutdown(mut self) {
         self.hub.shutdown();
         self.server.stop();
+        self.client.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
-        }
-        if let Ok(client) = Arc::try_unwrap(self.client) {
-            client.shutdown();
         }
     }
 }

@@ -22,11 +22,73 @@ struct Ws {
     next_id: u64,
 }
 
+fn connect_stream(addr: std::net::SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&addr, T)
+        .unwrap_or_else(|e| panic!("failed to connect to {addr} within {T:?}: {e}"));
+    stream.set_nodelay(true).unwrap();
+    stream.set_read_timeout(Some(T)).unwrap();
+    stream.set_write_timeout(Some(T)).unwrap();
+    stream
+}
+
+fn assert_handshake_rejected_403(
+    addr: std::net::SocketAddr,
+    host_header: &str,
+    origin: Option<&str>,
+) {
+    let mut builder = tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/"))
+        .header("Host", host_header)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if let Some(origin) = origin {
+        builder = builder.header("Origin", origin);
+    }
+    let req = builder.body(()).unwrap();
+    let stream = connect_stream(addr);
+    let err = tungstenite::client(req, stream)
+        .expect_err("server must reject non-loopback Host or Origin");
+    match err {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), 403);
+            assert!(resp.headers().contains_key("content-length"));
+            assert_eq!(
+                resp.headers()
+                    .get("connection")
+                    .and_then(|v| v.to_str().ok()),
+                Some("close")
+            );
+        }
+        tungstenite::HandshakeError::Interrupted(_) => {
+            panic!(
+                "timed out waiting for HTTP 403 rejection from {addr} after {T:?} \
+                 (Host={host_header:?}, Origin={origin:?})"
+            );
+        }
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Io(io))
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            panic!(
+                "timed out waiting for HTTP 403 rejection from {addr} after {T:?} \
+                 (Host={host_header:?}, Origin={origin:?}): {io}"
+            );
+        }
+        other => panic!(
+            "expected HTTP 403 rejection (Host={host_header:?}, Origin={origin:?}), got {other:?}"
+        ),
+    }
+}
+
 impl Ws {
     fn connect(addr: std::net::SocketAddr) -> Ws {
-        let stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(T)).unwrap();
-        let (ws, _) = tungstenite::client(format!("ws://{addr}"), stream).unwrap();
+        let stream = connect_stream(addr);
+        let (ws, _) = tungstenite::client(format!("ws://{addr}"), stream)
+            .unwrap_or_else(|e| panic!("WebSocket handshake to {addr} failed within {T:?}: {e}"));
         Ws {
             ws,
             queue: VecDeque::new(),
@@ -603,21 +665,26 @@ fn non_loopback_origin_is_rejected_with_403() {
     let cfg = AhpSenseConfig::new("tok", "127.0.0.1:0".parse().unwrap());
     let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
     let addr = sense.local_addr();
-    let req = tungstenite::http::Request::builder()
-        .uri(format!("ws://{addr}/"))
-        .header("Host", addr.to_string())
-        .header("Origin", "https://evil.example")
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .body(())
-        .unwrap();
-    let err = tungstenite::connect(req).unwrap_err();
-    match err {
-        tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 403),
-        other => panic!("expected HTTP 403 rejection for evil Origin, got {other:?}"),
-    }
+    assert_handshake_rejected_403(addr, &addr.to_string(), Some("https://evil.example"));
     sense.shutdown();
     drop(host);
+}
+
+#[test]
+fn rejected_origin_does_not_wedge_accept_loop_or_immediate_shutdown() {
+    for _ in 0..10 {
+        let (host, connector) = MockHost::new("tok", Limits::default(), true);
+        let cfg = AhpSenseConfig::new("tok", "127.0.0.1:0".parse().unwrap());
+        let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+        let addr = sense.local_addr();
+        assert_handshake_rejected_403(addr, &addr.to_string(), Some("https://evil.example"));
+        assert_handshake_rejected_403(addr, "evil.example", None);
+        // A valid loopback client still connects immediately after rejected handshakes.
+        let mut ws = Ws::connect(addr);
+        ws.ok("ping", json!({}));
+        drop(ws);
+        // Shut down without waiting for the host handshake while `host` is still alive.
+        sense.shutdown();
+        drop(host);
+    }
 }

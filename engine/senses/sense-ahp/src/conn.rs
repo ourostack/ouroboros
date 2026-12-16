@@ -74,14 +74,20 @@ pub(crate) fn origin_is_loopback(origin: &str) -> bool {
 }
 
 fn forbidden() -> ErrorResponse {
-    let mut resp = ErrorResponse::new(Some("loopback Host and Origin required".into()));
+    let body = "loopback Host and Origin required";
+    let mut resp = ErrorResponse::new(Some(body.into()));
     *resp.status_mut() = StatusCode::FORBIDDEN;
+    resp.headers_mut()
+        .insert("content-length", HeaderValue::from(body.len()));
+    resp.headers_mut()
+        .insert("connection", HeaderValue::from_static("close"));
     resp
 }
 
 pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     if crate::health::is_health_request(&stream) {
         crate::health::respond(stream, hub);
         return;
