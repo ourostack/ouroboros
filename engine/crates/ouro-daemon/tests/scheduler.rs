@@ -1302,6 +1302,13 @@ fn friction_drain_wakes_the_agent_once_the_backlog_crosses_desk_thresholds() {
     clock.advance(5 * 3_600_000);
     assert!(scheduler.tick().habits_ran.is_empty());
     clock.advance(3_600_000);
+    // A drain already running (started by hand, say) is left to finish.
+    let drain_lock = daemon.session_lock("habit:friction-drain");
+    let held = drain_lock.lock().unwrap();
+    let busy = scheduler.tick();
+    assert!(busy.habits_ran.is_empty());
+    assert_eq!(busy.skipped_session_busy, 1);
+    drop(held);
     assert_eq!(scheduler.tick().habits_ran, vec!["friction-drain"]);
 
     // Once the records are closed, no drain is due.

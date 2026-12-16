@@ -1629,7 +1629,7 @@ impl BackgroundScheduler {
                 .to_string();
             let prompt = build_habit_prompt(&rec.id, &title, Some(&sched_str), &body, now_ms);
             let inbound_key = format!("habit:{}:{due_ms}", rec.id);
-            let Some(paid_turn) = self.run_habit_turn(
+            if let Some(paid_turn) = self.run_habit_turn(
                 &arc,
                 &rec.id,
                 &title,
@@ -1637,13 +1637,10 @@ impl BackgroundScheduler {
                 trust,
                 inbound_key,
                 &mut report,
-            ) else {
-                continue;
-            };
-            if paid_turn {
-                used_today = used_today.saturating_add(1);
+            ) {
+                used_today = used_today.saturating_add(u32::from(paid_turn));
+                runs += 1;
             }
-            runs += 1;
         }
 
         report
