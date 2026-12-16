@@ -148,7 +148,8 @@ fn open_readonly_connection(db_path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 2000;")?;
+    conn.busy_timeout(crate::store::SQLITE_BUSY_TIMEOUT)?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
     Ok(conn)
 }
 
@@ -666,5 +667,31 @@ impl ArcStore {
             after_bytes,
             vacuumed: true,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::store::SQLITE_BUSY_TIMEOUT;
+
+    #[test]
+    fn readonly_connection_configures_sqlite_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ouro.db");
+        let _store = ArcStore::open(&db).unwrap();
+        let conn = open_readonly_connection(&db).unwrap();
+        let timeout_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        let query_only: i64 = conn
+            .pragma_query_value(None, "query_only", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            timeout_ms,
+            i64::try_from(SQLITE_BUSY_TIMEOUT.as_millis()).unwrap()
+        );
+        assert_eq!(query_only, 1);
     }
 }

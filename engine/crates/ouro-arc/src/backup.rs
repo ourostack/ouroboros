@@ -15,7 +15,7 @@
 
 use crate::error::{ArcError, Result, io_err};
 use crate::schedule::utc_from_ms;
-use crate::store::ArcStore;
+use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -40,8 +40,6 @@ const STAMP_LEN: usize = 19;
 const TEMP_MARKER: &str = ".tmp-";
 /// A backup's temporary file this old was left by a backup that was interrupted.
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
-/// How long the copy waits for a lock (a checkpoint, say) before it gives up.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Problems `PRAGMA integrity_check` lists before it stops.
 const MAX_INTEGRITY_PROBLEMS: usize = 5;
 /// The files of one SQLite database: the database itself and its journals.
@@ -249,7 +247,7 @@ fn copy_live(live: &Path, out: &Path) -> Result<()> {
         live,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute("VACUUM INTO ?1", [target])?;
     conn.close().map_err(|(_, e)| ArcError::from(e))
 }
@@ -260,6 +258,7 @@ fn check_integrity(db: &Path) -> Result<()> {
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let found: Vec<String> = {
         let mut stmt =
             conn.prepare(&format!("PRAGMA integrity_check({MAX_INTEGRITY_PROBLEMS})"))?;

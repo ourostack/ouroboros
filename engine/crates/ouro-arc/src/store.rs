@@ -15,7 +15,13 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long every SQLite connection waits on lock contention before giving up.
+pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const OPEN_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+const OPEN_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(50);
 
 pub const KIND_OBLIGATIONS: &str = "obligations";
 pub const KIND_OBLIGATIONS_INNER: &str = "obligations/inner";
@@ -474,6 +480,61 @@ impl std::fmt::Debug for ArcStore {
     }
 }
 
+fn is_sqlite_busy(err: &ArcError) -> bool {
+    matches!(
+        err,
+        ArcError::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// Retries an open-time SQLite operation when SQLite returns `SQLITE_BUSY`/`SQLITE_LOCKED`
+/// immediately without invoking `busy_timeout` (for example, the SHARED-to-EXCLUSIVE upgrade
+/// deadlock when two connections race to switch a new database into WAL mode).
+fn retry_on_busy<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    mut op: impl FnMut(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining.max(Duration::from_millis(1)))?;
+        match op(conn) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_sqlite_busy(&err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+                backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn enable_wal_mode(conn: &mut Connection) -> Result<()> {
+    let current: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    let mode = if current.eq_ignore_ascii_case("wal") {
+        current
+    } else {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
+    };
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(ArcError::Invalid {
+            what: "journal mode",
+            detail: format!("expected WAL, database reports `{mode}`"),
+        });
+    }
+    Ok(())
+}
+
 impl ArcStore {
     /// Opens (creating and migrating if needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
@@ -481,17 +542,13 @@ impl ArcStore {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
-        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(ArcError::Invalid {
-                what: "journal mode",
-                detail: format!("expected WAL, database reports `{mode}`"),
-            });
-        }
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        schema::migrate(&mut conn)?;
+        let deadline = Instant::now() + SQLITE_BUSY_TIMEOUT;
+        retry_on_busy(&mut conn, deadline, enable_wal_mode)?;
+        retry_on_busy(&mut conn, deadline, schema::migrate)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -706,4 +763,24 @@ fn convert<T: DeserializeOwned>(kind: &str, r: Record) -> Result<Record<T>> {
         id: r.id,
         generation: r.generation,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_configures_sqlite_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let timeout_ms: i64 = store
+            .lock_conn()
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            timeout_ms,
+            i64::try_from(SQLITE_BUSY_TIMEOUT.as_millis()).unwrap()
+        );
+    }
 }
