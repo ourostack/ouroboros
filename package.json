@@ -81,7 +81,7 @@
     "better-sqlite3": "13.0.2",
     "fast-glob": "^3.3.3",
     "openai": "^6.27.0",
-    "semver": "^7.7.4",
+    "semver": "^7.8.6",
     "shell-quote": "^1.8.4",
     "ws": "^8.20.0"
   },
@@ -131,7 +131,8 @@
       "@types/react": "$@types/react"
     },
     "shell-quote": "^1.8.4",
-    "node-forge": "1.4.3",
+    "node-forge": "1.4.5",
+    "semver": "^7.8.6",
     "eslint": {
       "minimatch": "^11.0.1"
     },
