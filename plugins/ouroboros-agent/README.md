@@ -4,7 +4,7 @@ Portable Agent Plugins 1.0 package exposing any Ouroboros v2 agent persona to Co
 
 ## What This Plugin Provides
 
-- **MCP server (`mcp.json`)**: Launches `ouro-v2 mcp-serve --agent <name>` over stdio and exposes four tools (`ouro_send_message`, `ouro_status` with the `ui://ouro/status` MCP App View, `ouro_search`, and `ouro_delegate`).
+- **MCP server (`mcp.json`)**: Launches `ouro-v2 mcp-serve --agent <name>` over stdio and exposes the `ouro_*` tools (`ouro_send_message`, `ouro_status` with the `ui://ouro/status` MCP App View, `ouro_search`, `ouro_delegate`, `ouro_approvals`, `ouro_obligations`, `ouro_senses`) beside v1's tool names, with v1's arguments and meaning: `send_message`, `ask`, `delegate`, `request_decision`, `check_scope`, `check_guidance`, `report_progress`, `report_blocker` and `report_complete` each run a turn in the agent's running daemon; `status`, `catchup`, `get_context`, `search_facts`, `get_task` and `check_response` read. v1's `mailbox_*` and `shepherd_feedback*` tools stay listed and answer `[not-in-v2]` with the tool to call instead. `--friend <id|name>` binds the conversation to a friend record, at its trust level unless `--trust` is given.
 - **Skills (`skills/`)**:
   - `ask-ouro-agent` — consult an Ouroboros persona for durable memory, preferences, and continuity.
   - `delegate-to-ouro-agent` — hand off bounded work with explicit verification and approval handling.
@@ -16,6 +16,7 @@ Portable Agent Plugins 1.0 package exposing any Ouroboros v2 agent persona to Co
 2. Configure the plugin's MCP command for your target persona:
    - Named-agent invocation (target UX): `ouro-v2 mcp-serve --agent <name>`
    - Explicit bundle invocation (current `ouro-cli` flags): `ouro-v2 mcp-serve --bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification).
+   - Turns go to the bundle's running daemon (`state/daemon.json`). Without `--synthetic`, `--credential-file` or `--allow-env`, the server never runs a turn itself: while the daemon is down, turns answer `daemon-not-running` and `status` says so.
 3. For ACP hosts (editors and agent panes), invoke `ouro-v2 acp-serve --bundle ~/AgentBundles/<name>.ouro` instead of `mcp-serve`.
 
 ## Current Runtime Notes

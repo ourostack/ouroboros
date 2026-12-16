@@ -1,13 +1,14 @@
 //! `mcp-serve`: wires `ouro-daemon`'s unified [`DaemonMcpDriver`] (or a live [`LiveMcpDriver`]
 //! proxying to a running daemon over loopback `ControlClient`) behind MCP (stdio and
-//! bearer-authenticated loopback Streamable HTTP with `ui://ouro/*` App Views). `acp-serve`'s
-//! agent is in `acp.rs`.
+//! bearer-authenticated loopback Streamable HTTP with `ui://ouro/*` App Views), beside v1's
+//! tool names ([`V1Link`], in `serve_v1.rs`). `acp-serve`'s agent is in `acp.rs`.
 
+use crate::serve_v1::V1Link;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
 use ouro_mcp::{
-    DEFAULT_MAX_BODY, HttpServer, McpError, McpServer, OuroBackend, TurnDriver, TurnResult,
-    serve_stdio,
+    DEFAULT_MAX_BODY, HttpServer, McpError, McpServer, OuroBackend, ServerBackend, TurnDriver,
+    TurnResult, V1Backend, serve_stdio,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -104,6 +105,13 @@ impl LiveMcpDriver {
         };
         // The daemon may have restarted on a new port or token: reread daemon.json once.
         let Some(desc) = read_descriptor(&self.bundle_root) else {
+            if current.descriptor.is_none() {
+                return Err(format!(
+                    "no daemon is running for this bundle ({} has no state/daemon.json); start \
+                     it with `ouro-v2 up`",
+                    self.bundle_root.display()
+                ));
+            }
             return Err(first_err);
         };
         let replaced = current.descriptor.as_ref() != Some(&desc);
@@ -265,33 +273,24 @@ impl TurnDriver for McpDriver {
     }
 }
 
-pub fn make_driver(
-    daemon: Daemon,
-    model: Arc<dyn ModelExecutor>,
-    lane: LaneName,
-    trust: Trust,
-) -> DaemonMcpDriver {
-    DaemonMcpDriver::new(Arc::new(daemon), model, lane, trust)
-}
-
 pub fn make_standalone_mcp_driver(
-    daemon: Daemon,
+    daemon: Arc<Daemon>,
     model: Arc<dyn ModelExecutor>,
     lane: LaneName,
     trust: Trust,
 ) -> McpDriver {
-    McpDriver::Standalone(make_driver(daemon, model, lane, trust))
+    McpDriver::Standalone(DaemonMcpDriver::new(daemon, model, lane, trust))
 }
 
 pub fn make_live_mcp_driver(
-    daemon: Daemon,
+    daemon: Arc<Daemon>,
     descriptor: DaemonDescriptor,
     client: ControlClient,
     lane: LaneName,
     trust: Trust,
 ) -> McpDriver {
     McpDriver::Live(Box::new(LiveMcpDriver::new(
-        Arc::new(daemon),
+        daemon,
         Some(descriptor),
         client,
         lane,
@@ -299,21 +298,46 @@ pub fn make_live_mcp_driver(
     )))
 }
 
+/// A proxy to the bundle's daemon that is not running yet: each request reads `daemon.json`
+/// and goes to the daemon it names, so the server never starts a second runtime on a bundle
+/// whose daemon is restarting or down.
+pub fn make_detached_mcp_driver(daemon: Arc<Daemon>, lane: LaneName, trust: Trust) -> McpDriver {
+    // Nothing listens on the discard port, so the first request rereads daemon.json.
+    let placeholder = ControlClient::new("http://127.0.0.1:9", "");
+    McpDriver::Live(Box::new(LiveMcpDriver::new(
+        daemon,
+        None,
+        placeholder,
+        lane,
+        trust,
+    )))
+}
+
+/// The server's tools: v1's names (through `link`) beside the `ouro_*` tools (through
+/// `driver`).
+fn backend(driver: McpDriver, link: V1Link, agent: &str) -> Arc<dyn ServerBackend> {
+    Arc::new(V1Backend::new(OuroBackend::new(driver), link, agent))
+}
+
 pub fn serve_mcp(
     driver: McpDriver,
+    link: V1Link,
+    agent: &str,
     reader: &mut dyn Read,
     writer: Box<dyn Write + Send>,
 ) -> std::io::Result<()> {
-    let server = McpServer::new(Arc::new(OuroBackend::new(driver)));
+    let server = McpServer::new(backend(driver, link, agent));
     serve_stdio(&server, reader, writer)
 }
 
 pub fn serve_mcp_http(
     addr: &str,
     driver: McpDriver,
+    link: V1Link,
+    agent: &str,
     token: Option<String>,
 ) -> Result<HttpServer, McpError> {
-    let server = McpServer::new(Arc::new(OuroBackend::new(driver)));
+    let server = McpServer::new(backend(driver, link, agent));
     HttpServer::bind_with_auth(addr, server, token, DEFAULT_MAX_BODY)
 }
 

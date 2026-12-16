@@ -1,0 +1,917 @@
+//! The v1 tool surface's link to the agent: [`V1Link`] runs conversation turns in the bundle's
+//! running daemon over its loopback Control API, so they share the daemon's session locks,
+//! senses and outbound journal and never start a second runtime on the bundle. Read tools
+//! answer from the bundle on disk, redacted as the daemon redacts, and work while the daemon is
+//! down. `--friend` binds the conversation to a friend record, as v1's did.
+
+use ouro_core::{OsRng, Trust, random_hex};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, read_descriptor};
+use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
+use ouro_mind::LaneName;
+use ouro_mind::desk::{DeskKind, DeskRecord};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+/// How long a turn may run before the reply counts as lost (v1's limit).
+const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a status read waits for the daemon.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Waits between attempts while a daemon is not answering (restarting, say), as v1 waited.
+const RECONNECT_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const RECENT_SESSIONS: usize = 5;
+const DIARY_LINES: usize = 10;
+const SEARCH_LINES: usize = 20;
+
+/// The friend a conversation is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendBinding {
+    pub id: String,
+    pub name: Option<String>,
+    pub trust: Option<Trust>,
+}
+
+fn trust_of(level: &str) -> Option<Trust> {
+    match level {
+        "stranger" => Some(Trust::Stranger),
+        "acquaintance" => Some(Trust::Acquaintance),
+        "friend" => Some(Trust::Friend),
+        "family" => Some(Trust::Family),
+        _ => None,
+    }
+}
+
+fn trust_str(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Stranger => "stranger",
+        Trust::Acquaintance => "acquaintance",
+        Trust::Friend => "friend",
+        Trust::Family => "family",
+    }
+}
+
+/// The friend `raw` names in the bundle's `friends/`: its id, its name (any case), or a
+/// `local` external id (with or without `local-`, or before an `@`), as v1 matched them.
+/// An id no record has is kept as given, as v1 kept it.
+pub fn resolve_friend(bundle_root: &Path, raw: &str) -> FriendBinding {
+    let raw = raw.trim();
+    let local = raw.strip_prefix("local-").unwrap_or(raw);
+    let records = std::fs::read_dir(bundle_root.join("friends"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok());
+    for record in records {
+        let Some(id) = record["id"].as_str() else {
+            continue;
+        };
+        let name = record["name"].as_str();
+        let by_local = record["externalIds"].as_array().is_some_and(|ids| {
+            ids.iter().any(|e| {
+                e["provider"] == "local"
+                    && e["externalId"].as_str().is_some_and(|x| {
+                        x == raw || x == local || x.starts_with(&format!("{local}@"))
+                    })
+            })
+        });
+        if id == raw || name.is_some_and(|n| n.eq_ignore_ascii_case(raw)) || by_local {
+            return FriendBinding {
+                id: id.to_string(),
+                name: name.map(str::to_string),
+                trust: record["trustLevel"].as_str().and_then(trust_of),
+            };
+        }
+    }
+    FriendBinding {
+        id: raw.to_string(),
+        name: None,
+        trust: None,
+    }
+}
+
+/// The Claude Code session this server was started by, so the conversation carries on across
+/// the server's restarts within it, as v1's did: the first ancestor process with a
+/// `~/.claude/sessions/<pid>.json`. A random key when there is none.
+pub fn session_key(home: Option<&Path>) -> String {
+    let found = home.and_then(|home| {
+        let dir = home.join(".claude").join("sessions");
+        ancestors().into_iter().find_map(|pid| {
+            let text = std::fs::read_to_string(dir.join(format!("{pid}.json"))).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            v["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    });
+    found.unwrap_or_else(|| random_hex(&OsRng, 8))
+}
+
+/// This process's parent, grandparent and so on, nearest first (at most ten).
+fn ancestors() -> Vec<u32> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut pid = std::os::unix::process::parent_id();
+        while pid > 1 && out.len() < 10 {
+            out.push(pid);
+            let parent = std::process::Command::new("ps")
+                .args(["-o", "ppid=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            match parent {
+                Some(p) if p != pid => pid = p,
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+/// A transport error from a daemon that never took the connection (nothing reached it).
+fn never_connected(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("connection failed")
+        || e.contains("connection refused")
+        || e.contains("dns failed")
+        || e.contains("os error 61")
+        || e.contains("os error 111")
+}
+
+fn human_duration(ms: u64) -> String {
+    let mins = ms / 60_000;
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m}m"),
+        (h, m) if h < 48 => format!("{h}h{m:02}m"),
+        (h, _) => format!("{}d{}h", h / 24, h % 24),
+    }
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Runs v1's tools against one agent's bundle and daemon.
+pub struct V1Link {
+    daemon: Arc<Daemon>,
+    root: PathBuf,
+    agent: String,
+    session: String,
+    friend: Option<FriendBinding>,
+    lane: LaneName,
+    trust: Trust,
+    reconnect: Vec<Duration>,
+    key_nonce: String,
+    key_seq: AtomicU64,
+}
+
+impl V1Link {
+    /// `trust` is the `--trust` the server was given; without one, the friend's own trust
+    /// level, else `friend`.
+    pub fn new(
+        daemon: Arc<Daemon>,
+        friend: Option<FriendBinding>,
+        session_key: &str,
+        lane: LaneName,
+        trust: Option<Trust>,
+    ) -> Self {
+        let root = daemon.bundle().root().to_path_buf();
+        let agent = daemon.bundle().agent.name.clone();
+        let who = friend.as_ref().map_or("local", |f| f.id.as_str());
+        let trust = trust
+            .or_else(|| friend.as_ref().and_then(|f| f.trust))
+            .unwrap_or(Trust::Friend);
+        Self {
+            session: format!("mcp:{who}:{session_key}"),
+            daemon,
+            root,
+            agent,
+            friend,
+            lane,
+            trust,
+            reconnect: RECONNECT_DELAYS.to_vec(),
+            key_nonce: random_hex(&OsRng, 8),
+            key_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Waits `delays` between attempts while no daemon answers, instead of v1's 1, 2 and 4
+    /// seconds.
+    #[cfg(test)]
+    pub fn with_reconnect_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.reconnect = delays;
+        self
+    }
+
+    /// The conversation this server's turns go to.
+    #[cfg(test)]
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    fn client(desc: &DaemonDescriptor) -> ControlClient {
+        ControlClient::from_descriptor(desc)
+            .with_read_timeout(READ_TIMEOUT)
+            .with_turn_timeout(TURN_TIMEOUT)
+    }
+
+    /// Calls the daemon `daemon.json` names now, waiting `waits` between attempts while none
+    /// answers. A request that went out and got no reply is sent once more only when
+    /// `resend_to_replacement` and a different daemon has since taken over (the turn carries
+    /// an idempotency key, so it never runs twice).
+    fn request<T>(
+        &self,
+        waits: &[Duration],
+        resend_to_replacement: bool,
+        f: impl Fn(&ControlClient) -> Result<T, String>,
+    ) -> Result<T, LinkError> {
+        let classify = |e: String| {
+            if e.starts_with("HTTP ") {
+                LinkError::Failed(e)
+            } else {
+                LinkError::Unknown(e)
+            }
+        };
+        let mut waits = waits.iter();
+        loop {
+            let Some(desc) = read_descriptor(&self.root) else {
+                if let Some(wait) = waits.next() {
+                    std::thread::sleep(*wait);
+                    continue;
+                }
+                return Err(LinkError::DaemonDown(format!(
+                    "No daemon is running for {}: {} has no state/daemon.json.",
+                    self.agent,
+                    self.root.display()
+                )));
+            };
+            let error = match f(&Self::client(&desc)) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            if never_connected(&error) {
+                if let Some(wait) = waits.next() {
+                    std::thread::sleep(*wait);
+                    continue;
+                }
+                return Err(LinkError::DaemonDown(format!(
+                    "The daemon {}'s state/daemon.json names at {} did not answer: {error}",
+                    self.agent, desc.addr
+                )));
+            }
+            if error.starts_with("HTTP ") || !resend_to_replacement {
+                return Err(classify(error));
+            }
+            return match read_descriptor(&self.root).filter(|now| *now != desc) {
+                Some(now) => f(&Self::client(&now)).map_err(classify),
+                None => Err(LinkError::Unknown(error)),
+            };
+        }
+    }
+
+    fn cursor_path(&self) -> PathBuf {
+        let digest = Sha256::digest(self.session.as_bytes());
+        let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        self.root
+            .join("state")
+            .join("mcp-check-response")
+            .join(format!("{name}.json"))
+    }
+
+    fn seen(&self) -> Option<usize> {
+        let text = std::fs::read_to_string(self.cursor_path()).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v["seen"].as_u64().map(|n| n as usize)
+    }
+
+    fn mark_seen(&self, count: usize) -> Result<(), String> {
+        let path = self.cursor_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = json!({"session": self.session, "seen": count}).to_string();
+        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// This conversation's messages as `(role, text)`, redacted, read from the bundle.
+    fn messages(&self) -> Result<Vec<(String, String)>, String> {
+        let conv = self
+            .daemon
+            .read_conversation(&self.session)
+            .map_err(|e| e.to_string())?;
+        Ok(conv["messages"]
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .map(|m| {
+                        (
+                            m["role"].as_str().unwrap_or_default().to_string(),
+                            m["text"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn task_files(&self) -> Result<Vec<String>, String> {
+        let dir = self.root.join("tasks");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".md"))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Every diary line, oldest file first (by when each last changed), redacted.
+    fn diary_lines(&self) -> Result<Vec<String>, String> {
+        let mut entries = DeskRecord::new(&self.root)
+            .entries(DeskKind::Diary)
+            .map_err(|e| e.to_string())?;
+        let changed = |p: &Path| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        };
+        entries.sort_by_key(|e| (changed(&e.path), e.name.clone()));
+        let redactor = self.daemon.redactor();
+        Ok(entries
+            .iter()
+            .flat_map(|e| e.content.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| redactor.redact(l))
+            .collect())
+    }
+
+    fn mcp_line(&self) -> String {
+        let friend = match &self.friend {
+            Some(FriendBinding {
+                id, name: Some(n), ..
+            }) => format!("{n} ({id})"),
+            Some(f) => f.id.clone(),
+            None => "none".into(),
+        };
+        format!(
+            "mcp=ouro-v2 mcp-serve {}\tpid={}\tsession={}\tfriend={friend}\ttrust={}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            self.session,
+            trust_str(self.trust)
+        )
+    }
+
+    fn mcp_data(&self) -> Value {
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "session": self.session,
+            "friend": self.friend.as_ref().map(|f| json!({"id": f.id, "name": f.name})),
+            "trust": trust_str(self.trust),
+        })
+    }
+}
+
+impl V1Driver for V1Link {
+    fn converse(&self, message: &str) -> Result<TurnResult, LinkError> {
+        let seq = self.key_seq.fetch_add(1, Ordering::Relaxed);
+        let mut body = json!({
+            "message": message,
+            "lane": self.lane.as_str(),
+            "trust": trust_str(self.trust),
+            "inbound_key": format!("mcp-v1:{}:{}-{seq}", self.session, self.key_nonce),
+            "transport": "mcp",
+        });
+        if let Some(f) = &self.friend {
+            body["friend_id"] = json!(f.id);
+            if let Some(name) = &f.name {
+                body["sender_name"] = json!(name);
+            }
+        }
+        let v = self.request(&self.reconnect, true, |c| {
+            c.post_message(&self.session, &body)
+        })?;
+        let status = v["status"].as_str().unwrap_or("completed").to_string();
+        if status != "in_progress" {
+            // The reply comes back here, so check_response does not return it again.
+            if let Ok(all) = self.messages() {
+                let _ = self.mark_seen(all.len());
+            }
+        }
+        Ok(TurnResult {
+            status,
+            text: v["text"].as_str().unwrap_or_default().to_string(),
+            approval: v.get("approval").filter(|a| !a.is_null()).cloned(),
+        })
+    }
+
+    fn pending(&self) -> Result<Vec<String>, String> {
+        let all = self.messages()?;
+        let start = match self.seen() {
+            Some(seen) => seen.min(all.len()),
+            // Never checked: what the agent said after the last message it was sent.
+            None => all
+                .iter()
+                .rposition(|(role, _)| role == "user")
+                .map_or(0, |i| i + 1),
+        };
+        let fresh = all[start..]
+            .iter()
+            .filter(|(role, text)| role == "assistant" && !text.trim().is_empty())
+            .map(|(_, text)| text.clone())
+            .collect();
+        self.mark_seen(all.len())?;
+        Ok(fresh)
+    }
+
+    fn status(&self) -> ReadReply {
+        let live = self.request(&[], false, |c| Ok((c.health()?, c.status()?)));
+        let (health, status) = match live {
+            Ok(pair) => pair,
+            Err(e) => {
+                let reason = match e {
+                    LinkError::DaemonDown(d) | LinkError::Unknown(d) | LinkError::Failed(d) => d,
+                };
+                let text = [
+                    format!("agent={}\tdaemon=not-running", self.agent),
+                    reason.clone(),
+                    format!(
+                        "fix: start it with `ouro-v2 up --agent {}` (or restart its launchd job); \
+                         until then the conversation tools answer daemon-not-running",
+                        self.agent
+                    ),
+                    self.mcp_line(),
+                ]
+                .join("\n");
+                return ReadReply {
+                    text,
+                    data: json!({
+                        "agent": self.agent,
+                        "daemon": {"running": false, "error": reason},
+                        "mcp": self.mcp_data(),
+                    }),
+                };
+            }
+        };
+        let engine = format!(
+            "{} {}",
+            health["engine"]["name"].as_str().unwrap_or("ouroboros-v2"),
+            health["engine"]["version"].as_str().unwrap_or("?")
+        );
+        let mut first = format!(
+            "agent={}\tdaemon=running\tstatus={}\tengine={engine}\tpid={}\tuptime={}",
+            self.agent,
+            status["status"].as_str().unwrap_or("unknown"),
+            health["pid"],
+            human_duration(health["uptime_ms"].as_u64().unwrap_or(0)),
+        );
+        if health["paused"] == true {
+            first.push_str("\tpaused=true");
+        }
+        let turns = status["active_turns"].as_array().map_or(0, Vec::len);
+        let work = format!(
+            "work: {turns} turn(s) running, {} approval(s) waiting, {} job(s) running",
+            status["pending_approvals"].as_u64().unwrap_or(0),
+            status["running_jobs"].as_u64().unwrap_or(0),
+        );
+        let senses: Vec<String> = status["senses"]["senses"]
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter(|s| s["enabled"] == true)
+                    .map(|s| {
+                        format!(
+                            "{} {}",
+                            s["id"].as_str().unwrap_or("?"),
+                            s["status"].as_str().unwrap_or("unknown")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut lines = vec![first, work];
+        if !senses.is_empty() {
+            lines.push(format!("senses: {}", senses.join(", ")));
+        }
+        if let Some(message) = status["message"].as_str() {
+            lines.push(message.to_string());
+        }
+        lines.push(self.mcp_line());
+        ReadReply {
+            text: lines.join("\n"),
+            data: json!({
+                "agent": self.agent,
+                "daemon": {
+                    "running": true,
+                    "pid": health["pid"],
+                    "engine": health["engine"],
+                    "uptime_ms": health["uptime_ms"],
+                    "paused": health["paused"],
+                },
+                "status": status,
+                "mcp": self.mcp_data(),
+            }),
+        }
+    }
+
+    fn catchup(&self) -> Result<ReadReply, String> {
+        let sessions =
+            crate::memory_cli::saved_sessions(&self.daemon).map_err(|e| e.to_string())?;
+        let recent: Vec<Value> = sessions.into_iter().take(RECENT_SESSIONS).collect();
+        let mut lines = Vec::new();
+        if recent.is_empty() {
+            lines.push("No recent sessions".to_string());
+        } else {
+            lines.push(format!("Recent sessions ({}):", recent.len()));
+            for s in &recent {
+                let mut line = format!(
+                    "  - {} ({}, {} messages)",
+                    s["id"].as_str().unwrap_or("?"),
+                    s["updated_at"].as_str().unwrap_or("unknown"),
+                    s["message_count"]
+                );
+                if let (Some(role), Some(last)) =
+                    (s["last_role"].as_str(), s["last_message"].as_str())
+                    && !last.trim().is_empty()
+                {
+                    line.push_str(&format!(": {role}: {}", one_line(last, 100)));
+                }
+                lines.push(line);
+            }
+        }
+        let running = self.request(&[], false, ControlClient::status);
+        let background = match &running {
+            Ok(status) => {
+                let turns: Vec<&str> = status["active_turns"]
+                    .as_array()
+                    .map(|all| {
+                        all.iter()
+                            .filter_map(|t| t["session_id"].as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let jobs = status["running_jobs"].as_u64().unwrap_or(0);
+                if turns.is_empty() {
+                    lines.push(format!("Running now: no turns, {jobs} job(s)."));
+                } else {
+                    lines.push(format!(
+                        "Running now: {} turn(s) ({}), {jobs} job(s).",
+                        turns.len(),
+                        turns.join(", ")
+                    ));
+                }
+                json!({"daemon": "running", "active_turns": turns, "running_jobs": jobs})
+            }
+            Err(_) => {
+                lines.push(
+                    "The daemon is not running, so no background work is running now.".into(),
+                );
+                json!({"daemon": "not-running"})
+            }
+        };
+        Ok(ReadReply {
+            text: lines.join("\n"),
+            data: json!({"recentSessions": recent, "background": background}),
+        })
+    }
+
+    fn context(&self) -> Result<ReadReply, String> {
+        let diary = self.diary_lines()?;
+        let tasks = self.task_files()?;
+        let sessions = crate::memory_cli::saved_sessions(&self.daemon)
+            .map_err(|e| e.to_string())?
+            .len();
+        let newest: Vec<String> = diary
+            .iter()
+            .skip(diary.len().saturating_sub(DIARY_LINES))
+            .cloned()
+            .collect();
+        let mut lines = vec![format!(
+            "agent={}\tdiaryLines={}\ttasks={}\tsessions={sessions}",
+            self.agent,
+            diary.len(),
+            tasks.len()
+        )];
+        if newest.is_empty() {
+            lines.push("The diary is empty.".into());
+        } else {
+            lines.push("Newest diary lines:".into());
+            lines.extend(newest.iter().map(|l| format!("  {l}")));
+        }
+        Ok(ReadReply {
+            text: lines.join("\n"),
+            data: json!({
+                "agent": self.agent,
+                "hasDiaryEntries": !diary.is_empty(),
+                "factCount": diary.len(),
+                "recordSummary": (!newest.is_empty()).then(|| newest.join("\n")),
+                "taskCount": tasks.len(),
+                "sessionCount": sessions,
+            }),
+        })
+    }
+
+    fn search_facts(&self, query: &str) -> Result<ReadReply, String> {
+        let found = self.daemon.search(query);
+        let matches = found["matches"].as_array().cloned().unwrap_or_default();
+        let mut lines = vec![if matches.is_empty() {
+            "No matches found".to_string()
+        } else {
+            format!("Found {} matches", matches.len())
+        }];
+        for m in matches.iter().take(SEARCH_LINES) {
+            let source = m["source"].as_str().unwrap_or("?");
+            let at = m["line"]
+                .as_u64()
+                .map(|l| format!(":{l}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "[{source}{at}] {}",
+                one_line(m["snippet"].as_str().unwrap_or_default(), 240)
+            ));
+        }
+        Ok(ReadReply {
+            text: lines.join("\n"),
+            data: json!({"query": query, "matches": matches, "truncated": found["truncated"]}),
+        })
+    }
+
+    fn tasks(&self) -> Result<ReadReply, String> {
+        let files = self.task_files()?;
+        let active: Vec<&String> = files
+            .iter()
+            .filter(|f| {
+                let l = f.to_lowercase();
+                l.contains("doing") && !l.contains("done")
+            })
+            .collect();
+        let shown: Vec<&String> = if active.is_empty() {
+            files.iter().collect()
+        } else {
+            active.clone()
+        };
+        let tasks: Vec<Value> = shown
+            .iter()
+            .map(|name| {
+                let first = std::fs::read_to_string(self.root.join("tasks").join(name))
+                    .ok()
+                    .and_then(|t| {
+                        t.lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                json!({"name": name, "statusLine": first})
+            })
+            .collect();
+        let text = if tasks.is_empty() {
+            format!("No active tasks for {}", self.agent)
+        } else {
+            let names: Vec<&str> = shown.iter().map(|s| s.as_str()).collect();
+            format!("Tasks ({}): {}", names.len(), names.join(", "))
+        };
+        Ok(ReadReply {
+            text,
+            data: json!({"tasks": tasks, "activeCount": active.len(), "totalCount": files.len()}),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn bundle(dir: &Path) -> PathBuf {
+        let root = dir.join("keeper.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"},
+                "senses": {"cli": {"enabled": true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        std::fs::write(
+            root.join("friends/0e2b9e85-aaaa.json"),
+            json!({
+                "id": "0e2b9e85-aaaa",
+                "name": "Ari",
+                "trustLevel": "family",
+                "externalIds": [{"provider": "local", "externalId": "ari@laptop"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn a_friend_is_found_by_id_name_or_local_handle_and_kept_when_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        for raw in ["0e2b9e85-aaaa", "ari", "ARI", "local-ari", "ari@laptop"] {
+            let f = resolve_friend(&root, raw);
+            assert_eq!(f.id, "0e2b9e85-aaaa", "{raw}");
+            assert_eq!(f.name.as_deref(), Some("Ari"));
+            assert_eq!(f.trust, Some(Trust::Family));
+        }
+        let unknown = resolve_friend(&root, "f-999");
+        assert_eq!(
+            unknown,
+            FriendBinding {
+                id: "f-999".into(),
+                name: None,
+                trust: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_friend_sets_trust_unless_trust_is_given_and_names_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let ari = resolve_friend(&root, "ari");
+        let link = V1Link::new(
+            Arc::clone(&daemon),
+            Some(ari.clone()),
+            "k1",
+            LaneName::Outward,
+            None,
+        );
+        assert_eq!(link.trust, Trust::Family);
+        assert_eq!(link.session(), "mcp:0e2b9e85-aaaa:k1");
+        let link = V1Link::new(
+            Arc::clone(&daemon),
+            Some(ari),
+            "k1",
+            LaneName::Outward,
+            Some(Trust::Acquaintance),
+        );
+        assert_eq!(link.trust, Trust::Acquaintance);
+        let link = V1Link::new(daemon, None, "k2", LaneName::Outward, None);
+        assert_eq!(
+            (link.trust, link.session()),
+            (Trust::Friend, "mcp:local:k2")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_key_comes_from_an_ancestor_claude_session_or_is_random() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let parent = ancestors()[0];
+        std::fs::write(
+            sessions.join(format!("{parent}.json")),
+            json!({"sessionId": "claude-session-1"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(session_key(Some(dir.path())), "claude-session-1");
+        let empty = tempfile::tempdir().unwrap();
+        let a = session_key(Some(empty.path()));
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, session_key(None));
+    }
+
+    #[test]
+    fn without_a_daemon_turns_say_the_daemon_is_down_and_status_says_so_truthfully() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let link = V1Link::new(daemon, None, "k", LaneName::Outward, None)
+            .with_reconnect_delays(vec![Duration::from_millis(1)]);
+        match link.converse("hi") {
+            Err(LinkError::DaemonDown(d)) => assert!(d.contains("no state/daemon.json"), "{d}"),
+            other => panic!("{other:?}"),
+        }
+        // A daemon.json left behind by a daemon that is gone.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        ouro_daemon::write_descriptor(
+            &root,
+            &DaemonDescriptor {
+                pid: 1,
+                addr: addr.clone(),
+                token: "t".into(),
+                agent: "keeper".into(),
+                started_at_ms: 1,
+                sense_socket: None,
+            },
+        )
+        .unwrap();
+        match link.converse("hi") {
+            Err(LinkError::DaemonDown(d)) => assert!(d.contains(&addr), "{d}"),
+            other => panic!("{other:?}"),
+        }
+        let status = link.status();
+        assert!(
+            status
+                .text
+                .starts_with("agent=keeper\tdaemon=not-running\n"),
+            "{}",
+            status.text
+        );
+        assert!(status.text.contains("ouro-v2 up --agent keeper"));
+        assert_eq!(status.data["daemon"]["running"], false);
+    }
+
+    #[test]
+    fn read_tools_answer_from_the_bundle_without_a_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let diary = root.join("desk/_record/diary");
+        std::fs::create_dir_all(&diary).unwrap();
+        let many: String = (1..=12).map(|i| format!("line {i}\n\n")).collect();
+        std::fs::write(diary.join("days.md"), many).unwrap();
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::write(
+            root.join("tasks/2026-12-01-doing-launch.md"),
+            "\n# Launch\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tasks/2026-11-01-planning-old.md"), "# Old").unwrap();
+        std::fs::write(root.join("tasks/notes.txt"), "not a task").unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let link = V1Link::new(daemon, None, "k", LaneName::Outward, None);
+
+        let ctx = link.context().unwrap();
+        assert!(
+            ctx.text
+                .starts_with("agent=keeper\tdiaryLines=12\ttasks=2\tsessions=0"),
+            "{}",
+            ctx.text
+        );
+        assert!(ctx.text.contains("  line 3\n") && !ctx.text.contains("line 2\n"));
+        assert_eq!(ctx.data["factCount"], 12);
+        assert!(
+            ctx.data["recordSummary"]
+                .as_str()
+                .unwrap()
+                .ends_with("line 12")
+        );
+
+        let tasks = link.tasks().unwrap();
+        assert_eq!(tasks.text, "Tasks (1): 2026-12-01-doing-launch.md");
+        assert_eq!(tasks.data["tasks"][0]["statusLine"], "# Launch");
+        assert_eq!(tasks.data["totalCount"], 2);
+
+        let found = link.search_facts("line 1").unwrap();
+        assert!(found.text.starts_with("Found 4 matches"), "{}", found.text);
+        assert!(
+            found.text.contains("[desk/diary/days.md:1] line 1"),
+            "{}",
+            found.text
+        );
+        assert_eq!(
+            link.search_facts("nowhere").unwrap().text,
+            "No matches found"
+        );
+
+        let catchup = link.catchup().unwrap();
+        assert!(
+            catchup.text.starts_with("No recent sessions"),
+            "{}",
+            catchup.text
+        );
+        assert!(catchup.text.contains("daemon is not running"));
+        assert_eq!(link.pending().unwrap(), Vec::<String>::new());
+    }
+}
