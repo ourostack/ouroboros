@@ -134,6 +134,8 @@ struct Lab {
     rendezvous: Rendezvous,
     /// The running turn's token, for tools that steer or cancel it.
     turn: CancelToken,
+    /// The step log as `peek_steps` saw it while it ran.
+    peeked: Mutex<Vec<StepNote>>,
 }
 
 impl Lab {
@@ -146,6 +148,7 @@ impl Lab {
             peak: AtomicUsize::new(0),
             rendezvous: Rendezvous::default(),
             turn,
+            peeked: Mutex::default(),
         }
     }
 
@@ -194,6 +197,10 @@ impl ToolExecutor for Lab {
             ToolDescriptor::new("read", "read", json!({})),
             ToolDescriptor::new("poll_status", "poll", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
+            ToolDescriptor::new("host_note", "note for the turn", json!({}))
+                .with_effect(Effect::Write, false),
+            ToolDescriptor::new("peek_steps", "read the step log", json!({}))
+                .with_effect(Effect::Write, false),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
             ToolDescriptor::new("stop", "cancel the turn", json!({}))
                 .with_effect(Effect::Write, false),
@@ -246,6 +253,14 @@ impl ToolExecutor for Lab {
                 }
             }
             "poll_status" => ToolOutcome::ok("pending"),
+            "host_note" => {
+                self.turn.note(input["text"].as_str().unwrap());
+                ToolOutcome::ok("noted")
+            }
+            "peek_steps" => {
+                *self.peeked.lock().unwrap() = cancel.steps();
+                ToolOutcome::ok("peeked")
+            }
             "steer" => {
                 self.turn.steer(input["text"].as_str().unwrap());
                 ToolOutcome::ok("noted")
@@ -745,6 +760,84 @@ fn guidance_that_arrives_with_the_final_reply_stays_queued_for_the_host() {
             .iter()
             .all(|m| !texts(m).contains(&"one more thing".to_string()))
     );
+}
+
+#[test]
+fn a_host_note_reaches_the_next_step_without_preempting_a_consequential_call() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("n1", "host_note", json!({"text": "[host] you already told them: on it"})),
+            ("d1", "deploy", json!({})),
+        ]),
+        say("deployed"),
+    ]));
+    let mut history = Vec::new();
+    let out = rig.run(&cfg(), &mut history);
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "deployed"));
+    assert_eq!(
+        tool_results(&history[2]),
+        [
+            result("n1", "noted", false),
+            result("d1", "deployed", false)
+        ]
+    );
+    assert!(rig.tools.started("d1"), "a note never preempts a call");
+    let second = &rig.model.requests()[1];
+    assert_eq!(
+        texts(second.messages.last().unwrap()),
+        ["[host] you already told them: on it"]
+    );
+    assert!(rig.events("tool_calls_preempted").is_empty());
+    assert!(rig.events("turn_steered").is_empty());
+    assert_eq!(rig.events("turn_noted").len(), 1);
+    assert!(rig.cancel.take_notes().is_empty());
+}
+
+#[test]
+fn the_step_log_shows_the_running_call_with_a_redacted_gist_and_ends_it() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[(
+            "s1",
+            "peek_steps",
+            json!({"command": "ssh   mini\n  'uptime'", "token": "x"}),
+        )]),
+        calls(&[("r1", "read", json!({"tag": "a"}))]),
+        say("ok"),
+    ]));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    let peeked = rig.tools.peeked.lock().unwrap().clone();
+    assert_eq!(peeked.len(), 1);
+    assert_eq!(peeked[0].tool, "peek_steps");
+    assert_eq!(peeked[0].gist, "ssh mini 'uptime'");
+    assert_eq!(peeked[0].ended_ms, None, "it was still running when it looked");
+    let steps = rig.cancel.steps();
+    assert_eq!(
+        steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>(),
+        ["peek_steps", "read"]
+    );
+    assert!(steps.iter().all(|s| s.ended_ms.is_some()));
+    assert_eq!(steps[1].gist, r#"{"tag":"a"}"#);
+}
+
+#[test]
+fn the_step_log_keeps_only_the_most_recent_calls_and_is_shared_by_clones() {
+    let token = CancelToken::new();
+    let host = token.clone();
+    for n in 0..(STEP_LOG_LEN as u64 + 3) {
+        let id = token.step_started("read", &format!("#{n}"), n);
+        token.step_finished(id, n + 1);
+    }
+    let steps = host.steps();
+    assert_eq!(steps.len(), STEP_LOG_LEN);
+    assert_eq!(steps[0].gist, "#3");
+    let child = host.child();
+    let id = child.step_started("shell", "long", 100);
+    assert_eq!(token.steps().last().unwrap().id, id);
+    assert_eq!(token.steps().last().unwrap().ended_ms, None);
+    token.note("  ");
+    token.note("said hi");
+    assert_eq!(child.take_notes(), ["said hi"]);
 }
 
 // ---- Step checkpoints ----
