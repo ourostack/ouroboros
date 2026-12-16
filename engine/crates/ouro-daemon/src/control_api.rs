@@ -1440,8 +1440,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The turn a request body asks for: `message` (or `text`), and optional `lane`, `trust` and
-/// `inbound_key`. `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
+/// The turn a request body asks for: `message` (or `text`), and optional `lane`, `trust`,
+/// `inbound_key`, and who it came from and how: `transport` (such as `mcp`; `cli` when absent),
+/// `friend_id` and `sender_name`, which the turn's evidence names. `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
 fn turn_request(
     state: &ServerState,
     session: &str,
@@ -1465,10 +1466,17 @@ fn turn_request(
     let mut turn_req = TurnRequest::new(session, message);
     turn_req.lane = lane;
     turn_req.trust = trust;
-    turn_req.inbound_key = body
-        .get("inbound_key")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    turn_req.inbound_key = text("inbound_key");
+    turn_req.transport = text("transport");
+    turn_req.friend_id = text("friend_id");
+    turn_req.sender_name = text("sender_name");
     Ok(turn_req)
 }
 
@@ -3004,6 +3012,104 @@ mod tests {
                 "code": "cancelled",
                 "message": "the turn was stopped before it finished",
             }})
+        );
+    }
+
+    /// Records the latest user message each model call sees, then answers as `SyntheticModel`.
+    struct Witness(Mutex<Vec<String>>);
+
+    impl ModelExecutor for Witness {
+        fn complete(
+            &self,
+            request: &ouro_core::ModelRequest,
+            cancel: &ouro_core::CancelToken,
+        ) -> std::result::Result<ouro_core::ModelStream, ouro_core::ModelError> {
+            let said = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ouro_core::Role::User)
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ouro_core::ContentBlock::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            lock(&self.0).push(said);
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    #[test]
+    fn a_message_names_its_transport_and_sender_and_the_journal_keeps_the_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let witness = Arc::new(Witness(Mutex::new(Vec::new())));
+        let server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::clone(&witness) as Arc<dyn ModelExecutor>,
+            None,
+            ControlConfig {
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        let reply = server
+            .client()
+            .post_message(
+                "mcp:f-1:abc",
+                &json!({
+                    "message": "status of the launch?",
+                    "trust": "family",
+                    "transport": "mcp",
+                    "friend_id": "f-1",
+                    "sender_name": "Ari",
+                    "inbound_key": "mcp-v1:abc:1",
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["status"], "completed", "{reply}");
+        let seen = lock(&witness.0).clone();
+        let first = seen.first().expect("the model ran");
+        assert!(first.contains("sense: mcp"), "{first}");
+        assert!(first.contains("sender: Ari (friend_id: f-1)"), "{first}");
+        assert!(first.contains("trust: Family"), "{first}");
+
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        let transport: String = db
+            .query_row(
+                "SELECT transport FROM inbound_journal WHERE idempotency_key = 'mcp-v1:abc:1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(transport, "mcp");
+
+        server
+            .client()
+            .post_message(
+                "desk",
+                &json!({"message": "plain", "inbound_key": "plain-1"}),
+            )
+            .unwrap();
+        let transport: String = db
+            .query_row(
+                "SELECT transport FROM inbound_journal WHERE idempotency_key = 'plain-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            transport, "cli",
+            "a message that names no transport stays cli"
         );
     }
 }

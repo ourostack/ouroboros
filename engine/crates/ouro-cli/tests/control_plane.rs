@@ -299,3 +299,227 @@ fn mcp_serve_resends_a_lost_turn_to_the_live_daemon_with_the_same_key() {
         "the retry reuses the key"
     );
 }
+
+/// A bundle whose lanes run offline, with Ari among its friends.
+fn synthetic_bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("keeper.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    std::fs::write(
+        root.join("agent.json"),
+        json!({
+            "name": "keeper",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+    std::fs::write(
+        root.join("friends/ari.json"),
+        json!({"id": "0e2b9e85-ari", "name": "Ari", "trustLevel": "family"}).to_string(),
+    )
+    .unwrap();
+    root
+}
+
+/// Stdin for an MCP client that sends one message at a time, each request only after the
+/// reply to the one before it, and closes once the last reply is in.
+struct OneAtATime {
+    messages: Vec<Value>,
+    next: usize,
+    pending: Cursor<Vec<u8>>,
+    awaiting: Option<Value>,
+    out: Captured,
+}
+
+impl Read for OneAtATime {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.pending.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if let Some(id) = self.awaiting.take() {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < deadline && !self.out.replies().iter().any(|r| r["id"] == id)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let Some(message) = self.messages.get(self.next) else {
+                return Ok(0);
+            };
+            self.next += 1;
+            self.awaiting = message.get("id").cloned();
+            self.pending = Cursor::new(format!("{message}\n").into_bytes());
+        }
+    }
+}
+
+/// Runs `mcp-serve` over stdio with `args`, makes `calls` one after another as `tools/call`
+/// requests after the handshake, and returns each reply's `result` in order.
+fn mcp_session(args: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut messages = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    for (i, (name, arguments)) in calls.iter().enumerate() {
+        messages.push(
+            json!({"jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}),
+        );
+    }
+    let out = Captured::default();
+    let mut stdin = OneAtATime {
+        messages,
+        next: 0,
+        pending: Cursor::new(Vec::new()),
+        awaiting: None,
+        out: out.clone(),
+    };
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let result = run_with(&args, &mut stdin, Some(Box::new(out.clone())));
+    assert_eq!(result.exit, EXIT_DONE, "{}", result.stderr);
+    let replies = out.replies();
+    (0..calls.len())
+        .map(|i| {
+            replies
+                .iter()
+                .find(|r| r["id"] == json!(i + 2))
+                .unwrap_or_else(|| panic!("no reply to call {i}: {replies:?}"))["result"]
+                .clone()
+        })
+        .collect()
+}
+
+fn reply_text(result: &Value) -> String {
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(ouro_daemon::Daemon::open(&root).unwrap());
+    let server = ouro_daemon::ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::new(ouro_daemon::SyntheticModel),
+        None,
+        ouro_daemon::ControlConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        root.join("state/daemon.json").exists(),
+        "the daemon says where it listens"
+    );
+
+    let b = root.to_str().unwrap();
+    let results = mcp_session(
+        &["mcp-serve", "--bundle", b, "--friend", "ari"],
+        &[
+            ("status", json!({})),
+            ("send_message", json!({"message": "are you there?"})),
+            (
+                "request_decision",
+                json!({"topic": "ship it?", "options": "yes, no"}),
+            ),
+            ("check_response", json!({})),
+            ("report_blocker", json!({})),
+            ("mailbox_send", json!({"kind": "know", "subject": "hi"})),
+            ("catchup", json!({})),
+        ],
+    );
+
+    let status = reply_text(&results[0]);
+    assert!(
+        status.starts_with("agent=keeper\tdaemon=running\tstatus=ready\tengine=ouroboros-v2 "),
+        "{status}"
+    );
+    assert!(
+        status.contains("friend=Ari (0e2b9e85-ari)\ttrust=family"),
+        "{status}"
+    );
+    assert_eq!(results[0]["structuredContent"]["daemon"]["running"], true);
+
+    assert_ne!(results[1]["isError"], true, "{}", results[1]);
+    assert_eq!(reply_text(&results[1]), "synthetic reply: are you there?");
+    assert_eq!(
+        reply_text(&results[2]),
+        "synthetic reply: [request_decision] ship it?\n\noptions: yes, no"
+    );
+    assert_eq!(
+        reply_text(&results[3]),
+        "no pending messages",
+        "replies already returned do not come back"
+    );
+    assert!(reply_text(&results[4]).starts_with("[missing-blocker]"));
+    let retired = reply_text(&results[5]);
+    assert!(retired.starts_with("[not-in-v2]") && retired.contains("request_decision"));
+    let catchup = reply_text(&results[6]);
+    assert!(
+        catchup.starts_with("Recent sessions (1):\n  - mcp:0e2b9e85-ari:"),
+        "{catchup}"
+    );
+    assert!(catchup.contains("Running now: no turns"), "{catchup}");
+
+    // Both turns ran in the daemon, in one conversation bound to Ari.
+    let listing = daemon.list_conversations().unwrap();
+    let conversations = listing["conversations"].as_array().unwrap();
+    assert_eq!(conversations.len(), 1, "{listing}");
+    let id = conversations[0]["id"].as_str().unwrap();
+    assert!(id.starts_with("mcp:0e2b9e85-ari:"), "{id}");
+    let said: Vec<&str> = conversations[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["text"].as_str())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "are you there?",
+            "[request_decision] ship it?\n\noptions: yes, no"
+        ]
+    );
+    drop(server);
+}
+
+#[test]
+fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let results = mcp_session(
+        &["mcp-serve", "--bundle", b],
+        &[
+            ("status", json!({})),
+            ("ouro_send_message", json!({"message": "hello"})),
+            ("get_task", json!({})),
+        ],
+    );
+    let status = reply_text(&results[0]);
+    assert!(
+        status.starts_with("agent=keeper\tdaemon=not-running\n"),
+        "{status}"
+    );
+    let turn = reply_text(&results[1]);
+    assert_eq!(results[1]["isError"], true, "{turn}");
+    assert!(
+        turn.contains("no daemon is running for this bundle"),
+        "{turn}"
+    );
+    assert_eq!(reply_text(&results[2]), "No active tasks for keeper");
+    assert!(
+        !root.join("state/sessions").exists(),
+        "nothing ran in this process: {:?}",
+        std::fs::read_dir(root.join("state")).map(|d| d.count())
+    );
+}

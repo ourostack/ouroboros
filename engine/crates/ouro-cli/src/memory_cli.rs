@@ -609,7 +609,7 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
 
 /// Every saved session, most recently changed first, each under its canonical id with its
 /// message count, when it last changed and its last message (which the daemon redacts).
-fn saved_sessions(daemon: &Daemon) -> Result<Vec<Value>, DaemonError> {
+pub(crate) fn saved_sessions(daemon: &Daemon) -> Result<Vec<Value>, DaemonError> {
     let listing = daemon.list_conversations()?;
     let mut sessions: Vec<Value> = listing["conversations"]
         .as_array()

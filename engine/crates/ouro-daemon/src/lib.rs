@@ -4862,7 +4862,7 @@ impl Daemon {
         let payload = json!({"session": req.session, "message": req.message});
         arc.record_inbound(
             &InboundEvent {
-                transport: "cli",
+                transport: turn_sense(req),
                 idempotency_key: &key,
                 payload: &payload,
             },

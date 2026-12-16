@@ -4,6 +4,7 @@ mod conn;
 mod http;
 mod ouro;
 mod types;
+mod v1;
 
 pub use conn::{serve_in_memory, serve_stdio};
 pub use http::{DEFAULT_MAX_BODY, HttpServer};
@@ -12,6 +13,7 @@ pub use ouro::{
     TurnDriver, TurnResult,
 };
 pub use types::*;
+pub use v1::{LinkError, ReadReply, V1Backend, V1Driver};
 
 use crate::jsonrpc::{
     INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RpcError,

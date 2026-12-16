@@ -16,6 +16,7 @@ pub mod chat;
 mod doctor_fix;
 mod memory_cli;
 mod serve;
+mod serve_v1;
 pub mod updater;
 
 use ax::{
@@ -215,6 +216,10 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
     Flag::str_opt(
         "token",
         "Bearer token for --http mode (mints random if omitted)",
+    ),
+    Flag::str_opt(
+        "friend",
+        "Friend this server speaks for (id, name or local handle in friends/): v1 tools' turns carry it, at its trust unless --trust is given",
     ),
 ];
 
@@ -3836,70 +3841,88 @@ fn execute(
             }
         }
         "mcp-serve" => {
+            let daemon = Arc::new(daemon);
+            let agent = daemon.bundle().agent.name.clone();
             let live_client = live_client_for(daemon.bundle().root());
+            // An in-process runtime only when asked for one (a synthetic model or a credential
+            // given here) and no daemon runs; otherwise every turn goes to the daemon.
+            let own_runtime =
+                has(p, "synthetic") || has(p, "credential-file") || has(p, "allow-env");
+            let driver = match live_client {
+                Some((desc, client)) => {
+                    serve::make_live_mcp_driver(Arc::clone(&daemon), desc, client, lane, trust)
+                }
+                None if own_runtime => {
+                    let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
+                        Ok(m) => m,
+                        Err(o) => {
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            return Ok(ExecResult::Outcome { outcome: o, text });
+                        }
+                    };
+                    serve::make_standalone_mcp_driver(Arc::clone(&daemon), model, lane, trust)
+                }
+                None => serve::make_detached_mcp_driver(Arc::clone(&daemon), lane, trust),
+            };
+            let friend =
+                flag(p, "friend").map(|f| serve_v1::resolve_friend(daemon.bundle().root(), f));
+            let link = serve_v1::V1Link::new(
+                Arc::clone(&daemon),
+                friend,
+                &serve_v1::session_key(user_home_dir().as_deref()),
+                lane,
+                flag(p, "trust").map(|_| trust),
+            );
             if let Some(addr) = flag(p, "http") {
-                let driver = match live_client {
-                    Some((desc, client)) => {
-                        serve::make_live_mcp_driver(daemon, desc, client, lane, trust)
-                    }
-                    None => {
-                        let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
-                            Ok(m) => m,
-                            Err(o) => {
-                                let text = o
-                                    .error
-                                    .as_ref()
-                                    .map(|s| error_line(TOOL_NAME, s))
-                                    .unwrap_or_default();
-                                return Ok(ExecResult::Outcome { outcome: o, text });
-                            }
-                        };
-                        serve::make_standalone_mcp_driver(daemon, model, lane, trust)
-                    }
-                };
                 let token = flag(p, "token")
                     .map(str::to_string)
                     .unwrap_or_else(|| random_hex(&OsRng, 24));
-                return Ok(match serve::serve_mcp_http(addr, driver, Some(token)) {
-                    Ok(server) => {
-                        let url = server.url();
-                        let mut out = OutcomeBuilder::done(
-                            "mcp-serve",
-                            format!("MCP Streamable HTTP server bound at {url}."),
-                        );
-                        out.data = Some(json!({"url": url, "auth": "bearer"}));
-                        ExecResult::Outcome {
-                            text: format!("mcp-serve http listening on {url}"),
-                            outcome: Box::new(out),
+                return Ok(
+                    match serve::serve_mcp_http(addr, driver, link, &agent, Some(token)) {
+                        Ok(server) => {
+                            let url = server.url();
+                            let mut out = OutcomeBuilder::done(
+                                "mcp-serve",
+                                format!("MCP Streamable HTTP server bound at {url}."),
+                            );
+                            out.data = Some(json!({"url": url, "auth": "bearer"}));
+                            ExecResult::Outcome {
+                                text: format!("mcp-serve http listening on {url}"),
+                                outcome: Box::new(out),
+                            }
                         }
-                    }
-                    Err(e) => {
-                        let o = OutcomeBuilder::failed(
-                            "mcp-serve",
-                            AxErrorShape {
-                                code: "serve_failed".into(),
-                                exit: EXIT_ERROR,
-                                thing: "mcp-serve".into(),
-                                problem: e.to_string(),
-                                fix: Some(
-                                    "pass a loopback address like `--http 127.0.0.1:0`".into(),
-                                ),
-                                actor: Some("agent-runnable".into()),
-                                valid: None,
-                                detail: None,
-                            },
-                        );
-                        let text = o
-                            .error
-                            .as_ref()
-                            .map(|s| error_line(TOOL_NAME, s))
-                            .unwrap_or_default();
-                        ExecResult::Outcome {
-                            outcome: Box::new(o),
-                            text,
+                        Err(e) => {
+                            let o = OutcomeBuilder::failed(
+                                "mcp-serve",
+                                AxErrorShape {
+                                    code: "serve_failed".into(),
+                                    exit: EXIT_ERROR,
+                                    thing: "mcp-serve".into(),
+                                    problem: e.to_string(),
+                                    fix: Some(
+                                        "pass a loopback address like `--http 127.0.0.1:0`".into(),
+                                    ),
+                                    actor: Some("agent-runnable".into()),
+                                    valid: None,
+                                    detail: None,
+                                },
+                            );
+                            let text = o
+                                .error
+                                .as_ref()
+                                .map(|s| error_line(TOOL_NAME, s))
+                                .unwrap_or_default();
+                            ExecResult::Outcome {
+                                outcome: Box::new(o),
+                                text,
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             let Some(writer) = stdout else {
                 let o = OutcomeBuilder::failed(
@@ -3927,26 +3950,7 @@ fn execute(
                     text,
                 });
             };
-            let driver = match live_client {
-                Some((desc, client)) => {
-                    serve::make_live_mcp_driver(daemon, desc, client, lane, trust)
-                }
-                None => {
-                    let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {
-                        Ok(m) => m,
-                        Err(o) => {
-                            let text = o
-                                .error
-                                .as_ref()
-                                .map(|s| error_line(TOOL_NAME, s))
-                                .unwrap_or_default();
-                            return Ok(ExecResult::Outcome { outcome: o, text });
-                        }
-                    };
-                    serve::make_standalone_mcp_driver(daemon, model, lane, trust)
-                }
-            };
-            match serve::serve_mcp(driver, stdin, writer) {
+            match serve::serve_mcp(driver, link, &agent, stdin, writer) {
                 Ok(()) => ExecResult::ProtocolDone,
                 Err(e) => {
                     let o = OutcomeBuilder::failed(
