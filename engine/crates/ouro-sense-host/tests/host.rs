@@ -1438,3 +1438,102 @@ fn wait_idle_waits_for_recovery_same_key_retry_before_returning() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     client.shutdown();
 }
+
+/// Hears each file by its name: `quiet` holds no speech, `broken` can't be heard.
+#[derive(Debug, Default)]
+struct NamedTranscriber(Mutex<Vec<String>>);
+
+impl ouro_sense_host::transcribe::Transcriber for NamedTranscriber {
+    fn transcribe(&self, audio: &std::path::Path) -> Result<String, String> {
+        let name = audio.file_name().unwrap().to_string_lossy().into_owned();
+        self.0.lock().unwrap().push(name.clone());
+        match name.as_str() {
+            "quiet.m4a" => Ok(String::new()),
+            "broken.m4a" => Err("whisper-cli failed (signal: 11)".into()),
+            _ => Ok(" call me back ".into()),
+        }
+    }
+}
+
+#[test]
+fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s = seen.clone();
+    let heard = Arc::new(NamedTranscriber::default());
+    let t = heard.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            *s.lock().unwrap() = req.text.clone();
+            TurnReply::Text("ok".into())
+        }),
+        |cfg| cfg.media.transcriber = Some(t),
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let m4a = b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00";
+    let att = |id: &str, mime: &str, name: &str| {
+        let path = rig.dir.path().join("staging").join(name);
+        std::fs::write(&path, m4a).unwrap();
+        AttachmentRef {
+            handle: format!("attachment:chat-dm:{id}"),
+            mime: mime.into(),
+            bytes: m4a.len() as u64,
+            name: Some(name.into()),
+            path: Some(path.to_string_lossy().into()),
+        }
+    };
+    let mut p = dm("voice-1", "");
+    p.content_blocks.clear();
+    p.attachments = vec![
+        att("a1", "audio/mp4", "Audio Message.m4a"),
+        att("a2", "audio/mp4", "quiet.m4a"),
+        att("a3", "audio/mp4", "broken.m4a"),
+        // Voice-note bytes under an image label are refused, not shown as an image.
+        att("a4", "image/heic", "fake.heic"),
+    ];
+    let png_path = png(rig.dir.path(), "pic.png");
+    p.attachments.push(AttachmentRef {
+        handle: "attachment:chat-dm:p1".into(),
+        mime: "image/png".into(),
+        bytes: 72,
+        name: Some("pic.png".into()),
+        path: Some(png_path),
+    });
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let text = seen.lock().unwrap().clone();
+    let lines: Vec<&str> = text.lines().collect();
+    let after = |handle: &str| {
+        let i = lines.iter().position(|l| l.contains(handle)).unwrap();
+        lines[i + 1]
+    };
+    assert!(
+        text.contains("\"Audio Message.m4a\" audio/mp4 16 bytes]"),
+        "{text}"
+    );
+    assert_eq!(
+        after("attachment:chat-dm:a1"),
+        "voice note (machine transcript; may mishear words): call me back"
+    );
+    assert_eq!(
+        after("attachment:chat-dm:a2"),
+        "[voice note: no speech heard]"
+    );
+    assert_eq!(
+        after("attachment:chat-dm:a3"),
+        "[voice note: no transcript, whisper-cli failed (signal: 11)]"
+    );
+    assert!(
+        text.contains(
+            "[attachment rejected: file content does not match claimed type `image/heic`]"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("attachment:chat-dm:p1"), "{text}");
+    assert_eq!(
+        *heard.0.lock().unwrap(),
+        vec!["Audio Message.m4a", "quiet.m4a", "broken.m4a"],
+        "only audio is transcribed"
+    );
+    client.shutdown();
+}

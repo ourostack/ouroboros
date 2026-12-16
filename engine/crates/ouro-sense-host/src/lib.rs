@@ -28,3 +28,4 @@ pub mod notice;
 pub mod outage_replay;
 pub mod runner;
 pub mod steer;
+pub mod transcribe;

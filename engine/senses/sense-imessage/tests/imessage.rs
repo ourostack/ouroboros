@@ -1624,3 +1624,76 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
         "{error}"
     );
 }
+
+#[test]
+fn voice_notes_stage_as_audio_with_one_true_extension() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let bb_addr = server.server_addr().to_ip().unwrap();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            // The iPhone voice note's real head: an ISO media file of brand `M4A `.
+            let body: &[u8] = if req.url().starts_with("/api/v1/attachment/att-voice/") {
+                b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00voice"
+            } else {
+                b"caff\x00\x01\x00\x00desc"
+            };
+            let _ = req.respond(tiny_http::Response::from_data(body.to_vec()));
+        }
+    });
+    let (host, connector) = MockHost::new("tok-bb-voice", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "tok-bb-voice", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+    let payload = json!({
+        "type": "new-message",
+        "data": {
+            "guid": "msg-voice-1",
+            "isFromMe": false,
+            "chatGuid": "iMessage;-;+15550188888",
+            "handle": {"address": "+15550188888"},
+            "text": "",
+            "attachments": [
+                {"guid": "att-voice", "mimeType": "audio/mpeg", "totalBytes": 21, "transferName": "Audio Message.mp3.mp3"},
+                {"guid": "att-caf", "mimeType": "application/octet-stream", "totalBytes": 12}
+            ]
+        }
+    });
+    let resp = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-BlueBubbles-Secret", "hook-secret")
+        .send_string(&payload.to_string())
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let Frame::Request { params, .. } = host
+        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .expect("inbound voice note")
+    else {
+        panic!("expected request");
+    };
+    let atts = params["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 2, "{params}");
+    assert_eq!(atts[0]["mime"], "audio/mp4");
+    assert_eq!(atts[0]["name"], "Audio Message.m4a");
+    let voice = atts[0]["path"].as_str().unwrap();
+    assert!(voice.ends_with("-AudioMessage.m4a"), "{voice}");
+    assert_eq!(
+        std::fs::read(voice).unwrap(),
+        b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00voice"
+    );
+    assert_eq!(atts[1]["mime"], "audio/x-caf");
+    assert_eq!(atts[1]["name"], "attachment.caf");
+    assert!(
+        atts[1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("-attachment.caf")
+    );
+}
