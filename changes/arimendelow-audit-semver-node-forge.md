@@ -1,0 +1,1 @@
+The bundled `semver` moves to 7.8.6 and `node-forge` to 1.4.5, closing a regular-expression slowdown in version-range parsing ([GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)) and an RSA key-parsing flaw ([GHSA-w73w-hhm4-q25p](https://github.com/advisories/GHSA-w73w-hhm4-q25p)) that the Bitwarden CLI pulled in.
