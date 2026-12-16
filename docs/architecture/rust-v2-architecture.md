@@ -181,8 +181,9 @@ Only the macOS Seatbelt sandbox applies `ownerExecution` today; other platforms 
 - **`allowProcessList`:** `ps`, `pgrep` and `top` can see the machine's processes. Signals still reach only the agent's own processes.
 - **`inheritPath`:** the owner's tool folders (`/opt/homebrew/bin`, `~/.local/bin`, `/usr/local/bin`) come first on `PATH` and their install roots become readable, so tools installed with Homebrew run by name.
 - **`unrestrictedRead`:** the shell can read any file. Writes and network still follow `extraWriteRoots` and `familyNetwork`.
+- **`allowKeychain`:** the owner's login session answers: `HOME` is set, the login Keychain hands out the secrets that tools such as `gh` and `hey` keep there, and the per-user temp folder resolves, so `/usr/bin/git` stops warning about `DARWIN_USER_TEMP_DIR`. It allows two system lookups (`com.apple.SecurityServer`, `com.apple.bsd.dirhelper`) and no new file or network rule.
 
-`"full"` grants all three flags and `"unrestricted_read"` grants only the last. An unrecognized value keeps the strict sandbox and raises `shell_config_invalid` with the exact fix. Every sandboxed shell on macOS can read Homebrew's prefixes (`/opt/homebrew`, `/usr/local/opt`, `/usr/local/Cellar`) but never change them, so Homebrew tools and the libraries they link run by full path even without `inheritPath`.
+`"full"` grants all four flags and `"unrestricted_read"` grants only `unrestrictedRead`. An unrecognized value keeps the strict sandbox and raises `shell_config_invalid` with the exact fix. Every sandboxed shell on macOS can read Homebrew's prefixes (`/opt/homebrew`, `/usr/local/opt`, `/usr/local/Cellar`) but never change them, so Homebrew tools and the libraries they link run by full path even without `inheritPath`.
 
 ## Habits, Autonomy & Database Hygiene (`ouro-v2 db compact`)
 

@@ -741,13 +741,15 @@ fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) 
             }
         }
         Some(Value::Object(flags)) => {
-            const KNOWN: [&str; 6] = [
+            const KNOWN: [&str; 8] = [
                 "allowProcessList",
                 "allow_process_list",
                 "inheritPath",
                 "inherit_path",
                 "unrestrictedRead",
                 "unrestricted_read",
+                "allowKeychain",
+                "allow_keychain",
             ];
             for key in flags.keys().filter(|k| !KNOWN.contains(&k.as_str())) {
                 warn(format!(
@@ -769,6 +771,7 @@ fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) 
                 process_list: flag(["allowProcessList", "allow_process_list"]),
                 inherit_path: flag(["inheritPath", "inherit_path"]),
                 unrestricted_read: flag(["unrestrictedRead", "unrestricted_read"]),
+                keychain: flag(["allowKeychain", "allow_keychain"]),
             }
         }
         Some(_) => {

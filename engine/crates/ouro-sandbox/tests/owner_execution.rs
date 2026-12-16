@@ -34,6 +34,15 @@ fn unrestricted_read() -> OwnerExecution {
     }
 }
 
+fn keychain() -> OwnerExecution {
+    OwnerExecution {
+        keychain: true,
+        ..OwnerExecution::SANDBOXED
+    }
+}
+
+const KEYCHAIN: &str = "(allow mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.bsd.dirhelper\"))";
+
 fn workspace_spec(dir: &Path) -> SandboxSpec {
     SandboxSpec::locked_down("owner").writes(dir)
 }
@@ -83,6 +92,13 @@ fn the_strict_sandbox_is_the_default_and_unchanged() {
         seatbelt_profile(&resolved, &system_read_paths(), spec.network)
     );
     assert_eq!(plan.path, SYSTEM_PATH);
+    assert!(
+        plan.env.is_empty(),
+        "the strict sandbox sets no HOME: {:?}",
+        plan.env
+    );
+    assert!(!plan.profile.contains("SecurityServer"), "{}", plan.profile);
+    assert!(!plan.profile.contains("dirhelper"), "{}", plan.profile);
     assert!(!plan.profile.contains("sysmond"), "{}", plan.profile);
     assert!(!plan.profile.contains("no-sandbox"), "{}", plan.profile);
 }
@@ -129,6 +145,62 @@ fn unrestricted_read_adds_one_read_rule_and_no_writes() {
         network(&strict),
         "network keeps its scope"
     );
+}
+
+#[test]
+fn keychain_adds_only_the_two_lookups_and_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let spec = workspace_spec(dir.path());
+    assert_eq!(added_lines(&spec, keychain()), vec![KEYCHAIN.to_string()]);
+
+    let plan = seatbelt_plan(&spec.clone().owner_execution(keychain()), Some(home.path())).unwrap();
+    assert_eq!(
+        plan.env,
+        vec![(
+            "HOME".to_string(),
+            home.path().to_string_lossy().into_owned()
+        )]
+    );
+    assert_eq!(plan.path, SYSTEM_PATH, "the Keychain alone keeps PATH");
+    // Without a known home there is nothing to set, and the lookups still apply.
+    let homeless = seatbelt_plan(&spec.clone().owner_execution(keychain()), None).unwrap();
+    assert!(homeless.env.is_empty(), "{:?}", homeless.env);
+    assert!(homeless.profile.ends_with(&format!("{KEYCHAIN}\n")));
+    // Other grants never set HOME.
+    let others = OwnerExecution {
+        keychain: false,
+        ..OwnerExecution::FULL
+    };
+    let plan = seatbelt_plan(&spec.owner_execution(others), Some(home.path())).unwrap();
+    assert!(plan.env.is_empty(), "{:?}", plan.env);
+    assert!(!plan.profile.contains("SecurityServer"), "{}", plan.profile);
+}
+
+#[test]
+fn full_owner_execution_grants_the_keychain_but_keeps_writes_and_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines = |spec: &SandboxSpec| -> Vec<String> {
+        let profile = seatbelt_plan(spec, None).unwrap().profile;
+        profile.lines().map(str::to_string).collect()
+    };
+    let scoped = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.contains("file-write") || l.contains("network"))
+            .cloned()
+            .collect()
+    };
+    for network in [
+        NetworkScope::Deny,
+        NetworkScope::Loopback,
+        NetworkScope::Unrestricted,
+    ] {
+        let strict = workspace_spec(dir.path()).network(network);
+        let full = lines(&strict.clone().owner_execution(OwnerExecution::FULL));
+        assert!(full.contains(&KEYCHAIN.to_string()), "{full:?}");
+        assert_eq!(scoped(&full), scoped(&lines(&strict)), "{network:?}");
+    }
 }
 
 #[test]
@@ -419,6 +491,40 @@ fn real_host_inherited_path_runs_owner_tools_by_name() {
     assert_eq!(run.exit_code, Some(0), "{tool} by name: {run:?}");
     let missing = sh(&sandbox, &strict, &format!("{tool} --version"), work.path());
     assert_eq!(missing.exit_code, Some(127), "{tool} off PATH: {missing:?}");
+}
+
+#[test]
+fn real_host_keychain_answers_only_the_owner() {
+    let work = tempfile::tempdir().unwrap();
+    let strict = workspace_spec(work.path());
+    let Some(sandbox) = seatbelt_host(&strict) else {
+        return;
+    };
+    // A search for an item that does not exist reaches securityd and finds nothing; without the
+    // lookup the search cannot even start. `getconf` asks dirhelper for the per-user temp folder.
+    let script = "echo \"home=$HOME\"; \
+                  /usr/bin/security find-generic-password -s ouro-sandbox-absent-probe; \
+                  /usr/bin/getconf DARWIN_USER_TEMP_DIR";
+    const BLOCKED: &str = "SecKeychainSearchCreateFromAttributes";
+
+    let denied = sh(&sandbox, &strict, script, work.path());
+    assert!(denied.stdout.starts_with("home=\n"), "no HOME: {denied:?}");
+    assert!(denied.stderr.contains(BLOCKED), "{denied:?}");
+    assert!(!denied.stdout.contains("/T/"), "{denied:?}");
+
+    let granted = sh(
+        &sandbox,
+        &strict.clone().owner_execution(keychain()),
+        script,
+        work.path(),
+    );
+    let home = std::env::var("HOME").unwrap_or_default();
+    assert!(
+        granted.stdout.starts_with(&format!("home={home}\n")),
+        "{granted:?}"
+    );
+    assert!(!granted.stderr.contains(BLOCKED), "{granted:?}");
+    assert!(granted.stdout.trim_end().ends_with("/T/"), "{granted:?}");
 }
 
 #[test]

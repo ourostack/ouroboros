@@ -190,6 +190,9 @@ impl ShellTools {
         if owner.unrestricted_read {
             grants.push("read any file");
         }
+        if owner.keychain {
+            grants.push("use the owner's login Keychain (gh, hey)");
+        }
         let list = match grants.as_slice() {
             [] => return None,
             [one] => one.to_string(),

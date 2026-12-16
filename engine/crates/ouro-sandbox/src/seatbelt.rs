@@ -1,7 +1,8 @@
 //! macOS Seatbelt: an SBPL profile that denies everything and then allows exactly the declared
 //! filesystem scope and network scope, applied through `sandbox-exec`. A spec carrying the
 //! owner's execution capability ([`OwnerExecution`]) also gets the few rules that let the owner's
-//! own commands see processes, run the tools on their `PATH`, or read anywhere.
+//! own commands see processes, run the tools on their `PATH`, read anywhere, or use their login
+//! Keychain.
 
 use crate::exec::Launch;
 use crate::paths::{self, ResolvedPaths};
@@ -87,6 +88,14 @@ pub fn owner_rules(owner: OwnerExecution) -> String {
     if owner.unrestricted_read {
         rules.push_str("(allow file-read*)\n");
     }
+    if owner.keychain {
+        // securityd hands the login Keychain's items to `security`, `gh` and `hey`; dirhelper
+        // resolves the per-user temp and cache folders (`confstr(DARWIN_USER_TEMP_DIR)`), which
+        // `xcrun` behind `/usr/bin/git` asks for. Both are lookups only: no file or network rule.
+        rules.push_str(
+            "(allow mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.bsd.dirhelper\"))\n",
+        );
+    }
     rules
 }
 
@@ -111,6 +120,9 @@ pub struct SeatbeltPlan {
     pub profile: String,
     /// The child's `PATH`.
     pub path: String,
+    /// Variables the child gets beyond `PATH`, before the command's own: `HOME` when the owner's
+    /// login session is granted, since the tools that sign in there look for it.
+    pub env: Vec<(String, String)>,
 }
 
 /// The profile and `PATH` for `spec`, with `home` locating the owner's `~/.local/bin`.
@@ -130,9 +142,16 @@ pub fn plan(spec: &SandboxSpec, home: Option<&Path>) -> Result<SeatbeltPlan, San
     }
     let mut text = profile(&resolved, &paths::system_read_paths(), spec.network);
     text.push_str(&owner_rules(spec.owner));
+    let env = match home {
+        Some(home) if spec.owner.keychain => {
+            vec![("HOME".to_string(), home.to_string_lossy().into_owned())]
+        }
+        _ => Vec::new(),
+    };
     Ok(SeatbeltPlan {
         profile: text,
         path: child_path(&tool_dirs),
+        env,
     })
 }
 
@@ -151,6 +170,7 @@ pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxE
         .current_dir(&cmd.cwd)
         .env_clear()
         .env("PATH", plan.path)
+        .envs(plan.env)
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Ok(Launch {
         command,
