@@ -173,6 +173,42 @@ fn security_words(line: &str) -> Vec<String> {
     words
 }
 
+/// Reports whether a `security -i` `add-generic-password` line passes `-U` as a flag,
+/// ignoring `-U` inside option values such as the `-w` secret or `-a`/`-s` names.
+fn security_line_has_replace_flag(line: &str) -> bool {
+    let words = security_words(line);
+    let mut iter = words.iter().skip(1);
+    while let Some(word) = iter.next() {
+        if word == "--" {
+            break;
+        }
+        let Some(flags) = word.strip_prefix('-') else {
+            continue;
+        };
+        if flags.is_empty() || flags.starts_with('-') {
+            continue;
+        }
+        let mut chars = flags.chars();
+        while let Some(flag) = chars.next() {
+            if flag == 'U' {
+                return true;
+            }
+            // Value-taking `add-generic-password` options consume the rest of this word
+            // (e.g. `-w<secret>`) or the next word (e.g. `-w <secret>`).
+            if matches!(
+                flag,
+                'a' | 'c' | 'C' | 'D' | 'G' | 'j' | 'l' | 'p' | 's' | 'T' | 'w' | 'X'
+            ) {
+                if chars.as_str().is_empty() {
+                    iter.next();
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
 impl KeychainTool for FakeKeychain {
     fn run(
         &self,
@@ -362,9 +398,76 @@ fn the_macos_keychain_keeps_a_new_key_and_never_sees_it_on_a_command_line() {
     let writes: Vec<&Call> = calls.iter().filter(|c| c.args == ["-i"]).collect();
     assert_eq!(writes.len(), 1, "one key, written once");
     let line = String::from_utf8(writes[0].stdin.clone()).unwrap();
-    assert!(line.starts_with("add-generic-password "));
-    assert!(line.contains(&stored));
-    assert!(!line.contains("-U"), "a write must never replace an item");
+    let words = security_words(&line);
+    assert_eq!(
+        words.first().map(String::as_str),
+        Some("add-generic-password")
+    );
+    assert!(words.windows(2).any(|pair| pair == ["-w", stored.as_str()]));
+    assert!(
+        !security_line_has_replace_flag(&line),
+        "a write must never replace an item"
+    );
+}
+
+#[test]
+fn the_macos_keychain_write_check_distinguishes_the_replace_flag_from_key_bytes() {
+    // Bytes `[0xf9, 0x40, 0x00]` encode as `"-UAA"` in base64url, exercising both a key
+    // starting with `"-U"` and one containing `"-U"` in the middle.
+    let mut starts_with_dash_u = SEED;
+    starts_with_dash_u[0..3].copy_from_slice(&[0xf9, 0x40, 0x00]);
+    let mut contains_dash_u = SEED;
+    contains_dash_u[3..6].copy_from_slice(&[0xf9, 0x40, 0x00]);
+
+    for (account, seed) in [
+        ("starts-dash-u", starts_with_dash_u),
+        ("mid-dash-u", contains_dash_u),
+    ] {
+        let encoded = b64url(&seed);
+        assert!(
+            encoded.contains("-U"),
+            "fixture seed must encode -U: {encoded}"
+        );
+
+        let fake = FakeKeychain::new();
+        let store = mac(&fake);
+        store.store_seed(account, &seed).unwrap();
+        assert_eq!(*store.load_seed(account).unwrap().unwrap(), seed);
+
+        let write = fake.calls().into_iter().find(|c| c.args == ["-i"]).unwrap();
+        let line = String::from_utf8(write.stdin).unwrap();
+        assert!(line.contains("-U"));
+        assert!(
+            !security_line_has_replace_flag(&line),
+            "a -U substring inside the -w secret must not trigger the replace-flag check"
+        );
+    }
+
+    // Actual `-U` flags (standalone or bundled) must still be caught, while `-U` inside
+    // option values or after `--` must not.
+    for with_flag in [
+        r#"add-generic-password -U -s "svc" -a "alice" -w "secret""#,
+        r#"add-generic-password -s "svc" -a "alice" -w "secret" -U"#,
+        r#"add-generic-password -AU -s "svc" -a "alice" -w "secret""#,
+        r#"add-generic-password -Us "svc" -a "alice" -w "secret""#,
+        r#"add-generic-password -ww -U"#,
+    ] {
+        assert!(
+            security_line_has_replace_flag(with_flag),
+            "must detect -U flag in: {with_flag}"
+        );
+    }
+    for without_flag in [
+        r#"add-generic-password -s "svc" -a "alice" -w "abc-Udef""#,
+        r#"add-generic-password -s "-U" -a "-U" -w "-U""#,
+        r#"add-generic-password -s "svc" -a "alice" -w-U"#,
+        r#"add-generic-password -s "svc" -a "alice" -w "secret" -- -U"#,
+    ] {
+        assert!(
+            !security_line_has_replace_flag(without_flag),
+            "must not report -U flag in: {without_flag}"
+        );
+    }
 }
 
 #[test]
