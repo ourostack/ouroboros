@@ -1,0 +1,1 @@
+- The development toolchain's Vite is updated to 8.4.4, which fixes a critical advisory about its development server and unblocks the release preflight's npm audit.
