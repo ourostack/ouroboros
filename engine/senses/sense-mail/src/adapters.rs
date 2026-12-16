@@ -103,6 +103,41 @@ impl WorkSubstrateAdapter {
     }
 }
 
+const MAX_WORK_SUBSTRATE_BODY_BYTES: u64 = 64 * 1024;
+const MAX_ERROR_DETAIL_CHARS: usize = 256;
+
+fn read_bounded_body(resp: ureq::Response) -> String {
+    let mut buf = Vec::new();
+    let _ = resp
+        .into_reader()
+        .take(MAX_WORK_SUBSTRATE_BODY_BYTES)
+        .read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn extract_error_detail(body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let raw = val.get("error").and_then(Value::as_str)?;
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    Some(compact.chars().take(MAX_ERROR_DETAIL_CHARS).collect())
+}
+
+fn work_substrate_status_error(prefix: &str, status: u16, body: &str) -> RpcError {
+    let rpc_code = if status == 429 || status >= 500 {
+        code::RETRYABLE
+    } else {
+        code::TERMINAL
+    };
+    let message = match extract_error_detail(body) {
+        Some(detail) => format!("{prefix} HTTP {status}: {detail}"),
+        None => format!("{prefix} HTTP {status}"),
+    };
+    RpcError::new(rpc_code, message)
+}
+
 impl MailAdapter for WorkSubstrateAdapter {
     fn name(&self) -> &'static str {
         "ouro-work-substrate"
@@ -143,17 +178,28 @@ impl MailAdapter for WorkSubstrateAdapter {
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
         let url = self
             .base
-            .join(&format!("v1/mail/{}/send", self.agent_id))
+            .join("v1/outbound/send")
             .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))?;
-        let body = json!({
+        let from =
+            normalize_mail_address(&req.from).unwrap_or_else(|_| req.from.trim().to_string());
+        let to: Vec<String> = req
+            .to
+            .iter()
+            .map(|addr| normalize_mail_address(addr).unwrap_or_else(|_| addr.trim().to_string()))
+            .collect();
+        let mut body = json!({
             "idempotencyKey": req.idempotency_key,
-            "from": req.from,
-            "to": req.to,
+            "from": from,
+            "to": to,
             "subject": req.subject,
             "text": req.text,
-            "inReplyTo": req.in_reply_to,
-            "references": req.references,
         });
+        if let Some(in_reply_to) = &req.in_reply_to {
+            body["inReplyTo"] = json!(in_reply_to);
+        }
+        if !req.references.is_empty() {
+            body["references"] = json!(req.references);
+        }
         let resp = self
             .agent
             .post(url.as_str())
@@ -162,23 +208,29 @@ impl MailAdapter for WorkSubstrateAdapter {
             .send_string(&body.to_string());
         match resp {
             Ok(r) => {
-                let val: Value = serde_json::from_str(&r.into_string().unwrap_or_default())
-                    .unwrap_or(Value::Null);
+                let status = r.status();
+                let text = read_bounded_body(r);
+                if !(200..300).contains(&status) {
+                    return Err(work_substrate_status_error(
+                        "work-substrate send",
+                        status,
+                        &text,
+                    ));
+                }
+                let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 Ok(val
                     .get("providerMessageId")
                     .or_else(|| val.get("messageId"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&req.idempotency_key)
                     .to_string())
             }
-            Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => Err(RpcError::new(
-                code::RETRYABLE,
-                format!("work-substrate send HTTP {s}"),
-            )),
-            Err(ureq::Error::Status(s, _)) => Err(RpcError::new(
-                code::TERMINAL,
-                format!("work-substrate send HTTP {s}"),
-            )),
+            Err(ureq::Error::Status(s, r)) => {
+                let text = read_bounded_body(r);
+                Err(work_substrate_status_error("work-substrate send", s, &text))
+            }
             Err(_) => Err(RpcError::new(code::RETRYABLE, "work-substrate send failed")),
         }
     }
