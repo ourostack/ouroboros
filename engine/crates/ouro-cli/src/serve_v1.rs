@@ -120,6 +120,7 @@ pub fn session_key(home: Option<&Path>) -> String {
 }
 
 /// This process's parent, grandparent and so on, nearest first (at most ten).
+#[cfg_attr(not(unix), allow(unused_mut))]
 fn ancestors() -> Vec<u32> {
     let mut out = Vec::new();
     #[cfg(unix)]
