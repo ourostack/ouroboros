@@ -170,7 +170,7 @@ fn turn_card(tool: &str, arg: &str, arg_means: &str, code: &str, agent: &str) ->
         "daemon-not-running" => (
             "The Ouro daemon isn't running, so the agent never got this.".into(),
             format!(
-                "Start it with `ouro-v2 up --agent {agent}` (or restart its launchd job), then \
+                "Start it with `ouro-v2 up --agent {agent}` (or restart the service that runs it), then \
                  call {tool} again."
             ),
         ),

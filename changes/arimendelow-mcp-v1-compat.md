@@ -2,3 +2,4 @@
 - `ouro-v2 mcp-serve --friend <id|name>` binds the conversation to a friend record, as v1's did: its turns carry the friend and run at the friend's trust level unless `--trust` is given.
 - `ouro-v2 mcp-serve` no longer starts its own runtime when the daemon is down, unless `--synthetic`, `--credential-file` or `--allow-env` asks for one: each request finds the daemon through `state/daemon.json`, so a server started while the daemon restarts reaches it once it is back, and a bundle never has two runtimes.
 - The daemon's Control API takes `transport`, `friend_id` and `sender_name` on `POST /v1/conversations/{id}/messages`: the turn's evidence names them and the inbound journal records the real transport (such as `mcp`) instead of always `cli`.
+- On Windows a restarted `mcp-serve` starts a new conversation: it finds its Claude Code session through the Unix process tree only.
