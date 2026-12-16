@@ -1166,3 +1166,124 @@ fn other_transports_keep_a_session_per_thread() {
     );
     client.shutdown();
 }
+
+/// A sense that refuses every send.
+struct Refusing;
+
+impl SenseHandler for Refusing {
+    fn outbound(&self, _p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::RETRYABLE, "BlueBubbles I/O error"))
+    }
+}
+
+/// Connects `handler` as the `chat` sense.
+fn connected_with(rig: &Rig, handler: Arc<dyn SenseHandler>) -> SenseClient {
+    use ouro_sense_sdk::transport::{Connection, duplex};
+    let h = rig.host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut cfg = ClientConfig::new("chat", "tok-chat", text_caps());
+    cfg.request_timeout = Duration::from_secs(3);
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector),
+        handler,
+        Arc::new(ouro_core::telemetry::MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    client
+}
+
+#[test]
+fn a_send_the_agent_was_told_failed_is_never_resent_on_reconnect() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let refusing = connected_with(&rig, Arc::new(Refusing));
+    let err = rig
+        .host
+        .send_proactive("chat", "conv-1", "four photos", "tool:send_message:k1")
+        .unwrap_err();
+    assert!(err.contains("BlueBubbles I/O error"), "{err}");
+    let eff = rig
+        .store
+        .get_side_effect("tool:send_message:k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff.status, SideEffectStatus::Unknown);
+    refusing.shutdown();
+
+    // The sense comes back healthy: nothing from before goes out on its own.
+    let (client, rec) = connected(&rig, text_caps());
+    rig.host
+        .send_proactive("chat", "conv-1", "fresh", "tool:send_message:k2")
+        .unwrap();
+    assert_eq!(rec.texts(), vec!["fresh"]);
+    // Asking again with the failed key still refuses rather than sending twice.
+    assert!(
+        rig.host
+            .send_proactive("chat", "conv-1", "four photos", "tool:send_message:k1")
+            .is_err()
+    );
+    assert_eq!(rec.texts(), vec!["fresh"]);
+    client.shutdown();
+}
+
+#[test]
+fn recovery_stops_resending_a_send_that_failed_every_attempt() {
+    use sha2::{Digest, Sha256};
+    let rig = rig_with(echo_runner(), |_| {});
+    let key = "out:chat-dm:stuck:1";
+    let payload = serde_json::to_value(OutboundParams {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        idempotency_key: key.into(),
+        transport: "chat-dm".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "old reply".into(),
+        composed_ui: None,
+        attachments: vec![],
+    })
+    .unwrap();
+    let digest: String = Sha256::digest(canonical_json(&payload).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    rig.store
+        .begin_side_effect_with_payload(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: method::OUTBOUND,
+                digest: &digest,
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            1,
+        )
+        .unwrap();
+    // Two reconnects already resent it: three attempts, the host's limit.
+    rig.store.retry_with_same_key(key, 2).unwrap();
+    rig.store.retry_with_same_key(key, 3).unwrap();
+
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the stuck send is settled", || {
+        rig.store.get_side_effect(key).unwrap().unwrap().status == SideEffectStatus::Unknown
+    });
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    assert!(
+        rig.host
+            .take_alerts()
+            .iter()
+            .any(|a| a.kind == "outbound_unknown" && a.key == key)
+    );
+    client.shutdown();
+}

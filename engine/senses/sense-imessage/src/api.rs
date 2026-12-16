@@ -28,6 +28,12 @@ pub struct BlueBubblesConfig {
     pub timeout: Duration,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatInfo {
+    pub participants: Vec<String>,
+    pub name: Option<String>,
+}
+
 pub struct BlueBubblesApi {
     base: Url,
     password: String,
@@ -299,6 +305,31 @@ impl BlueBubblesApi {
             ));
         }
         Ok(out)
+    }
+
+    /// A chat's member handles and display name (`GET api/v1/chat/<guid>?with=participants`):
+    /// new-message webhooks leave `chats[0].participants` empty, even in groups.
+    pub fn fetch_chat_info(&self, chat_guid: &str) -> Result<ChatInfo, RpcError> {
+        let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
+        let url = format!("{}&with=participants", self.endpoint(&path)?);
+        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        let data = body.get("data").unwrap_or(&Value::Null);
+        let participants = data.get("participants").and_then(Value::as_array);
+        Ok(ChatInfo {
+            participants: participants
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get("address").and_then(Value::as_str))
+                .map(crate::event::normalize_handle)
+                .filter(|h| !h.is_empty())
+                .collect(),
+            name: data
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
     }
 
     pub fn check_health(&self) -> Result<(), RpcError> {

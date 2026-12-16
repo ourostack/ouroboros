@@ -1,7 +1,7 @@
 //! The one turn runner every sense shares. The pipeline hands it a normalized request; it
 //! never learns which transport the words came from beyond the bound sender.
 
-use crate::identity::BoundSender;
+use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
@@ -32,6 +32,8 @@ pub struct TurnRequest {
     pub cancel: CancelToken,
     /// Validated `vlm_safe` image attachments ready for multimodal vision encoding.
     pub media: Vec<StagedMedia>,
+    /// Who else is in the conversation when the sense marked it a group.
+    pub group: Option<GroupChat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

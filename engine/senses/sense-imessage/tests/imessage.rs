@@ -1497,3 +1497,130 @@ fn a_final_edit_that_lands_on_retry_answers_the_hosts_same_key_retry() {
     assert_eq!(receipt.external_message_id, "bb-stream-1");
     assert_eq!(calls.lock().unwrap().len(), before, "nothing is sent twice");
 }
+
+/// Records what the webhook forwards to the host.
+#[derive(Default)]
+struct Forwarded(Mutex<Vec<ouro_sense_sdk::InboundParams>>);
+
+impl sense_imessage::InboundSink for Forwarded {
+    fn send_inbound(
+        &self,
+        params: &ouro_sense_sdk::InboundParams,
+    ) -> Result<ouro_sense_sdk::InboundAck, ouro_sense_sdk::ClientError> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(params.clone());
+        Ok(ouro_sense_sdk::InboundAck {
+            accepted: true,
+            duplicate: false,
+            seq: None,
+        })
+    }
+}
+
+#[test]
+fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_open() {
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig};
+    use sense_imessage::{ShutdownSignal, Webhook, WebhookConfig};
+
+    // BlueBubbles answers the trip chat's lookup and fails every other chat's.
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let lookups: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&lookups);
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let url = req.url().to_string();
+            seen.lock().unwrap().push(url.clone());
+            let (status, body) = if url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?") {
+                let data = json!({"displayName": "Trip", "participants": [
+                    {"address": "+1 (973) 508-0289"}, {"address": "+18452742204"}, {}
+                ]});
+                (200, json!({"status": 200, "data": data}))
+            } else {
+                (500, json!({"status": 500, "error": {"message": "boom"}}))
+            };
+            let reply = tiny_http::Response::from_string(body.to_string())
+                .with_status_code(tiny_http::StatusCode(status));
+            let _ = req.respond(reply);
+        }
+    });
+    let api = Arc::new(
+        BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: format!("http://{addr}"),
+            password: "bb-pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    let telemetry = Arc::new(ouro_sense_sdk::MemorySink::default());
+    let handler = Arc::new(IMessageHandler::new(
+        Arc::clone(&api),
+        OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    ));
+    let sink = Arc::new(Forwarded::default());
+    let staging = tempfile::tempdir().unwrap();
+    let webhook = Webhook::new(
+        WebhookConfig {
+            secret: "s".into(),
+            staging_dir: staging.path().to_path_buf(),
+            max_attachment_bytes: 1024,
+        },
+        api,
+        handler,
+        Arc::clone(&sink) as Arc<dyn sense_imessage::InboundSink>,
+        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
+    );
+    let post = |guid: &str, chat: &str| {
+        let body = json!({"type": "new-message", "data": {
+            "guid": guid, "isFromMe": false, "text": "hi",
+            "handle": {"address": "+19735080289"},
+            "chats": [{"guid": chat, "participants": []}],
+        }});
+        webhook
+            .handle(Some("s"), body.to_string().as_bytes())
+            .status
+    };
+
+    assert_eq!(post("m1", "any;+;trip"), 200);
+    assert_eq!(post("m2", "any;+;trip"), 200);
+    assert_eq!(
+        post("m3", "any;+;down"),
+        200,
+        "a failed lookup never drops the message"
+    );
+    assert_eq!(post("m4", "iMessage;-;+19735080289"), 200);
+
+    let lookups = lookups.lock().unwrap().clone();
+    assert_eq!(
+        lookups.len(),
+        2,
+        "one lookup per group, cached: {lookups:?}"
+    );
+    assert!(lookups[0].contains("with=participants"), "{lookups:?}");
+    let forwarded = sink.0.lock().unwrap().clone();
+    let meta: Vec<&Value> = forwarded.iter().map(|p| &p.transport_meta).collect();
+    for m in &meta[..2] {
+        assert_eq!(m["participants"], json!(["+19735080289", "+18452742204"]));
+        assert_eq!(m["chat_name"], "Trip");
+    }
+    assert_eq!(meta[2]["is_group"], true);
+    assert_eq!(meta[2]["participants"], json!([]));
+    assert!(meta[2].get("chat_name").is_none());
+    assert_eq!(meta[3]["is_group"], false);
+    let failed: Vec<_> = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "chat_info_failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    let error = failed[0].attrs["error"].as_str().unwrap();
+    assert!(
+        error.contains("500") && !error.contains("bb-pass"),
+        "{error}"
+    );
+}
