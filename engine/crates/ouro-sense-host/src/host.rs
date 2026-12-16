@@ -10,6 +10,10 @@
 //! A turn the model could not answer is replayed after a backoff wait while its sense stays
 //! connected, not only when the sense reconnects (see [`crate::outage_replay`]).
 //!
+//! A person never waits in silence behind a busy turn: when nothing has been sent to them for
+//! a short while, the host replies for the turn and keeps the typing indicator on (see
+//! [`crate::presence`]).
+//!
 //! A choice card the agent sends ([`Host::send_choice_card`]) stays open in its conversation
 //! for a day: the reply that picks one of its options reaches that conversation's turn marked
 //! with the option picked, once.
@@ -29,6 +33,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
+use crate::presence::{self, PresenceBrief, PresenceReason, Ticker};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner,
     is_already_claimed_approval_reply,
@@ -161,6 +166,7 @@ struct PlannedRetry {
     expected_digest: String,
 }
 
+#[derive(Clone)]
 struct Job {
     sense_id: String,
     key: String,
@@ -169,6 +175,8 @@ struct Job {
     steer: Option<String>,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
+    /// When the host took it in (host clock); `0` until it is queued.
+    arrived_ms: u64,
 }
 
 /// A conversation with a worker: the turn in progress and the messages waiting behind it. It
@@ -194,6 +202,36 @@ struct Turn {
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
+    thread_id: Option<String>,
+    presence: Presence,
+}
+
+/// What the host knows about the person waiting on a running turn (see [`crate::presence`]).
+#[derive(Default)]
+struct Presence {
+    /// The person the turn answers, once its model loop runs, when they may get presence
+    /// replies at all.
+    sender: Option<BoundSender>,
+    /// Whether the conversation is a group, where only messages that address the agent count.
+    group: bool,
+    /// The person's messages nothing has answered yet, oldest first.
+    waiting: Vec<Waiting>,
+    /// What the host already said for the turn, oldest first.
+    said: Vec<String>,
+    /// A reply is being written or sent.
+    writing: bool,
+    /// No reply before this (host clock), after one was held back.
+    hold_until_ms: u64,
+    /// When the typing indicator was last started (host clock), and whether a send cleared it.
+    typing_ms: u64,
+    retype: bool,
+}
+
+struct Waiting {
+    words: String,
+    arrived_ms: u64,
+    /// A message after the one the turn started with.
+    follow_up: bool,
 }
 
 /// A running turn's control handle and the guidance queued on it, oldest first. `None` is
@@ -228,7 +266,34 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             absorbed: Vec::new(),
+            thread_id: p.thread_id.clone(),
+            presence: Presence::default(),
         }
+    }
+
+    /// Notes a message from the person this turn answers as waiting for a reply, when they may
+    /// get presence replies and, in a group, the message addresses the agent.
+    fn hear(&mut self, job: &Job, ck: &str, words: Option<String>, follow_up: bool) {
+        let presence = &mut self.presence;
+        if presence.sender.is_none()
+            || (presence.group && !presence::addressed_in_group(&job.params.transport_meta))
+        {
+            return;
+        }
+        if !(job.sense_id == self.sense_id
+            && job.params.sender_external_id == self.sender
+            && session_of(ck, &job.params) == self.session_id)
+        {
+            return;
+        }
+        let Some(words) = words.or_else(|| words_of(&job.params)) else {
+            return;
+        };
+        presence.waiting.push(Waiting {
+            words,
+            arrived_ms: job.arrived_ms,
+            follow_up,
+        });
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
@@ -269,6 +334,9 @@ impl Conv {
     fn admit(&mut self, job: Job, ck: &str) -> bool {
         let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
         let steers = job.steer.is_some() && !waiting && self.turn.same_voice(&job, ck);
+        if self.turn.open_mailbox().is_some() {
+            self.turn.hear(&job, ck, job.steer.clone(), true);
+        }
         match self.turn.open_mailbox().filter(|_| steers) {
             Some(mailbox) => {
                 mailbox.push(job);
@@ -284,8 +352,25 @@ impl Conv {
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
     /// in steering messages that arrived while it was starting: the person's waiting messages
     /// up to their first one that does not steer. Returns how many it took.
-    fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
+    fn open(
+        &mut self,
+        ck: &str,
+        session_id: &str,
+        token: CancelToken,
+        start: PresenceStart,
+    ) -> usize {
         self.turn.session_id = session_id.to_string();
+        let presence = &mut self.turn.presence;
+        presence.group = start.group;
+        presence.typing_ms = start.now_ms;
+        presence.sender = start.sender;
+        if let Some(first) = start.first {
+            self.turn.hear(&first.0, ck, Some(first.1), false);
+        }
+        for job in &self.queue {
+            let words = job.steer.clone();
+            self.turn.hear(job, ck, words, true);
+        }
         let mut mailbox = Mailbox {
             token,
             steers: Vec::new(),
@@ -353,6 +438,42 @@ impl Conv {
             steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
         }
     }
+}
+
+/// What a turn's model loop starts with, for [`crate::presence`].
+struct PresenceStart {
+    /// The person the turn answers, when they may get presence replies.
+    sender: Option<BoundSender>,
+    group: bool,
+    /// The job the turn started with and the words it runs on.
+    first: Option<(Job, String)>,
+    now_ms: u64,
+}
+
+/// A running turn that needs a presence reply now.
+struct PresenceDue {
+    ck: String,
+    turn_key: String,
+    attempt: u32,
+    sense_id: String,
+    transport: String,
+    conversation_id: String,
+    thread_id: Option<String>,
+    session_id: String,
+    sender: BoundSender,
+    token: CancelToken,
+    waiting: Vec<String>,
+    said: Vec<String>,
+    started_ms: u64,
+    reason: PresenceReason,
+}
+
+/// Where a typing indicator goes.
+struct TypingTarget {
+    sense_id: String,
+    transport: String,
+    conversation_id: String,
+    thread_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -423,6 +544,8 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// Looks for running turns that need a presence reply or a typing refresh.
+    presence: Ticker,
 }
 
 #[derive(Clone)]
@@ -492,6 +615,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
+                presence: Ticker::new(),
             }),
         };
         host.restore_decisions();
@@ -660,6 +784,7 @@ impl Host {
     /// Stops the host's own replay thread for good and closes every sense connection.
     pub fn shutdown(&self) {
         self.inner.replays.stop();
+        self.inner.presence.stop();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             l.close();
@@ -946,6 +1071,7 @@ impl Host {
                     params: p,
                     steer,
                     bound_approval: bound_ctx,
+                    arrived_ms: 0,
                 });
                 Ok(InboundAck {
                     accepted: true,
@@ -966,7 +1092,7 @@ impl Host {
             })
     }
 
-    fn enqueue(&self, job: Job) {
+    fn enqueue(&self, mut job: Job) {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
@@ -974,6 +1100,9 @@ impl Host {
         let transport = job.params.transport.clone();
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
+        if job.arrived_ms == 0 {
+            job.arrived_ms = now;
+        }
         let (start, steered) = {
             let mut convs = lock(&self.inner.convs);
             match convs.get_mut(&ck) {
@@ -986,6 +1115,11 @@ impl Host {
         };
         if steered {
             self.emit_steered(&transport, 1);
+        }
+        if start.is_none() && self.inner.config.presence.enabled {
+            // A follow-up during a long tool call is answered at once, not at the next tick.
+            let host = self.clone();
+            std::thread::spawn(move || host.poll_presence());
         }
         if let Some(job) = start {
             let host = self.clone();
@@ -1367,8 +1501,10 @@ impl Host {
     ) -> bool {
         let job = ctx.job;
         let cancel = CancelToken::new();
-        self.open_mailbox(ck, session_id, &cancel);
+        let (start, group) = self.presence_start(ctx, Some(text.clone()));
+        self.open_mailbox(ck, session_id, &cancel, start);
         self.typing(ctx.link, &job.params, TypingState::Start);
+        self.wake_presence();
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -1376,12 +1512,7 @@ impl Host {
             attempt: ctx.attempt,
             cancel: cancel.clone(),
             media,
-            group: identity::group_chat(
-                self.inner.friends.as_ref(),
-                &job.params.transport,
-                tenant_of(&job.params),
-                &job.params.transport_meta,
-            ),
+            group,
         };
         let mut stream = StreamState::default();
         let reply = self.inner.runner.run(&req, &mut |d| {
@@ -1393,6 +1524,35 @@ impl Host {
         self.close_mailbox(ck);
         self.typing(ctx.link, &job.params, TypingState::Stop);
         self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), Some(stream))
+    }
+
+    /// What the turn's model loop starts with for presence replies (see [`crate::presence`]),
+    /// and the group its conversation is, if any. `words` is what the turn runs on, when it is
+    /// not just the message's own text.
+    fn presence_start(
+        &self,
+        ctx: &Ctx<'_>,
+        words: Option<String>,
+    ) -> (PresenceStart, Option<identity::GroupChat>) {
+        let p = &ctx.job.params;
+        let group = identity::group_chat(
+            self.inner.friends.as_ref(),
+            &p.transport,
+            tenant_of(p),
+            &p.transport_meta,
+        );
+        let policy = &self.inner.config.presence;
+        let may_reply = policy.enabled
+            && ctx.sender.effective >= policy.min_trust
+            && !policy.quiet_transports.contains(&p.transport);
+        let first = words.or_else(|| words_of(p)).map(|w| (ctx.job.clone(), w));
+        let start = PresenceStart {
+            sender: may_reply.then(|| ctx.sender.clone()),
+            group: group.is_some(),
+            first,
+            now_ms: self.now(),
+        };
+        (start, group)
     }
 
     fn typing(&self, link: &SenseLink, p: &InboundParams, state: TypingState) {
@@ -1423,7 +1583,11 @@ impl Host {
         };
         stream.buffer.push_str(delta);
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        if kind == OutboundKind::StreamStart && sent.is_ok() {
+            let p = &ctx.job.params;
+            self.heard(&conv_key(&p.transport, &p.conversation_id), "stream", false);
+        }
     }
 
     fn finish_reply(
@@ -1797,7 +1961,9 @@ impl Host {
         }
         // A resumed turn runs on like any other, so it can be steered and barged in on too.
         let cancel = CancelToken::new();
-        self.open_mailbox(ck, &approved.session_id, &cancel);
+        let (start, _) = self.presence_start(ctx, None);
+        self.open_mailbox(ck, &approved.session_id, &cancel, start);
+        self.wake_presence();
         let resumed = self.inner.runner.resume_with_disposition(
             &approved.session_id,
             &ApprovalDecision {
@@ -2178,7 +2344,7 @@ impl Host {
             .entry(ck.clone())
             .or_default()
             .push(pending);
-        let message_id = match self.send_unprompted(&link, &params) {
+        let message_id = match self.send_unprompted(&link, &params, "choice") {
             Ok(message_id) => message_id,
             Err(e) => {
                 self.drop_choice(&ck, idempotency_key);
@@ -2462,12 +2628,12 @@ impl Host {
 
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
-    fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
+    fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken, start: PresenceStart) {
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
             match convs.get_mut(ck) {
                 Some(conv) => (
-                    conv.open(ck, session_id, token.clone()),
+                    conv.open(ck, session_id, token.clone(), start),
                     conv.turn.transport.clone(),
                 ),
                 None => return,
@@ -2529,6 +2695,362 @@ impl Host {
                 ),
             );
         }
+    }
+
+    // ---- presence ------------------------------------------------------------------------
+
+    /// Something reached conversation `ck`, so the person's waiting messages are answered. When
+    /// its turn is still running and `retype` is set, the typing indicator starts again, since
+    /// some senses clear it on every send.
+    fn heard(&self, ck: &str, via: &str, retype: bool) {
+        let now = self.now();
+        let (transport, waits, running) = {
+            let mut convs = lock(&self.inner.convs);
+            let Some(conv) = convs.get_mut(ck) else {
+                return;
+            };
+            let running = conv.turn.open_mailbox().is_some();
+            let presence = &mut conv.turn.presence;
+            if running && retype {
+                presence.retype = true;
+            }
+            let waits: Vec<u64> = presence
+                .waiting
+                .drain(..)
+                .map(|w| now.saturating_sub(w.arrived_ms))
+                .collect();
+            (conv.turn.transport.clone(), waits, running)
+        };
+        for ms in waits {
+            self.emit(
+                "first_reply",
+                Level::Info,
+                &[
+                    ("transport", json!(transport)),
+                    ("via", json!(via)),
+                    ("ms", json!(ms)),
+                ],
+            );
+        }
+        if running && retype {
+            self.refresh_typing(Some(ck));
+        }
+    }
+
+    /// Starts the typing indicator again for running turns whose sense cleared it with a send,
+    /// or whose last start is [`crate::presence::PresencePolicy::typing_refresh_ms`] old; only
+    /// in `only` when given.
+    fn refresh_typing(&self, only: Option<&str>) {
+        let now = self.now();
+        let every = self.inner.config.presence.typing_refresh_ms;
+        let targets: Vec<TypingTarget> = {
+            let mut convs = lock(&self.inner.convs);
+            convs
+                .iter_mut()
+                .filter(|(ck, _)| only.is_none_or(|o| o == ck.as_str()))
+                .filter_map(|(_, conv)| {
+                    let turn = &mut conv.turn;
+                    turn.open_mailbox()?;
+                    let p = &mut turn.presence;
+                    if !(p.retype || now.saturating_sub(p.typing_ms) >= every) {
+                        return None;
+                    }
+                    p.retype = false;
+                    p.typing_ms = now;
+                    Some(TypingTarget {
+                        sense_id: turn.sense_id.clone(),
+                        transport: turn.transport.clone(),
+                        conversation_id: turn.conversation_id.clone(),
+                        thread_id: turn.thread_id.clone(),
+                    })
+                })
+                .collect()
+        };
+        for t in targets {
+            let Some(link) = lock(&self.inner.links).get(&t.sense_id).cloned() else {
+                continue;
+            };
+            if link.capabilities.typing {
+                let _ = link.notify(
+                    method::TYPING,
+                    &TypingParams {
+                        meta: SenseLink::blank_meta(),
+                        transport: t.transport,
+                        conversation_id: t.conversation_id,
+                        thread_id: t.thread_id,
+                        state: TypingState::Start,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Starts the host's presence thread for a turn whose model loop just began, when the
+    /// policy asks for one. It holds the host weakly, so it never keeps a dropped host alive.
+    fn wake_presence(&self) {
+        let Some(tick) = self.inner.config.presence.tick else {
+            return;
+        };
+        let host = Arc::downgrade(&self.inner);
+        let woken = self.inner.presence.wake(tick, move || {
+            let host = Host {
+                inner: host.upgrade()?,
+            };
+            host.poll_presence();
+            Some(!lock(&host.inner.convs).is_empty())
+        });
+        if let Err(e) = woken {
+            // Follow-ups still get their replies, and callers can poll.
+            self.emit(
+                "presence_thread_failed",
+                Level::Error,
+                &[("error", json!(e.to_string()))],
+            );
+        }
+    }
+
+    /// Replies for every running turn whose person has waited long enough with nothing sent to
+    /// them (see [`crate::presence`]), and keeps typing indicators on. Returns how many replies
+    /// it sent. The host calls this on its own thread every
+    /// [`crate::presence::PresencePolicy::tick`] while a turn runs, and at once when a
+    /// follow-up arrives; with a manual clock, a test calls it after moving the clock.
+    pub fn poll_presence(&self) -> usize {
+        self.refresh_typing(None);
+        self.presence_due()
+            .into_iter()
+            .filter(|due| self.speak_for(due))
+            .count()
+    }
+
+    /// The running turns that need a presence reply now, each marked as being written so no
+    /// other poll takes it.
+    fn presence_due(&self) -> Vec<PresenceDue> {
+        let policy = &self.inner.config.presence;
+        if !policy.enabled {
+            return Vec::new();
+        }
+        let now = self.now();
+        let mut due = Vec::new();
+        let mut convs = lock(&self.inner.convs);
+        for (ck, conv) in convs.iter_mut() {
+            let turn = &mut conv.turn;
+            let Some(token) = turn.open_mailbox().map(|m| m.token.clone()) else {
+                continue;
+            };
+            let p = &turn.presence;
+            let (Some(attempt), Some(sender)) = (turn.attempt, p.sender.clone()) else {
+                continue;
+            };
+            let said = u32::try_from(p.said.len()).unwrap_or(u32::MAX);
+            if p.writing || p.waiting.is_empty() || said >= policy.max_per_turn {
+                continue;
+            }
+            if now < p.hold_until_ms {
+                continue;
+            }
+            let oldest = p.waiting.iter().map(|w| w.arrived_ms).min().unwrap_or(now);
+            let long_tool = || {
+                token.steps().iter().any(|s| {
+                    s.ended_ms.is_none() && now.saturating_sub(s.started_ms) >= policy.long_tool_ms
+                })
+            };
+            let reason = if now.saturating_sub(oldest) >= policy.window_ms {
+                PresenceReason::Window
+            } else if p.waiting.iter().any(|w| w.follow_up) && long_tool() {
+                PresenceReason::LongTool
+            } else {
+                continue;
+            };
+            let waiting = p.waiting.iter().map(|w| w.words.clone()).collect();
+            let said = p.said.clone();
+            turn.presence.writing = true;
+            due.push(PresenceDue {
+                ck: ck.clone(),
+                turn_key: turn.key.clone(),
+                attempt,
+                sense_id: turn.sense_id.clone(),
+                transport: turn.transport.clone(),
+                conversation_id: turn.conversation_id.clone(),
+                thread_id: turn.thread_id.clone(),
+                session_id: turn.session_id.clone(),
+                sender,
+                token,
+                waiting,
+                said,
+                started_ms: turn.started_ms,
+                reason,
+            });
+        }
+        due
+    }
+
+    /// Writes and sends one presence reply, unless outbound is paused or rate-limited, the
+    /// sense is gone, or the turn answered or finished meanwhile. Returns whether it was sent.
+    fn speak_for(&self, due: &PresenceDue) -> bool {
+        let policy = &self.inner.config.presence;
+        let now = self.now();
+        let gate = if self
+            .inner
+            .store
+            .flag(&sense_pause_flag(&due.sense_id))
+            .unwrap_or(true)
+        {
+            Err("paused")
+        } else {
+            match self.inner.notices.admit_presence(&due.ck, now) {
+                Ok(NoticeOutcome::Sent { .. }) => Ok(()),
+                Ok(NoticeOutcome::Paused) => Err("paused"),
+                Ok(NoticeOutcome::RateLimited | NoticeOutcome::Suppressed { .. }) => {
+                    Err("rate_limited")
+                }
+                Err(_) => Err("store_unreadable"),
+            }
+        };
+        let link = gate.and_then(|()| {
+            lock(&self.inner.links)
+                .get(&due.sense_id)
+                .filter(|l| l.is_open())
+                .cloned()
+                .ok_or("disconnected")
+        });
+        let link = match link {
+            Ok(link) => link,
+            Err(why) => {
+                self.presence_settled(due, None, Some(now.saturating_add(policy.window_ms)));
+                self.emit(
+                    "presence_held",
+                    Level::Info,
+                    &[("transport", json!(due.transport)), ("why", json!(why))],
+                );
+                return false;
+            }
+        };
+        let brief = PresenceBrief {
+            agent: self.inner.config.agent_id.clone(),
+            session_id: due.session_id.clone(),
+            person: due.sender.display_name.clone(),
+            unanswered: due.waiting.clone(),
+            steps: if due.sender.effective >= policy.detail_trust {
+                due.token.steps()
+            } else {
+                Vec::new()
+            },
+            turn_started_ms: due.started_ms,
+            now_ms: now,
+            already_said: due.said.clone(),
+            reason: due.reason,
+        };
+        let written = self.write_presence(&brief);
+        let fallback = written.is_none();
+        let text = written.unwrap_or_else(|| presence::fallback(&brief));
+        let still_waiting = {
+            let mut convs = lock(&self.inner.convs);
+            match convs.get_mut(&due.ck) {
+                Some(conv) if conv.turn.key == due.turn_key => {
+                    let waiting = !conv.turn.presence.waiting.is_empty();
+                    let running = conv.turn.open_mailbox().is_some();
+                    if !(waiting && running) {
+                        conv.turn.presence.writing = false;
+                    }
+                    waiting && running
+                }
+                _ => false,
+            }
+        };
+        if !still_waiting {
+            // The turn answered or finished while the reply was being written: say nothing.
+            self.emit(
+                "presence_dropped",
+                Level::Info,
+                &[("transport", json!(due.transport))],
+            );
+            return false;
+        }
+        let n = due.said.len() + 1;
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: presence_key(&due.turn_key, due.attempt, n),
+            transport: due.transport.clone(),
+            conversation_id: due.conversation_id.clone(),
+            thread_id: due.thread_id.clone(),
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: text.clone(),
+            composed_ui: None,
+            attachments: Vec::new(),
+        };
+        match self.send_unprompted(&link, &params, "presence") {
+            Ok(_) => {
+                self.presence_settled(due, Some(&text), None);
+                due.token.note(presence::note_for_turn(&text));
+                self.emit(
+                    "presence_reply_sent",
+                    Level::Info,
+                    &[
+                        ("transport", json!(due.transport)),
+                        ("reason", json!(due.reason.as_str())),
+                        ("fallback", json!(fallback)),
+                        ("n", json!(n)),
+                    ],
+                );
+                true
+            }
+            Err(_) => {
+                self.presence_settled(due, None, Some(now.saturating_add(policy.window_ms)));
+                self.emit(
+                    "presence_failed",
+                    Level::Warn,
+                    &[("transport", json!(due.transport))],
+                );
+                false
+            }
+        }
+    }
+
+    /// Ends a presence reply's writing for its turn, remembering what was said and holding the
+    /// next one back until `hold_until_ms` when given.
+    fn presence_settled(&self, due: &PresenceDue, said: Option<&str>, hold_until_ms: Option<u64>) {
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs
+            .get_mut(&due.ck)
+            .filter(|c| c.turn.key == due.turn_key)
+        else {
+            return;
+        };
+        let p = &mut conv.turn.presence;
+        p.writing = false;
+        if let Some(said) = said {
+            p.said.push(said.to_string());
+        }
+        if let Some(until) = hold_until_ms {
+            p.hold_until_ms = until;
+        }
+    }
+
+    /// Has the runner write a presence reply, giving up after
+    /// [`crate::presence::PresencePolicy::compose_timeout`]. `None` when it wrote nothing usable
+    /// in time.
+    fn write_presence(&self, brief: &PresenceBrief) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = Arc::clone(&self.inner.runner);
+        let cancel = CancelToken::new();
+        let (b, c) = (brief.clone(), cancel.clone());
+        let spawned = std::thread::Builder::new()
+            .name("ouro-presence-write".into())
+            .spawn(move || {
+                let _ = tx.send(runner.presence_reply(&b, &c));
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        let written = rx
+            .recv_timeout(self.inner.config.presence.compose_timeout)
+            .ok()
+            .flatten();
+        if written.is_none() {
+            cancel.cancel();
+        }
+        written.and_then(|t| presence::clean(&t))
     }
 
     // ---- reply context -------------------------------------------------------------------
@@ -2777,7 +3299,15 @@ impl Host {
                 if !compatible {
                     return false;
                 }
-                self.send_journaled(ctx.link, key, &params, approval)
+                let sent = self.send_journaled(ctx.link, key, &params, approval);
+                if sent && !params.text.is_empty() {
+                    self.heard(
+                        &conv_key(&params.transport, &params.conversation_id),
+                        "answer",
+                        true,
+                    );
+                }
+                sent
             }
             Ok(SideEffectWithPayloadOutcome::Existing { record, stored }) => {
                 // Replaying a turn reaches the same keys: delivered ones are skipped, uncertain
@@ -3023,7 +3553,7 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        self.send_unprompted(&link, &params)
+        self.send_unprompted(&link, &params, "send")
     }
 
     /// Refuses a message the agent sends unprompted while its outbound, or the sense's, is
@@ -3057,7 +3587,13 @@ impl Host {
     /// records the receipt, returning the sense's message id. A key already in the journal sends
     /// nothing: it answers with the first delivery's message id, or refuses when that delivery
     /// never confirmed.
-    fn send_unprompted(&self, link: &SenseLink, params: &OutboundParams) -> Result<String, String> {
+    /// `via` says, for telemetry, what sent it (`send`, `choice` or `presence`).
+    fn send_unprompted(
+        &self,
+        link: &SenseLink,
+        params: &OutboundParams,
+        via: &str,
+    ) -> Result<String, String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
@@ -3112,6 +3648,7 @@ impl Host {
         match link.request(method::OUTBOUND, params, SEND_TIMEOUT) {
             Ok(v) => {
                 let _ = store.record_receipt(idempotency_key, &v, self.now());
+                self.heard(&conv_key(&params.transport, conversation_id), via, true);
                 let msg_id = receipt_message_id(&v, idempotency_key);
                 self.emit(
                     "outbound_delivered",
@@ -3195,6 +3732,11 @@ impl Host {
         let mut replays = Vec::new();
         if let Ok(effects) = store.recover_side_effects(now) {
             for eff in effects {
+                if eff.idempotency_key.starts_with(PRESENCE_KEY_PREFIX) {
+                    // A "still working on it" from before the crash is stale now: never resend.
+                    let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
+                    continue;
+                }
                 let (journal, stored) =
                     match store.get_side_effect_and_payload(&eff.idempotency_key) {
                         Ok(pair) => pair,
@@ -3747,6 +4289,31 @@ fn answer_key(turn_key: &str, n: u32) -> String {
     format!("out:{turn_key}:{n}")
 }
 
+const PRESENCE_KEY_PREFIX: &str = "presence:";
+
+/// The idempotency key of the `n`th presence reply a turn's `attempt` sent.
+fn presence_key(turn_key: &str, attempt: u32, n: usize) -> String {
+    format!("{PRESENCE_KEY_PREFIX}{turn_key}:{attempt}:{n}")
+}
+
+/// The words of a message as a person would read them: its text, or a note that it carries
+/// attachments. `None` for a bare reaction or approval answer.
+fn words_of(p: &InboundParams) -> Option<String> {
+    let text = p
+        .content_blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !text.trim().is_empty() {
+        return Some(text);
+    }
+    (!p.attachments.is_empty()).then(|| format!("[sent {} attachment(s)]", p.attachments.len()))
+}
+
 /// The idempotency key of the `n`th notice a turn's `attempt` sent.
 fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
     format!("notice:{turn_key}:{attempt}:{n}")
@@ -3779,6 +4346,7 @@ fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
         params,
         steer: None,
         bound_approval,
+        arrived_ms: 0,
     })
 }
 

@@ -13,12 +13,14 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::{Daemon, TurnRequest};
-use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
+use ouro_core::{CancelToken, ContentBlock, Message, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
+use ouro_mind::prompt::TURN_CONTEXT_OPEN;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::presence::{self, PresenceBrief};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest as SenseTurnRequest,
     TurnRunner,
@@ -110,6 +112,36 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 }
 
 impl TurnRunner for DaemonTurnRunner {
+    /// Written by the lane's own model from the person's unanswered words, the session's last
+    /// few messages (read from the store, so it never waits on the running turn's session lock)
+    /// and the turn's step log.
+    fn presence_reply(&self, brief: &PresenceBrief, cancel: &CancelToken) -> Option<String> {
+        let model_name = self.daemon.lane_model(self.lane).ok()?;
+        let session = self.daemon.canonical_session(&brief.session_id);
+        let history = self.daemon.load_history(&session).unwrap_or_default();
+        let skip = history.len().saturating_sub(presence::RECENT_MESSAGES * 4);
+        // The person's own words only: not the harness's turn context or the host's notes.
+        let recent: Vec<Message> = history[skip..]
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.content.retain(|b| {
+                    !matches!(b, ContentBlock::Text { text, .. }
+                        if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(presence::NOTE_PREFIX))
+                });
+                m
+            })
+            .collect();
+        presence::write_with_model(
+            self.model.as_ref(),
+            self.lane.as_str(),
+            &model_name,
+            brief,
+            &recent,
+            cancel,
+        )
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
         turn.lane = self.lane;

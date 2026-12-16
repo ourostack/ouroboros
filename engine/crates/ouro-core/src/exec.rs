@@ -4,6 +4,7 @@
 use crate::message::{ContentBlock, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,7 +13,31 @@ use std::time::{Duration, Instant};
 struct TurnSignals {
     cancelled: AtomicBool,
     steering: Mutex<Vec<String>>,
+    /// Context for the turn that is not the person's words and never preempts a call.
+    notes: Mutex<Vec<String>>,
+    /// The turn's most recent tool calls, oldest first.
+    steps: Mutex<StepLog>,
     parent: Option<Arc<TurnSignals>>,
+}
+
+#[derive(Debug, Default)]
+struct StepLog {
+    next_id: u64,
+    recent: VecDeque<StepNote>,
+}
+
+/// How many of a turn's tool calls its step log keeps.
+pub const STEP_LOG_LEN: usize = 12;
+
+/// One tool call in a running turn's step log: what ran, a short redacted gist of its input,
+/// and when it started and finished (on the turn's clock). `ended_ms` is `None` while it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepNote {
+    pub id: u64,
+    pub tool: String,
+    pub gist: String,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
 }
 
 impl TurnSignals {
@@ -41,7 +66,10 @@ impl TurnSignals {
 
 /// The control handle a host shares with a running turn (clones share one state). `cancel`
 /// stops the turn at its next checkpoint; `steer` queues guidance that the turn loop delivers
-/// as a user message before its next model step and before any consequential tool call.
+/// as a user message before its next model step and before any consequential tool call;
+/// `note` queues context delivered at the next model step without preempting anything. The
+/// turn loop keeps a step log of its tool calls on it ([`CancelToken::steps`]), so a host can
+/// say what a turn is doing while it runs.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<TurnSignals>);
 
@@ -57,6 +85,8 @@ impl CancelToken {
         Self(Arc::new(TurnSignals {
             cancelled: AtomicBool::new(false),
             steering: Mutex::new(Vec::new()),
+            notes: Mutex::new(Vec::new()),
+            steps: Mutex::new(StepLog::default()),
             parent: Some(Arc::clone(&self.0)),
         }))
     }
@@ -92,6 +122,69 @@ impl CancelToken {
         self.0
             .root()
             .steering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues context for the running turn that is not the person's words, such as what the
+    /// host already told them on the turn's behalf. The turn loop delivers it before its next
+    /// model step; unlike guidance it never preempts a call. Blank text is ignored.
+    pub fn note(&self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.notes().push(text);
+        }
+    }
+
+    /// Drains queued notes in arrival order.
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes())
+    }
+
+    fn notes(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0
+            .root()
+            .notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that the turn started running `tool` at `now_ms`, with `gist` a short redacted
+    /// summary of its input, and returns the step's id for [`CancelToken::step_finished`]. The
+    /// log keeps the last [`STEP_LOG_LEN`] calls.
+    pub fn step_started(&self, tool: &str, gist: &str, now_ms: u64) -> u64 {
+        let mut log = self.step_log();
+        log.next_id += 1;
+        let id = log.next_id;
+        if log.recent.len() >= STEP_LOG_LEN {
+            log.recent.pop_front();
+        }
+        log.recent.push_back(StepNote {
+            id,
+            tool: tool.into(),
+            gist: gist.into(),
+            started_ms: now_ms,
+            ended_ms: None,
+        });
+        id
+    }
+
+    /// Records that step `id` finished at `now_ms`.
+    pub fn step_finished(&self, id: u64, now_ms: u64) {
+        if let Some(step) = self.step_log().recent.iter_mut().find(|s| s.id == id) {
+            step.ended_ms = Some(now_ms);
+        }
+    }
+
+    /// The turn's most recent tool calls, oldest first; a running one has no `ended_ms`.
+    pub fn steps(&self) -> Vec<StepNote> {
+        self.step_log().recent.iter().cloned().collect()
+    }
+
+    fn step_log(&self) -> MutexGuard<'_, StepLog> {
+        self.0
+            .root()
+            .steps
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
