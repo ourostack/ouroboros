@@ -151,6 +151,7 @@ struct Shared {
 
 struct State {
     conn: Option<Arc<Conn>>,
+    active_closer: Option<Arc<dyn Fn() + Send + Sync>>,
     health: HealthStatus,
     detail: Option<String>,
     credits: u32,
@@ -198,7 +199,7 @@ impl Shared {
 
 pub struct SenseClient {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SenseClient {
@@ -211,6 +212,7 @@ impl SenseClient {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 conn: None,
+                active_closer: None,
                 health: HealthStatus::NeedsConfig,
                 detail: Some("connecting".into()),
                 credits: 0,
@@ -229,14 +231,14 @@ impl SenseClient {
         let worker = std::thread::spawn(move || supervise(&worker_shared, connector.as_ref()));
         SenseClient {
             shared,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
         }
     }
 
     pub fn wait_connected(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut st = lock(&self.shared.state);
-        while st.conn.is_none() {
+        while st.conn.is_none() && !self.shared.stop.load(Ordering::SeqCst) {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -246,7 +248,7 @@ impl SenseClient {
                 Err(e) => e.into_inner().0,
             };
         }
-        true
+        st.conn.is_some()
     }
 
     pub fn health(&self) -> (HealthStatus, Option<String>) {
@@ -319,18 +321,29 @@ impl SenseClient {
         }
     }
 
-    /// Stops reconnecting, closes the connection and joins the worker.
-    pub fn shutdown(mut self) {
+    /// Stops reconnecting, closes the active connection and joins the worker.
+    pub fn stop(&self) {
         self.stop_now();
     }
 
-    fn stop_now(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(conn) = lock(&self.shared.state).conn.clone() {
-            (conn.closer)();
+    /// Stops reconnecting, closes the connection and joins the worker.
+    pub fn shutdown(self) {
+        self.stop_now();
+    }
+
+    fn stop_now(&self) {
+        let closer = {
+            let mut st = lock(&self.shared.state);
+            self.shared.stop.store(true, Ordering::SeqCst);
+            st.active_closer.take()
+        };
+        if let Some(close) = closer {
+            close();
         }
         self.shared.changed.notify_all();
-        if let Some(w) = self.worker.take() {
+        if let Some(w) = lock(&self.worker).take()
+            && w.thread().id() != std::thread::current().id()
+        {
             let _ = w.join();
         }
     }
@@ -421,6 +434,24 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         writer,
         closer,
     } = connection;
+    // Register the closer under `shared.state` before reading so `stop_now()` can interrupt a
+    // connection even while the handshake is still in flight.
+    {
+        let mut st = lock(&shared.state);
+        if shared.stop.load(Ordering::SeqCst) {
+            drop(st);
+            closer();
+            return ConnectionEnd::Failed;
+        }
+        st.active_closer = Some(Arc::clone(&closer));
+    }
+    struct ActiveCloserGuard<'a>(&'a Shared);
+    impl Drop for ActiveCloserGuard<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.state).active_closer = None;
+        }
+    }
+    let _closer_guard = ActiveCloserGuard(shared);
     let mut frames = FrameReader::new(reader, 4 * 1024 * 1024);
     let conn = Arc::new(Conn {
         writer: Mutex::new(FrameWriter::new(writer)),
@@ -456,35 +487,44 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let result = match accepted {
         Ok(r) => r,
         Err(reason) => {
-            shared.emit(
-                "handshake_rejected",
-                Level::Error,
-                &[("reason", Value::from(reason.clone()))],
-            );
-            shared.set_health(HealthStatus::Error, Some(format!("handshake: {reason}")));
+            if !shared.stop.load(Ordering::SeqCst) {
+                shared.emit(
+                    "handshake_rejected",
+                    Level::Error,
+                    &[("reason", Value::from(reason.clone()))],
+                );
+                shared.set_health(HealthStatus::Error, Some(format!("handshake: {reason}")));
+            }
             (conn.closer)();
             return ConnectionEnd::Failed;
         }
     };
-    shared.emit(
-        "handshake_ok",
-        Level::Info,
-        &[("agent_id", Value::from(result.agent_id.clone()))],
-    );
     let heartbeat = result.limits.heartbeat_interval_ms;
+    let agent_id = result.agent_id.clone();
+    let paused = result.paused;
     let guard = Arc::new(Mutex::new(ReplayGuard::new(&result.session_nonce)));
     {
         let mut st = lock(&shared.state);
+        if shared.stop.load(Ordering::SeqCst) {
+            drop(st);
+            (conn.closer)();
+            return ConnectionEnd::Failed;
+        }
         st.credits = shared.config.max_inflight.min(result.limits.max_inflight);
         st.inflight = 0;
-        st.paused = result.paused;
+        st.paused = paused;
         st.conn = Some(Arc::clone(&conn));
         st.handshake = Some(result);
         st.health = HealthStatus::Ready;
         st.detail = None;
         shared.changed.notify_all();
     }
-    if lock(&shared.state).paused {
+    shared.emit(
+        "handshake_ok",
+        Level::Info,
+        &[("agent_id", Value::from(agent_id))],
+    );
+    if paused {
         shared.handler.pause(true);
     }
 
@@ -567,7 +607,7 @@ fn read_loop(
     guard: &Arc<Mutex<ReplayGuard>>,
     gate: &Arc<Mutex<ActionGate>>,
 ) {
-    loop {
+    while !shared.stop.load(Ordering::SeqCst) {
         let frame = match frames.next_frame() {
             Ok(Some(f)) => f,
             Ok(None) => return,
@@ -581,6 +621,9 @@ fn read_loop(
             }
             Err(_) => return,
         };
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
         match frame {
             Frame::Response { id, outcome } => {
                 if let Some(tx) = lock(&conn.pending).remove(&id) {

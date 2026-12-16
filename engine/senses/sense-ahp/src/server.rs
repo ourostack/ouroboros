@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 const MAX_CONNECTIONS: usize = 64;
 
@@ -89,7 +90,7 @@ impl Server {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Wakes the blocking accept.
-        let _ = TcpStream::connect(self.addr);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

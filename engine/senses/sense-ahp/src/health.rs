@@ -21,8 +21,12 @@ pub(crate) fn is_health_request(stream: &TcpStream) -> bool {
     let mut buf = [0u8; 64];
     loop {
         let n = match stream.peek(&mut buf) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return false,
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                continue;
+            }
+            Err(_) => return false,
         };
         let seen = &buf[..n];
         let line_done = seen.contains(&b'\n') || n == buf.len();
@@ -85,6 +89,7 @@ fn read_head(stream: &mut TcpStream) -> Option<String> {
         }
         match stream.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             _ => return None,
         }
     }

@@ -369,3 +369,106 @@ fn a_request_sent_before_a_response_is_kept_for_the_next_recv() {
     assert!(host.recv(Duration::from_millis(50)).is_none());
     assert_eq!(host.recv_response(8, Duration::from_millis(50)), None);
 }
+
+#[test]
+fn shutdown_during_handshake_does_not_hang_when_host_replies_or_stalls() {
+    use ouro_sense_sdk::transport::{Connection, FrameReader, FrameWriter, duplex};
+    use std::sync::mpsc;
+
+    for reply_after_shutdown_starts in [true, false] {
+        let (hs_seen_tx, hs_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let hs_seen_tx = Mutex::new(Some(hs_seen_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let done_rx = Mutex::new(Some(done_rx));
+        let connector = move || -> std::io::Result<Connection> {
+            let (plugin_end, host_end) = duplex();
+            let hs_seen = hs_seen_tx.lock().unwrap().take();
+            let release = release_rx.lock().unwrap().take();
+            let done = done_rx.lock().unwrap().take();
+            std::thread::spawn(move || {
+                let Connection { reader, writer, .. } = host_end;
+                let mut frames = FrameReader::new(reader, 1 << 20);
+                let mut writer = FrameWriter::new(writer);
+                let Ok(Some(Frame::Request { id, .. })) = frames.next_frame() else {
+                    return;
+                };
+                if let Some(tx) = hs_seen {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.recv_timeout(T);
+                }
+                if reply_after_shutdown_starts {
+                    let result = HandshakeResult {
+                        agent_id: "slow-agent".into(),
+                        session_nonce: "slow-nonce".into(),
+                        limits: Limits::default(),
+                        paused: false,
+                    };
+                    let _ = writer.send(&Frame::ok(id, &result));
+                }
+                // Keep the host's writer open (as MockHost does before drop) so shutdown must
+                // interrupt the client's own reader rather than waiting for peer EOF.
+                if let Some(rx) = done {
+                    let _ = rx.recv_timeout(T);
+                }
+            });
+            Ok(plugin_end)
+        };
+        let cfg = ClientConfig::new("ahp", "secret", caps());
+        let client = SenseClient::start(
+            cfg,
+            Arc::new(connector),
+            Arc::new(Recorder::default()),
+            Arc::new(MemorySink::default()),
+        );
+        hs_seen_rx
+            .recv_timeout(T)
+            .expect("client sent handshake request");
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            client.shutdown();
+            let _ = stopped_tx.send(());
+        });
+        if reply_after_shutdown_starts {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = release_tx.send(());
+        let finished = stopped_rx.recv_timeout(Duration::from_secs(2));
+        let _ = done_tx.send(());
+        assert!(
+            finished.is_ok(),
+            "SenseClient::shutdown hung during handshake (reply={reply_after_shutdown_starts})"
+        );
+        stopper.join().unwrap();
+    }
+}
+
+#[test]
+fn immediate_shutdown_racing_mock_host_handshake_completes_promptly() {
+    use std::sync::mpsc;
+
+    for i in 0..30 {
+        let (host, connector) = MockHost::new("secret", Limits::default(), true);
+        let client = SenseClient::start(
+            ClientConfig::new("ahp", "secret", caps()),
+            Arc::new(connector),
+            Arc::new(Recorder::default()),
+            Arc::new(MemorySink::default()),
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            client.shutdown();
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(host);
+        assert!(
+            finished.is_ok(),
+            "SenseClient::shutdown hung racing MockHost handshake on iteration {i}"
+        );
+        stopper.join().unwrap();
+    }
+}
