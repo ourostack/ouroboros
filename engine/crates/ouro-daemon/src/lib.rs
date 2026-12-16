@@ -1146,6 +1146,9 @@ pub struct Daemon {
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
+    /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
+    state_init: Mutex<()>,
     /// Live `ouro-sense-host::Host` attached when the daemon serves out-of-process sense plugins.
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
@@ -2431,6 +2434,7 @@ impl Daemon {
             extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            state_init: Mutex::new(()),
             sense_host: Arc::new(Mutex::new(None)),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             own_turns: Mutex::new(HashMap::new()),
@@ -2662,6 +2666,13 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(s);
         }
+        let _init = self
+            .state_init
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = self.state.get() {
+            return Ok(s);
+        }
         let arc = Arc::new(ArcStore::open_bundle(self.bundle().root())?);
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.
         let _ = update_bundle_runtime_version(self.bundle().root(), ENGINE_VERSION);
@@ -2724,24 +2735,25 @@ impl Daemon {
             base_tools,
             extensions,
         });
-        let _ = self.state.set(shared);
-        // Safe: either our set succeeded or a concurrent caller set it first.
-        let state = self
-            .state
-            .get()
-            .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))?;
         // Under the watcher's lock, which `refresh_bundle` holds while it syncs a reload, so
-        // whichever of the two syncs runs second copies the newest habits.
-        let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sync_habit_store(&state.arc, self.bundle());
-        Ok(state)
+        // whichever of the two syncs runs second copies the newest habits. Sync before publishing
+        // `self.state` so no concurrent caller observes the store before initial habits are synced.
+        {
+            let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+            self.sync_habit_store(&shared, self.bundle());
+            let _ = self.state.set(shared);
+        }
+        self.state
+            .get()
+            .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
     }
 
     /// Copies the bundle's valid `habits/*.md` definitions into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
     /// ([`scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
     /// stay as they are.
-    fn sync_habit_store(&self, store: &ArcStore, bundle: &Bundle) {
+    fn sync_habit_store(&self, state: &SharedState, bundle: &Bundle) {
+        let store = &state.arc;
         let habits: Vec<HabitInput> = bundle
             .habits
             .iter()
@@ -2784,7 +2796,7 @@ impl Daemon {
             );
         }
         if receipt.inserted + receipt.updated > 0 || !retired.is_empty() {
-            self.mark_snapshots_dirty();
+            state.exporter.mark_dirty();
         }
     }
 
@@ -3053,6 +3065,13 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(Some((*s.arc).clone()));
         }
+        let _init = self
+            .state_init
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = self.state.get() {
+            return Ok(Some((*s.arc).clone()));
+        }
         let db = bundle_db_path(self.bundle().root());
         if !db.exists() {
             return Ok(None);
@@ -3286,8 +3305,12 @@ impl Daemon {
     }
 
     pub fn search(&self, query: &str) -> Value {
-        let tools = DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))
-            .with_redactor(Arc::clone(&self.redactor));
+        let mut tools =
+            DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))
+                .with_redactor(Arc::clone(&self.redactor));
+        if let Ok(Some(arc)) = self.open_arc_readonly() {
+            tools = tools.with_store(Arc::new(arc));
+        }
         tools.search(query)
     }
 
@@ -4511,7 +4534,7 @@ impl Daemon {
                 if changed.iter().any(|path| path.starts_with("habits/"))
                     && let Some(state) = self.state.get()
                 {
-                    self.sync_habit_store(&state.arc, watcher.bundle());
+                    self.sync_habit_store(state, watcher.bundle());
                 }
                 if changed.iter().any(|path| path.starts_with("skills/")) {
                     Arc::new(BundleExtensions::load(watcher.bundle().root()))
@@ -6594,5 +6617,48 @@ mod approval_durability_tests {
             "[you sent this via send_message] status ping"
         );
         assert!(final_msgs[4].proactive_outbound);
+    }
+
+    #[test]
+    fn concurrent_cold_ensure_state_and_readonly_open_share_one_store_with_synced_habits() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::write(
+            root.join("habits/pulse.md"),
+            "---\ntitle: Pulse\ncadence: 30m\nstatus: active\nlastRun: 2026-12-10T08:00:00Z\n---\nCheck pulse.\n",
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for idx in 0..THREADS {
+            let daemon = Arc::clone(&daemon);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if idx % 2 == 0 {
+                    assert!(!daemon.is_paused());
+                }
+                let shared = Arc::clone(daemon.ensure_state().unwrap());
+                let habits = shared.arc.list(ouro_arc::KIND_HABITS).unwrap();
+                assert!(
+                    habits.iter().any(|r| r.id == "pulse"),
+                    "initial habits must already be synced when ensure_state returns"
+                );
+                shared
+            }));
+        }
+        let states: Vec<Arc<SharedState>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for other in &states[1..] {
+            assert!(
+                Arc::ptr_eq(&states[0], other),
+                "all concurrent callers must share one initialized SharedState and ArcStore"
+            );
+        }
     }
 }

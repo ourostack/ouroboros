@@ -868,9 +868,16 @@ impl DaemonTools {
                 }
             }
         }
-        if ouro_arc::bundle_db_path(&self.bundle_root).exists()
-            && let Ok(store) = ArcStore::open_bundle(&self.bundle_root)
-        {
+        let opened;
+        let store = match &self.store {
+            Some(s) => Some(s.as_ref()),
+            None if ouro_arc::bundle_db_path(&self.bundle_root).exists() => {
+                opened = ArcStore::open_bundle(&self.bundle_root).ok();
+                opened.as_ref()
+            }
+            None => None,
+        };
+        if let Some(store) = store {
             for kind in [
                 KIND_OBLIGATIONS,
                 KIND_OBLIGATIONS_INNER,

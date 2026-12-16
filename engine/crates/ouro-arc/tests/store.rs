@@ -297,3 +297,114 @@ fn day_from_ms_is_utc_calendar() {
     assert_eq!(ouro_arc::day_from_ms(1_709_251_199_999), "2024-02-29");
     assert_eq!(ouro_arc::day_from_ms(1_709_251_200_000), "2024-03-01");
 }
+
+#[test]
+fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 8;
+
+    for round in 0..ROUNDS {
+        let b = bundle();
+        let db = bundle_db_path(b.path());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for idx in 0..THREADS {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let store = ArcStore::open(&db).unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to open fresh db: {e}")
+                });
+                assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
+                store
+                    .put_record("cares", &format!("care-{idx}"), &json!({"idx": idx}))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round} thread {idx} failed to write after open: {e}")
+                    });
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let verify = ArcStore::open(&db).unwrap();
+        assert_eq!(verify.list("cares").unwrap().len(), THREADS);
+        let raw = Connection::open(&db).unwrap();
+        let mode: String = raw
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+}
+
+#[test]
+fn open_and_write_wait_for_active_writer_and_rollback_to_wal_transition() {
+    use rusqlite::TransactionBehavior;
+    use std::time::Duration;
+
+    // Part A: Existing WAL database with an active writer holding BEGIN IMMEDIATE.
+    let wal_bundle = bundle();
+    let wal_db = bundle_db_path(wal_bundle.path());
+    drop(ArcStore::open(&wal_db).unwrap());
+
+    let mut holder = Connection::open(&wal_db).unwrap();
+    holder.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx = holder
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let db_for_worker = wal_db.clone();
+    let worker = std::thread::spawn(move || {
+        let store = ArcStore::open(&db_for_worker).unwrap();
+        store
+            .put_record("cares", "after-lock", &json!({"ok": true}))
+            .unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    tx.commit().unwrap();
+    drop(holder);
+    worker.join().unwrap();
+
+    let verify_wal = ArcStore::open(&wal_db).unwrap();
+    assert!(
+        verify_wal
+            .get_record("cares", "after-lock")
+            .unwrap()
+            .is_some()
+    );
+
+    // Part B: Rollback-mode (DELETE) database with an EXCLUSIVE lock held while `ArcStore::open`
+    // transitions it to WAL mode.
+    let del_bundle = bundle();
+    let del_db = bundle_db_path(del_bundle.path());
+    std::fs::create_dir_all(del_db.parent().unwrap()).unwrap();
+    {
+        let setup = Connection::open(&del_db).unwrap();
+        setup
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE seed (id INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+    }
+    let mut exclusive_holder = Connection::open(&del_db).unwrap();
+    exclusive_holder
+        .busy_timeout(Duration::from_secs(5))
+        .unwrap();
+    let exclusive_tx = exclusive_holder
+        .transaction_with_behavior(TransactionBehavior::Exclusive)
+        .unwrap();
+    let db_for_opener = del_db.clone();
+    let opener = std::thread::spawn(move || ArcStore::open(&db_for_opener).unwrap());
+    std::thread::sleep(Duration::from_millis(150));
+    exclusive_tx.commit().unwrap();
+    drop(exclusive_holder);
+
+    let store = opener.join().unwrap();
+    assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
+    let raw = Connection::open(&del_db).unwrap();
+    let mode: String = raw
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+}

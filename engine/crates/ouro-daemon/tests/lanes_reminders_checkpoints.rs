@@ -922,3 +922,49 @@ fn inline_images_in_an_older_saved_history_move_out_on_its_next_save() {
             .all(|e| e.level == Level::Warn && e.attrs["session_id"] == "legacy")
     );
 }
+
+#[test]
+fn control_server_post_message_waits_for_brief_external_sqlite_write_lock() {
+    use rusqlite::{Connection, TransactionBehavior};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "busy-wait-agent", json!({}));
+    write_pulse_habit(&root);
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    // Ensure `state/ouro.db` exists before acquiring an external write lock against it.
+    let _ = daemon.arc_store().unwrap();
+
+    let outward = ScriptedModel::replying("Waited cleanly.");
+    let lanes = LaneExecutorRegistry::new(Arc::clone(&outward) as Arc<dyn ModelExecutor>);
+    let mut server = ControlServer::start_with_lanes(
+        Arc::clone(&daemon),
+        lanes,
+        None,
+        ControlConfig {
+            write_descriptor: false,
+            ..ControlConfig::default()
+        },
+    )
+    .unwrap();
+
+    let db_path = ouro_arc::bundle_db_path(&root);
+    let mut external = Connection::open(&db_path).unwrap();
+    external.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx = external
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+
+    let client = server.client();
+    let poster = std::thread::spawn(move || {
+        client.post_message("cli", &json!({"message": "Wait for the lock?"}))
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    tx.commit().unwrap();
+    drop(external);
+
+    let reply = poster.join().unwrap().unwrap();
+    server.shutdown();
+    assert_eq!(reply["status"], "completed", "{reply}");
+    assert_eq!(reply["text"], "Waited cleanly.");
+}
