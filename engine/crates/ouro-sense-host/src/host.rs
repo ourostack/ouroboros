@@ -411,6 +411,7 @@ struct Inner {
     convs: Mutex<HashMap<String, Conv>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
+    recovering: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
     /// Each conversation's choice cards, oldest first, by `{transport}:{conversation_id}`.
@@ -426,6 +427,19 @@ struct Inner {
 #[derive(Clone)]
 pub struct Host {
     inner: Arc<Inner>,
+}
+
+struct RecoveryGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        self.inner.recovering.fetch_sub(1, Ordering::SeqCst);
+        let (m, cv) = &self.inner.idle;
+        let _g = lock(m);
+        cv.notify_all();
+    }
 }
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
@@ -468,6 +482,7 @@ impl Host {
                 convs: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
+                recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
                 choices: Mutex::new(HashMap::new()),
@@ -554,13 +569,22 @@ impl Host {
             .is_some_and(|l| l.is_open())
     }
 
-    /// Blocks until every accepted turn has finished (for tests and orderly shutdown).
+    /// Blocks until every accepted turn and in-flight recovery pass has finished (for tests and
+    /// orderly shutdown).
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let (m, cv) = &self.inner.idle;
         let mut guard = lock(m);
-        while self.inner.queued.load(Ordering::SeqCst) > 0 {
-            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        // Check `recovering` before `queued`: recovery calls `enqueue` (incrementing `queued`)
+        // before dropping its `RecoveryGuard` (decrementing `recovering`), so reading
+        // `recovering == 0` followed by `queued == 0` cannot miss the handoff.
+        while self.inner.recovering.load(Ordering::SeqCst) > 0
+            || self.inner.queued.load(Ordering::SeqCst) > 0
+        {
+            let Some(left) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return false;
             };
             guard = cv
@@ -569,6 +593,13 @@ impl Host {
                 .0;
         }
         true
+    }
+
+    fn begin_recovery(&self) -> RecoveryGuard {
+        self.inner.recovering.fetch_add(1, Ordering::SeqCst);
+        RecoveryGuard {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Each conversation the host is working in: its turn in progress, how many messages wait
@@ -723,6 +754,10 @@ impl Host {
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
         let (retries, replays) = self.plan_recovery(&hello.sense_id);
+        // Claim recovery BEFORE answering the handshake so a caller that sees the sense
+        // connected and calls `wait_idle` waits for `execute_recovery` (including non-enqueued
+        // settlements like `turn_already_answered` and their telemetry) to finish.
+        let recovery = (!retries.is_empty() || !replays.is_empty()).then(|| self.begin_recovery());
         // Registered before the plugin can see the answer: a sense that has seen its handshake
         // succeed is already addressable by `request_action`.
         let mut replaced = None;
@@ -753,10 +788,13 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
-        if !retries.is_empty() || !replays.is_empty() {
+        if let Some(guard) = recovery {
             let host = self.clone();
             let link = Arc::clone(&link);
-            std::thread::spawn(move || host.execute_recovery(&link, retries, replays));
+            std::thread::spawn(move || {
+                let _guard = guard;
+                host.execute_recovery(&link, retries, replays);
+            });
         }
         while let Ok(Some(frame)) = frames.next_frame() {
             self.on_frame(&link, frame);
@@ -3089,6 +3127,7 @@ impl Host {
     /// Stop-and-reconcile after a crash or reconnect: finish what is provably safe, surface
     /// the rest, never send something twice on a guess.
     pub fn recover_for(&self, link: &Arc<SenseLink>) {
+        let _guard = self.begin_recovery();
         let (retries, replays) = self.plan_recovery(&link.sense_id);
         self.execute_recovery(link, retries, replays);
     }
@@ -3413,6 +3452,7 @@ impl Host {
         if ready.is_empty() {
             return 0;
         }
+        let _guard = self.begin_recovery();
         let (claimed, turns) = self.claim_replays(now, &ready);
         let turns = match turns {
             Ok(turns) => turns,
