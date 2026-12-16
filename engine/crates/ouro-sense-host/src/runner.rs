@@ -54,17 +54,48 @@ pub struct ApprovalDecision {
     pub actor_trust: Trust,
 }
 
+/// The reply an agent gives to stay silent, for a message that needs no answer (a terminal
+/// "👍" or "thanks"). It is never sent: [`TurnReply::from_text`] reads it as silence.
+pub const SILENT_REPLY: &str = "NO_REPLY";
+
+/// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case.
+pub fn is_silent_reply(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t.eq_ignore_ascii_case(SILENT_REPLY)
+}
+
+/// True while streamed `text` could still turn out to be [`SILENT_REPLY`], so a streaming sense
+/// holds it back instead of showing the sentinel as it is typed.
+pub fn may_become_silent(text: &str) -> bool {
+    let t = text.trim();
+    t.len() <= SILENT_REPLY.len()
+        && SILENT_REPLY
+            .get(..t.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(t))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnReply {
     Text(String),
     NeedsApproval(ApprovalPrompt),
-    /// Nothing to say (tool-only turn, empty or cancelled): never send filler.
+    /// Nothing to say (tool-only turn, empty, [`SILENT_REPLY`] or cancelled): never send filler.
     Silent,
     Failed {
         retryable: bool,
         outage: bool,
         detail: String,
     },
+}
+
+impl TurnReply {
+    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing.
+    pub fn from_text(text: String) -> Self {
+        if is_silent_reply(&text) {
+            Self::Silent
+        } else {
+            Self::Text(text)
+        }
+    }
 }
 
 /// Result of resuming a suspended approval turn: the reply to deliver plus truthful execution
@@ -234,9 +265,7 @@ impl CoreTurnRunner {
 
     fn map_result(result: Result<TurnOutcome, TurnError>) -> TurnReply {
         match result {
-            Ok(TurnOutcome::Completed { text, .. }) if !text.trim().is_empty() => {
-                TurnReply::Text(text)
-            }
+            Ok(TurnOutcome::Completed { text, .. }) => TurnReply::from_text(text),
             Ok(TurnOutcome::AwaitingApproval(cp)) => TurnReply::NeedsApproval(ApprovalPrompt {
                 summary: format!("Run `{}`", cp.tool_call.name),
                 checkpoint_id: cp.id.clone(),
@@ -244,7 +273,7 @@ impl CoreTurnRunner {
                 min_trust: cp.min_approver_trust,
                 expires_at_ms: cp.expires_at_ms,
             }),
-            Ok(TurnOutcome::Completed { .. } | TurnOutcome::Cancelled) => TurnReply::Silent,
+            Ok(TurnOutcome::Cancelled) => TurnReply::Silent,
             Ok(other) => TurnReply::Failed {
                 retryable: false,
                 outage: false,
@@ -392,6 +421,38 @@ impl TurnRunner for CoreTurnRunner {
             checkpoint_retired: report.checkpoint_retired,
             checkpoint_unknown,
             checkpoint_already_claimed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_empty_text_or_the_sentinel_in_any_case() {
+        for text in ["", "  \n", "NO_REPLY", " no_reply\n", "No_Reply"] {
+            assert_eq!(
+                TurnReply::from_text(text.into()),
+                TurnReply::Silent,
+                "{text:?}"
+            );
+        }
+        for text in ["NO_REPLY needed", "no reply", "👍"] {
+            assert_eq!(
+                TurnReply::from_text(text.into()),
+                TurnReply::Text(text.into())
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_text_may_become_silent_only_while_it_prefixes_the_sentinel() {
+        for text in ["", " ", "N", "no_", "  NO_REPL", "NO_REPLY", "NO_REPLY\n"] {
+            assert!(may_become_silent(text), "{text:?}");
+        }
+        for text in ["Nope", "NO_REPLY.", "NO_REPLY x", "👍", "x"] {
+            assert!(!may_become_silent(text), "{text:?}");
         }
     }
 }

@@ -68,13 +68,7 @@ fn reply_from_report(report: crate::TurnReport) -> TurnReply {
         });
     }
     match report.status.as_str() {
-        "completed" | "completed_truncated" => {
-            if report.text.trim().is_empty() {
-                TurnReply::Silent
-            } else {
-                TurnReply::Text(report.text)
-            }
-        }
+        "completed" | "completed_truncated" => TurnReply::from_text(report.text),
         "cancelled" => TurnReply::Silent,
         other => TurnReply::Failed {
             retryable: false,

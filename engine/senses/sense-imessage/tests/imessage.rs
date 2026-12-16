@@ -132,6 +132,16 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     assert_eq!(params["thread_id"], "root-1");
     assert_eq!(params["sender_external_id"], "+15550199");
 
+    // BlueBubbles resends the message as `updated-message` once it is read or delivered: the
+    // echo is the same message, so it never starts a second turn.
+    let mut echo = payload.clone();
+    echo["type"] = json!("updated-message");
+    let echoed = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-BlueBubbles-Secret", "hook-secret")
+        .send_string(&echo.to_string())
+        .unwrap();
+    assert_eq!(echoed.into_string().unwrap(), "duplicate");
+
     // Outbound message + reaction roundtrip from host to mock BlueBubbles REST API.
     let out = OutboundParams {
         meta: host.meta(),

@@ -1,0 +1,3 @@
+iMessage no longer answers the same message twice. BlueBubbles sends a message again when it is read or delivered; the engine now knows the resend is the same message and ignores it, as it already did for tapbacks.
+
+Agents can stay silent on purpose. When a message needs no answer, like a closing "👍" or "thanks", the agent replies with `NO_REPLY` and nothing is sent, on every sense. Before, the word itself went out, and two agents could thank each other back and forth without end. A streaming sense holds the reply back until it can tell it is not `NO_REPLY`, so the word never flashes on screen. Every agent's instructions say how.

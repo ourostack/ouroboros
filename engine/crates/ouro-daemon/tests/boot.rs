@@ -19,7 +19,9 @@ use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
-use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
+use ouro_sense_host::runner::{
+    SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1063,6 +1065,59 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
         }
         other => panic!("expected ContentBlock::Media, got {other:?}"),
     }
+}
+
+#[test]
+fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |req, _| {
+            let asked = req.messages.last().map(Message::text).unwrap_or_default();
+            let text = if asked.ends_with("👍") {
+                " no_reply\n"
+            } else {
+                "NO_REPLY is my word for silence."
+            };
+            Ok(vec![
+                ModelEvent::TextDelta(text.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        },
+    )));
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let runner = DaemonTurnRunner::new(
+        Arc::new(Daemon::open(&root).unwrap()),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    let turn = |text: &str| SenseTurnRequest {
+        session_id: "a2a:peer-1".into(),
+        text: text.into(),
+        sender: BoundSender {
+            transport: "a2a".into(),
+            external_id: "peer-1".into(),
+            friend_id: None,
+            display_name: None,
+            friend_trust: Trust::Friend,
+            ceiling: Trust::Friend,
+            effective: Trust::Friend,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+        media: vec![],
+        group: None,
+    };
+
+    assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Silent);
+    assert_eq!(
+        runner.run(&turn("what does NO_REPLY mean?"), &mut |_| {}),
+        TurnReply::Text("NO_REPLY is my word for silence.".into())
+    );
+    let system = &model.requests()[0].system[0].text;
+    assert!(
+        system.contains(&format!("reply with exactly {SILENT_REPLY}")),
+        "{system}"
+    );
 }
 
 #[test]
