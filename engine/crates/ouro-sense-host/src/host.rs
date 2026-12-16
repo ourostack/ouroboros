@@ -3054,6 +3054,9 @@ impl Host {
                 Ok(msg_id)
             }
             Err(e) => {
+                // The agent hears of the failure and decides what to do next, so recovery must
+                // never send this later on its own. It may have partly gone out: unknown.
+                let _ = store.quarantine_side_effect(idempotency_key, self.now());
                 self.emit(
                     "outbound_uncertain",
                     Level::Warn,
@@ -3170,6 +3173,16 @@ impl Host {
                             continue;
                         };
                         if rec.status != SideEffectStatus::Attempted {
+                            continue;
+                        }
+                        // A send that kept failing is not resent on every reconnect forever.
+                        if rec.attempts >= self.inner.config.max_turn_attempts {
+                            let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
+                            self.alert(
+                                "outbound_unknown",
+                                &eff.idempotency_key,
+                                "a send failed on every attempt; stopped resending it",
+                            );
                             continue;
                         }
                         let stored_digest = digest_of(&stored.payload);
