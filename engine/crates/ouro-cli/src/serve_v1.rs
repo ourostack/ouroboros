@@ -456,17 +456,28 @@ impl V1Driver for V1Link {
         let (health, status) = match live {
             Ok(pair) => pair,
             Err(e) => {
-                let reason = match e {
-                    LinkError::DaemonDown(d) | LinkError::Unknown(d) | LinkError::Failed(d) => d,
+                // A daemon that answered with an error is up but refusing us (a stale token,
+                // say): say so rather than calling it not running.
+                let (state, reason) = match e {
+                    LinkError::Failed(d) => ("answering-with-errors", d),
+                    LinkError::DaemonDown(d) | LinkError::Unknown(d) => ("not-running", d),
                 };
                 let text = [
-                    format!("agent={}\tdaemon=not-running", self.agent),
+                    format!("agent={}\tdaemon={state}", self.agent),
                     reason.clone(),
-                    format!(
-                        "fix: start it with `ouro-v2 up --agent {}` (or restart its launchd job); \
-                         until then the conversation tools answer daemon-not-running",
-                        self.agent
-                    ),
+                    if state == "not-running" {
+                        format!(
+                            "fix: start it with `ouro-v2 up --agent {}` (or restart its launchd \
+                             job); until then the conversation tools answer daemon-not-running",
+                            self.agent
+                        )
+                    } else {
+                        format!(
+                            "fix: check `ouro-v2 status --agent {}`; restart this MCP server if \
+                             the daemon was replaced",
+                            self.agent
+                        )
+                    },
                     self.mcp_line(),
                 ]
                 .join("\n");
@@ -474,7 +485,7 @@ impl V1Driver for V1Link {
                     text,
                     data: json!({
                         "agent": self.agent,
-                        "daemon": {"running": false, "error": reason},
+                        "daemon": {"running": state != "not-running", "state": state, "error": reason},
                         "mcp": self.mcp_data(),
                     }),
                 };
