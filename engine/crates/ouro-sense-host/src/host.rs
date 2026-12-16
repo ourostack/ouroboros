@@ -1310,6 +1310,12 @@ impl Host {
             attempt: ctx.attempt,
             cancel: cancel.clone(),
             media,
+            group: identity::group_chat(
+                self.inner.friends.as_ref(),
+                &job.params.transport,
+                tenant_of(&job.params),
+                &job.params.transport_meta,
+            ),
         };
         let mut stream = StreamState::default();
         let reply = self.inner.runner.run(&req, &mut |d| {

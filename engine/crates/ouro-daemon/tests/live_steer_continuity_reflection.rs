@@ -657,6 +657,7 @@ impl Conversation {
                 attempt: 1,
                 cancel: CancelToken::new(),
                 media: Vec::new(),
+                group: None,
             },
             &mut |_| {},
         );

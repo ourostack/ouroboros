@@ -10,6 +10,7 @@ use ouro_core::exec::Trust;
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::{QUOTE_SNIPPET_CHARS, snippet};
+use ouro_sense_host::identity::{GroupChat, Participant};
 use ouro_sense_host::media::{OutboundFile, ReadScope};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -41,16 +42,19 @@ struct Chat {
     rig: Rig,
     client: SenseClient,
     seen: Arc<Mutex<Vec<String>>>,
+    groups: Arc<Mutex<Vec<Option<GroupChat>>>>,
 }
 
 impl Chat {
     /// An iMessage sense whose runner answers `reply` and records each turn's text.
     fn open(reply: &'static str) -> Chat {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-        let s = seen.clone();
+        let groups: Arc<Mutex<Vec<Option<GroupChat>>>> = Arc::default();
+        let (s, g) = (seen.clone(), groups.clone());
         let rig = rig_with(
             FnRunner::new(move |req, _| {
                 s.lock().unwrap().push(req.text.clone());
+                g.lock().unwrap().push(req.group.clone());
                 TurnReply::Text(reply.into())
             }),
             |cfg| {
@@ -86,7 +90,12 @@ impl Chat {
             Arc::new(MemorySink::default()),
         );
         assert!(client.wait_connected(T));
-        Chat { rig, client, seen }
+        Chat {
+            rig,
+            client,
+            seen,
+            groups,
+        }
     }
 
     /// Sends one message and waits for its turn.
@@ -296,4 +305,40 @@ fn snippets_are_one_line_and_cut_with_an_ellipsis() {
     assert!(cut.chars().count() <= QUOTE_SNIPPET_CHARS + 1);
     let exact = "x".repeat(QUOTE_SNIPPET_CHARS);
     assert_eq!(snippet(&exact), Some(exact.clone()));
+}
+
+#[test]
+fn a_group_message_tells_the_turn_who_is_in_the_chat() {
+    let chat = Chat::open("hi all");
+    let group = "any;+;group-1";
+    let meta = json!({"is_group": true, "chat_name": "Dinner", "participants": ["dana-ext", "+18452742204"]});
+    chat.say(group, "dana-ext", "in-1", "hey everyone", meta);
+    chat.say(
+        DM,
+        "dana-ext",
+        "in-2",
+        "just us",
+        json!({"is_group": false}),
+    );
+    let groups = chat.groups.lock().unwrap().clone();
+    assert_eq!(
+        groups,
+        [
+            Some(GroupChat {
+                name: Some("Dinner".into()),
+                participants: vec![
+                    Participant {
+                        handle: "dana-ext".into(),
+                        friend: Some(("dana".into(), "dana".into())),
+                    },
+                    Participant {
+                        handle: "+18452742204".into(),
+                        friend: None,
+                    },
+                ],
+            }),
+            None,
+        ]
+    );
+    chat.client.shutdown();
 }

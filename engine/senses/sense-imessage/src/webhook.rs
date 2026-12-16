@@ -1,14 +1,14 @@
 //! Authenticated BlueBubbles webhook processor: verifies shared secret in constant time,
 //! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
 
-use crate::api::BlueBubblesApi;
+use crate::api::{BlueBubblesApi, ChatInfo};
 use crate::event::{ParsedEvent, parse_webhook_event};
 use crate::outbound::{IMessageHandler, lock};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
@@ -22,6 +22,10 @@ impl InboundSink for SenseClient {
         SenseClient::send_inbound(self, params)
     }
 }
+
+/// How long a chat's looked-up members are reused, and how many chats are remembered.
+const CHAT_INFO_TTL_MS: u64 = 5 * 60 * 1000;
+const CHAT_INFO_CAP: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct WebhookConfig {
@@ -87,6 +91,7 @@ pub struct Webhook {
     sink: Arc<dyn InboundSink>,
     telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
+    chats: Mutex<HashMap<String, (u64, ChatInfo)>>,
 }
 
 impl Webhook {
@@ -104,6 +109,7 @@ impl Webhook {
             sink,
             telemetry,
             seen: Mutex::new(DedupeRing::new(4096)),
+            chats: Mutex::default(),
         }
     }
 
@@ -140,6 +146,7 @@ impl Webhook {
         if lock(&self.seen).contains(&params.idempotency_key) {
             return Reply::text(200, "duplicate");
         }
+        self.hydrate_group(&mut params);
         if let Some(msg_guid) = params
             .transport_meta
             .get("message_guid")
@@ -235,6 +242,63 @@ impl Webhook {
                         .attr("error", e.to_string()),
                 );
                 Reply::text(503, "host unavailable")
+            }
+        }
+    }
+}
+
+impl Webhook {
+    /// Fills in a group's members (and name) from BlueBubbles when the webhook left them out.
+    /// Fails open: the message is delivered either way.
+    fn hydrate_group(&self, params: &mut InboundParams) {
+        let meta = &params.transport_meta;
+        let known = meta
+            .get("participants")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty());
+        if known || meta.get("is_group").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        let Some(info) = self.chat_info(&params.conversation_id) else {
+            return;
+        };
+        if let Some(meta) = params.transport_meta.as_object_mut() {
+            meta.insert("participants".into(), json!(info.participants));
+            if let Some(name) = info.name {
+                meta.entry("chat_name").or_insert(json!(name));
+            }
+        }
+    }
+
+    fn chat_info(&self, chat_guid: &str) -> Option<ChatInfo> {
+        let now = now_ms();
+        let fresh = |at: u64| now.saturating_sub(at) < CHAT_INFO_TTL_MS;
+        if let Some((at, info)) = lock(&self.chats).get(chat_guid)
+            && fresh(*at)
+        {
+            return Some(info.clone());
+        }
+        match self.api.fetch_chat_info(chat_guid) {
+            Ok(info) => {
+                let mut chats = lock(&self.chats);
+                chats.retain(|_, (at, _)| fresh(*at));
+                if chats.len() >= CHAT_INFO_CAP
+                    && let Some(oldest) = chats
+                        .iter()
+                        .min_by_key(|(_, v)| v.0)
+                        .map(|(k, _)| k.clone())
+                {
+                    chats.remove(&oldest);
+                }
+                chats.insert(chat_guid.into(), (now, info.clone()));
+                Some(info)
+            }
+            Err(e) => {
+                self.telemetry.emit(
+                    TelemetryEvent::new("sense_imessage", "chat_info_failed", Level::Warn, now)
+                        .attr("error", e.message),
+                );
+                None
             }
         }
     }

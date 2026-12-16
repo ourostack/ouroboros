@@ -57,3 +57,61 @@ pub fn bind_in_tenant(
         effective: effective_trust(friend_trust, ceiling),
     })
 }
+
+/// A group conversation as its sense reported it in `transport_meta` (`is_group`, optional
+/// `chat_name`, `participants` handles), each handle resolved through the friend directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupChat {
+    pub name: Option<String>,
+    pub participants: Vec<Participant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Participant {
+    pub handle: String,
+    /// `(name, friend_id)` when a friend record claims the handle.
+    pub friend: Option<(String, String)>,
+}
+
+impl Participant {
+    /// `Ari (friend_id: ari)` for a known friend, else the raw handle.
+    pub fn label(&self) -> String {
+        match &self.friend {
+            Some((name, id)) => format!("{name} (friend_id: {id})"),
+            None => self.handle.clone(),
+        }
+    }
+}
+
+/// The group an inbound came from, or `None` when the sense did not mark it `is_group`.
+pub fn group_chat(
+    directory: &dyn FriendDirectory,
+    transport: &str,
+    tenant: Option<&str>,
+    meta: &serde_json::Value,
+) -> Option<GroupChat> {
+    if meta.get("is_group").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let mut participants: Vec<Participant> = Vec::new();
+    let handles = meta
+        .get("participants")
+        .and_then(serde_json::Value::as_array);
+    for handle in handles.into_iter().flatten().filter_map(text) {
+        if participants.iter().all(|p| p.handle != handle) {
+            let friend = directory.lookup_in_tenant(transport, handle, tenant);
+            participants.push(Participant {
+                handle: handle.into(),
+                friend: friend.map(|f| (f.name, f.id)),
+            });
+        }
+    }
+    Some(GroupChat {
+        name: meta.get("chat_name").and_then(text).map(str::to_string),
+        participants,
+    })
+}
+
+fn text(v: &serde_json::Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
