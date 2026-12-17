@@ -439,14 +439,24 @@ impl WebSearchTools {
             ("Referer", "https://html.duckduckgo.com/"),
             ("Origin", "https://html.duckduckgo.com"),
         ];
-        let resp = self
-            .http
-            .post_form(&self.ddg_endpoint, &html_headers, &html_body, deadline)?;
-        let html = String::from_utf8_lossy(&resp.body);
-        let hits = parse_ddg_html(&html, max_results);
-        if !is_ddg_challenge(resp.status, &html, &hits) {
-            return Ok(hits);
-        }
+        // DuckDuckGo answers bots with HTTP 403/429 as well as 202. A non-2xx
+        // HTML response arrives as Err from post_form; it must still fall
+        // through to Lite instead of short-circuiting the whole search.
+        let html_failure =
+            match self
+                .http
+                .post_form(&self.ddg_endpoint, &html_headers, &html_body, deadline)
+            {
+                Ok(resp) => {
+                    let html = String::from_utf8_lossy(&resp.body);
+                    let hits = parse_ddg_html(&html, max_results);
+                    if !is_ddg_challenge(resp.status, &html, &hits) {
+                        return Ok(hits);
+                    }
+                    format!("returned a bot challenge (HTTP {})", resp.status)
+                }
+                Err(e) => format!("failed ({e})"),
+            };
 
         let lite_body = encode_ddg_lite_form(effective_query);
         let lite_headers = [
@@ -468,15 +478,14 @@ impl WebSearchTools {
                 let lite_hits = parse_ddg_html(&lite_html, max_results);
                 if is_ddg_challenge(lite_resp.status, &lite_html, &lite_hits) {
                     return Err(format!(
-                        "DuckDuckGo returned a bot challenge on both HTML (HTTP {}) and Lite (HTTP {}) endpoints; configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search",
-                        resp.status, lite_resp.status
+                        "DuckDuckGo HTML {html_failure} and Lite returned a bot challenge (HTTP {}); configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search",
+                        lite_resp.status
                     ));
                 }
                 Ok(lite_hits)
             }
             Err(lite_err) => Err(format!(
-                "DuckDuckGo HTML returned a bot challenge (HTTP {}) and Lite fallback failed ({lite_err}); configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search",
-                resp.status
+                "DuckDuckGo HTML {html_failure} and Lite fallback failed ({lite_err}); configure `{ENV_BRAVE_SEARCH_API_KEY}` or `{ENV_TAVILY_API_KEY}` for reliable web_search"
             )),
         }
     }
@@ -1677,6 +1686,52 @@ mod tests {
         let ok_cap = call(&tools_cap, Trust::Friend, json!({"query": "rust"}));
         assert!(!ok_cap.is_error, "{}", ok_cap.content);
         assert_eq!(fake_captcha_200.recorded.lock().unwrap().len(), 2);
+
+        // 4. HTML POST rejected outright (HTTP 403 as Err from post_form) still
+        //    falls back to Lite instead of failing the whole search.
+        let fake_403 = FakeHttp::sequence(vec![
+            Err("HTTP 403 posting form to search endpoint".into()),
+            Ok(SearchHttpResponse {
+                status: 200,
+                content_type: "text/html".into(),
+                body: lite_html.as_bytes().to_vec(),
+                truncated: false,
+            }),
+        ]);
+        let tools_403 = WebSearchTools::new()
+            .with_http_client(Arc::clone(&fake_403) as Arc<dyn SearchHttpClient>)
+            .with_key_provider(StaticKeys::empty());
+        let ok_403 = call(&tools_403, Trust::Friend, json!({"query": "rust"}));
+        assert!(!ok_403.is_error, "{}", ok_403.content);
+        let parsed_403: WebSearchResponse = serde_json::from_str(&ok_403.content).unwrap();
+        assert_eq!(parsed_403.result_count, 1);
+        {
+            let reqs = fake_403.recorded.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[1].url, DDG_LITE_ENDPOINT);
+        }
+
+        // 5. Both endpoints reject with 403 -> clear error naming both failures and the keys.
+        let fake_403_both = FakeHttp::sequence(vec![
+            Err("HTTP 403 posting form to search endpoint".into()),
+            Err("HTTP 403 posting form to search endpoint".into()),
+        ]);
+        let tools_403_both = WebSearchTools::new()
+            .with_http_client(fake_403_both)
+            .with_key_provider(StaticKeys::empty());
+        let err_403 = call(&tools_403_both, Trust::Friend, json!({"query": "rust"}));
+        assert!(err_403.is_error, "{}", err_403.content);
+        assert!(err_403.content.contains("HTTP 403"), "{}", err_403.content);
+        assert!(
+            err_403.content.contains("Lite fallback failed"),
+            "{}",
+            err_403.content
+        );
+        assert!(
+            err_403.content.contains(ENV_BRAVE_SEARCH_API_KEY),
+            "{}",
+            err_403.content
+        );
     }
 
     #[test]
