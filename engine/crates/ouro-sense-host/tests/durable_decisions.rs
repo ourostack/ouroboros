@@ -34,10 +34,12 @@ use ouro_sense_host::runner::{
 };
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 const START_MS: u64 = 1_000_000;
 const OUTAGE_NOTICE: &str = "I can't reach my model right now, so I haven't answered yet. I'll pick this up when it's back; /pause still works.";
@@ -52,6 +54,7 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
     let mut cfg = config(dir);
     cfg.outage_replay.tick = None;
     let sink = Arc::new(MemorySink::default());
+    let probe = Arc::new(Probe::new());
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -61,10 +64,11 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
             "chat-dm",
             "alice-ext",
         )])),
-        runner,
+        runner: probed(runner, &probe),
         clock: clock.clone(),
         telemetry: sink.clone(),
     });
+    watch(&sink, probe);
     Rig {
         // The bundle outlives every host on it, so the test owns its folder, not the rig.
         dir: tempfile::tempdir().unwrap(),
@@ -77,6 +81,7 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
 fn connected_with(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
     assert!(client.wait_connected(T));
+    watch_sense(rig, &rec);
     (client, rec)
 }
 
@@ -88,6 +93,208 @@ fn connected(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
 fn stop(rig: Rig, client: SenseClient) {
     client.shutdown();
     rig.host.shutdown();
+}
+
+// ---- why a wait for idle timed out -----------------------------------------------------------
+
+const PROBE_LABELS: [&str; 4] = [
+    "runner.run entered",
+    "runner.run returned",
+    "runner.resume entered",
+    "runner.resume returned",
+];
+
+/// Fixed-label checkpoints on a rig's runner: how often each was reached and when it was last
+/// reached, in milliseconds since the rig started. Atomics only, so a report never waits on the
+/// host, and no request or reply content is kept.
+struct Probe {
+    start: Instant,
+    counts: [AtomicUsize; 4],
+    last_us: [AtomicU64; 4],
+}
+
+impl Probe {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            counts: Default::default(),
+            last_us: Default::default(),
+        }
+    }
+
+    fn mark(&self, label: usize) {
+        let us = u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_us[label].store(us, Ordering::SeqCst);
+        self.counts[label].fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Passes every call to the rig's own runner unchanged, marking the probe around it.
+struct ProbedRunner {
+    inner: Arc<dyn TurnRunner>,
+    probe: Arc<Probe>,
+}
+
+impl TurnRunner for ProbedRunner {
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        self.probe.mark(0);
+        let reply = self.inner.run(req, on_delta);
+        self.probe.mark(1);
+        reply
+    }
+
+    fn resume(&self, session_id: &str, d: &ApprovalDecision, cancel: &CancelToken) -> TurnReply {
+        self.probe.mark(2);
+        let reply = self.inner.resume(session_id, d, cancel);
+        self.probe.mark(3);
+        reply
+    }
+
+    fn resume_with_disposition(
+        &self,
+        session_id: &str,
+        d: &ApprovalDecision,
+        cancel: &CancelToken,
+    ) -> ResumeReply {
+        self.probe.mark(2);
+        let reply = self.inner.resume_with_disposition(session_id, d, cancel);
+        self.probe.mark(3);
+        reply
+    }
+}
+
+fn probed(runner: Arc<dyn TurnRunner>, probe: &Arc<Probe>) -> Arc<dyn TurnRunner> {
+    Arc::new(ProbedRunner {
+        inner: runner,
+        probe: Arc::clone(probe),
+    })
+}
+
+/// A probed rig, found by its telemetry sink, with the senses connected to it.
+struct Watched {
+    sink: Arc<MemorySink>,
+    probe: Arc<Probe>,
+    senses: Vec<Arc<Recorder>>,
+}
+
+thread_local! {
+    // Only the test's own thread registers and reports, so this needs no lock.
+    static WATCHED: RefCell<Vec<Watched>> = const { RefCell::new(Vec::new()) };
+}
+
+fn watch(sink: &Arc<MemorySink>, probe: Arc<Probe>) {
+    WATCHED.with(|w| {
+        w.borrow_mut().push(Watched {
+            sink: Arc::clone(sink),
+            probe,
+            senses: Vec::new(),
+        });
+    });
+}
+
+fn watch_sense(rig: &Rig, rec: &Arc<Recorder>) {
+    WATCHED.with(|w| {
+        if let Some(w) = w
+            .borrow_mut()
+            .iter_mut()
+            .find(|w| Arc::ptr_eq(&w.sink, &rig.sink))
+        {
+            w.senses.push(Arc::clone(rec));
+        }
+    });
+}
+
+/// Where a rig's work stood when a wait for idle gave up: what the wait was waiting on, how far
+/// its runner got, and how many messages reached each sense. Built only when that wait fails;
+/// it never blocks on a lock the host may hold and reads no store.
+fn idle_report(rig: &Rig) -> String {
+    use std::fmt::Write as _;
+    let (queued, recovering) = rig.host.idle_counts();
+    let mut out = format!("idle counts: queued={queued} recovering={recovering}");
+    WATCHED.with(|w| {
+        let w = w.borrow();
+        let Some(w) = w.iter().find(|w| Arc::ptr_eq(&w.sink, &rig.sink)) else {
+            out.push_str("; this rig has no probe");
+            return;
+        };
+        let _ = write!(out, "; at {}ms", w.probe.start.elapsed().as_millis());
+        for (i, label) in PROBE_LABELS.iter().enumerate() {
+            let n = w.probe.counts[i].load(Ordering::SeqCst);
+            if n == 0 {
+                let _ = write!(out, "; {label}: never");
+            } else {
+                let last = w.probe.last_us[i].load(Ordering::SeqCst) / 1000;
+                let _ = write!(out, "; {label}: {n}x, last at {last}ms");
+            }
+        }
+        for (i, rec) in w.senses.iter().enumerate() {
+            match rec.outbound.try_lock() {
+                Ok(sent) => {
+                    let _ = write!(out, "; sense {i} received {} outbound", sent.len());
+                }
+                Err(_) => {
+                    let _ = write!(out, "; sense {i} outbound count unavailable (busy)");
+                }
+            }
+        }
+    });
+    out
+}
+
+/// A turn held inside its runner keeps the host busy, and the report says where it is: queued,
+/// inside the runner, nothing sent yet, and no message text. Once released, the same rig goes
+/// idle and its report shows the turn finished.
+#[test]
+fn a_wait_that_times_out_reports_where_the_turn_got_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(entered_tx);
+    let released = Mutex::new(released);
+    let runner = FnRunner::new(move |_, _| {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = released.lock().unwrap().recv_timeout(T);
+        TurnReply::Text("done".into())
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+
+    client.send_inbound(&dm("m1", "private words")).unwrap();
+    entered.recv_timeout(T).unwrap();
+    assert!(!rig.host.wait_idle(Duration::from_millis(50)));
+    let held = idle_report(&rig);
+    assert!(
+        held.starts_with("idle counts: queued=1 recovering=0"),
+        "{held}"
+    );
+    assert!(
+        held.contains("; runner.run entered: 1x, last at "),
+        "{held}"
+    );
+    assert!(held.contains("; runner.run returned: never"), "{held}");
+    assert!(held.contains("; sense 0 received "), "{held}");
+    assert!(!held.contains("private words"), "{held}");
+
+    release.send(()).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts(), vec!["done".to_string()]);
+    let done = idle_report(&rig);
+    assert!(
+        done.starts_with("idle counts: queued=0 recovering=0"),
+        "{done}"
+    );
+    assert!(
+        done.contains("; runner.run returned: 1x, last at "),
+        "{done}"
+    );
+    let sent = rec.outbound.lock().unwrap().len();
+    assert!(
+        done.contains(&format!("; sense 0 received {sent} outbound")),
+        "{done}"
+    );
+    stop(rig, client);
 }
 
 fn dm(key: &str, text: &str) -> InboundParams {
@@ -490,7 +697,7 @@ fn approve_through_an_outage(how: Approve) {
     };
     let (client, rec) = connected_with(&rig, caps);
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     assert_eq!(card.body, "Run `deploy`");
     assert_eq!(runner.tool_runs(), 0);
@@ -509,7 +716,7 @@ fn approve_through_an_outage(how: Approve) {
         Approve::Typed => dm("m2", "1"),
     };
     client.send_inbound(&answer).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(runner.tool_runs(), 1);
     assert_eq!(turn(&rig, "m2"), (TurnStatus::Pending, 1));
     assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
@@ -517,7 +724,7 @@ fn approve_through_an_outage(how: Approve) {
     runner.model.set_down(false);
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     assert_eq!(
         runner.tool_runs(),
@@ -639,14 +846,14 @@ fn a_pick_on_a_card_sent_before_a_restart_reaches_the_model_once_after_an_outage
     // The person picks option 2 while the model is down.
     provider.set_down(true);
     client.send_inbound(&dm("m1", "2")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(turn(&second, "m1"), (TurnStatus::Pending, 1));
     assert_eq!(rec.texts(), vec![OUTAGE_NOTICE]);
 
     provider.set_down(false);
     clock.advance(15_000);
     assert_eq!(second.host.poll_outage_replays(), 1);
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     let pick = "[picked on your choice card Q1 \"Slugger asks: Which name ships?\": 2 Serpent \
                 (id \"serpent\") \u{2014} Ship as Serpent.]\n2";
@@ -682,7 +889,7 @@ fn a_pick_on_a_card_sent_before_a_restart_reaches_the_model_once_after_an_outage
     let third = host_on(dir.path(), &clock, provider.runner());
     let (client, rec) = connected(&third);
     client.send_inbound(&dm("m2", "Q1 1")).unwrap();
-    assert!(third.host.wait_idle(T));
+    assert!(third.host.wait_idle(T), "{}", idle_report(&third));
     assert_eq!(
         provider.heard().last().unwrap(),
         "[your choice card Q1 was already answered (2 Serpent), so this picked nothing]\nQ1 1"
@@ -718,14 +925,14 @@ fn a_pending_approval_still_answers_after_a_restart() {
     let first = host_on(dir.path(), &clock, approval_runner());
     let (client, rec) = connected(&first);
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert!(rec.texts()[0].contains("Reply 1 to Approve"));
 
     stop(first, client);
     let second = host_on(dir.path(), &clock, approval_runner());
     let (client, rec) = connected(&second);
     client.send_inbound(&dm("a2", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(rec.texts(), vec!["approved=true"]);
     let restored = host_events(&second, "decisions_restored");
     assert_eq!(restored.len(), 1);
@@ -745,7 +952,7 @@ fn an_expired_approval_is_not_opened_again_after_a_restart() {
     let first = host_on(dir.path(), &clock, approval_runner());
     let (client, _rec) = connected(&first);
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
 
     stop(first, client);
     clock.advance(15 * 60 * 1000);
@@ -779,9 +986,9 @@ fn a_crash_while_resuming_resumes_again_when_the_turn_is_recovered() {
     let rig = host_on(dir.path(), &clock, runner);
     let (client, rec) = connected(&rig);
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     client.send_inbound(&dm("a2", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(resumes.load(Ordering::SeqCst), 1);
     assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
     assert_eq!(turn(&rig, "a2"), (TurnStatus::Pending, 1));
@@ -793,7 +1000,7 @@ fn a_crash_while_resuming_resumes_again_when_the_turn_is_recovered() {
     wait_for("the recovered turn", || {
         turn(&rig, "a2").0 == TurnStatus::Completed
     });
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(resumes.load(Ordering::SeqCst), 2);
     assert_eq!(rec.texts(), vec!["approved=true"]);
     let replayed = host_events(&rig, "decision_replayed");
@@ -820,14 +1027,14 @@ fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
     let rig = host_on(dir.path(), &clock, runner);
     let (client, rec) = connected(&rig);
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     client.send_inbound(&dm("a2", "2")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
 
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(
         rec.texts()[2],
         "[denied earlier: Run `deploy`. It did not run, and you were cut off before you \
@@ -978,7 +1185,7 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
     // The answered card stays answered, and the newer approval still answers.
     let (client, rec) = connected(&rig);
     client.send_inbound(&dm("a1", "Q1 2")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(
         rec.texts(),
         vec![
@@ -986,7 +1193,7 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
         ]
     );
     client.send_inbound(&dm("a2", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(rec.texts()[1], "approved=true");
     assert_eq!(reason(4), Some(json!("answered")));
     stop(rig, client);
@@ -1234,7 +1441,7 @@ fn crash_after_checkpoint_consumed(how: Approve) {
     let (client, rec) = connected_with(&first, caps.clone());
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     let pending = first.store.list_approvals(None).unwrap();
     assert_eq!(pending.len(), 1);
@@ -1254,7 +1461,7 @@ fn crash_after_checkpoint_consumed(how: Approve) {
         Approve::Typed => dm("m2", "1"),
     };
     client.send_inbound(&answer).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
 
     // Prove the crash landed in the exact spent-checkpoint window: tool executed once,
     // SQLite checkpoint is genuinely gone, and `host.rs` never persisted `decisions:resumed`.
@@ -1298,7 +1505,7 @@ fn crash_after_checkpoint_consumed(how: Approve) {
     wait_for("recovered approval turn", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -1350,11 +1557,11 @@ fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without
     let (client, rec) = connected(&first);
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
 
     // Tool ran once, checkpoint transitioned to Executed in SQLite, and host never reached resumed.
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
@@ -1391,7 +1598,7 @@ fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without
     wait_for("recovered executed checkpoint turn", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -1429,11 +1636,11 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     let (client, rec) = connected(&first);
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
 
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
     let cp = ApprovalStore::get(&first.store, &cp_id)
@@ -1472,7 +1679,7 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     wait_for("recovered pre-tool turn", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -1500,6 +1707,7 @@ fn host_on_with_attempts(
     cfg.outage_replay.tick = None;
     cfg.max_turn_attempts = max_turn_attempts;
     let sink = Arc::new(MemorySink::default());
+    let probe = Arc::new(Probe::new());
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -1509,10 +1717,11 @@ fn host_on_with_attempts(
             "chat-dm",
             "alice-ext",
         )])),
-        runner,
+        runner: probed(runner, &probe),
         clock: clock.clone(),
         telemetry: sink.clone(),
     });
+    watch(&sink, probe);
     Rig {
         dir: tempfile::tempdir().unwrap(),
         host,
@@ -1940,7 +2149,7 @@ fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
     let (client, rec) = connected(&rig);
 
     client.send_inbound(&dm("m1", "ship chain")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(rec.texts().len(), 1);
     assert!(
         rec.texts()[0].contains("Run `deploy_a`"),
@@ -1955,7 +2164,7 @@ fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
     client.send_inbound(&dm("m2", "1")).unwrap();
     client.send_inbound(&dm("m3", "1")).unwrap();
     model.release();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     assert_eq!(
         tools.a_runs.load(Ordering::SeqCst),
@@ -1987,7 +2196,7 @@ fn queued_duplicate_typed_approval_replies_never_approve_successor_card() {
 
     // A fresh `"1"` sent AFTER Card B is open approves B cleanly.
     client.send_inbound(&dm("m4", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
     assert_eq!(tools.b_runs.load(Ordering::SeqCst), 1);
     assert!(rig.store.list_approvals(None).unwrap().is_empty());
@@ -2014,7 +2223,7 @@ fn typed_reply_sent_before_any_approval_card_existed_never_approves_later_card()
     model.wait_entered();
     client.send_inbound(&dm("m2", "1")).unwrap();
     model.release();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     assert_eq!(
         tools.a_runs.load(Ordering::SeqCst),
@@ -2065,11 +2274,11 @@ fn run_successor_crash_recovery(dual_checkpoint: bool) {
     let (client, _rec) = connected(&first);
 
     client.send_inbound(&dm("m1", "ship chain")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp_a_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
     assert_eq!(tools.b_runs.load(Ordering::SeqCst), 0);
     let stored_after_crash = first.store.list_approvals(None).unwrap();
@@ -2101,7 +2310,7 @@ fn run_successor_crash_recovery(dual_checkpoint: bool) {
     wait_for("recovered successor card", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1, "A never re-runs");
     assert!(
@@ -2117,7 +2326,7 @@ fn run_successor_crash_recovery(dual_checkpoint: bool) {
     );
 
     client.send_inbound(&dm("m3", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(tools.a_runs.load(Ordering::SeqCst), 1);
     assert_eq!(tools.b_runs.load(Ordering::SeqCst), 1);
     assert!(second.store.list_approvals(None).unwrap().is_empty());
@@ -2416,11 +2625,11 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     let (client, _rec) = connected(&first);
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     let after_crash = ApprovalStore::get(&first.store, &cp_id).unwrap().unwrap();
     assert!(matches!(
@@ -2447,7 +2656,7 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     wait_for("history-fail recovery attempt", || {
         turn(&second, "m2").1 == 2
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -2481,7 +2690,7 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     model.set_down(true);
     clock.advance(60_000);
     assert_eq!(second.host.poll_outage_replays(), 1);
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
     let resumed_payload = second
@@ -2497,7 +2706,7 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     model.set_down(false);
     clock.advance(240_000);
     assert_eq!(second.host.poll_outage_replays(), 1);
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 4));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
@@ -2570,7 +2779,7 @@ fn legacy_unbound_journal_typed_reply_fails_closed_while_digest_button_succeeds(
     let (client, rec) = connected_with(&first, caps.clone());
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
@@ -2611,7 +2820,7 @@ fn legacy_unbound_journal_typed_reply_fails_closed_while_digest_button_succeeds(
     wait_for("legacy unbound reply settled", || {
         turn(&second, "m-legacy").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -2634,7 +2843,7 @@ fn legacy_unbound_journal_typed_reply_fails_closed_while_digest_button_succeeds(
         decision: Decision::Granted,
     }];
     client.send_inbound(&press).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
     assert_eq!(rec.texts().last().unwrap(), "Shipped: deployed v7, run 1");
@@ -2707,7 +2916,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
 
     // 1. Outbound delivery of approval card A fails, leaving m1 unsettled (`Running`) for recovery.
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp = first.store.list_approvals(None).unwrap()[0].clone();
     let cp_id = cp.id.clone();
     let cp_digest = cp.digest.clone();
@@ -2724,7 +2933,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
 
     // 2. Subsequent inbound `"1"` MUST NOT bind to or approve the undelivered card.
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
         0,
@@ -2765,7 +2974,11 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
     let restored_rig = host_on(undelivered_dir.path(), &clock, echo_and_resume());
     let (rc, rrec) = connected(&restored_rig);
     rc.send_inbound(&dm("u1", "1")).unwrap();
-    assert!(restored_rig.host.wait_idle(T));
+    assert!(
+        restored_rig.host.wait_idle(T),
+        "{}",
+        idle_report(&restored_rig)
+    );
     assert!(
         rrec.texts()
             .iter()
@@ -2792,7 +3005,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
     wait_for("card A delivered on recovery", || {
         turn(&second, "m1").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     let delivered_record = second
         .store
         .side_effect_payload(&format!("decisions:delivered:{cp_id}"))
@@ -2803,7 +3016,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
     assert_eq!(delivered_record["digest"], json!(cp_digest));
 
     client.send_inbound(&dm("m3", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert!(ApprovalStore::get(&second.store, &cp_id).unwrap().is_none());
     assert_eq!(sense.texts().last().unwrap(), "Shipped: deployed v7, run 1");
@@ -2836,12 +3049,12 @@ fn cross_process_cli_interrupted_recovery_persists_shared_disposition_for_sense_
     let (client, _rec) = connected(&first);
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp = first.store.list_approvals(None).unwrap()[0].clone();
     let cp_id = cp.id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert!(
         first
@@ -2941,7 +3154,7 @@ fn cross_process_cli_interrupted_recovery_persists_shared_disposition_for_sense_
     wait_for("sense-host replay after CLI recovery", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
 
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     let resumed_payload = second
@@ -3016,7 +3229,7 @@ fn legacy_empty_resumed_record_fails_safe_and_never_emits_it_ran_as_above() {
     wait_for("legacy empty resumed replay", || {
         turn(&rig, "m-legacy-resumed").0 == TurnStatus::Completed
     });
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     let heard = provider.heard();
     let prompt = heard.last().expect("replay reached model");
@@ -3054,7 +3267,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
     let client = connect_custom(&first.host, "chat", "tok-chat", text_caps(), sense.clone());
 
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     let cp_a = first.store.list_approvals(None).unwrap()[0].clone();
     let shared_out_key = format!("out:{}:1", turn_key("m1"));
     assert!(
@@ -3138,7 +3351,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
     wait_for("stale Card A outbound retry delivered", || {
         turn(&second, "m1").0 == TurnStatus::Completed
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert!(
         second
             .store
@@ -3166,7 +3379,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
 
     // Typed "1" in memory MUST NOT approve unseen Card B.
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
         0,
@@ -3202,7 +3415,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
     let client = connect_custom(&third.host, "chat", "tok-chat", text_caps(), sense.clone());
 
     client.send_inbound(&dm("m3", "1")).unwrap();
-    assert!(third.host.wait_idle(T));
+    assert!(third.host.wait_idle(T), "{}", idle_report(&third));
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
         0,
@@ -3251,7 +3464,7 @@ fn turn_replay_does_not_regenerate_approval_while_outbound_delivery_unresolved()
 
     // 1. Initial turn produces approval Card A, whose outbound delivery fails.
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(model.asked.lock().unwrap().len(), 1);
     let approvals_before = rig.store.list_approvals(None).unwrap();
     assert_eq!(approvals_before.len(), 1);
@@ -3267,7 +3480,7 @@ fn turn_replay_does_not_regenerate_approval_while_outbound_delivery_unresolved()
         "turn replay deferred while approval outbound unresolved",
         || !host_events(&rig, "turn_replay_deferred_approval_outbound").is_empty(),
     );
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     assert_eq!(
         model.asked.lock().unwrap().len(),
@@ -3281,7 +3494,7 @@ fn turn_replay_does_not_regenerate_approval_while_outbound_delivery_unresolved()
 
     // Typed "1" is still refused while Card A has not been delivered.
     client.send_inbound(&dm("m2", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
 
     // 3. Outbound delivery recovers on next reconnect -> Card A delivers, turn completes without
@@ -3295,11 +3508,11 @@ fn turn_replay_does_not_regenerate_approval_while_outbound_delivery_unresolved()
     wait_for("Card A delivered cleanly", || {
         turn(&rig, "m1").0 == TurnStatus::Completed
     });
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(model.asked.lock().unwrap().len(), 1);
 
     client.send_inbound(&dm("m3", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(sense.texts().last().unwrap(), "Shipped: deployed v7, run 1");
     stop(rig, client);
@@ -3363,7 +3576,7 @@ fn shared_arc_disposition_overrides_stale_local_executed_on_replay() {
     wait_for("stale local disposition overridden", || {
         turn(&rig, "m-stale-local").0 == TurnStatus::Completed
     });
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     let heard = provider.heard();
     let prompt = heard.last().expect("replay reached model");
@@ -3442,7 +3655,7 @@ fn shared_arc_disposition_alone_establishes_retirement_without_local_resume_mark
     wait_for("shared-only retirement replay", || {
         turn(&rig, "m-shared-only").0 == TurnStatus::Completed
     });
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
     assert_eq!(
         resumes.load(Ordering::SeqCst),
@@ -3518,7 +3731,7 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
     wait_for("cancelled disposition replay", || {
         turn(&rig_cancel, "m-cancelled").0 == TurnStatus::Completed
     });
-    assert!(rig_cancel.host.wait_idle(T));
+    assert!(rig_cancel.host.wait_idle(T), "{}", idle_report(&rig_cancel));
     let cancel_prompt = provider.heard().last().cloned().unwrap();
     assert!(
         !cancel_prompt.contains("It ran, as above"),
@@ -3749,12 +3962,12 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
     let (client, _rec) = connected(&rig_fail);
 
     client.send_inbound(&dm("f1", "ship v7")).unwrap();
-    assert!(rig_fail.host.wait_idle(T));
+    assert!(rig_fail.host.wait_idle(T), "{}", idle_report(&rig_fail));
     let cp_id = rig_fail.store.list_approvals(None).unwrap()[0].id.clone();
 
     fail_model.set_down(true);
     client.send_inbound(&dm("f2", "1")).unwrap();
-    assert!(rig_fail.host.wait_idle(T));
+    assert!(rig_fail.host.wait_idle(T), "{}", idle_report(&rig_fail));
     assert_eq!(fail_tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(
         rig_fail.store.approval_disposition(&cp_id).unwrap(),
@@ -3773,7 +3986,7 @@ fn outage_replay_truthfully_reports_cancelled_and_failed_approval_dispositions()
     fail_model.set_down(false);
     clock.advance(15_000);
     assert_eq!(rig_fail.host.poll_outage_replays(), 1);
-    assert!(rig_fail.host.wait_idle(T));
+    assert!(rig_fail.host.wait_idle(T), "{}", idle_report(&rig_fail));
     assert_eq!(fail_tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(turn(&rig_fail, "f2"), (TurnStatus::Completed, 2));
     let asked = fail_model.asked.lock().unwrap().clone();
@@ -3916,7 +4129,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
     wait_for("legacy unresolved outbound defers turn replay", || {
         !host_events(&first, "turn_replay_deferred_approval_outbound").is_empty()
     });
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert!(
         model.asked.lock().unwrap().is_empty(),
         "model must NOT be re-invoked while legacy unresolved outbound delivery exists"
@@ -4000,7 +4213,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
             .unwrap()
             .is_some_and(|r| r.receipt.is_some())
     });
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert!(
         second
             .store
@@ -4011,7 +4224,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
     );
 
     client.send_inbound(&dm("m-approve-b-1", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
         0,
@@ -4047,7 +4260,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
     let third = host_on_with_attempts(dir.path(), &clock, runner3, 5);
     let client = connect_custom(&third.host, "chat", "tok-chat", text_caps(), sense.clone());
     client.send_inbound(&dm("m-approve-b-2", "1")).unwrap();
-    assert!(third.host.wait_idle(T));
+    assert!(third.host.wait_idle(T), "{}", idle_report(&third));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
     assert!(
         ApprovalStore::get(&third.store, &cp_b.id)
@@ -4129,7 +4342,7 @@ fn legacy_decisions_delivered_without_checkpoint_id_and_digest_fails_closed() {
         let rig = host_on(dir.path(), &clock, runner);
         let (client, rec) = connected(&rig);
         client.send_inbound(&dm("a1", "1")).unwrap();
-        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
         assert_eq!(
             resumes.load(Ordering::SeqCst),
             0,
@@ -4346,7 +4559,7 @@ fn concurrent_retirement_yielding_unknown_reconciles_against_shared_disposition(
         wait_for("concurrent Unknown reconciled cleanly", || {
             turn(&rig, "m-race").0 == TurnStatus::Completed
         });
-        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
         assert_eq!(runner.resumes.load(Ordering::SeqCst), 1);
         assert_nothing_dropped(&rec);
@@ -4582,14 +4795,14 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
     let (client, _rec) = connected(&rig);
 
     client.send_inbound(&dm("h1", "ship v7")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     let cp_id = rig.store.list_approvals(None).unwrap()[0].id.clone();
 
     // Approve while model is down: deploy SUCCEEDS (`is_error == false`), PostToolUse hook
     // blocks its output (`is_error = true`), and post-tool model hits outage.
     model.set_down(true);
     client.send_inbound(&dm("h2", "1")).unwrap();
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(
         rig.store.approval_disposition(&cp_id).unwrap(),
@@ -4608,7 +4821,7 @@ fn post_tool_use_hook_blocking_succeeded_tool_replays_executed_not_failed() {
     model.set_down(false);
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
-    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(turn(&rig, "h2"), (TurnStatus::Completed, 2));
     let asked = model.asked.lock().unwrap().clone();
@@ -4754,7 +4967,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     wait_for("orphan payload defers replay", || {
         !host_events(&first, "turn_replay_deferred_approval_outbound").is_empty()
     });
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(
         runs.load(Ordering::SeqCst),
         0,
@@ -4774,7 +4987,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     client
         .send_inbound(&dm("m-nonapproval-conflict", "say hi"))
         .unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert!(
         rec.texts().is_empty(),
@@ -4835,7 +5048,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         client_rev
             .send_inbound(&dm("m-approval-conflict", "try-card-on-plain-key"))
             .unwrap();
-        assert!(rig_rev.host.wait_idle(T));
+        assert!(rig_rev.host.wait_idle(T), "{}", idle_report(&rig_rev));
         assert!(
             rec_rev.texts().is_empty(),
             "Approval delivery under NonApproval-occupied key must NEVER send on the wire: {:?}",
@@ -4886,7 +5099,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     let second = host_on(dir.path(), &clock, runner2);
     let (client, rec) = connected(&second);
     client.send_inbound(&dm("m-try-approve-a", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(
         resumes.load(Ordering::SeqCst),
         0,
@@ -4986,7 +5199,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     client_ok
         .send_inbound(&dm("m-approve-verified", "1"))
         .unwrap();
-    assert!(rig_ok.host.wait_idle(T));
+    assert!(rig_ok.host.wait_idle(T), "{}", idle_report(&rig_ok));
     assert_eq!(ok_resumes.load(Ordering::SeqCst), 1);
     assert_eq!(
         rec_ok.texts().last().unwrap(),
@@ -5325,7 +5538,7 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
         wait_for("AlreadyClaimed reconciled cleanly", || {
             turn(&rig, "m-cas-race").0 == TurnStatus::Completed
         });
-        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
         assert_eq!(runner.resumes.load(Ordering::SeqCst), 1);
         assert_nothing_dropped(&rec);
@@ -5445,7 +5658,7 @@ fn concurrent_retirement_yielding_already_claimed_reconciles_against_shared_disp
         wait_for("replayed after live owner retired", || {
             turn(&rig, "m-live-owner").0 == TurnStatus::Completed
         });
-        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
         assert_nothing_dropped(&rec);
         let heard = runner.heard.lock().unwrap().clone();
         let prompt = heard.last().expect("carry-on prompt reached model");
@@ -5634,7 +5847,7 @@ fn transient_snapshot_read_error_after_unknown_or_already_claimed_retries_cleanl
             "retry after transient snapshot read failure completes",
             || turn(&rig, &msg_id).0 == TurnStatus::Completed,
         );
-        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
         assert_nothing_dropped(&rec);
 
         let heard = runner.heard.lock().unwrap().clone();
@@ -5858,7 +6071,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
                 })
         },
     );
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
 
     assert_eq!(
         sense.cached_key_sends.load(Ordering::SeqCst),
@@ -5891,7 +6104,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
 
     // 2. Typed `"1"` MUST NOT approve unseen A!
     client.send_inbound(&dm("m-try-1", "1")).unwrap();
-    assert!(first.host.wait_idle(T));
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(
         resumes.load(Ordering::SeqCst),
         0,
@@ -5924,7 +6137,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
     let second = host_on_with_attempts(dir.path(), &clock, runner2, 5);
     let client2 = connect_custom(&second.host, "chat", "tok-chat", text_caps(), sense.clone());
     client2.send_inbound(&dm("m-try-2", "1")).unwrap();
-    assert!(second.host.wait_idle(T));
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
     assert_eq!(sense.cached_key_sends.load(Ordering::SeqCst), 0);
     assert_eq!(resumes2.load(Ordering::SeqCst), 0);
     assert!(

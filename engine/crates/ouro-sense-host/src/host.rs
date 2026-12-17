@@ -596,6 +596,14 @@ impl Host {
         true
     }
 
+    /// The two counts [`Self::wait_idle`] waits on, `(queued, recovering)`, read without taking
+    /// any lock, so a test can say why a wait timed out.
+    #[doc(hidden)]
+    pub fn idle_counts(&self) -> (usize, usize) {
+        let recovering = self.inner.recovering.load(Ordering::SeqCst);
+        (self.inner.queued.load(Ordering::SeqCst), recovering)
+    }
+
     fn begin_recovery(&self) -> RecoveryGuard {
         self.inner.recovering.fetch_add(1, Ordering::SeqCst);
         RecoveryGuard {
