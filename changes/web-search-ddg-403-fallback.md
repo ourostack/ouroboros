@@ -1,0 +1,1 @@
+`web_search` works again without a search key. DuckDuckGo now turns bots away with HTTP 403 as well as 202, and a 403 stopped the search before it tried DuckDuckGo Lite. It now falls back to Lite on any failed request, and when both fail the error names both and says to set a Brave or Tavily key.
