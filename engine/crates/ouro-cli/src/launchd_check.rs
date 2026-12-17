@@ -310,8 +310,12 @@ mod tests {
         assert!(d.message.contains("daemon-entry.js"), "{}", d.message);
         assert!(d.message.contains("next login or reboot"), "{}", d.message);
         assert!(
-            d.repair
-                .contains("/Users/someone/Library/LaunchAgents/bot.ouro.v2.slugger.plist"),
+            d.repair.contains(
+                &Path::new("/Users/someone/Library/LaunchAgents")
+                    .join("bot.ouro.v2.slugger.plist")
+                    .display()
+                    .to_string()
+            ),
             "{}",
             d.repair
         );
