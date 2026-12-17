@@ -39,7 +39,7 @@ import { pruneDaemonLogs as defaultPruneDaemonLogs } from "./logs-prune"
 import { readHealth, getDefaultHealthPath } from "./daemon-health"
 import { discoverLogFiles, formatLogLine, readLastLines, tailLogs as defaultTailLogs } from "./log-tailer"
 import { unsupportedHomeFilesystem } from "./home-filesystem"
-import { DAEMON_PLIST_LABEL, bootoutLaunchAgentByLabel, writeLaunchAgentPlist } from "./launchd"
+import { DAEMON_PLIST_LABEL, bootoutLaunchAgentByLabel, hostDaemonJobView, writeLaunchAgentPlist } from "./launchd"
 import { readLocalPresenceSettings } from "./presence"
 import { handOffDaemonRuntimeReplacement, parseLaunchctlJobPid, parseProcessParents, runtimeReplacementMarkerPath, type RuntimeReplacementHandoff } from "./runtime-replacement-handoff"
 import { generateSysvInitScript, generateSystemdUnit, installLinuxService, startLinuxService, uninstallLinuxService, defaultServicePath, type LinuxServiceDeps, type ServiceSupervision } from "./linux-service"
@@ -286,6 +286,7 @@ function writeDaemonBootPlist(socketPath: string): string {
     writeFile: (filePath: string, content: string) => fs.writeFileSync(filePath, content, "utf-8"),
     mkdirp: (dir: string) => fs.mkdirSync(dir, { recursive: true }),
     homeDir,
+    job: hostDaemonJobView(homeDir, currentUserUid()),
   }
 
   const entryPath = resolveDaemonBootEntryPath(homeDir)
@@ -359,6 +360,7 @@ function bootoutDaemonLaunchAgentLabel(userUid: number): void {
   bootoutLaunchAgentByLabel({
     exec: launchdExec,
     userUid,
+    job: hostDaemonJobView(os.homedir(), userUid),
   })
 }
 
@@ -507,10 +509,7 @@ function defaultPrepareDaemonRuntimeReplacement(): void {
   const markerPath = runtimeReplacementMarkerPath(getOuroCliHome())
   fs.mkdirSync(path.dirname(markerPath), { recursive: true })
   fs.writeFileSync(markerPath, `${new Date().toISOString()}\n`, "utf-8")
-  bootoutLaunchAgentByLabel({
-    exec: launchdExec,
-    userUid: process.getuid?.() ?? 0,
-  })
+  bootoutDaemonLaunchAgentLabel(process.getuid?.() ?? 0)
   // launchctl bootout may return before the old daemon's SIGTERM cleanup has
   // finished unlinking its Unix socket. Give that cleanup a short chance to
   // settle before the replacement daemon binds the same socket path.

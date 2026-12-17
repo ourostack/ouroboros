@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   bootoutLaunchAgentByLabel,
   generateDaemonPlist,
-  installLaunchAgent,
+  foreignDaemonProgram,
+  ForeignDaemonJobError,
   uninstallLaunchAgent,
   isDaemonInstalled,
   DAEMON_PLIST_LABEL,
@@ -38,6 +39,7 @@ describe("launchd daemon management", () => {
       mkdirp: (dir: string) => fs.mkdirSync(dir, { recursive: true }),
       homeDir: tmpHome,
       userUid: 501,
+      job: { loaded: () => null, plist: () => null },
       ...overrides,
     }
   }
@@ -143,7 +145,7 @@ describe("launchd daemon management", () => {
     })
   })
 
-  describe("installLaunchAgent", () => {
+  describe("writeLaunchAgentPlist", () => {
     it("writes the plist and creates the log directory when requested directly", () => {
       const deps = makeDeps()
       const logDir = path.join(tmpHome, "logs", "daemon")
@@ -158,55 +160,11 @@ describe("launchd daemon management", () => {
       expect(fs.existsSync(logDir)).toBe(true)
     })
 
-    it("writes plist file and bootstraps for KeepAlive crash recovery", () => {
-      const deps = makeDeps()
-
-      installLaunchAgent(deps, defaultPlistOptions)
-
-      const plistPath = path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`)
-      expect(fs.existsSync(plistPath)).toBe(true)
-      const content = fs.readFileSync(plistPath, "utf-8")
-      expect(content).toContain("<plist version=\"1.0\">")
-
-      expect(deps.exec).toHaveBeenCalledWith(
-        expect.stringContaining("launchctl bootstrap gui/501"),
-      )
-    })
-
-    it("boots out existing plist before bootstrapping new one (idempotent install)", () => {
-      const deps = makeDeps()
-
-      // Pre-install a plist
-      const plistPath = path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`)
-      fs.writeFileSync(plistPath, "old-plist", "utf-8")
-
-      installLaunchAgent(deps, defaultPlistOptions)
-
-      expect(deps.exec).toHaveBeenCalledWith(
-        expect.stringContaining("launchctl bootout gui/501"),
-      )
-      expect(deps.exec).toHaveBeenCalledWith(
-        expect.stringContaining("launchctl bootstrap gui/501"),
-      )
-    })
-
-    it("handles launchctl bootout failure gracefully during idempotent install", () => {
-      const exec = vi.fn().mockImplementation((cmd: string) => {
-        if (cmd.includes("bootout")) throw new Error("not loaded")
-      })
-      const deps = makeDeps({ exec })
-
-      const plistPath = path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`)
-      fs.writeFileSync(plistPath, "old-plist", "utf-8")
-
-      expect(() => installLaunchAgent(deps, defaultPlistOptions)).not.toThrow()
-    })
-
     it("creates LaunchAgents directory if it does not exist", () => {
       const newHome = fs.mkdtempSync(path.join(os.tmpdir(), "launchd-newdir-"))
       const deps = makeDeps({ homeDir: newHome })
 
-      installLaunchAgent(deps, defaultPlistOptions)
+      writeLaunchAgentPlist(deps, defaultPlistOptions)
 
       const newLaunchAgentsDir = path.join(newHome, "Library", "LaunchAgents")
       expect(fs.existsSync(newLaunchAgentsDir)).toBe(true)
@@ -276,6 +234,102 @@ describe("launchd daemon management", () => {
       })
 
       expect(() => bootoutLaunchAgentByLabel(deps)).not.toThrow()
+    })
+  })
+
+  describe("another program under the daemon label (ourostack/ouroboros#2557)", () => {
+    const v1Plist = generateDaemonPlist({
+      nodePath: "/opt/homebrew/bin/node",
+      entryPath: "/Users/someone/.ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/heart/daemon/daemon-entry.js",
+      socketPath: "/tmp/ouroboros-daemon.sock",
+    })
+    const v2Plist = v1Plist.replace(
+      /<key>ProgramArguments<\/key>[\s\S]*?<\/array>/,
+      "<key>ProgramArguments</key>\n  <array>\n    <string>/Users/someone/.local/bin/ouro-v2</string>\n    <string>up</string>\n    <string>--foreground</string>\n  </array>",
+    )
+    const v2Loaded = [
+      "gui/501/bot.ouro.daemon = {",
+      "\tactive count = 1",
+      "\tpath = /Users/someone/Library/LaunchAgents/bot.ouro.daemon.plist",
+      "\tprogram = /Users/someone/.local/bin/ouro-v2",
+      "\targuments = {",
+      "\t\t/Users/someone/.local/bin/ouro-v2",
+      "\t\tup",
+      "\t\t--foreground",
+      "\t}",
+      "}",
+    ].join("\n")
+    const v1Loaded = v2Loaded
+      .replace("\t\t/Users/someone/.local/bin/ouro-v2\n\t\tup\n\t\t--foreground", "\t\t/opt/homebrew/bin/node\n\t\t/x/dist/heart/daemon/daemon-entry.js")
+
+    function job(loaded: string | null, plist: string | null) {
+      return { loaded: () => loaded, plist: () => plist }
+    }
+
+    it("names ouro-v2 when launchd runs it, even after the plist on disk was rewritten for v1", () => {
+      expect(foreignDaemonProgram(job(v2Loaded, v1Plist))).toBe("/Users/someone/.local/bin/ouro-v2")
+    })
+
+    it("names ouro-v2 from the plist on disk when the job is not loaded", () => {
+      expect(foreignDaemonProgram(job(null, v2Plist))).toBe("/Users/someone/.local/bin/ouro-v2")
+    })
+
+    it("names ouro-v2 from the plist on disk when launchd runs v1", () => {
+      expect(foreignDaemonProgram(job(v1Loaded, v2Plist))).toBe("/Users/someone/.local/bin/ouro-v2")
+    })
+
+    it("treats a free label, v1's own job, and an unreadable file as ours", () => {
+      expect(foreignDaemonProgram(job(null, null))).toBeNull()
+      expect(foreignDaemonProgram(job(v1Loaded, v1Plist))).toBeNull()
+      expect(foreignDaemonProgram(job("no job here", "old-plist"))).toBeNull()
+      expect(foreignDaemonProgram(job(null, "<key>ProgramArguments</key><array></array>"))).toBeNull()
+    })
+
+    it("refuses to write the plist over ouro-v2's job and says how to run both", () => {
+      const plistPath = path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`)
+      fs.writeFileSync(plistPath, v2Plist, "utf-8")
+      const deps = makeDeps({ job: job(null, v2Plist) })
+
+      expect(() => writeLaunchAgentPlist(deps, defaultPlistOptions)).toThrow(ForeignDaemonJobError)
+      expect(() => writeLaunchAgentPlist(deps, defaultPlistOptions)).toThrow(
+        "bot.ouro.daemon runs /Users/someone/.local/bin/ouro-v2, not the ouro daemon, so ouro leaves it alone. To run both, move that job to its own label (ouro-v2 uses bot.ouro.v2.<agent>); `ouro-v2 doctor` shows how.",
+      )
+      expect(fs.readFileSync(plistPath, "utf-8")).toBe(v2Plist)
+    })
+
+    it("refuses to write when launchd runs ouro-v2 though the file on disk is v1's", () => {
+      const deps = makeDeps({ job: job(v2Loaded, v1Plist) })
+
+      expect(() => writeLaunchAgentPlist(deps, defaultPlistOptions)).toThrow(ForeignDaemonJobError)
+      expect(fs.existsSync(path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`))).toBe(false)
+    })
+
+    it("does not boot out ouro-v2's job", () => {
+      const deps = makeDeps({ job: job(v2Loaded, v2Plist) })
+
+      bootoutLaunchAgentByLabel(deps)
+
+      expect(deps.exec).not.toHaveBeenCalled()
+    })
+
+    it("does not uninstall ouro-v2's job, and says it did nothing", () => {
+      const plistPath = path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`)
+      fs.writeFileSync(plistPath, v2Plist, "utf-8")
+      const deps = makeDeps({ job: job(v2Loaded, v2Plist) })
+
+      expect(uninstallLaunchAgent(deps)).toBe(false)
+
+      expect(deps.exec).not.toHaveBeenCalled()
+      expect(fs.readFileSync(plistPath, "utf-8")).toBe(v2Plist)
+    })
+
+    it("still rewrites, boots out and uninstalls its own v1 job", () => {
+      const deps = makeDeps({ job: job(v1Loaded, v1Plist) })
+
+      expect(writeLaunchAgentPlist(deps, defaultPlistOptions)).toBe(path.join(launchAgentsDir, `${DAEMON_PLIST_LABEL}.plist`))
+      bootoutLaunchAgentByLabel(deps)
+      expect(deps.exec).toHaveBeenCalledWith("launchctl bootout gui/501/bot.ouro.daemon")
+      expect(uninstallLaunchAgent(deps)).toBe(true)
     })
   })
 
