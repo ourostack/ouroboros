@@ -1,7 +1,6 @@
 pub mod approval_crash;
 pub mod concurrency_budgets;
 pub mod notice_storm;
-pub mod presence_long_tool;
 pub mod provider_failover;
 pub mod provider_outage;
 pub mod sense_reconnect;
@@ -36,7 +35,6 @@ pub fn execute(seed: u64, scenario: Scenario) -> Result<ScenarioReport, SimFailu
         Scenario::ApprovalCrashRestartReplay => approval_crash::run(seed),
         Scenario::ProviderFailoverMultiLane => provider_failover::run(seed),
         Scenario::SenseDisconnectReconnectQueue => sense_reconnect::run(seed),
-        Scenario::PresenceDuringLongTool => presence_long_tool::run(seed),
     }
 }
 
@@ -121,16 +119,6 @@ impl SignalRecorder {
             .outbound
             .iter()
             .map(|o| o.text.clone())
-            .collect()
-    }
-
-    pub fn keys(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .outbound
-            .iter()
-            .map(|o| o.idempotency_key.clone())
             .collect()
     }
 

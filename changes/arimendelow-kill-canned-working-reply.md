@@ -1,0 +1,1 @@
+- An agent no longer sends you canned "Got your message. I'm still working on it…" texts while it works on a long turn. The host had started writing these on the agent's behalf whenever 20 seconds passed without a reply, which on iMessage read as robotic spam. While the agent works you now see the typing indicator, as before, and the agent's own words when it chooses to speak.

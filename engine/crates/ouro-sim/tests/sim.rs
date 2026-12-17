@@ -39,7 +39,7 @@ fn prng_is_purely_deterministic_and_replay_command_is_exact() {
         replay_command(1337),
         "OURO_SIM_SEED=1337 cargo test -p ouro-sim -- --nocapture"
     );
-    assert_eq!(ALL_SCENARIOS.len(), 10);
+    assert_eq!(ALL_SCENARIOS.len(), 9);
 }
 
 #[test]
@@ -85,9 +85,4 @@ fn sim_provider_429_503_outage_failover_across_lanes() {
 #[test]
 fn sim_sense_disconnect_reconnect_ordered_queue() {
     run_for_scenario(Scenario::SenseDisconnectReconnectQueue);
-}
-
-#[test]
-fn sim_a_person_hears_back_while_a_tool_call_blocks_for_minutes() {
-    run_for_scenario(Scenario::PresenceDuringLongTool);
 }

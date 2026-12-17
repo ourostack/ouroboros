@@ -1,7 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ouro_arc::ArcStore;
-use ouro_core::exec::{CancelToken, Clock, SystemClock, Trust};
+use ouro_core::exec::{CancelToken, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -121,15 +121,6 @@ pub fn config(dir: &std::path::Path) -> HostConfig {
 }
 
 pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)) -> Rig {
-    rig_clocked(runner, Arc::new(SystemClock), tweak)
-}
-
-/// [`rig_with`] on `clock`, for tests that move time themselves.
-pub fn rig_clocked(
-    runner: Arc<dyn TurnRunner>,
-    clock: Arc<dyn Clock>,
-    tweak: impl FnOnce(&mut HostConfig),
-) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
     let store = ArcStore::open_bundle(dir.path()).unwrap();
@@ -148,7 +139,7 @@ pub fn rig_clocked(
         store: store.clone(),
         friends: Arc::new(friends),
         runner,
-        clock,
+        clock: Arc::new(SystemClock),
         telemetry: sink.clone(),
     });
     Rig {

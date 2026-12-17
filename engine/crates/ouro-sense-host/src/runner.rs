@@ -3,7 +3,6 @@
 
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
-use crate::presence::{self, PresenceBrief};
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -177,14 +176,6 @@ pub trait TurnRunner: Send + Sync {
         cancel: &CancelToken,
     ) -> TurnReply;
 
-    /// Writes the short reply the host sends while this runner's turn is busy (see
-    /// [`crate::presence`]), typically with one quick tool-less model call through
-    /// [`presence::write_with_model`]. It runs beside the turn, so it must not wait on the
-    /// turn's own locks. `None`, the default, has the host send [`presence::fallback`].
-    fn presence_reply(&self, _brief: &PresenceBrief, _cancel: &CancelToken) -> Option<String> {
-        None
-    }
-
     /// Resumes a suspended approval turn and reports its truthful execution disposition and
     /// whether its checkpoint was retired.
     fn resume_with_disposition(
@@ -333,19 +324,6 @@ impl CoreTurnRunner {
 }
 
 impl TurnRunner for CoreTurnRunner {
-    /// Written by the turn's own model. The running turn holds its session's history, so the
-    /// prompt has the person's unanswered words and the step log but not earlier messages.
-    fn presence_reply(&self, brief: &PresenceBrief, cancel: &CancelToken) -> Option<String> {
-        presence::write_with_model(
-            self.model.as_ref(),
-            &self.lane,
-            &self.model_name,
-            brief,
-            &[],
-            cancel,
-        )
-    }
-
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let text = req.text.clone();
         self.drive(
