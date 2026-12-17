@@ -136,6 +136,29 @@ fn non_outage_errors_never_fail_over() {
 }
 
 #[test]
+fn a_model_the_provider_does_not_offer_fails_over_to_the_next_entry() {
+    let unoffered =
+        ModelError::UnsupportedModel("HTTP 400: The requested model is not supported.".into());
+    let a = Scripted::new(vec![Err(unoffered.clone())]);
+    let b = Scripted::new(vec![Scripted::ok("from b")]);
+    let (c, sink) = chain(vec![
+        entry("github-copilot", "gemini-4-neon", &a),
+        entry("github-copilot", "gpt-5", &b),
+    ]);
+    assert_eq!(text_of(&events(&c, &req("x"))), "from b");
+    assert_eq!(b.models.lock().unwrap().as_slice(), ["gpt-5"]);
+    let t = c.transitions();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].reason, unoffered.to_string());
+    assert_eq!(sink.events()[0].name, "provider_failover");
+
+    // With nothing left to try, the caller hears the provider's own refusal.
+    let a = Scripted::new(vec![Err(unoffered.clone())]);
+    let (c, _) = chain(vec![entry("github-copilot", "gemini-4-neon", &a)]);
+    assert_eq!(fail(&c, &req("x")), unoffered);
+}
+
+#[test]
 fn in_stream_outage_before_first_event_fails_over() {
     let a = Scripted::new(vec![Ok(vec![Err(ModelError::Unavailable(
         "overloaded".into(),

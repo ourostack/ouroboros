@@ -2,9 +2,11 @@ use crate::media::MediaPolicy;
 use crate::outage_replay::OutageReplayPolicy;
 use ouro_arc::BackoffPolicy;
 use ouro_core::exec::Trust;
+use ouro_core::redact::SecretRedactor;
 use ouro_sense_sdk::Limits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// A transport a plugin may speak for, with the host-set ceiling on anyone arriving through it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +72,9 @@ pub struct HostConfig {
     pub media: MediaPolicy,
     /// When a turn the model could not answer is tried again while its sense stays connected.
     pub outage_replay: OutageReplayPolicy,
+    /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
+    /// also knows the vault's values.
+    pub redactor: Arc<SecretRedactor>,
 }
 
 impl HostConfig {
@@ -85,6 +90,7 @@ impl HostConfig {
             notice_backoff: BackoffPolicy::default(),
             media,
             outage_replay: OutageReplayPolicy::default(),
+            redactor: Arc::new(SecretRedactor::new()),
         }
     }
 

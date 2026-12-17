@@ -11991,3 +11991,57 @@ fn executed_and_executing_recovery_fail_closed_on_untagged_legacy_proactive_and_
     );
     assert_eq!(legacy_rig.model.seen.lock().unwrap().len(), 0);
 }
+
+/// A writer the test can read back after the sink has written to it.
+#[derive(Clone, Default)]
+struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn echo_sink_logs_warnings_and_worse_as_scrubbed_json_lines_and_passes_every_event_on() {
+    let memory = std::sync::Arc::new(MemorySink::default());
+    let out = Shared::default();
+    let redactor = std::sync::Arc::new(SecretRedactor::new());
+    let sink = RedactingSink::new(
+        EchoSink::new(memory.clone(), Level::Warn, Box::new(out.clone())),
+        redactor,
+    );
+    sink.emit(TelemetryEvent::new(
+        "sense_host",
+        "turn_started",
+        Level::Info,
+        1,
+    ));
+    sink.emit(
+        TelemetryEvent::new("sense_host", "turn_failed", Level::Error, 2).attr(
+            "detail",
+            "HTTP 400: The requested model is not supported. Bearer abcdefgh12345",
+        ),
+    );
+    assert_eq!(memory.names(), ["turn_started", "turn_failed"]);
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [json!({
+            "component": "sense_host",
+            "name": "turn_failed",
+            "level": "error",
+            "ts_ms": 2,
+            "attrs": {"detail": "HTTP 400: The requested model is not supported. Bearer [REDACTED:bearer]"},
+        })]
+    );
+    assert!(Level::Debug < Level::Info && Level::Warn < Level::Error);
+}

@@ -60,6 +60,44 @@ fn duplicate_burst_across_threads_yields_one_fresh() {
 }
 
 #[test]
+fn last_error_is_why_the_latest_attempt_failed() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let p = json!({});
+    let error = |s: &ArcStore, k: &str| s.turn_attempt(k).unwrap().unwrap().last_error;
+
+    // A failure no retry fixes keeps its reason through the completion that settles it.
+    s.record_inbound(&inbound("k1", &p), 1).unwrap();
+    s.begin_turn("k1", 3, 2).unwrap();
+    s.note_turn_error("k1", "HTTP 400: model not supported")
+        .unwrap();
+    let t = s.turn_attempt("k1").unwrap().unwrap();
+    assert_eq!((t.status, t.attempts), (TurnStatus::Running, 1));
+    s.complete_turn("k1").unwrap();
+    let t = s.turn_attempt("k1").unwrap().unwrap();
+    assert_eq!(t.status, TurnStatus::Completed);
+    assert_eq!(
+        t.last_error.as_deref(),
+        Some("HTTP 400: model not supported")
+    );
+
+    // A retried turn that then succeeds no longer reads as failed.
+    s.record_inbound(&inbound("k2", &p), 3).unwrap();
+    s.begin_turn("k2", 3, 3).unwrap();
+    s.fail_turn("k2", "provider unavailable", 3).unwrap();
+    assert_eq!(error(&s, "k2").as_deref(), Some("provider unavailable"));
+    s.begin_turn("k2", 3, 4).unwrap();
+    assert_eq!(error(&s, "k2"), None);
+    s.complete_turn("k2").unwrap();
+    assert_eq!(error(&s, "k2"), None);
+
+    assert!(matches!(
+        s.note_turn_error("missing", "x"),
+        Err(ArcError::NotFound { .. })
+    ));
+}
+
+#[test]
 fn turn_attempts_are_bounded_and_completed_turns_never_rerun() {
     let b = bundle();
     let s = store_in(b.path());

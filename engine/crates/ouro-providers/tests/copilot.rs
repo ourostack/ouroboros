@@ -5,8 +5,10 @@ mod common;
 use common::*;
 use ouro_core::exec::{Effort, ManualClock, ModelError, ModelEvent, StopReason, ThinkingConfig};
 use ouro_core::message::{ContentBlock, Message};
+use ouro_core::telemetry::NullSink;
 use ouro_providers::{
-    CopilotConfig, CopilotProvider, EndpointFamily, FakeResponse, FakeTransport, FieldSource,
+    BuildContext, CopilotConfig, CopilotProvider, EndpointFamily, FakeResponse, FakeTransport,
+    FieldSource, ProviderSettings, model_catalog,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -814,4 +816,47 @@ fn tool_result_media_sets_vision_header_and_routes_across_all_three_families() {
         matches!(err, ModelError::Invalid(ref m) if m.contains("does not support image input"))
     );
     assert_eq!(t.request_count(), before);
+}
+
+#[test]
+fn model_catalog_signs_in_first_and_lists_the_accounts_own_endpoint() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::json(
+        200,
+        &json!({
+            "token": "tid=short-lived-1",
+            "expires_at": 9_999_999_999u64,
+            "endpoints": { "api": "https://copilot-api.ghe.test" }
+        }),
+    ));
+    t.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data":[{"id":"gpt-5"},{"id":"claude-sonnet-4.5"}]}),
+        ),
+    );
+    let ctx = BuildContext {
+        transport: t.clone(),
+        clock: Arc::new(ManualClock::new(1_000)),
+        sink: Arc::new(NullSink),
+    };
+    let settings = ProviderSettings::Copilot(CopilotConfig::from_github_token("ghu_test_user"));
+    let (url, ids) = model_catalog(settings, &ctx).unwrap().offered().unwrap();
+    assert_eq!(url, "https://copilot-api.ghe.test/models");
+    assert_eq!(ids, ["claude-sonnet-4.5", "gpt-5"]);
+    assert_eq!(
+        t.last_request().unwrap().header("authorization"),
+        Some("Bearer tid=short-lived-1")
+    );
+
+    // A sign-in the network refuses is an error, never an empty listing.
+    let down = Arc::new(FakeTransport::new());
+    down.push(FakeResponse::new(503, "down"));
+    let ctx = BuildContext {
+        transport: down,
+        ..ctx
+    };
+    let settings = ProviderSettings::Copilot(CopilotConfig::from_github_token("ghu_test_user"));
+    assert!(model_catalog(settings, &ctx).is_err());
 }

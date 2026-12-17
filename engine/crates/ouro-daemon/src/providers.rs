@@ -7,15 +7,16 @@
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
-use ouro_mind::{AgentConfig, LaneName};
+use ouro_mind::{AgentConfig, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, FailoverTransition,
     HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, TransportConfig,
-    UreqTransport, build_executor,
+    UreqTransport, build_executor, model_catalog,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,4 +351,88 @@ impl ModelExecutor for DeferredLaneExecutor {
     ) -> std::result::Result<ModelStream, ModelError> {
         self.executor()?.complete(request, cancel)
     }
+}
+
+/// How many of a provider's models a `model_not_offered` finding names.
+const NAMED_OFFERED_MODELS: usize = 12;
+
+/// What `doctor` finds asking each lane's provider for its live `/models`: a lane or
+/// `providerFallback` model the provider does not list is an error naming the model, the
+/// endpoint and what it does list. The check fails open: a provider with no stored credential,
+/// or one that cannot be reached or lists nothing, is skipped.
+pub fn model_offer_diagnostics(
+    agent: &AgentConfig,
+    creds: &CredentialManager,
+    transport: Arc<dyn HttpTransport>,
+    clock: Arc<dyn Clock>,
+) -> Vec<Diagnostic> {
+    let ctx = BuildContext {
+        transport,
+        clock,
+        sink: Arc::new(NullSink),
+    };
+    let mut offered: HashMap<String, Option<(String, Vec<String>)>> = HashMap::new();
+    let mut out = Vec::new();
+    for lane in [LaneName::Outward, LaneName::Inner] {
+        let selected = agent.lane(lane);
+        let primary = selected.provider.clone().zip(selected.model.clone());
+        let fallbacks = parse_lane_fallbacks(agent, lane)
+            .into_iter()
+            .map(|t| (t.provider, t.model));
+        for (i, (provider, model)) in primary.into_iter().chain(fallbacks).enumerate() {
+            if provider == SYNTHETIC_PROVIDER {
+                continue;
+            }
+            let listing = offered.entry(provider.clone()).or_insert_with(|| {
+                let secret = creds
+                    .resolve(&provider, &CredentialLookup::default())
+                    .ok()?;
+                let settings = provider_settings(&provider, secret.secret.as_str()).ok()?;
+                let (url, ids) = model_catalog(settings, &ctx).ok()?.offered().ok()?;
+                (!ids.is_empty()).then_some((url, ids))
+            });
+            let Some((url, ids)) = listing else {
+                continue;
+            };
+            let last = |id: &str| id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+            if ids.iter().any(|id| last(id) == last(&model)) {
+                continue;
+            }
+            let lane = lane.as_str();
+            let (which, pick) = if i == 0 {
+                (
+                    "model",
+                    format!(
+                        "pick a model it offers (`ouro use --agent {} --lane {lane} --provider {provider} --model <model>`)",
+                        agent.name
+                    ),
+                )
+            } else {
+                (
+                    "fallback model",
+                    "change that `providerFallback` entry to a model it offers".to_string(),
+                )
+            };
+            let more = ids.len().saturating_sub(NAMED_OFFERED_MODELS);
+            let tail = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let named = ids[..ids.len().min(NAMED_OFFERED_MODELS)].join(", ");
+            out.push(Diagnostic::new(
+                Severity::Error,
+                "model_not_offered",
+                format!(
+                    "the `{lane}` lane's {which} `{model}` is not offered by `{provider}` at {url}, so every turn on it fails; it offers {}: {named}{tail}",
+                    ids.len()
+                ),
+                RepairActor::HumanChoice,
+                format!(
+                    "{pick}, or point the `{provider}` credential at an endpoint that offers `{model}`"
+                ),
+            ));
+        }
+    }
+    out
 }

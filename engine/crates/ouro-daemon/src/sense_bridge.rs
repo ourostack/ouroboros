@@ -13,6 +13,7 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::{Daemon, TurnRequest};
+use ouro_core::telemetry::{EchoSink, Level, RedactingSink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
@@ -309,6 +310,7 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     media.transcriber = Some(voice_note_transcriber(&state));
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
+    cfg.redactor = daemon.redactor();
     if let Some(m) = &daemon.bundle().agent.outward.model {
         cfg.model = m.clone();
     }
@@ -518,7 +520,12 @@ pub fn build_sense_host(
     let config = host_config_from_daemon(&daemon, extra_bindings);
     let friends = Arc::new(BundleFriends::new(daemon.bundle().root()));
     let clock = daemon.clock();
-    let telemetry = daemon.telemetry_sink();
+    // The host's warnings and errors (a turn that failed, and why) also go to stderr, which is
+    // the daemon's log, scrubbed of secrets on the way.
+    let telemetry = Arc::new(RedactingSink::new(
+        EchoSink::stderr(daemon.telemetry_sink(), Level::Warn),
+        daemon.redactor(),
+    ));
     let runner = Arc::new(DaemonTurnRunner::new(daemon, model, lane));
     Ok(Host::new(HostParts {
         config,

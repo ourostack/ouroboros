@@ -13,7 +13,7 @@ use ouro_daemon::credentials::{
 };
 use ouro_daemon::{
     Daemon, DaemonError, DaemonTurnRunner, SyntheticModel, TurnRequest, build_lane_executor,
-    format_utc_iso8601, provider_settings,
+    format_utc_iso8601, model_offer_diagnostics, provider_settings,
 };
 use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
@@ -1205,4 +1205,83 @@ fn view_image_round_trips_real_pixels_through_daemon_turn_and_provider_serializa
         responses_body["input"][3]["content"][1]["type"],
         "input_image"
     );
+}
+
+/// The 2026-12-17 incident: a lane model the configured Copilot endpoint does not list.
+#[test]
+fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "inner": {"provider": "github-copilot", "model": "GPT-5"},
+            "providerFallback": {"outward": [
+                {"provider": "github-copilot", "model": "claude-retired"},
+                {"provider": "anthropic", "model": "claude-x"},
+            ]},
+        })),
+    );
+    let agent = Bundle::load(&root).unwrap().agent;
+    let creds = CredentialManager::new("ghe-agent", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds
+        .store(
+            "github-copilot",
+            &json!({"token": "gho_ghe_bearer_0123456789", "base_url": "https://copilot-api.example.ghe.com"})
+                .to_string(),
+        )
+        .unwrap();
+    let models = |ids: &[&str]| {
+        let data: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        FakeResponse::json(200, &json!({ "data": data }))
+    };
+    let clock = Arc::new(ManualClock::new(1_000));
+    let transport = Arc::new(FakeTransport::new());
+    transport.push(models(&["claude-sonnet-4.5", "gpt-5"]));
+
+    let found = model_offer_diagnostics(&agent, &creds, transport.clone(), clock.clone());
+    // One `/models` call per provider; anthropic has no credential, so it is skipped.
+    assert_eq!(transport.requests().len(), 1);
+    assert_eq!(
+        transport.requests()[0].url,
+        "https://copilot-api.example.ghe.com/models"
+    );
+    let found: Vec<(String, String)> = found
+        .into_iter()
+        .map(|d| {
+            assert_eq!(d.code, "model_not_offered");
+            assert_eq!(d.severity, ouro_mind::Severity::Error);
+            assert_eq!(d.actor, ouro_mind::RepairActor::HumanChoice);
+            (d.message, d.repair)
+        })
+        .collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[0].0,
+        "the `outward` lane's model `gemini-4-neon` is not offered by `github-copilot` at https://copilot-api.example.ghe.com/models, so every turn on it fails; it offers 2: claude-sonnet-4.5, gpt-5"
+    );
+    assert_eq!(
+        found[0].1,
+        "pick a model it offers (`ouro use --agent synthetic --lane outward --provider github-copilot --model <model>`), or point the `github-copilot` credential at an endpoint that offers `gemini-4-neon`"
+    );
+    assert!(
+        found[1]
+            .0
+            .starts_with("the `outward` lane's fallback model `claude-retired`"),
+        "{}",
+        found[1].0
+    );
+    assert!(
+        found[1]
+            .1
+            .starts_with("change that `providerFallback` entry")
+    );
+
+    // An unreachable provider, or one that lists nothing, is no finding.
+    for response in [FakeResponse::new(503, "down"), models(&[])] {
+        let transport = Arc::new(FakeTransport::new());
+        transport.push(response);
+        assert!(model_offer_diagnostics(&agent, &creds, transport, clock.clone()).is_empty());
+    }
 }

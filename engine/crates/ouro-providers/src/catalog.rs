@@ -438,6 +438,23 @@ impl ModelCatalog {
         self.fetch(&mut state)
     }
 
+    /// Asks `/models` now: the URL it asked and the ids it lists, sorted. What `doctor` checks a
+    /// lane's model against.
+    pub fn offered(&self) -> Result<(String, Vec<String>), ModelError> {
+        let mut state = self.state();
+        self.fetch(&mut state)?;
+        let url = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|d| d.url.clone())
+            .unwrap_or_default();
+        let mut ids: Vec<String> = state.models.keys().cloned().collect();
+        ids.sort();
+        Ok((url, ids))
+    }
+
     fn ensure_fresh(&self, state: &mut State) {
         if self
             .discovery

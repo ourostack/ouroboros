@@ -44,7 +44,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
 };
-use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{EchoSink, Level, MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
@@ -100,7 +100,7 @@ pub use mcp_client::McpClientTools;
 pub use memory_tools::MemoryTools;
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
-    parse_lane_fallbacks, provider_settings,
+    model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
 };
 pub use schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
@@ -3224,6 +3224,11 @@ impl Daemon {
             "senses": sense_bridge::senses_snapshot(self, effective_host),
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
+            "recent_turn_failures": imessage_health::recent_turn_failures(
+                &db,
+                self.clock.now_ms(),
+                &self.redactor,
+            ),
         }))
     }
 
@@ -3296,6 +3301,41 @@ impl Daemon {
             out["imessage_health"] = health;
         }
         out
+    }
+
+    /// Each lane model its provider's live `/models` does not offer
+    /// ([`providers::model_offer_diagnostics`]). Short timeouts keep an unreachable provider from
+    /// holding `doctor` up; it is skipped.
+    pub fn model_offer_diagnostics(&self) -> Vec<Diagnostic> {
+        let transport = Arc::new(UreqTransport::new(&TransportConfig {
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 10_000,
+            ..TransportConfig::default()
+        }));
+        providers::model_offer_diagnostics(
+            &self.bundle().agent,
+            &self.credentials,
+            transport,
+            self.clock(),
+        )
+    }
+
+    /// Logs each lane model its provider does not offer as a `model_not_offered` error, on
+    /// stderr too (the daemon's log): what `up` checks at startup, off its own thread.
+    pub fn log_unoffered_models(&self) {
+        let log = EchoSink::stderr(self.telemetry_sink(), Level::Warn);
+        for d in self.model_offer_diagnostics() {
+            log.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "model_not_offered",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("message", d.message)
+                .attr("repair", d.repair),
+            );
+        }
     }
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {

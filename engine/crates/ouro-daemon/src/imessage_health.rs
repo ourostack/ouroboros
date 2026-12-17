@@ -109,6 +109,8 @@ pub mod codes {
     pub const OUTBOUND_SEND_UNRESOLVED: &str = "outbound_send_unresolved";
     /// Active habits failed their last runs, as many in a row as the streak threshold or more.
     pub const HABIT_FAILING_REPEATEDLY: &str = "habit_failing_repeatedly";
+    /// Turns failed within the recent-failure window; the latest one's error says why.
+    pub const TURN_FAILED_RECENTLY: &str = "turn_failed_recently";
     /// `state/ouro.db` exists but could not be read.
     pub const RUNTIME_STATE_UNREADABLE: &str = "runtime_state_unreadable";
 }
@@ -130,6 +132,8 @@ const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 256;
 /// Habits the repeated-failure warning names one by one before it counts the rest.
 const MAX_NAMED_HABITS: usize = 5;
+/// How many recently failed turns `doctor` and `status` show.
+const MAX_NAMED_FAILED_TURNS: usize = 5;
 /// Habit receipt outcomes that count as a failed run. Any other outcome ends a failure streak.
 const FAILED_RUN_OUTCOMES: [&str; 6] = [
     "failed",
@@ -1632,6 +1636,8 @@ pub struct SelfHealingThresholds {
     pub stuck_send_after_ms: u64,
     /// An active habit whose last this-many runs all failed is failing repeatedly.
     pub habit_failure_streak: u32,
+    /// A turn whose latest attempt failed within this long counts as a recent failure.
+    pub recent_failure_window_ms: u64,
 }
 
 impl Default for SelfHealingThresholds {
@@ -1640,6 +1646,7 @@ impl Default for SelfHealingThresholds {
             stuck_turn_after_ms: 15 * 60 * 1_000,
             stuck_send_after_ms: 5 * 60 * 1_000,
             habit_failure_streak: 3,
+            recent_failure_window_ms: 24 * 60 * 60 * 1_000,
         }
     }
 }
@@ -1682,6 +1689,28 @@ pub struct TurnCounters {
     pub oldest_sense_received_ms: Option<u64>,
 }
 
+/// A turn whose latest attempt failed, as `turn_attempts` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TurnFailure {
+    pub inbound_key: String,
+    /// `completed` once the person was told it failed, `pending` while it waits for another
+    /// attempt, `abandoned` once given up on.
+    pub status: String,
+    pub attempts: u64,
+    /// When the failed attempt started.
+    pub started_ms: Option<u64>,
+    /// Why it failed, scrubbed of secrets and bounded.
+    pub error: String,
+}
+
+/// Turns whose latest attempt failed within the recent-failure window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedTurns {
+    pub count: u64,
+    /// The latest few, newest first.
+    pub latest: Vec<TurnFailure>,
+}
+
 /// Outbound sends in `side_effect_journal` that have no receipt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendCounters {
@@ -1710,6 +1739,7 @@ pub struct HabitStreak {
 pub struct RuntimeCounters {
     pub state_db: StateDb,
     pub turns: TurnCounters,
+    pub failed_turns: FailedTurns,
     pub sends: SendCounters,
     /// Active habits at or past the failure-streak threshold, longest streak first.
     pub failing_habits: Vec<HabitStreak>,
@@ -1766,6 +1796,13 @@ fn read_counters(
                 oldest_sense_received_ms: millis(row, "oldest_sense_ms"),
             };
         }
+    }
+
+    if has("turn_attempts") {
+        out.failed_turns = read_failed_turns(
+            db,
+            now_ms.saturating_sub(thresholds.recent_failure_window_ms),
+        )?;
     }
 
     if has("side_effect_journal") {
@@ -1847,6 +1884,61 @@ fn turn_counts_sql(stuck_cutoff_ms: u64) -> String {
            MIN(CASE WHEN status <> 'abandoned' AND from_sense THEN since_ms END) \
              AS oldest_sense_ms \
          FROM unsettled"
+    )
+}
+
+fn read_failed_turns(db: &Path, cutoff_ms: u64) -> ouro_arc::Result<FailedTurns> {
+    let rows = run_query(db, &failed_turns_sql(cutoff_ms))?;
+    let text = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(FailedTurns {
+        count: rows.first().map_or(0, |row| count(row, "total")),
+        latest: rows
+            .iter()
+            .map(|row| TurnFailure {
+                inbound_key: text(row, "inbound_key"),
+                status: text(row, "status"),
+                attempts: count(row, "attempts"),
+                started_ms: millis(row, "last_started_ms"),
+                error: text(row, "last_error"),
+            })
+            .collect(),
+    })
+}
+
+/// The turns that failed within the recent-failure window, newest first with their errors
+/// scrubbed: what `GET /v1/status` shows as `recent_turn_failures`. Empty when `db` has none.
+pub fn recent_turn_failures(db: &Path, now_ms: u64, redactor: &SecretRedactor) -> Value {
+    let window_ms = SelfHealingThresholds::default().recent_failure_window_ms;
+    let failed = if db.is_file() {
+        read_failed_turns(db, now_ms.saturating_sub(window_ms)).unwrap_or_default()
+    } else {
+        FailedTurns::default()
+    };
+    let latest: Vec<TurnFailure> = failed
+        .latest
+        .into_iter()
+        .map(|f| TurnFailure {
+            error: sanitize_diagnostic(&f.error, redactor, "no reason recorded"),
+            ..f
+        })
+        .collect();
+    json!({"count": failed.count, "window_ms": window_ms, "latest": latest})
+}
+
+/// The latest turns whose latest attempt failed since `cutoff_ms`, each row carrying how many
+/// there are in all.
+fn failed_turns_sql(cutoff_ms: u64) -> String {
+    format!(
+        "SELECT inbound_key, status, attempts, last_started_ms, last_error, \
+           COUNT(*) OVER () AS total \
+         FROM turn_attempts \
+         WHERE last_error IS NOT NULL AND last_started_ms >= {cutoff_ms} \
+         ORDER BY last_started_ms DESC, inbound_key ASC LIMIT {MAX_NAMED_FAILED_TURNS}"
     )
 }
 
@@ -1963,6 +2055,28 @@ pub fn runtime_diagnostics(
             RepairActor::AgentRunnable,
             format!(
                 "restart the daemon ({restart}); each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
+            ),
+        ));
+    }
+    if let Some(latest) = counters.failed_turns.latest.first() {
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            codes::TURN_FAILED_RECENTLY,
+            format!(
+                "{} turn(s) failed in the last {}; the latest{} ({}, {} attempt(s)): {}",
+                counters.failed_turns.count,
+                age_text(thresholds.recent_failure_window_ms),
+                latest
+                    .started_ms
+                    .map(|ms| format!(" {} ago", age_text(now_ms.saturating_sub(ms))))
+                    .unwrap_or_default(),
+                latest.status,
+                latest.attempts,
+                sanitize_diagnostic(&latest.error, redactor, "no reason recorded")
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), restart the daemon ({restart}), then ask the person to send the message again"
             ),
         ));
     }
@@ -2300,6 +2414,10 @@ impl SelfHealingScorecard {
         let a2a = self.a2a.live();
         match code {
             codes::TURN_STUCK => format!("{} stuck sense turn(s)", self.runtime.turns.stuck),
+            codes::TURN_FAILED_RECENTLY => format!(
+                "{} turn(s) failed recently",
+                self.runtime.failed_turns.count
+            ),
             codes::OUTBOUND_SEND_UNRESOLVED => {
                 format!("{} send(s) without a receipt", self.runtime.sends.stuck)
             }
@@ -2438,6 +2556,10 @@ impl SelfHealingScorecard {
                 "abandoned": runtime.turns.abandoned,
                 "oldest_age_ms": age(runtime.turns.oldest_received_ms),
                 "stuck_after_ms": self.thresholds.stuck_turn_after_ms,
+            },
+            "failed_turns": {
+                "count": runtime.failed_turns.count,
+                "window_ms": self.thresholds.recent_failure_window_ms,
             },
             "unresolved_outbound_sends": {
                 "count": runtime.sends.unresolved,
@@ -3254,6 +3376,7 @@ mod tests {
     const NOW: u64 = 10_000_000_000;
     const MIN: u64 = 60_000;
     const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
+    const TURN_ERROR: &str = "HTTP 400: The requested model is not supported.";
 
     fn sense_turn(arc: &ouro_arc::ArcStore, key: &str, received_ms: u64) {
         let payload = json!({"sense_id": "imessage", "key": key, "params": {"text": PLANTED}});
@@ -3328,8 +3451,12 @@ mod tests {
         for _ in 0..3 {
             arc.begin_turn("imessage:imessage:abandoned", 3, NOW - 90 * MIN)
                 .unwrap();
-            arc.fail_turn("imessage:imessage:abandoned", PLANTED, 3)
-                .unwrap();
+            arc.fail_turn(
+                "imessage:imessage:abandoned",
+                &format!("{TURN_ERROR} Bearer {PLANTED}"),
+                3,
+            )
+            .unwrap();
         }
         sense_turn(&arc, "imessage:imessage:done", NOW - 120 * MIN);
         arc.begin_turn("imessage:imessage:done", 3, NOW - 120 * MIN)
@@ -3451,6 +3578,7 @@ mod tests {
             found,
             [
                 codes::TURN_STUCK,
+                codes::TURN_FAILED_RECENTLY,
                 codes::OUTBOUND_SEND_UNRESOLVED,
                 codes::HABIT_FAILING_REPEATEDLY
             ]
@@ -3459,6 +3587,31 @@ mod tests {
             diagnostics
                 .iter()
                 .all(|d| d.severity == Severity::Warning && d.actor == RepairActor::AgentRunnable)
+        );
+        // Why the abandoned turn failed is kept and shown, its secret scrubbed.
+        assert_eq!(
+            counters.failed_turns,
+            FailedTurns {
+                count: 1,
+                latest: vec![TurnFailure {
+                    inbound_key: "imessage:imessage:abandoned".into(),
+                    status: "abandoned".into(),
+                    attempts: 3,
+                    started_ms: Some(NOW - 90 * MIN),
+                    error: format!("{TURN_ERROR} Bearer {PLANTED}"),
+                }],
+            }
+        );
+        assert_eq!(
+            diagnostics[1].message,
+            format!(
+                "1 turn(s) failed in the last 24 h; the latest 90 min ago (abandoned, 3 attempt(s)): {TURN_ERROR} Bearer [REDACTED]"
+            )
+        );
+        assert!(
+            diagnostics[1].repair.contains("ouro-v2 doctor --bundle"),
+            "{}",
+            diagnostics[1].repair
         );
         assert!(
             diagnostics[0]
@@ -3473,23 +3626,23 @@ mod tests {
             diagnostics[0].repair
         );
         assert!(
-            diagnostics[1]
-                .message
-                .contains("1 outbound send(s) were attempted more than 5 min ago"),
-            "{}",
-            diagnostics[1].message
-        );
-        assert!(
             diagnostics[2]
                 .message
-                .contains("`morning-check` (3 in a row, latest budget_exceeded 100 min ago)"),
+                .contains("1 outbound send(s) were attempted more than 5 min ago"),
             "{}",
             diagnostics[2].message
         );
         assert!(
-            diagnostics[2].repair.contains("run_habit_now"),
+            diagnostics[3]
+                .message
+                .contains("`morning-check` (3 in a row, latest budget_exceeded 100 min ago)"),
             "{}",
-            diagnostics[2].repair
+            diagnostics[3].message
+        );
+        assert!(
+            diagnostics[3].repair.contains("run_habit_now"),
+            "{}",
+            diagnostics[3].repair
         );
         for d in &diagnostics {
             assert!(!d.message.contains(PLANTED), "{}", d.message);
@@ -3540,6 +3693,7 @@ mod tests {
             codes_found,
             [
                 codes::TURN_STUCK,
+                codes::TURN_FAILED_RECENTLY,
                 codes::OUTBOUND_SEND_UNRESOLVED,
                 codes::HABIT_FAILING_REPEATEDLY,
                 codes::AHP_SENSE_UNREACHABLE
@@ -3547,7 +3701,7 @@ mod tests {
         );
         assert_eq!(
             scorecard.summary(),
-            "2 stuck sense turn(s), 1 send(s) without a receipt, 1 habit(s) failing repeatedly, sense-ahp unreachable"
+            "2 stuck sense turn(s), 1 turn(s) failed recently, 1 send(s) without a receipt, 1 habit(s) failing repeatedly, sense-ahp unreachable"
         );
 
         let v = scorecard.to_json();
@@ -3557,6 +3711,8 @@ mod tests {
         assert_eq!(v["incomplete_turns"]["count"], 4);
         assert_eq!(v["incomplete_turns"]["stuck"], 2);
         assert_eq!(v["incomplete_turns"]["oldest_age_ms"], 24 * 60 * MIN);
+        assert_eq!(v["failed_turns"]["count"], 1);
+        assert_eq!(v["failed_turns"]["window_ms"], 24 * 60 * MIN);
         assert_eq!(v["unresolved_outbound_sends"]["count"], 2);
         assert_eq!(v["unresolved_outbound_sends"]["stuck"], 1);
         assert_eq!(v["unresolved_outbound_sends"]["unconfirmed"], 1);
@@ -3573,7 +3729,7 @@ mod tests {
             v["senses"]["ahp"],
             json!({"probed": true, "reachable": false})
         );
-        assert_eq!(v["breaches"][3], codes::AHP_SENSE_UNREACHABLE);
+        assert_eq!(v["breaches"][4], codes::AHP_SENSE_UNREACHABLE);
 
         let text = v.to_string();
         for private in [
@@ -3984,6 +4140,7 @@ mod tests {
             doctor["self_healing"]["breaches"],
             json!([
                 codes::TURN_STUCK,
+                codes::TURN_FAILED_RECENTLY,
                 codes::OUTBOUND_SEND_UNRESOLVED,
                 codes::HABIT_FAILING_REPEATEDLY
             ])
@@ -3991,6 +4148,27 @@ mod tests {
 
         let scorecard = self_healing_scorecard(&daemon);
         assert_eq!(scorecard.to_json(), doctor["self_healing"]);
+
+        // `/v1/status` lists the failed turn with why, its secret scrubbed.
+        let failures = &daemon.status().unwrap()["recent_turn_failures"];
+        assert_eq!(failures["count"], 1);
+        assert_eq!(failures["window_ms"], 24 * 60 * MIN);
+        assert_eq!(
+            failures["latest"],
+            json!([{
+                "inbound_key": "imessage:imessage:abandoned",
+                "status": "abandoned",
+                "attempts": 3,
+                "started_ms": NOW - 90 * MIN,
+                "error": format!("{TURN_ERROR} Bearer [REDACTED]"),
+            }])
+        );
+        let none =
+            recent_turn_failures(&dir.path().join("missing.db"), NOW, &SecretRedactor::new());
+        assert_eq!(
+            none,
+            json!({"count": 0, "window_ms": 24 * 60 * MIN, "latest": []})
+        );
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub struct SecretRedactor {
 
 const SHORTEST_VAULT_SECRET: usize = 6;
 
+impl std::fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretRedactor")
+    }
+}
+
 impl Default for SecretRedactor {
     fn default() -> Self {
         Self::new()
