@@ -7,7 +7,9 @@ use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{ModelError, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
-use ouro_sense_host::runner::{ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply};
+use ouro_sense_host::runner::{
+    ApprovalDecision, ApprovalPrompt, CoreTurnRunner, ReplyTo, TurnReply,
+};
 use ouro_sense_sdk::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1237,6 +1239,34 @@ fn other_transports_keep_a_session_per_thread() {
         *seen.lock().unwrap(),
         vec![("chat-dm:c1#t-9".to_string(), "in a thread".to_string())]
     );
+    client.shutdown();
+}
+
+#[test]
+fn a_turn_gets_the_send_message_address_only_when_a_send_there_lands_in_its_session() {
+    let seen: Arc<Mutex<Vec<Option<ReplyTo>>>> = Arc::default();
+    let s = seen.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            s.lock().unwrap().push(req.reply_to.clone());
+            TurnReply::Text("ok".into())
+        }),
+        |_| {},
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let mut threaded = dm("t2", "in a thread");
+    threaded.thread_id = Some("t-9".into());
+    // `chat` sends unprompted through its first transport, `chat-dm`, never `chat-public`.
+    let public = inbound("chat-public", "c1", "alice-ext", "t3", "in public");
+    for p in [dm("t1", "plain"), threaded, public] {
+        client.send_inbound(&p).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    let plain = ReplyTo {
+        sense: "chat".into(),
+        conversation_id: "c1".into(),
+    };
+    assert_eq!(*seen.lock().unwrap(), vec![Some(plain), None, None]);
     client.shutdown();
 }
 

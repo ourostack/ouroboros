@@ -658,6 +658,7 @@ impl Conversation {
                 cancel: CancelToken::new(),
                 media: Vec::new(),
                 group: None,
+                reply_to: None,
             },
             &mut |_| {},
         );

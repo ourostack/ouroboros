@@ -25,6 +25,12 @@ use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(20);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
 const HOLD: &str = "[hold]";
+/// A prompt containing this makes the model first say where things stand with `send_message`,
+/// to the `reply_to` its `<turn_context>` names, then answer.
+const UPDATE: &str = "[update]";
+const UPDATE_TEXT: &str = "On it: checking the calendar first.";
+/// The sender bound to a Family friend.
+const FAMILY_PHONE: &str = "+15550100002";
 
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -50,6 +56,17 @@ fn bundle(dir: &Path) -> PathBuf {
         .to_string(),
     );
     write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    write_file(
+        &root,
+        "friends/friend-ari.json",
+        &json!({
+            "id": "friend-ari",
+            "name": "Ari",
+            "trustLevel": "family",
+            "externalIds": [{"provider": "imessage", "externalId": FAMILY_PHONE}],
+        })
+        .to_string(),
+    );
     root
 }
 
@@ -160,8 +177,31 @@ impl ModelExecutor for SeeingModel {
                 .wait_timeout_while(hold, WAIT, |h| !h.released)
                 .unwrap();
         }
+        if let Some(reply_to) = update_call(request) {
+            let call = ouro_core::ContentBlock::tool_use(
+                "update-1",
+                "send_message",
+                json!({"sense": reply_to["sense"], "conversation_id": reply_to["conversation_id"], "text": UPDATE_TEXT}),
+            );
+            let events = [
+                ouro_core::ModelEvent::Block(call),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         SyntheticModel.complete(request, cancel)
     }
+}
+
+/// The `reply_to` of a turn that asked for an [`UPDATE`] and has not sent it yet.
+fn update_call(request: &ModelRequest) -> Option<Value> {
+    let last = request.messages.last()?;
+    if last.role != Role::User || !last.text().contains(UPDATE) {
+        return None;
+    }
+    let context = ouro_mind::prompt::turn_context_of(last)?;
+    let line = context.lines().find_map(|l| l.strip_prefix("reply_to: "))?;
+    serde_json::from_str(line).ok()
 }
 
 /// Connects a plugin for `imessage` to `host` over an in-memory connection.
@@ -260,6 +300,10 @@ impl World {
 
     /// A person writes `text` in `conversation_id`; returns once the host accepted it.
     fn deliver(&self, conversation_id: &str, text: &str) {
+        self.deliver_from("+15550100001", conversation_id, text);
+    }
+
+    fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) {
         let plugin = self.plugin.as_ref().unwrap();
         let ack = plugin
             .send_inbound(&InboundParams {
@@ -267,7 +311,7 @@ impl World {
                 transport: "imessage".into(),
                 conversation_id: conversation_id.into(),
                 thread_id: None,
-                sender_external_id: "+15550100001".into(),
+                sender_external_id: sender.into(),
                 sent_at: 1_000,
                 content_blocks: vec![ContentBlock::Text { text: text.into() }],
                 attachments: Vec::new(),
@@ -467,6 +511,42 @@ fn a_send_into_the_conversation_the_turn_is_in_is_not_recorded_again() {
             .iter()
             .any(|(role, text)| role == "user" && text.contains("Sending the photo now."))
     );
+}
+
+#[test]
+fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_history() {
+    let world = World::new();
+    world.deliver_from(
+        FAMILY_PHONE,
+        "chat-9",
+        &format!("{UPDATE} Am I free Friday?"),
+    );
+    let sent = world.outbox.wait_for(2);
+    assert_eq!(sent[0], ("chat-9".into(), UPDATE_TEXT.into()));
+    let (to, reply) = &sent[1];
+    assert_eq!(to, "chat-9");
+    let receipt: Value =
+        serde_json::from_str(reply.strip_prefix("synthetic: tool result: ").unwrap()).unwrap();
+    assert_eq!(receipt["session"], "imessage:chat-9", "{receipt}");
+    assert_eq!(receipt["session_record"], "skipped_current_session");
+    assert_eq!(world.outbox.sent().len(), 2, "no other message went out");
+
+    // The call itself is the turn's record of the update, so the next turn there sees it once,
+    // with no `[you sent this ...]` copy.
+    assert!(world.records("imessage:chat-9").is_empty());
+    world.deliver_from(FAMILY_PHONE, "chat-9", "Thanks!");
+    world.outbox.wait_for(3);
+    let requests = world.model.requests.lock().unwrap();
+    let next = requests
+        .iter()
+        .rfind(|r| {
+            r.messages
+                .last()
+                .is_some_and(|m| m.text().contains("Thanks!"))
+        })
+        .unwrap();
+    let shown = serde_json::to_string(&next.messages).unwrap();
+    assert_eq!(shown.matches(UPDATE_TEXT).count(), 1, "{shown}");
 }
 
 #[test]
