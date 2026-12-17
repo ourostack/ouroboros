@@ -479,6 +479,25 @@ impl ArcStore {
         })
     }
 
+    /// Records why the attempt failed without moving the turn: a failure no retry fixes is
+    /// settled by completing the turn, which keeps this error.
+    pub fn note_turn_error(&self, inbound_key: &str, error: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: inbound_key.into(),
+            })?;
+            set_turn(
+                tx,
+                inbound_key,
+                turn.status,
+                turn.attempts,
+                None,
+                Some(error),
+            )
+        })
+    }
+
     /// Startup recovery: every `pending`/`running` turn is incomplete. Under the bound it is
     /// returned for replay (reset to `pending`); at the bound it is marked `abandoned`.
     pub fn recover_incomplete(&self, max_attempts: u32) -> Result<TurnRecovery> {
@@ -1009,6 +1028,8 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     .transpose()
 }
 
+/// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears
+/// it and an `error` replaces it; any other move keeps it.
 fn set_turn(
     tx: &Tx<'_>,
     key: &str,
@@ -1019,7 +1040,8 @@ fn set_turn(
 ) -> Result<()> {
     tx.conn().execute(
         "UPDATE turn_attempts SET status = ?1, attempts = ?2, \
-         last_started_ms = COALESCE(?3, last_started_ms), last_error = COALESCE(?4, last_error), \
+         last_started_ms = COALESCE(?3, last_started_ms), \
+         last_error = CASE WHEN ?3 IS NULL THEN COALESCE(?4, last_error) END, \
          generation = generation + 1 WHERE inbound_key = ?5",
         params![
             status.as_str(),

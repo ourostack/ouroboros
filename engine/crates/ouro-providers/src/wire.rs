@@ -66,6 +66,29 @@ fn overflow_status(status: u16) -> bool {
     matches!(status, 400 | 413 | 422)
 }
 
+/// How providers say they do not offer the model asked for (Copilot: "The requested model is
+/// not supported"; OpenAI: `model_not_found`, "does not exist or you do not have access").
+const UNOFFERED_MODEL_HINTS: [&str; 8] = [
+    "model_not_found",
+    "model_not_supported",
+    "model not found",
+    "model not supported",
+    "model is not supported",
+    "unsupported model",
+    "unknown model",
+    "does not exist or you do not have access",
+];
+
+/// Whether a 400 or 404 says the model itself is not offered. Any 404 naming a model counts:
+/// Anthropic answers an unknown model with `not_found_error` and `model: <id>`.
+fn names_unoffered_model(status: u16, lower: &str) -> bool {
+    match status {
+        404 => lower.contains("model"),
+        400 => UNOFFERED_MODEL_HINTS.iter().any(|h| lower.contains(h)),
+        _ => false,
+    }
+}
+
 fn has_context_hint(lower: &str) -> bool {
     CONTEXT_HINTS.iter().any(|h| lower.contains(h))
 }
@@ -293,6 +316,9 @@ pub fn map_http_error_at(
     }
     if overflow_status(status) && (status == 413 || has_context_hint(&lower)) {
         return ModelError::ContextOverflow(message);
+    }
+    if names_unoffered_model(status, &lower) {
+        return ModelError::UnsupportedModel(format!("HTTP {status}: {message}"));
     }
     match status {
         429 => ModelError::RateLimited {

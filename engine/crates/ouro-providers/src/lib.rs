@@ -27,7 +27,7 @@ pub use copilot::{
     CopilotAuth, CopilotConfig, CopilotProvider, DEFAULT_COPILOT_BASE_URL,
     DEFAULT_COPILOT_INTEGRATION_ID, DEFAULT_COPILOT_TOKEN_EXCHANGE_URL,
 };
-pub use factory::{BuildContext, ProviderSettings, build_executor};
+pub use factory::{BuildContext, ProviderSettings, build_executor, model_catalog};
 pub use failover::{AccountPool, FailoverChain, FailoverEntry, FailoverTransition, PooledExecutor};
 pub use responses::{OpenAiResponsesProvider, ResponsesConfig};
 pub use retry::{

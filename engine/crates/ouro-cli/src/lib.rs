@@ -1641,6 +1641,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let daemon = Arc::new(daemon);
+        // A lane model its provider does not offer fails every turn: say so in the log now.
+        let checking = Arc::clone(&daemon);
+        std::thread::spawn(move || checking.log_unoffered_models());
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -3046,6 +3049,11 @@ fn execute(
             imessage_health::extend_doctor(&daemon, &mut data);
             launchd_check::extend_doctor(&agent, daemon.bundle().root(), &mut data);
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
+            let unoffered = daemon.model_offer_diagnostics();
+            if !unoffered.is_empty() {
+                data["ok"] = json!(false);
+            }
+            doctor_fix::add_findings(&mut data, &unoffered);
             let ok = data["ok"] == json!(true);
             let summary = if ok {
                 "no problems found".to_string()
@@ -3089,7 +3097,7 @@ fn execute(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "completed bundle manifest, provider lane, plugin, sense health (sense-imessage and sense-ahp /health), sandbox, runtime self-healing (stuck turns, unresolved sends, failing habits), and state folder and sense-token permission checks"
+                how: "completed bundle manifest, provider lane, live lane-model offer (each provider's /models, skipped when unreachable), plugin, sense health (sense-imessage and sense-ahp /health), sandbox, runtime self-healing (stuck turns, recently failed turns, unresolved sends, failing habits), and state folder and sense-token permission checks"
                     .into(),
             };
             out.data = Some(data);

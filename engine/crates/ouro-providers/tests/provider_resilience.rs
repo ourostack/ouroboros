@@ -1561,3 +1561,41 @@ fn effort_and_thinking_map_the_same_way_across_all_three_providers() {
         json!({"type":"enabled","budget_tokens":8_192})
     );
 }
+
+#[test]
+fn a_model_the_provider_does_not_offer_is_unsupported_fails_over_and_is_no_outage() {
+    let at = |status, body| map_http_error_at(status, &[], body, 0);
+    let copilot = at(
+        400,
+        r#"{"error":{"message":"The requested model is not supported.","code":"model_not_supported"}}"#,
+    );
+    assert_eq!(
+        copilot,
+        ModelError::UnsupportedModel("HTTP 400: The requested model is not supported.".into())
+    );
+    assert_eq!(
+        copilot.to_string(),
+        "model not offered by the provider: HTTP 400: The requested model is not supported."
+    );
+    for (status, body) in [
+        (
+            404,
+            r#"{"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","code":"model_not_found"}}"#,
+        ),
+        (
+            404,
+            r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-retired"}}"#,
+        ),
+        (400, "unknown model: gemini-4-neon"),
+    ] {
+        let e = at(status, body);
+        assert!(matches!(e, ModelError::UnsupportedModel(_)), "{e:?}");
+        assert!(!e.is_outage() && e.fails_over(), "{e:?}");
+        assert_eq!(retry_after_hint_ms(&e), None);
+    }
+    // Any other 400 or 404 stays an invalid request, which never fails over.
+    for e in [at(400, "messages: field required"), at(404, "Not Found")] {
+        assert!(matches!(e, ModelError::Invalid(_)), "{e:?}");
+        assert!(!e.fails_over());
+    }
+}

@@ -414,6 +414,10 @@ impl CopilotProvider {
         &self.catalog
     }
 
+    pub fn into_catalog(self) -> ModelCatalog {
+        self.catalog
+    }
+
     /// Resolves `(bearer_token, api_base_url)`, exchanging and caching the short-lived Copilot
     /// API token in memory when configured with a GitHub OAuth/PAT token. Falls back to direct
     /// bearer auth against `base_url` if `/copilot_internal/v2/token` rejects the token (401/403).

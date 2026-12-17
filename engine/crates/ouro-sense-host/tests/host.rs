@@ -1049,7 +1049,10 @@ fn a_failure_that_cannot_be_retried_settles_its_turn_once() {
     let (runner, runs) = counting_runner(|_, _| TurnReply::Failed {
         retryable: false,
         outage: false,
-        detail: "malformed request".into(),
+        detail: format!(
+            "HTTP 400: The requested model\n  is not supported. Bearer abcdefgh12345 {}",
+            "x".repeat(600)
+        ),
     });
     let rig = rig_with(runner, |_| {});
     let (client, rec) = connected(&rig, text_caps());
@@ -1057,10 +1060,28 @@ fn a_failure_that_cannot_be_retried_settles_its_turn_once() {
     wait_for("error notice", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
     assert!(rec.texts()[0].contains("couldn't finish"));
-    assert_eq!(
-        turn_status(&rig, "chat:chat-dm:f1"),
-        Some(TurnStatus::Completed)
+    let turn = rig.store.turn_attempt("chat:chat-dm:f1").unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Completed);
+    // Why it failed is kept on the turn and in its event: scrubbed, on one line, bounded.
+    let why = turn.last_error.expect("the failure is recorded");
+    assert!(
+        why.starts_with(
+            "HTTP 400: The requested model is not supported. Bearer [REDACTED:bearer] xxx"
+        ),
+        "{why}"
     );
+    assert!(why.ends_with("...") && why.chars().count() == 500, "{why}");
+    let failed = rig
+        .sink
+        .events()
+        .into_iter()
+        .find(|e| e.name == "turn_failed")
+        .expect("turn_failed event");
+    assert_eq!(failed.level, ouro_core::telemetry::Level::Error);
+    assert_eq!(failed.attrs["detail"], serde_json::json!(why));
+    assert_eq!(failed.attrs["key"], "chat:chat-dm:f1");
+    assert_eq!(failed.attrs["attempt"], 1);
+    assert_eq!(failed.attrs["retryable"], false);
     client.shutdown();
     let (client, rec2) = connected(&rig, text_caps());
     std::thread::sleep(Duration::from_millis(100));

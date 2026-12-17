@@ -220,6 +220,7 @@ fn error_kind(error: &ModelError) -> &'static str {
         ModelError::Unavailable(_) => "unavailable",
         ModelError::ContextOverflow(_) => "context_overflow",
         ModelError::StaleThinkingSignature => "stale_thinking_signature",
+        ModelError::UnsupportedModel(_) => "unsupported_model",
         ModelError::Invalid(_) => "invalid",
         ModelError::Cancelled => "cancelled",
     }

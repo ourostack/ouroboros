@@ -267,7 +267,8 @@ impl FailoverState {
 }
 
 /// Ordered providers for ONE lane. Built only from explicit `providerFallback` configuration;
-/// it fails over on outage-class errors (both before and during streaming) and never crosses lanes.
+/// it fails over on outage-class errors and on a model the provider does not offer (both before and
+/// during streaming), and never crosses lanes.
 pub struct FailoverChain {
     state: Arc<FailoverState>,
 }
@@ -362,7 +363,7 @@ impl FailoverStream {
                     self.current = stream;
                     return Ok(());
                 }
-                Err(e) if e.is_outage() => {
+                Err(e) if e.fails_over() => {
                     self.state
                         .record(entry, self.state.entries.get(next_idx + 1), &e, true);
                     last = e;
@@ -399,7 +400,7 @@ impl Iterator for FailoverStream {
                     return Some(Ok(event));
                 }
                 Some(Err(e))
-                    if e.is_outage()
+                    if e.fails_over()
                         && !self.cancel.is_cancelled()
                         && !self.emitted_tool_use
                         && self.index + 1 < self.state.entries.len() =>
@@ -447,7 +448,7 @@ impl ModelExecutor for FailoverChain {
                         done: false,
                     }));
                 }
-                Err(e) if e.is_outage() => {
+                Err(e) if e.fails_over() => {
                     self.state
                         .record(entry, self.state.entries.get(i + 1), &e, false);
                     last = e;

@@ -307,6 +307,10 @@ pub enum ModelError {
     ContextOverflow(String),
     #[error("provider rejected a stale thinking signature")]
     StaleThinkingSignature,
+    /// The provider does not offer the requested model (unknown, unsupported or retired): no
+    /// retry fixes it, but another provider on the lane may offer what this one does not.
+    #[error("model not offered by the provider: {0}")]
+    UnsupportedModel(String),
     #[error("invalid request or response: {0}")]
     Invalid(String),
     #[error("cancelled")]
@@ -320,6 +324,12 @@ impl ModelError {
             self,
             Self::RateLimited { .. } | Self::QuotaExhausted(_) | Self::Unavailable(_)
         )
+    }
+
+    /// Whether the lane's next provider should be tried: an outage, or a model this provider
+    /// does not offer.
+    pub fn fails_over(&self) -> bool {
+        self.is_outage() || matches!(self, Self::UnsupportedModel(_))
     }
 }
 

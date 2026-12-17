@@ -230,3 +230,22 @@ fn provider_catalog_helpers_target_their_models_endpoints() {
         1
     );
 }
+
+#[test]
+fn offered_asks_now_and_lists_the_endpoint_and_its_ids() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(listing(
+        json!({"data":[{"id":"gpt-5"},{"id":"claude-sonnet-4.5"}]}),
+    ));
+    t.push(FakeResponse::new(503, "down"));
+    let c = catalog(&t, &Arc::new(ManualClock::new(0)));
+    assert_eq!(
+        c.offered().unwrap(),
+        (
+            "https://api.test/models".to_string(),
+            vec!["claude-sonnet-4.5".to_string(), "gpt-5".to_string()]
+        )
+    );
+    // It never answers from the cache: an endpoint that is down is an error.
+    assert!(c.offered().unwrap_err().is_outage());
+}

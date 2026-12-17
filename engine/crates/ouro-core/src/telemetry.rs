@@ -4,9 +4,10 @@ use crate::redact::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     Debug,
@@ -134,6 +135,45 @@ impl<S: TelemetrySink> TelemetrySink for RedactingSink<S> {
             Value::Object(m) => m.into_iter().collect(),
             _ => BTreeMap::new(),
         };
+        self.inner.emit(event);
+    }
+}
+
+/// Passes every event on, and writes each at `min` or above as one JSON line to `out`: what a
+/// daemon's log shows (`ouro-v2 up --foreground` logs to stderr). Wrap it in a
+/// [`RedactingSink`] so the line is scrubbed too.
+pub struct EchoSink {
+    inner: std::sync::Arc<dyn TelemetrySink>,
+    min: Level,
+    out: Mutex<Box<dyn std::io::Write + Send>>,
+}
+
+impl EchoSink {
+    pub fn new(
+        inner: std::sync::Arc<dyn TelemetrySink>,
+        min: Level,
+        out: Box<dyn std::io::Write + Send>,
+    ) -> Self {
+        Self {
+            inner,
+            min,
+            out: Mutex::new(out),
+        }
+    }
+
+    pub fn stderr(inner: std::sync::Arc<dyn TelemetrySink>, min: Level) -> Self {
+        Self::new(inner, min, Box::new(std::io::stderr()))
+    }
+}
+
+impl TelemetrySink for EchoSink {
+    fn emit(&self, event: TelemetryEvent) {
+        if event.level >= self.min
+            && let (Ok(line), Ok(mut out)) = (serde_json::to_string(&event), self.out.lock())
+        {
+            // A log that cannot be written must never stop the event reaching the sink.
+            let _ = writeln!(out, "{line}");
+        }
         self.inner.emit(event);
     }
 }

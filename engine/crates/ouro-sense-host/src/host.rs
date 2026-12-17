@@ -42,6 +42,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::policy::ApprovalStage;
+use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
@@ -441,6 +442,24 @@ impl Drop for RecoveryGuard {
         let _g = lock(m);
         cv.notify_all();
     }
+}
+
+/// The longest failure detail kept on a turn or put in its log line.
+const MAX_FAILURE_DETAIL_CHARS: usize = 500;
+
+/// Why a turn failed, as stored and logged: secrets scrubbed, on one line, bounded.
+fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
+    let line = redactor
+        .redact(detail)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() <= MAX_FAILURE_DETAIL_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(MAX_FAILURE_DETAIL_CHARS - 3).collect();
+    cut.push_str("...");
+    cut
 }
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
@@ -1522,13 +1541,25 @@ impl Host {
         let max = self.inner.config.max_turn_attempts;
         let p = &ctx.job.params;
         let channel = conv_key(&p.transport, &p.conversation_id);
+        let detail = failure_detail(&self.inner.config.redactor, detail);
         // Only a retryable failure goes back to `pending` for another attempt. Any other is
-        // settled now: the turn stays `running` and `process` completes it.
-        let status = retryable.then(|| self.inner.store.fail_turn(&ctx.job.key, detail, max));
+        // settled now: the turn stays `running`, keeps why it failed, and `process` completes it.
+        let status = if retryable {
+            Some(self.inner.store.fail_turn(&ctx.job.key, &detail, max))
+        } else {
+            let _ = self.inner.store.note_turn_error(&ctx.job.key, &detail);
+            None
+        };
         self.emit(
             "turn_failed",
-            Level::Warn,
-            &[("outage", json!(outage)), ("retryable", json!(retryable))],
+            if retryable { Level::Warn } else { Level::Error },
+            &[
+                ("key", json!(ctx.job.key)),
+                ("attempt", json!(ctx.attempt)),
+                ("outage", json!(outage)),
+                ("retryable", json!(retryable)),
+                ("detail", json!(detail)),
+            ],
         );
         let abandoned = matches!(status, Some(Ok(TurnStatus::Abandoned)));
         // An outage keeps the turn for replay until the attempt bound abandons it.
