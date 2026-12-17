@@ -5514,70 +5514,18 @@ fn format_bound_orientation(
 /// whether any was delivered. Guidance that arrives too late stays queued for the host.
 fn deliver_steering(deps: &TurnDeps, cfg: &TurnConfig, history: &mut Vec<Message>) -> bool {
     let guidance = deps.cancel.take_steering();
-    let notes = deps.cancel.take_notes();
-    if guidance.is_empty() && notes.is_empty() {
+    if guidance.is_empty() {
         return false;
     }
     let count = guidance.len();
-    let noted = notes.len();
-    let blocks = notes
-        .into_iter()
-        .chain(guidance)
-        .map(ContentBlock::text)
-        .collect::<Vec<_>>();
+    let blocks = guidance.into_iter().map(ContentBlock::text);
     match history.last_mut() {
         Some(last) if last.role == Role::User => last.content.extend(blocks),
-        _ => history.push(Message::user(blocks)),
+        _ => history.push(Message::user(blocks.collect())),
     }
-    if count > 0 {
-        deps.telemetry
-            .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
-    }
-    if noted > 0 {
-        deps.telemetry
-            .emit(event(deps, cfg, "turn_noted", Level::Info).attr("count", noted));
-    }
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
     true
-}
-
-/// How many characters of a tool call's input its step-log gist keeps.
-const STEP_GIST_CHARS: usize = 120;
-
-/// A short, redacted summary of a tool call's input for the turn's step log: the first of a
-/// few telling fields (a command, a path, a query) when the input has one, else the input
-/// itself, on one line and cut to [`STEP_GIST_CHARS`].
-fn step_gist(deps: &TurnDeps, call: &ToolCall) -> String {
-    const TELLING: [&str; 8] = [
-        "command",
-        "cmd",
-        "description",
-        "query",
-        "path",
-        "url",
-        "prompt",
-        "message",
-    ];
-    let raw = TELLING
-        .iter()
-        .find_map(|k| call.input.get(*k).and_then(serde_json::Value::as_str))
-        .map(str::to_string)
-        .unwrap_or_else(|| match &call.input {
-            serde_json::Value::Null => String::new(),
-            serde_json::Value::Object(m) if m.is_empty() => String::new(),
-            other => other.to_string(),
-        });
-    let line = deps
-        .redactor
-        .redact(&raw)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if line.chars().count() <= STEP_GIST_CHARS {
-        return line;
-    }
-    let mut cut: String = line.chars().take(STEP_GIST_CHARS - 1).collect();
-    cut.push('…');
-    cut
 }
 
 struct DriveContext<'a, 'b, 'c> {
@@ -5975,14 +5923,7 @@ fn execute_group(
                     approved: *approved,
                     ..base.clone()
                 };
-                let step = cancel.step_started(
-                    &member.call.name,
-                    &step_gist(deps, &member.call),
-                    deps.clock.now_ms(),
-                );
-                let out = tools.execute_cancellable(&member.call, &ctx, cancel);
-                cancel.step_finished(step, deps.clock.now_ms());
-                Ok(Some(out))
+                Ok(Some(tools.execute_cancellable(&member.call, &ctx, cancel)))
             }
         }
     };

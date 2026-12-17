@@ -298,7 +298,7 @@ Ouroboros Rust v2 verifies its harness invariants deterministically without live
   10. `secret_redaction_adversarial_tool_outputs` — bearer tokens, API keys, vault URLs, and vault-held private keys scrubbed across nested JSON, multi-line `run_turn` tool outputs, `PostToolUse` hook mutations, friction reports, `arc_query`, `desk_search`, and OTLP telemetry.
   11. `compaction_fidelity_and_continuity_retention` — atomic transcript-sink failure guard, parallel multi-tool `ToolUse`/`ToolResult` pairing integrity across LLM, mechanical outage fallback, and post-recovery passes, oversized output truncation, and obligation/commitment/decision retention.
 - **Wave-3 regression suite** (`cargo test --locked -p ouro-eval --test wave3_excellence`) drives the daemon end to end with scripted models, no network and no sleeps, in about a third of a second: parallel read-only calls returned in call order with a write running alone, byte-identical system and tools across turns, steering before the next step and a clean cancel, a sub-agent collected in a later turn, reflection that saves an episode and a promise once, and the file, grep and shell-output tools through the daemon.
-- **`ouro-sim`** (`cargo run --locked -p ouro-sim -- --seeds 16`, or `OURO_SIM_SEEDS=400` in CI on `main`) runs **10 deterministic seeded fault-injection scenarios** with exact single-seed replay commands (`OURO_SIM_SEED=<seed> cargo test -p ouro-sim -- --nocapture`):
+- **`ouro-sim`** (`cargo run --locked -p ouro-sim -- --seeds 16`, or `OURO_SIM_SEEDS=400` in CI on `main`) runs **9 deterministic seeded fault-injection scenarios** with exact single-seed replay commands (`OURO_SIM_SEED=<seed> cargo test -p ouro-sim -- --nocapture`):
   1. `sqlite_wal_crash_recovery` — mid-write transaction aborts, WAL reopen, corrupt snapshot quarantine, second-machine rebuild, v1 rollback.
   2. `side_effect_crash_reconcile` — crash between `attempted` mark and receipt across idempotent, non-idempotent (`outbound_unknown`), and reconcilable targets.
   3. `provider_outage_pause_compaction` — 100% HTTP 429 outage, zero-LLM `/pause`, mechanical compaction fallback, and LLM recovery re-summarization.
@@ -308,7 +308,6 @@ Ouroboros Rust v2 verifies its harness invariants deterministically without live
   7. `approval_crash_restart_replay` — crash-restart mid-turn with SQLite-persisted digest-bound approval, post-restart duplicate inbound webhook replay burst (0 duplicate outbound sends), tamper/low-trust rejection, exact single-use resumption.
   8. `provider_failover_multi_lane` — HTTP 429/503 cascading failover, mid-stream 503 continuation, strict `outward`/`inner` lane isolation under total outward outage, and post-cooldown primary recovery.
   9. `sense_disconnect_reconnect_queue` — mid-queue sense disconnect during active ordered conversation, reconnect recovery without lost or duplicated messages, and strict FIFO ordering across pre-disconnect and post-reconnect bursts.
-  10. `presence_during_long_tool` — a tool call that blocks for 2 to 10 minutes of clock time: one presence reply exactly when the window ends (the model's, or the fallback line when it is unreachable), a follow-up answered at once without cancelling the tool, the turn told what was said, and nothing sent after the turn's answer.
 
 ## Lived-in Release Gate
 
