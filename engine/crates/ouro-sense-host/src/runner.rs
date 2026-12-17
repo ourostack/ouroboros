@@ -34,6 +34,16 @@ pub struct TurnRequest {
     pub media: Vec<StagedMedia>,
     /// Who else is in the conversation when the sense marked it a group.
     pub group: Option<GroupChat>,
+    /// The `send_message` arguments that reach this conversation mid-turn, set only when a send
+    /// there lands in this same session (not a thread of it, not through another transport).
+    pub reply_to: Option<ReplyTo>,
+}
+
+/// Where `send_message` reaches a turn's own conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTo {
+    pub sense: String,
+    pub conversation_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -126,7 +126,7 @@ pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. On a long multi-step turn, say where things stand with send_message to the turn's reply_to instead of going quiet.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -208,6 +208,9 @@ pub struct TurnRequest {
     pub media: Vec<StagedMedia>,
     /// The group the turn came from, rendered into `<turn_context>` as `chat:` and `participants:`.
     pub group: Option<ouro_sense_host::identity::GroupChat>,
+    /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
+    /// `reply_to:`.
+    pub reply_to: Option<ouro_sense_host::runner::ReplyTo>,
 }
 
 impl TurnRequest {
@@ -223,6 +226,7 @@ impl TurnRequest {
             friend_id: None,
             media: Vec::new(),
             group: None,
+            reply_to: None,
         }
     }
 }
@@ -4614,6 +4618,14 @@ impl Daemon {
             format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
             format!("sense: {sense}"),
         ];
+        if let Some(to) = &req.reply_to {
+            // The exact `send_message` arguments for a word in this conversation mid-turn.
+            let args = json!({"sense": to.sense, "conversation_id": to.conversation_id});
+            lines.push(format!(
+                "reply_to: {}",
+                neutralize_turn_context_tags(&args.to_string())
+            ));
+        }
         match (
             req.sender_name
                 .as_deref()
@@ -4653,9 +4665,9 @@ impl Daemon {
         lines.join("\n")
     }
 
-    /// This turn's evidence: time, sense, sender and trust, then (redacted) the sender's
-    /// continuity: who they are, what is still open with them, and the past episodes with them
-    /// most relevant to what they just wrote, each cited with its record id
+    /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
+    /// sender's continuity: who they are, what is still open with them, and the past episodes
+    /// with them most relevant to what they just wrote, each cited with its record id
     /// ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.

@@ -30,7 +30,7 @@ use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, ReplyTo, TurnReply, TurnRequest, TurnRunner,
     is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
@@ -1390,6 +1390,15 @@ impl Host {
                 tenant_of(&job.params),
                 &job.params.transport_meta,
             ),
+            reply_to: (session_id
+                == conv_key(
+                    &self.unprompted_transport(&job.sense_id),
+                    &job.params.conversation_id,
+                ))
+            .then(|| ReplyTo {
+                sense: job.sense_id.clone(),
+                conversation_id: job.params.conversation_id.clone(),
+            }),
         };
         let mut stream = StreamState::default();
         let reply = self.inner.runner.run(&req, &mut |d| {

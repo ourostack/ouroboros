@@ -20,7 +20,7 @@ use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
 use ouro_sense_host::runner::{
-    SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -687,6 +687,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         cancel: CancelToken::new(),
         media: Vec::new(),
         group: None,
+        reply_to: None,
     };
     let reply = runner.run(&sense_req, &mut |_| {});
     assert!(matches!(reply, TurnReply::Text(ref t) if t.contains("ping from teams")));
@@ -701,6 +702,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         "{volatile}"
     );
     assert!(volatile.contains("sense: teams"), "{volatile}");
+    assert!(!volatile.contains("reply_to:"), "{volatile}");
     assert!(
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
@@ -746,6 +748,10 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
                 participant("+18455550002", None),
             ],
         }),
+        reply_to: Some(ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "any;+;group-1".into(),
+        }),
     };
     runner.run(&sense_req, &mut |_| {});
     sense_req.group = Some(GroupChat::default());
@@ -759,6 +765,12 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
     );
     assert!(
         volatile.contains("participants: Ari (friend_id: ari), +18455550002\n"),
+        "{volatile}"
+    );
+    assert!(
+        volatile.contains(
+            "sense: imessage\nreply_to: {\"conversation_id\":\"any;+;group-1\",\"sense\":\"imessage\"}\n"
+        ),
         "{volatile}"
     );
     let bare = turn_context(&seen[1]);
@@ -1028,6 +1040,7 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
             },
         ],
         group: None,
+        reply_to: None,
     };
 
     let mut streamed_chunks = Vec::new();
@@ -1106,6 +1119,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         cancel: CancelToken::new(),
         media: vec![],
         group: None,
+        reply_to: None,
     };
 
     assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Silent);

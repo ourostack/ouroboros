@@ -683,6 +683,7 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
             cancel: ouro_core::CancelToken::new(),
             media: Vec::new(),
             group: None,
+            reply_to: None,
         },
         &mut |_| {},
     );
