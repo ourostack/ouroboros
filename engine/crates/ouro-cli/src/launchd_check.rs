@@ -5,6 +5,9 @@
 //! this agent's own label, `bot.ouro.v2.<agent>`, and v1's `bot.ouro.daemon`, which v1's `ouro up`
 //! and hourly updater write: an `ouro-v2` job there can be turned back into v1 by a reboot.
 
+// launchd is macOS only; elsewhere the parsing and findings run only under test.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
