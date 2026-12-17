@@ -170,6 +170,8 @@ export interface TwilioPhoneBridgeOptions {
   mediaSilenceEndMs?: number
   mediaMinSpeechMs?: number
   mediaMaxUtteranceMs?: number
+  /** How long a Realtime call waits after a final caller transcript before asking for a reply, so a quick follow-up joins the turn. Defaults to 1000. */
+  realtimeUserTurnResponseDelayMs?: number
   downloadRecording?: TwilioRecordingDownloader
   playbackMode?: TwilioPhonePlaybackMode
   conversationEngine?: TwilioPhoneConversationEngine
@@ -2742,7 +2744,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
       this.pendingUserTurnResponseTimer = null
       if (this.closed) return
       this.requestRealtimeResponse()
-    }, OPENAI_REALTIME_USER_TURN_RESPONSE_DELAY_MS)
+    }, this.options.realtimeUserTurnResponseDelayMs ?? OPENAI_REALTIME_USER_TURN_RESPONSE_DELAY_MS)
     this.pendingUserTurnResponseTimer.unref?.()
   }
 
@@ -4024,7 +4026,7 @@ class OpenAISipPhoneSession {
       this.pendingUserTurnResponseTimer = null
       if (this.closed) return
       this.requestRealtimeResponse()
-    }, OPENAI_REALTIME_USER_TURN_RESPONSE_DELAY_MS)
+    }, this.options.realtimeUserTurnResponseDelayMs ?? OPENAI_REALTIME_USER_TURN_RESPONSE_DELAY_MS)
     this.pendingUserTurnResponseTimer.unref?.()
   }
 
