@@ -14,6 +14,7 @@ pub mod ax;
 mod backup_cli;
 pub mod chat;
 mod doctor_fix;
+mod launchd_check;
 mod memory_cli;
 mod serve;
 mod serve_v1;
@@ -3043,6 +3044,7 @@ fn execute(
         "doctor" => {
             let mut data = daemon.doctor();
             imessage_health::extend_doctor(&daemon, &mut data);
+            launchd_check::extend_doctor(&agent, daemon.bundle().root(), &mut data);
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let ok = data["ok"] == json!(true);
             let summary = if ok {

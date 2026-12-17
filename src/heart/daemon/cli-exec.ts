@@ -39,7 +39,7 @@ import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
 import { parsePrivateRuntimeSession, formatThoughtTurns, getPrivateRuntimeSessionPath, followThoughts } from "./thoughts"
-import { uninstallLaunchAgent, isDaemonInstalled, type LaunchdDeps } from "./launchd"
+import { uninstallLaunchAgent, isDaemonInstalled, hostDaemonJobView, type LaunchdDeps } from "./launchd"
 import {
   resolveHatchCredentials,
   readAgentConfigForAgent,
@@ -8416,15 +8416,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
     // Disable launchd KeepAlive before killing — prevents the installed daemon from respawning
     /* v8 ignore start -- dev launchd disable: requires real launchctl + plist on disk @preserve */
-    const launchdDevDeps: Pick<LaunchdDeps, "exec" | "existsFile" | "removeFile" | "homeDir" | "userUid"> = {
+    const launchdDevDeps: Pick<LaunchdDeps, "exec" | "existsFile" | "removeFile" | "homeDir" | "userUid" | "job"> = {
       exec: (cmd: string) => { execSync(cmd) },
       existsFile: (p: string) => fs.existsSync(p),
       removeFile: (p: string) => { try { fs.unlinkSync(p) } catch { /* best effort */ } },
       homeDir: os.homedir(),
       userUid: process.getuid?.() ?? 0,
+      job: hostDaemonJobView(os.homedir(), process.getuid?.() ?? 0),
     }
-    if (isDaemonInstalled(launchdDevDeps)) {
-      uninstallLaunchAgent(launchdDevDeps as LaunchdDeps)
+    if (isDaemonInstalled(launchdDevDeps) && uninstallLaunchAgent(launchdDevDeps)) {
       deps.writeStdout("disabled launchd auto-restart for dev mode")
     }
     /* v8 ignore stop */

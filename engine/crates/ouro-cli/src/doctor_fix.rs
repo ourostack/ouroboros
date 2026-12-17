@@ -577,7 +577,7 @@ pub(crate) fn extend_doctor(daemon: &Daemon, report: &mut Value) -> usize {
     scan.repairs.len()
 }
 
-fn add_findings(report: &mut Value, findings: &[Diagnostic]) {
+pub(crate) fn add_findings(report: &mut Value, findings: &[Diagnostic]) {
     let Some(obj) = report.as_object_mut() else {
         return;
     };
@@ -696,9 +696,10 @@ fn left_note(skipped: &[Value]) -> String {
     }
 }
 
-fn doctor_report(daemon: &Daemon, scan: &Scan) -> Value {
+fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str) -> Value {
     let mut data = daemon.doctor();
     imessage_health::extend_doctor(daemon, &mut data);
+    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     add_findings(&mut data, &scan.diagnostics);
     data
 }
@@ -764,7 +765,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
         held
     });
 
-    let data_report = doctor_report(&reloaded, &after);
+    let data_report = doctor_report(&reloaded, &after, &agent);
     let skipped = skipped_manual(&after, &data_report);
     let ok = data_report["ok"] == json!(true);
     let mut data = data_report;
@@ -856,7 +857,7 @@ fn failure(repair: &Repair, error: &str) -> Value {
 }
 
 fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
-    let mut data = doctor_report(daemon, scan);
+    let mut data = doctor_report(daemon, scan, &agent);
     let skipped = skipped_manual(scan, &data);
     let ok = data["ok"] == json!(true);
     let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
