@@ -11,8 +11,7 @@ use ouro_sense_sdk::{
 use sense_teams::activity::Account;
 use sense_teams::connector::ConversationRef;
 use sense_teams::{
-    BotApi, Hub, MAX_STREAM_FLUSH_ATTEMPTS, OutboundConfig, ShutdownSignal, StaticToken,
-    TeamsHandler, capabilities,
+    BotApi, Hub, OutboundConfig, ShutdownSignal, StaticToken, TeamsHandler, capabilities,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -555,125 +554,39 @@ fn stalled_stream_is_flushed_and_a_late_final_does_not_repeat_it() {
 }
 
 #[test]
-fn failing_final_edit_backs_off_and_is_given_up_after_the_attempt_cap() {
+fn a_failed_final_edit_goes_back_to_the_host_and_upkeep_never_retries_it() {
     let r = rig(4000);
-    stalled_stream(&r, "s-cap");
-    for _ in 0..MAX_STREAM_FLUSH_ATTEMPTS {
-        r.fake.fail_next(502, None);
-    }
-    let mut t = now_ms() + 60_000;
-    r.handler.tick(t);
-    assert_eq!(r.puts(), 1, "the stalled stream is flushed once");
-    r.handler.tick(t + 999);
-    assert_eq!(r.puts(), 1, "no retry inside the backoff window");
-    let mut waits = Vec::new();
-    for attempt in 2..=MAX_STREAM_FLUSH_ATTEMPTS {
-        let wait = 1_000u64 << (attempt - 2);
-        waits.push(json!(wait));
-        t += wait;
-        r.handler.tick(t);
-        assert_eq!(
-            r.puts(),
-            attempt as usize,
-            "retry {attempt} after {wait} ms"
-        );
-    }
-    for later in [1_000, 60_000, 120_000] {
+    stalled_stream(&r, "s-net");
+    // The stall flush fails once and is not tried again by upkeep.
+    r.fake.fail_next(502, None);
+    let t = now_ms() + 60_000;
+    for later in [0, 1_000, 30_000, 120_000] {
         r.handler.tick(t + later);
     }
-    assert_eq!(
-        r.puts(),
-        MAX_STREAM_FLUSH_ATTEMPTS as usize,
-        "given up: upkeep never tries again"
-    );
+    assert_eq!(r.puts(), 1);
     let failed = r.events("stream_flush_failed");
-    let backoffs: Vec<_> = failed
-        .iter()
-        .map(|e| e.attrs["retry_in_ms"].clone())
-        .collect();
-    assert_eq!(
-        backoffs, waits,
-        "exponential backoff between upkeep retries"
-    );
+    assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].attrs["http_status"], 502);
-    let abandoned = r.events("stream_flush_abandoned");
-    assert_eq!(abandoned.len(), 1);
-    assert_eq!(abandoned[0].level, Level::Error);
-    assert_eq!(abandoned[0].attrs["attempts"], MAX_STREAM_FLUSH_ATTEMPTS);
-    assert_eq!(abandoned[0].attrs["code"], code::RETRYABLE);
 
-    // A final the host still sends is always tried, and lands once Teams recovers.
-    r.handler
-        .outbound(params(
-            OutboundKind::StreamFinal,
-            "st-f",
-            Some("s-cap"),
-            "Start of a long answer, finished",
-        ))
-        .unwrap();
+    // The host's final fails as retryable, back to the host, which owns the retry...
+    r.fake.fail_next(503, None);
+    let fin = params(
+        OutboundKind::StreamFinal,
+        "net-f",
+        Some("s-net"),
+        "Start of a long answer, finished",
+    );
+    assert_eq!(
+        err_of(r.handler.outbound(fin.clone())).code,
+        code::RETRYABLE
+    );
+    r.handler.tick(t + 200_000);
+    assert_eq!(r.puts(), 2, "upkeep leaves the failed final to the host");
+    // ...and its retry under the same key lands the whole text in the streamed message.
+    r.handler.outbound(fin).unwrap();
     let last = r.fake.posts().last().unwrap().clone();
     assert_eq!(last.method, "PUT");
     assert_eq!(last.body["text"], "Start of a long answer, finished");
-}
-
-#[test]
-fn terminal_final_edit_failure_is_given_up_without_upkeep_retries() {
-    let r = rig(4000);
-    stalled_stream(&r, "s-gone");
-    r.fake.fail_next(404, None);
-    let t = now_ms() + 60_000;
-    r.handler.tick(t);
-    for later in [1_000, 30_000, 120_000] {
-        r.handler.tick(t + later);
-    }
-    assert_eq!(r.puts(), 1);
-    let abandoned = r.events("stream_flush_abandoned");
-    assert_eq!(abandoned.len(), 1);
-    assert_eq!(abandoned[0].attrs["code"], code::TERMINAL);
-    assert_eq!(abandoned[0].attrs["http_status"], 404);
-    assert_eq!(abandoned[0].attrs["attempts"], 1);
-    assert!(r.events("stream_flush_failed").is_empty());
-
-    // The same for a final the host sends: a terminal answer goes back to the host and upkeep
-    // leaves the stream alone.
-    let r = rig(4000);
-    r.handler
-        .outbound(params(OutboundKind::StreamStart, "h-0", Some("s-h"), "Hi"))
-        .unwrap();
-    r.fake.fail_next(403, None);
-    let fin = params(OutboundKind::StreamFinal, "h-f", Some("s-h"), "Hi there");
-    assert_eq!(err_of(r.handler.outbound(fin)).code, code::TERMINAL);
-    r.handler.tick(now_ms() + 60_000);
-    assert_eq!(r.puts(), 1);
-    assert_eq!(r.events("stream_flush_abandoned").len(), 1);
-}
-
-#[test]
-fn upkeep_flush_retry_waits_for_retry_after_capped_at_thirty_seconds() {
-    let r = rig(4000);
-    stalled_stream(&r, "s-ra");
-    r.fake.fail_next(429, Some(5));
-    let t = now_ms() + 60_000;
-    r.handler.tick(t);
-    r.handler.tick(t + 4_999);
-    assert_eq!(r.puts(), 1);
-    r.fake.fail_next(429, Some(120));
-    r.handler.tick(t + 5_000);
-    assert_eq!(r.puts(), 2);
-    r.handler.tick(t + 5_000 + 29_999);
-    assert_eq!(r.puts(), 2);
-    r.handler.tick(t + 5_000 + 30_000);
-    assert_eq!(r.puts(), 3);
-    let last = r.fake.posts().last().unwrap().clone();
-    assert_eq!(last.body["text"], "Start of a long answer");
-    let waits: Vec<_> = r
-        .events("stream_flush_failed")
-        .iter()
-        .map(|e| e.attrs["retry_in_ms"].clone())
-        .collect();
-    assert_eq!(waits, vec![json!(5_000), json!(30_000)]);
-    // Settled: nothing more to do.
-    r.handler.tick(t + 120_000);
     assert_eq!(r.puts(), 3);
 }
 

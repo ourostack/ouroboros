@@ -469,7 +469,8 @@ fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
                 supports_idempotency: supports,
                 can_reconcile: false,
             },
-            1,
+            // A send cut off just now, inside the resend window.
+            ouro_sense_sdk::now_ms(),
         )
         .unwrap();
 }

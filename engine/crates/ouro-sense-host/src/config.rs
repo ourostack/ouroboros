@@ -72,6 +72,13 @@ pub struct HostConfig {
     pub media: MediaPolicy,
     /// When a turn the model could not answer is tried again while its sense stays connected.
     pub outage_replay: OutageReplayPolicy,
+    /// Waits before resending an answer its sense refused with a retryable error, under the
+    /// same idempotency key, one per retry. When the last fails, a streamed answer goes out
+    /// whole as a new message once; if that fails too, the agent hears of it on its next turn.
+    pub outbound_retry_ms: Vec<u64>,
+    /// The oldest an unconfirmed answer may be and still be resent on its own. Older, the host
+    /// gives it up and tells the agent instead of sending a stale reply out of the blue.
+    pub outbound_resend_window_ms: u64,
     /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
     /// also knows the vault's values.
     pub redactor: Arc<SecretRedactor>,
@@ -90,6 +97,8 @@ impl HostConfig {
             notice_backoff: BackoffPolicy::default(),
             media,
             outage_replay: OutageReplayPolicy::default(),
+            outbound_retry_ms: vec![1_000, 4_000, 15_000],
+            outbound_resend_window_ms: 600_000,
             redactor: Arc::new(SecretRedactor::new()),
         }
     }

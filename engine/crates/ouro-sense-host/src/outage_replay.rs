@@ -10,7 +10,9 @@
 //! Waits are measured on the host's clock, so a test with a manual clock replays a turn the
 //! moment it moves the clock past the wait and polls. The host also polls on a small thread of
 //! its own, every [`OutageReplayPolicy::tick`] while any turn waits: the thread starts the
-//! first time a turn waits, sleeps while none does, and stops with the host.
+//! first time a turn waits, sleeps while none does, and stops with the host. The same thread
+//! settles answers left unconfirmed while their sense stays connected
+//! ([`crate::host::Host::sweep_stuck_outbound`]), while any may be.
 
 use crate::link::lock;
 use std::collections::HashMap;
@@ -82,6 +84,8 @@ struct State {
     booked: HashMap<String, Booking>,
     seq: u64,
     stopped: bool,
+    /// An answer may be left unconfirmed: keep looking even while no turn waits.
+    sweeping: bool,
 }
 
 impl Shared {
@@ -95,7 +99,7 @@ impl Shared {
         let state = lock(&self.state);
         let state = self
             .wake
-            .wait_while(state, |s| !s.stopped && s.booked.is_empty())
+            .wait_while(state, |s| !s.stopped && s.booked.is_empty() && !s.sweeping)
             .unwrap_or_else(PoisonError::into_inner);
         if state.stopped {
             return false;
@@ -134,6 +138,12 @@ impl Replays {
             .spawn(move || while shared.next_look(tick) && poll() {})?;
         *thread = Some(handle);
         Ok(())
+    }
+
+    /// Whether the thread keeps looking while no turn waits, for answers left unconfirmed.
+    pub(crate) fn set_sweeping(&self, on: bool) {
+        lock(&self.shared.state).sweeping = on;
+        self.shared.wake.notify_all();
     }
 
     /// Stops the thread for good and waits for any poll it is running to finish.
