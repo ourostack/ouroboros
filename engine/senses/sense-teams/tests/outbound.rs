@@ -187,13 +187,19 @@ fn tables_are_flattened_for_mobile() {
 }
 
 #[test]
-fn replies_target_the_latest_inbound_message() {
+fn chat_replies_stay_top_level_and_thread_replies_answer_the_latest_inbound() {
     let r = rig(4000);
-    r.hub.observe_reply(CONV, None, "inbound-7");
+    r.hub.observe_reply(CONV, None, "inbound-1");
     r.handler.outbound(msg("k1", "ok")).unwrap();
-    let p = &r.fake.posts()[0];
-    assert_eq!(p.path, format!("{CONV_PATH}/inbound-7"));
-    assert_eq!(p.body["replyToId"], "inbound-7");
+    r.hub.observe_reply(CONV, Some("root-7"), "inbound-7");
+    let mut threaded = msg("k2", "ok");
+    threaded.thread_id = Some("root-7".into());
+    r.handler.outbound(threaded).unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts[0].path, CONV_PATH);
+    assert!(posts[0].body.get("replyToId").is_none());
+    assert_eq!(posts[1].path, format!("{CONV_PATH}/inbound-7"));
+    assert_eq!(posts[1].body["replyToId"], "inbound-7");
 }
 
 #[test]

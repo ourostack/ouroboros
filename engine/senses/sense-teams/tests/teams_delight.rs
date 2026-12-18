@@ -580,7 +580,7 @@ fn an_approval_is_a_clean_adaptive_card_1_5_sent_on_its_own() {
         })
     );
     assert_eq!(card, &adaptive_card(&approval()));
-    assert_eq!(sent["replyToId"], "m1");
+    assert!(sent.get("replyToId").is_none());
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn a_quoted_reply_in_a_one_on_one_chat_stays_in_the_conversation() {
         .handler
         .outbound(params(OutboundKind::Message, "o1", None, "It is ready."))
         .unwrap();
-    assert_eq!(c.fake.posts()[0].body["replyToId"], "1700000000001");
+    assert!(c.fake.posts()[0].body.get("replyToId").is_none());
     // The id the service gave the agent's message.
     let agent_msg = receipt.external_message_id.as_str();
 
@@ -766,10 +766,11 @@ fn a_quoted_reply_in_a_one_on_one_chat_stays_in_the_conversation() {
             "from_me": true,
         })
     );
-    // The agent's next message answers the latest one in the chat.
-    assert_eq!(
-        c.say("o2", "Shipping.", None, None)["replyToId"],
-        "1700000000002"
+    // The agent's next message stays top-level in the chat too.
+    assert!(
+        c.say("o2", "Shipping.", None, None)
+            .get("replyToId")
+            .is_none()
     );
 
     // Quoting someone else names them as inbound senders are named; a deleted quote keeps

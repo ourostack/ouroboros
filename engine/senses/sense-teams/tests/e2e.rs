@@ -120,7 +120,10 @@ fn signed_activity_reaches_host_and_reply_reaches_teams() {
     assert!(s.host.push("sense.outbound", &params, Some(900)));
     let posts = s.fake.wait_posts(1);
     assert_eq!(posts[0].body["text"], "hi back");
-    assert_eq!(posts[0].body["replyToId"], "e1");
+    assert!(
+        posts[0].body.get("replyToId").is_none(),
+        "a chat reply stays top-level"
+    );
     assert_eq!(posts[0].auth.as_deref(), Some("Bearer bot-token"));
     s.sense.stop();
 }

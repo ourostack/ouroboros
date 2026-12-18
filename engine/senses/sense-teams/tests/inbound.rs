@@ -562,8 +562,5 @@ fn reactions_avoid_message_id_collision_and_suppress_blank_turns() {
 
     // Still only 3 events total (message + like + heart).
     assert_eq!(r.sink.events.lock().unwrap().len(), 3);
-    assert_eq!(
-        r.hub.reply_to("19:conv-1@thread.v2", None).as_deref(),
-        Some("msg-42")
-    );
+    assert_eq!(r.hub.reply_to("19:conv-1@thread.v2", None), None);
 }

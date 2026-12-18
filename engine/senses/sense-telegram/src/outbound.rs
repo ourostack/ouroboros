@@ -172,16 +172,10 @@ impl TelegramHandler {
     }
 
     fn reply_to(&self, chat_id: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies)
-            .target(
-                &ThreadKey {
-                    conversation_id: chat_id.into(),
-                    thread_id: thread_id.map(str::to_string),
-                },
-                true,
-            )
-            .reply_to
-            .or_else(|| thread_id.map(str::to_string))
+        lock(&self.replies).reply_to(&ThreadKey {
+            conversation_id: chat_id.into(),
+            thread_id: thread_id.map(str::to_string),
+        })
     }
 
     fn render(&self, text: &str) -> Vec<String> {
@@ -857,6 +851,25 @@ mod tests {
 
     fn named(t: &MemorySink, name: &str) -> Vec<TelemetryEvent> {
         t.events().into_iter().filter(|e| e.name == name).collect()
+    }
+
+    #[test]
+    fn a_reply_quotes_a_message_only_inside_a_thread_and_only_on_its_first_part() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        h.observe_inbound("500", None, "7");
+        h.outbound(params(OutboundKind::Message, "top", "", "hi"))
+            .unwrap();
+        h.observe_inbound("500", Some("9"), "10");
+        let mut threaded = params(OutboundKind::Message, "in", "", &"word ".repeat(1_000));
+        threaded.thread_id = Some("9".into());
+        h.outbound(threaded).unwrap();
+        let quoted: Vec<Value> = lock(&api.bodies)
+            .iter()
+            .filter(|(m, _)| m == "sendMessage")
+            .map(|(_, b)| b["reply_parameters"]["message_id"].clone())
+            .collect();
+        assert_eq!(quoted, [Value::Null, json!(10), Value::Null]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Maps a conversation and optional thread to the reply target a platform needs.
+//! Maps a conversation and optional thread to the platform message a reply should answer.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -8,15 +8,8 @@ pub struct ThreadKey {
     pub thread_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplyTarget {
-    pub conversation_id: String,
-    pub thread_id: Option<String>,
-    /// Platform message to reply to, when the platform threads by reply.
-    pub reply_to: Option<String>,
-}
-
-/// Remembers the latest inbound message of each thread, bounded so it cannot grow forever.
+/// Remembers the latest inbound message of each inline thread, bounded so it cannot grow forever.
+/// Top-level messages are not remembered: a reply to one goes out top-level too.
 #[derive(Debug)]
 pub struct ReplyMap {
     capacity: usize,
@@ -34,7 +27,7 @@ impl ReplyMap {
     }
 
     pub fn observe(&mut self, key: ThreadKey, message_id: &str) {
-        if self.latest.insert(key.clone(), message_id.into()).is_none() {
+        if key.thread_id.is_some() && self.latest.insert(key.clone(), message_id.into()).is_none() {
             self.order.push_back(key);
             while self.order.len() > self.capacity {
                 if let Some(old) = self.order.pop_front() {
@@ -44,20 +37,10 @@ impl ReplyMap {
         }
     }
 
-    /// Reply target for an outbound message; platforms without threading reply in-line.
-    pub fn target(&self, key: &ThreadKey, threading: bool) -> ReplyTarget {
-        ReplyTarget {
-            conversation_id: key.conversation_id.clone(),
-            thread_id: if threading {
-                key.thread_id.clone()
-            } else {
-                None
-            },
-            reply_to: if threading {
-                self.latest.get(key).cloned()
-            } else {
-                None
-            },
-        }
+    /// The message an outbound reply answers: `None` for a top-level conversation, so the reply
+    /// stays top-level; inside a thread, its latest inbound message, else the thread root itself.
+    pub fn reply_to(&self, key: &ThreadKey) -> Option<String> {
+        let thread = key.thread_id.as_ref()?;
+        Some(self.latest.get(key).unwrap_or(thread).clone())
     }
 }
