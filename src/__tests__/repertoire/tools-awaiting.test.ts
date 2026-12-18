@@ -81,15 +81,18 @@ describe("tools-awaiting", () => {
   describe("await_condition", () => {
     it("files external-event awaits with exact event provenance and no human obligation", async () => {
       const recordPath = path.join(agentRoot, "external-events", "sanctuary", "usenet", "event-1.json")
-      const result = parse(await fileAwaitDef.handler(
-        { name: "unsafe_event_wait", condition: "later", cadence: "5m" },
-        {
-          context: { friend: { id: "owner" } },
-          currentExternalEvent: { schemaVersion: 1, recordPath, agent: "sanctuary", source: "usenet", eventId: "event-1", generation: 2, observationRevision: "revision-1", claimOwner: "worker" },
-        } as any,
-      ) as string)
+      const eventCtx = {
+        context: { friend: { id: "owner" } },
+        currentExternalEvent: { schemaVersion: 1, recordPath, agent: "sanctuary", source: "usenet", eventId: "event-1", generation: 2, observationRevision: "revision-1", claimOwner: "worker" },
+      } as any
+      // Cadence alone can never be bound to the event's disposition, so it is refused before anything is written.
+      expect(parse(await fileAwaitDef.handler({ name: "unsafe_event_wait", condition: "later", cadence: "5m" }, eventCtx) as string).code).toBe("event-await-needs-wake-at")
+      expect(fs.existsSync(path.join(agentRoot, "awaiting", "unsafe_event_wait.md"))).toBe(false)
+      const result = parse(await fileAwaitDef.handler({ name: "unsafe_event_wait", condition: "later", cadence: "5m", wake_at: "2099-01-01T00:00:00Z" }, eventCtx) as string)
 
       expect(result.filed).toBe("unsafe_event_wait")
+      // The receipt names the exact disposition that keeps the Await alive.
+      expect(result.disposition).toEqual({ nextWake: "at", awaitId: "unsafe_event_wait", wakeAt: "2099-01-01T00:00:00.000Z" })
       const content = fs.readFileSync(path.join(agentRoot, "awaiting", "unsafe_event_wait.md"), "utf8")
       expect(content).toContain("filed_from: external-event")
       expect(content).toContain("alert: null")
