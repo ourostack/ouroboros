@@ -281,12 +281,10 @@ impl Hub {
         lock(&self.replies).observe(key(conv_id, thread_id), message_id);
     }
 
-    /// The activity to reply to: the latest inbound of the thread, else the thread itself.
+    /// The activity to reply to: none for a chat, else the latest inbound of the thread, else
+    /// the thread itself.
     pub fn reply_to(&self, conv_id: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies)
-            .target(&key(conv_id, thread_id), true)
-            .reply_to
-            .or_else(|| thread_id.map(str::to_string))
+        lock(&self.replies).reply_to(&key(conv_id, thread_id))
     }
 
     pub fn offer_options(&self, conv_id: &str, options: Vec<Option<ApprovalChoice>>) {

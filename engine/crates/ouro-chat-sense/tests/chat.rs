@@ -64,22 +64,21 @@ fn reactions_map_both_ways() {
 }
 
 #[test]
-fn reply_map_targets_threads_only_when_supported_and_is_bounded() {
+fn reply_map_replies_top_level_to_top_level_and_in_thread_to_threads_and_is_bounded() {
     let mut map = ReplyMap::new(2);
-    let key = |c: &str| ThreadKey {
+    let key = |c: &str, t: Option<&str>| ThreadKey {
         conversation_id: c.into(),
-        thread_id: Some("t".into()),
+        thread_id: t.map(str::to_string),
     };
-    map.observe(key("a"), "m1");
-    map.observe(key("a"), "m2");
-    let t = map.target(&key("a"), true);
-    assert_eq!(t.reply_to.as_deref(), Some("m2"));
-    assert_eq!(t.thread_id.as_deref(), Some("t"));
-    let flat = map.target(&key("a"), false);
-    assert_eq!((flat.reply_to, flat.thread_id), (None, None));
-    map.observe(key("b"), "x");
-    map.observe(key("c"), "y");
-    assert_eq!(map.target(&key("a"), true).reply_to, None);
+    map.observe(key("a", None), "top");
+    assert_eq!(map.reply_to(&key("a", None)), None);
+    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("t"));
+    map.observe(key("a", Some("t")), "m1");
+    map.observe(key("a", Some("t")), "m2");
+    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("m2"));
+    map.observe(key("b", Some("t")), "x");
+    map.observe(key("c", Some("t")), "y");
+    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("t"));
 }
 
 #[test]

@@ -273,16 +273,10 @@ impl IMessageHandler {
     }
 
     fn reply_to(&self, chat_guid: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies)
-            .target(
-                &ThreadKey {
-                    conversation_id: chat_guid.into(),
-                    thread_id: thread_id.map(str::to_string),
-                },
-                true,
-            )
-            .reply_to
-            .or_else(|| thread_id.map(str::to_string))
+        lock(&self.replies).reply_to(&ThreadKey {
+            conversation_id: chat_guid.into(),
+            thread_id: thread_id.map(str::to_string),
+        })
     }
 
     fn render(&self, text: &str) -> Vec<String> {
@@ -932,8 +926,12 @@ mod tests {
 
     const CHAT: &str = "iMessage;-;+15550100000";
 
-    /// A BlueBubbles server stand-in that keeps the text of each message sent through it.
-    fn bluebubbles() -> (String, Arc<Mutex<Vec<String>>>) {
+    /// Each text sent, with the message it answers inline.
+    type Sent = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A BlueBubbles server stand-in that keeps the text of each message sent through it, and
+    /// the message it was sent as an inline reply to.
+    fn bluebubbles() -> (String, Sent) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());
         let texts = Arc::new(Mutex::new(Vec::new()));
@@ -944,7 +942,9 @@ mod tests {
                 let _ = req.as_reader().read_to_string(&mut body);
                 let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                 if req.url().starts_with("/api/v1/message/text") {
-                    lock(&log).push(sent["message"].as_str().unwrap_or_default().to_string());
+                    let text = sent["message"].as_str().unwrap_or_default().to_string();
+                    let inline = sent["selectedMessageGuid"].as_str().map(str::to_string);
+                    lock(&log).push((text, inline));
                 }
                 let reply = json!({"status": 200, "data": {"guid": "bb-msg-1"}}).to_string();
                 let _ = req.respond(tiny_http::Response::from_string(reply));
@@ -993,7 +993,25 @@ mod tests {
         handler(&url).outbound(p).unwrap();
         let texts = lock(&texts).clone();
         assert_eq!(texts.len(), 1, "one message: {texts:?}");
-        texts[0].clone()
+        texts[0].0.clone()
+    }
+
+    #[test]
+    fn a_reply_is_inline_only_when_the_person_wrote_inline_and_only_its_first_part() {
+        let (url, sent) = bluebubbles();
+        let h = handler(&url);
+        h.observe_inbound(CHAT, None, "top-1");
+        h.outbound(message("top", "hi", None)).unwrap();
+        h.observe_inbound(CHAT, Some("root-1"), "inline-1");
+        let mut threaded = message(
+            "in",
+            &format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500)),
+            None,
+        );
+        threaded.thread_id = Some("root-1".into());
+        h.outbound(threaded).unwrap();
+        let inline: Vec<Option<String>> = lock(&sent).iter().map(|(_, i)| i.clone()).collect();
+        assert_eq!(inline, [None, Some("inline-1".into()), None]);
     }
 
     /// A choice card as the host's `compose::choice_card` builds it.
