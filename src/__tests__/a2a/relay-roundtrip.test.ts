@@ -114,7 +114,8 @@ describe("A2A relay round trip (two agents, a friends-relay, real HTTP)", () => 
     const ctx = senderCtx(senderBundle.agentRoot, senderFriends)
     expect(await send({ friend_id: record.id, message: "hello" }, ctx)).toBe(`sealed message delivered to Peer (${peer.did}) over the direct rung.`)
     await vi.waitFor(() => expect(readRelayContact(senderBundle.agentRoot, peer.did)?.contact?.handle).toBe(handle), { timeout: 5000 })
-    expect(turns.map((t) => t.message)).toEqual([`[a2a] received coordination (seeded) from ${sender.did}`])
+    // The peer's turn reads the words that were sent.
+    expect(turns.map((t) => t.message)).toEqual(["hello"])
 
     // 3. The peer goes offline; the next send is queued at its relay, still sealed.
     await peerServer.close()
@@ -127,8 +128,7 @@ describe("A2A relay round trip (two agents, a friends-relay, real HTTP)", () => 
     peerServer = await startPeer(port)
     closers.push(() => peerServer.close())
     expect(turns).toHaveLength(2)
-    // The same conversation continues: the second message is logged on the mission the first one seeded.
-    expect(turns[1].message).toBe(`[a2a] received coordination (logged) from ${sender.did}`)
+    expect(turns[1].message).toBe("are you there?")
     expect(relay.inbox.get(handle)).toEqual([])
 
     // 5. The same sealed copy queued again (a relay that re-delivers) is refused as a replay and acked, not run twice.

@@ -686,6 +686,59 @@ pub fn parse_iso8601_utc_ms(text: &str) -> Option<u64> {
     u64::try_from(total).ok()
 }
 
+/// Formats Unix epoch milliseconds as `YYYY-MM-DDTHH:MM:SS.sssZ`, the `issuedAt` every friends
+/// peer reads (the TypeScript harness refuses a message without it).
+pub fn format_iso8601_utc_ms(ms: u64) -> String {
+    let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
+    let rem = ms % 86_400_000;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
+}
+
+/// The plaintext of a friends `message`, as every friends peer reads it.
+pub fn message_envelope(from_did: &str, text: &str, now_ms: u64) -> Value {
+    json!({ "fromAgentId": from_did, "text": text, "issuedAt": format_iso8601_utc_ms(now_ms) })
+}
+
+/// The JSON-RPC request that carries one sealed envelope. The data part names its recipient
+/// (friends peers refuse a part without it), and the peer is asked to answer once it has taken
+/// the message rather than after its turn: its reply, if any, comes back as its own message.
+pub fn message_send_request(
+    id: &str,
+    method: &str,
+    sealed: &SealedEnvelope,
+    recipient_did: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": {
+            "message": {
+                "kind": "message",
+                "role": "ROLE_AGENT",
+                "parts": [{"kind": "data", "data": {"v": sealed.v, "sealed": sealed.sealed, "recipientDid": recipient_did}}]
+            },
+            "configuration": {"returnImmediately": true, "blocking": false}
+        }
+    })
+}
+
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -768,4 +821,29 @@ pub fn verify_rotation_proof(proof: &RotationProof, last_rotation_ms: u64) -> bo
         && new_vk
             .verify(&stmt, &Signature::from_bytes(&new_arr))
             .is_ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod iso_tests {
+    use super::*;
+
+    #[test]
+    fn issued_at_is_the_iso_time_friends_peers_read_and_parses_back() {
+        for ms in [0, 951_782_400_000, 1_797_602_103_187, 4_102_444_799_999] {
+            let iso = format_iso8601_utc_ms(ms);
+            assert_eq!(parse_iso8601_utc_ms(&iso), Some(ms), "{iso}");
+        }
+        assert_eq!(
+            format_iso8601_utc_ms(1_797_602_103_187),
+            "2026-12-18T13:55:03.187Z"
+        );
+        assert_eq!(
+            format_iso8601_utc_ms(951_782_400_000),
+            "2000-02-29T00:00:00.000Z"
+        );
+        let env = message_envelope("did:key:zA", "hi", 1_797_602_103_187);
+        assert_eq!(env["issuedAt"], "2026-12-18T13:55:03.187Z");
+        assert!(env.get("issuedAtMs").is_none());
+    }
 }

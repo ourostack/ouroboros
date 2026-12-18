@@ -28,6 +28,8 @@ import { receiveRefusalError } from "./refusals"
 import { startRelayInbox, type RelayConfigStore, type RelayInboxHandle, type RelayOwnerNotifier, type RelayTimers } from "./relay-inbox"
 import { fileRelayRetirements } from "./relay-retirements"
 import { handleOutboxCommand, isOutboxMethod, parseOutboxCommand, OUTBOX_ERROR_INVALID, OUTBOX_ERROR_REFUSED } from "./outbox-wire"
+import { FileOutboxStore } from "./outbox-store"
+import { pushOutboxes, pushTarget } from "./outbox-push"
 import { confirmResolvedReports, dispatchPendingFailureReports, type ConfirmDeps } from "../heart/failure-reports"
 import type { A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A2ATask } from "./types"
 
@@ -97,6 +99,7 @@ export interface StartA2AServerOptions {
 }
 
 export const ESCALATION_CONFIRM_INTERVAL_MS = 5 * 60 * 1000
+export const OUTBOX_PUSH_INTERVAL_MS = 30_000
 
 export interface A2AServerHandle {
   server: http.Server
@@ -133,7 +136,7 @@ interface A2AInboundRecord {
   peerName: string
   /** The verified or plain text, before the server adds any banner. */
   text: string
-  verifiedChat?: { did: string; friendId?: string; onBehalfOf?: "principal"; bindingId?: string; issuedAt?: string }
+  verifiedChat?: { did: string; friendId?: string; onBehalfOf?: "principal"; bindingId?: string; issuedAt?: string; conversationId?: string }
   /** The dedupe key this message took at intake, given back if it fails. */
   dedupe?: { entry: string; ask: string }
 }
@@ -557,6 +560,13 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
   }
 
+  // Outboxes of peers that serve a card are pushed to them: on a timer, and as soon as a reply is waiting. One pass at a time.
+  let pushing: Promise<unknown> | null = null
+  const pushPeerOutboxes = (): void => {
+    if (pushing || !inboundShareDeps) return
+    pushing = pushOutboxes({ agentRoot, store: inboundShareDeps.store, identity: options.identity! }).finally(() => { pushing = null })
+  }
+
   // The message/send branch as one function, so a sealed message that arrives through the relay inbox runs exactly the
   // path a direct POST runs. `req` is absent for a relayed message: there are no HTTP headers to take a sender hint from.
   /**
@@ -730,7 +740,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       peerName,
       text,
       // Absent fields drop out when the record is written as JSON.
-      ...(verifiedChat ? { verifiedChat: { did: verifiedChat.did, friendId: verifiedChat.friend?.id, onBehalfOf: verifiedChat.onBehalfOf, bindingId: verifiedChat.bindingId, issuedAt: verifiedChat.issuedAt } } : {}),
+      ...(verifiedChat ? { verifiedChat: { did: verifiedChat.did, friendId: verifiedChat.friend?.id, onBehalfOf: verifiedChat.onBehalfOf, bindingId: verifiedChat.bindingId, issuedAt: verifiedChat.issuedAt, conversationId: verifiedChat.conversationId } } : {}),
       ...(dedupeId ? { dedupe: { entry: dedupeId.entry, ask: dedupeId.ask } } : {}),
     }
     // Written down before anything runs, so a process that dies from here on leaves it pending, not lost.
@@ -911,7 +921,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       activeTurns.delete(active)
     }
     try {
-      return finishAnswered(rpcId, inboundId, record, turn.response, respondWith)
+      return finishAnswered(rpcId, inboundId, record, turn.response, respondWith, friend)
     } catch (error) {
       // The turn ran but its answer could not be stored: a visible failure, not an entry left pending.
       const detail = error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error throw branch @preserve */ String(error)
@@ -926,6 +936,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     record: A2AInboundRecord,
     response: string,
     respondWith: (task: A2ATask) => A2AJsonRpcResponse,
+    friend?: FriendRecord,
   ): A2AJsonRpcResponse => {
     const tokenScope = tokenHashScope(record.accessTokenHash)
     let responseParts: A2AMessage["parts"] | undefined
@@ -951,6 +962,12 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const task = taskFor({ taskId: record.taskId, accessTokenHash: record.accessTokenHash, contextId: record.contextId, inbound: record.inbound, state: "TASK_STATE_COMPLETED", response, responseParts, clientTaskId: record.clientTaskId, previousTask: record.previousTask })
     taskStore.put(task, tokenScope)
     journal.settle(inboundId, "answered")
+    // A sender that did not wait and serves its own card hears the reply as a message of its own. An empty turn says nothing.
+    const friendId = record.verifiedChat?.friendId
+    if (record.origin === "accepted" && friendId && response.trim() && pushTarget(friend)) {
+      new FileOutboxStore(agentRoot).append(friendId, { kind: "reply", body: response, meta: { conversationId: record.verifiedChat!.conversationId ?? record.contextId } })
+      pushPeerOutboxes()
+    }
     return respondWith(task)
   }
 
@@ -1184,6 +1201,9 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
   await confirmReports()
   const confirmTimer = setInterval(() => { void confirmReports() }, options.escalation?.confirmIntervalMs ?? ESCALATION_CONFIRM_INTERVAL_MS)
   confirmTimer.unref()
+  pushPeerOutboxes()
+  const pushTimer = setInterval(pushPeerOutboxes, OUTBOX_PUSH_INTERVAL_MS)
+  pushTimer.unref()
 
   if (options.relay && inboundShareDeps) {
     const seen = inboundShareDeps.seen as FileA2ASeenLedger
@@ -1218,6 +1238,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       closing = true
       for (const active of activeTurns) active.controller.abort(new A2ATurnStopped("shutdown"))
       clearInterval(confirmTimer)
+      clearInterval(pushTimer)
       relayInbox?.stop()
       server.close((error) => {
         if (error) {
