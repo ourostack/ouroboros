@@ -303,13 +303,34 @@ describe("resolving and confirming", () => {
     expect(await confirm(agentRoot, { runningVersion: "not-a-version", notifyOwner })).toEqual({ closed: [], waiting: [id], failed: [] })
     expect(notices).toEqual([])
     expect(await confirm(agentRoot, { runningVersion: "0.1.0-alpha.876", notifyOwner }, T0)).toEqual({ closed: [id], waiting: [], failed: [] })
-    expect(notices).toEqual([{ noticeId: `failure-fixed:${id}`, text: fixLiveNoticeText(readFailureReport(agentRoot, id)!) }])
-    expect(notices[0]!.text).toContain("version 0.1.0-alpha.875")
-    expect(notices[0]!.text).toContain("You asked: turn the porch light on")
+    expect(notices).toEqual([{ noticeId: `failure-fixed:${id}`, text: "Something I couldn't do earlier works now. Added a lights tool. (you asked: turn the porch light on)" }])
     expect(readFailureReport(agentRoot, id)).toMatchObject({ status: "closed" })
     // On the test's own clock: a real "now" more than 30 days past T0 would prune the closed report first.
     expect(await confirm(agentRoot, { runningVersion: "0.1.0-alpha.876", notifyOwner }, T0)).toEqual({ closed: [], waiting: [], failed: [] })
     expect(await resolve(agentRoot, { id, version: "0.1.0-alpha.9", note: "n", byFriendId: "claude" }, T0)).toEqual({ ok: false, reason: "already_closed" })
+  })
+
+  it("tells the owner once per pass, in plain words, with reports that share a fix on one line", async () => {
+    const { agentRoot, store } = await setup()
+    const ids: string[] = []
+    for (const [words, error] of [["turn the porch light on", "no lights tool"], ["dim the hall", "no dimmer tool"], ["play jazz", "no speaker tool"]] as const) {
+      const filedReport = await fileFailureReport(agentRoot, store, input({ ariWords: words, error }), T0)
+      if (!filedReport.ok) throw new Error("setup failed")
+      ids.push(filedReport.id)
+    }
+    await resolve(agentRoot, { id: ids[0]!, version: "0.1.0-alpha.5", note: "Lights work now.", byFriendId: "claude" }, T0)
+    await resolve(agentRoot, { id: ids[1]!, version: "0.1.0-alpha.5", note: "Lights work now.", byFriendId: "claude" }, T0)
+    await resolve(agentRoot, { id: ids[2]!, version: "0.1.0-alpha.5", note: "Music plays now.", byFriendId: "claude" }, T0)
+    const notices: { noticeId: string; text: string }[] = []
+    const outcome = await confirm(agentRoot, { runningVersion: "0.1.0-alpha.5", notifyOwner: async (notice) => { notices.push(notice) } }, T0)
+    expect([...outcome.closed].sort()).toEqual([...ids].sort())
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.text.split("\n").sort()).toEqual([
+      "- Lights work now. (you asked: dim the hall; you asked: turn the porch light on)",
+      "- Music plays now. (you asked: play jazz)",
+      "Some things I couldn't do earlier work now:",
+    ].sort())
+    expect(notices[0]!.text).not.toMatch(/alpha|report/u)
   })
 
   it("keeps a report resolved when the owner cannot be told, so the next pass retries", async () => {
@@ -520,10 +541,10 @@ describe("report origin", () => {
     const result = await fileFailureReport(agentRoot, store, input({ origin: { friendId: "peer-a", channel: "a2a", key: "ctx" } }), T0)
     if (!result.ok) throw new Error("setup failed")
     await resolve(agentRoot, { id: result.id, version: "0.1.0-alpha.1", note: "Done.", byFriendId: "claude" }, T0)
-    const notice = fixLiveNoticeText(readFailureReport(agentRoot, result.id)!)
+    const notice = fixLiveNoticeText([readFailureReport(agentRoot, result.id)!])
     expect(notice).toContain("for Name peer-a")
-    expect(notice).not.toContain("You asked")
-    expect(fixLiveNoticeText({ ...readFailureReport(agentRoot, result.id)!, origin: { ...readFailureReport(agentRoot, result.id)!.origin, friendName: null } })).toContain("for a connected friend")
+    expect(notice).not.toContain("you asked")
+    expect(fixLiveNoticeText([{ ...readFailureReport(agentRoot, result.id)!, origin: { ...readFailureReport(agentRoot, result.id)!.origin, friendName: null } }])).toContain("for a connected friend")
   })
 
   it("limits each origin on its own, so one peer cannot use up everyone's budget", async () => {

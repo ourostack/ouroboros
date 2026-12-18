@@ -358,12 +358,18 @@ function resolveLocked(agentRoot: string, input: { id: string; version: string; 
   return { ok: true, id: record.id, status: "resolved" }
 }
 
-export function fixLiveNoticeText(record: FailureReportRecord): string {
-  const resolution = record.resolution!
-  if (!record.origin.ownerOrigin) {
-    return `The fix for something I couldn't do earlier for ${record.origin.friendName ?? "a connected friend"} (report ${record.shortId}) is live now, in version ${resolution.version}. ${resolution.note}`
+/**
+ * One plain note for every fix that went live in a pass: reports that share a fix become one line, and no version
+ * numbers or report ids reach the owner (Butler report 3a658e10: four back-to-back notices, two of them identical).
+ */
+export function fixLiveNoticeText(records: FailureReportRecord[]): string {
+  const byNote = new Map<string, Set<string>>()
+  for (const record of records) {
+    const asked = record.origin.ownerOrigin ? `you asked: ${record.ariWords}` : `for ${record.origin.friendName ?? "a connected friend"}`
+    byNote.set(record.resolution!.note, (byNote.get(record.resolution!.note) ?? new Set()).add(asked))
   }
-  return `The fix for what I couldn't do for you earlier (report ${record.shortId}) is live now, in version ${resolution.version}. ${resolution.note}\n\nYou asked: ${record.ariWords}`
+  const lines = [...byNote].map(([note, asked]) => `${note} (${[...asked].sort().join("; ")})`)
+  return lines.length === 1 ? `Something I couldn't do earlier works now. ${lines[0]}` : `Some things I couldn't do earlier work now:\n${lines.map((line) => `- ${line}`).join("\n")}`
 }
 
 export interface ConfirmDeps {
@@ -405,30 +411,41 @@ async function resolutionIsSigned(agentRoot: string, deps: ConfirmDeps, record: 
   return checked.ok
 }
 
-/** Tells the owner about each resolved report whose fix has reached the running version, then closes it. */
+/** Tells the owner, in one notice, about every resolved report whose fix has reached the running version, then closes them. */
 export async function confirmResolvedReports(agentRoot: string, deps: ConfirmDeps, now: number = Date.now()): Promise<{ closed: string[]; waiting: string[]; failed: string[] }> {
   const result = { closed: [] as string[], waiting: [] as string[], failed: [] as string[] }
+  const reached = (version: string): boolean => Boolean(semver.valid(deps.runningVersion)) && semver.gte(deps.runningVersion, version)
+  const candidates: string[] = []
   for (const listed of listFailureReports(agentRoot)) {
     if (listed.status !== "resolved" || !listed.resolution) continue
-    if (!semver.valid(deps.runningVersion) || !semver.gte(deps.runningVersion, listed.resolution.version)) { result.waiting.push(listed.id); continue }
-    try {
-      // The report is read again under its lock: a resolution or repeat may have landed since the listing.
-      const outcome = await withFileLock(lockDir(agentRoot), `report-${listed.id}`, async () => {
-        const record = readFailureReport(agentRoot, listed.id)
-        if (!record || record.status !== "resolved" || !record.resolution) return "skipped" as const
-        if (!semver.gte(deps.runningVersion, record.resolution.version)) return "waiting" as const
-        if (!(await resolutionIsSigned(agentRoot, deps, record, now))) return "skipped" as const
-        if (!record.replay) await deps.notifyOwner({ noticeId: `failure-fixed:${record.id}`, text: fixLiveNoticeText(record) })
+    if (reached(listed.resolution.version)) candidates.push(listed.id)
+    else result.waiting.push(listed.id)
+  }
+  // Every candidate is locked and read again before the one notice goes out: a resolution or repeat may have landed
+  // since the listing. Locks are taken in id order, so two passes never wait on each other.
+  const withLocks = (ids: string[], body: () => Promise<void>): Promise<void> =>
+    ids.length ? withFileLock(lockDir(agentRoot), `report-${ids[0]}`, () => withLocks(ids.slice(1), body)) : body()
+  try {
+    await withLocks(candidates.sort(), async () => {
+      const live: FailureReportRecord[] = []
+      for (const id of candidates) {
+        const record = readFailureReport(agentRoot, id)
+        if (!record || record.status !== "resolved" || !record.resolution) continue
+        if (!reached(record.resolution.version)) result.waiting.push(id)
+        else if (await resolutionIsSigned(agentRoot, deps, record, now)) live.push(record)
+      }
+      const told = live.filter((record) => !record.replay)
+      if (told.length) await deps.notifyOwner({ noticeId: `failure-fixed:${told.map((record) => record.id).join("+")}`, text: fixLiveNoticeText(told) })
+      for (const record of live) {
         writeReport(agentRoot, { ...record, status: "closed", closedAt: new Date(now).toISOString() })
-        emitNervesEvent({ component: "senses", event: "senses.failure_report_closed", message: "closed a failure report after its fix went live", meta: { reportId: record.id, version: record.resolution.version } })
-        return "closed" as const
-      })
-      if (outcome === "closed") result.closed.push(listed.id)
-      else if (outcome === "waiting") result.waiting.push(listed.id)
-    } catch (error) {
-      emitNervesEvent({ level: "warn", component: "senses", event: "senses.failure_report_notice_failed", message: "could not tell the owner a fix is live; will retry", meta: { reportId: listed.id, error: error instanceof Error ? error.message : String(error) } })
-      result.failed.push(listed.id)
-    }
+        emitNervesEvent({ component: "senses", event: "senses.failure_report_closed", message: "closed a failure report after its fix went live", meta: { reportId: record.id, version: record.resolution!.version } })
+        result.closed.push(record.id)
+      }
+    })
+  } catch (error) {
+    const failed = candidates.filter((id) => !result.closed.includes(id) && !result.waiting.includes(id))
+    emitNervesEvent({ level: "warn", component: "senses", event: "senses.failure_report_notice_failed", message: "could not tell the owner a fix is live; will retry", meta: { reportIds: failed, error: error instanceof Error ? error.message : String(error) } })
+    result.failed.push(...failed)
   }
   pruneClosedReports(agentRoot, now)
   return result
