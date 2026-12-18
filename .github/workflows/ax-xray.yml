@@ -27,6 +27,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # Fetch the merge ref's parents with checkout so the census needs no second connection.
+          fetch-depth: ${{ github.base_ref && 2 || 1 }}
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -36,6 +39,11 @@ jobs:
 
       - name: Install Dependencies
         run: npm ci
+
+      - name: Fetch the pinned Desk release
+        run: |
+          node --test .github/scripts/fetch-desk.node-test.cjs
+          bash .github/scripts/fetch-desk.sh
 
       - name: Build the CLI
         run: npm run build
@@ -72,9 +80,9 @@ jobs:
           base_baseline=none; base_config=absent
           if [ -n "$BASE_REF" ]; then
             base_sha=$(node scripts/ouro-census/base.mts)
-            git fetch --depth=1 origin "$base_sha"
-            if git show FETCH_HEAD:ax/census.config.json > "$RUNNER_TEMP/base-config.json" 2>/dev/null; then base_config="$RUNNER_TEMP/base-config.json"; fi
-            if git show FETCH_HEAD:ax/census.baseline.json > "$RUNNER_TEMP/base-baseline.json" 2>/dev/null; then base_baseline="$RUNNER_TEMP/base-baseline.json"; fi
+            git cat-file -e "$base_sha^{commit}"
+            if git show "$base_sha:ax/census.config.json" > "$RUNNER_TEMP/base-config.json" 2>/dev/null; then base_config="$RUNNER_TEMP/base-config.json"; fi
+            if git show "$base_sha:ax/census.baseline.json" > "$RUNNER_TEMP/base-baseline.json" 2>/dev/null; then base_baseline="$RUNNER_TEMP/base-baseline.json"; fi
           fi
           node scripts/ouro-census/census.mts --config ax/census.config.json --baseline ax/census.baseline.json \
             --base-baseline "$base_baseline" --base-config "$base_config" \
