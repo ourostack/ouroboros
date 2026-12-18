@@ -387,6 +387,8 @@ pub fn provider_env_keys(provider: &str) -> Vec<String> {
         }
         "minimax" => keys.push("MINIMAX_API_KEY".into()),
         "azure" => keys.push("AZURE_OPENAI_API_KEY".into()),
+        "tavily" => keys.push("TAVILY_API_KEY".into()),
+        "brave-search" => keys.push("BRAVE_SEARCH_API_KEY".into()),
         _ => {}
     }
     keys

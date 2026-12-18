@@ -21,9 +21,9 @@ pub use fs::FsTools;
 pub use jobs::{JobError, JobManager};
 pub use patch::{FileChangeKind, PatchSummary, PatchTools, TouchedFile};
 pub use search::{
-    ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, SearchBackend, SearchHit, SearchHttpClient,
-    SearchHttpResponse, SearchKeyProvider, WebSearchResponse, WebSearchTools, parse_ddg_html,
-    unwrap_ddg_url,
+    ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, HostedSearch, SearchBackend, SearchHit,
+    SearchHttpClient, SearchHttpResponse, SearchKeyProvider, WebSearchResponse, WebSearchTools,
+    parse_wikipedia_json,
 };
 pub use shell::{FamilyShellProfile, ShellTools};
 pub use skills::{LenientSkillsLoad, SkillTools, load_bundle_skills_lenient, parse_legacy_skill};

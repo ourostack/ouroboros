@@ -658,6 +658,170 @@ impl CopilotProvider {
     }
 }
 
+/// Models tried in order for hosted web search. Copilot's Claude models refuse the web search
+/// tool, so search always runs on a GPT `/responses` model whatever the agent's lane uses.
+pub const COPILOT_SEARCH_MODELS: [&str; 3] = ["gpt-5.4-nano", "gpt-6-luna", "gpt-5.6-luna"];
+const SEARCH_BODY_LIMIT: u64 = 1024 * 1024;
+
+/// One hit from Copilot's hosted web search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopilotSearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+impl CopilotProvider {
+    /// Runs one hosted web search through Copilot's `/responses` `web_search` tool, trying
+    /// [`COPILOT_SEARCH_MODELS`] in order and moving on when a model is retired or not offered.
+    /// Reuses this provider's session (GitHub token exchange or direct bearer, enterprise
+    /// `base_url`) and retries once with a fresh exchange when the bearer is refused.
+    pub fn web_search(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<CopilotSearchHit>, ModelError> {
+        let mut skipped: Vec<String> = Vec::new();
+        for model in COPILOT_SEARCH_MODELS {
+            match self.web_search_with_model(model, query, max_results) {
+                Ok(hits) => return Ok(hits),
+                Err(err) if is_model_unavailable(&err) => skipped.push(format!("{model}: {err}")),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(ModelError::UnsupportedModel(format!(
+            "no Copilot search model is offered ({})",
+            skipped.join("; ")
+        )))
+    }
+
+    fn web_search_with_model(
+        &self,
+        model: &str,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<CopilotSearchHit>, ModelError> {
+        let body = serde_json::json!({
+            "model": model,
+            "instructions": format!(
+                "You are a search backend. Run one web search for the user's query, then reply with nothing but a JSON array of up to {max_results} objects {{title,url,snippet}} for the best results, snippet under 300 chars, taken from the pages found."
+            ),
+            "input": query,
+            "tools": [{"type": "web_search"}],
+            "include": ["web_search_call.action.sources"],
+            "stream": false,
+            "store": false,
+        });
+        let send = |bearer: &str, base: &str| {
+            let req = HttpRequest::post_json(
+                &join_url(base, "/responses", &[]),
+                base_headers(&self.config, bearer),
+                &body,
+            );
+            send_checked(self.transport.as_ref(), req)
+        };
+        let (bearer, base) = self.resolve_session(false)?;
+        let resp = match send(&bearer, &base) {
+            Err(err)
+                if is_auth_rejected(&err)
+                    && matches!(self.config.auth, CopilotAuth::GitHubToken { .. }) =>
+            {
+                let (bearer, base) = self.resolve_session(true)?;
+                send(&bearer, &base)?
+            }
+            other => other?,
+        };
+        let text = resp.read_body_capped(SEARCH_BODY_LIMIT);
+        let value: Value = serde_json::from_str(&text).map_err(|e| {
+            ModelError::Invalid(format!("Copilot search returned invalid JSON: {e}"))
+        })?;
+        Ok(parse_copilot_search(&value, max_results))
+    }
+}
+
+fn is_model_unavailable(err: &ModelError) -> bool {
+    match err {
+        ModelError::UnsupportedModel(_) => true,
+        ModelError::Invalid(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("model_deprecated") || lower.contains("deprecated")
+        }
+        _ => false,
+    }
+}
+
+/// Reads hits from a non-streamed `/responses` body: the JSON array the model wrote (code fences
+/// tolerated), or else the `web_search_call` source URLs.
+pub fn parse_copilot_search(response: &Value, max_results: usize) -> Vec<CopilotSearchHit> {
+    let output = response
+        .get("output")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text: String = output
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = text.trim();
+    let start = trimmed.find('[');
+    let end = trimmed.rfind(']');
+    if let (Some(s), Some(e)) = (start, end)
+        && s < e
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&trimmed[s..=e])
+    {
+        let hits: Vec<CopilotSearchHit> = items
+            .iter()
+            .filter_map(|item| {
+                let url = item.get("url").and_then(Value::as_str)?.trim();
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return None;
+                }
+                let field = |k: &str| {
+                    item.get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let title = field("title");
+                Some(CopilotSearchHit {
+                    title: if title.is_empty() {
+                        url.to_string()
+                    } else {
+                        title
+                    },
+                    url: url.to_string(),
+                    snippet: field("snippet"),
+                })
+            })
+            .take(max_results)
+            .collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    output
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"))
+        .filter_map(|item| item.pointer("/action/sources").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|s| s.get("url").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .take(max_results)
+        .map(|u| CopilotSearchHit {
+            title: u.to_string(),
+            url: u.to_string(),
+            snippet: String::new(),
+        })
+        .collect()
+}
+
 fn base_headers(c: &CopilotConfig, bearer: &str) -> Vec<(String, String)> {
     let mut h = vec![
         ("authorization".into(), format!("Bearer {bearer}")),
