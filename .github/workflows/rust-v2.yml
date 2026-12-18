@@ -43,13 +43,15 @@ jobs:
         if: github.event_name != 'workflow_dispatch'
         uses: actions/checkout@v6
         with:
-          sparse-checkout: .github/workflows/rust-v2.yml
+          # The path diff needs trees and parents only. Selecting a file adds a lazy blob fetch.
+          sparse-checkout: '!/*'
           sparse-checkout-cone-mode: false
-          fetch-depth: 1
+          fetch-depth: 2
 
       - name: Detect engine changes
         id: detect
         env:
+          GIT_NO_LAZY_FETCH: '1'
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
