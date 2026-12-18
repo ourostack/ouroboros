@@ -5,7 +5,7 @@ import {
   type DidKeyIdentity,
   type Sodium,
 } from "@ouro.bot/friends/a2a-client"
-import { FileFriendStore, upsertAgentPeer, type FriendRecord, type SenseType } from "@ouro.bot/friends"
+import { FileFriendStore, MAX_MESSAGE_TEXT_CHARS, upsertAgentPeer, type FriendRecord, type SenseType } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunnerInput } from "../../a2a/server"
 import { cacheMachineRuntimeCredentialConfig } from "../../heart/runtime-credentials"
@@ -169,6 +169,15 @@ describe("a2a_send_message — sealed via sendShare for DID-keyed peers", () => 
 
     const out = await tool("a2a_send_message")({ friend_id: broken.id, message: "hi" }, localCtx(tmp.agentRoot, store))
     expect(out).toMatch(/error|cannot seal|parse/i)
+  })
+
+  it("says why when the message is one no peer would take, before sealing anything", async () => {
+    tmp = createTmpBundle({ agentName: "send-too-long" })
+    seedSelfIdentity(tmp.agentName)
+    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    const peer = await upsertAgentPeer(store, { name: "Peer", agentId: "did:key:z6MkhTddLJKLtRbuNzqveNBt412jbaqiwjJ6nd9Jn9ayeYNG", trustLevel: "family", a2a: { did: "did:key:z6MkhTddLJKLtRbuNzqveNBt412jbaqiwjJ6nd9Jn9ayeYNG", agentId: "did:key:z6MkhTddLJKLtRbuNzqveNBt412jbaqiwjJ6nd9Jn9ayeYNG", endpointUrl: "https://peer.example/a2a" } })
+    const out = await tool("a2a_send_message")({ friend_id: peer.id, message: "x".repeat(MAX_MESSAGE_TEXT_CHARS + 1) }, localCtx(tmp.agentRoot, store))
+    expect(out).toMatch(/cannot send this message: text_too_long/)
   })
 
   it("still enforces the trust gate on the sealed path (acquaintance peer refused)", async () => {
