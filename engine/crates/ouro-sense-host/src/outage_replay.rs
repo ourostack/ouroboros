@@ -86,6 +86,8 @@ struct State {
     stopped: bool,
     /// An answer may be left unconfirmed: keep looking even while no turn waits.
     sweeping: bool,
+    /// Counts requests to sweep, so a sweep that ends never clears a request made during it.
+    sweep_requests: u64,
 }
 
 impl Shared {
@@ -140,10 +142,25 @@ impl Replays {
         Ok(())
     }
 
-    /// Whether the thread keeps looking while no turn waits, for answers left unconfirmed.
-    pub(crate) fn set_sweeping(&self, on: bool) {
-        lock(&self.shared.state).sweeping = on;
+    /// Asks the thread to keep looking, even while no turn waits, for answers left
+    /// unconfirmed.
+    pub(crate) fn request_sweep(&self) {
+        let mut state = lock(&self.shared.state);
+        state.sweeping = true;
+        state.sweep_requests += 1;
         self.shared.wake.notify_all();
+    }
+
+    /// Requests so far; a sweep reads it before it starts and hands it to [`Self::end_sweep`].
+    pub(crate) fn sweep_requests(&self) -> u64 {
+        lock(&self.shared.state).sweep_requests
+    }
+
+    /// Ends a sweep that began after `requests`: the thread keeps looking if anything still
+    /// waits or another request came in meanwhile.
+    pub(crate) fn end_sweep(&self, requests: u64, waiting: bool) {
+        let mut state = lock(&self.shared.state);
+        state.sweeping = waiting || state.sweep_requests != requests;
     }
 
     /// Stops the thread for good and waits for any poll it is running to finish.

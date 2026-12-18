@@ -356,7 +356,12 @@ impl TeamsHandler {
         let _ = s.session.finalize(&latest);
         // Always tried, even inside a backoff window: the host owns the retry budget, and sends
         // the text whole as a new message if this edit never lands.
-        self.settle(&mut s)?;
+        if let Err(e) = self.settle(&mut s) {
+            // The host has it now: it retries, or sends the text whole as a new message, so
+            // no later flush (at shutdown) may edit this stream to the full text as well.
+            s.settled = true;
+            return Err(e);
+        }
         let id = s.message_id.clone();
         let ui = s.composed_ui.clone();
         drop(s);

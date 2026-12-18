@@ -582,6 +582,9 @@ fn a_failed_final_edit_goes_back_to_the_host_and_upkeep_never_retries_it() {
     );
     r.handler.tick(t + 200_000);
     assert_eq!(r.puts(), 2, "upkeep leaves the failed final to the host");
+    // A shutdown now must not edit it either: the host may already have sent it whole.
+    r.handler.flush_all();
+    assert_eq!(r.puts(), 2, "shutdown leaves the failed final to the host");
     // ...and its retry under the same key lands the whole text in the streamed message.
     r.handler.outbound(fin).unwrap();
     let last = r.fake.posts().last().unwrap().clone();
