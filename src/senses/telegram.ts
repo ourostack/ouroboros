@@ -60,7 +60,7 @@ import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest } from "./san
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
-import { OWNER_ROUTE_BACK_TEXT, OWNER_ROUTE_DOWN_TEXT, OWNER_ROUTE_FALLBACK_PREFIX, OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteForAgent, ownerRouteItem, type OwnerRoute } from "./telegram-owner-route"
+import { OWNER_ROUTE_BACK_TEXT, OWNER_ROUTE_DOWN_TEXT, OWNER_ROUTE_FALLBACK_PREFIX, OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, type OwnerRoute } from "./telegram-owner-route"
 import { foldHeldNotices, isCriticalNoticeKey, ownerChatHandedOff, proactiveHoldReason, readHeldNotices, readReleasedHeldKeys, recordProactiveSend, recordReleasedHeldKeys, writeHeldNotices, type ProactivePacing } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
@@ -1522,8 +1522,14 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     }),
   })
   const failsafeScanCache = new ExternalEventScanCache()
+  const heldNoticeRetry = ownerRouteRetry()
   reconcileSystemFailsafes = async (): Promise<void> => {
-    await releaseHeldNoticesQuietly()
+    // With a route, held notices the peer couldn't take wait out a backoff, so a peer that is down isn't tried every tick.
+    if (!options.ownerRoute) await releaseHeldNoticesQuietly()
+    else if (heldNoticeRetry.due()) {
+      await releaseHeldNoticesQuietly()
+      heldNoticeRetry.settle(readHeldNotices(heldNoticesPath).length === 0)
+    }
     if (!options.privilegedFailsafe) return
     const target = configuredOwnerTarget()
     try {

@@ -51,6 +51,30 @@ export const OWNER_ROUTE_BACK_TEXT = "Slugger is reachable again, so agents reac
 
 export const OWNER_ROUTE_FALLBACK_PREFIX = "Slugger can't be reached, so this comes to you directly."
 
+/** Held notices the peer couldn't take are tried again after 30 seconds, then twice as long each time, up to 15 minutes. */
+export const OWNER_ROUTE_RETRY_FIRST_MS = 30_000
+export const OWNER_ROUTE_RETRY_MAX_MS = 15 * 60_000
+
+/**
+ * When the background tick may offer held notices to the peer again. A peer that can't be reached is retried on a
+ * doubling delay instead of on every tick (the tick is seconds apart, and each held notice is one try). A pass that
+ * leaves nothing held resets it. A new message still tries the peer at once, and takes the held ones with it.
+ */
+export function ownerRouteRetry(now: () => number = Date.now): { due: () => boolean; settle: (cleared: boolean) => void } {
+  let failures = 0
+  let retryAt = 0
+  return {
+    due: () => now() >= retryAt,
+    settle(cleared) {
+      if (cleared) { failures = 0; retryAt = 0; return }
+      failures += 1
+      const delayMs = Math.min(OWNER_ROUTE_RETRY_MAX_MS, OWNER_ROUTE_RETRY_FIRST_MS * 2 ** (failures - 1))
+      retryAt = now() + delayMs
+      emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_backoff", message: "held notices wait before the owner's primary agent is tried again", meta: { failures, delayMs } })
+    },
+  }
+}
+
 export function ownerRouteUrgency(key: string, critical: boolean): OwnerRouteUrgency {
   if (critical) return "now"
   if (key.startsWith("owner-notice:house-sweep:")) return "batch"

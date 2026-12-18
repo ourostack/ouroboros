@@ -2334,6 +2334,34 @@ describe("Telegram sense", () => {
       }
     })
 
+    // 2026-12-18: the Butler offered its four held notices to a dead route on every one-second tick, 1,048 tries in 90 minutes.
+    it("offers held notices to a dead route on a backoff, not on every tick, and keeps them until it is back", async () => {
+      vi.useFakeTimers()
+      try {
+        let up = false
+        const ownerRoute = vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "A2A card fetch failed (400 Bad Request)" })
+        let finishPolling!: () => void
+        const f = fixture({ ownerRoute, pollRun: () => new Promise<void>((resolve) => { finishPolling = resolve }) })
+        fs.mkdirSync(path.dirname(heldPath(f)), { recursive: true })
+        fs.writeFileSync(heldPath(f), JSON.stringify([{ key: "owner-notice:house-sweep:a", text: "Sweep A." }, { key: "owner-notice:house-sweep:b", text: "Sweep B." }]))
+        const running = f.app.run()
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+        // Startup, then 30s, 1.5, 3.5 and 7.5 minutes: five passes of two notices in ten minutes of one-second ticks.
+        expect(ownerRoute).toHaveBeenCalledTimes(10)
+        expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8"))).toHaveLength(2)
+        up = true
+        await vi.advanceTimersByTimeAsync(8 * 60_000)
+        expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8"))).toEqual([])
+        expect(sends(f)).toEqual([])
+        const stopping = f.app.stop()
+        finishPolling()
+        await stopping
+        await running
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it("reads a damaged watch record as no failures yet", async () => {
       const f = fixture({ ownerRoute: Object.assign(vi.fn(), { probe: async () => ({ status: "unreachable" as const, detail: "down" }) }) })
       fs.mkdirSync(path.join(f.agentRoot, "state", "telegram"), { recursive: true })
