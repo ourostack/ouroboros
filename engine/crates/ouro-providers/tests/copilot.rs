@@ -860,3 +860,163 @@ fn model_catalog_signs_in_first_and_lists_the_accounts_own_endpoint() {
     let settings = ProviderSettings::Copilot(CopilotConfig::from_github_token("ghu_test_user"));
     assert!(model_catalog(settings, &ctx).is_err());
 }
+
+fn search_provider() -> (Arc<FakeTransport>, CopilotProvider) {
+    let t = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock);
+    (t, p)
+}
+
+fn search_body(text: &str) -> serde_json::Value {
+    json!({"output": [
+        {"type": "web_search_call", "action": {"query": "q", "sources": [
+            {"type": "url", "url": "https://a.example/1"},
+            {"type": "url", "url": "javascript:alert(1)"},
+            {"type": "url", "url": "https://b.example/2"}
+        ]}},
+        {"type": "message", "content": [{"type": "output_text", "text": text}]}
+    ]})
+}
+
+#[test]
+fn web_search_posts_the_hosted_tool_and_parses_the_model_json() {
+    let (t, p) = search_provider();
+    t.push(FakeResponse::json(
+        200,
+        &search_body(
+            "```json\n[{\"title\":\"Rust\",\"url\":\"https://rust-lang.org/\",\"snippet\":\"A language\"},{\"title\":\"\",\"url\":\"https://docs.rs/\"},{\"url\":\"ftp://x\"}]\n```",
+        ),
+    ));
+    let hits = p.web_search("rust site:rust-lang.org", 5).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].title, "Rust");
+    assert_eq!(hits[0].snippet, "A language");
+    assert_eq!(hits[1].title, "https://docs.rs/");
+    let req = t.last_request().unwrap();
+    assert_eq!(req.url, "https://api.githubcopilot.com/responses");
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer test-key")
+    );
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, _)| k == "copilot-integration-id")
+    );
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(body["model"], ouro_providers::COPILOT_SEARCH_MODELS[0]);
+    assert_eq!(body["tools"], json!([{"type": "web_search"}]));
+    assert_eq!(body["include"], json!(["web_search_call.action.sources"]));
+    assert_eq!(body["input"], "rust site:rust-lang.org");
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["store"], false);
+}
+
+#[test]
+fn web_search_falls_back_to_sources_when_the_reply_is_not_json() {
+    let (t, p) = search_provider();
+    t.push(FakeResponse::json(
+        200,
+        &search_body("Sorry, here you go: none"),
+    ));
+    let hits = p.web_search("q", 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].url, "https://a.example/1");
+    assert_eq!(hits[0].title, "https://a.example/1");
+    assert_eq!(hits[0].snippet, "");
+    // An empty JSON array also falls back to the sources.
+    let hits = ouro_providers::parse_copilot_search(&search_body("[]"), 5);
+    assert_eq!(hits.len(), 2);
+    assert!(ouro_providers::parse_copilot_search(&json!({}), 5).is_empty());
+}
+
+#[test]
+fn web_search_moves_to_the_next_model_when_one_is_retired() {
+    let (t, p) = search_provider();
+    t.push(FakeResponse::json(
+        400,
+        &json!({"error": {"code": "model_deprecated", "message": "gpt-5.4-nano is deprecated"}}),
+    ));
+    t.push(FakeResponse::json(
+        400,
+        &json!({"error": {"code": "model_not_supported", "message": "The requested model is not supported"}}),
+    ));
+    t.push(FakeResponse::json(
+        200,
+        &search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"s\"}]"),
+    ));
+    let hits = p.web_search("q", 5).unwrap();
+    assert_eq!(hits[0].url, "https://t.example/");
+    let models: Vec<String> = t
+        .requests()
+        .iter()
+        .map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["model"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(models, ouro_providers::COPILOT_SEARCH_MODELS.to_vec());
+
+    // Every model retired -> one error naming them all.
+    let (t, p) = search_provider();
+    for _ in 0..3 {
+        t.push(FakeResponse::json(
+            400,
+            &json!({"error": {"code": "model_deprecated"}}),
+        ));
+    }
+    let err = p.web_search("q", 5).unwrap_err();
+    assert!(matches!(err, ModelError::UnsupportedModel(_)), "{err:?}");
+    assert!(err.to_string().contains("gpt-6-luna"), "{err}");
+
+    // Other errors stop at once.
+    let (t, p) = search_provider();
+    t.push(FakeResponse::json(
+        401,
+        &json!({"error": {"message": "bad token"}}),
+    ));
+    assert!(matches!(p.web_search("q", 5), Err(ModelError::Invalid(_))));
+    assert_eq!(t.request_count(), 1);
+
+    let (t, p) = search_provider();
+    t.push(FakeResponse::new(200, "not json"));
+    let err = p.web_search("q", 5).unwrap_err();
+    assert!(err.to_string().contains("invalid JSON"), "{err}");
+}
+
+#[test]
+fn web_search_re_exchanges_a_refused_github_token_once() {
+    let t = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    t.push(FakeResponse::json(
+        200,
+        &json!({ "token": "tid=stale", "expires_at": 5000 }),
+    ));
+    t.push(FakeResponse::json(
+        401,
+        &json!({"message": "token expired"}),
+    ));
+    t.push(FakeResponse::json(
+        200,
+        &json!({ "token": "tid=fresh", "expires_at": 9000 }),
+    ));
+    t.push(FakeResponse::json(
+        200,
+        &search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"\"}]"),
+    ));
+    let p = CopilotProvider::new(
+        CopilotConfig::from_github_token("ghu_test_user"),
+        t.clone(),
+        clock,
+    );
+    let hits = p.web_search("q", 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        t.last_request().unwrap().header("authorization"),
+        Some("Bearer tid=fresh")
+    );
+}

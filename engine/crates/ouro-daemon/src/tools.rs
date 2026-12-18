@@ -15,7 +15,7 @@ mod child_registry;
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
 use crate::SessionLocks;
-use crate::credentials::CredentialManager;
+use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::mcp_client::McpClientTools;
 use crate::memory_tools::MemoryTools;
 use crate::outbound_record::{OutboundRecorder, Sent};
@@ -40,6 +40,9 @@ use ouro_core::{
     ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
 };
 use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
+use ouro_providers::{
+    CopilotConfig, CopilotProvider, HttpTransport, TransportConfig, UreqTransport,
+};
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::compose::{CHOICE_LIMITS, ChoiceOption};
 use ouro_sense_host::host::{ChoiceCard, Host, MAX_CHOICE_CARDS, choice_summary};
@@ -48,7 +51,8 @@ use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{
     CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FamilyShellProfile, FsTools,
-    JobManager, PatchTools, SearchKeyProvider, ShellTools, VisionTools, WebSearchTools, WebTools,
+    HostedSearch, JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
+    WebSearchTools, WebTools,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1271,41 +1275,92 @@ struct DaemonSearchKeyProvider {
     redactor: Arc<SecretRedactor>,
 }
 
+/// Reads search keys where `ouro-v2 auth --provider <tavily|brave-search>` stores them (the
+/// agent's provider credential store), then the matching environment variable.
 impl SearchKeyProvider for DaemonSearchKeyProvider {
     fn get_key(&self, name: &str) -> Option<String> {
-        if let Some(creds) = &self.credentials {
-            let vault_candidates: &[(&str, &str)] = match name {
-                ENV_BRAVE_SEARCH_API_KEY => &[
-                    ("providers/brave-search", "api_key"),
-                    ("providers/brave", "api_key"),
-                    ("runtime/config", ENV_BRAVE_SEARCH_API_KEY),
-                    ("runtime/config", "brave_search_api_key"),
-                ],
-                ENV_TAVILY_API_KEY => &[
-                    ("providers/tavily", "api_key"),
-                    ("runtime/config", ENV_TAVILY_API_KEY),
-                    ("runtime/config", "tavily_api_key"),
-                ],
-                _ => &[],
-            };
-            for &(item, field) in vault_candidates {
-                if let Ok(Some(secret)) = creds.resolve_vault_ref(item, field) {
-                    let trimmed = secret.as_str().trim();
-                    if !trimmed.is_empty() {
-                        self.redactor.add_vault_value(trimmed);
-                        return Some(trimmed.to_string());
-                    }
-                }
+        let provider = match name {
+            ENV_BRAVE_SEARCH_API_KEY => "brave-search",
+            ENV_TAVILY_API_KEY => "tavily",
+            _ => return None,
+        };
+        let secret = match &self.credentials {
+            Some(creds) => {
+                let lookup = CredentialLookup {
+                    allow_env_fallback: true,
+                    ..CredentialLookup::default()
+                };
+                creds
+                    .resolve(provider, &lookup)
+                    .ok()?
+                    .secret
+                    .trim()
+                    .to_string()
             }
+            None => std::env::var(name).ok()?.trim().to_string(),
+        };
+        if secret.is_empty() {
+            return None;
         }
-        if let Ok(val) = std::env::var(name) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                self.redactor.add_vault_value(trimmed);
-                return Some(trimmed.to_string());
-            }
+        self.redactor.add_vault_value(&secret);
+        Some(secret)
+    }
+}
+
+/// Runs `web_search` through GitHub Copilot's hosted search with the agent's own
+/// `github-copilot` credential, the same one its lanes resolve. Built on first use and kept, so
+/// a token exchange is cached like a lane's.
+struct DaemonCopilotSearch {
+    credentials: Arc<CredentialManager>,
+    clock: Arc<dyn Clock>,
+    provider: Mutex<Option<Arc<CopilotProvider>>>,
+}
+
+impl DaemonCopilotSearch {
+    fn provider(&self) -> std::result::Result<Arc<CopilotProvider>, String> {
+        let mut built = self.provider.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(provider) = built.as_ref() {
+            return Ok(Arc::clone(provider));
         }
-        None
+        let lookup = CredentialLookup::default();
+        let resolved = ["github-copilot", "copilot"]
+            .iter()
+            .find_map(|name| self.credentials.resolve(name, &lookup).ok())
+            .ok_or_else(|| "no github-copilot credential".to_string())?;
+        let config = CopilotConfig::from_credential_str(resolved.secret.as_str())
+            .map_err(|e| format!("the github-copilot credential is unusable: {e}"))?;
+        self.credentials
+            .register_redaction(config.credential_token());
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(UreqTransport::new(&TransportConfig::default()));
+        let provider = Arc::new(CopilotProvider::new(
+            config,
+            transport,
+            Arc::clone(&self.clock),
+        ));
+        *built = Some(Arc::clone(&provider));
+        Ok(provider)
+    }
+}
+
+impl HostedSearch for DaemonCopilotSearch {
+    fn search(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> std::result::Result<Vec<SearchHit>, String> {
+        let hits = self
+            .provider()?
+            .web_search(query, max_results)
+            .map_err(|e| e.to_string())?;
+        Ok(hits
+            .into_iter()
+            .map(|h| SearchHit {
+                title: h.title,
+                url: h.url,
+                snippet: h.snippet,
+            })
+            .collect())
     }
 }
 
@@ -1335,7 +1390,7 @@ pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<
 }
 
 /// Like [`build_base_tools`], additionally wiring vault-backed search API key resolution via
-/// `credentials` for `web_search` (falling back to env vars and DuckDuckGo HTML when absent).
+/// `credentials` for `web_search` keys (falling back to env vars when absent).
 pub fn build_base_tools_with_credentials(
     spec: BaseToolsSpec<'_>,
     credentials: Option<Arc<CredentialManager>>,
@@ -1371,7 +1426,7 @@ pub fn build_base_tools_with_credentials(
     let memory_tools = MemoryTools::new(
         spec.bundle_root.to_path_buf(),
         spec.store,
-        spec.clock,
+        Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
@@ -1389,10 +1444,18 @@ pub fn build_base_tools_with_credentials(
         shell = shell.with_family_profile(family_shell_profile(&spec.shell_config));
     }
     let web = WebTools::new();
-    let web_search = WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
-        credentials,
-        redactor: spec.redactor,
-    }));
+    let mut web_search =
+        WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
+            credentials: credentials.clone(),
+            redactor: spec.redactor,
+        }));
+    if let Some(credentials) = credentials {
+        web_search = web_search.with_hosted_search(Arc::new(DaemonCopilotSearch {
+            credentials,
+            clock: Arc::clone(&spec.clock),
+            provider: Mutex::new(None),
+        }));
+    }
     let vision = VisionTools::new(spec.workspace_root);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
@@ -1692,5 +1755,101 @@ impl SubagentSpawner for DaemonSubagentSpawner {
     fn wait_timeout(&self, handle: &SubagentHandle, timeout: Duration) -> SubagentState {
         self.children
             .wait(&handle.id, self.conversation(), Some(timeout))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod web_search_wiring_tests {
+    use super::*;
+    use crate::credentials::{KeychainBackend, MemoryKeychain, provider_env_keys};
+    use ouro_core::SystemClock;
+
+    fn creds(
+        keychain: Arc<MemoryKeychain>,
+        redactor: &Arc<SecretRedactor>,
+    ) -> Arc<CredentialManager> {
+        Arc::new(
+            CredentialManager::new("search-agent", Arc::clone(redactor)).with_keychain(keychain),
+        )
+    }
+
+    #[test]
+    fn search_keys_come_from_where_ouro_auth_stores_them() {
+        let redactor = Arc::new(SecretRedactor::new());
+        let creds = creds(Arc::new(MemoryKeychain::new()), &redactor);
+        let keys = DaemonSearchKeyProvider {
+            credentials: Some(Arc::clone(&creds)),
+            redactor: Arc::clone(&redactor),
+        };
+        assert_eq!(keys.get_key("SOMETHING_ELSE"), None);
+        creds.store("tavily", "  tvly-test-key-123  ").unwrap();
+        creds.store("brave-search", "brave-test-key-456").unwrap();
+        assert_eq!(
+            keys.get_key(ENV_TAVILY_API_KEY).as_deref(),
+            Some("tvly-test-key-123")
+        );
+        assert_eq!(
+            keys.get_key(ENV_BRAVE_SEARCH_API_KEY).as_deref(),
+            Some("brave-test-key-456")
+        );
+        assert!(
+            !redactor
+                .redact("key tvly-test-key-123")
+                .contains("tvly-test-key-123")
+        );
+        assert!(provider_env_keys("tavily").contains(&"TAVILY_API_KEY".to_string()));
+        assert!(provider_env_keys("brave-search").contains(&"BRAVE_SEARCH_API_KEY".to_string()));
+
+        let no_store = DaemonSearchKeyProvider {
+            credentials: None,
+            redactor,
+        };
+        let _ = no_store.get_key(ENV_TAVILY_API_KEY);
+    }
+
+    #[test]
+    fn copilot_search_uses_the_agents_github_copilot_credential() {
+        let redactor = Arc::new(SecretRedactor::new());
+        let keychain = Arc::new(MemoryKeychain::new());
+        let search = DaemonCopilotSearch {
+            credentials: creds(Arc::clone(&keychain), &redactor),
+            clock: Arc::new(SystemClock),
+            provider: Mutex::new(None),
+        };
+        let err = search.search("q", 5).unwrap_err();
+        assert_eq!(err, "no github-copilot credential");
+
+        keychain
+            .set(
+                "ouroboros-v2.search-agent",
+                "providers/github-copilot",
+                "{\"base_url\": \"https://api.enterprise.githubcopilot.com\"}",
+            )
+            .unwrap();
+        let err = search.provider().err().unwrap();
+        assert!(err.contains("unusable"), "{err}");
+
+        keychain
+            .set(
+                "ouroboros-v2.search-agent",
+                "providers/github-copilot",
+                "{\"token\": \"gho_test_copilot_token\", \"base_url\": \"https://api.enterprise.githubcopilot.com\"}",
+            )
+            .unwrap();
+        // A fresh manager, as after `ouro-v2 auth` and a daemon restart.
+        let search = DaemonCopilotSearch {
+            credentials: creds(Arc::clone(&keychain), &redactor),
+            clock: Arc::new(SystemClock),
+            provider: Mutex::new(None),
+        };
+        let first = search.provider().unwrap();
+        let second = search.provider().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(
+            !redactor
+                .redact("gho_test_copilot_token")
+                .contains("gho_test")
+        );
     }
 }
