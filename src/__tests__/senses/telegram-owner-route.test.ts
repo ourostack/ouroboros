@@ -10,12 +10,15 @@ vi.mock("../../a2a/identity", async (importOriginal) => ({ ...await importOrigin
 import { normalizeSenses } from "../../heart/identity"
 import {
   OWNER_ROUTE_FALLBACK_PREFIX,
+  OWNER_ROUTE_RETRY_FIRST_MS,
+  OWNER_ROUTE_RETRY_MAX_MS,
   OWNER_ROUTE_SEND_TIMEOUT_MS,
   createA2AOwnerRoute,
   formatOwnerRouteMessage,
   ownerRouteDedupeKey,
   ownerRouteForAgent,
   ownerRouteItem,
+  ownerRouteRetry,
   ownerRouteUrgency,
 } from "../../senses/telegram-owner-route"
 
@@ -200,5 +203,47 @@ describe("ownerRouteForAgent", () => {
     } finally {
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+})
+
+// 2026-12-18: with the route pointing at a card that answered 400, the Butler retried its four held notices on every
+// reconcile tick, about once a second each, 1,048 tries in 90 minutes.
+describe("retrying held notices while the owner's primary agent is down", () => {
+  it("tries a dead peer a bounded number of times in an hour of one-second ticks, at doubling gaps up to 15 minutes", () => {
+    let now = 0
+    const retry = ownerRouteRetry(() => now)
+    const tries: number[] = []
+    for (; now < 60 * 60_000; now += 1000) {
+      if (!retry.due()) continue
+      tries.push(now)
+      retry.settle(false)
+    }
+    const gaps = tries.slice(1).map((at, i) => at - tries[i]!)
+    expect(gaps.slice(0, 6)).toEqual([30_000, 60_000, 120_000, 240_000, 480_000, OWNER_ROUTE_RETRY_MAX_MS])
+    expect(gaps.every((gap) => gap >= OWNER_ROUTE_RETRY_FIRST_MS && gap <= OWNER_ROUTE_RETRY_MAX_MS)).toBe(true)
+    // 0s, 30s, 1.5, 3.5, 7.5, 15.5, 30.5 and 45.5 minutes: eight tries where the tick alone made 3,600.
+    expect(tries.length).toBe(8)
+  })
+
+  it("starts again from the shortest gap once a pass leaves nothing held", () => {
+    let now = 0
+    const retry = ownerRouteRetry(() => now)
+    for (let i = 0; i < 4; i++) retry.settle(false)
+    expect(retry.due()).toBe(false)
+    now += OWNER_ROUTE_RETRY_MAX_MS
+    retry.settle(true)
+    expect(retry.due()).toBe(true)
+    retry.settle(false)
+    now += OWNER_ROUTE_RETRY_FIRST_MS - 1
+    expect(retry.due()).toBe(false)
+    now += 1
+    expect(retry.due()).toBe(true)
+  })
+
+  it("uses the wall clock by default", () => {
+    const retry = ownerRouteRetry()
+    expect(retry.due()).toBe(true)
+    retry.settle(false)
+    expect(retry.due()).toBe(false)
   })
 })
