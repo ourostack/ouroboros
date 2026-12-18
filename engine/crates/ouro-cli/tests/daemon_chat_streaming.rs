@@ -195,7 +195,7 @@ struct Stalls {
 }
 
 impl Stalls {
-    /// The model, and word of each stalled call as it starts.
+    /// The model, and word of each stalled call as it starts waiting for cancellation.
     fn new(stalling: usize) -> (Arc<Self>, Receiver<()>) {
         let (started, starts) = mpsc::channel();
         let model = Arc::new(Self {
@@ -221,7 +221,7 @@ impl ModelExecutor for Stalls {
         if self.calls.fetch_add(1, Ordering::SeqCst) >= self.stalling {
             return SyntheticModel.complete(request, cancel);
         }
-        let _ = self.started.lock().unwrap().send(());
+        let started = self.started.lock().unwrap().clone();
         let (cancel, stopped) = (cancel.clone(), Arc::clone(&self.stopped));
         let mut said = false;
         Ok(Box::new(std::iter::from_fn(move || {
@@ -229,6 +229,8 @@ impl ModelExecutor for Stalls {
                 said = true;
                 return Some(Ok(ModelEvent::TextDelta("Thinking it over".into())));
             }
+            // A stop between polls lets TurnModelStream skip this poll entirely.
+            let _ = started.send(());
             let since = Instant::now();
             while !cancel.is_cancelled() {
                 if since.elapsed() > PATIENCE {
