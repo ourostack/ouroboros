@@ -1,0 +1,1 @@
+When several fixes go live at once, the owner now gets one short note instead of one message per failure report. Reports that share a fix become one line, and the note leaves out version numbers and report ids.
