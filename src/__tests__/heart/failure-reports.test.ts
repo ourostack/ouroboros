@@ -9,7 +9,7 @@ import { FileOutboxStore } from "../../a2a/outbox-store"
 import { agentMetaFor, makeTestIdentity, signedResolution } from "../test-helpers/resolution-signing"
 import {
   confirmResolvedReports, dispatchPendingFailureReports, errorClass, fileFailureReport, fixLiveNoticeText, failureFingerprint, listFailureReports, readFailureReport,
-  reportBody, reportsDir, resolveFailureReport, pruneClosedReports, CLOSED_REPORT_RETENTION_MS, REPORTS_PER_DAY, REPORTS_PER_HOUR, REPORTS_PER_ORIGIN_DAY, REPORTS_PER_ORIGIN_HOUR, type FailureReportInput,
+  reportBody, reportsDir, resolveFailureReport, pruneClosedReports, CLOSED_REPORT_RETENTION_MS, REPLAY_REPORT_CLOSED_REASON, REPORTS_PER_DAY, REPORTS_PER_HOUR, REPORTS_PER_ORIGIN_DAY, REPORTS_PER_ORIGIN_HOUR, type FailureReportInput,
 } from "../../heart/failure-reports"
 
 const replay = vi.hoisted(() => ({ open: new Set<string>(), identities: new Set<string>() }))
@@ -701,5 +701,29 @@ describe("pruning", () => {
     fs.writeFileSync(file, JSON.stringify({ id: old.id, status: "closed", closedAt: new Date(T0 - CLOSED_REPORT_RETENTION_MS * 2).toISOString(), recipients: [], origin: {} }))
     await confirm(agentRoot, { runningVersion: "1.0.0", notifyOwner: vi.fn() }, T0)
     expect(fs.existsSync(file)).toBe(false)
+  })
+
+  it("closes a replay report once its replay window has closed, without telling the owner, and prunes it a month later", async () => {
+    const { agentRoot, store } = await setup(["claude", "replay-escalation"])
+    replay.open.add("replay-principal")
+    replay.open.add("replay-escalation")
+    const gate = await fileFailureReport(agentRoot, store, input({ origin: { friendId: "replay-principal", channel: "a2a", key: "ctx" } }), T0)
+    const real = await fileFailureReport(agentRoot, store, input({ error: "a real one", origin: { friendId: "ari", channel: "telegram", key: "k" } }), T0)
+    if (!gate.ok || !real.ok) throw new Error("setup failed")
+    // while the gate is still running its report stays open so the gate can read it back
+    expect(pruneClosedReports(agentRoot, T0 + 1)).toBe(0)
+    expect(readFailureReport(agentRoot, gate.id)).toMatchObject({ status: "open", replay: true })
+    replay.open.clear()
+    const notifyOwner = vi.fn()
+    await confirm(agentRoot, { runningVersion: "1.0.0", notifyOwner }, T0 + 2)
+    expect(readFailureReport(agentRoot, gate.id)).toMatchObject({ status: "closed", closedAt: new Date(T0 + 2).toISOString(), closedReason: REPLAY_REPORT_CLOSED_REASON })
+    expect(readFailureReport(agentRoot, real.id)).toMatchObject({ status: "open", replay: false })
+    expect(notifyOwner).not.toHaveBeenCalled()
+    // a replay report with no origin friend is closed as well; an already-closed one is left as it was
+    fs.writeFileSync(path.join(reportsDir(agentRoot), `${gate.id}.json`), JSON.stringify({ ...readFailureReport(agentRoot, gate.id), status: "open", closedAt: undefined, origin: { ...readFailureReport(agentRoot, gate.id)!.origin, friendId: null } }))
+    expect(pruneClosedReports(agentRoot, T0 + 3)).toBe(0)
+    expect(readFailureReport(agentRoot, gate.id)).toMatchObject({ status: "closed", closedAt: new Date(T0 + 3).toISOString() })
+    expect(pruneClosedReports(agentRoot, T0 + 3 + CLOSED_REPORT_RETENTION_MS + 1)).toBe(1)
+    expect(readFailureReport(agentRoot, gate.id)).toBeNull()
   })
 })
