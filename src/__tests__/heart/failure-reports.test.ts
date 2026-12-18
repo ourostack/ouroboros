@@ -325,6 +325,7 @@ describe("resolving and confirming", () => {
     const outcome = await confirm(agentRoot, { runningVersion: "0.1.0-alpha.5", notifyOwner: async (notice) => { notices.push(notice) } }, T0)
     expect([...outcome.closed].sort()).toEqual([...ids].sort())
     expect(notices).toHaveLength(1)
+    expect(notices[0]!.noticeId).toMatch(/^failure-fixed:[0-9a-f]{32}$/u)
     expect(notices[0]!.text.split("\n").sort()).toEqual([
       "- Lights work now. (you asked: dim the hall; you asked: turn the porch light on)",
       "- Music plays now. (you asked: play jazz)",

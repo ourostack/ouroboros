@@ -435,7 +435,10 @@ export async function confirmResolvedReports(agentRoot: string, deps: ConfirmDep
         else if (await resolutionIsSigned(agentRoot, deps, record, now)) live.push(record)
       }
       const told = live.filter((record) => !record.replay)
-      if (told.length) await deps.notifyOwner({ noticeId: `failure-fixed:${told.map((record) => record.id).join("+")}`, text: fixLiveNoticeText(told) })
+      // One report keeps its own id; a batch's id is a short digest of its ids, so a retry of the same batch is deduped
+      // and the id stays under the owner route's 512-byte cap however many fixes land together.
+      const noticeKey = told.length === 1 ? told[0]!.id : createHash("sha256").update(told.map((record) => record.id).sort().join("+")).digest("hex").slice(0, 32)
+      if (told.length) await deps.notifyOwner({ noticeId: `failure-fixed:${noticeKey}`, text: fixLiveNoticeText(told) })
       for (const record of live) {
         writeReport(agentRoot, { ...record, status: "closed", closedAt: new Date(now).toISOString() })
         emitNervesEvent({ component: "senses", event: "senses.failure_report_closed", message: "closed a failure report after its fix went live", meta: { reportId: record.id, version: record.resolution!.version } })
