@@ -425,6 +425,23 @@ fn a_card_in_a_text_chat_arrives_as_numbered_text_and_is_recorded_in_that_conver
 }
 
 #[test]
+fn a_card_answers_one_message_inline_only_when_the_agent_names_it() {
+    let world = World::new();
+    world.send("desk", &card("imessage", "chat-1", json!({})));
+    world.send(
+        "desk",
+        &card("imessage", "chat-2", json!({"in_reply_to": "msg-5"})),
+    );
+    let targets: Vec<Option<String>> = world
+        .imessage_out
+        .sent()
+        .into_iter()
+        .map(|p| p.in_reply_to)
+        .collect();
+    assert_eq!(targets, [None, Some("msg-5".into())]);
+}
+
+#[test]
 fn a_reply_with_an_option_number_reaches_the_turn_marked_with_the_pick_once() {
     let world = World::new();
     world.send("desk", &card("imessage", "chat-2", json!({})));

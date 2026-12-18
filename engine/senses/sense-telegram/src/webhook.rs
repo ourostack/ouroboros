@@ -121,7 +121,6 @@ impl Webhook {
             update_id,
             mut params,
             callback_query_id,
-            message_id,
         } = parsed
         else {
             return (200, None, "ignored");
@@ -130,10 +129,6 @@ impl Webhook {
             return (200, None, "duplicate");
         }
         resolve_tokenized_callback(&self.handler, &mut params);
-        if let Some(mid) = message_id.as_deref() {
-            self.handler
-                .observe_inbound(&params.conversation_id, params.thread_id.as_deref(), mid);
-        }
         match self.sink.send_inbound(&params) {
             Ok(_) => {
                 lock(&self.seen).insert(update_id);
@@ -297,16 +292,8 @@ pub fn run_poll_loop(
                             update_id,
                             mut params,
                             callback_query_id,
-                            message_id,
                         } => {
                             resolve_tokenized_callback(handler, &mut params);
-                            if let Some(mid) = message_id.as_deref() {
-                                handler.observe_inbound(
-                                    &params.conversation_id,
-                                    params.thread_id.as_deref(),
-                                    mid,
-                                );
-                            }
                             if sink.send_inbound(&params).is_ok() {
                                 if let Some(cq) = callback_query_id.as_deref() {
                                     api.answer_callback_query(cq, Some("Received"));

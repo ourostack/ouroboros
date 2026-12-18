@@ -133,7 +133,7 @@ fn a_photo_goes_out_alone_as_its_staged_copy() {
     let id = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "", &media, "k-photo")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "", &media, "k-photo")
         .unwrap();
     assert_eq!(id, "ext-1");
     let sent = w.sense.outbound.lock().unwrap().clone();
@@ -157,7 +157,14 @@ fn a_caption_goes_with_its_photo() {
     let media = w.prepare(&[file(&w.file("box.jpg", JPEG))]);
     w.rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "Your package came", &media, "k-cap")
+        .send_proactive_with_attachments(
+            "chat",
+            "dm-owner",
+            None,
+            "Your package came",
+            &media,
+            "k-cap",
+        )
         .unwrap();
     let sent = w.sense.outbound.lock().unwrap().clone();
     assert_eq!(sent[0].text, "Your package came");
@@ -179,7 +186,7 @@ fn the_journal_keeps_the_staged_path_not_the_bytes() {
     let media = w.prepare(&[file(&w.file("scan.png", &big))]);
     w.rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "scan", &media, "k-journal")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "scan", &media, "k-journal")
         .unwrap();
     let payload = w
         .rig
@@ -201,7 +208,7 @@ fn the_journal_keeps_the_staged_path_not_the_bytes() {
     let again = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "scan", &media, "k-journal")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "scan", &media, "k-journal")
         .unwrap();
     assert_eq!(again, "ext-1");
     assert_eq!(w.sense.outbound.lock().unwrap().len(), 1);
@@ -220,7 +227,7 @@ fn text_only_sends_still_work_and_an_empty_send_is_refused() {
     let err = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "  ", &[], "k-empty")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "  ", &[], "k-empty")
         .unwrap_err();
     assert_eq!(
         err,
@@ -236,7 +243,7 @@ fn a_sense_that_cannot_upload_refuses_files_before_journaling() {
     let err = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "look", &media, "k-noupload")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "look", &media, "k-noupload")
         .unwrap_err();
     assert_eq!(
         err,
@@ -505,7 +512,14 @@ fn a_link_swapped_in_after_staging_is_refused_at_send() {
         let err = w
             .rig
             .host
-            .send_proactive_with_attachments("chat", "dm-owner", "", &media, &format!("k-{i}"))
+            .send_proactive_with_attachments(
+                "chat",
+                "dm-owner",
+                None,
+                "",
+                &media,
+                &format!("k-{i}"),
+            )
             .unwrap_err();
         assert!(
             err.starts_with("attachment `p.png` is not ready to send: "),
@@ -527,7 +541,7 @@ fn a_copy_the_host_did_not_stage_is_refused_at_send() {
     let err = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "", &[forged], "k-forged")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "", &[forged], "k-forged")
         .unwrap_err();
     assert_eq!(
         err,
@@ -540,7 +554,7 @@ fn a_copy_the_host_did_not_stage_is_refused_at_send() {
     let err = w
         .rig
         .host
-        .send_proactive_with_attachments("chat", "dm-owner", "", &media, "k-changed")
+        .send_proactive_with_attachments("chat", "dm-owner", None, "", &media, "k-changed")
         .unwrap_err();
     assert!(err.contains("the staged copy changed"), "{err}");
 

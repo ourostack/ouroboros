@@ -134,7 +134,7 @@ fn a_reply_to_the_agents_message_quotes_it() {
     chat.reply(DM, "dana-ext", "in-2", "tacos!", "sent-1");
     assert_eq!(
         chat.last(),
-        "[replying to you: \"Pasta at 7, or tacos?\"]\ntacos!"
+        "[replying to you: \"Pasta at 7, or tacos?\" (message sent-1)]\ntacos!"
     );
     chat.client.shutdown();
 }
@@ -146,7 +146,7 @@ fn a_reply_to_their_own_message_says_so() {
     chat.reply(DM, "dana-ext", "in-2", "still wondering", "in-1");
     assert_eq!(
         chat.last(),
-        "[replying to their own message: \"what's for dinner?\"]\nstill wondering"
+        "[replying to their own message: \"what's for dinner?\" (message in-1)]\nstill wondering"
     );
     chat.client.shutdown();
 }
@@ -166,11 +166,14 @@ fn in_a_group_the_quoted_author_is_named_from_the_friend_directory() {
     chat.reply(group, "dana-ext", "in-2", "me", "in-1");
     assert_eq!(
         chat.last(),
-        "[replying to someone else: \"who's bringing chips?\"]\nme"
+        "[replying to someone else: \"who's bringing chips?\" (message in-1)]\nme"
     );
     chat.say(group, "dana-ext", "in-3", "and salsa", json!({}));
     chat.reply(group, "stranger-ext", "in-4", "great", "in-3");
-    assert_eq!(chat.last(), "[replying to dana: \"and salsa\"]\ngreat");
+    assert_eq!(
+        chat.last(),
+        "[replying to dana: \"and salsa\" (message in-3)]\ngreat"
+    );
     chat.client.shutdown();
 }
 
@@ -198,15 +201,15 @@ fn a_quote_the_sense_reports_is_used_as_is() {
     let cases = [
         (
             json!({"message_id": "x-1", "text": "see you at 6", "from_me": true}),
-            "[replying to you: \"see you at 6\"]\nyes",
+            "[replying to you: \"see you at 6\" (message x-1)]\nyes",
         ),
         (
             json!({"message_id": "x-2", "text": "lunch?", "sender_external_id": "dana-ext"}),
-            "[replying to their own message: \"lunch?\"]\nyes",
+            "[replying to their own message: \"lunch?\" (message x-2)]\nyes",
         ),
         (
             json!({"message_id": "x-3", "text": "anyone?"}),
-            "[replying to a message: \"anyone?\"]\nyes",
+            "[replying to a message: \"anyone?\" (message x-3)]\nyes",
         ),
         (
             json!({"message_id": 42, "text": "   "}),
@@ -232,11 +235,14 @@ fn quotes_and_ids_with_quote_marks_are_looked_up_as_data() {
     let chat = Chat::open("it's 'fine'");
     chat.say(conv, "dana-ext", "in-'1", "is it?", json!({}));
     chat.reply(conv, "dana-ext", "in-2", "really", "sent-1");
-    assert_eq!(chat.last(), "[replying to you: \"it's 'fine'\"]\nreally");
+    assert_eq!(
+        chat.last(),
+        "[replying to you: \"it's 'fine'\" (message sent-1)]\nreally"
+    );
     chat.reply(conv, "dana-ext", "in-3", "hmm", "in-'1");
     assert_eq!(
         chat.last(),
-        "[replying to their own message: \"is it?\"]\nhmm"
+        "[replying to their own message: \"is it?\" (message in-'1)]\nhmm"
     );
     assert!(
         !chat
@@ -265,20 +271,20 @@ fn a_reply_to_a_photo_the_agent_sent_names_the_file() {
         .prepare_attachments(&[file], &ReadScope::Within(vec![dir]))
         .unwrap();
     let id = host
-        .send_proactive_with_attachments("imessage", DM, "", &media, "k-photo")
+        .send_proactive_with_attachments("imessage", DM, None, "", &media, "k-photo")
         .unwrap();
     let captioned = host
-        .send_proactive_with_attachments("imessage", DM, "the trend", &media, "k-caption")
+        .send_proactive_with_attachments("imessage", DM, None, "the trend", &media, "k-caption")
         .unwrap();
     chat.reply(DM, "dana-ext", "in-1", "love it", &id);
     assert_eq!(
         chat.last(),
-        "[replying to you: \"[attachment: chart.png]\"]\nlove it"
+        "[replying to you: \"[attachment: chart.png]\" (message sent-1)]\nlove it"
     );
     chat.reply(DM, "dana-ext", "in-2", "why down?", &captioned);
     assert_eq!(
         chat.last(),
-        "[replying to you: \"the trend [attachment: chart.png]\"]\nwhy down?"
+        "[replying to you: \"the trend [attachment: chart.png]\" (message sent-2)]\nwhy down?"
     );
     chat.client.shutdown();
 }

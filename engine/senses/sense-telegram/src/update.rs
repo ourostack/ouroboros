@@ -13,7 +13,6 @@ pub enum ParsedUpdate {
         update_id: u64,
         params: Box<InboundParams>,
         callback_query_id: Option<String>,
-        message_id: Option<String>,
     },
     Ignored {
         update_id: u64,
@@ -130,36 +129,41 @@ fn parse_message(
         .and_then(Value::as_u64)
         .map(|s| s.saturating_mul(1000))
         .unwrap_or(now_ms);
+    // A forum topic is where the message lives; a reply only names the message it answers.
+    // Telegram marks every message in a topic as a reply to the topic's first message.
     let thread_id = msg
         .get("message_thread_id")
         .and_then(Value::as_i64)
-        .or_else(|| {
-            msg.get("reply_to_message")
-                .and_then(|r| r.get("message_id"))
-                .and_then(Value::as_i64)
-        })
-        .map(|id| id.to_string());
+        .filter(|_| msg.get("is_topic_message").and_then(Value::as_bool) == Some(true));
+    let replied_to = msg
+        .get("reply_to_message")
+        .and_then(|r| r.get("message_id"))
+        .and_then(Value::as_i64)
+        .filter(|id| Some(*id) != thread_id);
 
+    let mut transport_meta = json!({
+        "update_id": update_id,
+        "message_id": message_id,
+        "chat_type": chat_type,
+        "edited": edited,
+    });
+    if let Some(id) = replied_to {
+        transport_meta["reply_to"] = json!({ "message_id": id.to_string() });
+    }
     let kind_tag = if edited { "edit" } else { "msg" };
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: None,
-        message_id: Some(message_id.to_string()),
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:{kind_tag}:{message_id}"),
             transport: TRANSPORT.into(),
             conversation_id: chat_id.to_string(),
-            thread_id,
+            thread_id: thread_id.map(|id| id.to_string()),
             sender_external_id: sender_id.to_string(),
             sent_at,
             content_blocks: vec![ContentBlock::Text { text }],
             attachments: vec![],
-            transport_meta: json!({
-                "update_id": update_id,
-                "message_id": message_id,
-                "chat_type": chat_type,
-                "edited": edited,
-            }),
+            transport_meta,
         }),
     })
 }
@@ -199,7 +203,6 @@ fn parse_reaction(
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: None,
-        message_id: None,
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:react:{message_id}"),
             transport: TRANSPORT.into(),
@@ -261,7 +264,6 @@ fn parse_callback_query(
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: Some(cq_id.into()),
-        message_id: None,
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:cb:{cq_id}"),
             transport: TRANSPORT.into(),

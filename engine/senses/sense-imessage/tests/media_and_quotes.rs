@@ -50,7 +50,7 @@ fn an_inline_reply_names_the_message_it_answers() {
     let p = parse(message(json!({"threadOriginatorGuid": "msg-1"}))).unwrap();
     assert_eq!(p.thread_id.as_deref(), Some("msg-1"));
     assert_eq!(p.transport_meta["reply_to"], json!({"message_id": "msg-1"}));
-    assert_eq!(p.transport_meta["message_guid"], "msg-2");
+    assert_eq!(p.transport_meta["message_id"], "msg-2");
 }
 
 #[test]
@@ -198,6 +198,7 @@ impl BlueBubbles {
 
 fn message_with(key: &str, text: &str, files: &[(&str, &Path)]) -> OutboundParams {
     OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
             seq: 1,

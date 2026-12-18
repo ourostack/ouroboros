@@ -410,3 +410,39 @@ fn a_retried_call_sends_once_but_a_changed_file_sends_again() {
     );
     assert_eq!(w.sent().len(), 2);
 }
+
+#[test]
+fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
+    let w = World::new();
+    let call = |text: &str, extra: Value| {
+        let mut call = json!({"sense": "imessage", "conversation_id": CHAT, "text": text});
+        for (key, value) in extra.as_object().unwrap() {
+            call[key] = value.clone();
+        }
+        call
+    };
+    w.send("owner", call("On it.", json!({}))).receipt();
+    w.send(
+        "owner",
+        call("Yes, Friday.", json!({"in_reply_to": " msg-5 "})),
+    )
+    .receipt();
+    // The same words answering another message are another message, not a retry.
+    w.forget("owner");
+    w.send(
+        "owner",
+        call("Yes, Friday.", json!({"in_reply_to": "msg-6"})),
+    )
+    .receipt();
+    let targets: Vec<Option<String>> = w.sent().into_iter().map(|p| p.in_reply_to).collect();
+    assert_eq!(targets, [None, Some("msg-5".into()), Some("msg-6".into())]);
+
+    let refusal = w.send("owner", call("hm", json!({"in_reply_to": 7})));
+    assert!(
+        refusal
+            .refusal()
+            .contains("`in_reply_to` must be a message id"),
+        "{}",
+        refusal.refusal()
+    );
+}

@@ -8,7 +8,6 @@ use ouro_chat_sense::chunk::chunk_markdown;
 use ouro_chat_sense::format::mobile_format;
 use ouro_chat_sense::reaction::to_emoji;
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
-use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
@@ -104,7 +103,8 @@ impl<T> BoundedMap<T> {
 
 struct Stream {
     chat_id: String,
-    reply_to: Option<String>,
+    /// The forum topic the stream's messages go in.
+    thread_id: Option<String>,
     message_id: String,
     session: StreamSession,
     on_screen: String,
@@ -126,7 +126,6 @@ pub struct TelegramHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
-    replies: Mutex<ReplyMap>,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
@@ -146,7 +145,6 @@ impl TelegramHandler {
             telemetry,
             shutdown,
             paused: AtomicBool::new(false),
-            replies: Mutex::new(ReplyMap::new(4096)),
             receipts: Mutex::new(BoundedMap::new(4096)),
             callbacks: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
@@ -159,23 +157,6 @@ impl TelegramHandler {
     pub fn resolve_callback(&self, data: &str) -> Option<(Decision, String, String)> {
         let tok = data.strip_prefix("ouro:tok:")?;
         lock(&self.callbacks).get(tok).cloned()
-    }
-
-    pub fn observe_inbound(&self, chat_id: &str, thread_id: Option<&str>, message_id: &str) {
-        lock(&self.replies).observe(
-            ThreadKey {
-                conversation_id: chat_id.into(),
-                thread_id: thread_id.map(str::to_string),
-            },
-            message_id,
-        );
-    }
-
-    fn reply_to(&self, chat_id: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies).reply_to(&ThreadKey {
-            conversation_id: chat_id.into(),
-            thread_id: thread_id.map(str::to_string),
-        })
     }
 
     fn render(&self, text: &str) -> Vec<String> {
@@ -200,7 +181,6 @@ impl TelegramHandler {
         if parts.iter().all(|s| s.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
         let mut first_id = String::new();
         for (idx, part) in parts.iter().enumerate() {
             let kb = if idx + 1 == parts.len() {
@@ -210,8 +190,13 @@ impl TelegramHandler {
             };
             let id = self.api.send_message(
                 &p.conversation_id,
+                p.thread_id.as_deref(),
                 part,
-                if idx == 0 { reply_to.as_deref() } else { None },
+                if idx == 0 {
+                    p.in_reply_to.as_deref()
+                } else {
+                    None
+                },
                 kb,
             )?;
             if idx == 0 {
@@ -240,13 +225,16 @@ impl TelegramHandler {
             .map(|t| self.render(t).swap_remove(0))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "\u{2026}".into());
-        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
-        let msg_id =
-            self.api
-                .send_message(&p.conversation_id, &first, reply_to.as_deref(), None)?;
+        let msg_id = self.api.send_message(
+            &p.conversation_id,
+            p.thread_id.as_deref(),
+            &first,
+            p.in_reply_to.as_deref(),
+            None,
+        )?;
         let stream = Stream {
             chat_id: p.conversation_id.clone(),
-            reply_to,
+            thread_id: p.thread_id.clone(),
             message_id: msg_id.clone(),
             session,
             on_screen: first,
@@ -344,9 +332,13 @@ impl TelegramHandler {
         }
         while s.extra_sent + 1 < parts.len() {
             let idx = s.extra_sent + 1;
-            let _ = self
-                .api
-                .send_message(&s.chat_id, &parts[idx], s.reply_to.as_deref(), None)?;
+            let _ = self.api.send_message(
+                &s.chat_id,
+                s.thread_id.as_deref(),
+                &parts[idx],
+                None,
+                None,
+            )?;
             s.extra_sent += 1;
         }
         Ok(())
@@ -820,6 +812,7 @@ mod tests {
 
     fn params(kind: OutboundKind, key: &str, sid: &str, text: &str) -> OutboundParams {
         OutboundParams {
+            in_reply_to: None,
             meta: HostMeta {
                 nonce: "n".into(),
                 seq: 1,
@@ -854,22 +847,33 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_quotes_a_message_only_inside_a_thread_and_only_on_its_first_part() {
+    fn a_message_stays_in_its_topic_and_quotes_only_the_message_the_agent_names_once() {
         let api = MockApi::start();
         let (h, _) = handler(&api);
-        h.observe_inbound("500", None, "7");
         h.outbound(params(OutboundKind::Message, "top", "", "hi"))
             .unwrap();
-        h.observe_inbound("500", Some("9"), "10");
-        let mut threaded = params(OutboundKind::Message, "in", "", &"word ".repeat(1_000));
-        threaded.thread_id = Some("9".into());
-        h.outbound(threaded).unwrap();
-        let quoted: Vec<Value> = lock(&api.bodies)
+        let mut quoting = params(OutboundKind::Message, "in", "", &"word ".repeat(1_000));
+        quoting.thread_id = Some("9".into());
+        quoting.in_reply_to = Some("10".into());
+        h.outbound(quoting).unwrap();
+        let placed: Vec<(Value, Value)> = lock(&api.bodies)
             .iter()
             .filter(|(m, _)| m == "sendMessage")
-            .map(|(_, b)| b["reply_parameters"]["message_id"].clone())
+            .map(|(_, b)| {
+                (
+                    b["message_thread_id"].clone(),
+                    b["reply_parameters"]["message_id"].clone(),
+                )
+            })
             .collect();
-        assert_eq!(quoted, [Value::Null, json!(10), Value::Null]);
+        assert_eq!(
+            placed,
+            [
+                (Value::Null, Value::Null),
+                (json!(9), json!(10)),
+                (json!(9), Value::Null)
+            ]
+        );
     }
 
     #[test]

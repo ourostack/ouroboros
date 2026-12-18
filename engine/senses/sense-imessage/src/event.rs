@@ -136,7 +136,7 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
                 attachments: vec![],
                 transport_meta: json!({
                     "event_type": event_type,
-                    "message_guid": guid,
+                    "message_id": guid,
                     "is_group": is_group,
                     "participants": participants,
                     "reaction": reaction,
@@ -177,7 +177,7 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
 
     let mut transport_meta = json!({
         "event_type": event_type,
-        "message_guid": guid,
+        "message_id": guid,
         "is_group": is_group,
         "participants": participants,
     });

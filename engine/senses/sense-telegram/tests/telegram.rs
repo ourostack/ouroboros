@@ -77,6 +77,49 @@ fn parses_callback_approval_and_atomic_offset_store_fails_loud_on_corruption() {
 }
 
 #[test]
+fn a_forum_topic_places_a_message_and_a_reply_only_names_what_it_answers() {
+    let inbound = |msg: serde_json::Value| {
+        let mut msg = msg;
+        msg["chat"] = json!({"id": -100, "type": "supergroup"});
+        msg["from"] = json!({"id": 99});
+        msg["text"] = json!("hi");
+        let upd = json!({"update_id": 7, "message": msg});
+        let ParsedUpdate::Inbound { params, .. } = parse_update(&upd, 1000).unwrap() else {
+            panic!("expected inbound message");
+        };
+        (
+            params.thread_id,
+            params.transport_meta.get("reply_to").cloned(),
+        )
+    };
+    // A plain reply stays in the chat and names the message it answers.
+    assert_eq!(
+        inbound(json!({"message_id": 5, "reply_to_message": {"message_id": 3}})),
+        (None, Some(json!({"message_id": "3"})))
+    );
+    // In a topic, the reply to the topic's first message is only Telegram marking the topic.
+    assert_eq!(
+        inbound(
+            json!({"message_id": 6, "message_thread_id": 2, "is_topic_message": true,
+            "reply_to_message": {"message_id": 2}})
+        ),
+        (Some("2".into()), None)
+    );
+    assert_eq!(
+        inbound(
+            json!({"message_id": 8, "message_thread_id": 2, "is_topic_message": true,
+            "reply_to_message": {"message_id": 6}})
+        ),
+        (Some("2".into()), Some(json!({"message_id": "6"})))
+    );
+    // A thread id outside a forum topic places nothing.
+    assert_eq!(
+        inbound(json!({"message_id": 9, "message_thread_id": 4})),
+        (None, None)
+    );
+}
+
+#[test]
 fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete() {
     let (tg_addr, tg_calls) = start_mock_tg().unwrap();
     let (host, connector) = MockHost::new("tok-tg", Limits::default(), true);
@@ -128,6 +171,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
         transport: "telegram".into(),
         conversation_id: "8888".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: String::new(),
@@ -205,6 +249,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
         transport: "telegram".into(),
         conversation_id: "8888".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::StreamStart,
         stream_id: Some("tg-s1".into()),
         text: "Drafting".into(),
@@ -225,6 +270,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
         transport: "telegram".into(),
         conversation_id: "8888".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::StreamFinal,
         stream_id: Some("tg-s1".into()),
         text: "Final Telegram reply.".into(),
@@ -255,6 +301,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
         transport: "telegram".into(),
         conversation_id: "8888".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: String::new(),

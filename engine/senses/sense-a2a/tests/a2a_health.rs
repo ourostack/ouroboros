@@ -168,6 +168,7 @@ fn reply(rig: &Rig, id: u64, to: &str) -> bool {
         transport: "a2a".into(),
         conversation_id: to.into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "on my way".into(),

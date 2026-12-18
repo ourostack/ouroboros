@@ -206,9 +206,7 @@ impl TeamsHandler {
         if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let reply_to = self
-            .hub
-            .reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let reply_to = reply_target(p);
         let mut ids = self.posted(&p.idempotency_key);
         for (i, part) in parts.iter().enumerate().skip(ids.len()) {
             let activity = with_card(
@@ -260,9 +258,7 @@ impl TeamsHandler {
             .map(|t| self.render(t).swap_remove(0))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "\u{2026}".into());
-        let reply_to = self
-            .hub
-            .reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let reply_to = reply_target(p);
         let activity = BotApi::message_activity(
             &p.conversation_id,
             conv,
@@ -795,6 +791,12 @@ impl SenseHandler for TeamsHandler {
     }
 }
 
+/// The activity a post answers. A channel post goes in its thread, under the thread's root; a
+/// chat message answers the message the agent named, else goes out top-level.
+fn reply_target(p: &OutboundParams) -> Option<String> {
+    p.thread_id.clone().or_else(|| p.in_reply_to.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +854,7 @@ mod tests {
 
     fn params(kind: OutboundKind, key: &str, ui: Option<ComposedUi>) -> OutboundParams {
         OutboundParams {
+            in_reply_to: None,
             meta: HostMeta {
                 nonce: "n".into(),
                 seq: 1,

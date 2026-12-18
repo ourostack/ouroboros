@@ -4665,6 +4665,10 @@ impl Daemon {
                 "reply_to: {}",
                 neutralize_turn_context_tags(&args.to_string())
             ));
+            if let Some(id) = &to.message_id {
+                // What `in_reply_to` takes to answer this message inline.
+                lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
+            }
         }
         match (
             req.sender_name

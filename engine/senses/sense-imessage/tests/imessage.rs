@@ -142,13 +142,14 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         .unwrap();
     assert_eq!(echoed.into_string().unwrap(), "duplicate");
 
-    // Outbound message + reaction roundtrip from host to mock BlueBubbles REST API.
+    // Outbound message, an inline reply the agent asked for, + reaction roundtrip to BlueBubbles.
     let out = OutboundParams {
         meta: host.meta(),
         idempotency_key: "out-1".into(),
         transport: "imessage".into(),
         conversation_id: "iMessage;-;+15550199".into(),
         thread_id: Some("root-1".into()),
+        in_reply_to: Some("msg-in-1".into()),
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Hello back!".into(),
@@ -220,6 +221,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         transport: "imessage".into(),
         conversation_id: "iMessage;-;+15550199".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::StreamStart,
         stream_id: Some("stream-bb-1".into()),
         text: "Thinking...".into(),
@@ -240,6 +242,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         transport: "imessage".into(),
         conversation_id: "iMessage;-;+15550199".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::StreamFinal,
         stream_id: Some("stream-bb-1".into()),
         text: "Final complete answer.".into(),
@@ -316,6 +319,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         transport: "imessage".into(),
         conversation_id: chat_guid.into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Proactive check-in".into(),
@@ -439,6 +443,7 @@ fn send_outbound(
         transport: "imessage".into(),
         conversation_id: "iMessage;-;+15550100002".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: text.into(),
@@ -831,6 +836,7 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconne
     assert_eq!(count_typing("POST"), 2);
     handler
         .outbound(OutboundParams {
+            in_reply_to: None,
             meta: ouro_sense_sdk::HostMeta {
                 nonce: "n".into(),
                 seq: 2,
@@ -1056,6 +1062,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         transport: "imessage".into(),
         conversation_id: "iMessage;-;+15550188888".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Here is the chart".into(),
@@ -1350,6 +1357,7 @@ fn stream_handler(addr: std::net::SocketAddr) -> Result<sense_imessage::IMessage
 
 fn stream_frame(kind: OutboundKind, key: &str, text: &str) -> OutboundParams {
     OutboundParams {
+        in_reply_to: None,
         meta: ouro_sense_sdk::HostMeta {
             nonce: "n".into(),
             seq: 1,
@@ -1531,8 +1539,8 @@ impl sense_imessage::InboundSink for Forwarded {
 
 #[test]
 fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_open() {
-    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig};
-    use sense_imessage::{ShutdownSignal, Webhook, WebhookConfig};
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig};
+    use sense_imessage::{Webhook, WebhookConfig};
 
     // BlueBubbles answers the trip chat's lookup and fails every other chat's.
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -1566,12 +1574,6 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
         .unwrap(),
     );
     let telemetry = Arc::new(ouro_sense_sdk::MemorySink::default());
-    let handler = Arc::new(IMessageHandler::new(
-        Arc::clone(&api),
-        OutboundConfig::default(),
-        Arc::new(NullSink),
-        Arc::new(ShutdownSignal::default()),
-    ));
     let sink = Arc::new(Forwarded::default());
     let staging = tempfile::tempdir().unwrap();
     let webhook = Webhook::new(
@@ -1581,7 +1583,6 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
             max_attachment_bytes: 1024,
         },
         api,
-        handler,
         Arc::clone(&sink) as Arc<dyn sense_imessage::InboundSink>,
         Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
     );

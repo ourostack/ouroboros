@@ -87,9 +87,12 @@ impl TelegramApi {
         }
     }
 
+    /// Sends `text` into the chat, in forum topic `thread` when given, as a quoted reply to
+    /// `reply_to` when given.
     pub fn send_message(
         &self,
         chat_id: &str,
+        thread: Option<&str>,
         text: &str,
         reply_to: Option<&str>,
         inline_keyboard: Option<Value>,
@@ -99,6 +102,9 @@ impl TelegramApi {
             "text": text,
         });
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(topic) = thread.and_then(|s| s.parse::<i64>().ok()) {
+                obj.insert("message_thread_id".into(), json!(topic));
+            }
             if let Some(reply) = reply_to.and_then(|s| s.parse::<i64>().ok()) {
                 obj.insert("reply_parameters".into(), json!({"message_id": reply}));
             }
