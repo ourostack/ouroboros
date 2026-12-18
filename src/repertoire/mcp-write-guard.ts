@@ -13,8 +13,8 @@ import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
 
-/** MCP tools whose applied writes are family-only, and which stamp the caller. */
-export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile"])
+/** MCP tools whose applied writes are family-only, and which stamp the caller for their audit line. */
+export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile", "media_blocklist"])
 
 export type Rung = "family" | "friend"
 
@@ -27,10 +27,14 @@ const applies = (args: Record<string, unknown>): boolean => args.dry_run !== tru
  * The family-only column of the rung table: for each tool, the argument a friend may not use, and when a call uses it.
  * media_manual_import's family-only case (an import that replaces a file) is known only to the tool, so it gets the rung stamped.
  */
-export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string; used: (args: Record<string, unknown>) => boolean }>> = {
+export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string | ((args: Record<string, unknown>) => string); used: (args: Record<string, unknown>) => boolean }>> = {
   media_quality_profile: { argument: "dry_run", used: applies },
   media_release_profile: { argument: "dry_run", used: applies },
-  media_blocklist: { argument: "remove_ids", used: (args) => nonEmpty(args.remove_ids) },
+  // Taking a release off the blocklist, or deleting a file on the shelf (reject_file with the owner's words), is family-only; a friend may still preview a reject_file.
+  media_blocklist: {
+    argument: (args) => (nonEmpty(args.remove_ids) ? "remove_ids" : "owner_words"),
+    used: (args) => nonEmpty(args.remove_ids) || (args.action === "reject_file" && nonEmpty(args.owner_words)),
+  },
   media_blocklist_stalled: { argument: "owner_words", used: (args) => nonEmpty(args.owner_words) },
   media_fill_missing: { argument: "retry_blocklisted", used: (args) => nonEmpty(args.retry_blocklisted) },
 }
@@ -69,8 +73,9 @@ export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean;
   const rung = callerRung(ctx)
   const familyOnly = FAMILY_ONLY_ARGUMENTS[toolName]
   if (familyOnly && rung === "friend" && familyOnly.used(args)) {
-    emitNervesEvent({ level: "warn", component: "repertoire", event: "mcp.write_refused_non_owner", message: "a family-only MCP argument was refused for a friend", meta: { tool: toolName, argument: familyOnly.argument } })
-    return { rejected: JSON.stringify({ result: "family_only", tool: toolName, argument: familyOnly.argument }) }
+    const argument = typeof familyOnly.argument === "function" ? familyOnly.argument(args) : familyOnly.argument
+    emitNervesEvent({ level: "warn", component: "repertoire", event: "mcp.write_refused_non_owner", message: "a family-only MCP argument was refused for a friend", meta: { tool: toolName, argument } })
+    return { rejected: JSON.stringify({ result: "family_only", tool: toolName, argument }) }
   }
   if (OWNER_ONLY_WRITE_TOOLS.has(toolName)) {
     args = { ...args, caller: caller.id ? `${caller.id}${caller.name ? ` (${caller.name})` : ""}` : "unknown" }

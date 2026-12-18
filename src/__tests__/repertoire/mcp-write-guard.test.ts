@@ -19,8 +19,8 @@ const ctxFor = (friendId: string, profileId = "sanctuary-agent-peer", name = "Fr
 const write = { kind: "movie", action: "set_upgrade", dry_run: false, owner_words: "do it" }
 
 describe("guardMcpArgs", () => {
-  it("only the media quality and release profile tools are owner-only", () => {
-    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile"])
+  it("only the media quality and release profile tools and the blocklist are owner-only", () => {
+    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile", "media_blocklist"])
   })
 
   it("lets the owner apply and stamps who asked, ignoring any caller the model wrote", () => {
@@ -64,7 +64,8 @@ describe("guardMcpArgs", () => {
       expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("replay-1", "sanctuary-owner") }), toolName).toMatchObject({ rejected: expect.stringContaining("no dry run") })
       // The owner never sees this refusal, so it must not become a hedge in the rehearsed reply.
       expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("replay-1", "sanctuary-owner") }), toolName).toMatchObject({ rejected: expect.stringMatching(/Nothing ran\..*leave this limit out of the reply/) })
-      expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("someone") }), toolName).toEqual({ args: {} })
+      // media_blocklist stamps the caller for its audit line.
+      expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("someone") }), toolName).toEqual({ args: toolName === "media_blocklist" ? { caller: "someone (Friend)" } : {} })
     }
   })
 
@@ -86,6 +87,8 @@ describe("guardMcpArgs", () => {
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: [7] }, "remove_ids"],
       // A bare id instead of a list is still a removal.
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: 7 }, "remove_ids"],
+      // Deleting a file on the shelf with the owner's words is family-only.
+      ["media_blocklist", { kind: "movie", service_id: 3, action: "reject_file", owner_words: "delete it" }, "owner_words"],
       ["media_blocklist_stalled", { kind: "series", owner_words: "yes remove it" }, "owner_words"],
       ["media_fill_missing", { series: "Bluey", retry_blocklisted: ["S01E02"] }, "retry_blocklisted"],
     ])("refuses a friend %s with %j, naming the argument", (toolName, args, argument) => {
@@ -98,6 +101,9 @@ describe("guardMcpArgs", () => {
       ["media_quality_profile", { kind: "movie", action: "set_upgrade", dry_run: true }],
       ["media_quality_profile", { kind: "movie", action: "read" }],
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: [] }],
+      // A reject_file without the owner's words only shows what it would remove.
+      ["media_blocklist", { kind: "movie", service_id: 3, action: "reject_file" }],
+      ["media_blocklist", { kind: "movie", service_id: 3, action: "list", owner_words: "delete it" }],
       ["media_blocklist_stalled", { kind: "series" }],
       ["media_blocklist_stalled", { kind: "series", owner_words: "  " }],
       ["media_blocklist_stalled", { kind: "series", owner_words: null }],

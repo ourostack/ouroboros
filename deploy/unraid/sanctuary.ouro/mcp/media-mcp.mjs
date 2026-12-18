@@ -870,7 +870,8 @@ async function mediaDiagnoseAndFix(a) {
     // Only a download that never started: a partial holds progress and is the owner's call.
     const stalled = (before.download.stalled_items ?? []).filter((i) => i.kind === "never_started")
     if (!stalled.length) return { action, result: "nothing_to_blocklist", before, after: null, human_action_required: false,
-                                  human_action_reason: "No download has been sitting at zero long enough to call it stalled. A partial download is not removed this way: ask the owner." }
+                                  human_action_reason: "No download has been sitting at zero long enough to call it stalled. A partial download is not removed this way: ask the owner.",
+                                  on_shelf: "A copy already on the shelf that is fake or bad is removed with media_blocklist action reject_file." }
     for (const item of stalled) {
       if (item.queue_id === null) continue
       const client = kind === "series" ? sonarr : radarr
@@ -1187,7 +1188,7 @@ export async function mediaBlocklistStalled(a) {
     return { result: "kept_downloads", kept, queue: queueReport(rows, a.kind),
              message: "Nothing removed. These downloads are not confirmed dead, and removing one deletes its progress. A partial download counts as dead only after two calls at least 30 minutes apart see no progress and no ETA; call again later to confirm. For missing episodes call media_fill_missing instead: it replaces a stalled download only when a seeded alternative exists. Pass owner_words only with the owner's own words asking to remove, clear or cancel this download; 'get them' is not that." }
   }
-  if (!targets.length) return { result: "nothing_to_blocklist", queue: queueReport(rows, a.kind) }
+  if (!targets.length) return { result: "nothing_to_blocklist", queue: queueReport(rows, a.kind), on_shelf: "A copy already on the shelf that is fake or bad is removed with media_blocklist action reject_file." }
   // A dry run returns the plan: no DELETE, no blocklist entry, no new search.
   if (a.dry_run === true) {
     return { result: "dry_run", would_remove: targets.map((r) => ({ queue_id: r.id, title: r.title ?? null, percent: pct(r) })), would_search_again: a.research !== false,
@@ -1448,6 +1449,12 @@ const blocklistReport = (rows) => rows.map((r) => ({ blocklist_id: r.id, title: 
 export async function mediaBlocklist(a) {
   if (!kindOk(a)) return invalidKind()
   if (a.service_id === undefined || a.service_id === null) return { result: "service_id_required" }
+  const action = a.action ?? "list"
+  if (action === "reject_file") return rejectFile(a)
+  if (action !== "list") return { result: "invalid_action", message: "action must be list or reject_file." }
+  for (const key of ["episode_ids", "research", "owner_words"]) {
+    if (a[key] !== undefined) return { result: "argument_for_reject_file", argument: key, message: `${key} is for action reject_file; action list takes kind, service_id and remove_ids.` }
+  }
   const serviceId = Number(a.service_id)
   const rows = await itemBlocklist(a.kind, serviceId)
   if (!Array.isArray(a.remove_ids) || !a.remove_ids.length) {
@@ -1459,6 +1466,188 @@ export async function mediaBlocklist(a) {
   await arrFor(a.kind)("/blocklist/bulk", { method: "DELETE", body: { ids: a.remove_ids.map(Number) } })
   const left = await itemBlocklist(a.kind, serviceId)
   return { result: "removed", removed: a.remove_ids, count: left.length, entries: blocklistReport(left) }
+}
+
+// ------------------------------------------------- reject a file on the shelf
+
+// A copy already imported that turns out fake or bad (a 26-minute "film", a cam, the wrong language): blocklist the
+// release it came from (the apps' history "mark as failed") and delete the file, keeping the item wanted, so a good copy
+// is still looked for and this one is never grabbed again. Radarr/Sonarr start a new search on their own when a grab is
+// marked failed and "redownload failed" is on; that is switched off for the one call and put back, so a search happens
+// only when the caller asks (research: true), and what the setting was is read back afterwards.
+
+const looseTitle = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9]+/gu, " ").trim()
+
+/**
+ * The grab that produced a file: the import event naming the file gives the download id, whose grab is the release.
+ * The file id decides when the app recorded one; the path only for an event without one, because an earlier copy at
+ * the same path came from a different download. Falls back to a grab with the file's scene name.
+ */
+export function grabForFile(history, file) {
+  const rows = Array.isArray(history) ? history : []
+  const imports = rows.filter((h) => h.eventType === "downloadFolderImported"
+    && (h.data?.fileId !== undefined && h.data?.fileId !== null ? String(h.data.fileId) === String(file.id) : Boolean(file.path) && h.data?.importedPath === file.path))
+  const downloadIds = new Set(imports.map((h) => h.downloadId).filter(Boolean))
+  const grabs = rows.filter((h) => h.eventType === "grabbed" && (downloadIds.has(h.downloadId)
+    || (!downloadIds.size && file.sceneName && looseTitle(h.sourceTitle) === looseTitle(file.sceneName))))
+  return grabs.sort((x, y) => Date.parse(y.date ?? 0) - Date.parse(x.date ?? 0))[0] ?? null
+}
+
+const grabView = (g) => (g ? { history_id: g.id, release: g.sourceTitle ?? null, indexer: g.data?.indexer ?? null, grabbed_at: g.date ?? null, download_id: g.downloadId ?? null } : null)
+const minutesOf = (runTime) => {
+  const m = /^(\d+):(\d+)(?::(\d+))?$/u.exec(String(runTime ?? ""))
+  if (!m) return null
+  return m[3] === undefined ? Number(m[1]) : Number(m[1]) * 60 + Number(m[2])
+}
+const fileView = (f, episodes = []) => ({ file_id: f.id, path: f.path ?? null, size_bytes: f.size ?? null, release: f.sceneName ?? f.relativePath ?? null,
+  runtime_minutes: minutesOf(f.mediaInfo?.runTime), ...(episodes.length ? { episodes: episodes.map((e) => ({ episode_id: e.id, code: sxe(e) })) } : {}) })
+
+/** Runs fn with the app's "redownload failed" switched off, and puts it back. Returns what fn returned and what happened to the setting. */
+async function withoutAutoRedownload(kind, fn) {
+  const arr = arrFor(kind)
+  const config = await arr("/config/downloadclient")
+  if (!config?.autoRedownloadFailed) return { out: await fn(), setting: { auto_redownload_failed: Boolean(config?.autoRedownloadFailed), paused: false } }
+  await arr(`/config/downloadclient/${config.id}`, { method: "PUT", body: { ...config, autoRedownloadFailed: false } })
+  let out
+  let failure = null
+  try { out = await fn() } catch (e) { failure = e }
+  let restoreError = null
+  try { await arr(`/config/downloadclient/${config.id}`, { method: "PUT", body: config }) } catch (e) { restoreError = e.message }
+  const after = restoreError ? null : await arr("/config/downloadclient").catch(() => null)
+  const setting = { auto_redownload_failed: true, paused: true, restored: !restoreError && after?.autoRedownloadFailed === true,
+    ...(restoreError ? { restore_error: restoreError } : {}) }
+  if (failure) { failure.setting = setting; throw failure }
+  return { out, setting }
+}
+
+async function rejectFile(a) {
+  const kind = a.kind
+  const serviceId = Number(a.service_id)
+  const arr = arrFor(kind)
+  const item = await getItem(kind, serviceId)
+  if (!item) return { result: "no_such_item", kind, service_id: serviceId }
+  let files
+  let episodeIds = []
+  if (kind === "movie") {
+    if (a.episode_ids !== undefined) return { result: "episode_ids_are_for_series", message: "A movie has one file; leave episode_ids out." }
+    if (!item.hasFile || !item.movieFile) return { result: "no_file_on_shelf", service_id: serviceId, title: item.title ?? null, monitored: item.monitored === true }
+    files = [{ file: item.movieFile, episodes: [] }]
+  } else {
+    episodeIds = Array.isArray(a.episode_ids) ? [...new Set(a.episode_ids.map(Number))] : []
+    if (!episodeIds.length) return { result: "episode_ids_required", message: "Name the episodes whose file is bad (episode_id from media_episodes)." }
+    const all = await seriesEpisodes(serviceId)
+    const own = new Map(all.map((e) => [e.id, e]))
+    const foreign = episodeIds.filter((id) => !own.has(id))
+    if (foreign.length) return { result: "episode_id_not_for_series", foreign_episode_ids: foreign }
+    const picked = episodeIds.map((id) => own.get(id))
+    const withoutFile = picked.filter((e) => !e.hasFile || !e.episodeFileId)
+    if (withoutFile.length) return { result: "no_file_on_shelf", series_id: serviceId, episodes: withoutFile.map((e) => ({ episode_id: e.id, code: sxe(e) })) }
+    const fileIds = [...new Set(picked.map((e) => e.episodeFileId))]
+    files = []
+    for (const fileId of fileIds) files.push({ file: await sonarr(`/episodefile/${fileId}`), episodes: picked.filter((e) => e.episodeFileId === fileId) })
+  }
+  const history = await (kind === "movie" ? radarr("/history/movie", { query: { movieId: serviceId } }) : sonarr("/history/series", { query: { seriesId: serviceId } }))
+  const plan = files.map(({ file, episodes }) => ({ ...fileView(file, episodes), grab: grabView(grabForFile(history, file)) }))
+  const title = item.title ?? null
+  const ownerWords = typeof a.owner_words === "string" ? a.owner_words.trim() : ""
+  if (!ownerWords) {
+    return { result: "owner_words_required", kind, service_id: serviceId, title, files: plan, research: a.research === true,
+      message: "Nothing was changed. This deletes the file(s) above and blocklists the release each came from; pass owner_words with the owner's own words asking to remove it." }
+  }
+
+  const steps = []
+  const step = async (name, fn) => {
+    try { const detail = await fn(); steps.push({ step: name, ok: true, ...(detail ? { detail } : {}) }); return true } catch (e) { steps.push({ step: name, ok: false, error: e.message }); return false }
+  }
+  // A season pack is one grab behind several files: it is marked failed once.
+  const grabIds = [...new Set(plan.map((f) => f.grab?.history_id).filter((id) => id !== undefined && id !== null))]
+  let setting = null
+  if (grabIds.length) {
+    try {
+      const done = await withoutAutoRedownload(kind, async () => {
+        for (const id of grabIds) await step(`blocklist release (history ${id})`, () => arr(`/history/failed/${id}`, { method: "POST" }))
+      })
+      setting = done.setting
+    } catch (e) {
+      setting = e.setting ?? null
+      steps.push({ step: "pause automatic re-search", ok: false, error: e.message })
+    }
+  }
+  // A file whose release could not be blocklisted stays: deleting it would leave the item wanted with the same fake still grabbable.
+  if (steps.some((x) => !x.ok)) {
+    const auditError = auditQualityChange({ at: new Date().toISOString(), tool: "media_blocklist", action: "reject_file", kind, service_id: serviceId, title,
+      files: plan, owner_words: ownerWords, owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", result: "not_rejected", steps })
+    return { result: "not_rejected", kind, service_id: serviceId, title, files: plan, steps, ...(setting ? { redownload_setting: setting } : {}),
+      ...(auditError ? { audit_error: auditError } : {}),
+      message: "The release could not be blocklisted, so no file was deleted: without the blocklist the same copy could be grabbed again. steps says what failed; call again once it is fixed." }
+  }
+  for (const f of plan) await step(`delete file ${f.file_id}`, () => arr(`/${kind === "movie" ? "moviefile" : "episodefile"}/${f.file_id}`, { method: "DELETE" }))
+  if (kind === "movie") {
+    await step("keep monitored", async () => {
+      const now = await radarr(`/movie/${serviceId}`)
+      if (now.monitored === true) return "already monitored"
+      await radarr(`/movie/${serviceId}`, { method: "PUT", body: { ...now, monitored: true } })
+      return "monitoring turned back on"
+    })
+  } else {
+    const wereOff = files.flatMap(({ episodes }) => episodes).filter((e) => e.monitored !== true).map((e) => e.id)
+    await step("keep monitored", () => sonarr("/episode/monitor", { method: "PUT", body: { episodeIds, monitored: true } })
+      .then(() => (wereOff.length ? `episodes monitored; turned on for ${wereOff.join(", ")}, which were off` : "episodes monitored")))
+  }
+  if (a.research === true) {
+    await step("search again", () => arr("/command", { method: "POST", body: kind === "movie" ? { name: "MoviesSearch", movieIds: [serviceId] } : { name: "EpisodeSearch", episodeIds } }).then((c) => `command ${c?.id ?? "queued"}`))
+  }
+
+  const auditError = auditQualityChange({ at: new Date().toISOString(), tool: "media_blocklist", action: "reject_file", kind, service_id: serviceId, title,
+    files: plan, owner_words: ownerWords, owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", steps })
+  // The same release may also have brought episodes that were not named; they keep their files, and the reply says so.
+  const downloadIds = new Set(plan.map((f) => f.grab?.download_id).filter(Boolean))
+  const alsoFromRelease = kind === "series"
+    ? [...new Set((Array.isArray(history) ? history : []).filter((h) => h.eventType === "grabbed" && downloadIds.has(h.downloadId) && h.episodeId !== undefined && !episodeIds.includes(h.episodeId)).map((h) => h.episodeId))]
+    : []
+  // Read back what the house now says, rather than trusting the calls above. A failed read-back is reported, not thrown: the changes above happened.
+  try {
+    return { ...(await readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title })),
+      ...(alsoFromRelease.length ? { also_from_this_release: { episode_ids: alsoFromRelease, note: "These episodes came from the same release and keep their files; name them in episode_ids to remove them too." } } : {}),
+      ...(auditError ? { audit_error: auditError } : {}) }
+  } catch (e) {
+    return { result: "partly_rejected", kind, service_id: serviceId, title, files: plan, steps, ...(setting ? { redownload_setting: setting } : {}),
+      read_back_error: e.message, ...(auditError ? { audit_error: auditError } : {}), owner_words_note: OWNER_WORDS_NOTE,
+      message: "The steps above ran, but reading the result back failed; check with media_play_or_resolve and media_blocklist before telling anyone it is gone." }
+  }
+}
+
+async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title }) {
+  const blocklist = await itemBlocklist(kind, serviceId)
+  const releases = new Set(plan.map((f) => looseTitle(f.grab?.release)).filter(Boolean))
+  const queue = await arr("/queue", { query: kind === "movie" ? { movieIds: serviceId } : { seriesIds: serviceId } }).catch(() => null)
+  const queueRows = (queue?.records ?? []).filter((r) => r[idKeyOf(kind)] === serviceId && (kind === "movie" || episodeIds.includes(r.episodeId)))
+  let after
+  if (kind === "movie") {
+    const now = await radarr(`/movie/${serviceId}`)
+    after = { file_on_shelf: now.hasFile === true, monitored: now.monitored === true }
+  } else {
+    const eps = (await seriesEpisodes(serviceId)).filter((e) => episodeIds.includes(e.id))
+    after = { file_on_shelf: eps.some((e) => e.hasFile), monitored: eps.every((e) => e.monitored === true), series_monitored: (await sonarr(`/series/${serviceId}`)).monitored === true }
+  }
+  const blocklisted = blocklist.filter((r) => releases.has(looseTitle(r.sourceTitle)))
+  const checks = {
+    file_gone: !after.file_on_shelf,
+    release_blocklisted: grabIds.length ? blocklisted.length > 0 : null,
+    still_monitored: after.monitored,
+    nothing_regrabbed: a.research === true ? null : queueRows.length === 0,
+    ...(setting?.paused ? { redownload_setting_restored: setting.restored } : {}),
+  }
+  const ok = steps.every((x) => x.ok) && Object.values(checks).every((v) => v !== false)
+  return {
+    result: ok ? "rejected" : "partly_rejected", kind, service_id: serviceId, title, files: plan, steps, checks, after,
+    blocklist_entries: blocklistReport(blocklisted), queue: queueRows.map((r) => ({ title: r.title ?? null, status: r.status ?? null })),
+    ...(setting ? { redownload_setting: setting } : {}),
+    ...(grabIds.length ? {} : { no_grab_found: "No grab in the history produced this file (imported by hand?), so there was no release to blocklist; the file was still deleted." }),
+    owner_words_note: OWNER_WORDS_NOTE,
+    next_step: a.research === true ? "A new search was started; media_queue shows what it grabs."
+      : `It stays wanted and will be grabbed when a good release appears. Pass research: true to search now.${kind === "series" && !after.series_monitored ? " The series itself is not monitored, so Sonarr will not look on its own; media_monitor can change that." : ""}`,
+  }
 }
 
 async function previewRows(seriesId, downloadId) {
@@ -2377,11 +2566,16 @@ const TOOL_LIST = [
   },
   {
     name: "media_blocklist",
-    description: "List the blocklist for a series or movie in Sonarr/Radarr, and optionally remove entries (remove_ids) so the release can be grabbed again. Each id must belong to the item; a foreign id removes nothing.",
+    description: "The blocklist of a series or movie in Sonarr/Radarr: releases it will not grab again. action list (default) lists it, and remove_ids takes entries off so the release can be grabbed again (each id must belong to the item). action reject_file is for a copy already on the shelf that is fake or bad (a film that plays 26 minutes, a cam, the wrong language): it blocklists the release the file came from, deletes the file, keeps the movie or episodes monitored so a good copy is still wanted, and starts no new search unless research is true. Series: name the episodes in episode_ids. Without owner_words it changes nothing and shows the files, sizes, runtimes and releases it would remove; with the owner's words it acts and reads back file_gone, release_blocklisted, still_monitored and nothing_regrabbed.",
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: ["series", "movie"] },
-      service_id: { type: "number" },
-      remove_ids: { type: "array", items: { type: "number" } },
+      service_id: { type: "number", description: "Radarr movie id or Sonarr series id (media_search returns it)." },
+      action: { type: "string", enum: ["list", "reject_file"], description: "Default list." },
+      remove_ids: { type: "array", items: { type: "number" }, description: "list: blocklist ids to take off." },
+      episode_ids: { type: "array", items: { type: "number" }, description: "reject_file, series only: the episodes whose file is bad (from media_episodes)." },
+      research: { type: "boolean", description: "reject_file: search for another release straight away. Default false: it stays wanted and is grabbed when a good release appears." },
+      owner_words: { type: "string", description: "reject_file: the owner's own words asking to remove this copy. Without it nothing is deleted." },
+      caller: { type: "string", description: "Filled in by the runtime for the audit line; leave it out." },
     }, required: ["kind", "service_id"] },
   },
   {

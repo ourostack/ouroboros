@@ -664,6 +664,7 @@ describe("media MCP — search_now and blocklist_stalled", () => {
     const out = await mod.mediaBlocklistStalled({ kind: "series", service_id: 7 })
     expect(out.result).toBe("nothing_to_blocklist")
     expect(out.queue).toHaveLength(1)
+    expect(out.on_shelf).toMatch(/media_blocklist action reject_file/u)
     expect(deletes()).toHaveLength(0)
     expect((await mod.mediaBlocklistStalled({ kind: "series" })).result).toBe("service_id_required")
   })
