@@ -246,6 +246,14 @@ fn a_task_the_peer_turned_down_is_refused_and_a_taken_one_is_delivered() {
     // A delivered message keeps its receipt: asking again sends nothing.
     assert_eq!(rig.send("k-submitted").unwrap(), "direct:k-submitted");
     assert_eq!(asked.lock().unwrap().len(), 5);
+
+    // Every request is in the shape a friends peer (the TypeScript harness) reads: the data
+    // part names its recipient, and the peer is asked to answer once it has the message.
+    let first = asked.lock().unwrap()[0].clone();
+    assert_eq!(sealed_in(&first)["recipientDid"], rig.peer_did.as_str());
+    assert_eq!(sealed_in(&first)["v"], 1);
+    assert_eq!(first["params"]["configuration"]["returnImmediately"], true);
+    assert_eq!(first["params"]["configuration"]["blocking"], false);
 }
 
 #[test]
@@ -313,7 +321,10 @@ fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
     for (direct, relayed) in asked.iter().zip(queued.iter()) {
         assert_eq!(relayed["path"], "/a2a/peer-handle");
         assert_eq!(relayed["body"]["recipientDid"], rig.peer_did.as_str());
-        assert_eq!(&relayed["body"]["sealed"], sealed_in(direct));
+        assert_eq!(
+            relayed["body"]["sealed"]["sealed"],
+            sealed_in(direct)["sealed"]
+        );
     }
     let arrived: Vec<Value> = rig
         .events("a2a_delivered")

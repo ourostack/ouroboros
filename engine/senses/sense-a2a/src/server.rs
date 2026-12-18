@@ -13,8 +13,8 @@
 
 use crate::crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, FriendsKind, SealedEnvelope,
-    check_envelope_binding, decode_did_key, open_sealed_envelope, seal_envelope,
-    verify_envelope_signature, x25519_public_from_ed25519,
+    check_envelope_binding, decode_did_key, message_envelope, message_send_request,
+    open_sealed_envelope, seal_envelope, verify_envelope_signature, x25519_public_from_ed25519,
 };
 use crate::health::A2AHealth;
 use crate::seen::SeenLedger;
@@ -720,36 +720,18 @@ pub fn send_direct(opts: &DirectSendOptions, identity: &A2AIdentity) -> Result<V
         .ok_or_else(|| format!("cannot derive X25519 public key for peer DID `{peer_did}`"))?;
 
     let now = now_ms();
-    let mut plain = json!({
-        "fromAgentId": identity.did,
-        "text": opts.text,
-        "conversationId": opts.conversation_id.as_deref().unwrap_or(&identity.did),
-        "issuedAtMs": now,
-    });
-    if let (Some(name), Some(obj)) = (
-        opts.agent_name.as_deref().filter(|s| !s.trim().is_empty()),
-        plain.as_object_mut(),
-    ) {
-        obj.insert("fromAgentName".into(), json!(name));
+    let mut plain = message_envelope(&identity.did, &opts.text, now);
+    if let Some(obj) = plain.as_object_mut() {
+        let conversation = opts.conversation_id.as_deref().unwrap_or(&identity.did);
+        obj.insert("conversationId".into(), json!(conversation));
+        if let Some(name) = opts.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            obj.insert("fromAgentName".into(), json!(name));
+        }
     }
 
     let sealed = seal_envelope(&plain, FriendsKind::Message, identity, &peer_did, &x_pub)?;
     let req_id = format!("a2a-send-{now}");
-    let rpc_body = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "message/send",
-        "params": {
-            "message": {
-                "kind": "message",
-                "role": "ROLE_AGENT",
-                "parts": [{
-                    "kind": "data",
-                    "data": sealed,
-                }]
-            }
-        }
-    });
+    let rpc_body = message_send_request(&req_id, "message/send", &sealed, &peer_did);
 
     let resp = agent
         .post(&post_url)

@@ -1,7 +1,7 @@
 import * as path from "node:path"
 import { getAgentRoot } from "../heart/identity"
 import { readMachineRuntimeCredentialConfig } from "../heart/runtime-credentials"
-import { isTrustedLevel, FileFriendStore, authorizeConnect, connectAgents, prepareCoordination, prepareMissionResult, recordMission, findFriendByDid } from "@ouro.bot/friends"
+import { isTrustedLevel, FileFriendStore, authorizeConnect, connectAgents, prepareCoordination, prepareMessage, prepareMissionResult, recordMission, findFriendByDid } from "@ouro.bot/friends"
 import type { FriendRecord, FriendStore, SenseType, MissionRecord } from "@ouro.bot/friends"
 import {
   ready,
@@ -163,7 +163,7 @@ async function sealEnvelopeToPeer(input: {
   peer: FriendRecord
   did: string
   envelope: Record<string, unknown>
-  friendsKind: "coordination" | "profile_share" | "mission_share"
+  friendsKind: "message" | "coordination" | "profile_share" | "mission_share"
 }): Promise<Delivery> {
   const parsed = parseDidKey(input.did)
   if (!parsed) throw new Error(`cannot seal: peer DID is not a parseable did:key (${input.did})`)
@@ -231,10 +231,8 @@ function deliveryText(peerName: string, did: string, delivery: Delivery, what = 
 }
 
 /**
- * Seal an outbound free-text message to a DID-keyed peer over the `direct` rung. The
- * text rides a minimal `coordination` envelope (`intent:"offer"`, the text as `note`) —
- * the kind the Slice-1 inbound bridge verifies (signed sender DID) and turns into a
- * peer turn.
+ * Seal an outbound free-text message to a DID-keyed peer over the `direct` rung, as a friends `message`: the kind every
+ * peer reads as a turn (a v1 server and a v2 sense alike), the same one sealed chat and the owner route send.
  */
 async function sealAndSendToPeer(input: {
   agentName: string
@@ -245,16 +243,11 @@ async function sealAndSendToPeer(input: {
 }): Promise<Delivery> {
   const sodium = await ready()
   const self = await loadSelfA2AIdentity({ agentName: input.agentName, sodium })
-  const envelope: Record<string, unknown> = {
-    subject: { missionKey: `dm:${self.did}:${input.did}`, title: "Direct message" },
-    fromAgentId: self.did,
-    intent: "offer",
-    note: input.message,
-    issuedAt: new Date().toISOString(),
-  }
+  const prepared = prepareMessage({ fromAgentId: self.did, text: input.message })
+  if (!prepared.ok) throw new Error(`cannot send this message: ${prepared.status}`)
   return await sealEnvelopeToPeer({
     agentRoot: input.agentRoot, self,
-    sodium, peer: input.peer, did: input.did, envelope, friendsKind: "coordination",
+    sodium, peer: input.peer, did: input.did, envelope: prepared.envelope as unknown as Record<string, unknown>, friendsKind: "message",
   })
 }
 

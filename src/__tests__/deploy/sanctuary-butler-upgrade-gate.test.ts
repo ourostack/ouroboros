@@ -248,6 +248,19 @@ describe("the replay root restore", () => {
   })
 })
 
+describe("host names the operator mapped in the template", () => {
+  it("are applied by docker create, as Unraid applies them", () => {
+    const xml = (params: string) => `<Container><ExtraParams>${params}</ExtraParams></Container>`
+    expect(upgrade.templateAddHosts(xml("--restart=unless-stopped --user=10001:10001 --add-host=peer.tail.ts.net:100.64.0.1 --add-host other:100.64.0.2")))
+      .toEqual(["--add-host", "peer.tail.ts.net:100.64.0.1", "--add-host", "other:100.64.0.2"])
+    expect(upgrade.templateAddHosts(xml("--restart=unless-stopped"))).toEqual([])
+    expect(upgrade.templateAddHosts("<Container/>")).toEqual([])
+    expect(upgrade.templateAddHosts(null)).toEqual([])
+    const recreate = source.slice(source.indexOf("function recreateResident("), source.indexOf("// Migrate the agent bundle"))
+    expect(recreate).toContain('"--user", "10001:10001", ...addHosts,')
+  })
+})
+
 describe("the operator trust directory", () => {
   const dest = "/etc/ouro/trust/sanctuary"
   it("is mounted read-only by docker create", () => {

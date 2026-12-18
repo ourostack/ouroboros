@@ -638,6 +638,16 @@ export function credentialHandoffIssue(name, read = (file) => (existsSync(file) 
   return null
 }
 
+/**
+ * The `--add-host` entries in the dockerMan template's ExtraParams, as docker arguments. They are the operator's host
+ * config (a tailnet peer's name this host's DNS can't resolve, say), which Unraid applies when it recreates the
+ * container, so the upgrade's recreate applies them too.
+ */
+export function templateAddHosts(text) {
+  const params = (text?.match(/<ExtraParams>([^<]*)<\/ExtraParams>/) || [])[1] ?? ""
+  return [...params.matchAll(/--add-host[= ](\S+)/g)].flatMap((match) => ["--add-host", match[1]])
+}
+
 function recreateResident(version) {
   say("recreate resident container (tokenless, gateway socket mounted)")
   disableResidentAutostart()
@@ -648,7 +658,8 @@ function recreateResident(version) {
   // inspect leaves it standing.
   const name = imageButlerName(image(version))
   docker(["rm", "-f", CONTAINER], { stdio: "ignore" })
-  docker(["create", "--name", CONTAINER, "--network", "host", "--restart", "unless-stopped", "--user", "10001:10001",
+  const addHosts = templateAddHosts(existsSync(TEMPLATE) ? readFileSync(TEMPLATE, "utf8") : null)
+  docker(["create", "--name", CONTAINER, "--network", "host", "--restart", "unless-stopped", "--user", "10001:10001", ...addHosts,
     "-l", "net.unraid.docker.managed=dockerman",
     "-l", `net.unraid.docker.icon=${icon}`,
     "-l", "org.opencontainers.image.source=https://github.com/ourostack/ouroboros",

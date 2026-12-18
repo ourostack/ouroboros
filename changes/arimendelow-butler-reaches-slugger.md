@@ -1,0 +1,6 @@
+A v1 agent (such as the Butler) and a v2 agent (such as Slugger) can now talk over A2A in both directions. Before, each side refused the other's messages.
+
+- v2 messages now carry what v1 needs: the time sent as `issuedAt` and the recipient's DID inside the data part. They also ask the peer not to hold the connection open for its whole turn.
+- v1 now answers a peer that runs its own A2A server (it has a card URL and a pinned DID) by sending it a message, instead of leaving the answer for the peer to fetch. That covers replies to messages the peer didn't wait on, failure reports and await outcomes. Each entry is acknowledged once the peer has taken it. A peer that is down keeps its entries, in order, and they are retried every 30 seconds. A peer without a card still fetches its own outbox. An empty reply is not sent, so two agents don't answer each other forever.
+- `a2a_send_message` now sends a plain message. Before, a v1 peer's turn saw only "received coordination" and the text was lost, and a v2 peer refused the message.
+- A Butler upgrade keeps the `--add-host` entries in the container's Unraid template, the same way Unraid does, so a tailnet name the host's DNS can't resolve keeps working.

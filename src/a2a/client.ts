@@ -286,10 +286,13 @@ async function sealedChatRequest(input: {
   signal?: AbortSignal
   /** Ask the peer to answer once it has taken the message, not after its turn (A2A `returnImmediately`, 0.3 `blocking: false`). */
   returnImmediately?: boolean
+  /** The DID the caller means to reach; a card serving another DID (a reassigned hostname) is refused. */
+  expectedDid?: string
 }) {
   const card = await fetchA2AAgentCard(input.cardUrl, input.fetchImpl, input.signal)
   const peerDid = cardDid(card)
   if (!peerDid) throw new Error(`A2A card ${input.cardUrl} serves no DID; sealed chat needs one`)
+  if (input.expectedDid && peerDid !== input.expectedDid) throw new Error(`A2A card ${input.cardUrl} serves ${peerDid}, not ${input.expectedDid}`)
   const parsed = parseDidKey(peerDid)
   if (!parsed || !verifyCardDidBinding({ card: { did: peerDid, url: input.cardUrl }, did: peerDid, didDoc: null })) {
     throw new Error(`A2A card↔DID binding failed for ${peerDid}`)
@@ -356,6 +359,9 @@ export async function sendSealedA2AChat(input: {
 export async function deliverSealedA2AChat(input: {
   cardUrl: string
   text: string
+  /** The conversation the message belongs to, so a reply lands in the peer's own thread. */
+  conversationId?: string
+  expectedDid?: string
   identity: DidKeyIdentity
   sodium?: Sodium
   fetchImpl?: typeof fetch

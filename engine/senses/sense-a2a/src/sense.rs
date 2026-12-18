@@ -13,8 +13,8 @@
 
 use crate::SENSE_ID;
 use crate::crypto::{
-    A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, seal_envelope,
-    x25519_public_from_ed25519,
+    A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope,
+    message_send_request, seal_envelope, x25519_public_from_ed25519,
 };
 use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::RelayClient;
@@ -247,21 +247,10 @@ impl A2AHandler {
 
     /// Posts the sealed message as `message/send`, and once more as `SendMessage` when the
     /// peer does not know the first name.
-    fn post_direct(&self, url: &str, id: &str, sealed: &SealedEnvelope) -> Direct {
+    fn post_direct(&self, url: &str, did: &str, id: &str, sealed: &SealedEnvelope) -> Direct {
         let mut method = "message/send";
         loop {
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": {
-                    "message": {
-                        "kind": "message",
-                        "role": "ROLE_AGENT",
-                        "parts": [{"kind": "data", "data": sealed}]
-                    }
-                }
-            });
+            let body = message_send_request(id, method, sealed, did);
             let sent = self
                 .agent
                 .post(url)
@@ -365,11 +354,7 @@ impl A2AHandler {
         let x_pub = x25519_public_from_ed25519(&ed_pub)
             .ok_or_else(|| RpcError::new(code::TERMINAL, "cannot derive peer X25519 key"))?;
         let now = now_ms();
-        let mut plain = json!({
-            "fromAgentId": self.identity.did,
-            "text": p.text,
-            "issuedAtMs": now,
-        });
+        let mut plain = message_envelope(&self.identity.did, &p.text, now);
         // The thread is the peer's own conversation id: sending it back keeps the reply in
         // that conversation. The conversation is the peer, which it knows already.
         if let (Some(thread), Some(fields)) = (
@@ -392,7 +377,7 @@ impl A2AHandler {
 
         let mut unreached = None;
         if let Some(url) = &peer.direct_url {
-            match self.post_direct(url, &key, &sealed) {
+            match self.post_direct(url, did, &key, &sealed) {
                 Direct::Accepted { state } => {
                     self.telemetry.emit(
                         event("a2a_delivered", Level::Info)
