@@ -70,8 +70,9 @@ async function req(base, path, { key, header = "X-Api-Key", method = "GET", body
   if (query) {
     const parts = Object.entries(query)
       .filter(([, v]) => v !== undefined && v !== null && v !== "")
-      // encodeURIComponent, not URLSearchParams: Jellyseerr rejects '+' for spaces.
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+      // encodeURIComponent, not URLSearchParams: Jellyseerr rejects '+' for spaces. It also rejects the reserved
+      // characters encodeURIComponent leaves alone, so "SIX: The Musical Live!" needs its '!' encoded too.
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v)).replace(/[!'()*]/gu, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`)
     if (parts.length) url += `?${parts.join("&")}`
   }
   const headers = { [header]: key, Accept: "application/json" }
@@ -1282,7 +1283,7 @@ const jellyfin = (path, opts = {}) => req(JELLYFIN.url, path, { key: JELLYFIN.ap
 
 // One Jellyfin user's watched and half-watched items, newest first.
 export async function mediaWatchHistory(a) {
-  if (!JELLYFIN.url || !JELLYFIN.apiKey) return { result: "jellyfin_not_configured" }
+  if (!JELLYFIN.url || !JELLYFIN.apiKey) return { result: "jellyfin_not_configured", fix: `Add { "jellyfin": { "url", "apiKey" } } to ${CRED_PATH}, with a Jellyfin API key made for the Butler.` }
   const state = a.state ?? "all"
   if (!WATCH_STATES.includes(state)) return { result: "bad_state", states: WATCH_STATES }
   const users = (await jellyfin("/Users")) ?? []
