@@ -263,7 +263,7 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     assert!(rig.host.wait_idle(T));
     let next = turns.lock().unwrap()[1].clone();
     assert!(
-        next.starts_with("[Ouro: your earlier reply here never fully arrived"),
+        next.starts_with("[Ouro: your earlier reply here may not have fully arrived"),
         "{next}"
     );
     assert!(

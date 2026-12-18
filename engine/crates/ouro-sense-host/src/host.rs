@@ -2971,7 +2971,8 @@ impl Host {
         approval: Option<ApprovalIdentity>,
     ) -> bool {
         let key = params.idempotency_key.as_str();
-        let waits = if self.idempotent(link) {
+        // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
+        let waits = if self.idempotent(link) && approval.is_none() {
             self.inner.config.outbound_retry_ms.as_slice()
         } else {
             &[]
@@ -3026,7 +3027,7 @@ impl Host {
                     self.give_up(link, params, &e.message)
                 }
                 _ => {
-                    self.inner.replays.set_sweeping(true);
+                    self.inner.replays.request_sweep();
                     self.start_replay_thread();
                     false
                 }
@@ -3117,8 +3118,8 @@ impl Host {
         }
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let note = format!(
-            "[Ouro: your earlier reply here never fully arrived ({reason}). They saw part of it \
-             or none. It began: \"{start}\". Send it again if it still matters.]"
+            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
+             seen part of it or none. It began: \"{start}\". If it still matters, say it again.]"
         );
         lock(&self.inner.undelivered)
             .entry(conv_key(&params.transport, &params.conversation_id))
@@ -3395,11 +3396,13 @@ impl Host {
     /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
     /// failing (and is not resent on every reconnect forever), or it is old enough that a resend
     /// would arrive out of the blue.
+    /// An approval card is never too old: until it lands, its request cannot be answered.
     fn too_late_to_resend(&self, rec: &SideEffectRecord, now: u64) -> Option<&'static str> {
         if rec.attempts >= self.inner.config.max_turn_attempts {
             Some("a send failed on every attempt; stopped resending it")
         } else if now.saturating_sub(rec.attempted_at_ms)
             > self.inner.config.outbound_resend_window_ms
+            && self.plain_answer(&rec.idempotency_key)
         {
             Some("a send was never confirmed and is too old to resend")
         } else {
@@ -3414,10 +3417,7 @@ impl Host {
     /// rows of a sense that is away wait for its reconnect's recovery. Returns how many it
     /// settled or resent.
     pub fn sweep_stuck_outbound(&self) -> usize {
-        // A reconnect's recovery is settling them already; look again next tick.
-        if self.inner.recovering.load(Ordering::SeqCst) > 0 {
-            return 0;
-        }
+        let requests = self.inner.replays.sweep_requests();
         let store = &self.inner.store;
         let now = self.now();
         let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
@@ -3441,7 +3441,10 @@ impl Host {
             else {
                 continue;
             };
-            if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms {
+            // Still in flight, or a reconnect's recovery is settling it: look again next tick.
+            if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
+                || self.inner.recovering.load(Ordering::SeqCst) > 0
+            {
                 waiting = true;
                 continue;
             }
@@ -3469,7 +3472,7 @@ impl Host {
                 );
             }
         }
-        self.inner.replays.set_sweeping(waiting);
+        self.inner.replays.end_sweep(requests, waiting);
         handled
     }
 

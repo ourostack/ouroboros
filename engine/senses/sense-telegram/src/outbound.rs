@@ -305,7 +305,12 @@ impl TelegramHandler {
         let _ = s.session.finalize(&p.text);
         // The host owns the retry budget, and sends the text whole as a new message if this
         // edit never lands.
-        self.settle(&mut s, now)?;
+        if let Err(e) = self.settle(&mut s, now) {
+            // The host has it now: it retries, or sends the text whole as a new message, so
+            // no later flush (at shutdown) may edit this stream to the full text as well.
+            s.settled = true;
+            return Err(e);
+        }
         let id = s.message_id.clone();
         drop(s);
         lock(&self.streams).remove(sid);
