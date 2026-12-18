@@ -1,0 +1,1 @@
+An agent handling an outside event can no longer file a watch that gets cancelled without anyone knowing. await_condition now needs wake_at during an event turn, and its reply gives the exact external_event_disposition fields that keep the watch alive. Before this, a watch filed on a polling cadence alone was cancelled at its next wake.

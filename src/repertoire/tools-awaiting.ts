@@ -379,6 +379,11 @@ function fileAwait(args: FileAwaitArgs, agentRoot: string, agentName: string, se
   if (args.wake_at && (!/(?:Z|[+-]\d\d:?\d\d)$/i.test(args.wake_at) || !Number.isFinite(Date.parse(args.wake_at)))) {
     return JSON.stringify({ error: "wake_at must be an ISO timestamp with a time zone, like 2026-10-12T12:09:00Z", code: "invalid-wake-at" })
   }
+  // An event turn's Await lives only while that event's disposition names it, so it needs the exact time it wakes at
+  // (Butler report 3f0cfd65: five watches filed on cadence alone were cancelled at the next wake, silently).
+  if (sessionChannel === "external-event" && !args.wake_at) {
+    return JSON.stringify({ error: "an Await filed while handling an outside event needs wake_at, the time to look again", code: "event-await-needs-wake-at" })
+  }
   const wakeAt = args.wake_at ? new Date(args.wake_at).toISOString() : null
 
   const filePath = awaitFilePath(agentRoot, args.name)
@@ -435,7 +440,12 @@ function fileAwait(args: FileAwaitArgs, agentRoot: string, agentName: string, se
     meta: { agent: agentName, name: args.name, cadence: args.cadence, alert },
   })
 
-  return JSON.stringify({ filed: args.name, path: filePath })
+  if (sessionChannel !== "external-event") return JSON.stringify({ filed: args.name, path: filePath })
+  return JSON.stringify({
+    filed: args.name, path: filePath,
+    next: "Record external_event_disposition this turn with exactly these fields, or this Await is cancelled at its next wake.",
+    disposition: { nextWake: "at", awaitId: args.name, wakeAt },
+  })
 }
 
 function archiveAwait(agentRoot: string, name: string, updates: Record<string, unknown>): { ok: true; file: AwaitFile } | { ok: false; error: string } {
@@ -788,7 +798,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
             alert: { type: "string", description: "Channel to alert on (e.g. 'bluebubbles', 'teams'). Defaults to filing session's channel." },
             mode: { type: "string", description: "'full' or 'quick'. Defaults 'full'." },
             max_age: { type: "string", description: "Optional auto-expiry (e.g. '24h')." },
-            wake_at: { type: "string", description: "Optional exact canonical ISO time this Await supports." },
+            wake_at: { type: "string", description: "ISO time to look again. Required while handling an outside event; the reply gives the disposition fields that keep the Await alive." },
             body: { type: "string", description: "Optional notes: why I filed this, what 'ready' looks like." },
           },
           required: ["name", "condition", "cadence"],
@@ -826,6 +836,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       { code: "missing-cadence", means: "cadence was empty.", fix: "Call again with how often to check, such as 15m or 1h." },
       { code: "invalid-wake-at", means: "wake_at wasn't an ISO time with a time zone.", fix: "Pass a time such as 2026-10-12T12:09:00Z, or leave wake_at out." },
       { code: "await-exists", means: "A pending await already has that name.", fix: "Pick another name, or cancel_await the old one first if it is stale." },
+      { code: "event-await-needs-wake-at", means: "This turn handles an outside event, and an Await filed here lives only as long as the event's disposition points at its wake time.", fix: "Call again with wake_at, then record external_event_disposition with the nextWake, awaitId and wakeAt the reply gives." },
       { code: "no-event-owner", means: "This turn handles an outside event that has no exact owner relationship, so it can't file an await.", fix: "Handle the event now without an await, or tell the owner what to watch for." },
     ] },
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "files a durable await condition" },
