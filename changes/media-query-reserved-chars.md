@@ -1,0 +1,1 @@
+The Butler can now look up a title with a colon, an exclamation mark or brackets in it, such as "SIX: The Musical Live!". Jellyseerr refused those searches with "must be url encoded". When Jellyfin isn't set up, media_watch_history now also says which file to add the Jellyfin address and key to.

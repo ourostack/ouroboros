@@ -872,6 +872,9 @@ describe("media MCP — release numbering tools", () => {
     expect(out.releases[1]).toEqual({ indexer: "1337x", title: "The Chef Show [Season 2] (2020) [WEB DL 1080p]", size_bytes: 5.9e9, seeders: 0, age_days: 1800, protocol: "torrent" })
     expect(calls.filter((c) => c.method !== "GET")).toHaveLength(0)
     expect((await mod.mediaIndexerSearch({ query: "  " })).result).toBe("query_required")
+    // Jellyseerr refuses a raw reserved character, so every query encodes the ones encodeURIComponent leaves alone.
+    await mod.mediaIndexerSearch({ query: "SIX: The Musical Live! (Bo's *cut*)" })
+    expect(calls.at(-1)!.url).toBe("http://prowlarr/api/v1/search?query=SIX%3A%20The%20Musical%20Live%21%20%28Bo%27s%20%2Acut%2A%29&type=search&limit=100")
     expect((await mod.mediaIndexerSearch({ query: "x", limit: 999 })).releases).toHaveLength(3)
   })
 

@@ -136,7 +136,7 @@ describe("media MCP: Jellyfin watch history", () => {
 
   it("says so when Jellyfin is not configured, and is registered read-only", async () => {
     mod = await load({})
-    expect(await mod.mediaWatchHistory({ user: "Alex" })).toEqual({ result: "jellyfin_not_configured" })
+    expect(await mod.mediaWatchHistory({ user: "Alex" })).toMatchObject({ result: "jellyfin_not_configured", fix: expect.stringContaining("apiKey") })
     expect(mod.TOOLS.find((t: any) => t.name === "media_watch_history").annotations).toEqual({ readOnlyHint: true })
   })
 })
