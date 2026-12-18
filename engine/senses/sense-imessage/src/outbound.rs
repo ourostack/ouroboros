@@ -12,7 +12,6 @@
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
 use crate::format::{chunk_imessage, format_for_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
-use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
@@ -157,7 +156,6 @@ pub struct IMessageHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
-    replies: Mutex<ReplyMap>,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<TypingBook>,
@@ -176,21 +174,10 @@ impl IMessageHandler {
             telemetry,
             shutdown,
             paused: AtomicBool::new(false),
-            replies: Mutex::new(ReplyMap::new(4096)),
             receipts: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(TypingBook::default()),
         }
-    }
-
-    pub fn observe_inbound(&self, chat_guid: &str, thread_id: Option<&str>, message_guid: &str) {
-        lock(&self.replies).observe(
-            ThreadKey {
-                conversation_id: chat_guid.into(),
-                thread_id: thread_id.map(str::to_string),
-            },
-            message_guid,
-        );
     }
 
     pub fn send_health(&self) -> Arc<crate::health::SendHealth> {
@@ -270,13 +257,6 @@ impl IMessageHandler {
         if !still_typing {
             self.clear_typing(chat_guid, now);
         }
-    }
-
-    fn reply_to(&self, chat_guid: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies).reply_to(&ThreadKey {
-            conversation_id: chat_guid.into(),
-            thread_id: thread_id.map(str::to_string),
-        })
     }
 
     fn render(&self, text: &str) -> Vec<String> {
@@ -392,7 +372,7 @@ impl IMessageHandler {
         if !has_text && att_guid.is_none() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let reply_to = p.in_reply_to.clone();
         let mut first_guid = att_guid.unwrap_or_default();
         if has_text {
             for (idx, part) in parts.iter().enumerate() {
@@ -446,7 +426,7 @@ impl IMessageHandler {
             .map(|t| self.render(t).swap_remove(0))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "\u{2026}".into());
-        let reply_to = self.reply_to(&p.conversation_id, p.thread_id.as_deref());
+        let reply_to = p.in_reply_to.clone();
         let temp_guid = format!("ouro:stream:{sid}");
         let guid =
             self.api
@@ -971,6 +951,7 @@ mod tests {
 
     fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {
         OutboundParams {
+            in_reply_to: None,
             meta: HostMeta {
                 nonce: "n".into(),
                 seq: 1,
@@ -997,21 +978,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_is_inline_only_when_the_person_wrote_inline_and_only_its_first_part() {
+    fn a_message_is_inline_only_when_the_agent_names_a_message_and_only_its_first_part() {
         let (url, sent) = bluebubbles();
         let h = handler(&url);
-        h.observe_inbound(CHAT, None, "top-1");
-        h.outbound(message("top", "hi", None)).unwrap();
-        h.observe_inbound(CHAT, Some("root-1"), "inline-1");
-        let mut threaded = message(
+        let mut in_thread = message("top", "hi", None);
+        in_thread.thread_id = Some("root-1".into());
+        h.outbound(in_thread).unwrap();
+        let mut inline = message(
             "in",
             &format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500)),
             None,
         );
-        threaded.thread_id = Some("root-1".into());
-        h.outbound(threaded).unwrap();
-        let inline: Vec<Option<String>> = lock(&sent).iter().map(|(_, i)| i.clone()).collect();
-        assert_eq!(inline, [None, Some("inline-1".into()), None]);
+        inline.in_reply_to = Some("msg-7".into());
+        h.outbound(inline).unwrap();
+        let targets: Vec<Option<String>> = lock(&sent).iter().map(|(_, i)| i.clone()).collect();
+        assert_eq!(targets, [None, Some("msg-7".into()), None]);
     }
 
     /// A choice card as the host's `compose::choice_card` builds it.

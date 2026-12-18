@@ -479,6 +479,7 @@ impl Chat {
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
     OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
             seq: 0,
@@ -877,9 +878,9 @@ fn channel_posts_thread_by_their_root_message() {
     assert_eq!(reply.content_blocks, text("thanks"));
     assert_eq!(other.thread_id.as_deref(), Some("1700000000200"));
 
-    // The agent answers in the thread it was asked in, under its latest message.
+    // The agent answers in the thread it was asked in.
     let said = c.say("o1", "On it.", None, Some("1700000000100"));
-    assert_eq!(said["replyToId"], "1700000000101");
+    assert_eq!(said["replyToId"], "1700000000100");
 
     // A client that sends no reply chain still threads by `replyToId`.
     let mut legacy = message(&c.fake.url, "1700000000300", "older client");

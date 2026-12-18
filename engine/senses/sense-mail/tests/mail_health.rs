@@ -201,6 +201,7 @@ impl Rig {
             transport: "mail".into(),
             conversation_id: to.into(),
             thread_id: None,
+            in_reply_to: None,
             kind: OutboundKind::Message,
             stream_id: None,
             text: "Seven works.".into(),

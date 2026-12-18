@@ -191,6 +191,7 @@ impl OutboundRecorder {
             host,
             sense,
             conversation_id,
+            None,
             text,
             &[],
             idempotency_key,
@@ -206,6 +207,7 @@ impl OutboundRecorder {
         host: &Host,
         sense: &str,
         conversation_id: &str,
+        in_reply_to: Option<&str>,
         text: &str,
         attachments: &[OutboundMedia],
         idempotency_key: &str,
@@ -215,6 +217,7 @@ impl OutboundRecorder {
             let message_id = host.send_proactive_with_attachments(
                 sense,
                 conversation_id,
+                in_reply_to,
                 text,
                 attachments,
                 idempotency_key,

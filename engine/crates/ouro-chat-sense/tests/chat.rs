@@ -2,7 +2,6 @@ use ouro_chat_sense::chunk::chunk_markdown;
 use ouro_chat_sense::format::mobile_format;
 use ouro_chat_sense::reaction::{from_platform, to_emoji};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
-use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
 use ouro_chat_sense::typing::TypingKeepalive;
 
 #[test]
@@ -61,24 +60,6 @@ fn reactions_map_both_ways() {
     assert_eq!(to_emoji("nonsense"), None);
     assert_eq!(from_platform("like"), Some("thumbs_up"));
     assert_eq!(from_platform("✅"), Some("check"));
-}
-
-#[test]
-fn reply_map_replies_top_level_to_top_level_and_in_thread_to_threads_and_is_bounded() {
-    let mut map = ReplyMap::new(2);
-    let key = |c: &str, t: Option<&str>| ThreadKey {
-        conversation_id: c.into(),
-        thread_id: t.map(str::to_string),
-    };
-    map.observe(key("a", None), "top");
-    assert_eq!(map.reply_to(&key("a", None)), None);
-    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("t"));
-    map.observe(key("a", Some("t")), "m1");
-    map.observe(key("a", Some("t")), "m2");
-    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("m2"));
-    map.observe(key("b", Some("t")), "x");
-    map.observe(key("c", Some("t")), "y");
-    assert_eq!(map.reply_to(&key("a", Some("t"))).as_deref(), Some("t"));
 }
 
 #[test]

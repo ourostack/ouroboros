@@ -4,5 +4,4 @@ pub mod chunk;
 pub mod format;
 pub mod reaction;
 pub mod stream;
-pub mod thread;
 pub mod typing;

@@ -121,6 +121,7 @@ fn stalled_stream(r: &Rig, sid: &str) {
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
     OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
             seq: 1,
@@ -187,19 +188,23 @@ fn tables_are_flattened_for_mobile() {
 }
 
 #[test]
-fn chat_replies_stay_top_level_and_thread_replies_answer_the_latest_inbound() {
+fn a_chat_message_answers_only_what_the_agent_names_and_a_channel_post_stays_in_its_thread() {
     let r = rig(4000);
-    r.hub.observe_reply(CONV, None, "inbound-1");
     r.handler.outbound(msg("k1", "ok")).unwrap();
-    r.hub.observe_reply(CONV, Some("root-7"), "inbound-7");
-    let mut threaded = msg("k2", "ok");
+    let mut answering = msg("k2", "ok");
+    answering.in_reply_to = Some("inbound-1".into());
+    r.handler.outbound(answering).unwrap();
+    let mut threaded = msg("k3", "ok");
     threaded.thread_id = Some("root-7".into());
+    threaded.in_reply_to = Some("elsewhere".into());
     r.handler.outbound(threaded).unwrap();
     let posts = r.fake.posts();
     assert_eq!(posts[0].path, CONV_PATH);
     assert!(posts[0].body.get("replyToId").is_none());
-    assert_eq!(posts[1].path, format!("{CONV_PATH}/inbound-7"));
-    assert_eq!(posts[1].body["replyToId"], "inbound-7");
+    assert_eq!(posts[1].path, format!("{CONV_PATH}/inbound-1"));
+    assert_eq!(posts[1].body["replyToId"], "inbound-1");
+    assert_eq!(posts[2].path, format!("{CONV_PATH}/root-7"));
+    assert_eq!(posts[2].body["replyToId"], "root-7");
 }
 
 #[test]

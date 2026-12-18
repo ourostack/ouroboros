@@ -151,7 +151,7 @@ pub fn build_inbound(
         _ => return None,
     };
     let mut meta = json!({
-        "activity_id": activity_key(act),
+        "message_id": activity_key(act),
         "bot_mentioned": act.bot_mentioned(),
     });
     if let Some(t) = &act.conversation.conversation_type {

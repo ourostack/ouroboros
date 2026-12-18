@@ -125,12 +125,7 @@ fn reply_to_id_becomes_thread_and_reply_target() {
     post(&r, &act);
     let ev = r.sink.wait_events(1);
     assert_eq!(ev[0].thread_id.as_deref(), Some("root-9"));
-    assert_eq!(
-        r.hub
-            .reply_to("19:conv-1@thread.v2", Some("root-9"))
-            .as_deref(),
-        Some("a2")
-    );
+    assert_eq!(ev[0].transport_meta["message_id"], "a2");
 }
 
 #[test]
@@ -518,7 +513,7 @@ fn reactions_avoid_message_id_collision_and_suppress_blank_turns() {
     assert_eq!(r.sink.wait_events(1).len(), 1);
 
     // 2. Reaction reusing the SAME activity id "msg-42" (real Teams behavior) is NOT dropped as a
-    //    duplicate of the message, and does NOT overwrite ReplyMap!
+    //    duplicate of the message.
     let mut rxn_like = message(SVC, "msg-42", "");
     rxn_like["type"] = json!("messageReaction");
     rxn_like["replyToId"] = json!("msg-42");
@@ -562,5 +557,4 @@ fn reactions_avoid_message_id_collision_and_suppress_blank_turns() {
 
     // Still only 3 events total (message + like + heart).
     assert_eq!(r.sink.events.lock().unwrap().len(), 3);
-    assert_eq!(r.hub.reply_to("19:conv-1@thread.v2", None), None);
 }

@@ -4,7 +4,6 @@
 use crate::activity::{Account, url_allowed};
 use crate::card::ApprovalChoice;
 use crate::connector::ConversationRef;
-use ouro_chat_sense::thread::{ReplyMap, ThreadKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
@@ -112,7 +111,6 @@ pub struct StoredConversationRef {
 
 pub struct Hub {
     conversations: Mutex<Bounded<ConversationRef>>,
-    replies: Mutex<ReplyMap>,
     options: Mutex<Bounded<Vec<Option<ApprovalChoice>>>>,
     paused: AtomicBool,
     conversations_file: Option<PathBuf>,
@@ -130,7 +128,6 @@ impl Hub {
     pub fn new() -> Self {
         Self {
             conversations: Mutex::new(Bounded::new(MAX_CONVERSATIONS)),
-            replies: Mutex::new(ReplyMap::new(4096)),
             options: Mutex::new(Bounded::new(1024)),
             paused: AtomicBool::new(false),
             conversations_file: None,
@@ -277,16 +274,6 @@ impl Hub {
         lock(&self.conversations).get(conv_id).cloned()
     }
 
-    pub fn observe_reply(&self, conv_id: &str, thread_id: Option<&str>, message_id: &str) {
-        lock(&self.replies).observe(key(conv_id, thread_id), message_id);
-    }
-
-    /// The activity to reply to: none for a chat, else the latest inbound of the thread, else
-    /// the thread itself.
-    pub fn reply_to(&self, conv_id: &str, thread_id: Option<&str>) -> Option<String> {
-        lock(&self.replies).reply_to(&key(conv_id, thread_id))
-    }
-
     pub fn offer_options(&self, conv_id: &str, options: Vec<Option<ApprovalChoice>>) {
         lock(&self.options).insert(conv_id, options);
     }
@@ -359,11 +346,4 @@ fn write_conversations_atomic(
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, path)
-}
-
-fn key(conv_id: &str, thread_id: Option<&str>) -> ThreadKey {
-    ThreadKey {
-        conversation_id: conv_id.into(),
-        thread_id: thread_id.map(str::to_string),
-    }
 }

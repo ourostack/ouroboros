@@ -204,7 +204,7 @@ impl Webhook {
             let Some(params) = build_inbound(&act, &self.hub, now_ms(), vec![], vec![]) else {
                 return invoke_reply;
             };
-            return match self.deliver_once(&act, &params) {
+            return match self.deliver_once(&params) {
                 Ok(()) => invoke_reply,
                 Err(reply) => reply,
             };
@@ -233,14 +233,7 @@ impl Webhook {
         }
     }
 
-    fn deliver_once(&self, act: &Activity, params: &InboundParams) -> Result<(), Reply> {
-        if act.kind == "message" {
-            self.hub.observe_reply(
-                &params.conversation_id,
-                params.thread_id.as_deref(),
-                &crate::inbound::activity_key(act),
-            );
-        }
+    fn deliver_once(&self, params: &InboundParams) -> Result<(), Reply> {
         match self.sink.send_inbound(params) {
             Ok(_) => {
                 lock(&self.seen).insert(&params.idempotency_key, ());
@@ -278,11 +271,6 @@ impl Worker {
         let Some(params) = build_inbound(act, &self.hub, now_ms(), refs, errors) else {
             return;
         };
-        self.hub.observe_reply(
-            &params.conversation_id,
-            params.thread_id.as_deref(),
-            &crate::inbound::activity_key(act),
-        );
         // Teams already got its 200, so retry here until the host has room; a bounded wait
         // keeps a dead host from pinning a worker forever, and the loss is logged loudly.
         let mut wait = Duration::from_millis(250);

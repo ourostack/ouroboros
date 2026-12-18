@@ -833,7 +833,7 @@ fn a_pick_on_a_card_sent_before_a_restart_reaches_the_model_once_after_an_outage
     let (client, rec) = connected(&first);
     let sent = first
         .host
-        .send_choice_card("chat", "c1", &which_name(), "card-1")
+        .send_choice_card("chat", "c1", None, &which_name(), "card-1")
         .unwrap();
     assert_eq!(sent.choice.code, "Q1");
     assert!(rec.texts()[0].starts_with("Q1"), "{:?}", rec.texts());
@@ -4072,6 +4072,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
         }),
     );
     let legacy_text_only_params = OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
             seq: 0,
@@ -4895,6 +4896,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         transport: "chat-dm".into(),
         conversation_id: "c1".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Approval needed: Run `deploy`".into(),
@@ -5133,6 +5135,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         transport: "chat-dm".into(),
         conversation_id: "c1".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Approval needed: Run `deploy`".into(),
@@ -5973,6 +5976,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
         transport: "chat-dm".into(),
         conversation_id: "c1".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Approval needed\nRun `deploy`\nReply 1 to Approve or 2 to Deny.".into(),

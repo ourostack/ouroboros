@@ -141,7 +141,6 @@ impl IMessageSense {
                 max_attachment_bytes: cfg.max_attachment_bytes,
             },
             api,
-            Arc::clone(&handler),
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));

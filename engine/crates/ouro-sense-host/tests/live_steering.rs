@@ -244,7 +244,8 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert!(rig.host.wait_idle(T));
     // The model saw the guidance, framed like the person's own message, in its next step;
     // the booking it had planned never ran.
-    let heard = "[replying to a message: \"the 7pm slot\"]\njust compare prices, don't book";
+    let heard =
+        "[replying to a message: \"the 7pm slot\" (message m7)]\njust compare prices, don't book";
     assert_eq!(model.call_count(), 2);
     assert_eq!(rec.texts(), vec![format!("re-planned with: {heard}")]);
     assert_eq!(*tools.ran.lock().unwrap(), vec!["lookup".to_string()]);

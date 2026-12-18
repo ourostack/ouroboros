@@ -59,6 +59,7 @@ fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundPa
         transport: TRANSPORT_PSTN.into(),
         conversation_id: call_id.into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: text.into(),

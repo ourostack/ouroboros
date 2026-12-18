@@ -229,7 +229,8 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let (sense, conversation_id) = destination(input)?;
+        let to = destination(input)?;
+        let (sense, conversation_id) = (to.sense, to.conversation_id);
         let text = match &input["text"] {
             Value::Null => "",
             Value::String(text) => text.as_str(),
@@ -252,14 +253,8 @@ impl DaemonTools {
         let attachments = host
             .prepare_attachments(&files, &self.attachment_reads.scope())
             .map_err(|e| attachment_refusal(&e))?;
-        let idempotency_key = self.send_message_key(
-            &ctx.session_id,
-            call_id,
-            sense,
-            conversation_id,
-            text,
-            &attachments,
-        );
+        let idempotency_key =
+            self.send_message_key(&ctx.session_id, call_id, &to, text, &attachments);
         let mut recorder = OutboundRecorder::new(
             &self.bundle_root,
             Arc::clone(&self.session_locks),
@@ -273,6 +268,7 @@ impl DaemonTools {
             &host,
             sense,
             conversation_id,
+            to.in_reply_to,
             text,
             &attachments,
             &idempotency_key,
@@ -289,17 +285,19 @@ impl DaemonTools {
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
-    /// and name, and the text (see [`Self::call_key`]).
+    /// and name, the text, and the message it answers (see [`Self::call_key`]).
     fn send_message_key(
         &self,
         session_id: &str,
         call_id: &str,
-        sense: &str,
-        conversation_id: &str,
+        to: &Destination<'_>,
         text: &str,
         attachments: &[OutboundMedia],
     ) -> String {
-        let mut sent = format!("{sense}\0{conversation_id}\0{text}");
+        let mut sent = format!("{}\0{}\0{text}", to.sense, to.conversation_id);
+        if let Some(id) = to.in_reply_to {
+            sent.push_str(&format!("\0in_reply_to\0{id}"));
+        }
         for m in attachments {
             sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
         }
@@ -346,7 +344,8 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let (sense, conversation_id) = destination(input)?;
+        let to = destination(input)?;
+        let (sense, conversation_id) = (to.sense, to.conversation_id);
         let card = choice_card_input(input)?;
         let host = self.connected_host(sense)?;
         let mut asked = format!(
@@ -357,6 +356,9 @@ impl DaemonTools {
         );
         for o in &card.options {
             asked.push_str(&format!("\0{}\0{}\0{}", o.id, o.label, o.effect));
+        }
+        if let Some(id) = to.in_reply_to {
+            asked.push_str(&format!("\0in_reply_to\0{id}"));
         }
         let key = self.call_key("send_choice_card", &ctx.session_id, call_id, &asked);
         let mut recorder = OutboundRecorder::new(
@@ -370,7 +372,8 @@ impl DaemonTools {
         }
         let mut delivered_card = None;
         let sent = recorder.send_through(&host, &key, Some(&ctx.session_id), |host| {
-            let sent = host.send_choice_card(sense, conversation_id, &card, &key)?;
+            let sent =
+                host.send_choice_card(sense, conversation_id, to.in_reply_to, &card, &key)?;
             let delivered = Sent {
                 message_id: sent.message_id.clone(),
                 said: choice_summary(&sent.choice),
@@ -944,13 +947,14 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense and conversation_id strings plus text, attachments, or both, returning a delivery receipt with the assigned message_id, each file sent (`attachments`: name, mime, bytes, sha256), plus `session_record`, which says how the message was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Attachments are local files by absolute path, sent before the text: images (JPEG, PNG, GIF, WebP, HEIC), PDF, plain text, audio or MP4 video up to 25 MiB each, at most 10, read only from where your shell may read (the workspace, media you received, and folders the owner added in agent.json). They need Family trust and a sense that can send files (iMessage can). Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use it to reach another conversation, or to tell the current one in a line where things stand during a long multi-step turn: `reply_to` in `<turn_context>` holds its sense and conversation_id. Your normal reply still answers the current conversation; don't repeat in it what you already sent.",
+                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense and conversation_id strings plus text, attachments, or both, returning a delivery receipt with the assigned message_id, each file sent (`attachments`: name, mime, bytes, sha256), plus `session_record`, which says how the message was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Attachments are local files by absolute path, sent before the text: images (JPEG, PNG, GIF, WebP, HEIC), PDF, plain text, audio or MP4 video up to 25 MiB each, at most 10, read only from where your shell may read (the workspace, media you received, and folders the owner added in agent.json). They need Family trust and a sense that can send files (iMessage can). Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use it to reach another conversation, or to tell the current one in a line where things stand during a long multi-step turn: `reply_to` in `<turn_context>` holds its sense and conversation_id. Your normal reply still answers the current conversation, top-level; don't repeat in it what you already sent. To answer one specific earlier message inline instead, send the answer here with `in_reply_to` and end your turn with NO_REPLY.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
                     "properties": {
                         "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier."},
+                        "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
                         "attachments": {
                             "type": "array",
@@ -983,6 +987,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {
                         "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `telegram` or `imessage`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation or chat identifier."},
+                        "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
                         "title": {"type": "string", "description": format!("The question, one line of at most {} characters, such as \"Which name ships?\".", CHOICE_LIMITS.title)},
                         "prompt": {"type": "string", "description": format!("Optional line of context under the title, at most {} characters and not starting with a number.", CHOICE_LIMITS.prompt)},
                         "code": {"type": "string", "description": format!("Optional word a person types to answer: a capital letter, then capitals or digits, at most {} (\"L7\"), new to this conversation. Left out, the card gets the next free `Q<n>`.", CHOICE_LIMITS.code)},
@@ -1128,8 +1133,18 @@ impl BundleExtensions {
     }
 }
 
-/// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed.
-fn destination(input: &Value) -> Result<(&str, &str), String> {
+/// What `in_reply_to` does and when to use it, for every tool that sends into a chat.
+const IN_REPLY_TO: &str = "Optional id of one message in that conversation to answer inline (an iMessage inline reply, a Telegram quoted reply, a Teams chat reply). Use it only to answer one specific earlier message in a busy chat, where a plain message would be ambiguous; leave it out otherwise and the message goes out top-level. The message you were just sent is `message_id` in `<turn_context>`; a `[replying to ...]` line names the message the person answered. Senses without inline replies ignore it.";
+
+/// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
+/// answers inline, if `in_reply_to` names one.
+struct Destination<'a> {
+    sense: &'a str,
+    conversation_id: &'a str,
+    in_reply_to: Option<&'a str>,
+}
+
+fn destination(input: &Value) -> Result<Destination<'_>, String> {
     let sense = input["sense"]
         .as_str()
         .map(str::trim)
@@ -1140,7 +1155,23 @@ fn destination(input: &Value) -> Result<(&str, &str), String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
-    Ok((sense, conversation_id))
+    let in_reply_to = match &input["in_reply_to"] {
+        Value::Null => None,
+        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        _ => {
+            return Err(
+                "`in_reply_to` must be a message id from that conversation (`message_id` in \
+                 `<turn_context>`, or one in a `[replying to ...]` line); leave it out to send \
+                 top-level"
+                    .into(),
+            );
+        }
+    };
+    Ok(Destination {
+        sense,
+        conversation_id,
+        in_reply_to,
+    })
 }
 
 /// The card a `send_choice_card` call asks for. Only the fields' shape is read here; the card's

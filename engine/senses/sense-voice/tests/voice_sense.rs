@@ -168,6 +168,7 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         transport: "voice_pstn".into(),
         conversation_id: "CA777".into(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "Hello caller, how can I help?".into(),

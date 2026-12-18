@@ -418,6 +418,11 @@ pub struct OutboundParams {
     pub conversation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// The platform id of one message in this conversation to answer inline (an iMessage inline
+    /// reply, a Telegram quoted reply, a Teams chat reply). `None` sends the message top-level;
+    /// a sense without inline replies ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
     pub kind: OutboundKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,

@@ -751,6 +751,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         reply_to: Some(ReplyTo {
             sense: "imessage".into(),
             conversation_id: "any;+;group-1".into(),
+            message_id: Some("msg-1".into()),
         }),
     };
     runner.run(&sense_req, &mut |_| {});
@@ -769,7 +770,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
     );
     assert!(
         volatile.contains(
-            "sense: imessage\nreply_to: {\"conversation_id\":\"any;+;group-1\",\"sense\":\"imessage\"}\n"
+            "sense: imessage\nreply_to: {\"conversation_id\":\"any;+;group-1\",\"sense\":\"imessage\"}\nmessage_id: msg-1\n"
         ),
         "{volatile}"
     );

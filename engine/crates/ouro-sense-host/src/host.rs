@@ -1425,6 +1425,11 @@ impl Host {
             .then(|| ReplyTo {
                 sense: job.sense_id.clone(),
                 conversation_id: job.params.conversation_id.clone(),
+                message_id: job
+                    .params
+                    .transport_meta
+                    .get("message_id")
+                    .and_then(id_text),
             }),
         };
         let mut stream = StreamState::default();
@@ -2178,6 +2183,7 @@ impl Host {
         &self,
         sense_id: &str,
         conversation_id: &str,
+        in_reply_to: Option<&str>,
         card: &ChoiceCard,
         idempotency_key: &str,
     ) -> Result<ChoiceSent, String> {
@@ -2217,6 +2223,7 @@ impl Host {
             transport: transport.clone(),
             conversation_id: conversation_id.into(),
             thread_id: None,
+            in_reply_to: in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
             stream_id: None,
             text: compose::text_fallback(&ui),
@@ -2596,13 +2603,14 @@ impl Host {
     // ---- reply context -------------------------------------------------------------------
 
     /// What the turn text says about the message an inline reply answers: who wrote it and
-    /// what it said when the sense or this host's own journals know, else only its id.
+    /// what it said when the sense or this host's own journals know, and always its id, so the
+    /// agent can answer it inline with `in_reply_to`.
     fn reply_marker(&self, p: &InboundParams) -> Option<String> {
         let id = reply_target(p)?;
         let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
         Some(match quote {
             Some(q) => format!(
-                "[replying to {}: \"{}\"]",
+                "[replying to {}: \"{}\" (message {id})]",
                 self.quote_author(p, &q.author),
                 q.text
             ),
@@ -2717,6 +2725,7 @@ impl Host {
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
             thread_id: p.thread_id.clone(),
+            in_reply_to: None,
             kind,
             stream_id,
             text: text.into(),
@@ -3150,7 +3159,14 @@ impl Host {
         text: &str,
         idempotency_key: &str,
     ) -> Result<String, String> {
-        self.send_proactive_with_attachments(sense_id, conversation_id, text, &[], idempotency_key)
+        self.send_proactive_with_attachments(
+            sense_id,
+            conversation_id,
+            None,
+            text,
+            &[],
+            idempotency_key,
+        )
     }
 
     /// Checks the local files a proactive message attaches, reading only inside `scope`, and
@@ -3186,6 +3202,7 @@ impl Host {
         &self,
         sense_id: &str,
         conversation_id: &str,
+        in_reply_to: Option<&str>,
         text: &str,
         attachments: &[OutboundMedia],
         idempotency_key: &str,
@@ -3219,6 +3236,7 @@ impl Host {
             transport: self.unprompted_transport(sense_id),
             conversation_id: conversation_id.into(),
             thread_id: None,
+            in_reply_to: in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
             stream_id: None,
             text: text.into(),

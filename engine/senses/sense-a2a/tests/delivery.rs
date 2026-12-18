@@ -99,6 +99,7 @@ fn endpoint(did: &str, url: Option<&str>, relay_contact: bool) -> PeerEndpoint {
 
 fn message(conversation_id: &str, key: &str) -> OutboundParams {
     OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: "nonce".into(),
             seq: 1,

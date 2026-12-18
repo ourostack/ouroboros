@@ -3,7 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ChatInfo};
 use crate::event::{ParsedEvent, parse_webhook_event};
-use crate::outbound::{IMessageHandler, lock};
+use crate::outbound::lock;
 use ouro_sense_sdk::media;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
@@ -88,7 +88,6 @@ impl DedupeRing {
 pub struct Webhook {
     cfg: WebhookConfig,
     api: Arc<BlueBubblesApi>,
-    handler: Arc<IMessageHandler>,
     sink: Arc<dyn InboundSink>,
     telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
@@ -99,14 +98,12 @@ impl Webhook {
     pub fn new(
         cfg: WebhookConfig,
         api: Arc<BlueBubblesApi>,
-        handler: Arc<IMessageHandler>,
         sink: Arc<dyn InboundSink>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
         Self {
             cfg,
             api,
-            handler,
             sink,
             telemetry,
             seen: Mutex::new(DedupeRing::new(4096)),
@@ -148,17 +145,6 @@ impl Webhook {
             return Reply::text(200, "duplicate");
         }
         self.hydrate_group(&mut params);
-        if let Some(msg_guid) = params
-            .transport_meta
-            .get("message_guid")
-            .and_then(Value::as_str)
-        {
-            self.handler.observe_inbound(
-                &params.conversation_id,
-                params.thread_id.as_deref(),
-                msg_guid,
-            );
-        }
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();

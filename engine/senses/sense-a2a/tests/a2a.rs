@@ -336,6 +336,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         transport: "a2a".into(),
         conversation_id: peer_id.did.clone(),
         thread_id: None,
+        in_reply_to: None,
         kind: OutboundKind::Message,
         stream_id: None,
         text: "sealed reply back".into(),

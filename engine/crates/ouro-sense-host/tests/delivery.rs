@@ -286,6 +286,7 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
 fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     use sha2::{Digest, Sha256};
     let payload = serde_json::to_value(OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
             seq: 1,

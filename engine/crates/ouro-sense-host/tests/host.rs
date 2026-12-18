@@ -437,6 +437,7 @@ fn a_no_reply_turn_sends_nothing_even_while_streaming_and_still_completes() {
 
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
             seq: 0,
@@ -1259,13 +1260,17 @@ fn a_turn_gets_the_send_message_address_only_when_a_send_there_lands_in_its_sess
     threaded.thread_id = Some("t-9".into());
     // `chat` sends unprompted through its first transport, `chat-dm`, never `chat-public`.
     let public = inbound("chat-public", "c1", "alice-ext", "t3", "in public");
-    for p in [dm("t1", "plain"), threaded, public] {
+    // The sense's id for the message travels with the address, for `in_reply_to`.
+    let mut plain_in = dm("t1", "plain");
+    plain_in.transport_meta = serde_json::json!({"message_id": 42});
+    for p in [plain_in, threaded, public] {
         client.send_inbound(&p).unwrap();
         assert!(rig.host.wait_idle(T));
     }
     let plain = ReplyTo {
         sense: "chat".into(),
         conversation_id: "c1".into(),
+        message_id: Some("42".into()),
     };
     assert_eq!(*seen.lock().unwrap(), vec![Some(plain), None, None]);
     client.shutdown();
@@ -1341,6 +1346,7 @@ fn recovery_stops_resending_a_send_that_failed_every_attempt() {
     let rig = rig_with(echo_runner(), |_| {});
     let key = "out:chat-dm:stuck:1";
     let payload = serde_json::to_value(OutboundParams {
+        in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
             seq: 1,
