@@ -41,6 +41,11 @@ impl BotApi {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(20))
                 .redirects(0)
+                // One connection per call. The Bot Framework resets a keep-alive socket after
+                // about a minute idle, and ureq never resends a request with a body, so the
+                // first call after a quiet minute (a typing pulse, a final edit after a long
+                // tool run) failed as "Network Error".
+                .max_idle_connections(0)
                 .build(),
             tokens,
             allow_loopback_http,

@@ -22,9 +22,8 @@
 //!   1.5 sent on its own (numbered plain-text options as its `fallbackText`, a one-line
 //!   `summary`, and typing a number still answers), and HTTP 429/5xx map
 //!   to retryable errors while other 4xx are terminal. Replays of an idempotency key return
-//!   the original receipt. A final edit that keeps failing is retried with backoff at most
-//!   [`MAX_STREAM_FLUSH_ATTEMPTS`] times (a terminal failure once), then given up on and
-//!   logged as `stream_flush_abandoned`, so it can never spin the upkeep thread.
+//!   the original receipt. A final edit that fails goes back to the host, which retries it
+//!   and, if it never lands, sends the text whole as a new message.
 //! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
 //!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
 //!   finally gives up.
@@ -90,7 +89,7 @@ pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
 pub use jwt::{HttpKeySource, JwtValidator, KeySource, StaticKeySet};
 pub use markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_markdown_bounded, chunk_teams_markdown};
-pub use outbound::{MAX_STREAM_FLUSH_ATTEMPTS, OutboundConfig, ShutdownSignal, TeamsHandler};
+pub use outbound::{OutboundConfig, ShutdownSignal, TeamsHandler};
 pub use server::WebhookServer;
 pub use token::{ClientCredentials, StaticToken, TokenProvider};
 pub use webhook::{InboundSink, Reply, Webhook, WebhookConfig};

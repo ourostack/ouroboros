@@ -57,6 +57,8 @@ impl ClientCredentials {
             scope: scope.into(),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(15))
+                // A token is fetched about hourly, long after the server closed any kept socket.
+                .max_idle_connections(0)
                 .build(),
             cached: Mutex::new(None),
         }

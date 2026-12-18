@@ -17,11 +17,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Failed attempts to settle a finished stream before it is given up on. Upkeep retries a
-/// retryable failure with exponential backoff (or Teams' `Retry-After`) until then, and gives
-/// up on a terminal one at once, so a broken edit can never spin the upkeep thread.
-pub const MAX_STREAM_FLUSH_ATTEMPTS: u32 = 6;
-const STREAM_FLUSH_BASE_BACKOFF_MS: u64 = 1_000;
 const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
 /// How long a settled stream is remembered, so a late final for it edits instead of reposting.
 const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
@@ -97,12 +92,10 @@ struct Stream {
     composed_ui: Option<ComposedUi>,
     card_sent: bool,
     extra_sent: usize,
-    /// Settled means nothing more will be tried: the final text landed, or it was given up on.
+    /// The final text landed.
     settled: bool,
     touched_ms: u64,
     retry_not_before_ms: u64,
-    /// Failed attempts to settle the finished stream; see [`MAX_STREAM_FLUSH_ATTEMPTS`].
-    flush_failures: u32,
     /// Attachments sent with this stream, listed in a note under the final text.
     undelivered: Vec<AttachmentRef>,
 }
@@ -295,7 +288,6 @@ impl TeamsHandler {
             settled: false,
             touched_ms: now,
             retry_not_before_ms: 0,
-            flush_failures: 0,
             undelivered: Vec::new(),
         };
         self.keep_undelivered(&mut stream, &p.attachments);
@@ -362,9 +354,9 @@ impl TeamsHandler {
         }
         let latest = s.latest.clone();
         let _ = s.session.finalize(&latest);
-        // The host asked for this final, so it is always tried, even inside a backoff window
-        // or after upkeep gave up; the host keeps its own retry budget.
-        self.settle(&mut s, now)?;
+        // Always tried, even inside a backoff window: the host owns the retry budget, and sends
+        // the text whole as a new message if this edit never lands.
+        self.settle(&mut s)?;
         let id = s.message_id.clone();
         let ui = s.composed_ui.clone();
         drop(s);
@@ -409,61 +401,33 @@ impl TeamsHandler {
         }
     }
 
-    /// One attempt to make a finished stream's final text land. A failure is counted: a
-    /// retryable one backs off, a terminal one or the attempt cap gives the stream up.
-    fn settle(&self, s: &mut Stream, now: u64) -> Result<(), RpcError> {
-        match self.reconcile(s) {
+    /// One attempt to make a finished stream's final text land. A failure goes back to the
+    /// caller; the host retries it.
+    fn settle(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let result = self.reconcile(s);
+        match &result {
             Ok(()) => {
                 s.settled = true;
                 s.retry_not_before_ms = 0;
-                Ok(())
             }
-            Err(e) => {
-                self.flush_failed(s, &e, now);
-                Err(e)
-            }
-        }
-    }
-
-    fn flush_failed(&self, s: &mut Stream, e: &RpcError, now: u64) {
-        s.flush_failures = s.flush_failures.saturating_add(1);
-        let attempts = s.flush_failures;
-        let http_status = e
-            .data
-            .as_ref()
-            .and_then(|d| d.get("http_status"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        if e.code != code::RETRYABLE || attempts >= MAX_STREAM_FLUSH_ATTEMPTS {
-            s.settled = true;
-            emit(
+            Err(e) => emit(
                 self.telemetry.as_ref(),
-                "stream_flush_abandoned",
-                Level::Error,
+                "stream_flush_failed",
+                Level::Warn,
                 &[
                     ("code", e.code.into()),
-                    ("http_status", http_status),
-                    ("attempts", attempts.into()),
+                    (
+                        "http_status",
+                        e.data
+                            .as_ref()
+                            .and_then(|d| d.get("http_status"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ),
                 ],
-            );
-            return;
+            ),
         }
-        let backoff = retry_after_ms(e).unwrap_or_else(|| {
-            STREAM_FLUSH_BASE_BACKOFF_MS.saturating_mul(1u64 << (attempts - 1).min(16))
-        });
-        let wait = backoff.min(MAX_STREAM_RETRY_BACKOFF_MS);
-        s.retry_not_before_ms = now.saturating_add(wait);
-        emit(
-            self.telemetry.as_ref(),
-            "stream_flush_failed",
-            Level::Warn,
-            &[
-                ("code", e.code.into()),
-                ("http_status", http_status),
-                ("attempt", attempts.into()),
-                ("retry_in_ms", wait.into()),
-            ],
-        );
+        result
     }
 
     /// Makes the screen match the stream's latest text: the first chunk is an edit of the
@@ -506,9 +470,9 @@ impl TeamsHandler {
         Ok(())
     }
 
-    /// Background upkeep: flushes streams the host stopped feeding, retries failed final edits
-    /// within [`MAX_STREAM_FLUSH_ATTEMPTS`], refreshes typing indicators and drops old settled
-    /// streams. Safe to call as often as every second.
+    /// Background upkeep: flushes streams the host stopped feeding (once; the host's final
+    /// still comes), refreshes typing indicators and drops old finished streams. Safe to call
+    /// as often as every second.
     pub fn tick(&self, now: u64) {
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
@@ -519,11 +483,13 @@ impl TeamsHandler {
             let mut s = lock(&stream);
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
+                if s.session.is_finalized() {
+                    let _ = self.settle(&mut s);
+                }
             }
-            if s.session.is_finalized() && !s.settled && now >= s.retry_not_before_ms {
-                let _ = self.settle(&mut s, now);
-            }
-            if s.settled && now.saturating_sub(s.touched_ms) > SETTLED_STREAM_RETENTION_MS {
+            if s.session.is_finalized()
+                && now.saturating_sub(s.touched_ms) > SETTLED_STREAM_RETENTION_MS
+            {
                 expired.push((sid, Arc::clone(&stream)));
             }
         }
@@ -570,7 +536,7 @@ impl TeamsHandler {
             let latest = s.latest.clone();
             let _ = s.session.finalize(&latest);
             if !s.settled {
-                let _ = self.settle(&mut s, now_ms());
+                let _ = self.settle(&mut s);
             }
         }
     }

@@ -37,8 +37,9 @@ use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
-    RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectStatus,
-    SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
+    RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord,
+    SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery,
+    TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::policy::ApprovalStage;
@@ -424,6 +425,9 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
+    /// agent reads them at the top of its next turn there.
+    undelivered: Mutex<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -511,6 +515,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
+                undelivered: Mutex::new(HashMap::new()),
             }),
         };
         host.restore_decisions();
@@ -1378,6 +1383,9 @@ impl Host {
             text.push('\n');
             text.push_str(note);
         }
+        if let Some(notes) = lock(&self.inner.undelivered).remove(&ck) {
+            text = format!("{}\n{text}", notes.join("\n"));
+        }
         let session_id = ctx.session_id.clone();
         self.run_model(ctx, &ck, &session_id, text, staged_media)
     }
@@ -1657,7 +1665,11 @@ impl Host {
         let host = Arc::downgrade(&self.inner);
         let started = self.inner.replays.start_once(tick, move || {
             host.upgrade()
-                .map(|inner| Host { inner }.poll_outage_replays())
+                .map(|inner| {
+                    let host = Host { inner };
+                    host.sweep_stuck_outbound();
+                    host.poll_outage_replays()
+                })
                 .is_some()
         });
         if let Err(e) = started {
@@ -2773,7 +2785,7 @@ impl Host {
     }
 
     /// Journals `attempted` before the write, then records the receipt. Returns whether the
-    /// outbound is settled (a failed or uncertain write leaves the turn for recovery).
+    /// outbound is settled (an uncertain write leaves the turn for recovery).
     #[allow(clippy::too_many_arguments)]
     fn deliver_keyed(
         &self,
@@ -2786,13 +2798,19 @@ impl Host {
         approval: Option<ApprovalIdentity>,
     ) -> bool {
         let params = self.outbound_params(ctx, key, kind, stream_id, text, ui);
-        let payload = serde_json::to_value(&params).unwrap_or(Value::Null);
+        self.deliver_params(ctx.link, &params, approval)
+    }
+
+    fn deliver_params(
+        &self,
+        link: &SenseLink,
+        params: &OutboundParams,
+        approval: Option<ApprovalIdentity>,
+    ) -> bool {
+        let key = params.idempotency_key.as_str();
+        let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
-        let supports = self
-            .inner
-            .config
-            .binding(&ctx.link.sense_id)
-            .is_some_and(|b| b.idempotent_outbound);
+        let supports = self.idempotent(link);
         let store = &self.inner.store;
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
@@ -2827,7 +2845,7 @@ impl Host {
                 if !compatible {
                     return false;
                 }
-                self.send_journaled(ctx.link, key, &params, approval)
+                self.send_and_settle(link, params, approval)
             }
             Ok(SideEffectWithPayloadOutcome::Existing { record, stored }) => {
                 // Replaying a turn reaches the same keys: delivered ones are skipped, uncertain
@@ -2935,17 +2953,107 @@ impl Host {
         ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes())
     }
 
+    fn idempotent(&self, link: &SenseLink) -> bool {
+        self.inner
+            .config
+            .binding(&link.sense_id)
+            .is_some_and(|b| b.idempotent_outbound)
+    }
+
+    /// Sends a journaled outbound and settles it. A refusal the sense calls retryable is resent
+    /// under the same key after each of [`HostConfig::outbound_retry_ms`]'s waits. Past them,
+    /// the answer is given up ([`Host::give_up`]). A send with no answer stays `attempted` for
+    /// [`Host::sweep_stuck_outbound`]. Returns whether the outbound is settled.
+    fn send_and_settle(
+        &self,
+        link: &SenseLink,
+        params: &OutboundParams,
+        approval: Option<ApprovalIdentity>,
+    ) -> bool {
+        let key = params.idempotency_key.as_str();
+        let waits = if self.idempotent(link) {
+            self.inner.config.outbound_retry_ms.as_slice()
+        } else {
+            &[]
+        };
+        let mut waits = waits.iter();
+        loop {
+            let error = match self.send_journaled(link, key, params, approval.clone()) {
+                Ok(()) => return true,
+                Err(e) => e,
+            };
+            let refused = match &error {
+                LinkError::Rejected(e) => Some(e),
+                LinkError::Disconnected | LinkError::Timeout => None,
+            };
+            let retryable =
+                refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            if retryable && let Some(&wait_ms) = waits.next() {
+                self.emit(
+                    "outbound_retry",
+                    Level::Warn,
+                    &[
+                        ("key", json!(key)),
+                        ("error", json!(error.to_string())),
+                        ("wait_ms", json!(wait_ms)),
+                    ],
+                );
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                if self
+                    .inner
+                    .store
+                    .retry_with_same_key(key, self.now())
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            self.emit(
+                "outbound_uncertain",
+                Level::Warn,
+                &[("key", json!(key)), ("error", json!(error.to_string()))],
+            );
+            // Only a refusal that settles it: terminal, or retryable with its retries spent.
+            // Anything else (no answer, an internal error) may have landed and waits for the
+            // sweep, as does an approval card, or a row that might be one, whose identity is
+            // bound to its key.
+            return match refused {
+                Some(e)
+                    if (retryable || e.code == code::TERMINAL)
+                        && approval.is_none()
+                        && self.plain_answer(key) =>
+                {
+                    self.give_up(link, params, &e.message)
+                }
+                _ => {
+                    self.inner.replays.set_sweeping(true);
+                    self.start_replay_thread();
+                    false
+                }
+            };
+        }
+    }
+
+    /// Whether `key`'s stored payload is known to carry no approval.
+    fn plain_answer(&self, key: &str) -> bool {
+        matches!(
+            self.inner.store.get_side_effect_and_payload(key),
+            Ok((_, Some(stored))) if matches!(stored.kind, SideEffectPayloadKind::NonApproval)
+                && !payload_carries_approval_digest(&stored.payload)
+        )
+    }
+
     fn send_journaled(
         &self,
         link: &SenseLink,
         key: &str,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
-    ) -> bool {
+    ) -> Result<(), LinkError> {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
-        match link.request_with_on_ok(method::OUTBOUND, params, SEND_TIMEOUT, move |v| {
+        link.request_with_on_ok(method::OUTBOUND, params, SEND_TIMEOUT, move |v| {
             let _ = host.inner.store.record_receipt(&out_key, v, host.now());
             if let Some(identity) = approval
                 && payload_digest
@@ -2959,17 +3067,63 @@ impl Host {
             {
                 host.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
             }
-        }) {
-            Ok(_) => true,
-            Err(e) => {
-                self.emit(
-                    "outbound_uncertain",
-                    Level::Warn,
-                    &[("key", json!(key)), ("error", json!(e.to_string()))],
-                );
-                false
-            }
+        })
+        .map(|_| ())
+    }
+
+    /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
+    /// A streamed answer that could not be finished goes out whole as a new message, once;
+    /// anything else that said something is told to the agent on its next turn there.
+    fn give_up(&self, link: &SenseLink, params: &OutboundParams, reason: &str) -> bool {
+        let key = params.idempotency_key.as_str();
+        let _ = self.inner.store.quarantine_side_effect(key, self.now());
+        let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
+        if params.kind == OutboundKind::StreamFinal && says_something {
+            self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
+            let whole = OutboundParams {
+                idempotency_key: format!("{key}:whole"),
+                kind: OutboundKind::Message,
+                stream_id: None,
+                ..params.clone()
+            };
+            return self.deliver_params(link, &whole, None);
         }
+        if says_something {
+            self.tell_agent(params, reason);
+        }
+        true
+    }
+
+    /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
+    /// answer of its there never arrived. Only answers: the agent already hears of a send of its
+    /// own that failed, and a notice is the host's.
+    fn tell_agent(&self, params: &OutboundParams, reason: &str) {
+        let key = params.idempotency_key.as_str();
+        self.alert("outbound_failed", key, reason);
+        if !key.starts_with("out:") {
+            return;
+        }
+        let words = if params.text.trim().is_empty() {
+            params
+                .composed_ui
+                .as_ref()
+                .map_or("", |ui| ui.title.as_str())
+        } else {
+            params.text.as_str()
+        };
+        let mut start: String = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        if start.chars().count() > 80 {
+            start = start.chars().take(79).collect::<String>() + "\u{2026}";
+        }
+        let reason = failure_detail(&self.inner.config.redactor, reason);
+        let note = format!(
+            "[Ouro: your earlier reply here never fully arrived ({reason}). They saw part of it \
+             or none. It began: \"{start}\". Send it again if it still matters.]"
+        );
+        lock(&self.inner.undelivered)
+            .entry(conv_key(&params.transport, &params.conversation_id))
+            .or_default()
+            .push(note);
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
@@ -3238,6 +3392,87 @@ impl Host {
         Some(stored)
     }
 
+    /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
+    /// failing (and is not resent on every reconnect forever), or it is old enough that a resend
+    /// would arrive out of the blue.
+    fn too_late_to_resend(&self, rec: &SideEffectRecord, now: u64) -> Option<&'static str> {
+        if rec.attempts >= self.inner.config.max_turn_attempts {
+            Some("a send failed on every attempt; stopped resending it")
+        } else if now.saturating_sub(rec.attempted_at_ms)
+            > self.inner.config.outbound_resend_window_ms
+        {
+            Some("a send was never confirmed and is too old to resend")
+        } else {
+            None
+        }
+    }
+
+    /// Settles answers left `attempted` while their sense stayed connected: a send that timed
+    /// out, or whose retries were cut short. Each is resent under its own key or given up and
+    /// told to the agent, so no row stays `attempted` for good. The host's own thread calls
+    /// this every [`crate::outage_replay::OutageReplayPolicy::tick`] while any may be left;
+    /// rows of a sense that is away wait for its reconnect's recovery. Returns how many it
+    /// settled or resent.
+    pub fn sweep_stuck_outbound(&self) -> usize {
+        // A reconnect's recovery is settling them already; look again next tick.
+        if self.inner.recovering.load(Ordering::SeqCst) > 0 {
+            return 0;
+        }
+        let store = &self.inner.store;
+        let now = self.now();
+        let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
+        let in_flight_ms = 2 * SEND_TIMEOUT.as_millis() as u64 + longest_wait.unwrap_or(0);
+        let Ok(rows) = store.list_side_effects(Some(SideEffectStatus::Attempted)) else {
+            return 0;
+        };
+        let links: Vec<Arc<SenseLink>> = lock(&self.inner.links).values().cloned().collect();
+        let (mut handled, mut waiting) = (0, false);
+        for rec in rows.iter().filter(|r| r.action == method::OUTBOUND) {
+            let key = rec.idempotency_key.as_str();
+            let Ok((_, Some(stored))) = store.get_side_effect_and_payload(key) else {
+                continue;
+            };
+            let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload) else {
+                continue;
+            };
+            let Some(link) = links
+                .iter()
+                .find(|l| self.owns_transport(&l.sense_id, &params.transport))
+            else {
+                continue;
+            };
+            if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms {
+                waiting = true;
+                continue;
+            }
+            handled += 1;
+            let why = self.too_late_to_resend(rec, now).or_else(|| {
+                (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
+            });
+            if let Some(why) = why {
+                let _ = store.quarantine_side_effect(key, now);
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(&params, why);
+            } else if self
+                .verified_side_effect_retry_pair(key, &rec.digest)
+                .is_some()
+                && store.retry_with_same_key(key, now).is_ok()
+            {
+                let approval = self.outbound_approval_identity(key, &params);
+                waiting |= !self.send_and_settle(link, &params, approval);
+            } else {
+                let _ = store.quarantine_side_effect(key, now);
+                self.alert(
+                    "outbound_digest_mismatch",
+                    key,
+                    "journaled outbound digest does not match stored payload; quarantined without resending",
+                );
+            }
+        }
+        self.inner.replays.set_sweeping(waiting);
+        handled
+    }
+
     fn plan_recovery(&self, sense_id: &str) -> (Vec<PlannedRetry>, Vec<Job>) {
         let store = &self.inner.store;
         let now = self.now();
@@ -3298,14 +3533,10 @@ impl Host {
                         if rec.status != SideEffectStatus::Attempted {
                             continue;
                         }
-                        // A send that kept failing is not resent on every reconnect forever.
-                        if rec.attempts >= self.inner.config.max_turn_attempts {
+                        if let Some(why) = self.too_late_to_resend(rec, now) {
                             let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
-                            self.alert(
-                                "outbound_unknown",
-                                &eff.idempotency_key,
-                                "a send failed on every attempt; stopped resending it",
-                            );
+                            self.alert("outbound_unknown", &eff.idempotency_key, why);
+                            self.tell_agent(&params, why);
                             continue;
                         }
                         let stored_digest = digest_of(&stored.payload);
@@ -3402,7 +3633,7 @@ impl Host {
             };
             if store.retry_with_same_key(&retry.key, now).is_ok() {
                 let approval = self.outbound_approval_identity(&retry.key, &params);
-                self.send_journaled(link, &retry.key, &params, approval);
+                self.send_and_settle(link, &params, approval);
             }
         }
         for job in replays {
