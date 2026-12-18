@@ -71,6 +71,8 @@ export interface FailureReportRecord {
   status: "open" | "resolved" | "closed"
   resolution?: { version: string; note: string; by: string; at: string; resolvedAt?: string; signedNote?: string; proof?: unknown }
   closedAt?: string
+  /** Why a report closed without a fix, for a replay report whose gate run is over. */
+  closedReason?: string
   /** When a repeat of this failure last told the recipients, so a recurring failure speaks at most once a day. */
   lastRepeatNoticeAt?: string
 }
@@ -168,10 +170,23 @@ async function resolveOrigin(store: FriendStore, origin: FailureReportInput["ori
   return { ...origin, friendName: friend ? friend.name : null, trustLevel: friend ? String(friend.trustLevel) : null, ownerOrigin }
 }
 
-/** Closed reports are history; they go after a month so the directory does not grow without bound. */
+export const REPLAY_REPORT_CLOSED_REASON = "replay gate case: its replay window has closed and the gate has read it back"
+
+/**
+ * Closed reports are history; they go after a month so the directory does not grow without bound. A replay report is a
+ * gate case's expected output, not a failure anyone fixes: once its replay window has closed the gate has read it back,
+ * so it closes here (no owner notice) and is pruned with the rest.
+ */
 export function pruneClosedReports(agentRoot: string, now: number = Date.now()): number {
   let pruned = 0
-  for (const record of listFailureReports(agentRoot)) {
+  let closedReplay = 0
+  for (const listed of listFailureReports(agentRoot)) {
+    let record = listed
+    if (record.replay && record.status !== "closed" && !(record.origin.friendId && isReplayWindowOpen(agentRoot, record.origin.friendId, now))) {
+      record = { ...record, status: "closed", closedAt: new Date(now).toISOString(), closedReason: REPLAY_REPORT_CLOSED_REASON }
+      writeReport(agentRoot, record)
+      closedReplay += 1
+    }
     if (record.status === "closed" && record.closedAt && now - Date.parse(record.closedAt) > CLOSED_REPORT_RETENTION_MS) {
       fs.rmSync(reportFile(agentRoot, record.id), { force: true })
       const outbox = new FileOutboxStore(agentRoot)
@@ -179,6 +194,7 @@ export function pruneClosedReports(agentRoot: string, now: number = Date.now()):
       pruned += 1
     }
   }
+  if (closedReplay > 0) emitNervesEvent({ component: "senses", event: "senses.failure_report_replay_closed", message: "closed replay failure reports whose gate run is over", meta: { closed: closedReplay } })
   return pruned
 }
 
