@@ -613,6 +613,18 @@ pub fn turn_end(
     run_hooks(deps, cfg, HookEvent::TurnEnd, sense, &input);
 }
 
+/// What a tool's second failure in one turn adds to its result: it is broken now, so fix it.
+pub fn broken_tool_note(tool: &str) -> String {
+    format!(
+        "\n\n[harness] `{tool}` has failed twice this turn. If the tool itself is broken, not \
+         what you gave it, treat it as broken now: unless it's low-grade drag, start its fix this \
+         turn (hand it to a coding agent or open a lane) \
+         instead of working around it: if you can push to its repo (check, don't assume), fix \
+         and ship it; if you can't, fix what you own now and send the fix upstream (a pull \
+         request from a fork, or an issue with evidence). Then report_friction with the link."
+    )
+}
+
 /// `content` with context from tool hooks after it, marked as the hooks'.
 fn with_hook_context(content: String, context: &[String]) -> String {
     if context.is_empty() {
@@ -5984,8 +5996,9 @@ fn execute_group(
 }
 
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
-/// the result, with any context the call's hooks added after it. Returns the content the loop
-/// breaker judges.
+/// the result, with any context the call's hooks added after it. For a call that ran, `failures`
+/// counts a failure, and the tool's second one in the turn gets [`broken_tool_note`]. Returns the
+/// content the loop breaker judges.
 fn settle(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -5993,12 +6006,14 @@ fn settle(
     out: ToolOutcome,
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
+    failures: Option<&mut LoopBreaker>,
 ) -> String {
     let ToolOutcome {
         content,
         mut is_error,
         mut media,
     } = out;
+    let out_failed = is_error;
     let mut content = deps.redactor.redact(&content);
     let post = run_hooks(
         deps,
@@ -6014,9 +6029,14 @@ fn settle(
     } else if let Some(replaced) = post.content {
         content = deps.redactor.redact(&replaced);
     }
+    // Only the tool's own failures count: a hook's refusal is policy, not breakage.
+    let failed_twice = out_failed && failures.is_some_and(|b| b.record_failure(&call.name));
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
-    let content = with_hook_context(content, &context);
+    let mut content = with_hook_context(content, &context);
+    if failed_twice {
+        content.push_str(&broken_tool_note(&call.name));
+    }
     deps.telemetry.emit(
         event(deps, cfg, "tool_call", Level::Debug)
             .attr("tool", call.name.as_str())
@@ -6197,7 +6217,15 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            let content = settle(
+                deps,
+                cfg,
+                &member.call,
+                out,
+                &member.context,
+                &mut results,
+                member.action.is_ok().then_some(&mut *breaker),
+            );
             if is_forced_member && let Some(approved) = group_forced {
                 forced_disposition = Some(if !approved {
                     ApprovalDisposition::Denied
@@ -6276,7 +6304,7 @@ fn process_calls(
         }
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            let content = settle(deps, cfg, &call, out, &[], &mut results);
+            let content = settle(deps, cfg, &call, out, &[], &mut results, None);
             i += 1;
             if let Some(reason) = breaker.record(&call.name, &call.input, &content) {
                 skipped(calls, i, &mut results, "tool loop broken");

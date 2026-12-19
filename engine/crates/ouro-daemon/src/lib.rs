@@ -126,7 +126,7 @@ pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. On a long multi-step turn, say where things stand with send_message to the turn's reply_to instead of going quiet.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. On a long multi-step turn, say where things stand with send_message to the turn's reply_to instead of going quiet. Never park work waiting on your owner: hand it to an agent for good, or send them the phone-sized version now (one link, one tap, one code).";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -4706,7 +4706,44 @@ impl Daemon {
             }
         }
         lines.push(format!("trust: {}", format_trust(req.trust)));
+        lines.extend(self.sense_trouble());
         lines.join("\n")
+    }
+
+    /// The enabled senses that told the host they are in `error` or need config, or that have
+    /// dropped their link since they last reported: one line, so a sense nobody can reach is
+    /// fixed this turn rather than found out by a person. `sense_status` has the detail.
+    fn sense_trouble(&self) -> Option<String> {
+        let host = self.sense_host()?;
+        let trouble: Vec<String> = self
+            .bundle()
+            .agent
+            .senses
+            .iter()
+            .filter(|(_, sense)| sense.enabled)
+            .filter_map(|(id, _)| {
+                let health = host.health(id)?;
+                let status = serde_json::to_value(health.status).ok()?;
+                let why = match status.as_str() {
+                    Some(s @ ("error" | "needs_config")) => match &health.detail {
+                        Some(detail) => format!("{s}: {detail}"),
+                        None => s.to_string(),
+                    },
+                    _ if !host.is_connected(id) => "disconnected".into(),
+                    _ => return None,
+                };
+                let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+                Some(format!("{id} ({})", neutralize_turn_context_tags(&why)))
+            })
+            .collect();
+        (!trouble.is_empty()).then(|| {
+            self.redactor.redact(&format!(
+                "sense_trouble: {}. This is broken now: unless it's low-grade drag, start its fix \
+                 this turn (a coding agent or a lane), shipping it yourself if you can push to its \
+                 repo and sending it upstream if you can't.",
+                trouble.join("; ")
+            ))
+        })
     }
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the

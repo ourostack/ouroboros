@@ -1255,6 +1255,11 @@ fn friction_drain_wakes_the_agent_once_the_backlog_crosses_desk_thresholds() {
     // Two open records in different components: below every threshold.
     write_friction(&root, "audio-mime", "sense:imessage", t0);
     write_friction(&root, "seatbelt-home", "env:sandbox", t0);
+    // Low-grade drag: it never makes a drain due by itself until it is old.
+    let low = root.join("desk/_friction/seatbelt-home.json");
+    let mut entry: Value = serde_json::from_str(&std::fs::read_to_string(&low).unwrap()).unwrap();
+    entry["severity"] = json!("low");
+    std::fs::write(&low, entry.to_string()).unwrap();
     let clock = Arc::new(ManualClock::new(t0));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let model = Arc::new(RecordingModel::new());

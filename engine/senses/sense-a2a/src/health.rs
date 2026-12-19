@@ -5,9 +5,14 @@
 //! row, when a peer's message last reached the agent, and how many requests it turned away,
 //! with the last one's status, path and reason. The report holds counts, times and the
 //! sense's own reason codes only: never a key, a token, an envelope or a message.
+//!
+//! The same counters reach the daemon as the sense's Sense Protocol health
+//! ([`A2AHealthReport::protocol_health`]), so `sense_status` and the agent's next turn show when
+//! other agents can't reach it or aren't hearing from it.
 
+use ouro_sense_sdk::{HealthStatus, SenseClient};
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 /// Failed sends in a row before `GET /health` answers `503`: one blip stays `200`, a run of
 /// failures does not.
@@ -52,6 +57,35 @@ pub struct A2AHealthReport {
     pub last_rejection: Option<RequestRejection>,
 }
 
+impl A2AHealthReport {
+    /// What the daemon is told: `error`, saying why, while sends to other agents fail in a row
+    /// or the latest delivery from one was refused; `running` otherwise.
+    pub fn protocol_health(&self) -> (HealthStatus, Option<String>) {
+        if self.consecutive_send_failures >= UNHEALTHY_CONSECUTIVE_FAILURES {
+            return (
+                HealthStatus::Error,
+                Some(format!(
+                    "{} sends to other agents failed in a row, so they aren't hearing from you",
+                    self.consecutive_send_failures
+                )),
+            );
+        }
+        if let Some(r) = &self.last_rejection
+            && self.last_inbound_ms.is_none_or(|t| t < r.at_ms)
+        {
+            return (
+                HealthStatus::Error,
+                Some(format!(
+                    "the latest delivery from another agent was refused ({} {}), so they can't \
+                     reach you",
+                    r.status, r.reason
+                )),
+            );
+        }
+        (HealthStatus::Running, None)
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     registered_peers: usize,
@@ -62,12 +96,15 @@ struct State {
     rejected_requests: u64,
     last_rejection: Option<RequestRejection>,
     secrets: Vec<String>,
+    /// Whether this sense last told the daemon it is in `error`.
+    erroring: bool,
 }
 
 /// Thread-safe counters behind `GET /health`.
 #[derive(Debug, Default)]
 pub struct A2AHealth {
     state: Mutex<State>,
+    client: OnceLock<Weak<SenseClient>>,
 }
 
 impl A2AHealth {
@@ -88,27 +125,54 @@ impl A2AHealth {
         }
     }
 
+    /// From now on, tells the daemon over `client` when this sense goes into `error` and when it
+    /// comes out ([`A2AHealthReport::protocol_health`]).
+    pub fn publish_to(&self, client: &Arc<SenseClient>) {
+        let _ = self.client.set(Arc::downgrade(client));
+    }
+
+    /// Sends the protocol health when it changes. Only an `error` this sense set is cleared, so
+    /// the SDK's own link errors are left alone.
+    fn publish(&self) {
+        let Some(client) = self.client.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let (status, detail) = self.report(true).protocol_health();
+        let erroring = status == HealthStatus::Error;
+        let was = std::mem::replace(&mut lock(&self.state).erroring, erroring);
+        if erroring || was {
+            client.set_health(status, detail.as_deref());
+        }
+    }
+
     pub fn set_registered_peers(&self, count: usize) {
         lock(&self.state).registered_peers = count;
     }
 
     /// A message reached its peer, directly or through the peer's relay.
     pub fn record_send_ok(&self, now_ms: u64) {
-        let mut s = lock(&self.state);
-        s.consecutive_send_failures = 0;
-        s.last_success_ms = Some(now_ms);
+        {
+            let mut s = lock(&self.state);
+            s.consecutive_send_failures = 0;
+            s.last_success_ms = Some(now_ms);
+        }
+        self.publish();
     }
 
     /// A message did not reach its peer: unknown, refused, or not reached at all.
     pub fn record_send_failure(&self, now_ms: u64) {
-        let mut s = lock(&self.state);
-        s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
-        s.last_failure_ms = Some(now_ms);
+        {
+            let mut s = lock(&self.state);
+            s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
+            s.last_failure_ms = Some(now_ms);
+        }
+        self.publish();
     }
 
     /// A peer's verified message was handed to the daemon.
     pub fn record_inbound(&self, now_ms: u64) {
         lock(&self.state).last_inbound_ms = Some(now_ms);
+        self.publish();
     }
 
     /// Counts a refused delivery and keeps it as the last one, its path scrubbed; returns
@@ -120,15 +184,19 @@ impl A2AHealth {
         path: &str,
         reason: &'static str,
     ) -> RequestRejection {
-        let mut s = lock(&self.state);
-        let rejection = RequestRejection {
-            status,
-            path: scrub_path(path, &s.secrets),
-            reason: reason.to_string(),
-            at_ms: now_ms,
+        let rejection = {
+            let mut s = lock(&self.state);
+            let rejection = RequestRejection {
+                status,
+                path: scrub_path(path, &s.secrets),
+                reason: reason.to_string(),
+                at_ms: now_ms,
+            };
+            s.rejected_requests = s.rejected_requests.saturating_add(1);
+            s.last_rejection = Some(rejection.clone());
+            rejection
         };
-        s.rejected_requests = s.rejected_requests.saturating_add(1);
-        s.last_rejection = Some(rejection.clone());
+        self.publish();
         rejection
     }
 
@@ -221,6 +289,35 @@ mod tests {
 
         health.record_inbound(40);
         assert_eq!(health.report(true).last_inbound_ms, Some(40));
+    }
+
+    #[test]
+    fn protocol_health_is_an_error_while_sends_fail_or_the_latest_delivery_was_refused() {
+        // With no client to publish to, recording still works.
+        let health = A2AHealth::new();
+        assert_eq!(
+            health.report(true).protocol_health(),
+            (HealthStatus::Running, None)
+        );
+        health.record_rejection(10, 401, "/a2a", "invalid_signature");
+        let (status, detail) = health.report(true).protocol_health();
+        assert_eq!(status, HealthStatus::Error);
+        assert!(detail.unwrap().contains("(401 invalid_signature)"));
+        // A message taken in the same millisecond counts as getting through.
+        health.record_inbound(10);
+        assert_eq!(
+            health.report(true).protocol_health(),
+            (HealthStatus::Running, None)
+        );
+        health.record_send_failure(12);
+        health.record_send_failure(13);
+        let (status, detail) = health.report(true).protocol_health();
+        assert_eq!(status, HealthStatus::Error);
+        assert!(
+            detail
+                .unwrap()
+                .starts_with("2 sends to other agents failed")
+        );
     }
 
     #[test]
