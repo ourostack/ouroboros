@@ -1,7 +1,7 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { spawn } from "node:child_process"
+import childProcess from "node:child_process"
 import { createHash } from "node:crypto"
 import Database from "better-sqlite3"
 
@@ -114,11 +114,11 @@ const mode = process.argv[3]
   }
   if (mode === "hold") {
     process.stdout.write("READY\n")
+    const ended = require("node:events").once(process.stdin, "end")
     process.stdin.resume()
-    process.stdin.once("end", async () => {
-      await lease.release()
-      process.stdout.write("RELEASED\n")
-    })
+    await ended
+    await lease.release()
+    process.stdout.write("RELEASED\n")
     return
   }
   try {
@@ -136,32 +136,32 @@ const mode = process.argv[3]
 `
 }
 
+const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
+const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
+
 async function runLeaseChild(
   sessionPath: string,
   ...[mode, input]: ["hold", () => Promise<void>] | ["reclaim" | "stale-write", string]
 ) {
-  const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
-  const child = spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : ""], {
-    timeout: 4_000, killSignal: "SIGKILL",
-  })
+  const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : ""], childOptions)
   let stdout = ""
   let stderr = ""
   let failure: Error | undefined
   const ready = Promise.withResolvers<void>()
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+  child.once("error", (error) => { failure = error })
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  child.stdout?.setEncoding("utf8").on("data", (chunk) => {
     stdout += chunk
     if (stdout.includes("READY\n")) ready.resolve()
   })
-  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk })
-  child.once("error", (error) => { failure = error })
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  child.stderr?.setEncoding("utf8").on("data", (chunk) => { stderr += chunk })
 
   try {
     if (mode === "hold") {
       await Promise.race([ready.promise, closed])
       if (stdout.includes("READY\n")) {
         await input()
-        child.stdin.end()
+        child.stdin?.end()
       }
     }
     await closed
@@ -377,11 +377,29 @@ describe("cross-process session turn transaction contract", () => {
     writeLock(unknownPath, { pid: 901, ownerId: "unknown", ownerToken: "unknown-token", bootIdentity: "boot-current", processStartedAt: "linux:11" })
     await expect(acquireSessionTurnLease(unknownPath, {
       getBootIdentity: () => "boot-current",
-      getProcessStartedAt: (pid) => pid === process.pid ? "linux:current" : null,
+      getProcessStartedAt: (pid: number) => pid === process.pid ? "linux:current" : null,
       isProcessAlive: () => true,
       timeoutMs: 2,
       pollIntervalMs: 1,
     })).rejects.toMatchObject({ name: "SessionTurnBusyError" })
+  })
+
+  it.each(["EPERM", "EIO"])("keeps the owner's lease when its start time is unavailable and the PID probe fails with %s", async (code) => {
+    const { acquireSessionTurnLease, withImmediateSessionTurnLease, sessionTurnInFlight, SessionTurnBusyError } = await subject()
+    const sessionPath = makeSession()
+    const owner = { pid: 901, ownerId: "holder", ownerToken: "held", bootIdentity: "boot", processStartedAt: "linux:11" }
+    writeLock(sessionPath, owner)
+    vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error(code), { code }) })
+    const probes = {
+      pid: 902,
+      getBootIdentity: () => "boot",
+      getProcessStartedAt: (pid: number) => pid === 902 ? "linux:12" : null,
+    }
+
+    await expect(acquireSessionTurnLease(sessionPath, { ...probes, timeoutMs: 0 })).rejects.toBeInstanceOf(SessionTurnBusyError)
+    expect(() => withImmediateSessionTurnLease(sessionPath, () => undefined, probes)).toThrow(SessionTurnBusyError)
+    expect(sessionTurnInFlight(sessionPath)).toBe(true)
+    expect(readLock(sessionPath)).toEqual(owner)
   })
 
   it("keeps a live identity-less same-PID row busy", async () => {
@@ -1231,6 +1249,37 @@ describe("cross-process session turn transaction contract", () => {
       await Promise.allSettled(workers)
     }
   }
+
+  it("preserves the spawn error when the child has no pipes", async () => {
+    const child = new childProcess.ChildProcess()
+    vi.spyOn(childProcess, "spawn").mockReturnValueOnce(child)
+    const failure = Object.assign(new Error("too many open files"), { code: "EMFILE" })
+    const pending = runLeaseChild(makeSession(), "hold", async () => undefined)
+    try {
+      child.emit("error", failure)
+    } finally {
+      child.emit("close", -1, null)
+      await expect(pending).rejects.toBe(failure)
+    }
+  })
+
+  it("exits with the release error even when Node only warns about unhandled rejections", () => {
+    const sessionPath = makeSession()
+    const db = new Database(writeLock(sessionPath))
+    try {
+      db.exec(`CREATE TRIGGER refuse_release BEFORE DELETE ON session_turn_lease BEGIN SELECT RAISE(ABORT, 'release refused'); END`)
+    } finally {
+      db.close()
+    }
+    const child = childProcess.spawnSync(process.execPath, [
+      "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
+    ], { ...childOptions, input: "", encoding: "utf8" })
+    expect(child.error).toBeUndefined()
+    expect(child.stdout).toBe("READY\n")
+    expect(child.stderr).toContain("release refused")
+    expect(child.stderr).not.toContain("UnhandledPromiseRejection")
+    expect(child.status).toBe(1)
+  })
 
   it("reports the child lease error when both reclaimers fail", async () => {
     const sessionPath = makeSession()
