@@ -206,6 +206,10 @@ function overBudget(created: number[], now: number, perHour: number, perDay: num
   return created.filter((at) => now - at < HOUR_MS).length >= perHour || created.filter((at) => now - at < DAY_MS).length >= perDay
 }
 
+function isRealReport(agentRoot: string, record: FailureReportRecord): boolean {
+  return !record.replay && (record.origin.friendId === null || !isReplayIdentity(agentRoot, record.origin.friendId))
+}
+
 export async function fileFailureReport(agentRoot: string, store: FriendStore, input: FailureReportInput, now: number = Date.now()): Promise<FileReportResult> {
   const ariWords = cap(input.ariWords)
   const tried = cap(input.tried)
@@ -223,15 +227,15 @@ export async function fileFailureReport(agentRoot: string, store: FriendStore, i
   return withFileLock(lockDir(agentRoot), "file", async () => {
     pruneClosedReports(agentRoot, now)
     const existing = listFailureReports(agentRoot)
+    const holders = (await escalationHolders(agentRoot, store, now)).filter((holder) => replay ? isReplayWindowOpen(agentRoot, holder.id, now) : !isReplayIdentity(agentRoot, holder.id))
     // A replay conversation never folds: each gate run must leave a fresh report to read back.
     const open = replay ? undefined : existing.find((record) => !record.replay && record.fingerprint === fingerprint && record.status !== "closed"
       && (Object.keys(record.outboxEntries).length > 0 || record.origin.friendId === origin.friendId))
     if (open) {
-      const folded = await foldRepeat(agentRoot, store, open.id, { error, failedTool, origin }, now)
+      const folded = await foldRepeat(agentRoot, holders, open.id, { error, failedTool, origin }, now)
       if (folded) return folded
     }
 
-    const holders = (await escalationHolders(agentRoot, store, now)).filter((holder) => replay ? isReplayWindowOpen(agentRoot, holder.id, now) : !isReplayIdentity(agentRoot, holder.id))
     if (holders.length === 0 && replay) return { ok: false, reason: "no_escalation_peer", detail: "no replay escalation peer" } as const
     // Replay identities (the same check that keeps them out of owner policy) have no budget: every gate run files its reports, and the gate acknowledges them.
     const real = existing.filter((record) => !record.replay)
@@ -287,18 +291,19 @@ async function enqueueReport(agentRoot: string, record: FailureReportRecord, hol
   }
 }
 
-/** Retry locally retained reports only against current real escalation grants, never by assigning a grant. */
+/** A new grant can make an open report pending even after every original recipient acknowledged it. */
 export async function dispatchPendingFailureReports(agentRoot: string, store: FriendStore, now: number = Date.now()): Promise<number> {
-  const needsDelivery = (record: FailureReportRecord) => record.recipients.length === 0 || record.recipients.some(id => !record.outboxEntries[id])
-  const pending = listFailureReports(agentRoot).filter(record => record.status === "open" && !record.replay && needsDelivery(record))
-  if (!pending.length) return 0
+  const open = listFailureReports(agentRoot).filter(record => record.status === "open" && !record.replay)
+  if (!open.length) return 0
   const holders = (await escalationHolders(agentRoot, store, now)).filter(holder => !isReplayIdentity(agentRoot, holder.id))
+  const needsDelivery = (record: FailureReportRecord) => holders.some(holder => !record.outboxEntries[holder.id])
+  const pending = open.filter(needsDelivery)
+  if (!pending.length) return 0
   let dispatched = 0
   for (const listed of pending) {
     await withFileLock(lockDir(agentRoot), `report-${listed.id}`, async () => {
       const record = readFailureReport(agentRoot, listed.id)
-      if (!record || record.status !== "open" || record.replay || !needsDelivery(record)
-        || (record.origin.friendId !== null && isReplayIdentity(agentRoot, record.origin.friendId))) return
+      if (!record || record.status !== "open" || !isRealReport(agentRoot, record) || !needsDelivery(record)) return
       const before = Object.keys(record.outboxEntries).length
       await enqueueReport(agentRoot, record, holders, now)
       if (Object.keys(record.outboxEntries).length > before) dispatched += 1
@@ -309,22 +314,21 @@ export async function dispatchPendingFailureReports(agentRoot: string, store: Fr
 }
 
 /** Counts a repeat on the open report (re-read under the report's own lock) and tells the recipients, at most once a day per report. */
-async function foldRepeat(agentRoot: string, store: FriendStore, id: string, repeat: { error: string; failedTool: string | null; origin: ReportOrigin }, now: number): Promise<FileReportResult | null> {
+async function foldRepeat(agentRoot: string, holders: FriendRecord[], id: string, repeat: { error: string; failedTool: string | null; origin: ReportOrigin }, now: number): Promise<FileReportResult | null> {
   return withFileLock(lockDir(agentRoot), `report-${id}`, async () => {
     const fresh = readFailureReport(agentRoot, id)
-    if (!fresh || fresh.status === "closed") return null
-    if (fresh.recipients.length === 0 || fresh.recipients.some(recipient => !fresh.outboxEntries[recipient])) {
-      const holders = (await escalationHolders(agentRoot, store, now)).filter(holder => !isReplayIdentity(agentRoot, holder.id))
-      await enqueueReport(agentRoot, fresh, holders, now)
-      writeReport(agentRoot, { ...fresh, occurrences: fresh.occurrences + 1, lastSeenAt: new Date(now).toISOString() })
-      return filingResult(fresh, true)
-    }
+    if (!fresh || fresh.status === "closed" || !isRealReport(agentRoot, fresh)) return null
+    // New holders get the full report, not a repeat notice alongside it.
+    const previous = holders.filter(holder => fresh.outboxEntries[holder.id])
+    if (fresh.status === "open" && previous.length < holders.length) await enqueueReport(agentRoot, fresh, holders, now)
     const occurrences = fresh.occurrences + 1
-    const notify = fresh.lastRepeatNoticeAt === undefined || now - Date.parse(fresh.lastRepeatNoticeAt) >= DAY_MS
+    const due = fresh.lastRepeatNoticeAt === undefined || now - Date.parse(fresh.lastRepeatNoticeAt) >= DAY_MS
+    const recipients = due ? previous.filter(holder => holdsEscalation(agentRoot, holder, now)) : []
+    const notify = recipients.length > 0
     if (notify) {
       const outbox = new FileOutboxStore(agentRoot)
-      for (const recipient of fresh.recipients) {
-        outbox.append(recipient, {
+      for (const holder of recipients) {
+        outbox.append(holder.id, {
           kind: "report_repeat",
           body: `Failure report ${fresh.shortId} happened again (${occurrences} times so far)${repeat.origin.ownerOrigin ? "" : " - UNTRUSTED ORIGIN: not the owner's session"}. ${repeat.failedTool ? `${repeat.failedTool} failed` : "I gave up"}: ${repeat.error}`,
           meta: { reportId: fresh.id, shortId: fresh.shortId, occurrences, status: fresh.status, origin: { friendId: repeat.origin.friendId, friendName: repeat.origin.friendName, trustLevel: repeat.origin.trustLevel, ownerOrigin: repeat.origin.ownerOrigin } },
@@ -333,7 +337,7 @@ async function foldRepeat(agentRoot: string, store: FriendStore, id: string, rep
     }
     writeReport(agentRoot, { ...fresh, occurrences, lastSeenAt: new Date(now).toISOString(), ...(notify ? { lastRepeatNoticeAt: new Date(now).toISOString() } : {}) })
     emitNervesEvent({ component: "senses", event: "senses.failure_report_folded", message: "folded a repeat failure into an open report", meta: { reportId: fresh.id, occurrences, notified: notify } })
-    return { ok: true, id: fresh.id, shortId: fresh.shortId, duplicate: true, recipients: fresh.recipients.length } as const
+    return filingResult(fresh, true)
   })
 }
 
