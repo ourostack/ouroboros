@@ -572,7 +572,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Recall what I remember, with provenance: continuity records (episodes, obligations, cares, commitments, intentions, packets, habits), diary entries, friend notes and friend profiles, each hit cited like `[obligation:<id> status=pending]` with its status, open or closed state, due time and date. With a query it ranks by FTS5 BM25 relevance plus recency; without one it lists newest first, and filters narrow either way: `status` (`open`, `closed` or an exact status), `friend` (a friend id, a handle, or a name only one friend has), and `since`/`until` dates, so \"what did I promise Jordan?\" is {\"friend\":\"Jordan\",\"status\":\"open\"} and \"what happened with Sam this month?\" is {\"friend\":\"Sam\",\"kinds\":[\"episodes\"],\"since\":\"2026-12-01\"}. Read-only apart from refreshing the search index, redacts secrets, and requires Friend or Family trust. Use desk_search for exact literal substrings and arc_query for SQL filtering or counts over state/ouro.db.",
+                "Search what I remember: continuity records, diary entries, friend notes and friend profiles. Each hit is cited like `[obligation:<id> status=pending]`, with its status and due date. With `query` it ranks by relevance plus recency; without one it lists newest first. Filters: `kinds`, `status` (`open`, `closed` or an exact status), `friend` (an id, a handle or a unique name), and `since`/`until` dates. Read-only, redacts secrets, and needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -613,7 +613,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "record_episode",
-                "Keep something that happened as an episode in my continuity log: what happened, optionally why it mattered, when (an ISO date or UTC date-time, default now), how much it matters (`low`, `medium`, `high` or `critical`, default `medium`), and who it was with. A `friend` (a friend id, a handle, or a name only one friend has) links the episode to them, so it appears in their friend context and in recall_memory with that friend; a name more than one friend shares is refused with the friend ids to choose from. Writes one record to state/ouro.db, returns its citation like `[episode:<id> 2026-12-10]`, and requires Friend or Family trust. Use track_promise for something I owe someone, friend_note_write for a lasting fact about a person, and desk_record_write for diary prose.",
+                "Keep something that happened as an episode: what happened, optionally why it mattered, when (ISO date or UTC date-time, default now), importance (`low`, `medium`, `high` or `critical`, default `medium`) and `friend` (an id, a handle or a unique name; a shared name is refused with the ids to choose from). Writes one record to state/ouro.db, returns its citation like `[episode:<id> 2026-12-10]`, and needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["summary"],
