@@ -1,7 +1,9 @@
-import { spawn, spawnSync } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { once } from "node:events"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { afterEach, describe, expect, it } from "vitest"
 
 // What starting Ouro may cost. `ouro --version` and an agentless daemon must
@@ -50,13 +52,14 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
-function sandbox(): { root: string; home: string; env: NodeJS.ProcessEnv; censusPath: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-lean-startup-"))
+function sandbox(): { home: string; env: NodeJS.ProcessEnv; censusPath: string } {
+  // The child changes cwd, so even a relative TMPDIR must yield absolute paths.
+  const root = fs.mkdtempSync(path.resolve(os.tmpdir(), "ouro-lean-startup-"))
   roots.push(root)
   const home = path.join(root, "home")
   fs.mkdirSync(home)
   const censusPath = path.join(root, "census.json")
-  return { root, home, censusPath, env: { ...process.env, HOME: home, OURO_CENSUS_OUT: censusPath } }
+  return { home, censusPath, env: { ...process.env, HOME: home, TMPDIR: root, OURO_CENSUS_OUT: censusPath } }
 }
 
 function readCensus(file: string): Census {
@@ -72,6 +75,33 @@ function expectLean(census: Census, cap: { modules: number; maxRssMb: number }):
   expect(maxRssMb, "peak RSS in MB").toBeLessThanOrEqual(cap.maxRssMb)
 }
 
+async function waitUntil(done: () => boolean, timeoutMs: number): Promise<void> {
+  const deadline = performance.now() + timeoutMs
+  while (!done() && performance.now() < deadline) await delay(50)
+}
+
+async function checkDaemonStartup(child: ChildProcess, socketPath: string, timeoutMs = 60_000): Promise<void> {
+  const exited = () => child.exitCode !== null || child.signalCode !== null
+  let startupError: Error | undefined
+  child.on("error", (error) => { startupError = error })
+  try {
+    await waitUntil(() => !!startupError || exited() || fs.existsSync(socketPath), timeoutMs)
+    if (startupError) throw startupError
+    if (exited()) throw new Error(`daemon exited before opening its socket (${child.signalCode ?? child.exitCode})`)
+    expect(fs.existsSync(socketPath), "daemon opened its socket").toBe(true)
+  } finally {
+    if (child.pid !== undefined) {
+      // TERM lets the census hook write its report. A sent signal doesn't mean the child exited.
+      for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+        if (exited()) break
+        child.kill(signal)
+        await waitUntil(exited, 2_000)
+      }
+      expect.soft(exited(), `daemon ${child.pid} did not exit after SIGKILL`).toBe(true)
+    }
+  }
+}
+
 describe("lean startup", () => {
   it("`ouro --version` loads no product SDKs and stays under its module and memory caps", () => {
     const { home, env, censusPath } = sandbox()
@@ -81,16 +111,44 @@ describe("lean startup", () => {
   })
 
   it("an agentless daemon loads no product SDKs and stays under its module and memory caps", async () => {
-    const { root, home, env, censusPath } = sandbox()
-    // Its own socket in the sandbox, never the machine's daemon socket.
-    const socketPath = path.join(root, "daemon.sock")
-    const child = spawn(process.execPath, ["--require", CENSUS, DAEMON_ENTRY, "--socket", socketPath], { cwd: home, env, stdio: "ignore" })
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
-    const started = Date.now()
-    while (!fs.existsSync(socketPath) && Date.now() - started < 60_000) await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(fs.existsSync(socketPath), "daemon opened its socket").toBe(true)
-    child.kill("SIGTERM")
-    await exited
+    const { home, env, censusPath } = sandbox()
+    // Bind inside the private cwd. An absolute path can exceed the Unix socket length limit.
+    const socket = "daemon.sock"
+    const child = spawn(process.execPath, ["--require", CENSUS, DAEMON_ENTRY, "--socket", socket], { cwd: home, env, stdio: "ignore" })
+    await checkDaemonStartup(child, path.join(home, socket))
     expectLean(readCensus(censusPath), CAPS.daemon)
   })
+
+  it("reports the spawn error when the daemon cannot start", async () => {
+    const { home, env } = sandbox()
+    const child = spawn(path.join(home, "missing"), [], { cwd: home, env, stdio: "ignore" })
+    await expect(checkDaemonStartup(child, path.join(home, "daemon.sock"), 1_000)).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
+  it("reports an early exit instead of waiting for the socket deadline", async () => {
+    const { home, env } = sandbox()
+    const child = spawn(process.execPath, ["-e", "process.exit(42)"], { cwd: home, env, stdio: "ignore" })
+    await expect(checkDaemonStartup(child, path.join(home, "daemon.sock"), 2_000)).rejects.toThrow(/exited.*42/)
+  })
+
+  it.each(["SIGTERM", "SIGKILL"] as const)("reaps a never-ready daemon with %s and keeps the socket failure", async (signal) => {
+    const { home, env } = sandbox()
+    const script = `
+      if (process.argv[1] === "SIGKILL") process.on("SIGTERM", () => {})
+      setTimeout(() => process.exit(99), 10_000)
+      process.send("started")
+    `
+    const child = spawn(process.execPath, ["-e", script, signal], { cwd: home, env, stdio: ["ignore", "ignore", "ignore", "ipc"] })
+    try {
+      // Start the short readiness deadline only after the TERM handler is installed.
+      await once(child, "message", { signal: AbortSignal.timeout(5_000) })
+      await expect(checkDaemonStartup(child, path.join(home, "daemon.sock"), 50)).rejects.toThrow("daemon opened its socket")
+      expect(child.signalCode).toBe(signal)
+    } finally {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL")
+        await once(child, "exit", { signal: AbortSignal.timeout(2_000) })
+      }
+    }
+  }, 15_000)
 })
