@@ -1,26 +1,23 @@
-//! Auto-surfaced continuity for the person in this conversation: what I owe them and am
-//! watching for them, who they are to me, and what happened with them.
+//! Who the person in this conversation is to me, and what I owe them that is due soon.
 //!
 //! Appended inside `PromptInput.volatile_context` (the uncached trailing `SystemBlock::plain`)
 //! whenever an inbound turn carries `friend_id`, so Breakpoint 1 prompt caching stays intact.
+//! It is one line naming them (relationship and trust from their friend record) and their open
+//! items, soonest due first. Notes and episodes are not injected: recall_memory reads them when
+//! I want them.
 //!
 //! Identity is exact. The person is the friend whose `friends/*.json` `id` equals the turn's
 //! `friend_id`, else the one friend whose `externalIds` match a `transport:sender_id` handle.
-//! A record, note or episode belongs to them only through an explicit link (`friendId`,
-//! `origin.friendId`, `relatedFriendIds`, a person field such as `person` or `relatedEntities`,
-//! or a `friend-<x>.md` note name) whose value names them and no other friend. A first name two
-//! friends share links to neither of them, and a transport display name never links anything.
-//!
-//! The character budget is spent in priority order: open promises and concerns (soonest due
-//! first), then relationship notes, then episodes. Every item carries a provenance tag such as
-//! `[obligation:<id> status=pending]` or `[episode:<id> 2026-12-01]`, and a closed record never
-//! appears as open: lifecycle state comes from [`ArcStore::recall_memory`], which reads it from
-//! the canonical record.
+//! A record belongs to them only through an explicit link (`friendId`, `origin.friendId`,
+//! `relatedFriendIds`, or a person field such as `person` or `relatedEntities`) whose value
+//! names them and no other friend. A first name two friends share links to neither of them, and
+//! a transport display name never links anything. Every item carries a provenance tag such as
+//! `[obligation:<id> status=pending]`, and a closed record never appears as open.
 
 use ouro_arc::{
     ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS,
     KIND_INTENTIONS, KIND_NOTES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
-    MAX_MEMORY_LIMIT, MemoryHit, MemorySearchOptions, build_fts_query_candidates, day_from_ms,
+    MAX_MEMORY_LIMIT, MemoryHit, MemorySearchOptions, day_from_ms,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
@@ -30,14 +27,8 @@ use std::path::Path;
 pub const MAX_FRIEND_CONTEXT_CHARS: usize = 2_000;
 
 const MAX_HEADER_CHARS: usize = 200;
-const MAX_PREFERENCES_CHARS: usize = 240;
-const MAX_NOTES_CHARS: usize = 280;
-const MAX_RECENT_NOTES_CHARS: usize = 320;
 const MAX_ITEM_CHARS: usize = 200;
 const MAX_OPEN_ITEMS: usize = 8;
-const MAX_EPISODES: usize = 3;
-/// A text section is only worth including with at least this much of its text.
-const MIN_SECTION_TEXT_CHARS: usize = 40;
 /// Titles shrink to fit a tight budget, but never below this.
 const MIN_TITLE_CHARS: usize = 16;
 /// Friends listed in an error that asks the agent to pick one.
@@ -85,57 +76,6 @@ fn slugify(raw: &str) -> String {
         }
     }
     out.trim_end_matches('-').to_string()
-}
-
-fn flatten_compact_value(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::Null => {}
-        Value::Bool(b) => out.push(if *b { "true" } else { "false" }.to_string()),
-        Value::Number(n) => out.push(n.to_string()),
-        Value::String(s) => {
-            let clean = collapse_ws(s);
-            if !clean.is_empty() {
-                out.push(clean);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                flatten_compact_value(item, out);
-            }
-        }
-        Value::Object(map) => {
-            // Unwrap `{ value, savedAt }` structured friend note entries concisely.
-            if let Some(inner) = map
-                .get("value")
-                .or_else(|| map.get("text"))
-                .or_else(|| map.get("note"))
-                && map.len() <= 4
-                && map.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "value" | "text" | "note" | "savedAt" | "saved_at" | "source" | "updatedAt"
-                    )
-                })
-            {
-                flatten_compact_value(inner, out);
-                return;
-            }
-            for (k, v) in map {
-                let mut sub = Vec::new();
-                flatten_compact_value(v, &mut sub);
-                if !sub.is_empty() {
-                    out.push(format!("{k}: {}", sub.join(", ")));
-                }
-            }
-        }
-    }
-}
-
-fn extract_compact_field(val: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    flatten_compact_value(val, &mut parts);
-    let clean = collapse_ws(&parts.join("; "));
-    (!clean.is_empty()).then_some(clean)
 }
 
 fn profile_text(profile: &Value, keys: &[&str]) -> Option<String> {
@@ -515,16 +455,6 @@ impl Budget {
         true
     }
 
-    /// Adds `label: text`, shortening `text` to the space left when it still says something.
-    fn push_text(&mut self, label: &str, text: &str) {
-        let prefix_cost = char_len(label) + 2 + usize::from(!self.lines.is_empty());
-        let room = self.remaining().saturating_sub(prefix_cost);
-        if room < MIN_SECTION_TEXT_CHARS.min(char_len(text)) {
-            return;
-        }
-        self.push(format!("{label}: {}", truncate_chars(text, room)));
-    }
-
     fn finish(self) -> String {
         self.lines.join("\n")
     }
@@ -550,74 +480,6 @@ fn format_open_item(hit: &MemoryHit, max_chars: usize, now_ms: u64) -> String {
         "- [{label}] {}{due} {tag}",
         truncate_chars(&collapse_ws(&hit.title), room)
     )
-}
-
-fn format_episode(hit: &MemoryHit) -> String {
-    let tag = cite(hit);
-    let room = MAX_ITEM_CHARS
-        .saturating_sub(char_len(&tag) + 3)
-        .max(MIN_TITLE_CHARS);
-    format!("- {} {tag}", truncate_chars(&collapse_ws(&hit.title), room))
-}
-
-/// The newest lines of every `desk/_record/notes/friend-<x>.md` whose `<x>` names this person
-/// and no other friend, in chronological order.
-fn read_friend_notes_tail(
-    bundle_root: &Path,
-    roster: &FriendRoster,
-    identity: &FriendIdentity,
-) -> Option<String> {
-    let notes_dir = bundle_root.join("desk").join("_record").join("notes");
-    let mut files: Vec<_> = std::fs::read_dir(&notes_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
-
-    let mut tail_lines: Vec<String> = Vec::new();
-    for path in files {
-        let Some(person) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("friend-"))
-            .and_then(|n| n.strip_suffix(".md"))
-        else {
-            continue;
-        };
-        if !roster.links_value(identity, person) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for raw_line in text.lines() {
-            let line = collapse_ws(raw_line.trim_start_matches(['-', '*', '#']).trim());
-            if !line.is_empty() {
-                tail_lines.push(line);
-            }
-        }
-    }
-
-    // Walk back from the newest lines until the section budget is full, then restore
-    // chronological order.
-    let mut selected: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    for line in tail_lines.into_iter().rev() {
-        let piece = truncate_chars(&line, MAX_RECENT_NOTES_CHARS);
-        let sep = if selected.is_empty() { 0 } else { 3 }; // " | "
-        if used + sep + char_len(&piece) > MAX_RECENT_NOTES_CHARS {
-            break;
-        }
-        used += sep + char_len(&piece);
-        selected.push(piece);
-    }
-    if selected.is_empty() {
-        return None;
-    }
-    selected.reverse();
-    Some(selected.join(" | "))
 }
 
 /// When an open promise is due ([`crate::obligations::due_ms`]); `None` for other kinds.
@@ -686,41 +548,9 @@ fn open_items(
     (items, maybe_more, later)
 }
 
-/// Episodes linked to this person: the ones most relevant to `turn_text` (BM25 with recency),
-/// else the most recent. The bool says whether they were ranked by relevance.
-fn linked_episodes(
-    store: &ArcStore,
-    roster: &FriendRoster,
-    identity: &FriendIdentity,
-    turn_text: Option<&str>,
-    now_ms: u64,
-) -> (Vec<MemoryHit>, bool) {
-    let options = MemorySearchOptions {
-        kinds: vec![KIND_EPISODES.to_string()],
-        limit: MAX_EPISODES,
-        now_ms,
-    };
-    let keep = |hit: &MemoryHit| roster.links(identity, hit);
-    if let Some(text) = turn_text.filter(|t| !build_fts_query_candidates(t).is_empty()) {
-        // Bring the index up to date with continuity writes; diary and notes are not needed.
-        let _ = store.sync_memory_index(None, now_ms);
-        let ranked = store
-            .recall_memory(Some(text), &options, &keep)
-            .unwrap_or_default();
-        if !ranked.is_empty() {
-            return (ranked, true);
-        }
-    }
-    let recent = store
-        .recall_memory(None, &options, &keep)
-        .unwrap_or_default();
-    (recent, false)
-}
-
 struct ContextRequest<'a> {
     friend_id: &'a str,
     display_fallback: Option<&'a str>,
-    turn_text: Option<&'a str>,
     now_ms: u64,
     max_chars: usize,
 }
@@ -740,17 +570,8 @@ fn build_context(
     let (open, maybe_more, later) = arc_store
         .map(|store| open_items(store, &roster, &identity, req.now_ms))
         .unwrap_or_default();
-    let recent_notes = read_friend_notes_tail(bundle_root, &roster, &identity);
-    let (episodes, ranked) = arc_store
-        .map(|store| linked_episodes(store, &roster, &identity, req.turn_text, req.now_ms))
-        .unwrap_or_default();
     let profile = identity.profile.as_ref();
-    if profile.is_none()
-        && open.is_empty()
-        && later == 0
-        && recent_notes.is_none()
-        && episodes.is_empty()
-    {
+    if profile.is_none() && open.is_empty() && later == 0 {
         return None;
     }
 
@@ -783,8 +604,7 @@ fn build_context(
     budget.push(header);
 
     // 2. What I owe them and am watching for them, soonest due first; a promise only once it is
-    // due within two days. Notes and episodes get space only once every open item the cap
-    // allows is shown, so no promise is ever cut while a note or an episode is shown.
+    // due within two days.
     let more_line = |hidden: usize| {
         let plus = if maybe_more { "+" } else { "" };
         let when = if later > 0 {
@@ -811,7 +631,6 @@ fn build_context(
         }
         budget.push(heading);
         let mut shown = 0usize;
-        let mut cut_by_budget = false;
         for hit in open.iter().take(MAX_OPEN_ITEMS) {
             let hidden_after = total - shown - 1 + later;
             let reserve = if hidden_after > 0 {
@@ -822,7 +641,6 @@ fn build_context(
             let room = budget.remaining().saturating_sub(reserve + 1);
             let line = format_open_item(hit, MAX_ITEM_CHARS.min(room), req.now_ms);
             if !budget.fits(&line, reserve) {
-                cut_by_budget = true;
                 break;
             }
             budget.push(line);
@@ -831,58 +649,16 @@ fn build_context(
         if shown < total || later > 0 {
             budget.push(more_line(total - shown + later));
         }
-        if cut_by_budget {
-            return Some(budget.finish());
-        }
-    }
-
-    // 3. Who they are to me: preferences, profile notes, recent situated notes.
-    if let Some(profile) = profile {
-        if let Some(pref) = profile.get("preferences").and_then(extract_compact_field) {
-            budget.push_text("preferences", &truncate_chars(&pref, MAX_PREFERENCES_CHARS));
-        }
-        let notes: Vec<String> = ["notes", "about", "summary"]
-            .iter()
-            .filter_map(|key| profile.get(*key).and_then(extract_compact_field))
-            .collect();
-        if !notes.is_empty() {
-            budget.push_text("notes", &truncate_chars(&notes.join("; "), MAX_NOTES_CHARS));
-        }
-    }
-    if let Some(recent) = recent_notes {
-        budget.push_text("recent_notes", &recent);
-    }
-
-    // 4. What happened with them.
-    if !episodes.is_empty() {
-        let heading = if ranked {
-            "relevant_episodes:"
-        } else {
-            "recent_episodes:"
-        };
-        let lines: Vec<String> = episodes.iter().map(format_episode).collect();
-        if lines
-            .first()
-            .is_some_and(|first| budget.fits(heading, char_len(first) + 1))
-        {
-            budget.push(heading.to_string());
-            for line in lines {
-                if !budget.push(line) {
-                    break;
-                }
-            }
-        }
     }
 
     Some(budget.finish())
 }
 
 /// Builds the bounded (`<= MAX_FRIEND_CONTEXT_CHARS`) continuity block for an inbound turn
-/// carrying `friend_id`: open items, relationship notes and recent episodes linked to that
-/// friend. `sender_name` only names a friend whose record has no `name`; it never links
+/// carrying `friend_id`: who they are and the open items linked to them. `sender_name` only names a friend whose record has no `name`; it never links
 /// records.
 ///
-/// Returns `None` when no friend record, linked note, open item or episode exists.
+/// Returns `None` when no friend record or open item exists.
 pub fn build_friend_context(
     bundle_root: &Path,
     arc_store: Option<&ArcStore>,
@@ -895,23 +671,18 @@ pub fn build_friend_context(
         &ContextRequest {
             friend_id,
             display_fallback: sender_name,
-            turn_text: None,
             now_ms: 0,
             max_chars: MAX_FRIEND_CONTEXT_CHARS,
         },
     )
 }
 
-/// [`build_friend_context`] for one inbound message: the episodes are the three linked to this
-/// friend that are most relevant to `turn_text` (FTS5 BM25 with recency at `now_ms`), falling
-/// back to the most recent ones, and the whole block stays within `max_chars`.
-///
-/// Brings the memory index up to date with continuity records before ranking.
+/// [`build_friend_context`] for one inbound message at `now_ms`: a promise shows once it is due
+/// within two days, and the whole block stays within `max_chars`.
 pub fn build_turn_continuity_context(
     bundle_root: &Path,
     arc_store: Option<&ArcStore>,
     friend_id: &str,
-    turn_text: Option<&str>,
     now_ms: u64,
     max_chars: usize,
 ) -> Option<String> {
@@ -921,7 +692,6 @@ pub fn build_turn_continuity_context(
         &ContextRequest {
             friend_id,
             display_fallback: None,
-            turn_text,
             now_ms,
             max_chars,
         },
@@ -945,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_friend_context_from_profile_notes_and_linked_open_items() {
+    fn friend_context_is_who_they_are_and_linked_open_items_only() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         friend(
@@ -1021,9 +791,13 @@ mod tests {
             ),
             "{ctx}"
         );
-        assert!(ctx.contains("no emojis"), "{ctx}");
-        assert!(ctx.contains("double oat cortado"), "{ctx}");
-        assert!(ctx.contains("Working on Rust v2 harness"), "{ctx}");
+        for injected in [
+            "no emojis",
+            "double oat cortado",
+            "Working on Rust v2 harness",
+        ] {
+            assert!(!ctx.contains(injected), "notes are not injected: {ctx}");
+        }
         assert!(
             ctx.contains(
                 "- [obligation] Send Jordan the flight confirmation (due: 2026-12-12) [obligation:obl-jordan-1 status=pending]"
@@ -1041,8 +815,8 @@ mod tests {
             "{ctx}"
         );
         assert!(
-            ctx.contains("- Talked through the v2 cutover plan [episode:ep-1 2026-12-01]"),
-            "{ctx}"
+            !ctx.contains("[episode:"),
+            "episodes are not injected: {ctx}"
         );
         assert!(!ctx.contains("Completed task for Jordan"), "{ctx}");
         assert!(
@@ -1050,15 +824,10 @@ mod tests {
             "free text never links a record: {ctx}"
         );
 
-        // Open items come before notes, soonest due first.
+        // Soonest due first.
         let open_at = ctx.find("open_items (3, soonest due first):").unwrap();
         let due_at = ctx.find("[obligation:obl-jordan-1").unwrap();
-        let notes_at = ctx.find("preferences:").unwrap();
-        let episodes_at = ctx.find("recent_episodes:").unwrap();
-        assert!(
-            open_at < due_at && due_at < notes_at && notes_at < episodes_at,
-            "{ctx}"
-        );
+        assert!(open_at < due_at, "{ctx}");
     }
 
     #[test]
@@ -1173,7 +942,7 @@ mod tests {
             "latest due is the one cut: {ctx}"
         );
 
-        let tiny = build_turn_continuity_context(root, Some(&store), "big", None, 0, 300).unwrap();
+        let tiny = build_turn_continuity_context(root, Some(&store), "big", 0, 300).unwrap();
         assert!(char_len(&tiny) <= 300, "{}", char_len(&tiny));
         assert!(
             tiny.contains("[obligation:obl-19 status=pending]"),
@@ -1193,7 +962,7 @@ mod tests {
         assert!(build_friend_context(dir.path(), None, "unknown-id", Some("Nobody")).is_none());
         assert!(build_friend_context(dir.path(), None, "../etc/passwd", None).is_none());
         assert!(build_friend_context(dir.path(), None, "   ", None).is_none());
-        assert!(build_turn_continuity_context(dir.path(), None, "x", None, 0, 0).is_none());
+        assert!(build_turn_continuity_context(dir.path(), None, "x", 0, 0).is_none());
     }
 
     #[test]
@@ -1270,7 +1039,6 @@ mod tests {
             root,
             Some(&store),
             "friend-sam",
-            None,
             now,
             MAX_FRIEND_CONTEXT_CHARS,
         )
@@ -1296,7 +1064,6 @@ mod tests {
             root,
             Some(&store),
             "friend-sam",
-            None,
             1_765_000_000_000,
             MAX_FRIEND_CONTEXT_CHARS,
         )
@@ -1341,7 +1108,6 @@ mod tests {
             root,
             Some(&store),
             "friend-sam",
-            None,
             1_797_681_600_000,
             MAX_FRIEND_CONTEXT_CHARS,
         )

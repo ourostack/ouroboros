@@ -1284,25 +1284,14 @@ fn reflection_grounds_an_episode_that_holds_a_promise_without_opening_an_obligat
         !before.contains("open_items"),
         "nothing was owed before reflection:\n{before}"
     );
-    // The episode that matches this turn's words comes back; no promise was opened for it.
+    // No promise was opened for it, and the episode is recalled on request, never injected.
     let context = turn_context_of(requests[1].messages.last().unwrap()).unwrap();
     assert!(!context.contains("open_items"), "{context}");
-    let in_order = [
-        "friend_context: Alex Synthetic [friend:friend-alex] (trust: family)".to_string(),
-        "relevant_episodes:".to_string(),
-        format!("[episode:{} ", episode.id),
-    ];
-    let mut from = 0;
-    for needle in &in_order {
-        let at = context[from..]
-            .find(needle.as_str())
-            .unwrap_or_else(|| panic!("`{needle}` is missing or out of order in:\n{context}"));
-        from += at + needle.len();
-    }
     assert!(
-        !context.to_lowercase().contains("harbor"),
-        "an unrelated episode reached the turn:\n{context}"
+        context.contains("friend_context: Alex Synthetic [friend:friend-alex] (trust: family)"),
+        "{context}"
     );
+    assert!(!context.contains(&episode.id), "{context}");
 
     // Continuity rides on the turn: system is unchanged and turn 1 goes out again as it was.
     assert_eq!(requests[0].system, requests[1].system);
@@ -1323,26 +1312,6 @@ fn reflection_grounds_an_episode_that_holds_a_promise_without_opening_an_obligat
     assert_eq!(
         unmarked(&requests[1].messages[..after_first.len()]),
         unmarked(&after_first)
-    );
-
-    // The memory left out above is a real one: a turn about it brings it back.
-    world.clock.advance(60_000);
-    world
-        .daemon
-        .run_turn(
-            &from_alex(
-                "w3-alex",
-                "Which harbor cafe do I like before the ferry?",
-                "w3-alex-3",
-            ),
-            model.as_ref(),
-        )
-        .unwrap();
-    let requests = model.requests();
-    let about_coffee = turn_context_of(requests[2].messages.last().unwrap()).unwrap();
-    assert!(
-        about_coffee.contains("[episode:ep-w3-harbor "),
-        "a turn about the harbor cafe recalls it:\n{about_coffee}"
     );
 }
 

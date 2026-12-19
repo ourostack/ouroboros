@@ -1,0 +1,1 @@
+- A conversation turn's friend context no longer includes the friend's preferences, profile notes, recent friend notes, or relevant and recent episodes. It shows who the person is (relationship and trust) and what is open with them that is due soon. The agent reads notes and episodes with `recall_memory` when it wants them.

@@ -156,7 +156,7 @@ fn hit_cites(result: &Value) -> Vec<String> {
 }
 
 #[test]
-fn open_promises_lead_the_friend_context_and_verbose_notes_never_cut_them() {
+fn open_promises_lead_the_friend_context_and_notes_are_never_injected() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
     friend(
@@ -207,51 +207,31 @@ fn open_promises_lead_the_friend_context_and_verbose_notes_never_cut_them() {
     assert!(at("open_items (3, soonest due first):") < at(&soon));
     assert!(at(&soon) < at(&later), "soonest due first:\n{ctx}");
     assert!(at(&later) < at(&undated), "undated last:\n{ctx}");
-    assert!(
-        at(&undated) < at("preferences:"),
-        "promises before notes:\n{ctx}"
-    );
+    for injected in ["preferences:", "notes:", "Jordan's week", "verbose profile"] {
+        assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
+    }
     assert!(ctx.contains(
         "- [obligation] Send Jordan the flight confirmation (due: 2026-12-12) [obligation:"
     ));
 
     let continuity = |max_chars: usize| {
-        let out = build_turn_continuity_context(
-            &h.root,
-            Some(&h.store),
-            "friend-jordan",
-            None,
-            NOW,
-            max_chars,
-        )
-        .unwrap();
+        let out =
+            build_turn_continuity_context(&h.root, Some(&h.store), "friend-jordan", NOW, max_chars)
+                .unwrap();
         assert!(out.chars().count() <= max_chars, "{out}");
         out
     };
 
     // On the turn, with a clock: the promise due within two days, then a pointer to the two
-    // due later (the undated one is due 14 days after it was made), then the notes.
+    // due later (the undated one is due 14 days after it was made), and nothing else.
     let shown = continuity(MAX_FRIEND_CONTEXT_CHARS);
     assert!(shown.contains(soon.as_str()), "{shown}");
     for cite in [&later, &undated] {
         assert!(!shown.contains(cite.as_str()), "{shown}");
     }
     let pointer = "- 2 more open, 2 not due yet: recall_memory with friend `friend-jordan` and status `open` lists them";
-    let pointer_at = shown
-        .find(pointer)
-        .unwrap_or_else(|| panic!("no pointer in:\n{shown}"));
-    assert!(pointer_at < shown.find("preferences:").unwrap(), "{shown}");
-
-    // Room for the promise and its pointer only: no note at all.
-    let tight = continuity(shown[..pointer_at + pointer.len()].chars().count() + 10);
-    assert!(tight.contains(soon.as_str()), "{tight}");
-    assert!(tight.contains(pointer), "{tight}");
-    for section in ["preferences:", "notes:", "episodes:"] {
-        assert!(
-            !tight.contains(section),
-            "`{section}` shown with no room:\n{tight}"
-        );
-    }
+    assert!(shown.ends_with(pointer), "{shown}");
+    assert_eq!(shown.lines().count(), 4, "{shown}");
 }
 
 #[test]
@@ -411,7 +391,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     assert!(lee.contains("Surgery recovery check-ins"), "{lee}");
     let park = h.context("sam-park");
     assert!(park.contains("Send the pitch deck"), "{park}");
-    assert!(park.contains("Prefers email over calls"), "{park}");
+    assert!(!park.contains("Prefers email over calls"), "{park}");
     for (ctx, foreign) in [
         (&lee, "borrowed ladder"),
         (&lee, "jazz"),
@@ -478,7 +458,7 @@ fn shared_first_names_never_leak_another_friends_context() {
 }
 
 #[test]
-fn episodic_recall_surfaces_relevant_past_episodes_with_provenance() {
+fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
     let record = |friend: &str, summary: &str, when: &str| {
@@ -518,39 +498,17 @@ fn episodic_recall_surfaces_relevant_past_episodes_with_provenance() {
         "{kayak}"
     );
 
-    // The turn's own words pick the relevant episode, cited, and only Jordan's.
+    // Episodes are recalled on request, never injected into the friend's context.
     let ctx = build_turn_continuity_context(
         &h.root,
         Some(&h.store),
         "friend-jordan",
-        Some("how did the kayak trip go?"),
         NOW,
         MAX_FRIEND_CONTEXT_CHARS,
-    )
-    .unwrap();
-    assert!(ctx.contains("relevant_episodes:"), "{ctx}");
-    assert!(
-        ctx.contains(&format!(
-            "- Kayak trip on Tomales Bay; Jordan capsized and laughed it off {kayak}"
-        )),
-        "{ctx}"
     );
-    assert!(
-        !ctx.contains(&lee_kayak),
-        "another friend's episode leaked:\n{ctx}"
-    );
-    assert!(!ctx.contains("Sam Lee wants"), "{ctx}");
-
-    // Without matching words, the most recent episodes stand in, newest first.
-    let recent = build_friend_context(&h.root, Some(&h.store), "friend-jordan", None).unwrap();
-    let at = |needle: &str| {
-        recent
-            .find(needle)
-            .unwrap_or_else(|| panic!("{needle}:\n{recent}"))
-    };
-    assert!(at("recent_episodes:") < at(&cutover), "{recent}");
-    assert!(at(&cutover) < at(&thanksgiving), "{recent}");
-    assert!(at(&thanksgiving) < at(&kayak), "{recent}");
+    for cite in [&kayak, &thanksgiving, &cutover, &lee_kayak] {
+        assert!(!ctx.as_deref().unwrap_or_default().contains(cite.as_str()));
+    }
 
     // recall_memory: by words, by friend and date window, newest first.
     let by_words = h.ok(
@@ -751,7 +709,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
     );
     let volatile = ari_turn("what's next?");
     assert!(
-        volatile.contains("Jordan confirmed the trip dates"),
-        "{volatile}"
+        !volatile.contains("Jordan confirmed the trip dates"),
+        "an episode was injected: {volatile}"
     );
 }
