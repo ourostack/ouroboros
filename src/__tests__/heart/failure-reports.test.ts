@@ -135,15 +135,13 @@ describe("filing failure reports", () => {
 
   it("retains a pending report if the holder's grant is revoked after discovery but before enqueue", async () => {
     const { agentRoot, store, outbox } = await setup()
-    filesystem.afterReportRename = () => {
-      filesystem.afterReportRename = null
-      setEscalationGrant(agentRoot, "claude", { grant: false, source: "test" })
-    }
+    filesystem.afterReportRename = () => setEscalationGrant(agentRoot, "claude", { grant: false })
     expect(await fileFailureReport(agentRoot, store, input(), T0)).toMatchObject({
       ok: false, saved: true, reason: "no_escalation_peer",
     })
-    expect(outbox.list("claude").entries).toEqual([])
+    setEscalationGrant(agentRoot, "claude", { grant: true, source: "test", did: holderKey.did })
     expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 1)).toBe(0)
+    expect(outbox.list("claude").entries).toEqual([])
   })
 
   it("dispatches pending reports idempotently and preserves trust/replay boundaries", async () => {
@@ -166,6 +164,36 @@ describe("filing failure reports", () => {
     expect(await dispatchPendingFailureReports(agentRoot, store, T0)).toBe(1)
     expect(await dispatchPendingFailureReports(agentRoot, store, T0)).toBe(0)
     expect(outbox.list("later").entries).toHaveLength(2)
+  })
+
+  it.each(["dispatch", "repeat"])("queues a fully delivered open report once for a new holder on %s", async retry => {
+    const { agentRoot, store, outbox } = await setup()
+    await fileFailureReport(agentRoot, store, input(), T0)
+    const [original] = outbox.list("claude").entries
+    await store.put("later", friend("later", { kind: "agent", agentMeta: agentMetaFor(holderKey) }))
+    setEscalationGrant(agentRoot, "later", { grant: true, source: "test", did: holderKey.did })
+
+    if (retry === "dispatch") expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 1)).toBe(1)
+    else expect(await fileFailureReport(agentRoot, store, input(), T0 + 1)).toMatchObject({ duplicate: true, recipients: 2 })
+    expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 2)).toBe(0)
+    expect(outbox.list("claude").entries.map(entry => entry.kind)).toEqual(retry === "dispatch" ? ["failure_report"] : ["failure_report", "report_repeat"])
+    const { entries } = outbox.list("later")
+    expect(entries).toMatchObject([{ kind: "failure_report", meta: { reportId: original!.meta!.reportId } }])
+    expect(listFailureReports(agentRoot)).toMatchObject([{
+      recipients: ["claude", "later"], outboxEntries: { claude: original!.id, later: entries[0]!.id },
+    }])
+  })
+
+  it("keeps a resolved report with its original recipients while the fix is pending", async () => {
+    const { agentRoot, store, outbox } = await setup()
+    await fileFailureReport(agentRoot, store, input(), T0)
+    const [report] = listFailureReports(agentRoot)
+    await resolve(agentRoot, { id: report!.id, version: "1.0.0", note: "Fixed.", byFriendId: "claude" }, T0)
+    await store.put("later", friend("later", { kind: "agent", agentMeta: agentMetaFor(holderKey) }))
+    setEscalationGrant(agentRoot, "later", { grant: true, source: "test", did: holderKey.did })
+    expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 1)).toBe(0)
+    expect(await fileFailureReport(agentRoot, store, input(), T0 + 2)).toMatchObject({ duplicate: true, recipients: 1 })
+    expect(outbox.list("later").entries).toEqual([])
   })
 
   it("recovers an outbox append interrupted before recording its id without duplicating it", async () => {
@@ -205,8 +233,10 @@ describe("filing failure reports", () => {
     setEscalationGrant(agentRoot, "claude", { grant: false, source: "test" })
     await store.put("replacement", friend("replacement", { kind: "agent", agentMeta: agentMetaFor(holderKey) }))
     setEscalationGrant(agentRoot, "replacement", { grant: true, source: "test", did: holderKey.did })
-    expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 3)).toBe(1)
-    expect(outbox.list("replacement").entries).toHaveLength(1)
+    expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 3)).toBe(2)
+    expect(outbox.list("replacement").entries).toHaveLength(2)
+    expect(outbox.list("claude").entries).toEqual([])
+    expect(readFailureReport(agentRoot, acked!.id)?.recipients).toEqual(["claude", "replacement"])
   })
 
   it("folds a repeat of the same failure into the open report without a second outbox entry", async () => {
@@ -248,6 +278,7 @@ describe("filing failure reports", () => {
     expect(outbox.list("claude").entries).toEqual([])
     // a replay conversation never folds: every gate run leaves a fresh report
     expect(await fileFailureReport(agentRoot, store, input({ origin: { friendId: "replay-principal", channel: "a2a", key: "ctx" } }), T0 + 1)).toMatchObject({ ok: true, duplicate: false })
+    expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 1)).toBe(0)
     const real = await fileFailureReport(agentRoot, store, input({ origin: { friendId: "ari", channel: "telegram", key: "c" } }), T0 + 2)
     expect(real).toMatchObject({ ok: true, recipients: 1 })
     expect(outbox.list("claude").entries).toHaveLength(1)

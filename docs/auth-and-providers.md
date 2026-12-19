@@ -39,13 +39,9 @@ missing or unavailable routes return `AUTH_UNAVAILABLE` with the reason. Outside
 **Agent-runnable** recovery is `report_failure`: valid real reports remain in the owning bundle's
 `state/reports/<id>.json` even when no friend holds a root-owned escalation grant. The result then says
 `filed: false`, `saved: true`, `delivery: "pending_authorization"`, with the local path and report id.
-This is not delivery to engineers and is not a GitHub issue. Repeating the same failure from the same origin
-folds into that pending report and retries against current grants; the A2A server also retries pending reports
-at startup and on its existing confirmation interval. An authorized delivery queues an idempotent peer outbox
-entry; it does not prove the peer has read it. Minimal durable enqueue/acknowledgment receipts prevent a retry
-from duplicating an acknowledged delivery after interrupted report persistence. They are removed when the
-closed report is pruned. Replay reports remain isolated and are not put in this real queue.
-Rate limits and runtime-derived owner attribution apply to local saves as well as deliveries.
+This is not delivery to engineers and is not a GitHub issue. Repeating the same failure from the same origin folds it into the pending report and retries delivery. The A2A server also retries open reports at startup and on its confirmation interval. Each retry queues the report for new escalation holders, even when every original recipient has acknowledged it.
+
+An authorized delivery queues an idempotent peer outbox entry; it does not prove the peer has read it. Minimal durable enqueue/acknowledgment receipts prevent a retry from duplicating an acknowledged delivery after interrupted report persistence. They are removed when the closed report is pruned. Replay reports remain isolated and are not put in this real queue. Rate limits and runtime-derived owner attribution apply to local saves as well as deliveries.
 
 **Human-required** escalation setup uses a verified peer and the existing root-owned grant procedure
 (`ouro a2a escalation grant --friend <id> --did <did:key> --agent <agent>`, run as root).
