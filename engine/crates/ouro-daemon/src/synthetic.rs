@@ -21,15 +21,15 @@ fn clip(text: &str) -> String {
 }
 
 fn script(request: &ModelRequest) -> Vec<ModelEvent> {
-    let flush = request
-        .system
-        .iter()
-        .any(|s| s.text.contains("beforeTrim memory flush"));
     let last = request.messages.last();
     let mut events = Vec::new();
-    let text = if flush {
-        "Nothing new to record.".to_string()
-    } else if let Some(result) = last.and_then(|m| {
+    // What a provider would measure: the request's estimated size.
+    let usage = Usage {
+        input_tokens: ouro_core::estimate_tokens(&request.messages) as u64,
+        output_tokens: 1,
+        ..Usage::default()
+    };
+    let text = if let Some(result) = last.and_then(|m| {
         m.content.iter().find_map(|b| match b {
             ContentBlock::ToolResult { content, .. } if m.role == Role::User => Some(content),
             _ => None,
@@ -59,22 +59,14 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
                 name,
                 input,
             )));
-            events.push(ModelEvent::Usage(Usage {
-                input_tokens: 1,
-                output_tokens: 1,
-                ..Usage::default()
-            }));
+            events.push(ModelEvent::Usage(usage));
             events.push(ModelEvent::Stop(StopReason::ToolUse));
             return events;
         }
         format!("synthetic reply: {}", clip(&user))
     };
     events.push(ModelEvent::TextDelta(text));
-    events.push(ModelEvent::Usage(Usage {
-        input_tokens: 1,
-        output_tokens: 1,
-        ..Usage::default()
-    }));
+    events.push(ModelEvent::Usage(usage));
     events.push(ModelEvent::Stop(StopReason::EndTurn));
     events
 }

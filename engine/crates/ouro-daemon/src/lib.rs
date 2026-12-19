@@ -1294,6 +1294,15 @@ pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf
         .join(format!("{}.history.json", sanitize(session)))
 }
 
+/// Where the provider's measure of `session`'s last request is kept: `{"prompt_tokens": n}`,
+/// read by the next turn's trim (docs/design/context.md).
+pub(crate) fn session_usage_path(bundle_root: &Path, session: &str) -> PathBuf {
+    bundle_root
+        .join("state")
+        .join("session-usage")
+        .join(format!("{}.json", sanitize(session)))
+}
+
 /// Where the canonical id of the session saved under file name `name` is kept, when the file
 /// name alone doesn't spell it (see [`sanitize`]). The records live in their own folder, so
 /// nothing that reads `state/sessions/` meets a file that isn't a history or a transcript.
@@ -2178,6 +2187,8 @@ struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
     overflow_retries: u32,
+    /// The prompt tokens the provider measured for the latest request (0 until one reports).
+    last_prompt_tokens: Arc<AtomicU64>,
 }
 
 impl<'a> TrimmingExecutor<'a> {
@@ -2216,6 +2227,11 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
+    /// The prompt tokens the provider measured for the turn's last request, if it reported any.
+    fn measured_prompt_tokens(&self) -> Option<u64> {
+        Some(self.state().last_prompt_tokens.load(Ordering::SeqCst)).filter(|n| *n > 0)
+    }
+
     /// Adds what happened between the turn's steps to its report.
     fn annotate(&self, report: &mut TurnReport) {
         let state = self.state();
@@ -2229,6 +2245,7 @@ impl<'a> TrimmingExecutor<'a> {
         request: &ModelRequest,
         messages: Option<&[Message]>,
         cancel: &CancelToken,
+        measured: &Arc<AtomicU64>,
     ) -> std::result::Result<ModelStream, ModelError> {
         let stream = match messages {
             None => self.inner.complete(request, cancel)?,
@@ -2244,6 +2261,16 @@ impl<'a> TrimmingExecutor<'a> {
                 self.inner.complete(&sent, cancel)?
             }
         };
+        // A request's whole prompt is its uncached input plus what it read from and wrote to
+        // the cache: every provider wire reports it that way.
+        let measured = Arc::clone(measured);
+        measured.store(0, Ordering::SeqCst);
+        let stream: ModelStream = Box::new(stream.inspect(move |event| {
+            if let Ok(ModelEvent::Usage(u)) = event {
+                let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+                measured.fetch_max(prompt, Ordering::SeqCst);
+            }
+        }));
         until_first_output(stream)
     }
 }
@@ -2261,7 +2288,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let session = (state.dropped > 0 || matches!(history, Cow::Owned(_))).then(|| {
             without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
         });
-        let overflow = match self.send(request, session.as_deref(), cancel) {
+        let measured = Arc::clone(&state.last_prompt_tokens);
+        let overflow = match self.send(request, session.as_deref(), cancel, &measured) {
             Err(error) if is_context_overflow(&error) => error,
             other => return other,
         };
@@ -2289,7 +2317,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("error", overflow.to_string())
             .attr("messages_dropped", trim.messages_dropped),
         );
-        self.send(request, Some(&working), cancel)
+        self.send(request, Some(&working), cancel, &measured)
     }
 }
 
@@ -4122,6 +4150,39 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
+    /// The prompt tokens the provider measured for `session`'s last request, if it has one.
+    fn measured_prompt_tokens(&self, session: &str) -> Option<u64> {
+        let text =
+            std::fs::read_to_string(session_usage_path(self.bundle().root(), session)).ok()?;
+        serde_json::from_str::<Value>(&text).ok()?["prompt_tokens"]
+            .as_u64()
+            .filter(|n| *n > 0)
+    }
+
+    /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
+    /// whose provider reported none leaves the earlier measure as it was.
+    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
+        let Some(prompt_tokens) = prompt_tokens else {
+            return;
+        };
+        let path = session_usage_path(self.bundle().root(), session);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, json!({"prompt_tokens": prompt_tokens}).to_string()) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "session_usage_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", e.to_string()),
+            );
+        }
+    }
+
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if let Some(shared) = self.state.get() {
@@ -4990,10 +5051,24 @@ impl Daemon {
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
-        let measured = request_overhead_tokens(&cfg.system, &active_tools.descriptors())
-            + session_media_estimate_gap(&history)
-            + estimate_tokens(&history)
-            + estimate_tokens(std::slice::from_ref(&user_message));
+        // The provider's measure of the last request, as v1 trims by, plus the new message;
+        // the estimate only when the session has no measure yet.
+        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
+            Some(prompt) => (
+                usize::try_from(prompt)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(new_message),
+                "provider",
+            ),
+            None => (
+                request_overhead_tokens(&cfg.system, &active_tools.descriptors())
+                    + session_media_estimate_gap(&history)
+                    + estimate_tokens(&history)
+                    + new_message,
+                "estimate",
+            ),
+        };
         let keep = history.len();
         let trim = trim_messages(&mut history, &budget, measured, keep);
         if trim.trimmed() {
@@ -5007,6 +5082,7 @@ impl Daemon {
                 .attr("session_id", req.session.as_str())
                 .attr("target_tokens", trim.target_tokens)
                 .attr("measured_tokens", trim.measured_tokens)
+                .attr("measured_by", measured_by)
                 .attr("messages_dropped", trim.messages_dropped),
             );
         }
@@ -5045,6 +5121,7 @@ impl Daemon {
         let saved = looped.saved(&history);
         let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
         history_gen.set(new_gen);
+        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, trim.messages_dropped);
@@ -5424,6 +5501,7 @@ impl Daemon {
             }
         };
         let saved = looped.saved(&history);
+        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
