@@ -19,7 +19,7 @@ import {
   type TwilioPhoneBridgeOptions,
   type VoiceSessionSocket,
 } from "../../../senses/voice/twilio-phone"
-import { closeVoiceUtteranceBridge, openVoiceUtteranceBridge, recordVoiceUtterance, voiceUtterances } from "../../../senses/voice/utterances"
+import { closeVoiceUtteranceBridge, openVoiceUtteranceBridge, recordVoiceUtterance, shutDownVoiceUtteranceBridge, voiceUtterances } from "../../../senses/voice/utterances"
 
 const AUTH_TOKEN = "twilio-auth-token-for-tests"
 const BASE_URL = "https://voice.example.com"
@@ -783,6 +783,44 @@ describe("Realtime and SIP utterances a stopped process left", () => {
       outcome: "failed", detail: "the voice sense restarted after 1 send (speech:audio at 2026-11-23T10:00:00.000Z) went out; live audio is not replayed",
     })
     expect(voiceUtterances(outputDir).outcome("realtime-CAold-item-1")).toMatchObject({ outcome: "failed" })
+  })
+})
+
+describe("a bridge shutting down", () => {
+  it("waits for a spoke note still being written, so the failure says what the caller heard and no file lands after", async () => {
+    const { outputDir } = await outputFolder()
+    const bridge = openVoiceUtteranceBridge()
+    cleanups.push(() => closeVoiceUtteranceBridge(bridge))
+    const turn = recordVoiceUtterance(outputDir, "realtime-CAshut-item-1", { callSid: "CAshut", friendId: "ari", sessionKey: "phone", transport: "openai-realtime" }, bridge)!
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const note = turn.noteSpoke({ kind: "speech:audio", sentAt: "2026-11-23T10:00:00.000Z", outboundRecordId: null, textHash: null, textLength: null })
+    await started.promise
+    const shutdown = shutDownVoiceUtteranceBridge(outputDir, bridge)
+    release.resolve()
+    expect(await shutdown).toBe(1)
+    await note
+
+    expect(voiceUtterances(outputDir).outcome("realtime-CAshut-item-1")).toMatchObject({
+      outcome: "failed", detail: "the voice sense shut down after 1 send (speech:audio at 2026-11-23T10:00:00.000Z) went out; live audio is not replayed",
+    })
+    expect(fs.readdirSync(path.join(outputDir, "utterances", "pending-inbound"))).toEqual([])
+  })
+
+  it("still closes the bridge when its utterance folder cannot be opened", async () => {
+    const { outputDir } = await outputFolder()
+    const blocked = path.join(outputDir, "not-a-folder")
+    fs.writeFileSync(blocked, "")
+    const bridge = openVoiceUtteranceBridge()
+    cleanups.push(() => closeVoiceUtteranceBridge(bridge))
+    await expect(shutDownVoiceUtteranceBridge(blocked, bridge)).resolves.toBe(0)
   })
 })
 
