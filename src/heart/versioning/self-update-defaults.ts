@@ -10,7 +10,7 @@ import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { installRelease, lookupLatestRelease, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { readUpdateState, writeUpdateState } from "./update-state"
@@ -34,13 +34,13 @@ function execFileText(command: string, args: string[], options: { timeoutMs: num
   })
 }
 
-async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
+async function fetchJson(url: string, timeoutMs: number, headers: Record<string, string> = {}): Promise<unknown> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const response = await fetch(url, {
       signal: controller.signal,
-      headers: { accept: "application/json", "user-agent": "ouro-self-update" },
+      headers: { accept: "application/json", "user-agent": "ouro-self-update", ...headers },
     })
     if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
     return await response.json()
@@ -52,6 +52,12 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
   } finally {
     clearTimeout(timer)
   }
+}
+
+async function fetchBytes(url: string, timeoutMs: number): Promise<Buffer> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": "ouro-self-update" } })
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
+  return Buffer.from(await response.arrayBuffer())
 }
 
 /**
@@ -104,7 +110,7 @@ async function daemonHandoffSnapshot(socketPath: string): Promise<HandoffSnapsho
 
 const EMPTY_HANDOFF_SNAPSHOT: HandoffSnapshot = { blockers: [], workers: [], healthCheckCount: 0 }
 
-export const releaseSourceDeps: ReleaseSourceDeps = { fetchJson, execFile: execFileText, ...selfUpdateE2eOverrides(process.env) }
+export const releaseSourceDeps: ReleaseSourceDeps = { fetchJson, execFile: execFileText, fetchBytes, githubToken: () => readGhToken(), ...selfUpdateE2eOverrides(process.env) }
 
 export { isSelfUpdateLockHeld }
 

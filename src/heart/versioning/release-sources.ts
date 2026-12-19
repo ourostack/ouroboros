@@ -1,3 +1,5 @@
+import { execFileSync } from "child_process"
+import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -16,6 +18,7 @@ export const CLI_PACKAGE = "@ouro.bot/cli"
 export const NPMJS_REGISTRY = "https://registry.npmjs.org/"
 export const NPMJS_DIST_TAGS_URL = `${NPMJS_REGISTRY}-/package/${CLI_PACKAGE.replace("/", "%2f")}/dist-tags`
 export const GITHUB_RELEASES_API = "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=20"
+const GITHUB_API_HOST = "api.github.com"
 export const GITHUB_DOWNLOAD_BASE = "https://github.com/ourostack/ouroboros/releases/download/"
 /** Only releases and assets that our release workflow created are trusted. */
 export const GITHUB_RELEASE_PUBLISHER = "github-actions[bot]"
@@ -28,7 +31,7 @@ export interface GithubReleaseSource {
 }
 
 export interface ReleaseSourceDeps {
-  fetchJson: (url: string, timeoutMs: number) => Promise<unknown>
+  fetchJson: (url: string, timeoutMs: number, headers?: Record<string, string>) => Promise<unknown>
   execFile: (command: string, args: string[], options: { timeoutMs: number }) => Promise<string>
   /** Defaults to the ourostack/ouroboros GitHub releases. */
   github?: GithubReleaseSource
@@ -42,6 +45,14 @@ export interface ReleaseSourceDeps {
    * avoids spawning an `npm view` subprocess so small devices do not spike CPU/RAM.
    */
   hasCustomNpmRegistry?: () => boolean
+  /**
+   * The logged-in `gh` CLI's token, or null. Unauthenticated calls to
+   * api.github.com share a 60-an-hour limit per address, so a busy network
+   * gets HTTP 403 and loses the GitHub source. Sent only to api.github.com.
+   */
+  githubToken?: () => string | null
+  /** Downloads a GitHub release asset, so its bytes can be checked against the release's digest before npm sees them. */
+  fetchBytes?: (url: string, timeoutMs: number) => Promise<Buffer>
 }
 
 export interface CustomNpmRegistryConfigOptions {
@@ -135,10 +146,22 @@ export function selfUpdateE2eOverrides(env: NodeJS.ProcessEnv): Pick<ReleaseSour
   return { github: { apiUrl: `${base}/releases`, downloadBase: `${base}/releases/download/` }, githubOnly: true }
 }
 
+/** The logged-in `gh` CLI's token for github.com, or null when gh is missing or logged out. Never logged or stored. */
+export function readGhToken(run: typeof execFileSync = execFileSync): string | null {
+  try {
+    const token = String(run("gh", ["auth", "token", "--hostname", "github.com"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] })).trim()
+    return token === "" ? null : token
+  } catch {
+    return null
+  }
+}
+
 export interface SourceAnswer {
   source: ReleaseSourceName
   version?: string
   tarballUrl?: string
+  /** The GitHub asset's published sha256 digest, when GitHub lists one. */
+  sha256?: string
   error?: string
 }
 
@@ -182,12 +205,31 @@ interface GithubRelease {
   tag_name?: unknown
   draft?: unknown
   author?: { login?: unknown } | null
-  assets?: Array<{ name?: unknown; browser_download_url?: unknown; uploader?: { login?: unknown } | null }>
+  assets?: Array<{ name?: unknown; browser_download_url?: unknown; digest?: unknown; uploader?: { login?: unknown } | null }>
 }
 
 async function askGithub(deps: ReleaseSourceDeps): Promise<SourceAnswer> {
   const github = deps.github ?? { apiUrl: GITHUB_RELEASES_API, downloadBase: GITHUB_DOWNLOAD_BASE }
-  const releases = await deps.fetchJson(github.apiUrl, deps.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS)
+  const timeoutMs = deps.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS
+  const token = new URL(github.apiUrl).host === GITHUB_API_HOST ? deps.githubToken?.() ?? null : null
+  let releases: unknown
+  if (token) {
+    try {
+      releases = await deps.fetchJson(github.apiUrl, timeoutMs, { authorization: `Bearer ${token}` })
+    } catch (error) {
+      // A stale gh login must not cost the source: ask again without it.
+      emitNervesEvent({
+        level: "warn",
+        component: "daemon",
+        event: "daemon.self_update_github_token_rejected",
+        message: "the GitHub releases lookup failed with the gh token; retrying without it",
+        meta: { error: message(error) },
+      })
+      releases = await deps.fetchJson(github.apiUrl, timeoutMs)
+    }
+  } else {
+    releases = await deps.fetchJson(github.apiUrl, timeoutMs)
+  }
   if (!Array.isArray(releases)) throw new Error("GitHub releases response is not a list")
   let best: SourceAnswer | null = null
   for (const release of releases as GithubRelease[]) {
@@ -203,7 +245,8 @@ async function askGithub(deps: ReleaseSourceDeps): Promise<SourceAnswer> {
       entry.uploader?.login === GITHUB_RELEASE_PUBLISHER)
     if (!asset) continue
     if (!best || compareCliVersions(version, best.version as string) > 0) {
-      best = { source: "github", version, tarballUrl: expectedUrl }
+      const sha256 = typeof asset.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(asset.digest)?.[1] : undefined
+      best = { source: "github", version, tarballUrl: expectedUrl, ...(sha256 ? { sha256 } : {}) }
     }
   }
   if (!best) throw new Error(`no GitHub release published by ${GITHUB_RELEASE_PUBLISHER} carries an npm tarball`)
@@ -277,6 +320,23 @@ export async function lookupLatestRelease(deps: ReleaseSourceDeps): Promise<Rele
   return { latestVersion, answers }
 }
 
+/** Download a release tarball and check it against the digest GitHub published; returns the local file. */
+async function downloadVerified(url: string, sha256: string, deps: Pick<ReleaseSourceDeps, "fetchBytes">): Promise<string> {
+  if (!deps.fetchBytes) throw new Error("cannot download the release to check its digest")
+  const bytes = await deps.fetchBytes(url, INSTALL_TIMEOUT_MS)
+  const actual = createHash("sha256").update(bytes).digest("hex")
+  if (actual !== sha256) throw new Error(`downloaded tarball sha256 ${actual} does not match the release digest ${sha256}`)
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-release-")), path.basename(new URL(url).pathname))
+  fs.writeFileSync(file, bytes)
+  emitNervesEvent({
+    component: "daemon",
+    event: "daemon.self_update_tarball_verified",
+    message: "downloaded a GitHub release tarball and matched its published sha256",
+    meta: { url, sha256 },
+  })
+  return file
+}
+
 /**
  * Install `version` into `~/.ouro-cli/versions/<version>`, trying each source
  * that can serve it. Returns the source that worked.
@@ -285,7 +345,7 @@ export async function installRelease(
   version: string,
   lookup: ReleaseLookup,
   cliHome: string,
-  deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly">,
+  deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "fetchBytes">,
 ): Promise<ReleaseSourceName> {
   const prefix = path.join(cliHome, "versions", version)
   const github = lookup.answers.find((answer) => answer.source === "github" && answer.version === version && answer.tarballUrl)
@@ -296,7 +356,12 @@ export async function installRelease(
   ]
   const failures: string[] = []
   for (const [source, args] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
+    let verified: string | null = null
     try {
+      if (source === "github" && github?.sha256) {
+        verified = await downloadVerified(github.tarballUrl as string, github.sha256, deps)
+        args[args.length - 1] = verified
+      }
       await deps.execFile("npm", args, { timeoutMs: INSTALL_TIMEOUT_MS })
       emitNervesEvent({
         component: "daemon",
@@ -307,6 +372,8 @@ export async function installRelease(
       return source
     } catch (error) {
       failures.push(`${source}: ${failureTail(message(error))}`)
+    } finally {
+      if (verified) fs.rmSync(path.dirname(verified), { recursive: true, force: true })
     }
   }
   throw new Error(`could not install ${version} from any source (${failures.join("; ")})`)

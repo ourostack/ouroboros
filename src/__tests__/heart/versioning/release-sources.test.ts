@@ -1,3 +1,4 @@
+import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -13,6 +14,7 @@ import {
   lookupLatestRelease,
   NPMJS_DIST_TAGS_URL,
   NPMJS_REGISTRY,
+  readGhToken,
   selfUpdateE2eOverrides,
   type ReleaseSourceDeps,
 } from "../../../heart/versioning/release-sources"
@@ -247,6 +249,54 @@ describe("lookupLatestRelease", () => {
     expect(d.execFile).not.toHaveBeenCalled()
   })
 
+  it("asks the GitHub API with the gh token when gh is logged in", async () => {
+    const release = githubRelease("0.1.0-alpha.896")
+    const withDigest = { ...release, assets: [{ ...release.assets[0]!, digest: `sha256:${"a".repeat(64)}` }] }
+    const d = { ...deps({ npmjs: new Error("fetch failed"), github: [withDigest] }), githubToken: () => "gho_test" }
+    const result = await lookupLatestRelease(d)
+    expect(result.answers[1]).toEqual({ source: "github", version: "0.1.0-alpha.896", tarballUrl: assetUrl("0.1.0-alpha.896"), sha256: "a".repeat(64) })
+    expect(d.fetchJson).toHaveBeenCalledWith(GITHUB_RELEASES_API, 15_000, { authorization: "Bearer gho_test" })
+    expect(d.fetchJson).toHaveBeenCalledTimes(2)
+  })
+
+  it("asks again without the token when the authenticated request fails", async () => {
+    const d = { ...deps({ npmjs: new Error("fetch failed") }), githubToken: () => "gho_stale" }
+    vi.mocked(d.fetchJson).mockImplementation(async (url, _timeout, headers) => {
+      if (url !== GITHUB_RELEASES_API) throw new Error("fetch failed")
+      if (headers) throw new Error("HTTP 401 from api.github.com")
+      return [githubRelease("0.1.0-alpha.896")]
+    })
+    const result = await lookupLatestRelease(d)
+    expect(result.latestVersion).toBe("0.1.0-alpha.896")
+    expect(d.fetchJson).toHaveBeenCalledWith(GITHUB_RELEASES_API, 15_000)
+  })
+
+  it("asks the GitHub API without a token when gh has none", async () => {
+    const d = { ...deps({ github: [githubRelease("0.1.0-alpha.896")] }), githubToken: () => null }
+    const result = await lookupLatestRelease(d)
+    expect(result.latestVersion).toBe("0.1.0-alpha.896")
+    expect(d.fetchJson).toHaveBeenCalledWith(GITHUB_RELEASES_API, 15_000)
+    expect(vi.mocked(d.fetchJson).mock.calls.every((call) => call.length === 2)).toBe(true)
+  })
+
+  it("never sends the gh token to a host other than api.github.com", async () => {
+    const overrides = selfUpdateE2eOverrides({ OURO_SELF_UPDATE_E2E: "1", OURO_SELF_UPDATE_E2E_GITHUB_BASE: "http://127.0.0.1:4567" })
+    const githubToken = vi.fn(() => "gho_test")
+    const d = { ...deps(), githubToken, ...overrides }
+    vi.mocked(d.fetchJson).mockResolvedValue([])
+    await lookupLatestRelease(d)
+    expect(githubToken).not.toHaveBeenCalled()
+    expect(d.fetchJson).toHaveBeenCalledWith("http://127.0.0.1:4567/releases", 15_000)
+  })
+
+  it("reads the gh token, or null when gh is missing, logged out or empty", () => {
+    const run = vi.fn(() => "gho_test\n") as unknown as Parameters<typeof readGhToken>[0]
+    expect(readGhToken(run)).toBe("gho_test")
+    expect(vi.mocked(run)).toHaveBeenCalledWith("gh", ["auth", "token", "--hostname", "github.com"], expect.objectContaining({ timeout: 10_000 }))
+    expect(readGhToken((() => "  \n") as unknown as Parameters<typeof readGhToken>[0])).toBeNull()
+    expect(readGhToken((() => { throw new Error("ENOENT gh") }) as unknown as Parameters<typeof readGhToken>[0])).toBeNull()
+  })
+
   it("honors the end-to-end override only with the flag and a loopback URL", () => {
     expect(selfUpdateE2eOverrides({})).toBeNull()
     expect(selfUpdateE2eOverrides({ OURO_SELF_UPDATE_E2E_GITHUB_BASE: "http://127.0.0.1:1" })).toBeNull()
@@ -280,6 +330,33 @@ describe("installRelease", () => {
     const execFile = vi.fn(async () => "")
     await expect(installRelease("0.1.0-alpha.896", lookup, "/h", { execFile, githubOnly: true })).resolves.toBe("github")
     expect(execFile).toHaveBeenCalledTimes(1)
+  })
+
+  it("installs the GitHub tarball from a local download that matches the release's sha256", async () => {
+    const bytes = Buffer.from("tarball bytes")
+    const sha256 = createHash("sha256").update(bytes).digest("hex")
+    const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256 }] }
+    let installedFrom = ""
+    const execFile = vi.fn(async (_command: string, args: string[]) => {
+      installedFrom = args[args.length - 1]!
+      expect(fs.readFileSync(installedFrom)).toEqual(bytes)
+      return ""
+    })
+    const fetchBytes = vi.fn(async () => bytes)
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, fetchBytes, githubOnly: true })).resolves.toBe("github")
+    expect(fetchBytes).toHaveBeenCalledWith("https://github.example/896.tgz", 600_000)
+    expect(path.basename(installedFrom)).toBe("896.tgz")
+    expect(fs.existsSync(installedFrom)).toBe(false)
+  })
+
+  it("refuses a GitHub tarball whose bytes do not match the release's sha256", async () => {
+    const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256: "0".repeat(64) }] }
+    const execFile = vi.fn(async () => "")
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, fetchBytes: async () => Buffer.from("tampered"), githubOnly: true }))
+      .rejects.toThrow(`does not match the release digest ${"0".repeat(64)}`)
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, githubOnly: true }))
+      .rejects.toThrow("github: cannot download the release to check its digest")
+    expect(execFile).not.toHaveBeenCalled()
   })
 
   it("keeps the end of npm's output, not its leading deprecation warnings", async () => {
