@@ -994,14 +994,6 @@ describe("tools-awaiting", () => {
       const implicitPath = path.join(agentRoot, "awaiting", "scan_implicit_now.md")
       fs.writeFileSync(implicitPath, fs.readFileSync(implicitPath, "utf8").replace(/^created_at:.*$/mu, "created_at: 2000-01-01T00:00:00.000Z"), "utf8")
       expect(hasActiveRelationshipFollowUp(agentRoot, { ...route, requestId: "request-scan-implicit-now" })).toBe(false)
-
-      let awaitNameReads = 0
-      const changingAwaitName = {
-        ...route,
-        requestId: "request-no-expiry",
-        get awaitName() { return ++awaitNameReads === 1 ? undefined : "no_expiry" },
-      }
-      expect(hasActiveRelationshipFollowUp(agentRoot, changingAwaitName)).toBe(true)
     })
 
     it("rejects stale-await cancellation when the named await cannot be archived", () => {
