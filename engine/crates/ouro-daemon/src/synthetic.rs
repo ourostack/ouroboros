@@ -3,7 +3,7 @@
 //! - `/tool <name> <json>` in the latest user message makes it call that tool once.
 //! - After a tool result it reports the result.
 //! - A `beforeTrim` flush request is acknowledged without writing.
-//! - Anything else is echoed back (clipped), which also makes compaction summaries well-formed.
+//! - Anything else is echoed back (clipped).
 
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,

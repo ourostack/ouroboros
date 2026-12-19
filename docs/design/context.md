@@ -1,0 +1,21 @@
+# Context
+
+**Rule:** when a conversation outgrows the model's window, drop the oldest messages. Nothing is summarized.
+
+- The limit is `context.maxTokens` in `agent.json`, defaulting to the model's context window.
+- Past it, the oldest messages are dropped until the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
+- A tool call is always dropped together with its result, and the kept history starts at a person's message. The message being answered is never dropped.
+- If the provider still says the conversation is too long, the oldest messages before the current turn are dropped once more and the step is sent again.
+- The stored session is trimmed the same way, so it stays bounded.
+
+This is v1's `trimMessages` (`src/mind/context.ts`), ported to the v2 engine as `ouro_mind::trim_messages` with the same keys and meaning.
+
+## Why
+
+Ari set two goals: nobody (agent or person) should ever have to think about the context window, and one thread should carry many topics at once. A summary fails both. It quietly rewrites what was said, loses most of it, and summaries of summaries drift further each time; slugger's long thread showed all three on 2026-12-19. Dropping the oldest messages is predictable: what is in the window is exactly what was said.
+
+What matters past the window, the agent writes down as it goes: desk cards, friend notes, obligations and the diary. Those last and the agent can search them.
+
+## Changing it
+
+This rule is Ari's decision. Changing it, such as adding summaries, a different cut or new keys, needs Ari's say-so first. The decision test `context_trim_oldest_to_max_tokens_less_margin_never_summarize` (`engine/crates/ouro-mind/tests/context.rs`) and the daemon's pre-turn trim test fail when the behavior changes, and their messages point here.

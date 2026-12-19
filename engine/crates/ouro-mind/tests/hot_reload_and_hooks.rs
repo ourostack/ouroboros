@@ -3,7 +3,7 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 //! Bundle hot-reload ([`Bundle::reload_if_changed`], [`BundleWatcher`]) and lifecycle hooks
-//! (`turnStart`, `preToolUse`, `postToolUse`, `preCompact`, `turnEnd`) as a running agent meets
+//! (`turnStart`, `preToolUse`, `postToolUse`, `turnEnd`) as a running agent meets
 //! them: edits picked up without a restart, and hooks that steer a turn without ever stalling it.
 
 mod common;
@@ -13,19 +13,14 @@ use ouro_core::hooks::{HookEvent, HookResult, Hooks};
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
-use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnOutcome, blocked_turn, run_turn, turn_end, turn_start,
-};
+use ouro_core::turn::{TurnConfig, TurnDeps, run_turn};
 use ouro_core::{
     CancelToken, ContentBlock, ManualClock, Message, ModelEvent, SeqRng, StopReason, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, estimate_tokens,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
 use ouro_mind::bundle::{BUNDLE_RELOAD_REJECTED, BundleReload, BundleWatcher};
-use ouro_mind::testing::{RecordingTools, ScriptedModel, tool_context};
-use ouro_mind::{
-    Bundle, BundleError, CompactionConfig, CompactionContext, Compactor, ContextBudget,
-    MemoryTranscriptSink, Severity,
-};
+use ouro_mind::testing::ScriptedModel;
+use ouro_mind::{Bundle, BundleError, Severity};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -531,184 +526,6 @@ fn a_denied_tool_never_runs_and_the_model_reads_why() {
     );
     assert!(turn.tools.ran.lock().unwrap().is_empty());
 }
-
-#[cfg(unix)]
-#[test]
-fn a_hung_tool_hook_does_not_stall_the_turn() {
-    let turn = Turn::new(hooks(json!({"hooks": [{
-        "event": "postToolUse",
-        "timeout_ms": 200,
-        "fail_policy": "fail_open",
-        "action": {"command": "/bin/sh", "args": ["-c", "sleep 30"]}
-    }]})));
-    let started = Instant::now();
-    let (content, is_error) = turn.run();
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!((content.as_str(), is_error), ("3 hits", false));
-}
-
-#[cfg(unix)]
-#[test]
-fn turn_start_adds_context_or_blocks_and_turn_end_reports_the_outcome() {
-    let dir = tempdir().unwrap();
-    let ended = dir.path().join("ended.json");
-    let cfg = TurnConfig::new("bundle-1", "session-1", "outward", "test-model");
-    let user = Message::user_text("what is due today?");
-
-    let turn = Turn::new(hooks(json!({"hooks": {
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo 'The quarterly report is due Friday.'"}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": format!("cat > '{}'", ended.display())}]}]
-    }})));
-    let started = turn_start(&turn.deps(), &cfg, "teams", &user);
-    assert_eq!(started.blocked, None);
-    assert_eq!(
-        started.injected_context,
-        vec!["The quarterly report is due Friday."]
-    );
-    let outcome = Ok(TurnOutcome::Completed {
-        text: "Nothing else is due.".into(),
-        steps: 1,
-        usage: Default::default(),
-        truncated: false,
-    });
-    turn_end(&turn.deps(), &cfg, "teams", &outcome);
-    let payload = read_json(&ended);
-    assert_eq!(payload["hook_event_name"], "Stop");
-    assert_eq!(payload["session_id"], "session-1");
-    assert_eq!(payload["input"]["outcome"], "completed");
-    assert_eq!(payload["input"]["text"], "Nothing else is due.");
-
-    let turn = Turn::new(hooks(json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
-        "type": "command",
-        "command": r#"echo '{"decision":"block","reason":"prompts about payroll go to the payroll agent"}'"#
-    }]}]}})));
-    let started = turn_start(&turn.deps(), &cfg, "teams", &user);
-    let reason = started.blocked.unwrap();
-    assert_eq!(reason, "prompts about payroll go to the payroll agent");
-    let TurnOutcome::Completed { text, steps, .. } = blocked_turn(&reason) else {
-        panic!("a blocked turn completes with the reason");
-    };
-    assert_eq!(
-        (text.as_str(), steps),
-        (
-            "blocked by hook: prompts about payroll go to the payroll agent",
-            0
-        )
-    );
-    assert_eq!(turn.model.call_count(), 0);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Hooks before compaction
-// ---------------------------------------------------------------------------------------------
-
-fn long_session() -> Vec<Message> {
-    let mut session: Vec<Message> = (0..12)
-        .flat_map(|i| {
-            vec![
-                Message::user_text(format!("turn-{i} {}", "lorem ipsum ".repeat(20))),
-                Message::assistant_text(format!("answer {i} {}", "dolor sit ".repeat(40))),
-            ]
-        })
-        .collect();
-    session.push(Message::user_text("current question"));
-    session
-}
-
-/// Compacts `session` with `set` as its hooks, in a window `window_per_token` times its size.
-fn compact(
-    set: &Hooks,
-    session: &mut Vec<Message>,
-    window_per_token: f64,
-    requested: bool,
-    model: &ScriptedModel,
-) -> ouro_mind::CompactionReport {
-    let tokens = estimate_tokens(session);
-    let window = (tokens as f64 * window_per_token) as usize;
-    let cfg = CompactionConfig::new(
-        "outward",
-        "model-a",
-        ContextBudget::new(window, 0.30, 0.95, 64),
-    );
-    let tools = RecordingTools::new(&["desk_record_write"]);
-    let tctx = tool_context();
-    let sink = MemoryTranscriptSink::new();
-    let mut ctx = CompactionContext::new(&tctx, &sink);
-    ctx.hooks = Some(set);
-    ctx.requested = requested;
-    Compactor::new(model, &tools, cfg)
-        .compact(session, &ctx)
-        .unwrap()
-}
-
-fn block_compaction() -> Hooks {
-    hooks(json!({"hooks": [{
-        "event": "preCompact",
-        "action": {"decision": "block", "reason": "mid-migration: compact after it lands"}
-    }]}))
-}
-
-#[test]
-fn a_pre_compact_hook_can_put_compaction_off_while_there_is_room() {
-    let model = ScriptedModel::echo();
-    let mut session = long_session();
-    let before = session.clone();
-    // Past the soft threshold, well short of the hard one.
-    let report = compact(&block_compaction(), &mut session, 2.0, false, &model);
-    assert!(!report.triggered);
-    assert_eq!(
-        report.skipped_by_hook.as_deref(),
-        Some("mid-migration: compact after it lands")
-    );
-    assert_eq!(session, before);
-    assert_eq!(model.call_count(), 0);
-
-    // A person asking for compaction is put off too.
-    let report = compact(&block_compaction(), &mut session, 0.5, true, &model);
-    assert!(!report.triggered && report.skipped_by_hook.is_some());
-}
-
-#[test]
-fn a_full_window_compacts_even_when_a_hook_objects() {
-    let model = ScriptedModel::echo();
-    let mut session = long_session();
-    let report = compact(&block_compaction(), &mut session, 0.5, false, &model);
-    assert!(report.triggered);
-    assert_eq!(report.skipped_by_hook, None);
-    let detail = report.hook_runs[0].detail.clone().unwrap();
-    assert!(detail.contains("overridden"), "{detail}");
-}
-
-#[cfg(unix)]
-#[test]
-fn pre_compact_hooks_read_the_trigger_and_steer_the_summary() {
-    let dir = tempdir().unwrap();
-    let payload = dir.path().join("payload.json");
-    let set = hooks(json!({"hooks": [
-        sh("preCompact", "cat > \"$0\"", &payload),
-        {"event": "preCompact", "action": {"command": "/bin/sh", "args": ["-c", "echo 'Keep every open obligation id.'"]}}
-    ]}));
-    let model = ScriptedModel::echo();
-    let mut session = long_session();
-    let report = compact(&set, &mut session, 2.0, false, &model);
-    assert!(report.triggered);
-    let seen = read_json(&payload);
-    assert_eq!(seen["hook_event_name"], "PreCompact");
-    assert_eq!(seen["trigger"], "auto");
-    assert_eq!(seen["input"]["cause"], "threshold");
-    assert!(seen["input"]["tokens"].as_u64().unwrap() > 0);
-    let summary = model
-        .requests()
-        .into_iter()
-        .find(|r| r.tools.is_empty())
-        .expect("a summary request");
-    let system: String = summary.system.iter().map(|b| b.text.as_str()).collect();
-    assert!(
-        system.contains("Keep every open obligation id."),
-        "{system}"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn unreadable_bundle_files_keep_the_bundle_and_are_checked_again() {

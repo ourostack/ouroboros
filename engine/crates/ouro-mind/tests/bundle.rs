@@ -39,9 +39,8 @@ fn boots_a_synthetic_v1_bundle_with_every_directory() {
     );
     assert!(b.agent.desks.contains_key("main"));
     assert!(b.agent.provider_fallback.is_some());
-    assert_eq!(b.agent.context.soft_compaction_ratio, 0.7);
-    assert_eq!(b.agent.context.hard, 0.9);
-    assert_eq!(b.agent.context.compaction_reserve_tokens, Some(9000));
+    assert_eq!(b.agent.context.context_margin, 15);
+    assert_eq!(b.agent.context.max_tokens, Some(120_000));
     assert_eq!(b.meta.as_ref().unwrap().engine.as_deref(), Some("v1"));
     assert_eq!(b.friends, vec!["friend-1.json"]);
     assert_eq!(b.tasks, vec!["one-shots/2026-01-02-a.md", "ongoing/b.md"]);
@@ -255,15 +254,14 @@ fn habit_frontmatter_with_crlf_endings_parses() {
 }
 
 #[test]
-fn invalid_context_ratios_fall_back_to_defaults_with_an_error() {
-    let mut a = agent_json();
-    a["context"] = json!({"soft_compaction_ratio": 0.95, "hard": 0.9});
-    let (_d, b) = bundle_with(a);
-    assert!(b.diagnostic(codes::CONTEXT_SETTINGS_INVALID).is_some());
-    assert_eq!(
-        (b.agent.context.soft_compaction_ratio, b.agent.context.hard),
-        (0.72, 0.92)
-    );
+fn an_invalid_context_margin_falls_back_to_the_default_with_an_error() {
+    for bad in [json!(101), json!(-1), json!("20"), json!(12.5)] {
+        let mut a = agent_json();
+        a["context"] = json!({"contextMargin": bad});
+        let (_d, b) = bundle_with(a);
+        assert!(b.diagnostic(codes::CONTEXT_SETTINGS_INVALID).is_some());
+        assert_eq!(b.agent.context.context_margin, 20);
+    }
 }
 
 #[test]
@@ -272,8 +270,8 @@ fn defaults_apply_without_context_and_provider_fallback_is_opt_in() {
     a.as_object_mut().unwrap().remove("context");
     a.as_object_mut().unwrap().remove("providerFallback");
     let (_d, b) = bundle_with(a);
-    assert_eq!(b.agent.context.soft_compaction_ratio, 0.72);
-    assert_eq!(b.agent.context.hard, 0.92);
+    assert_eq!(b.agent.context.context_margin, 20);
+    assert_eq!(b.agent.context.max_tokens, None);
     assert!(b.agent.provider_fallback.is_none());
 }
 

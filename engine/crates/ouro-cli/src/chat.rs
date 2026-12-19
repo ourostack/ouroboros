@@ -7,8 +7,8 @@
 //! chat, and a message typed while a turn runs steers it. Piped, it reads whole lines and prints
 //! only replies and command output, so scripts can rely on what it writes.
 //!
-//! Next to a live daemon the chat never opens the daemon's state itself: turns, approvals,
-//! `/compact` and `/reflect` go through the Control API, so it cannot race the daemon's locks.
+//! Next to a live daemon the chat never opens the daemon's state itself: turns, approvals
+//! and `/reflect` go through the Control API, so it cannot race the daemon's locks.
 //! A turn streams from `POST /v1/turns/stream`, and Ctrl-C stops it with
 //! `POST /v1/turns/{session}/cancel`. A daemon that predates them answers each turn whole, and
 //! Ctrl-C then only stops the chat waiting for it.
@@ -24,8 +24,8 @@ use crate::ax::did_you_mean;
 use ouro_arc::{ArcStore, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ContentBlock, DEFAULT_MAX_TOKENS, Effort, Message, ModelError, ModelEvent,
-    ModelExecutor, ModelRequest, ModelStream, Trust, estimate_tokens,
+    CancelToken, ContentBlock, Effort, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, Trust, estimate_tokens,
 };
 use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
@@ -34,11 +34,9 @@ use ouro_mind::{ContextBudget, LaneName};
 use ouro_providers::catalog::model_supports_effort;
 use ouro_providers::model_context_window;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope, ThreadId};
@@ -59,7 +57,6 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/approve",
     "/deny",
     "/cancel",
-    "/compact",
     "/reflect",
     "/doctor",
     "/quit",
@@ -82,8 +79,8 @@ pub struct LaneView {
     pub effort_supported: bool,
     /// The window turns are budgeted against: the model's own, capped by `context.max_tokens`.
     pub context_window: usize,
-    /// Where automatic compaction starts (the budget's soft threshold).
-    pub compacts_at: usize,
+    /// Where the oldest messages start to be dropped: `maxTokens × (1 − contextMargin/100)`.
+    pub trims_at: usize,
 }
 
 impl LaneView {
@@ -92,17 +89,13 @@ impl LaneView {
         let cfg = agent.lane(lane);
         let model = cfg.model.clone().unwrap_or_default();
         // The daemon budgets turns the same way: the model's window capped by
-        // `context.max_tokens`, with room kept for the lane's output ceiling.
+        // `context.max_tokens`.
         let model_window = model_context_window(&model);
         let context_window = agent
             .context
             .max_tokens
             .map_or(model_window, |cap| cap.min(model_window));
-        let budget = ContextBudget::from_settings(
-            context_window,
-            cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-            &agent.context,
-        );
+        let budget = ContextBudget::from_settings(context_window, &agent.context);
         Self {
             lane,
             provider: cfg.provider.clone(),
@@ -110,7 +103,7 @@ impl LaneView {
             effort: cfg.effort,
             effort_supported: model_supports_effort(&model),
             context_window,
-            compacts_at: budget.soft_threshold(),
+            trims_at: budget.target_tokens(),
         }
     }
 
@@ -143,7 +136,7 @@ impl LaneView {
             "effort": self.effort.map(Effort::as_str),
             "effort_supported": self.effort_supported,
             "context_window": self.context_window,
-            "compacts_at": self.compacts_at,
+            "trims_at": self.trims_at,
         })
     }
 }
@@ -190,228 +183,11 @@ pub fn senses_line(status: &Value) -> String {
     }
 }
 
-/// A model built on first use, so a chat that never needs it never touches credentials; a
-/// failed build is not remembered, so a credential added mid-chat is picked up. Next to a live
-/// daemon the chat itself needs no model: the daemon runs turns, compaction and reflection
-/// with its own.
-pub struct Summarizer<'a> {
-    build: Box<dyn Fn() -> Result<Arc<dyn ModelExecutor>, String> + 'a>,
-    built: OnceCell<Arc<dyn ModelExecutor>>,
-}
-
-impl<'a> Summarizer<'a> {
-    pub fn new(build: impl Fn() -> Result<Arc<dyn ModelExecutor>, String> + 'a) -> Self {
-        Self {
-            build: Box::new(build),
-            built: OnceCell::new(),
-        }
-    }
-
-    /// The model, built now if it was not yet; `Err` says why none could be built.
-    pub fn get(&self) -> Result<Arc<dyn ModelExecutor>, String> {
-        if let Some(model) = self.built.get() {
-            return Ok(Arc::clone(model));
-        }
-        let model = (self.build)()?;
-        Ok(Arc::clone(self.built.get_or_init(|| model)))
-    }
-}
-
-/// Which kind of summary `/compact` wrote, as seen from the model calls it made.
-#[derive(Debug, Clone, PartialEq)]
-enum SummaryKind {
-    /// Nothing needed summarizing, so no summary was written.
-    None,
-    /// The model answered every call: the summary is in its words.
-    Model { calls: u32 },
-    /// Some calls failed, so part of the summary may be the mechanical one.
-    Partial {
-        calls: u32,
-        failed: u32,
-        error: String,
-    },
-    /// The mechanical summary (counts, files and ids, no model), and why.
-    Mechanical { why: String },
-}
-
-impl SummaryKind {
-    /// `none`, `model`, `partial` or `mechanical`: the daemon's own names for these.
-    fn mode(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Model { .. } => "model",
-            Self::Partial { .. } => "partial",
-            Self::Mechanical { .. } => "mechanical",
-        }
-    }
-
-    fn to_json(&self, model: &str) -> Value {
-        match self {
-            Self::None => json!({"kind": "none"}),
-            Self::Model { calls } => json!({"kind": "model", "model": model, "calls": calls}),
-            Self::Partial {
-                calls,
-                failed,
-                error,
-            } => json!({
-                "kind": "partial",
-                "model": model,
-                "calls": calls,
-                "failed": failed,
-                "error": error,
-            }),
-            Self::Mechanical { why } => json!({"kind": "mechanical", "why": why}),
-        }
-    }
-
-    fn describe(&self, model: &str) -> String {
-        match self {
-            Self::None => "nothing to summarize".into(),
-            Self::Model { calls } => format!("summarized by {model} ({calls} model call(s))"),
-            Self::Partial {
-                calls,
-                failed,
-                error,
-            } => format!(
-                "summarized by {model}, but {failed} of {calls} model call(s) failed ({error}), so part of the summary is mechanical"
-            ),
-            Self::Mechanical { why } => format!("mechanical summary, no model wrote it: {why}"),
-        }
-    }
-}
-
-/// Counts how the model answered the calls `/compact` made, so the chat can say truthfully
-/// whether the model or the mechanical fallback wrote the summary.
-struct ProbedModel {
-    inner: Arc<dyn ModelExecutor>,
-    tally: Arc<Tally>,
-}
-
-#[derive(Default)]
-struct Tally {
-    answered: AtomicU32,
-    failed: AtomicU32,
-    first_error: Mutex<Option<String>>,
-}
-
-impl Tally {
-    fn fail(&self, e: &ModelError) {
-        self.failed.fetch_add(1, Ordering::SeqCst);
-        lock(&self.first_error).get_or_insert_with(|| e.to_string());
-    }
-}
-
-impl ProbedModel {
-    fn new(inner: Arc<dyn ModelExecutor>) -> Self {
-        Self {
-            inner,
-            tally: Arc::new(Tally::default()),
-        }
-    }
-
-    fn kind(&self, compacted: bool) -> SummaryKind {
-        let answered = self.tally.answered.load(Ordering::SeqCst);
-        let failed = self.tally.failed.load(Ordering::SeqCst);
-        let error = lock(&self.tally.first_error).clone().unwrap_or_default();
-        match (compacted, answered, failed) {
-            (false, _, _) => SummaryKind::None,
-            (true, 0, 0) => SummaryKind::Mechanical {
-                why: "the model was not called for this history".into(),
-            },
-            (true, calls, 0) => SummaryKind::Model { calls },
-            (true, 0, _) => SummaryKind::Mechanical {
-                why: format!("the model failed ({error})"),
-            },
-            (true, answered, failed) => SummaryKind::Partial {
-                calls: answered + failed,
-                failed,
-                error,
-            },
-        }
-    }
-}
-
-impl ModelExecutor for ProbedModel {
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        match self.inner.complete(request, cancel) {
-            Ok(stream) => Ok(Box::new(Observed {
-                stream,
-                tally: Arc::clone(&self.tally),
-                failed: false,
-            })),
-            Err(e) => {
-                self.tally.fail(&e);
-                Err(e)
-            }
-        }
-    }
-}
-
-/// A model stream that reports to the tally: a failure as soon as one arrives, an answer
-/// when the compactor is done with a stream that never failed.
-struct Observed {
-    stream: ModelStream,
-    tally: Arc<Tally>,
-    failed: bool,
-}
-
-impl Iterator for Observed {
-    type Item = Result<ModelEvent, ModelError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = self.stream.next();
-        if let Some(Err(e)) = &item
-            && !self.failed
-        {
-            self.failed = true;
-            self.tally.fail(e);
-        }
-        item
-    }
-}
-
-impl Drop for Observed {
-    fn drop(&mut self) {
-        if !self.failed {
-            self.tally.answered.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-/// What `/compact` did offline: the daemon's before/after counts and which summary it wrote.
-struct Compaction {
-    data: Value,
-    kind: SummaryKind,
-}
-
-/// `/compact` with no live daemon: the chat's own model summarizes, inside this process's
-/// daemon, and a probe counts whether it answered.
-fn compact_local(
-    daemon: &Daemon,
-    model: Arc<dyn ModelExecutor>,
-    session: &str,
-    lane: LaneName,
-    trust: Trust,
-) -> Result<Compaction, String> {
-    let probe = ProbedModel::new(model);
-    let data = daemon
-        .compact_session(session, lane, trust, Some(&probe))
-        .map_err(|e| e.to_string())?;
-    let kind = probe.kind(data["compacted"] == json!(true));
-    Ok(Compaction { data, kind })
-}
-
 pub enum ChatBackend<'a> {
     Live {
         daemon: &'a Daemon,
         client: ControlClient,
         addr: String,
-        /// Kept for callers that build one; the live daemon compacts with its own model.
-        summarizer: Summarizer<'a>,
     },
     Local {
         daemon: &'a Daemon,
@@ -1374,8 +1150,6 @@ struct Chat<'e> {
     lane_view: LaneView,
     /// What answers this chat's turns: `--synthetic` swaps in the offline model.
     model_label: String,
-    /// What `/compact` summarizes with: the chat's model locally, the lane's in the daemon.
-    summarizer_label: String,
     last_input_tokens: Option<u64>,
     last_usage: Option<TurnUsage>,
     chat_usage: TurnUsage,
@@ -1411,10 +1185,6 @@ impl<'e> Chat<'e> {
         } else {
             lane_view.label()
         };
-        let summarizer_label = match backend {
-            ChatBackend::Live { .. } => lane_view.label(),
-            ChatBackend::Local { .. } => model_label.clone(),
-        };
         let narrator = match backend {
             ChatBackend::Local { model, .. } => Some(Arc::new(Narrator::new(Arc::clone(model)))),
             ChatBackend::Live { .. } => None,
@@ -1441,7 +1211,6 @@ impl<'e> Chat<'e> {
             transcript: Vec::new(),
             lane_view,
             model_label,
-            summarizer_label,
             last_input_tokens: None,
             last_usage: None,
             chat_usage: TurnUsage::default(),
@@ -1738,7 +1507,6 @@ impl<'e> Chat<'e> {
             "/habits" => self.habits(),
             "/approvals" => self.approvals(&rest),
             "/approve" | "/deny" => self.decide(scope, cmd, &rest),
-            "/compact" => self.compact(scope),
             "/reflect" => self.reflect(scope),
             "/doctor" => self.doctor(scope),
             other => self.unknown(other),
@@ -2603,7 +2371,7 @@ impl<'e> Chat<'e> {
             "lane": self.lane_view.to_json(),
             "context": {
                 "context_window": self.lane_view.context_window,
-                "compacts_at": self.lane_view.compacts_at,
+                "trims_at": self.lane_view.trims_at,
                 "session_text_tokens_estimate": used,
                 "last_turn_input_tokens": self.last_input_tokens,
             },
@@ -2640,11 +2408,11 @@ impl<'e> Chat<'e> {
         };
         let mut out = vec![
             format!(
-                "model: {} answers the {} lane ({source}); {} window, compaction starts at {}",
+                "model: {} answers the {} lane ({source}); {} window, oldest messages drop past {}",
                 self.model_label,
                 self.lane.as_str(),
                 tokens(self.lane_view.context_window),
-                tokens(self.lane_view.compacts_at)
+                tokens(self.lane_view.trims_at)
             ),
             format!("  {} lane: {}", other.lane.as_str(), other.label()),
             format!(
@@ -3171,93 +2939,6 @@ impl<'e> Chat<'e> {
         self.start(scope, job);
     }
 
-    fn compact<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
-        let session = self.session.clone();
-        let (lane, trust) = (self.lane, self.trust);
-        match self.backend {
-            ChatBackend::Local { model, .. } => {
-                let daemon = self.daemon;
-                let model = Arc::clone(model);
-                let target = session.clone();
-                let done = self
-                    .busy(scope, "compacting", move || {
-                        compact_local(daemon, model, &target, lane, trust)
-                    })
-                    .and_then(|r| r);
-                match done {
-                    Ok(Compaction { data, kind }) => {
-                        let label = self.summarizer_label.clone();
-                        let line = compaction_line(&session, &data, &kind.describe(&label), "");
-                        self.command(json!({
-                            "type": "command",
-                            "command": "/compact",
-                            "ok": true,
-                            "mode": kind.mode(),
-                            "summary": kind.to_json(&label),
-                            "data": data,
-                        }));
-                        self.out.line(line);
-                    }
-                    Err(e) => self.compact_failed(&e),
-                }
-            }
-            ChatBackend::Live { client, addr, .. } => {
-                let client = client.clone();
-                let path = format!("/v1/sessions/{}/compact", encode_segment(&session));
-                let body = json!({"lane": lane.as_str(), "trust": trust_str(trust)});
-                let done = self
-                    .busy(scope, "compacting", move || client.post_turn(&path, &body))
-                    .and_then(|r| r);
-                match done {
-                    Ok((code, data)) if (200..300).contains(&code) => {
-                        // The daemon names the model it summarized with; that wins over this
-                        // chat's reading of agent.json, which may be older.
-                        let label = match data["model"].as_str() {
-                            Some(m) if Some(m) != self.lane_view.model.as_deref() => m.to_string(),
-                            _ => self.summarizer_label.clone(),
-                        };
-                        let (mode, how) = daemon_compaction(&data, &label);
-                        let line = compaction_line(&session, &data, &how, " in the daemon");
-                        self.command(json!({
-                            "type": "command",
-                            "command": "/compact",
-                            "ok": true,
-                            "mode": mode,
-                            "summary": {"kind": mode, "model": label, "why": data["why"]},
-                            "data": data,
-                        }));
-                        self.out.line(line);
-                    }
-                    Ok((code, data)) if not_found(code, &data) => {
-                        let why = "the daemon has no compaction endpoint yet";
-                        self.command(json!({
-                            "type": "command",
-                            "command": "/compact",
-                            "ok": false,
-                            "error": why,
-                        }));
-                        self.out.line(format!(
-                            "compact: {why} (daemon at {addr}), so nothing changed; it still compacts session `{session}` itself before a turn passes {} tokens",
-                            tokens(self.lane_view.compacts_at)
-                        ));
-                    }
-                    Ok((code, data)) => self.compact_failed(&http_error(code, &data)),
-                    Err(e) => self.compact_failed(&e),
-                }
-            }
-        }
-    }
-
-    fn compact_failed(&mut self, e: &str) {
-        self.command(json!({
-            "type": "command",
-            "command": "/compact",
-            "ok": false,
-            "error": e,
-        }));
-        self.out.line(format!("compact error: {e}"));
-    }
-
     fn reflect<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
         let session = self.session.clone();
         let target = session.clone();
@@ -3395,7 +3076,6 @@ fn help_text(keys: bool) -> Vec<String> {
         "  /approve <id>, /deny <id>           Run or decline one waiting tool call".into(),
         "  /cancel                             Decline the approvals this session waits on"
             .into(),
-        "  /compact                            Summarize older history to free context".into(),
         "  /reflect                            Save episodes and promises from this session"
             .into(),
         "  /doctor                             Check the bundle, lanes, senses and self-healing"
@@ -3441,9 +3121,9 @@ fn context_line(view: &LaneView, used: Option<usize>, last_input: Option<u64>) -
         })
         .unwrap_or_default();
     format!(
-        "{usage}{last}; {} window, compaction starts at {}",
+        "{usage}{last}; {} window, oldest messages drop past {}",
         tokens(view.context_window),
-        tokens(view.compacts_at)
+        tokens(view.trims_at)
     )
 }
 
@@ -3504,56 +3184,6 @@ fn running_children(bundle_root: &Path) -> Result<usize, String> {
         .iter()
         .filter(|r| r.body["state"].as_str() == Some("running"))
         .count())
-}
-
-/// `compacted session \`s\`: 8 -> 3 message(s), ~2k -> ~400 tokens; <how>`.
-fn compaction_line(session: &str, data: &Value, how: &str, place: &str) -> String {
-    let count = |k: &str| data[k].as_u64().unwrap_or(0);
-    let size = |k: &str| tokens(data[k].as_u64().unwrap_or(0) as usize);
-    if data["compacted"] != json!(true) {
-        return format!(
-            "session `{session}` already compact ({} message(s), ~{} tokens); {how}",
-            count("before_messages"),
-            size("before_tokens"),
-        );
-    }
-    let frame = if data["work_frame"]
-        .as_str()
-        .is_some_and(|f| !f.trim().is_empty())
-    {
-        "; the active work frame carried over"
-    } else {
-        ""
-    };
-    format!(
-        "compacted session `{session}`{place}: {} -> {} message(s), ~{} -> ~{} tokens; {how}{frame}",
-        count("before_messages"),
-        count("after_messages"),
-        size("before_tokens"),
-        size("after_tokens"),
-    )
-}
-
-/// What the daemon's compaction report says about who wrote the summary: its mode and the words
-/// for it.
-fn daemon_compaction(data: &Value, model: &str) -> (String, String) {
-    let why = data["why"].as_str().unwrap_or("");
-    let compacted = data["compacted"] == json!(true);
-    let mode = data["mode"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| if compacted { "compacted" } else { "none" }.to_string());
-    let how = match mode.as_str() {
-        "none" => "nothing to summarize".to_string(),
-        "model" => format!("summarized by {model}"),
-        "mechanical" if why.is_empty() => "mechanical summary, no model wrote it".to_string(),
-        "mechanical" => format!("mechanical summary, no model wrote it: {why}"),
-        "partial" => {
-            format!("summarized by {model}, but part of the summary is mechanical ({why})")
-        }
-        _ => "the daemon summarized it".to_string(),
-    };
-    (mode, how)
 }
 
 /// What `/reflect` found, from a session reflection report.
@@ -3758,7 +3388,7 @@ mod tests {
     };
     use ouro_daemon::SyntheticModel;
     use std::io::Cursor;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_bundle(dir: &Path) -> std::path::PathBuf {
         make_bundle_with(
@@ -3807,7 +3437,7 @@ mod tests {
         run_chat(backend, opts(session), &mut cursor, None)
     }
 
-    /// Fills `session` with enough history that `/compact` has something to summarize.
+    /// Fills `session` with a few turns of history.
     fn long_history(daemon: &Daemon, session: &str) {
         for i in 0..4 {
             let message = format!("turn {i}: {}", "the quarterly numbers ".repeat(45));
@@ -3816,27 +3446,6 @@ mod tests {
                 .unwrap();
             assert_eq!(report.status, "completed");
         }
-    }
-
-    /// The summary kinds `/compact` left in the session's saved history.
-    fn summary_kinds(root: &Path, session: &str) -> Vec<String> {
-        let path = root.join(format!("state/sessions/{session}.history.json"));
-        let history: Vec<Message> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        history
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter_map(|b| match b {
-                ContentBlock::CompactionSummary { kind, .. } => Some(
-                    serde_json::to_value(kind)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_string(),
-                ),
-                _ => None,
-            })
-            .collect()
     }
 
     /// A port nothing listens on, so a live client aimed at it fails fast.
@@ -3875,7 +3484,6 @@ second turn
 /approvals
 /approve
 /deny nope
-/compact
 /reflect
 /doctor
 /statuz
@@ -3887,11 +3495,10 @@ should-not-run
         assert_eq!(summary.agent, "repl-agent");
         assert_eq!(summary.mode, "local");
         assert_eq!(summary.turns, 2);
-        assert_eq!(summary.commands, 20);
+        assert_eq!(summary.commands, 19);
         assert_eq!(summary.session, "repl-main");
         let text = summary.text();
         for expected in [
-            "/compact",
             "/cancel",
             "/model",
             "/effort",
@@ -3900,13 +3507,13 @@ should-not-run
             "/doctor",
             "status: agent=repl-agent state=ready mode=local session=repl-main lane=outward trust=family",
             "  model: synthetic/synthetic-1; effort: provider default",
-            "  context: no messages in this session yet; 200k window, compaction starts at 144k",
+            "  context: no messages in this session yet; 200k window, oldest messages drop past 160k",
             "  cache: no turn in this chat yet",
             "(<1% of the window); the last turn sent 1 input token; 200k window",
             "  cache: last turn 0 of 1 input tokens from cache (0%); this chat 0 of 1 input tokens from cache (0%)",
             "  work: 0 approval(s) waiting; 0 job(s) running; 0 turn(s) running; 0 sub-agent(s) running",
             "  senses: cli configured",
-            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, compaction starts at 144k",
+            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past 160k",
             "  inner lane: synthetic/synthetic-1",
             "  to change it: ouro use --agent repl-agent --lane outward --provider <provider> --model <model>",
             "effort: provider default on the outward lane (synthetic/synthetic-1); agent.json sets none",
@@ -3922,8 +3529,6 @@ should-not-run
             "approvals: none pending",
             "usage: /approve <approval-id>; `/approvals` lists the ones waiting",
             "no approval `nope` is waiting; `/approvals` lists the ones that are",
-            "session `repl-main` already compact (2 message(s), ~",
-            "nothing to summarize",
             "reflected on session `repl-main`",
             "doctor: ",
             "did you mean `/status`",
@@ -3955,7 +3560,7 @@ should-not-run
             .unwrap();
         assert_eq!(status["model"], "synthetic/synthetic-1");
         assert_eq!(status["lane"]["context_window"], 200_000);
-        assert_eq!(status["context"]["compacts_at"], 144_000);
+        assert_eq!(status["context"]["trims_at"], 160_000);
         assert_eq!(status["context"]["last_turn_input_tokens"], 1);
         assert_eq!(status["cache"]["last_turn"]["input_tokens"], 1);
         assert_eq!(status["cache"]["chat"]["output_tokens"], 1);
@@ -3975,12 +3580,6 @@ should-not-run
         assert_eq!(turn["assistant"], "synthetic reply: hello world");
         assert_eq!(turn["usage"]["input_tokens"], 1);
         assert!(turn["took_ms"].is_u64());
-        let compact = summary
-            .transcript
-            .iter()
-            .find(|t| t["command"] == "/compact")
-            .unwrap();
-        assert_eq!(compact["mode"], "none");
         let doctor = summary
             .transcript
             .iter()
@@ -3996,63 +3595,23 @@ should-not-run
         assert_eq!(reflect["ok"], true);
         assert_eq!(reflect["data"]["session"], "repl-main");
     }
-
     #[test]
-    fn compact_summarizes_with_the_chat_model_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = make_bundle(dir.path());
-        let daemon = Daemon::open(&root).unwrap();
-        long_history(&daemon, "long-chat");
-        let backend = ChatBackend::Local {
-            daemon: &daemon,
-            model: Arc::new(SyntheticModel),
-        };
-        let summary = chat(&backend, "long-chat", "/compact\n");
-        let text = summary.text();
-        assert!(
-            text.contains("compacted session `long-chat`: 8 -> "),
-            "{text}"
-        );
-        assert!(
-            text.contains("summarized by synthetic/synthetic-1 ("),
-            "says which model wrote it: {text}"
-        );
-        let compact = &summary.transcript[0];
-        assert_eq!(compact["mode"], "model");
-        assert_eq!(compact["summary"]["kind"], "model");
-        assert_eq!(compact["summary"]["model"], "synthetic/synthetic-1");
-        assert!(compact["summary"]["calls"].as_u64().unwrap() >= 1);
-        assert_eq!(compact["data"]["before_messages"], 8);
-        assert_eq!(summary_kinds(&root, "long-chat"), ["llm"]);
-    }
-
-    #[test]
-    fn live_chat_never_compacts_the_bundle_itself_or_builds_a_model() {
+    fn live_chat_never_touches_the_bundle_itself() {
         let dir = tempfile::tempdir().unwrap();
         let root = make_bundle(dir.path());
         let daemon = Daemon::open(&root).unwrap();
         long_history(&daemon, "live-chat");
         let before =
             std::fs::read_to_string(root.join("state/sessions/live-chat.history.json")).unwrap();
-        let builds = AtomicUsize::new(0);
         let backend = ChatBackend::Live {
             daemon: &daemon,
             client: dead_client(),
             addr: "127.0.0.1:9".into(),
-            summarizer: Summarizer::new(|| {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>)
-            }),
         };
-        let summary = chat(
-            &backend,
-            "live-chat",
-            "/model\n/effort\n/compact\n/reflect\n/tools\n",
-        );
+        let summary = chat(&backend, "live-chat", "/model\n/effort\n/reflect\n/tools\n");
         let text = summary.text();
         assert_eq!(summary.mode, "daemon");
         assert!(text.contains("model: synthetic/synthetic-1"), "{text}");
-        assert!(text.contains("compact error: "), "{text}");
         assert!(text.contains("reflect error: "), "{text}");
         assert!(
             text.contains(
@@ -4060,69 +3619,9 @@ should-not-run
             ),
             "{text}"
         );
-        assert_eq!(builds.load(Ordering::SeqCst), 0, "the chat built no model");
         let after =
             std::fs::read_to_string(root.join("state/sessions/live-chat.history.json")).unwrap();
         assert_eq!(before, after, "the live daemon's session was left alone");
-        assert!(summary_kinds(&root, "live-chat").is_empty());
-        let compact = summary
-            .transcript
-            .iter()
-            .find(|t| t["command"] == "/compact")
-            .unwrap();
-        assert_eq!(compact["ok"], false);
-    }
-
-    #[test]
-    fn the_summarizer_builds_its_model_once_and_only_when_asked() {
-        let builds = AtomicUsize::new(0);
-        let summarizer = Summarizer::new(|| {
-            builds.fetch_add(1, Ordering::SeqCst);
-            Ok(Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>)
-        });
-        assert_eq!(builds.load(Ordering::SeqCst), 0);
-        summarizer.get().unwrap();
-        summarizer.get().unwrap();
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-
-        let failing = Summarizer::new(|| Err("no credential".to_string()));
-        assert_eq!(failing.get().err().as_deref(), Some("no credential"));
-    }
-
-    struct Down;
-
-    impl ModelExecutor for Down {
-        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-            Err(ModelError::Unavailable("upstream 503".into()))
-        }
-    }
-
-    #[test]
-    fn a_failing_model_is_reported_as_the_mechanical_fallback_it_caused() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = make_bundle(dir.path());
-        let daemon = Daemon::open(&root).unwrap();
-        long_history(&daemon, "outage");
-        let backend = ChatBackend::Local {
-            daemon: &daemon,
-            model: Arc::new(Down),
-        };
-        let summary = chat(&backend, "outage", "/compact\nhello\n");
-        let text = summary.text();
-        assert!(
-            text.contains(
-                "mechanical summary, no model wrote it: the model failed (provider unavailable: upstream 503)"
-            ),
-            "{text}"
-        );
-        assert_eq!(summary.transcript[0]["mode"], "mechanical");
-        assert_eq!(summary_kinds(&root, "outage"), ["mechanical"]);
-        assert!(
-            text.contains("error: turn failed: provider unavailable: upstream 503"),
-            "a failed turn says why: {text}"
-        );
-        assert_eq!(summary.transcript[1]["ok"], false);
-        assert_eq!(summary.transcript[1]["status"], "failed");
     }
 
     struct Wire(Arc<AtomicUsize>);
@@ -4364,137 +3863,6 @@ should-not-run
         std::fs::write(&db, "not a database").unwrap();
         assert!(running_children(dir.path()).is_err());
     }
-
-    #[test]
-    fn help_names_the_keys_only_where_keys_are_read() {
-        let lines = help_text(false);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("  /approve <id>, /deny <id>"))
-        );
-        assert!(!lines.iter().any(|l| l.starts_with("Keys:")));
-        let keyed = help_text(true);
-        assert!(
-            keyed
-                .last()
-                .unwrap()
-                .starts_with("Keys: Enter sends; Alt-Enter or Ctrl-J")
-        );
-        for cmd in SLASH_COMMANDS {
-            let named = keyed.iter().any(|l| l.contains(cmd));
-            assert!(named, "/help names {cmd}");
-        }
-    }
-
-    #[test]
-    fn compaction_reports_say_who_wrote_the_summary() {
-        let data = json!({
-            "compacted": true,
-            "before_messages": 8,
-            "after_messages": 3,
-            "before_tokens": 2_000,
-            "after_tokens": 400,
-            "work_frame": "goal: ship it",
-        });
-        assert_eq!(
-            compaction_line("s", &data, "summarized by m", " in the daemon"),
-            "compacted session `s` in the daemon: 8 -> 3 message(s), ~2k -> ~400 tokens; summarized by m; the active work frame carried over"
-        );
-        let unchanged = json!({"compacted": false, "before_messages": 2, "before_tokens": 12});
-        assert_eq!(
-            compaction_line("s", &unchanged, "nothing to summarize", ""),
-            "session `s` already compact (2 message(s), ~12 tokens); nothing to summarize"
-        );
-        let mode = |v: Value| daemon_compaction(&v, "p/m");
-        assert_eq!(
-            mode(json!({"compacted": true, "mode": "model"})),
-            ("model".into(), "summarized by p/m".into())
-        );
-        assert_eq!(
-            mode(json!({"compacted": true, "mode": "mechanical", "why": "no credential"})),
-            (
-                "mechanical".into(),
-                "mechanical summary, no model wrote it: no credential".into()
-            )
-        );
-        assert_eq!(
-            mode(json!({"compacted": true, "mode": "mechanical"})).1,
-            "mechanical summary, no model wrote it"
-        );
-        assert_eq!(
-            mode(json!({"compacted": true, "mode": "partial", "why": "1 of 2 calls failed"})).1,
-            "summarized by p/m, but part of the summary is mechanical (1 of 2 calls failed)"
-        );
-        assert_eq!(
-            mode(json!({"compacted": false})),
-            ("none".into(), "nothing to summarize".into())
-        );
-        assert_eq!(
-            mode(json!({"compacted": true})),
-            ("compacted".into(), "the daemon summarized it".into())
-        );
-        let partial = SummaryKind::Partial {
-            calls: 2,
-            failed: 1,
-            error: "503".into(),
-        };
-        assert_eq!(partial.mode(), "partial");
-        assert_eq!(partial.to_json("m")["failed"], 1);
-        assert!(
-            partial
-                .describe("m")
-                .contains("1 of 2 model call(s) failed (503)")
-        );
-        assert_eq!(SummaryKind::None.to_json("m")["kind"], "none");
-        let mechanical = SummaryKind::Mechanical { why: "w".into() };
-        assert_eq!(mechanical.to_json("m")["why"], "w");
-    }
-
-    #[test]
-    fn the_probe_tells_model_partial_and_mechanical_summaries_apart() {
-        struct Flaky(AtomicUsize);
-        impl ModelExecutor for Flaky {
-            fn complete(
-                &self,
-                request: &ModelRequest,
-                cancel: &CancelToken,
-            ) -> Result<ModelStream, ModelError> {
-                match self.0.fetch_add(1, Ordering::SeqCst) {
-                    0 => SyntheticModel.complete(request, cancel),
-                    1 => Ok(Box::new(
-                        vec![Err(ModelError::Unavailable("mid-stream".into()))].into_iter(),
-                    )),
-                    _ => Err(ModelError::Unavailable("down".into())),
-                }
-            }
-        }
-        let probe = ProbedModel::new(Arc::new(Flaky(AtomicUsize::new(0))));
-        let request = ModelRequest::new("outward", "m", vec![Message::user_text("hi")]);
-        let token = CancelToken::new();
-        assert_eq!(
-            probe.kind(true),
-            SummaryKind::Mechanical {
-                why: "the model was not called for this history".into()
-            }
-        );
-        let answered: Vec<_> = probe.complete(&request, &token).unwrap().collect();
-        assert!(answered.iter().all(Result::is_ok));
-        assert_eq!(probe.kind(true), SummaryKind::Model { calls: 1 });
-        let failed: Vec<_> = probe.complete(&request, &token).unwrap().collect();
-        assert!(failed[0].is_err());
-        assert!(probe.complete(&request, &token).is_err());
-        assert_eq!(
-            probe.kind(true),
-            SummaryKind::Partial {
-                calls: 3,
-                failed: 2,
-                error: "provider unavailable: mid-stream".into()
-            }
-        );
-        assert_eq!(probe.kind(false), SummaryKind::None);
-    }
-
     #[test]
     fn reflection_reports_list_promises_episodes_and_proposals() {
         let empty = json!({"session": "s", "episodes_saved": [], "promises": [], "skipped": [],

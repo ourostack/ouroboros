@@ -1,17 +1,13 @@
-//! Scenario 3: 100% provider 429 outage + non-LLM `/pause` + deterministic compaction fallback.
+//! Scenario 3: 100% provider 429 outage + non-LLM `/pause` + context trimming without the model.
 //!
 //! Proves:
 //! - While every provider lane returns HTTP 429 (`ModelError::RateLimited`), an authorized
 //!   friend/family `/pause` (or equivalent control phrase) succeeds with 0 provider calls,
 //!   persists the pause flag in SQLite, broadcasts `sense.pause`, and halts proactive notices.
 //! - A stranger cannot engage `/pause`.
-//! - During context overflow while the provider is 100% down (429), `ouro-mind::Compactor`
-//!   persists the raw transcript, skips `beforeTrim` cleanly without failing the turn, and
-//!   produces an explicitly marked `CompactionKind::Mechanical` summary (`model: None`,
-//!   `fallback: Some(FallbackReason::ProviderOutage(_))`) preserving tool names, file paths,
-//!   and obligation IDs — NEVER silently wiping history to `[]`.
-//! - Once the 429 outage clears, a subsequent compaction pass re-summarizes the mechanical
-//!   block with the LLM (`CompactionKind::Llm`).
+//! - Trimming an overflowing session while the provider is 100% down (429) makes no provider
+//!   call, keeps the newest messages word for word and the current user turn, keeps every tool
+//!   call with its result, and adds no summary (docs/design/context.md).
 
 use crate::prng::SimRng;
 use crate::scenarios::{
@@ -21,15 +17,12 @@ use crate::{Scenario, ScenarioReport, SimFailure};
 use ouro_arc::ArcStore;
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, ToolContext, Trust,
+    ModelStream, StopReason, Trust,
 };
-use ouro_core::message::{CompactionKind, ContentBlock, Message, Role};
+use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::NullSink;
 use ouro_mind::testing::RecordingTools;
-use ouro_mind::{
-    CompactionConfig, CompactionContext, Compactor, ContextBudget, FallbackReason, FlushOutcome,
-    MemoryTranscriptSink,
-};
+use ouro_mind::{ContextBudget, trim_messages};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts};
@@ -41,7 +34,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const SCENARIO: Scenario = Scenario::ProviderOutagePauseCompaction;
+const SCENARIO: Scenario = Scenario::ProviderOutagePauseTrim;
 
 struct Toggle429Model {
     outage: AtomicBool,
@@ -56,10 +49,6 @@ impl Toggle429Model {
         })
     }
 
-    fn set_outage(&self, down: bool) {
-        self.outage.store(down, Ordering::SeqCst);
-    }
-
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
@@ -68,7 +57,7 @@ impl Toggle429Model {
 impl ModelExecutor for Toggle429Model {
     fn complete(
         &self,
-        request: &ModelRequest,
+        _request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         if cancel.is_cancelled() {
@@ -80,15 +69,7 @@ impl ModelExecutor for Toggle429Model {
                 retry_after_ms: Some(30_000),
             });
         }
-        let is_flush = request
-            .system
-            .iter()
-            .any(|s| s.text.contains("beforeTrim memory flush"));
-        let text = if is_flush {
-            "Flush acknowledged.".to_string()
-        } else {
-            "Goals: keep state. Files: src/engine/mod0.rs. Obligations: obl-0001.".to_string()
-        };
+        let text = "Goals: keep state.".to_string();
         Ok(Box::new(
             vec![
                 Ok(ModelEvent::TextDelta(text)),
@@ -316,30 +297,18 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     client.shutdown();
     host.shutdown();
 
-    // ---- Part B: Overflow compaction under 100% 429 outage -> explicit Mechanical fallback ----
+    // ---- Part B: trimming an overflowing session during the 429 outage needs no model ----
     let turns = rng.gen_range(10, 16);
     let mut session = Vec::<Message>::new();
-    let sample_file = format!("src/engine/mod{}.rs", seed % 17);
-    let sample_obl = format!("obl-{:04}", seed % 9999);
     for i in 0..turns {
-        let path = if i == 0 {
-            sample_file.clone()
-        } else {
-            format!("src/engine/file_{i}.rs")
-        };
-        let obl = if i == 0 {
-            sample_obl.clone()
-        } else {
-            format!("obl-{i:04}")
-        };
         session.push(Message::user_text(format!(
-            "turn {i}: inspect {path} for {obl} {}",
+            "turn {i}: inspect src/engine/file_{i}.rs {}",
             filler(180)
         )));
         session.push(Message::assistant(vec![ContentBlock::tool_use(
             format!("call-{i}"),
             "read_file",
-            serde_json::json!({"path": path}),
+            serde_json::json!({"path": format!("src/engine/file_{i}.rs")}),
         )]));
         session.push(Message::user(vec![ContentBlock::tool_result(
             format!("call-{i}"),
@@ -350,46 +319,29 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     }
     let current_question = format!("final user question for seed {seed}");
     session.push(Message::user_text(current_question.clone()));
-
-    let sink = MemoryTranscriptSink::new();
-    let mut comp_cfg = CompactionConfig::new(
-        "outward",
-        "test-model",
-        ContextBudget::new(2_000, 0.72, 0.92, 200),
-    );
-    comp_cfg.summary_max_tokens = 200;
-    comp_cfg.flush_max_tokens = 100;
-    let tctx = ToolContext {
-        bundle_id: "sim-agent".into(),
-        session_id: format!("sim-session-{seed}"),
-        trust: Trust::Friend,
-        approved: false,
-        subagent_depth: 0,
-    };
-    let compactor = Compactor::new(model.as_ref(), tools.as_ref(), comp_cfg);
-    let comp_ctx = CompactionContext::new(&tctx, &sink);
-
-    let report = compactor
-        .compact(&mut session, &comp_ctx)
-        .map_err(|e| fail_err(seed, SCENARIO, "compact during 429 outage", e))?;
+    let original = session.clone();
+    let calls_before_trim = model.calls();
+    let current = session.len() - 1;
+    let budget = ContextBudget::new(2_000, 20);
+    let trim = trim_messages(&mut session, &budget, 2 * budget.context_window, current);
     faults += 1;
 
     check(
         seed,
         SCENARIO,
-        report.triggered && !report.passes.is_empty(),
-        "compaction triggered under overflow during 429 outage",
-        || format!("report={report:?}"),
+        trim.trimmed() && model.calls() == calls_before_trim,
+        "an overflowing session is trimmed during the outage with 0 provider calls",
+        || format!("trim={trim:?}, calls={}", model.calls() - calls_before_trim),
         &mut checks,
     )?;
     check(
         seed,
         SCENARIO,
-        !session.is_empty()
+        session[..] == original[trim.messages_dropped..]
             && session
                 .last()
                 .is_some_and(|m| m.role == Role::User && m.text() == current_question),
-        "history never wiped to [] and current user turn preserved",
+        "the newest messages and the current user turn stay word for word",
         || format!("session len={}, last={:?}", session.len(), session.last()),
         &mut checks,
     )?;
@@ -397,82 +349,19 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         seed,
         SCENARIO,
         assert_tool_coherence(&session).is_ok(),
-        "ToolUse/ToolResult pairs stay strictly coherent after mechanical compaction",
+        "ToolUse/ToolResult pairs stay strictly coherent after trimming",
         || assert_tool_coherence(&session).err().unwrap_or_default(),
         &mut checks,
     )?;
     check(
         seed,
         SCENARIO,
-        !sink.stored().is_empty(),
-        "raw transcript persisted before trimming",
-        || "transcript sink was empty".into(),
-        &mut checks,
-    )?;
-
-    let first_pass = &report.passes[0];
-    check(
-        seed,
-        SCENARIO,
-        first_pass.kind == CompactionKind::Mechanical
-            && matches!(first_pass.fallback, Some(FallbackReason::ProviderOutage(_)))
-            && first_pass.flush.outcome == FlushOutcome::SkippedProviderUnavailable,
-        "explicit Mechanical fallback marked with ProviderOutage reason",
-        || format!("pass={first_pass:?}"),
-        &mut checks,
-    )?;
-
-    let mech_block = session
-        .iter()
-        .flat_map(|m| m.content.iter())
-        .find_map(|b| match b {
-            ContentBlock::CompactionSummary { kind, model, text }
-                if *kind == CompactionKind::Mechanical =>
-            {
-                Some((model.clone(), text.clone()))
-            }
-            _ => None,
-        });
-    check(
-        seed,
-        SCENARIO,
-        mech_block.as_ref().is_some_and(|(m, text)| {
-            m.is_none()
-                && text.contains(&sample_file)
-                && text.contains(&sample_obl)
-                && text.contains("read_file")
-        }),
-        "mechanical summary has model=None and preserves file path, obligation id, and tool name",
-        || format!("mech_block={mech_block:?}"),
-        &mut checks,
-    )?;
-
-    // Recovery: clear 429 outage, grow session again, prove next compaction re-summarizes Mechanical -> Llm!
-    model.set_outage(false);
-    for i in turns..(turns + 8) {
-        session.push(Message::assistant_text(format!(
-            "follow-up {i} {}",
-            filler(260)
-        )));
-        session.push(Message::user_text(format!(
-            "more context {i} {}",
-            filler(220)
-        )));
-    }
-    session.push(Message::user_text("post-recovery question"));
-    let rec_ctx = CompactionContext::new(&tctx, &sink);
-    let rec_report = compactor
-        .compact(&mut session, &rec_ctx)
-        .map_err(|e| fail_err(seed, SCENARIO, "compact after provider recovery", e))?;
-    check(
-        seed,
-        SCENARIO,
-        rec_report
-            .passes
+        session
             .iter()
-            .any(|p| p.kind == CompactionKind::Llm && p.mechanical_inputs >= 1),
-        "post-outage compaction upgrades Mechanical summary to Llm summary",
-        || format!("passes={:?}", rec_report.passes),
+            .flat_map(|m| &m.content)
+            .all(|b| !matches!(b, ContentBlock::CompactionSummary { .. })),
+        "nothing is summarized",
+        || "a summary block was added".into(),
         &mut checks,
     )?;
 

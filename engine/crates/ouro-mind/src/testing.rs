@@ -1,11 +1,9 @@
 //! Deterministic in-crate fakes for `ModelExecutor`, `ToolExecutor` and event ordering.
 //! Public so higher layers can reuse them in their own tests; nothing here sleeps.
 
-use crate::transcript::{MemoryTranscriptSink, TranscriptError, TranscriptSink};
 use ouro_core::{
-    CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    Trust,
+    CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, ToolCall,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use std::sync::{Arc, Mutex};
 
@@ -46,43 +44,6 @@ impl ScriptedModel {
         self
     }
 
-    /// Echoes the references found in the span it was given (file paths and obligation ids) as
-    /// the summary; on a restricted-tool (flush) request it calls `desk_record_write` once and
-    /// also tries a forbidden `shell` call.
-    pub fn echo() -> Self {
-        Self::new(Box::new(|req, _| {
-            if req.tools.is_empty() {
-                let text = req.messages.first().map(Message::text).unwrap_or_default();
-                let join = |set: std::collections::BTreeSet<String>| {
-                    set.into_iter().collect::<Vec<_>>().join(", ")
-                };
-                Ok(vec![
-                    ModelEvent::TextDelta(format!(
-                        "Goals/decisions recap.\nFiles: {}\nObligations: {}",
-                        join(crate::extract::extract_paths(&text)),
-                        join(crate::extract::extract_obligation_ids(&text)),
-                    )),
-                    ModelEvent::Stop(StopReason::EndTurn),
-                ])
-            } else {
-                Ok(vec![
-                    ModelEvent::Block(ContentBlock::tool_use(
-                        "flush-1",
-                        "desk_record_write",
-                        serde_json::json!({"text": "remember"}),
-                    )),
-                    ModelEvent::Block(ContentBlock::tool_use(
-                        "flush-2",
-                        "shell",
-                        serde_json::json!({"cmd": "rm -rf /"}),
-                    )),
-                    ModelEvent::Stop(StopReason::ToolUse),
-                ])
-            }
-        }))
-    }
-
-    /// Always fails with `error` (for example a 429 storm).
     pub fn failing(error: ModelError) -> Self {
         Self::new(Box::new(move |_, _| Err(error.clone())))
     }
@@ -186,36 +147,5 @@ pub fn tool_context() -> ToolContext {
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
-    }
-}
-
-/// Transcript sink that logs to an `EventLog` and delegates to memory.
-pub struct LoggedSink {
-    inner: MemoryTranscriptSink,
-    log: EventLog,
-}
-
-impl LoggedSink {
-    pub fn new(log: EventLog) -> Self {
-        Self {
-            inner: MemoryTranscriptSink::new(),
-            log,
-        }
-    }
-
-    pub fn inner(&self) -> &MemoryTranscriptSink {
-        &self.inner
-    }
-}
-
-impl TranscriptSink for LoggedSink {
-    fn persist(
-        &self,
-        session_id: &str,
-        label: &str,
-        messages: &[Message],
-    ) -> Result<String, TranscriptError> {
-        push(&Some(self.log.clone()), format!("sink:{label}"));
-        self.inner.persist(session_id, label, messages)
     }
 }

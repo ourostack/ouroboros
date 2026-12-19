@@ -38,7 +38,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, Record, RememberOutcome, TYPED_KINDS, TurnStart, Tx, bundle_db_path,
     export_snapshots_with_options, import_v1_arc, lifecycle_open, update_bundle_runtime_version,
 };
-use ouro_core::hooks::{HookRun, Hooks};
+use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{
@@ -56,16 +56,14 @@ use ouro_core::{
     sort_tool_descriptors,
 };
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
-use ouro_mind::compaction::{FallbackReason, MidLoopTrigger};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::reflection::{
     PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped, refers_to, same_promise,
 };
 use ouro_mind::{
-    Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
-    Compactor, ContextBudget, Diagnostic, FileTranscriptSink, KnownPerson, LaneName, PsycheConfig,
-    PsycheReview, ReflectionConfig, ReflectionWindow, RepairActor, Severity, TranscriptSink,
-    propose_psyche_updates, reflect,
+    Bundle, BundleError, ContextBudget, Diagnostic, KnownPerson, LaneName, PsycheConfig,
+    PsycheReview, ReflectionConfig, ReflectionWindow, RepairActor, Severity,
+    propose_psyche_updates, reflect, trim_messages,
 };
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
@@ -148,8 +146,6 @@ pub enum DaemonError {
     InvalidCredential { provider: String, detail: String },
     #[error("turn failed: {0}")]
     Turn(#[from] TurnError),
-    #[error(transparent)]
-    Compaction(#[from] CompactionError),
     #[error("session history at `{}` is unreadable: {detail}", path.display())]
     History { path: PathBuf, detail: String },
     #[error("hooks.json is invalid: {0}")]
@@ -178,7 +174,6 @@ impl DaemonError {
             Self::CredentialRequired { .. } => "credential_required",
             Self::InvalidCredential { .. } => "credential_error",
             Self::Turn(_) => "turn_failed",
-            Self::Compaction(_) => "compaction_failed",
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
@@ -246,13 +241,11 @@ pub struct TurnReport {
     pub cache_read_tokens: u64,
     /// Input tokens the provider wrote to its prompt cache, summed over the turn's steps.
     pub cache_write_tokens: u64,
-    /// Whether the session was compacted before the turn or between its steps.
-    pub compacted: bool,
-    /// Compactions run between steps: at the soft threshold, or after the provider rejected a
-    /// step as too long for its context window.
-    pub mid_loop_compactions: u32,
+    /// Oldest messages dropped from the session before the turn or between its steps
+    /// (docs/design/context.md).
+    pub trimmed_messages: usize,
     /// Steps sent again after the provider rejected them as too long and the session was
-    /// compacted.
+    /// trimmed.
     pub overflow_retries: u32,
     pub approval: Option<Value>,
     pub inbound_key: String,
@@ -277,8 +270,7 @@ impl TurnReport {
                 "cache_read_tokens": self.cache_read_tokens,
                 "cache_write_tokens": self.cache_write_tokens,
             },
-            "compacted": self.compacted,
-            "mid_loop_compactions": self.mid_loop_compactions,
+            "trimmed_messages": self.trimmed_messages,
             "overflow_retries": self.overflow_retries,
             "approval": self.approval,
             "inbound_key": self.inbound_key,
@@ -631,8 +623,6 @@ enum ReflectionTrigger {
     Request,
     /// The session stayed quiet for `reflection.idleSeconds` after a turn.
     Idle,
-    /// A compaction was about to summarize turns: they are read while still word for word.
-    Compaction,
 }
 
 impl ReflectionTrigger {
@@ -640,7 +630,6 @@ impl ReflectionTrigger {
         match self {
             Self::Request => "request",
             Self::Idle => "idle",
-            Self::Compaction => "compaction",
         }
     }
 }
@@ -695,8 +684,7 @@ struct Reflector {
 
 impl Reflector {
     /// Reflects on `history`, the whole of `session` as saved at some moment, numbering its
-    /// turns from 0 (compaction never renumbers them, so an older copy reads as the live
-    /// session does): stores the episodes worth keeping, opens an obligation for each promise
+    /// turns from 0: stores the episodes worth keeping, opens an obligation for each promise
     /// the agent owes and closes the ones these turns kept, and proposes psyche lines.
     fn reflect_history(
         &self,
@@ -829,14 +817,9 @@ struct ReflectionQueue {
 /// The reflections the daemon runs on its own (`reflection.auto`), one at a time on one
 /// background thread, so no turn waits for one.
 ///
-/// * Before a compaction summarizes anything, it gets a copy of the whole session, so the turns
-///   leaving context are read word for word, and runs it at once.
-/// * After each turn it gets the saved history, and runs it once the session has been quiet
-///   for the idle time: a later turn of the same session replaces the copy and starts the
-///   wait again, so one quiet stretch makes one episode.
-///
-/// Turn numbers never change ([`ouro_mind::compaction::message_turns`]), so a copy read late
-/// still lines up with the live session, and reflecting twice stores nothing twice. A queue
+/// After each turn it gets the saved history, and runs it once the session has been quiet for the
+/// idle time: a later turn of the same session replaces the copy and starts the wait again, so
+/// one quiet stretch makes one episode. Reflecting twice stores nothing twice. A queue
 /// already holding [`MAX_PENDING_REFLECTIONS`] drops the new copy and reports it. Dropping the
 /// daemon ends the thread; what is still waiting is read at the next boundary instead.
 struct AutoReflector {
@@ -1044,39 +1027,6 @@ impl Drop for AutoReflectorHandle {
     }
 }
 
-/// How a compaction's summaries came to be, in the words `/compact` reports: `none` (nothing was
-/// summarized), `model` (the model wrote every summary), `mechanical` (none was the model's) or
-/// `partial`, and why a summary is mechanical.
-fn compaction_mode(report: &CompactionReport) -> (&'static str, Option<String>) {
-    let by_model = report
-        .passes
-        .iter()
-        .filter(|p| p.kind == ouro_core::CompactionKind::Llm)
-        .count();
-    let why = report
-        .passes
-        .iter()
-        .find_map(|p| p.fallback.as_ref())
-        .map(fallback_reason);
-    match (report.passes.len(), by_model) {
-        (0, _) => ("none", None),
-        (passes, by_model) if passes == by_model => ("model", None),
-        (_, 0) => ("mechanical", why),
-        _ => ("partial", why),
-    }
-}
-
-fn fallback_reason(reason: &FallbackReason) -> String {
-    match reason {
-        FallbackReason::ProviderOutage(detail) => format!("the provider is unavailable: {detail}"),
-        FallbackReason::InputExceedsModelLimit => {
-            "the turns are more than the model takes in one request".into()
-        }
-        FallbackReason::ProviderError(detail) => format!("the model failed: {detail}"),
-        FallbackReason::EmptySummary => "the model returned an empty summary".into(),
-    }
-}
-
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
@@ -1171,16 +1121,6 @@ fn turn_sense(req: &TurnRequest) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
         .unwrap_or("cli")
-}
-
-/// Reports what each hook a compaction ran did, as the turn loop reports its own hooks.
-fn emit_hook_runs(sink: &dyn TelemetrySink, clock: &dyn Clock, session: &str, runs: &[HookRun]) {
-    for run in runs {
-        sink.emit(
-            run.telemetry("daemon", clock.now_ms())
-                .attr("session_id", session),
-        );
-    }
 }
 
 /// Who holds a turn's [`CancelToken`], its mailbox: the holder steers the turn and settles the
@@ -2176,36 +2116,6 @@ fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStrea
     Ok(Box::new(read.into_iter().chain(stream)))
 }
 
-/// What compaction between steps made of a running turn's session: `compacted` stands for the
-/// first `replaced` messages of the turn loop's history, which itself only ever grows.
-#[derive(Default)]
-struct LoopSplice {
-    replaced: usize,
-    /// Blocks the last replaced message had when it was compacted. Guidance the loop adds to that
-    /// message afterwards (steering before a step that is tried again) is carried onto
-    /// `compacted`.
-    boundary_blocks: usize,
-    compacted: Vec<Message>,
-}
-
-impl LoopSplice {
-    /// `history` as the session now stands: the compacted messages, then everything the loop
-    /// added after them. `None` while nothing has been compacted.
-    fn apply(&self, history: &[Message]) -> Option<Vec<Message>> {
-        if self.replaced == 0 || history.len() < self.replaced {
-            return None;
-        }
-        let mut out = self.compacted.clone();
-        if let (Some(boundary), Some(last)) = (history.get(self.replaced - 1), out.last_mut())
-            && let Some(added) = boundary.content.get(self.boundary_blocks..)
-        {
-            last.content.extend(added.iter().cloned());
-        }
-        out.extend_from_slice(&history[self.replaced..]);
-        Some(out)
-    }
-}
-
 /// Where a running turn's own messages start in its loop's history. Guidance that steers the turn
 /// (`CancelToken::steer`) joins the history as the sender wrote it, and the conversation layout
 /// tells the model only the harness writes `<turn_context>` blocks, so every look-alike tag the
@@ -2246,182 +2156,74 @@ impl TurnGuard {
     }
 }
 
-#[derive(Default)]
-struct LoopState {
-    splice: LoopSplice,
-    /// Set once a threshold compaction frees nothing, so later steps of the turn don't pay for
-    /// another attempt. Overflow compaction still runs.
-    threshold_spent: bool,
-    compactions: u32,
-    overflow_retries: u32,
-}
-
-/// What [`Daemon::reflect_before_compaction`] gives a turn: called with the session before a
-/// compaction summarizes any of it, from whichever thread runs the model call.
-type ReflectFirst<'a> = &'a (dyn Fn(&[Message]) + Sync);
-
-/// The model a conversation turn's loop calls. It keeps the turn inside the context window:
-///
-/// - Before a step whose session has reached the soft threshold, it compacts the session
-///   ([`MidLoopTrigger::Threshold`]).
-/// - When the provider rejects a step as too long for its window (`ModelError::ContextOverflow`,
-///   from the call or from the stream before any output), it compacts once
-///   ([`MidLoopTrigger::Overflow`]) and sends the step again instead of failing the turn.
-///
-/// Either way the raw transcript is stored first and the summary, from the model or mechanical,
-/// carries the active work frame, so the turn keeps its objective, decisions and next action.
-/// The loop's own history keeps every message; the compacted session, with the sender's
-/// look-alike tags defused ([`TurnGuard`]), is what the provider gets and what the daemon
-/// checkpoints and saves ([`CompactingExecutor::saved`]).
-struct CompactingExecutor<'a> {
+/// The model a conversation turn's loop calls. When the provider rejects a step as too long for
+/// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
+/// output), it trims the oldest messages before the turn as if the session measured twice the
+/// window, and sends the step once more (docs/design/context.md). The loop's own history keeps
+/// every message; the trimmed session, with the sender's look-alike tags defused
+/// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
+/// ([`TrimmingExecutor::saved`]).
+struct TrimmingExecutor<'a> {
     inner: &'a dyn ModelExecutor,
-    compactor: &'a Compactor<'a>,
-    tool_ctx: &'a ToolContext,
-    transcripts: &'a dyn TranscriptSink,
+    budget: ContextBudget,
+    session_id: &'a str,
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
-    /// Called with the session before a compaction between steps summarizes it
-    /// ([`CompactionContext::on_compact`]).
-    on_compact: Option<ReflectFirst<'a>>,
-    /// The turn's `preCompact` hooks ([`CompactionContext::hooks`]).
-    hooks: Option<&'a Hooks>,
-    state: Mutex<LoopState>,
+    state: Mutex<TrimState>,
 }
 
-impl<'a> CompactingExecutor<'a> {
+#[derive(Default)]
+struct TrimState {
+    /// Messages dropped from the front of the loop's history.
+    dropped: usize,
+    overflow_retries: u32,
+}
+
+impl<'a> TrimmingExecutor<'a> {
     fn new(
         inner: &'a dyn ModelExecutor,
-        compactor: &'a Compactor<'a>,
-        tool_ctx: &'a ToolContext,
-        transcripts: &'a dyn TranscriptSink,
+        budget: ContextBudget,
+        session_id: &'a str,
         sink: &'a dyn TelemetrySink,
         clock: &'a dyn Clock,
         guard: TurnGuard,
     ) -> Self {
         Self {
             inner,
-            compactor,
-            tool_ctx,
-            transcripts,
+            budget,
+            session_id,
             sink,
             clock,
             guard,
-            on_compact: None,
-            hooks: None,
-            state: Mutex::new(LoopState::default()),
+            state: Mutex::new(TrimState::default()),
         }
     }
 
-    /// Runs the turn's `preCompact` hooks before each compaction between steps.
-    fn hooked(mut self, hooks: &'a Hooks) -> Self {
-        self.hooks = Some(hooks);
-        self
-    }
-
-    /// Hands each compaction between steps `on_compact` too
-    /// ([`Daemon::reflect_before_compaction`]).
-    fn reflecting(mut self, on_compact: Option<ReflectFirst<'a>>) -> Self {
-        self.on_compact = on_compact;
-        self
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, LoopState> {
+    fn state(&self) -> std::sync::MutexGuard<'_, TrimState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `history` as it should be checkpointed and saved: defused, and compacted once a step
-    /// compacted it.
+    /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
-        let history = self.guard.apply(history);
-        match self.state().splice.apply(&history) {
-            Some(spliced) => Cow::Owned(spliced),
-            None => history,
+        let dropped = self.state().dropped;
+        match self.guard.apply(history) {
+            Cow::Borrowed(h) => Cow::Borrowed(h.get(dropped..).unwrap_or_default()),
+            Cow::Owned(mut h) => {
+                h.drain(..dropped.min(h.len()));
+                Cow::Owned(h)
+            }
         }
     }
 
     /// Adds what happened between the turn's steps to its report.
     fn annotate(&self, report: &mut TurnReport) {
         let state = self.state();
-        report.mid_loop_compactions = state.compactions;
+        report.trimmed_messages += state.dropped;
         report.overflow_retries = state.overflow_retries;
-        report.compacted |= state.compactions > 0;
     }
 
-    fn emit(&self, name: &str, level: Level) -> TelemetryEvent {
-        TelemetryEvent::new("daemon", name, level, self.clock.now_ms())
-            .attr("session_id", self.tool_ctx.session_id.as_str())
-    }
-
-    /// Compacts `session` in place. `Ok(true)` when it freed something; `Ok(false)` when it
-    /// freed nothing or failed (reported, and `session` must then be discarded); an error only
-    /// when the turn was cancelled meanwhile.
-    fn compact(
-        &self,
-        session: &mut Vec<Message>,
-        overhead: usize,
-        trigger: MidLoopTrigger,
-        cancel: &CancelToken,
-    ) -> std::result::Result<bool, ModelError> {
-        let trigger_name = match trigger {
-            MidLoopTrigger::Threshold => "threshold",
-            MidLoopTrigger::Overflow => "overflow",
-        };
-        let mut ctx = CompactionContext::new(self.tool_ctx, self.transcripts);
-        ctx.overhead_tokens = overhead + session_media_estimate_gap(session);
-        ctx.cancel = cancel.clone();
-        ctx.on_compact = self.on_compact.map(|f| -> &dyn Fn(&[Message]) { f });
-        ctx.hooks = self.hooks;
-        let result = self.compactor.compact_mid_loop(session, &ctx, trigger);
-        if let Ok(report) = &result {
-            emit_hook_runs(
-                self.sink,
-                self.clock,
-                &self.tool_ctx.session_id,
-                &report.hook_runs,
-            );
-        }
-        match result {
-            Ok(report) if compaction_freed(&report) => {
-                self.sink.emit(
-                    self.emit("mid_loop_compaction", Level::Info)
-                        .attr("trigger", trigger_name)
-                        .attr("tokens_before", report.tokens_before)
-                        .attr("tokens_after", report.tokens_after)
-                        .attr("passes", report.passes.len())
-                        .attr("truncations", report.truncations.len())
-                        .attr("provider_calls", report.provider_calls)
-                        .attr(
-                            "work_frame",
-                            report.passes.iter().any(|p| !p.work_frame.is_empty()),
-                        ),
-                );
-                Ok(true)
-            }
-            Ok(report) => {
-                let mut skipped = self
-                    .emit("mid_loop_compaction_skipped", Level::Info)
-                    .attr("trigger", trigger_name)
-                    .attr("tokens_before", report.tokens_before);
-                if let Some(reason) = &report.skipped_by_hook {
-                    skipped = skipped.attr("blocked_by_hook", reason.as_str());
-                }
-                self.sink.emit(skipped);
-                Ok(false)
-            }
-            Err(CompactionError::Cancelled) => Err(ModelError::Cancelled),
-            Err(error) => {
-                self.sink.emit(
-                    self.emit("mid_loop_compaction_failed", Level::Warn)
-                        .attr("trigger", trigger_name)
-                        .attr("error", error.to_string()),
-                );
-                Ok(false)
-            }
-        }
-    }
-
-    /// Sends `request`, with `messages` in place of its own when the session was compacted.
+    /// Sends `request`, with `messages` in place of its own when they differ.
     fn send(
         &self,
         request: &ModelRequest,
@@ -2446,77 +2248,48 @@ impl<'a> CompactingExecutor<'a> {
     }
 }
 
-/// Who a turn's compaction acts as: the turn's own agent, session and trust, never approved.
-fn compaction_tool_ctx(cfg: &TurnConfig) -> ToolContext {
-    ToolContext {
-        bundle_id: cfg.bundle_id.clone(),
-        session_id: cfg.session_id.clone(),
-        trust: cfg.trust,
-        approved: false,
-        subagent_depth: 0,
-    }
-}
-
-/// Whether a compaction run actually made the session smaller.
-fn compaction_freed(report: &CompactionReport) -> bool {
-    report.triggered && (!report.passes.is_empty() || !report.truncations.is_empty())
-}
-
-impl ModelExecutor for CompactingExecutor<'_> {
+impl ModelExecutor for TrimmingExecutor<'_> {
     fn complete(
         &self,
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
         let mut state = self.state();
-        let overhead = request_overhead_tokens(&request.system, &request.tools);
-        // The loop's history with the sender's look-alike tags defused; sent in place of the
-        // request's own messages when defusing changed them.
+        // The loop's history with the sender's look-alike tags defused and what an earlier step
+        // trimmed left out; sent in place of the request's own messages when that changed them.
         let history = self.guard.apply(&request.messages);
-        let mut session = match state.splice.apply(&history) {
-            Some(spliced) => Some(without_cache_marks(spliced)),
-            None => matches!(history, Cow::Owned(_)).then(|| without_cache_marks(history.to_vec())),
-        };
-        if !state.threshold_spent {
-            let current = session.as_deref().unwrap_or(&history);
-            let total = overhead + session_media_estimate_gap(current) + estimate_tokens(current);
-            if total >= self.compactor.config().budget.soft_threshold() {
-                let mut working = without_cache_marks(current.to_vec());
-                if self.compact(&mut working, overhead, MidLoopTrigger::Threshold, cancel)? {
-                    state.absorb(&history, working);
-                    session = state.splice.apply(&history);
-                } else {
-                    state.threshold_spent = true;
-                }
-            }
-        }
+        let session = (state.dropped > 0 || matches!(history, Cow::Owned(_))).then(|| {
+            without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
+        });
         let overflow = match self.send(request, session.as_deref(), cancel) {
             Err(error) if is_context_overflow(&error) => error,
             other => return other,
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        if !self.compact(&mut working, overhead, MidLoopTrigger::Overflow, cancel)? {
+        let keep_from = self.guard.start.saturating_sub(state.dropped);
+        let trim = trim_messages(
+            &mut working,
+            &self.budget,
+            self.budget.context_window.saturating_mul(2),
+            keep_from,
+        );
+        if !trim.trimmed() {
             return Err(overflow);
         }
-        state.absorb(&history, working);
+        state.dropped += trim.messages_dropped;
         state.overflow_retries += 1;
         self.sink.emit(
-            self.emit("context_overflow_retry", Level::Warn)
-                .attr("error", overflow.to_string()),
+            TelemetryEvent::new(
+                "daemon",
+                "context_overflow_retry",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("session_id", self.session_id)
+            .attr("error", overflow.to_string())
+            .attr("messages_dropped", trim.messages_dropped),
         );
-        self.send(request, Some(&state.splice.compacted), cancel)
-    }
-}
-
-impl LoopState {
-    /// Makes `compacted` stand for every message of the loop's `history` so far.
-    fn absorb(&mut self, history: &[Message], compacted: Vec<Message>) {
-        self.splice = LoopSplice {
-            replaced: history.len(),
-            boundary_blocks: history.last().map_or(0, |m| m.content.len()),
-            compacted,
-        };
-        self.compactions += 1;
+        self.send(request, Some(&working), cancel)
     }
 }
 
@@ -2529,8 +2302,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
-        compacted: false,
-        mid_loop_compactions: 0,
+        trimmed_messages: 0,
         overflow_retries: 0,
         approval: None,
         inbound_key: key.into(),
@@ -2951,122 +2723,6 @@ impl Daemon {
         Ok(descs)
     }
 
-    /// Compacts `session` now, under its lock: archives the raw transcript first, then
-    /// summarizes with `model` (mechanically when it is `None` or fails). The result says how
-    /// many messages and tokens there were before and after, `mode` (`none`, `model`,
-    /// `mechanical` or `partial`), `why` a summary is mechanical, where the raw turns were
-    /// saved (`transcripts`) and the work frame the newest summary carries. With
-    /// `reflection.auto` on, the turns are reflected on before they are summarized.
-    pub fn compact_session(
-        &self,
-        session: &str,
-        lane: LaneName,
-        trust: Trust,
-        model: Option<&dyn ModelExecutor>,
-    ) -> Result<Value> {
-        self.refresh_bundle();
-        let model_name = self.lane_model(lane)?;
-        let shared = self.ensure_state()?;
-        let canonical = self.canonical_session(session);
-        let session: &str = &canonical;
-        let session_lock = self.session_lock(session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let loaded = self.load_history_with_generation(session)?;
-        let mut history = loaded.messages;
-        let history_gen = loaded.generation;
-        let before_messages = history.len();
-        let before_tokens = estimate_tokens(&history);
-        if before_messages <= 2 {
-            return Ok(json!({
-                "session": session,
-                "lane": lane.as_str(),
-                "model": model_name,
-                "before_messages": before_messages,
-                "after_messages": before_messages,
-                "before_tokens": before_tokens,
-                "after_tokens": before_tokens,
-                "compacted": false,
-                "mode": "none",
-                "why": null,
-                "transcripts": [],
-                "work_frame": null,
-                "blocked_by_hook": null,
-            }));
-        }
-        let fallback_model = SyntheticModel;
-        let exec = SessionMediaExecutor::new(
-            model.unwrap_or(&fallback_model),
-            self.bundle().root(),
-            self.sink.as_ref(),
-            self.clock.as_ref(),
-        );
-        let tight_window = (before_tokens / 2).max(2_560);
-        let budget = ContextBudget::new(tight_window, 0.25, 0.50, 256);
-        let mut cfg = CompactionConfig::new(lane.as_str(), &model_name, budget);
-        cfg.summary_max_tokens = 512;
-        cfg.flush_max_tokens = 256;
-        let compactor = Compactor::new(&exec, shared.base_tools.as_ref(), cfg);
-        let tool_ctx = ToolContext {
-            bundle_id: self.bundle().agent.name.clone(),
-            session_id: session.into(),
-            trust,
-            approved: false,
-            subagent_depth: 0,
-        };
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
-        let reflect_first = self.reflect_before_compaction(shared, session);
-        let hooks = self.hooks()?;
-        let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
-        ctx.provider_available = model.is_some();
-        ctx.overhead_tokens = tight_window / 2;
-        ctx.on_compact = reflect_first.as_ref().map(|f| -> &dyn Fn(&[Message]) { f });
-        ctx.hooks = Some(&hooks);
-        ctx.requested = true;
-        let report = compactor.compact(&mut history, &ctx)?;
-        emit_hook_runs(
-            self.sink.as_ref(),
-            self.clock.as_ref(),
-            session,
-            &report.hook_runs,
-        );
-        if report.triggered {
-            let _ = self.save_history_cas(session, &history, history_gen)?;
-        }
-        let after_messages = history.len();
-        let after_tokens = estimate_tokens(&history);
-        // The work frame the newest summary carries, as the model will read it.
-        let work_frame = report
-            .passes
-            .last()
-            .map(|p| {
-                p.work_frame
-                    .render(compactor.config().work_frame_max_bytes())
-            })
-            .filter(|frame| !frame.is_empty());
-        let (mode, why) = compaction_mode(&report);
-        let raw_turns: Vec<&str> = report
-            .passes
-            .iter()
-            .map(|p| p.transcript.as_str())
-            .filter(|t| !t.is_empty())
-            .collect();
-        Ok(json!({
-            "session": session,
-            "lane": lane.as_str(),
-            "model": model_name,
-            "before_messages": before_messages,
-            "after_messages": after_messages,
-            "before_tokens": before_tokens,
-            "after_tokens": after_tokens,
-            "compacted": compaction_freed(&report),
-            "mode": mode,
-            "why": why,
-            "transcripts": raw_turns,
-            "work_frame": work_frame,
-            "blocked_by_hook": report.skipped_by_hook,
-        }))
-    }
-
     /// Reflects on `session`'s saved history with the deterministic extractor
     /// ([`ouro_mind::reflect`], no model call): stores the episodes worth keeping, opens an
     /// obligation for each promise the agent owes and closes the ones these turns kept, and
@@ -3074,9 +2730,7 @@ impl Daemon {
     /// Holds the session's lock, so it never reads a turn half-written.
     ///
     /// Reflecting again stores nothing twice: turns an episode of this session covers are
-    /// skipped, and an episode or obligation already stored is left as it is. Turns keep their
-    /// numbers when a compaction summarizes them ([`ouro_mind::compaction::message_turns`]), so
-    /// a turn said after a compaction is always new, and a promise in it is read the first time.
+    /// skipped, and an episode or obligation already stored is left as it is.
     pub fn reflect_session(&self, session: &str) -> Result<SessionReflection> {
         let shared = self.ensure_state()?;
         let canonical = self.canonical_session(session);
@@ -3119,20 +2773,6 @@ impl Daemon {
             AutoReflectorHandle(AutoReflector::start(self.reflector(shared), config.idle))
         });
         Some(handle.0.as_ref())
-    }
-
-    /// What a compaction calls before it summarizes `session` (`on_compact`): hands the
-    /// reflection thread a copy of the whole session, so the turns leaving context are reflected
-    /// on word for word. `None` when `reflection.auto` is off.
-    fn reflect_before_compaction<'s>(
-        &'s self,
-        shared: &SharedState,
-        session: &'s str,
-    ) -> Option<impl Fn(&[Message]) + Sync + use<'s>> {
-        let reflector = self.auto_reflector(shared)?;
-        Some(move |history: &[Message]| {
-            reflector.submit(session, history.to_vec(), ReflectionTrigger::Compaction);
-        })
     }
 
     /// After a turn is saved: once `session` stays quiet for `reflection.idleSeconds`, the
@@ -4773,14 +4413,14 @@ impl Daemon {
         }
     }
 
-    fn budget(&self, model: &str, max_tokens: u32) -> ContextBudget {
+    fn budget(&self, model: &str) -> ContextBudget {
         let ctx = &self.bundle().agent.context;
         let model_window = model_context_window(model);
         let context_window = match ctx.max_tokens {
             Some(configured) => configured.min(model_window),
             None => model_window,
         };
-        ContextBudget::from_settings(context_window, max_tokens, ctx)
+        ContextBudget::from_settings(context_window, ctx)
     }
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
@@ -4938,7 +4578,7 @@ impl Daemon {
             STATIC_INSTRUCTIONS,
             Vec::new(),
             &[],
-            self.budget(&cfg.model, cfg.max_tokens),
+            self.budget(&cfg.model),
         )
     }
 
@@ -4962,7 +4602,7 @@ impl Daemon {
         cfg
     }
 
-    /// Runs one journaled turn: inbound journal, turn attempt, optional compaction, the turn
+    /// Runs one journaled turn: inbound journal, turn attempt, optional trim, the turn
     /// loop (with full built-in tools + sub-agents), then durable history.
     pub fn run_turn(&self, req: &TurnRequest, model: &dyn ModelExecutor) -> Result<TurnReport> {
         self.run_turn_journaled_inner(req, model, None, None)
@@ -5341,7 +4981,7 @@ impl Daemon {
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
             let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
-            let mut report = self.render(key, ouro_core::turn::blocked_turn(&reason), false);
+            let mut report = self.render(key, ouro_core::turn::blocked_turn(&reason), 0);
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
@@ -5349,39 +4989,39 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         let user_message = attach_turn_context(&user_message, &evidence);
-        let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
-        let tool_ctx = compaction_tool_ctx(&cfg);
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
-        let reflect_first = self.reflect_before_compaction(shared, &req.session);
-        let reflect_first = reflect_first.as_ref().map(|f| -> ReflectFirst<'_> { f });
-        let mut ctx = CompactionContext::new(&tool_ctx, &transcripts);
-        ctx.overhead_tokens = request_overhead_tokens(&cfg.system, &active_tools.descriptors())
+        let budget = self.budget(&cfg.model);
+        let measured = request_overhead_tokens(&cfg.system, &active_tools.descriptors())
             + session_media_estimate_gap(&history)
+            + estimate_tokens(&history)
             + estimate_tokens(std::slice::from_ref(&user_message));
-        ctx.on_compact = reflect_first.map(|f| -> &dyn Fn(&[Message]) { f });
-        ctx.hooks = Some(&hooks);
-        let compaction = compactor.compact(&mut history, &ctx)?;
-        emit_hook_runs(
-            self.sink.as_ref(),
-            self.clock.as_ref(),
-            &req.session,
-            &compaction.hook_runs,
-        );
+        let keep = history.len();
+        let trim = trim_messages(&mut history, &budget, measured, keep);
+        if trim.trimmed() {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "context_trimmed",
+                    Level::Info,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", req.session.as_str())
+                .attr("target_tokens", trim.target_tokens)
+                .attr("measured_tokens", trim.measured_tokens)
+                .attr("messages_dropped", trim.messages_dropped),
+            );
+        }
         let turn_start = history.len();
-        let looped = CompactingExecutor::new(
+        let looped = TrimmingExecutor::new(
             &model,
-            &compactor,
-            &tool_ctx,
-            &transcripts,
+            budget,
+            &req.session,
             self.sink.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
                 evidence_first: true,
             },
-        )
-        .reflecting(reflect_first)
-        .hooked(&hooks);
+        );
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -5407,30 +5047,12 @@ impl Daemon {
         history_gen.set(new_gen);
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
-        let mut report = self.render(key, outcome, compaction.triggered);
+        let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
-        // The loop's own history keeps every message of the turn, compacted or not.
+        // The loop's own history keeps every message of the turn, trimmed or not.
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
-    }
-
-    /// The compactor a turn on `cfg`'s lane and model uses, before it starts and between steps.
-    fn compactor<'a>(
-        &self,
-        model: &'a dyn ModelExecutor,
-        tools: &'a dyn ToolExecutor,
-        cfg: &TurnConfig,
-    ) -> Compactor<'a> {
-        Compactor::new(
-            model,
-            tools,
-            CompactionConfig::new(
-                &cfg.lane,
-                &cfg.model,
-                self.budget(&cfg.model, cfg.max_tokens),
-            ),
-        )
     }
 
     /// Reports the turn's usage (`turn_usage`), cache reads and writes included, and lists the
@@ -5447,8 +5069,7 @@ impl Daemon {
                 .attr("output_tokens", report.output_tokens)
                 .attr("cache_read_tokens", report.cache_read_tokens)
                 .attr("cache_write_tokens", report.cache_write_tokens)
-                .attr("compacted", report.compacted)
-                .attr("mid_loop_compactions", report.mid_loop_compactions)
+                .attr("trimmed_messages", report.trimmed_messages)
                 .attr("overflow_retries", report.overflow_retries),
         );
         report.events = self.sink.names();
@@ -5501,9 +5122,9 @@ impl Daemon {
         }
     }
 
-    fn render(&self, key: &str, outcome: TurnOutcome, compacted: bool) -> TurnReport {
+    fn render(&self, key: &str, outcome: TurnOutcome, trimmed_messages: usize) -> TurnReport {
         let mut r = report(key, "", "");
-        r.compacted = compacted;
+        r.trimmed_messages = trimmed_messages;
         let set_usage = |r: &mut TurnReport, u: &Usage| {
             r.input_tokens = u.input_tokens;
             r.output_tokens = u.output_tokens;
@@ -5715,26 +5336,19 @@ impl Daemon {
             self.sink.as_ref(),
             self.clock.as_ref(),
         );
-        let compactor = self.compactor(&model, active_tools.as_ref(), &cfg);
-        let tool_ctx = compaction_tool_ctx(&cfg);
-        let transcripts = FileTranscriptSink::for_bundle(self.bundle().root());
-        let reflect_first = self.reflect_before_compaction(shared, &req.session);
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
-        let looped = CompactingExecutor::new(
+        let looped = TrimmingExecutor::new(
             &model,
-            &compactor,
-            &tool_ctx,
-            &transcripts,
+            self.budget(&cfg.model),
+            &req.session,
             self.sink.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
                 evidence_first: false,
             },
-        )
-        .reflecting(reflect_first.as_ref().map(|f| -> ReflectFirst<'_> { f }))
-        .hooked(&hooks);
+        );
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let deps = self.deps(
@@ -5813,7 +5427,7 @@ impl Daemon {
         self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
-        let mut report = self.render("resume", outcome, false);
+        let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
         report.undelivered_guidance = undelivered;

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The interactive control plane through the real `ouro-v2` entry points: `status` for people,
-//! the `chat` REPL's model, context and compaction reports, and `mcp-serve` proxying to a live
+//! the `chat` REPL's model and context reports, and `mcp-serve` proxying to a live
 //! daemon without ever running one message twice.
 
 use ouro_cli::{EXIT_DONE, Output, run, run_with};
@@ -50,8 +50,8 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
         lines,
         [
             "agent plane: ready",
-            "  outward: anthropic/claude-opus-5, effort high, 400k window (compaction at 288k)",
-            "  inner: synthetic/synthetic-1, effort provider default, 200k window (compaction at 144k)",
+            "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past 320k)",
+            "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past 160k)",
             "  work: 0 approval(s) waiting; 0 job(s) running",
             "  senses: cli configured, teams disabled",
         ]
@@ -69,12 +69,12 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
 }
 
 #[test]
-fn chat_reports_the_model_that_answers_and_how_it_compacted() {
+fn chat_reports_the_model_that_answers_and_where_history_trims() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let b = root.to_str().unwrap();
     let long = "please keep track of the launch checklist ".repeat(25);
-    let script = format!("{long}\n{long}\n{long}\n{long}\n/status\n/compact\n/quit\n");
+    let script = format!("{long}\n{long}\n{long}\n{long}\n/status\n/quit\n");
 
     let out = call(&["chat", "--bundle", b, "--synthetic", "--json"], &script);
     assert_eq!(out.exit, EXIT_DONE, "{}", out.stderr);
@@ -95,17 +95,13 @@ fn chat_reports_the_model_that_answers_and_how_it_compacted() {
     assert_eq!(status["lane"]["model"], "claude-opus-5");
     assert_eq!(status["lane"]["effort"], "high");
     assert_eq!(status["context"]["context_window"], 400_000);
+    assert_eq!(status["context"]["trims_at"], 320_000);
     assert!(
         status["context"]["session_text_tokens_estimate"]
             .as_u64()
             .unwrap()
             > 500
     );
-
-    let compact = entry("/compact");
-    assert_eq!(compact["data"]["compacted"], true);
-    assert_eq!(compact["summary"]["kind"], "model");
-    assert_eq!(compact["summary"]["model"], "synthetic");
 }
 
 /// What the mock daemon does with one request.

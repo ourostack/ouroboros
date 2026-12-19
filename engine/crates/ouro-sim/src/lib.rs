@@ -22,7 +22,7 @@ pub const DEFAULT_SEEDS: usize = 16;
 pub enum Scenario {
     SqliteWalCrashRecovery,
     SideEffectCrashReconcile,
-    ProviderOutagePauseCompaction,
+    ProviderOutagePauseTrim,
     NoticeStormDedupBackoff,
     TrustCeilingAdversarialSpoofing,
     ConcurrentTurnsSubagentBudgets,
@@ -34,7 +34,7 @@ pub enum Scenario {
 pub const ALL_SCENARIOS: [Scenario; 9] = [
     Scenario::SqliteWalCrashRecovery,
     Scenario::SideEffectCrashReconcile,
-    Scenario::ProviderOutagePauseCompaction,
+    Scenario::ProviderOutagePauseTrim,
     Scenario::NoticeStormDedupBackoff,
     Scenario::TrustCeilingAdversarialSpoofing,
     Scenario::ConcurrentTurnsSubagentBudgets,
@@ -48,7 +48,7 @@ impl Scenario {
         match self {
             Scenario::SqliteWalCrashRecovery => "sqlite_wal_crash_recovery",
             Scenario::SideEffectCrashReconcile => "side_effect_crash_reconcile",
-            Scenario::ProviderOutagePauseCompaction => "provider_outage_pause_compaction",
+            Scenario::ProviderOutagePauseTrim => "provider_outage_pause_trim",
             Scenario::NoticeStormDedupBackoff => "notice_storm_dedup_backoff",
             Scenario::TrustCeilingAdversarialSpoofing => "trust_ceiling_adversarial_spoofing",
             Scenario::ConcurrentTurnsSubagentBudgets => "concurrent_turns_subagent_budgets",

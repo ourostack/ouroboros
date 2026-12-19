@@ -191,7 +191,7 @@ fn settled(status: &str, text: &str) -> Result<(), LinkError> {
 }
 
 /// Where check_response last stopped: how many messages it had seen, and a digest of the last
-/// of them, so a history that compaction rewrote is noticed rather than misread.
+/// of them, so a history that trimming rewrote is noticed rather than misread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cursor {
     seen: usize,
@@ -218,7 +218,7 @@ fn cursor_of(seen: &[(String, String)]) -> Cursor {
 }
 
 /// The first message check_response has not returned. Without a cursor, or when the history
-/// no longer matches it (compaction rewrote it), that is the first message after the last one
+/// no longer matches it (trimming rewrote it), that is the first message after the last one
 /// the agent was sent.
 fn pending_start(all: &[(String, String)], cursor: Option<&Cursor>) -> usize {
     let holds = |c: &&Cursor| {
@@ -860,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_response_cursor_survives_a_compacted_history() {
+    fn the_check_response_cursor_survives_a_trimmed_history() {
         let m = |r: &str, t: &str| (r.to_string(), t.to_string());
         let all = vec![
             m("user", "a"),
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(pending_start(&all, None), 3);
         assert_eq!(pending_start(&all, Some(&cursor_of(&all[..2]))), 2);
         assert_eq!(pending_start(&all, Some(&cursor_of(&all))), 4);
-        // Compaction rewrote the history: the saved place is gone, so start after the last
+        // Trimming rewrote the history: the saved place is gone, so start after the last
         // message the agent was sent.
         let compacted = vec![m("system", "summary"), m("user", "c"), m("assistant", "d")];
         assert_eq!(pending_start(&compacted, Some(&cursor_of(&all))), 2);

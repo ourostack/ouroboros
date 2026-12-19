@@ -478,7 +478,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "run-turn",
         aliases: &[],
-        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and compaction",
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -2952,12 +2952,12 @@ fn execute(
                     let mut lines = vec![headline.clone()];
                     for view in &lanes {
                         lines.push(format!(
-                            "  {}: {}, effort {}, {} window (compaction at {})",
+                            "  {}: {}, effort {}, {} window (oldest messages drop past {})",
                             view.lane.as_str(),
                             view.label(),
                             view.effort_label(),
                             chat::tokens(view.context_window),
-                            chat::tokens(view.compacts_at)
+                            chat::tokens(view.trims_at)
                         ));
                     }
                     lines.push(format!(
@@ -3762,20 +3762,6 @@ fn execute(
                     daemon: &daemon,
                     client,
                     addr: desc.addr,
-                    // The daemon keeps its model to itself, so `/compact` builds the
-                    // configured one here; without a credential it says so and falls back
-                    // to a mechanical summary.
-                    summarizer: chat::Summarizer::new(|| {
-                        model_for(p, &daemon, lane, &mut std::io::empty()).map_err(|o| {
-                            o.error.as_ref().map_or_else(
-                                || "no model could be built for this lane".to_string(),
-                                |e| match &e.fix {
-                                    Some(fix) => format!("{}; {fix}", e.problem),
-                                    None => e.problem.clone(),
-                                },
-                            )
-                        })
-                    }),
                 },
                 None => {
                     let model = match model_for(p, &daemon, lane, &mut std::io::empty()) {

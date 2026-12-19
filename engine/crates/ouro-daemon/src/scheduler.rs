@@ -1960,11 +1960,7 @@ impl HabitRunner for LiveHabitRunner {
             Some(configured) => configured.min(model_window),
             None => model_window,
         };
-        let budget = ContextBudget::from_settings(
-            context_window,
-            cfg.max_tokens,
-            &self.bundle.agent.context,
-        );
+        let budget = ContextBudget::from_settings(context_window, &self.bundle.agent.context);
         let volatile = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),

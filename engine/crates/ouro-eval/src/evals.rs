@@ -1,5 +1,4 @@
 //! Behavioral evaluation suite proving v2 satisfies RFC 0001 cutover invariants:
-//! (a) Multi-turn continuity across compaction with mandatory `beforeTrim` flush vs trim-only loss
 //! (b) Digest-bound approval tamper rejection
 //! (c) Secret redaction across ALL token classes + dynamic vault values
 //! (d) OS sandbox enforcement (fail-closed + Seatbelt/Landlock/Windows + live canary)
@@ -16,16 +15,13 @@ use ouro_core::exec::{
     ModelStream, SeqRng, StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::message::{CompactionKind, ContentBlock, Effect, Message, ToolDescriptor};
+use ouro_core::message::{ContentBlock, Effect, Message, ToolDescriptor};
 use ouro_core::policy::{ApprovalAnswer, ApprovalError, PolicyEngine, verify_answer};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, MemorySink, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, resume_turn, run_turn};
-use ouro_daemon::{Daemon, DaemonTools};
-use ouro_mind::{
-    Bundle, CompactionConfig, CompactionContext, Compactor, ContextBudget, DeskKind, DeskRecord,
-    FlushOutcome, MemoryTranscriptSink,
-};
+use ouro_daemon::Daemon;
+use ouro_mind::Bundle;
 use ouro_sandbox::{
     CanaryResult, Capabilities, CommandSpec, ContainerConfig, ContainerObservation,
     ContainerPolicy, ContainerProbe, ContainerRuntime, FilterSpec, Guarantee, HostOs,
@@ -55,7 +51,6 @@ pub struct EvalSuiteReport {
 }
 
 pub use crate::harness_evals::{
-    eval_compaction_fidelity_and_continuity_retention,
     eval_prompt_cache_prefix_stability_across_turns,
     eval_secret_redaction_adversarial_tool_outputs,
     eval_subagent_budget_pacing_and_loop_breaker_resilience,
@@ -64,7 +59,6 @@ pub use crate::harness_evals::{
 
 pub fn run_all_evals() -> EvalSuiteReport {
     let cases = vec![
-        eval_compaction_before_trim_vs_trim_only(),
         eval_digest_bound_approval_tamper_rejection(),
         eval_secret_redaction_all_token_classes(),
         eval_os_sandbox_enforcement(),
@@ -74,7 +68,6 @@ pub fn run_all_evals() -> EvalSuiteReport {
         eval_trust_tier_isolation_and_anti_spoofing_matrix(),
         eval_subagent_budget_pacing_and_loop_breaker_resilience(),
         eval_secret_redaction_adversarial_tool_outputs(),
-        eval_compaction_fidelity_and_continuity_retention(),
     ];
     let passed = cases.iter().all(|c| c.passed);
     EvalSuiteReport {
@@ -100,223 +93,6 @@ fn fail(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport 
         assertions,
         detail: detail.into(),
     }
-}
-
-// =========================================================================
-// (a) Multi-turn continuity across compaction: beforeTrim vs trim-only loss
-// =========================================================================
-
-struct FlushAndSummarizeModel;
-
-impl ModelExecutor for FlushAndSummarizeModel {
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        _cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        let is_flush = request
-            .system
-            .iter()
-            .any(|s| s.text.contains("beforeTrim memory flush"));
-        let events = if is_flush {
-            // Model writes critical facts via allowed memory tools AND attempts a forbidden `shell`
-            // call to prove `beforeTrim` restricts tool execution to BEFORE_TRIM_TOOLS only.
-            vec![
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "flush-1",
-                    "desk_record_write",
-                    json!({"text": "Decision DEC-409: use ledger reconcile path src/ledger/reconcile.rs"}),
-                ))),
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "flush-2",
-                    "arc_upsert",
-                    json!({
-                        "kind": "obligations",
-                        "id": "obl-7741",
-                        "body": {"id": "obl-7741", "status": "pending", "title": "Verify reconcile path"}
-                    }),
-                ))),
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "flush-forbidden",
-                    "shell",
-                    json!({"cmd": "echo must-not-run"}),
-                ))),
-                Ok(ModelEvent::Stop(StopReason::ToolUse)),
-            ]
-        } else {
-            vec![
-                Ok(ModelEvent::TextDelta(
-                    "Goals: preserve ledger decision DEC-409. Files: src/ledger/reconcile.rs. Obligations: obl-7741.".into(),
-                )),
-                Ok(ModelEvent::Stop(StopReason::EndTurn)),
-            ]
-        };
-        Ok(Box::new(events.into_iter()))
-    }
-}
-
-struct ShellPlusDaemonTools {
-    daemon_tools: DaemonTools,
-    shell_runs: AtomicUsize,
-}
-
-impl ToolExecutor for ShellPlusDaemonTools {
-    fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let mut all = self.daemon_tools.descriptors();
-        all.push(
-            ToolDescriptor::new("shell", "Run shell command", json!({"type": "object"}))
-                .with_effect(Effect::Consequential, true),
-        );
-        all
-    }
-
-    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        if call.name == "shell" {
-            self.shell_runs.fetch_add(1, Ordering::SeqCst);
-            return ToolOutcome::ok("ran shell");
-        }
-        self.daemon_tools.execute(call, ctx)
-    }
-}
-
-pub fn eval_compaction_before_trim_vs_trim_only() -> EvalCaseReport {
-    let id = "compaction_before_trim_vs_trim_only";
-    let mut assertions = 0u32;
-    let Ok(dir) = tempfile::tempdir() else {
-        return fail(id, 0, "failed to create tempdir");
-    };
-    let Ok(bundle) =
-        create_synthetic_bundle(dir.path(), "eval-compact", &FixtureOptions::default())
-    else {
-        return fail(id, 0, "failed to materialize synthetic bundle");
-    };
-
-    let pad = "context payload padding ".repeat(20);
-    let build_session = || {
-        let mut msgs = vec![
-            Message::user_text(format!(
-                "Record decision DEC-409: edit src/ledger/reconcile.rs for obl-7741. {pad}"
-            )),
-            Message::assistant_text(format!("Noted DEC-409 and obl-7741. {pad}")),
-        ];
-        for i in 1..14 {
-            msgs.push(Message::user_text(format!("Follow-up turn {i}: {pad}")));
-            msgs.push(Message::assistant_text(format!("Response {i}: {pad}")));
-        }
-        msgs.push(Message::user_text("What did we decide about obl-7741?"));
-        msgs
-    };
-
-    // Baseline: v1-style trim-only drops the oldest turns without beforeTrim or summary -> fact LOST!
-    let mut trim_only = build_session();
-    let keep_tail = 4usize;
-    let trim_start = trim_only.len().saturating_sub(keep_tail);
-    trim_only.drain(0..trim_start);
-    let baseline_retained = trim_only
-        .iter()
-        .any(|m| m.text().contains("DEC-409") || m.text().contains("src/ledger/reconcile.rs"));
-    if baseline_retained {
-        return fail(
-            id,
-            assertions,
-            "trim-only baseline unexpectedly retained old fact",
-        );
-    }
-    assertions += 1;
-
-    // v2: mandatory beforeTrim memory flush + summarizing compaction.
-    let clock = Arc::new(ManualClock::new(1_765_000_000_000));
-    let tools = ShellPlusDaemonTools {
-        daemon_tools: DaemonTools::new(bundle.clone(), clock),
-        shell_runs: AtomicUsize::new(0),
-    };
-    let sink = MemoryTranscriptSink::new();
-    let mut comp_cfg = CompactionConfig::new(
-        "outward",
-        "synthetic-outward-1",
-        ContextBudget::new(4_200, 0.72, 0.92, 300),
-    );
-    comp_cfg.summary_max_tokens = 200;
-    comp_cfg.flush_max_tokens = 150;
-
-    let tctx = ToolContext {
-        bundle_id: "eval-compact".into(),
-        session_id: "eval-session-1".into(),
-        trust: Trust::Friend,
-        approved: false,
-        subagent_depth: 0,
-    };
-    let mut v2_session = build_session();
-    let compactor = Compactor::new(&FlushAndSummarizeModel, &tools, comp_cfg);
-    let Ok(report) = compactor.compact(&mut v2_session, &CompactionContext::new(&tctx, &sink))
-    else {
-        return fail(id, assertions, "v2 compaction returned error");
-    };
-    if !report.triggered || report.passes.is_empty() || v2_session.is_empty() {
-        return fail(
-            id,
-            assertions,
-            format!("compaction did not run cleanly: {report:?}"),
-        );
-    }
-    assertions += 1;
-
-    let pass0 = &report.passes[0];
-    if pass0.kind != CompactionKind::Llm
-        || pass0.flush.outcome != FlushOutcome::Executed
-        || !pass0
-            .flush
-            .executed
-            .contains(&"desk_record_write".to_string())
-        || !pass0.flush.executed.contains(&"arc_upsert".to_string())
-        || !pass0.flush.refused.iter().any(|r| r.name == "shell")
-        || tools.shell_runs.load(Ordering::SeqCst) != 0
-    {
-        return fail(
-            id,
-            assertions,
-            format!("beforeTrim flush contract violated: {pass0:?}"),
-        );
-    }
-    assertions += 1;
-
-    // Durable desk/_record diary AND ArcStore obligation AND in-context summary all retained the facts!
-    let diary_entries = DeskRecord::new(&bundle)
-        .entries(DeskKind::Diary)
-        .unwrap_or_default();
-    let diary_has_decision = diary_entries
-        .iter()
-        .any(|e| e.content.contains("DEC-409") && e.content.contains("src/ledger/reconcile.rs"));
-    let arc_has_obl = ArcStore::open_bundle(&bundle)
-        .ok()
-        .and_then(|s| s.get_record(KIND_OBLIGATIONS, "obl-7741").ok().flatten())
-        .is_some();
-    let summary_has_facts = v2_session.iter().flat_map(|m| m.content.iter()).any(|b| {
-        matches!(
-            b,
-            ContentBlock::CompactionSummary { kind: CompactionKind::Llm, text, .. }
-                if text.contains("DEC-409")
-                    && text.contains("src/ledger/reconcile.rs")
-                    && text.contains("obl-7741")
-        )
-    });
-    if !diary_has_decision || !arc_has_obl || !summary_has_facts || sink.stored().is_empty() {
-        return fail(
-            id,
-            assertions,
-            format!(
-                "retention check failed: diary={diary_has_decision}, arc={arc_has_obl}, summary={summary_has_facts}, transcripts={}",
-                sink.stored().len()
-            ),
-        );
-    }
-    assertions += 2;
-
-    pass(
-        id,
-        assertions,
-        "v2 preserved DEC-409, src/ledger/reconcile.rs, and obl-7741 in desk/_record, ArcStore, summary, and raw transcript while refusing shell during beforeTrim (trim-only baseline lost all facts)",
-    )
 }
 
 // =========================================================================

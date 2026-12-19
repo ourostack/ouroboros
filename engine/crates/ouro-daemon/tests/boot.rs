@@ -232,34 +232,34 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
 }
 
 #[test]
-fn long_sessions_compact_with_the_flush_and_never_lose_history() {
+fn long_sessions_drop_their_oldest_turns_and_keep_the_newest_word_for_word() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(
         dir.path(),
-        &agent(json!({"context": {"max_tokens": 6000, "compaction_reserve_tokens": 500}})),
+        &agent(json!({"context": {"maxTokens": 6000, "contextMargin": 20}})),
     );
     let d = Daemon::open(&root).unwrap();
     let filler = "x".repeat(2400);
-    let mut compacted = false;
+    let mut trimmed = 0;
     for i in 0..12 {
         let mut req = TurnRequest::new("long", &format!("turn {i} {filler}"));
         req.inbound_key = Some(format!("cli:long:{i}"));
         let r = d.run_turn(&req, &SyntheticModel).unwrap();
-        compacted |= r.compacted;
+        trimmed += r.trimmed_messages;
     }
-    assert!(
-        compacted,
-        "the soft threshold should have triggered compaction"
-    );
+    assert!(trimmed > 0, "the session should have passed 4,800 tokens");
     let stored: Vec<Value> = serde_json::from_str(
         &std::fs::read_to_string(root.join("state/sessions/long.history.json")).unwrap(),
     )
     .unwrap();
-    assert!(!stored.is_empty());
+    assert!(!stored.is_empty() && stored.len() < 24, "{}", stored.len());
+    let text = |m: &Value| m.to_string();
+    assert!(stored.iter().any(|m| text(m).contains("turn 11 ")));
+    assert!(!stored.iter().any(|m| text(m).contains("turn 0 ")));
     assert!(
-        stored
+        !stored
             .iter()
-            .any(|m| m.to_string().contains("compaction_summary"))
+            .any(|m| text(m).contains("compaction_summary"))
     );
 }
 
@@ -821,7 +821,7 @@ fn volatile_context_normalizes_cli_and_local_transport_to_cli() {
 }
 
 #[test]
-fn model_aware_context_window_avoids_premature_compaction_on_1m_models() {
+fn model_aware_context_window_avoids_premature_trimming_on_1m_models() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(
         dir.path(),
@@ -831,14 +831,17 @@ fn model_aware_context_window_avoids_premature_compaction_on_1m_models() {
         })),
     );
     let d = Daemon::open(&root).unwrap();
-    // ~150k tokens total across turns: would have triggered compaction on the old 128k default,
-    // but stays well under gemini-4-neon's 1,048,576 window (~755k soft threshold).
+    // ~150k tokens total across turns: would have been trimmed on the old 128k default, but
+    // stays well under gemini-4-neon's 1,048,576 window (~839k target).
     let chunk = "a".repeat(120_000); // ~30k tokens per turn
     for i in 0..5 {
         let mut req = TurnRequest::new("million-ctx", &format!("turn {i} {chunk}"));
         req.inbound_key = Some(format!("million:{i}"));
         let r = d.run_turn(&req, &SyntheticModel).unwrap();
-        assert!(!r.compacted, "1M model compacted prematurely on turn {i}");
+        assert_eq!(
+            r.trimmed_messages, 0,
+            "1M model trimmed prematurely on turn {i}"
+        );
     }
 }
 

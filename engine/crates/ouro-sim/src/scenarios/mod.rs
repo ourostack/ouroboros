@@ -28,7 +28,7 @@ pub fn execute(seed: u64, scenario: Scenario) -> Result<ScenarioReport, SimFailu
     match scenario {
         Scenario::SqliteWalCrashRecovery => sqlite_wal::run(seed),
         Scenario::SideEffectCrashReconcile => side_effect::run(seed),
-        Scenario::ProviderOutagePauseCompaction => provider_outage::run(seed),
+        Scenario::ProviderOutagePauseTrim => provider_outage::run(seed),
         Scenario::NoticeStormDedupBackoff => notice_storm::run(seed),
         Scenario::TrustCeilingAdversarialSpoofing => trust_spoofing::run(seed),
         Scenario::ConcurrentTurnsSubagentBudgets => concurrency_budgets::run(seed),
