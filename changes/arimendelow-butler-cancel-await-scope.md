@@ -1,0 +1,1 @@
+- `cancel_await` now lets a friend cancel an await filed for them from any later turn or conversation, not only the turn that filed it. An agent like Butler can stop its own watch the next time it hears from the same peer. An await filed for someone else is refused with the new code `not-yours`, and a missing await reports `await-not-found` instead of `outside-request`.

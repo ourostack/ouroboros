@@ -934,14 +934,10 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const agentName = getAgentName()
       if (isHouseCareAwait(a.name)) return JSON.stringify({ error: `${HOUSE_CARE_AWAIT} is the package-managed daily house-care sweep and cannot be cancelled`, code: "house-care-fixed" })
       if (ctx?.relationshipAuthorization) {
-        const { session, requestId } = relationshipScopeFor(ctx, String(a.name ?? ""))
-        if (!session || !requestId || !hasActiveRelationshipFollowUp(agentRoot, {
-          friendId: session.friendId,
-          channel: session.channel,
-          key: session.key,
-          requestId,
-          awaitName: String(a.name ?? ""),
-        })) return JSON.stringify({ error: "cancel_await is limited to the current relationship request", code: "outside-request" })
+        // Whoever an await was filed for may cancel it from any later turn; nobody else may.
+        const { session } = relationshipScopeFor(ctx, String(a.name ?? ""))
+        const existing = readAwaitDefinition(agentRoot, String(a.name ?? ""))
+        if (existing && (!session || existing.filed_for_friend_id !== session.friendId)) return JSON.stringify({ error: `await "${a.name}" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours" })
       }
       return cancelAwaitTool(a.name, a.reason, agentRoot, agentName)
     },
@@ -950,7 +946,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       { code: "await-not-found", means: "No pending await has that name.", fix: "Check the name; it may already be resolved or cancelled." },
       { code: "await-not-pending", means: "The await is no longer pending, so there is nothing to cancel.", fix: "Leave it; its status in the reply says how it ended." },
       { code: "house-care-fixed", means: "The daily house-care sweep is managed by the package and can't be cancelled.", fix: "Leave it pending; resolve each of its checks with verdict no." },
-      { code: "outside-request", means: "This conversation may touch only the await filed for its own current request, and this one isn't it.", fix: "Leave other awaits alone; the conversation that filed one, or its own tick, resolves it." },
+      { code: "not-yours", means: "The await was filed in a conversation with someone else, and only theirs can cancel it.", fix: "Leave it; that conversation can cancel it, and it stops by itself at its max age if it has one." },
     ] },
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "archives a durable await condition" },
   },

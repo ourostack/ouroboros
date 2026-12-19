@@ -653,23 +653,20 @@ describe("tools-awaiting", () => {
       expect(result.error).toMatch(/not found/)
     })
 
-    it("limits relationship cancellation to the exact friend, channel, key, and request", async () => {
-      const context = (friendId: string, requestId: string) => ({
-        currentSession: { friendId, channel: "telegram", key: `telegram:777:${friendId}`, sessionPath: "/tmp/session.json" },
+    it("lets whoever an await was filed for cancel it from a later turn, and nobody else", async () => {
+      const turn = (friendId: string, requestId: string, key = `a2a:${friendId}`) => ({
+        currentSession: { friendId, channel: "a2a", key, sessionPath: "/tmp/session.json" },
         relationshipAuthorization: { requestId, authorizedContextScopes: ["own_requests"], advertisedToolNames: ["await_condition", "cancel_await"], authorizeTool: vi.fn() },
       })
-      const mine = context("sibling", "request-mine")
-      const otherRequest = context("sibling", "request-other")
-      const otherFriend = context("cousin", "request-mine")
-      await fileAwaitDef.handler({ name: "mine", condition: "mine", cadence: "5m" }, mine as any)
-      await fileAwaitDef.handler({ name: "other", condition: "other", cadence: "5m" }, otherRequest as any)
+      await fileAwaitDef.handler({ name: "stall_check", condition: "stalled", cadence: "1h" }, turn("peer", "turn-a") as any)
+      await fileAwaitDef.handler({ name: "owner_watch", condition: "c", cadence: "5m" }, undefined)
 
-      expect(parse(cancelAwaitDef.handler({ name: "other" }, mine as any) as string).error).toMatch(/current relationship request/u)
-      expect(parse(cancelAwaitDef.handler({ name: "mine" }, otherFriend as any) as string).error).toMatch(/current relationship request/u)
-      expect(parse(cancelAwaitDef.handler({ name: "mine" }, mine as any) as string).canceled).toBe("mine")
-      expect(fs.existsSync(path.join(agentRoot, "awaiting", "other.md"))).toBe(true)
-
-      expect(parse(cancelAwaitDef.handler({}, mine as any) as string).error).toMatch(/current relationship request/u)
+      expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("cousin", "turn-b") as any) as string)).toEqual({
+        error: `await "stall_check" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours",
+      })
+      expect(parse(cancelAwaitDef.handler({ name: "owner_watch" }, turn("peer", "turn-b") as any) as string).code).toBe("not-yours")
+      expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("peer", "turn-b", "a2a:new-conversation") as any) as string).canceled).toBe("stall_check")
+      expect(parse(cancelAwaitDef.handler({}, turn("peer", "turn-b") as any) as string).code).toBe("invalid-await-name")
     })
   })
 
@@ -705,7 +702,7 @@ describe("tools-awaiting", () => {
 
       // The tick covers exactly its own await: an unrelated pending await in the same turn is still refused.
       expect(parse(await resolveAwaitDef.handler({ name: "bystander", verdict: "yes", observation: "x" }, tick("ticked", "request-tick") as any) as string).error).toMatch(/current relationship request/u)
-      expect(parse(cancelAwaitDef.handler({ name: "bystander" }, tick("ticked", "request-tick") as any) as string).error).toMatch(/current relationship request/u)
+      expect(parse(cancelAwaitDef.handler({ name: "bystander" }, tick("ticked", "request-tick") as any) as string).code).toBe("not-yours")
       expect(fs.existsSync(path.join(agentRoot, "awaiting", "bystander.md"))).toBe(true)
       // A tick whose request does not match the await's filed request is refused too.
       expect(parse(await resolveAwaitDef.handler({ name: "ticked", verdict: "yes", observation: "x" }, tick("ticked", "request-other") as any) as string).error).toMatch(/current relationship request/u)
@@ -742,7 +739,7 @@ describe("tools-awaiting", () => {
         expect(mockDeliverAwaitAlert).toHaveBeenCalledWith(expect.objectContaining({ awaitFile: expect.objectContaining({ filed_for_friend_id: "peer", filed_from: "a2a", request_id: null }) }))
       })
 
-      it("refuses a chat turn, another peer's tick and an unrelated await", async () => {
+      it("refuses a chat turn, another peer's tick and an unrelated await, but lets its own tick cancel it", async () => {
         await file()
         await fileAwaitDef.handler({ name: "other", condition: "ready", cadence: "5m" }, filing as any)
         const chat = { ...filing, relationshipAuthorization: { ...filing.relationshipAuthorization } }
@@ -750,7 +747,7 @@ describe("tools-awaiting", () => {
         expect(parse(await resolveAwaitDef.handler({ name: "other", verdict: "yes", observation: "x" }, tick() as any) as string).error).toMatch(/current relationship request/u)
         expect(fs.existsSync(path.join(agentRoot, "awaiting", "plain.md"))).toBe(true)
         expect(fs.existsSync(path.join(agentRoot, "awaiting", "other.md"))).toBe(true)
-        expect(parse(cancelAwaitDef.handler({ name: "plain" }, tick() as any) as string).error).toMatch(/current relationship request/u)
+        expect(parse(cancelAwaitDef.handler({ name: "plain" }, tick() as any) as string).canceled).toBe("plain")
       })
 
       it("ends an await whose conversation no longer matches, and one that outlived its max age", async () => {
@@ -1030,7 +1027,7 @@ describe("tools-awaiting", () => {
       const authorization = { requestId: "request", authorizedContextScopes: [], advertisedToolNames: [], authorizeTool: vi.fn() }
       expect(parse(await resolveAwaitDef.handler({ name: "missing", verdict: "yes", observation: "x" }, { relationshipAuthorization: authorization } as any) as string).error).toMatch(/limited/u)
       expect(parse(await resolveAwaitDef.handler({ verdict: "yes", observation: "x" }, { relationshipAuthorization: authorization } as any) as string).error).toMatch(/limited/u)
-      expect(parse(cancelAwaitDef.handler({ name: "missing" }, { relationshipAuthorization: authorization } as any) as string).error).toMatch(/limited/u)
+      expect(parse(cancelAwaitDef.handler({ name: "missing" }, { relationshipAuthorization: authorization } as any) as string).code).toBe("await-not-found")
       expect(parse(await resolveAwaitDef.handler({ name: "missing", verdict: "yes", observation: "x" }, { currentSession: { ...route, sessionPath: "" }, relationshipAuthorization: { ...authorization, requestId: undefined } } as any) as string).error).toMatch(/limited/u)
     })
 
