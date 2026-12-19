@@ -1,0 +1,1 @@
+- `ouro-v2 mcp-serve` no longer lists the eight v1 tools v2 never had: `mailbox_send`, `mailbox_list`, `mailbox_read`, `mailbox_wait`, `mailbox_withdraw`, `mailbox_deliver`, `shepherd_feedback` and `shepherd_feedback_status`. They only answered that nothing ran, and their descriptions and schemas took up room in every coding tool connected to an agent.

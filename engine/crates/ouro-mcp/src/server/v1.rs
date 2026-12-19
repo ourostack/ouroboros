@@ -5,8 +5,8 @@
 //! and result meaning. [`V1Backend`] adds them beside another backend's tools (the `ouro_*`
 //! tools of [`super::OuroBackend`]) and leaves that backend's tools, resources and views as they
 //! are. The conversation tools run a real turn through a [`V1Driver`], which reaches the
-//! agent's running daemon; the read tools answer from the bundle. A v1 tool with no v2
-//! counterpart stays listed and answers with an error that names what to call instead.
+//! agent's running daemon; the read tools answer from the bundle. v1 tools with no v2
+//! counterpart (`mailbox_*`, `shepherd_feedback*`) are not listed.
 //!
 //! An error is v1's: `[code] what it means`, the detail when there is one, then `Fix: ...`.
 
@@ -111,54 +111,6 @@ const CONVERSATIONS: &[Conversation] = &[
         arg_means: "what was finished",
     },
 ];
-
-/// v1 tools with no v2 counterpart, and what to call instead.
-const RETIRED: &[(&str, &str)] = &[
-    (
-        "shepherd_feedback",
-        "Ouroboros v2 has no Shepherd feedback relay. Call send_message with the human's exact \
-         words, starting with \"Feedback from this coding session:\", so the agent files it.",
-    ),
-    (
-        "shepherd_feedback_status",
-        "Ouroboros v2 keeps no Shepherd feedback receipts. Call send_message to ask the agent \
-         whether it filed the feedback.",
-    ),
-    (
-        "mailbox_send",
-        "Ouroboros v2 has no mailbox of letters. For a choice only the person can make, call \
-         request_decision with the urgency, the ask, why only they can answer, the options and \
-         a dedupe key; for work that is stuck, call report_blocker. The agent reaches its \
-         person through its own senses.",
-    ),
-    (
-        "mailbox_list",
-        "Ouroboros v2 has no mailbox of letters. Call check_response for the agent's replies \
-         to you, or send_message to ask what still waits on the person.",
-    ),
-    (
-        "mailbox_read",
-        "Ouroboros v2 has no mailbox of letters. Call check_response for the agent's replies \
-         to you, or send_message to ask about the request.",
-    ),
-    (
-        "mailbox_wait",
-        "Ouroboros v2 has no mailbox of letters to wait on. Call check_response later for the \
-         agent's reply.",
-    ),
-    (
-        "mailbox_withdraw",
-        "Ouroboros v2 has no mailbox of letters. Call send_message to tell the agent the \
-         request no longer needs an answer, and why.",
-    ),
-    (
-        "mailbox_deliver",
-        "Ouroboros v2 has no mailbox of letters. Call request_decision with urgency \"now\" \
-         to have the agent bring the ask to its person.",
-    ),
-];
-
-const RETIRED_SCHEMAS: &str = include_str!("v1_retired_schemas.json");
 
 /// The `[code]` errors of a tool that runs a full agent turn.
 fn turn_card(tool: &str, arg: &str, arg_means: &str, code: &str, agent: &str) -> (String, String) {
@@ -358,7 +310,7 @@ fn read_annotations() -> Value {
 fn v1_tools() -> Vec<ToolSpec> {
     let none = || json!({});
     let text = |d: &str| json!({"type": "string", "description": d});
-    let mut tools = vec![
+    let tools = vec![
         spec(
             "send_message",
             "Pick this for open conversation with the agent over several turns, or to give it something a person it talks with should know; the more specific tools fit asking, handing off and reporting.",
@@ -486,21 +438,6 @@ fn v1_tools() -> Vec<ToolSpec> {
         )
         .with_annotations(json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false})),
     ];
-    let schemas: Value = serde_json::from_str(RETIRED_SCHEMAS).unwrap_or_else(|_| json!({}));
-    for (name, instead) in RETIRED {
-        let schema = schemas
-            .get(*name)
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-        tools.push(
-            ToolSpec::new(
-                name,
-                &format!("Retired in Ouroboros v2; calling it changes nothing. {instead}"),
-                schema,
-            )
-            .with_annotations(read_annotations()),
-        );
-    }
     tools
 }
 
@@ -532,16 +469,6 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
     fn call_tool(&self, name: &str, args: Value, ctx: &CallContext) -> ToolCallResult {
         if let Some(conv) = CONVERSATIONS.iter().find(|c| c.tool == name) {
             return self.converse(conv, &args);
-        }
-        if let Some((_, instead)) = RETIRED.iter().find(|(n, _)| *n == name) {
-            return card_error(
-                "not-in-v2",
-                &format!(
-                    "{name} is a v1 tool with no counterpart in Ouroboros v2, so nothing ran."
-                ),
-                None,
-                instead,
-            );
         }
         match name {
             "status" => read_result(self.driver.status()),
@@ -736,20 +663,12 @@ mod tests {
             "delegate",
             "get_context",
             "get_task",
-            "mailbox_deliver",
-            "mailbox_list",
-            "mailbox_read",
-            "mailbox_send",
-            "mailbox_wait",
-            "mailbox_withdraw",
             "report_blocker",
             "report_complete",
             "report_progress",
             "request_decision",
             "search_facts",
             "send_message",
-            "shepherd_feedback",
-            "shepherd_feedback_status",
             "status",
             "ouro_send_message",
             "ouro_status",
@@ -764,13 +683,6 @@ mod tests {
                 t.name
             );
         }
-        let send = tools.iter().find(|t| t.name == "mailbox_send").unwrap();
-        assert_eq!(
-            send.input_schema["required"],
-            json!(["kind", "subject"]),
-            "retired tools keep v1's argument shapes"
-        );
-        assert!(send.description.starts_with("Retired in Ouroboros v2"));
         let decide = tools.iter().find(|t| t.name == "request_decision").unwrap();
         assert_eq!(decide.input_schema["required"], json!(["topic"]));
         assert!(decide.input_schema["properties"]["options"].is_object());
@@ -900,26 +812,6 @@ mod tests {
             text(&call(&b, "send_message", json!({"message": "x"}))),
             "(empty response)"
         );
-    }
-
-    #[test]
-    fn retired_tools_change_nothing_and_name_the_replacement() {
-        let b = backend(Scripted::default());
-        for (name, replacement) in [
-            ("mailbox_send", "request_decision"),
-            ("mailbox_wait", "check_response"),
-            ("shepherd_feedback", "send_message"),
-        ] {
-            let out = call(&b, name, json!({}));
-            assert_eq!(out["isError"], true, "{name}");
-            let t = text(&out);
-            assert!(
-                t.starts_with(&format!("[not-in-v2] {name} is a v1 tool")),
-                "{t}"
-            );
-            assert!(t.contains(replacement), "{name} names {replacement}: {t}");
-        }
-        assert!(lock(&b.driver.sent).is_empty());
     }
 
     #[test]
