@@ -12,6 +12,8 @@
 //!   pause/resume interception that works while the provider is down.
 //! * [`media`]/[`compose`]: mobile-safe attachment validation and the Composed UI fallback.
 //! * [`steer`]: live steering of a running turn, barge-in, and the active-turn status snapshot.
+//! * [`relay`]: one voice per chat; a message another session wants a person to get goes to the
+//!   turn in their chat.
 //! * [`outage_replay`]: replaying a turn the model could not answer once a backoff wait is
 //!   over, while its sense stays connected.
 
@@ -26,6 +28,7 @@ pub mod link;
 pub mod media;
 pub mod notice;
 pub mod outage_replay;
+pub mod relay;
 pub mod runner;
 pub mod steer;
 pub mod transcribe;

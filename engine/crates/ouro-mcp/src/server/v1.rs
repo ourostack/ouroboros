@@ -361,8 +361,8 @@ fn v1_tools() -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "send_message",
-            "Pick this for open conversation with the agent over several turns; the more specific tools fit asking, handing off and reporting.",
-            "Send a message to the agent and get a synchronous response. This runs a full agent turn — the agent can use tools, think, and respond. For multi-turn conversations, call repeatedly — the agent keeps prior turns in this session.",
+            "Pick this for open conversation with the agent over several turns, or to give it something a person it talks with should know; the more specific tools fit asking, handing off and reporting.",
+            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice.",
             json!({"message": text("The message to send to the agent")}),
             &["message"],
         )

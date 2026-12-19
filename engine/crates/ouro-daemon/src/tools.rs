@@ -114,6 +114,9 @@ impl AttachmentReads {
 
 /// Most files one `send_message` call attaches.
 const MAX_ATTACHMENTS: usize = 10;
+/// Sessions a worker talks to the agent in over MCP (`mcp:<who>:<key>`, see `ouro-cli`'s
+/// `serve_v1`). Their messages to a chat go to the turn there (see `Host::relay`).
+const WORKER_SESSION_PREFIX: &str = "mcp:";
 
 fn trust_label(trust: Trust) -> &'static str {
     match trust {
@@ -255,6 +258,25 @@ impl DaemonTools {
             .map_err(|e| attachment_refusal(&e))?;
         let idempotency_key =
             self.send_message_key(&ctx.session_id, call_id, &to, text, &attachments);
+        // One voice per chat: a worker's message to a chat goes to the turn there, not past it.
+        // Files can't be handed over, so a message with files is sent as before.
+        if ctx.session_id.starts_with(WORKER_SESSION_PREFIX) && attachments.is_empty() {
+            let relayed = host.relay(
+                sense,
+                conversation_id,
+                text,
+                &ctx.session_id,
+                ctx.trust,
+                &idempotency_key,
+            )?;
+            return Ok(json!({
+                "handed": true,
+                "sense": sense,
+                "conversation_id": conversation_id,
+                "status": relayed.status(),
+            })
+            .to_string());
+        }
         let mut recorder = OutboundRecorder::new(
             &self.bundle_root,
             Arc::clone(&self.session_locks),
@@ -947,7 +969,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Deliver a proactive outbound message to a specific conversation, chat, or peer through a connected sense plugin. Accepts non-empty sense and conversation_id strings plus text, attachments, or both, returning a delivery receipt with the assigned message_id, each file sent (`attachments`: name, mime, bytes, sha256), plus `session_record`, which says how the message was saved into that conversation's own history as your message (`recorded`, `deferred` until a turn running there ends, `already_recorded` when a retry sent nothing new, `skipped_current_session`, or `failed` with the message still delivered), so a reply there arrives with context. Attachments are local files by absolute path, sent before the text: images (JPEG, PNG, GIF, WebP, HEIC), PDF, plain text, audio or MP4 video up to 25 MiB each, at most 10, read only from where your shell may read (the workspace, media you received, and folders the owner added in agent.json). They need Family trust and a sense that can send files (iMessage can). Produces external messages visible to other people and requires Friend or Family trust plus an active connected sense host. Use it to reach another conversation, or to tell the current one in a line where things stand during a long multi-step turn: `reply_to` in `<turn_context>` holds its sense and conversation_id. Your normal reply still answers the current conversation, top-level; don't repeat in it what you already sent. To answer one specific earlier message inline instead, send the answer here with `in_reply_to` and end your turn with NO_REPLY.",
+                "Send a message to a conversation through a connected sense; people see it, and it needs Friend or Family trust. From a worker's session (`mcp:`) a message to a chat is not sent: it goes to the turn in that chat, which tells them once, in your voice, with what it is already saying. The receipt says `handed` and `status` (`joined_running_turn`, `queued_behind_turn`, `started_turn` or `already_handed`); don't send it again. Elsewhere it is delivered: the receipt gives `message_id`, each file sent and `session_record`, how it was saved into that chat's history (`recorded`, `deferred` until the turn running there ends, `already_recorded`, `skipped_current_session`, or `failed` with the message still delivered). The same text to the same chat within 10 minutes is refused, since they already have it. Files go before the text, by absolute path from where your shell may read: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, with Family trust and a sense that sends files (iMessage does). In a long turn, use it to tell the current chat (`reply_to` in `<turn_context>`) where things stand; your reply still answers there, so don't repeat what you sent. To answer one earlier message inline, send it here with `in_reply_to` and end your turn with NO_REPLY.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
