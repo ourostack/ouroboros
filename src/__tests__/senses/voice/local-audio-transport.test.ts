@@ -6,6 +6,7 @@ import * as path from "path"
 import { PassThrough } from "stream"
 import { WebSocketServer, type WebSocket } from "ws"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as atomicFile from "../../../heart/atomic-file"
 import * as nerves from "../../../nerves/runtime"
 import * as mcp from "../../../repertoire/mcp-manager"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
@@ -670,6 +671,44 @@ describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () =
       closeVoiceUtteranceBridge(liveLocalBridge)
       closeVoiceUtteranceBridge(livePhoneBridge)
     }
+  })
+
+  it("waits for a spoke note still being written before its shutdown sweep, so the failure says what the room heard and no file lands after", async () => {
+    let bridge: string | undefined
+    const h = harness()
+    const origCreate = h.deps.createSession!
+    h.deps.createSession = (socket, identity, options, lifecycle) => {
+      bridge = lifecycle.utteranceBridge
+      return origCreate(socket, identity, options, lifecycle)
+    }
+    await h.transport.start()
+    const journal = voiceUtterances(dir)
+    const turn = recordVoiceUtterance(dir, "local-audio-midnote-1", {
+      callSid: h.transport.status().callSid, friendId: "local-audio-room", sessionKey: "local-audio-midnote", transport: "local-audio",
+    }, bridge)!
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const note = turn.noteSpoke({ kind: "speech:audio", sentAt: "2026-11-23T10:00:00.000Z", outboundRecordId: null, textHash: null, textLength: null })
+    await started.promise
+    let left = false
+    const leaving = h.transport.leave("left").then(() => { left = true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(left).toBe(false)
+
+    release.resolve()
+    await leaving
+    await note
+    expect(journal.outcome("local-audio-midnote-1")).toMatchObject({
+      outcome: "failed", detail: "the local audio session shut down after 1 send (speech:audio at 2026-11-23T10:00:00.000Z) went out; live audio is not replayed",
+    })
+    expect(fs.readdirSync(path.join(dir, "utterances", "pending-inbound"))).toEqual([])
   })
 
   it("drives the real Realtime session end-to-end: answers after paced playback mark, records room silence, and leaves quietly", async () => {
