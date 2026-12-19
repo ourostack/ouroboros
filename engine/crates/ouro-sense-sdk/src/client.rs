@@ -154,6 +154,9 @@ struct State {
     active_closer: Option<Arc<dyn Fn() + Send + Sync>>,
     health: HealthStatus,
     detail: Option<String>,
+    /// The health the plugin last set itself, which a reconnect keeps rather than resetting
+    /// to `ready`.
+    reported: Option<(HealthStatus, Option<String>)>,
     credits: u32,
     inflight: u32,
     paused: bool,
@@ -215,6 +218,7 @@ impl SenseClient {
                 active_closer: None,
                 health: HealthStatus::NeedsConfig,
                 detail: Some("connecting".into()),
+                reported: None,
                 credits: 0,
                 inflight: 0,
                 paused: false,
@@ -268,9 +272,12 @@ impl SenseClient {
         lock(&self.shared.counters).clone()
     }
 
-    /// Reports health; the next heartbeat carries it to the host.
+    /// Reports health; the next heartbeat carries it to the host, and it stands across
+    /// reconnects until the plugin sets another.
     pub fn set_health(&self, status: HealthStatus, detail: Option<&str>) {
-        self.shared.set_health(status, detail.map(str::to_string));
+        let detail = detail.map(str::to_string);
+        lock(&self.shared.state).reported = Some((status, detail.clone()));
+        self.shared.set_health(status, detail);
     }
 
     /// Sends one inbound event and returns the host's acknowledgement. Fails fast with
@@ -515,8 +522,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         st.paused = paused;
         st.conn = Some(Arc::clone(&conn));
         st.handshake = Some(result);
-        st.health = HealthStatus::Ready;
-        st.detail = None;
+        (st.health, st.detail) = st.reported.clone().unwrap_or((HealthStatus::Ready, None));
         shared.changed.notify_all();
     }
     shared.emit(

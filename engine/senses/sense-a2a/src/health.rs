@@ -18,6 +18,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 /// failures does not.
 pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 
+/// Refusals a real peer met: a signed message sealed to this agent that failed its binding or
+/// freshness check, or one the daemon couldn't take. Junk, bad signatures and rate limits can come
+/// from anyone, so they are counted for `/health` but don't put the sense in `error`.
+const PEER_FAILURES: [&str; 3] = [
+    "binding_or_freshness_rejected",
+    "host_backpressure",
+    "host_unavailable",
+];
+
 /// The longest path a rejection keeps; a longer one is cut short with `...`.
 const MAX_PATH_CHARS: usize = 128;
 /// A path segment this long, made only of token characters, is treated as a credential.
@@ -55,11 +64,15 @@ pub struct A2AHealthReport {
     /// Deliveries refused since the sense started.
     pub rejected_requests: u64,
     pub last_rejection: Option<RequestRejection>,
+    /// The latest refusal a real peer met ([`PEER_FAILURES`]).
+    #[serde(default)]
+    pub last_peer_failure: Option<RequestRejection>,
 }
 
 impl A2AHealthReport {
     /// What the daemon is told: `error`, saying why, while sends to other agents fail in a row
-    /// or the latest delivery from one was refused; `running` otherwise.
+    /// or a real peer's delivery was refused after the last one that got through; `running`
+    /// otherwise.
     pub fn protocol_health(&self) -> (HealthStatus, Option<String>) {
         if self.consecutive_send_failures >= UNHEALTHY_CONSECUTIVE_FAILURES {
             return (
@@ -70,7 +83,7 @@ impl A2AHealthReport {
                 )),
             );
         }
-        if let Some(r) = &self.last_rejection
+        if let Some(r) = &self.last_peer_failure
             && self.last_inbound_ms.is_none_or(|t| t < r.at_ms)
         {
             return (
@@ -95,6 +108,7 @@ struct State {
     last_inbound_ms: Option<u64>,
     rejected_requests: u64,
     last_rejection: Option<RequestRejection>,
+    last_peer_failure: Option<RequestRejection>,
     secrets: Vec<String>,
     /// Whether this sense last told the daemon it is in `error`.
     erroring: bool,
@@ -131,15 +145,17 @@ impl A2AHealth {
         let _ = self.client.set(Arc::downgrade(client));
     }
 
-    /// Sends the protocol health when it changes. Only an `error` this sense set is cleared, so
-    /// the SDK's own link errors are left alone.
+    /// Sends the protocol health when it changes, under this sense's lock so two updates can't
+    /// land out of order. Only an `error` this sense set is cleared, so the SDK's own link errors
+    /// are left alone.
     fn publish(&self) {
         let Some(client) = self.client.get().and_then(Weak::upgrade) else {
             return;
         };
-        let (status, detail) = self.report(true).protocol_health();
+        let mut s = lock(&self.state);
+        let (status, detail) = report_of(&s, true).protocol_health();
         let erroring = status == HealthStatus::Error;
-        let was = std::mem::replace(&mut lock(&self.state).erroring, erroring);
+        let was = std::mem::replace(&mut s.erroring, erroring);
         if erroring || was {
             client.set_health(status, detail.as_deref());
         }
@@ -194,6 +210,9 @@ impl A2AHealth {
             };
             s.rejected_requests = s.rejected_requests.saturating_add(1);
             s.last_rejection = Some(rejection.clone());
+            if PEER_FAILURES.contains(&reason) {
+                s.last_peer_failure = Some(rejection.clone());
+            }
             rejection
         };
         self.publish();
@@ -202,18 +221,22 @@ impl A2AHealth {
 
     /// The report `GET /health` serves, given whether the link to the daemon is up now.
     pub fn report(&self, connected: bool) -> A2AHealthReport {
-        let s = lock(&self.state);
-        A2AHealthReport {
-            ok: connected && s.consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES,
-            connected,
-            registered_peers: s.registered_peers,
-            consecutive_send_failures: s.consecutive_send_failures,
-            last_success_ms: s.last_success_ms,
-            last_failure_ms: s.last_failure_ms,
-            last_inbound_ms: s.last_inbound_ms,
-            rejected_requests: s.rejected_requests,
-            last_rejection: s.last_rejection.clone(),
-        }
+        report_of(&lock(&self.state), connected)
+    }
+}
+
+fn report_of(s: &State, connected: bool) -> A2AHealthReport {
+    A2AHealthReport {
+        ok: connected && s.consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES,
+        connected,
+        registered_peers: s.registered_peers,
+        consecutive_send_failures: s.consecutive_send_failures,
+        last_success_ms: s.last_success_ms,
+        last_failure_ms: s.last_failure_ms,
+        last_inbound_ms: s.last_inbound_ms,
+        rejected_requests: s.rejected_requests,
+        last_rejection: s.last_rejection.clone(),
+        last_peer_failure: s.last_peer_failure.clone(),
     }
 }
 
@@ -299,10 +322,20 @@ mod tests {
             health.report(true).protocol_health(),
             (HealthStatus::Running, None)
         );
-        health.record_rejection(10, 401, "/a2a", "invalid_signature");
+        // Anyone can send junk or a bad signature: counted, but not an error.
+        health.record_rejection(9, 401, "/a2a", "invalid_signature");
+        assert_eq!(
+            health.report(true).protocol_health(),
+            (HealthStatus::Running, None)
+        );
+        health.record_rejection(10, 503, "/a2a", "host_unavailable");
+        health.record_rejection(10, 400, "/a2a", "invalid_json");
         let (status, detail) = health.report(true).protocol_health();
         assert_eq!(status, HealthStatus::Error);
-        assert!(detail.unwrap().contains("(401 invalid_signature)"));
+        assert!(
+            detail.unwrap().contains("(503 host_unavailable)"),
+            "a stranger's later junk doesn't hide a peer's failure"
+        );
         // A message taken in the same millisecond counts as getting through.
         health.record_inbound(10);
         assert_eq!(

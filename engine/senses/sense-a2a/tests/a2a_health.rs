@@ -242,6 +242,7 @@ fn a_local_health_check_reports_the_link_and_peers_and_no_secrets() {
             "last_inbound_ms": null,
             "rejected_requests": 0,
             "last_rejection": null,
+            "last_peer_failure": null,
         })
     );
     let served: A2AHealthReport = serde_json::from_str(&answer.body).unwrap();
@@ -320,13 +321,8 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(last["reason"], "invalid_json");
     assert!(last["at_ms"].as_u64().unwrap() > 0);
     assert_no_secrets(&rig, &answer.body);
-    // The daemon hears that peers can't get through, for `sense_status` and the next turn.
-    let (status, detail) = rig.sense.client().health();
-    assert_eq!(status, HealthStatus::Error);
-    assert!(
-        detail.unwrap().contains("refused (400 invalid_json)"),
-        "names the refusal"
-    );
+    // Junk from anyone is counted here but doesn't tell the daemon the sense is in trouble.
+    assert_ne!(rig.sense.client().health().0, HealthStatus::Error);
 
     let before = now_ms();
     let message = sealed_message(&rig, "hello from a peer");
@@ -343,7 +339,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
         report["rejected_requests"], 2,
         "a taken message is not a refusal"
     );
-    assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
+    assert_ne!(rig.sense.client().health().0, HealthStatus::Error);
 
     // The same envelope again is a replay: refused, and counted with its own reason.
     assert_eq!(post(&rig, "/a2a", &message), 409);
@@ -351,7 +347,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(report["rejected_requests"], 3);
     assert_eq!(report["last_rejection"]["status"], 409);
     assert_eq!(report["last_rejection"]["reason"], "replayed_envelope");
-    assert_eq!(rig.sense.client().health().0, HealthStatus::Error);
+    assert_ne!(rig.sense.client().health().0, HealthStatus::Error);
     rig.sense.stop();
 }
 
@@ -403,6 +399,15 @@ fn a_sense_cut_off_from_the_daemon_answers_503() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["connected"], false);
     assert_eq!(report["consecutive_send_failures"], 0);
+
+    // A real peer's message the daemon can't take: the sense is in trouble, and says so.
+    let message = sealed_message(&rig, "are you there?");
+    assert_eq!(post(&rig, "/a2a", &message), 503);
+    let report = health(&rig).json();
+    assert_eq!(report["last_peer_failure"]["reason"], "host_unavailable");
+    let (status, detail) = rig.sense.client().health();
+    assert_eq!(status, HealthStatus::Error);
+    assert!(detail.unwrap().contains("(503 host_unavailable)"));
     rig.sense.stop();
 }
 

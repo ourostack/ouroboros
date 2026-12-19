@@ -158,6 +158,25 @@ fn reconnects_after_host_drop_with_backoff() {
 }
 
 #[test]
+fn health_the_plugin_set_survives_a_reconnect() {
+    let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    assert_eq!(client.health(), (HealthStatus::Ready, None));
+    client.set_health(HealthStatus::Error, Some("peers can't reach me"));
+    host.drop_connection();
+    let end = std::time::Instant::now() + T;
+    while client.counters().get("reconnects").copied().unwrap_or(0) == 0 {
+        assert!(std::time::Instant::now() < end, "never reconnected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(client.wait_connected(T));
+    assert_eq!(
+        client.health(),
+        (HealthStatus::Error, Some("peers can't reach me".into()))
+    );
+}
+
+#[test]
 fn outbound_request_reaches_handler_and_replies_with_receipt() {
     let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
     assert!(client.wait_connected(T));
