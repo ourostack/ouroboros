@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { appendReplayNotice, isAnyReplayWindowOpen, isReplayIdentity, isReplayWindowOpen } from "../a2a/replay-harness"
 import { defaultNotifyOwner, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
 import { emitNervesEvent } from "../nerves/runtime"
-import { clip, readLastDigestAt, readLedger, recallSweep, REMIND_DAYS, runHouseSweep, safe, sameUtcDay, writeLedger, type HouseSweepDeps } from "./house-sweep"
+import { alreadyTold, clip, readLastDigestAt, readLedger, recallSweep, runHouseSweep, safe, sameUtcDay, writeLedger, type HouseSweepDeps } from "./house-sweep"
 import { SELF_FRIEND_ID, type ToolContext, type ToolDefinition } from "./tools-base"
 
 /**
@@ -13,7 +13,6 @@ import { SELF_FRIEND_ID, type ToolContext, type ToolDefinition } from "./tools-b
  */
 
 export const LEAD_IN_MAX_CHARS = 140
-const DAY_MS = 86_400_000
 const HOUSE_CARE_AWAIT = "house-care-sweep"
 const PEER_NAME_MAX = 40
 /** Addresses a lead-in must not carry: a bare domain (word.tld), an @mention, mailto:, or any bidi, zero-width or invisible character. */
@@ -146,11 +145,8 @@ export const houseDigestToolDefinition: ToolDefinition = {
     const ledger = readLedger(agentRoot)
     const priorStamp = readLastDigestAt(agentRoot)
     const stamp = new Date(now).toISOString()
-    const told = chosen.filter((finding) => {
-      const entry = ledger[finding.id]
-      return entry !== undefined && entry.fingerprint === finding.fingerprint && now - Date.parse(entry.reportedAt) < REMIND_DAYS * DAY_MS
-    })
-    if (told.length > 0) return JSON.stringify({ sent: false, error: `the owner was already told about ${told.map((finding) => finding.id).join(", ")} unchanged in the last ${REMIND_DAYS} days; leave ${told.length === 1 ? "it" : "them"} out`, code: "already-told" })
+    const told = chosen.filter((finding) => alreadyTold(ledger[finding.id], finding.fingerprint))
+    if (told.length > 0) return JSON.stringify({ sent: false, error: `the owner was already told about ${told.map((finding) => finding.id).join(", ")} and nothing has changed since; leave ${told.length === 1 ? "it" : "them"} out`, code: "already-told" })
     // Only the daily house-care await's own tick is "scheduled" and takes the one-per-day slot; on-demand digests are limited by the per-finding dedupe above.
     // The package-managed await may run under the owner's own relationship authorization (the live runtime binds it that way), which does not downgrade it;
     // The system await has no relationship coordinates, so the pipeline binds the self friend: no authorization with no friend or the self friend is the managed tick itself.
@@ -174,11 +170,11 @@ export const houseDigestToolDefinition: ToolDefinition = {
   },
   ax: {
     id: "tool:house_digest_send", group: "turn-sanctuary", effect: "write",
-    when: "Pick this after house_sweep for the fresh findings no tool could settle, so the owner hears each one once; a finding the owner heard about unchanged in the last 7 days is refused.",
+    when: "Pick this after house_sweep for the fresh findings no tool could settle, so the owner hears each one once; a finding the owner already heard about, unchanged, is refused.",
     errors: [
       { code: "no-sweep-yet", means: "No house_sweep has run in this process, so there are no findings to send.", fix: "Call house_sweep, then send its fresh finding ids." },
       { code: "unknown-finding", means: "A finding id isn't in the latest sweep.", fix: "Copy the ids exactly from the latest house_sweep result." },
-      { code: "already-told", means: "The owner already heard about a finding, unchanged, in the last 7 days.", fix: "Drop those ids and send the rest, or nothing if none are left." },
+      { code: "already-told", means: "The owner already heard about a finding, and it hasn't changed since.", fix: "Drop those ids and send the rest, or nothing if none are left." },
       { code: "digest-sent-today", means: "Today's scheduled digest already went out.", fix: "Send nothing more today; the next daily sweep picks it up." },
       { code: "notice-failed", means: "The owner notice couldn't be sent, and nothing was recorded as told.", fix: "Leave it: the next sweep finds the same findings fresh and tries again." },
     ],

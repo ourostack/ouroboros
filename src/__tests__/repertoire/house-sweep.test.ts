@@ -33,7 +33,7 @@ vi.mock("../../heart/steward-policy", () => ({
 vi.mock("../../a2a/delegated-command-grants", () => ({ viewDelegatedCommandGrants: () => ({ state: "trusted", grants: state.delegated, ignored: [] }) }))
 vi.mock("../../a2a/escalation-grants", () => ({ readEscalationGrants: () => state.escalation }))
 
-import { draftDigest, recallSweep, LIST_CAP, queueProblem, readLedger, runHouseSweep, safe, writeLedger, progressPath, type HouseSweepDeps } from "../../repertoire/house-sweep"
+import { draftDigest, recallSweep, LIST_CAP, REMIND_DAYS, STALE_MISSING_DAYS, STALL_FIX_DAYS, queueProblem, readLedger, runHouseSweep, safe, writeLedger, progressPath, type HouseSweepDeps } from "../../repertoire/house-sweep"
 
 const NOW = Date.parse("2026-10-09T12:00:00.000Z")
 const HOUR = 3_600_000
@@ -336,25 +336,66 @@ describe("runHouseSweep grants", () => {
 
 describe("runHouseSweep reporting ledger", () => {
   const stalled = { id: 11, seriesId: 5, series: { title: "Show" }, title: "R", size: 1000, sizeleft: 400, status: "failed", errorMessage: "stalled" }
-  it("suppresses told findings, reminds after a week, re-raises on change, and prunes gone ones", async () => {
+  it("suppresses told findings with no timer, re-raises on change, and forgets one gone for REMIND_DAYS", async () => {
     const first = await sweep({}, { sonarr: { queue: [stalled] } })
     const finding = first.findings.find((f) => f.id === "downloads:sonarr:11")!
     writeLedger(root, {
-      "downloads:sonarr:11": { fingerprint: finding.fingerprint, reportedAt: iso(-DAY) },
-      "downloads:sonarr:99": { fingerprint: "old", reportedAt: iso(-8 * DAY) },
-      "downloads:sonarr:98": { fingerprint: "flicker", reportedAt: iso(-DAY) },
+      "downloads:sonarr:11": { fingerprint: finding.fingerprint, reportedAt: iso(-30 * DAY), goneSince: iso(-DAY) },
+      "downloads:sonarr:99": { fingerprint: "old", reportedAt: iso(-30 * DAY), goneSince: iso(-REMIND_DAYS * DAY) },
+      "downloads:sonarr:98": { fingerprint: "flicker", reportedAt: iso(-30 * DAY) },
     })
     const quiet = await sweep({}, { sonarr: { queue: [stalled] } })
     expect(quiet.findings.find((f) => f.id === "downloads:sonarr:11")!.alreadyReported).toBe(true)
     expect(quiet.digest_due).toBe(false)
     expect(quiet.digest_draft).toBe("")
-    // Gone for more than a week: forgotten. Gone briefly: remembered, so it cannot come back as "new".
+    // Back again: its gone clock clears. Gone for REMIND_DAYS: forgotten. Just gone: its clock starts, so a flicker never comes back as "new".
+    expect(readLedger(root)).toEqual({
+      "downloads:sonarr:11": { fingerprint: finding.fingerprint, reportedAt: iso(-30 * DAY) },
+      "downloads:sonarr:98": { fingerprint: "flicker", reportedAt: iso(-30 * DAY), goneSince: iso(0) },
+    })
+    expect((await sweep({ now: () => NOW + REMIND_DAYS * DAY - 1 }, {})).fresh).toEqual([])
     expect(Object.keys(readLedger(root)).sort()).toEqual(["downloads:sonarr:11", "downloads:sonarr:98"])
-    const remind = await sweep({ now: () => NOW + 8 * DAY }, { sonarr: { queue: [stalled] } })
-    expect(remind.findings.find((f) => f.id === "downloads:sonarr:11")!.alreadyReported).toBe(false)
+    await sweep({ now: () => NOW + REMIND_DAYS * DAY + 1 }, {})
+    expect(readLedger(root)).toEqual({ "downloads:sonarr:11": { fingerprint: finding.fingerprint, reportedAt: iso(-30 * DAY), goneSince: iso(REMIND_DAYS * DAY - 1) } })
     writeLedger(root, { "downloads:sonarr:11": { fingerprint: "different", reportedAt: iso(-DAY) } })
     const changed = await sweep({}, { sonarr: { queue: [stalled] } })
     expect(changed.digest_due).toBe(true)
+  })
+  it("tells an unchanged list once over three weekly sweeps", async () => {
+    const movie = (id: number, title: string) => ({ id, title, monitored: true, added: iso(-400 * DAY) })
+    const routes = { radarr: { queue: [{ id: 7, movieId: 70, movie: { title: "Pawn Sacrifice" }, title: "R", size: 100, sizeleft: 90, status: "warning", errorMessage: "stalled" }], missing: { records: [movie(1, "Split"), movie(2, "Yi Yi"), movie(3, "Lunchbox")] } } }
+    const told: string[][] = []
+    for (const week of [0, 1, 2]) {
+      const report = await sweep({ now: () => NOW + week * 7 * DAY }, routes)
+      told.push(report.digest_due ? report.fresh : [])
+      // What house_digest_send records once the owner has been told.
+      if (report.digest_due) writeLedger(root, Object.fromEntries(report.findings.map((f) => [f.id, { fingerprint: f.fingerprint, reportedAt: report.checkedAt }])), report.checkedAt)
+    }
+    expect(told[0]).toEqual(expect.arrayContaining(["downloads:radarr:7", "missing:radarr:1", "missing:radarr:2", "missing:radarr:3"]))
+    expect(told.slice(1)).toEqual([[], []])
+  })
+  it("blocklists and re-searches a grab stalled past STALL_FIX_DAYS, and never forces it", async () => {
+    const grab = { id: 7, movieId: 70, movie: { title: "Pawn Sacrifice" }, title: "R", size: 100, sizeleft: 90, status: "warning", errorMessage: "stalled" }
+    const early = (await sweep({}, { radarr: { queue: [grab] } })).findings.find((f) => f.id === "downloads:radarr:7")!
+    expect(early).toMatchObject({ next: "owner" })
+    expect(early.fix).toBeUndefined()
+    const late = (await sweep({ now: () => NOW + STALL_FIX_DAYS * DAY + 1 }, { radarr: { queue: [grab] }, sonarr: { queue: [stalled] } })).findings
+    expect(late.find((f) => f.id === "downloads:radarr:7")).toMatchObject({ next: "fix", fingerprint: early.fingerprint, fix: { tool: "media_blocklist_stalled", args: { kind: "movie", service_id: 70, queue_ids: [7] } } })
+    // The show's stall clock started this sweep, so it still gets the gentler fill first.
+    expect(late.find((f) => f.id === "downloads:sonarr:11")!.fix!.tool).toBe("media_fill_missing")
+    const show = (await sweep({ now: () => NOW + 2 * STALL_FIX_DAYS * DAY + 2 }, { sonarr: { queue: [stalled] } })).findings.find((f) => f.id === "downloads:sonarr:11")!
+    expect(show.fix).toMatchObject({ tool: "media_blocklist_stalled", args: { kind: "series", service_id: 5, queue_ids: [11] } })
+    expect(show.fix!.args).not.toHaveProperty("owner_words")
+  })
+  it("offers to stop monitoring a show missing past STALE_MISSING_DAYS, and nothing for a movie", async () => {
+    const episode = (days: number) => ({ seriesId: 1, series: { title: "Mr. Bean" }, airDateUtc: iso(-days * DAY), monitored: true })
+    const recent = (await sweep({}, { sonarr: { missing: { records: [episode(30)] } } })).findings[0]!
+    const old = (await sweep({}, { sonarr: { missing: { records: [episode(STALE_MISSING_DAYS + 1)] } } })).findings[0]!
+    expect(recent.summary).not.toContain("stop monitoring")
+    expect(old.summary).toContain("If it is no longer wanted, I can stop monitoring those episodes")
+    expect(old.fingerprint).toBe(recent.fingerprint)
+    const movie = (await sweep({}, { radarr: { missing: { records: [{ id: 2, title: "SIX", monitored: true, added: iso(-400 * DAY) }] } } })).findings[0]!
+    expect(movie.summary).not.toContain("stop monitoring")
   })
   it("keeps a finding's fingerprint when only its numbers drift", async () => {
     const row = (days: number) => ({ seriesId: 1, series: { title: "Old Show" }, airDateUtc: iso(-days * DAY), monitored: true })
@@ -395,7 +436,7 @@ describe("sanitizing, pruning, and the daily cap", () => {
     expect(summary).toContain("Evil Show")
   })
   it("keeps ledger entries whose source could not be read, and prunes those whose source is fine", async () => {
-    const entry = { fingerprint: "x", reportedAt: iso(-8 * DAY) }
+    const entry = { fingerprint: "x", reportedAt: iso(-8 * DAY), goneSince: iso(-8 * DAY) }
     writeLedger(root, { "downloads:sonarr:1": entry, "downloads:radarr:2": entry, "missing:sonarr:3": entry, "containers:a": entry, "disk:array:capacity": entry, "grants:routine:z": entry, "sweep:host": entry, "parity:age": entry, "stale:other": entry })
     const report = await sweep({ sanctuary: undefined }, { fail: "sonarr" })
     expect(report.sources.sonarr).not.toBe("ok")
