@@ -167,6 +167,9 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
         .map(|r| (r.inbound_key.as_str(), r.attempts))
         .collect();
     assert_eq!(keys, vec![("never-started", 0), ("crashed-once", 1)]);
+    // Recovery says when each turn last started, so a caller can spot a stale one.
+    assert_eq!(rec.replay[0].last_started_ms, None);
+    assert_eq!(rec.replay[1].last_started_ms, Some(10));
     assert_eq!(rec.replay[0].payload, json!({"k": "never-started"}));
     assert_eq!(rec.abandoned, vec!["crashed-twice".to_string()]);
     assert_eq!(
