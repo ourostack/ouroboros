@@ -1090,4 +1090,15 @@ fn a_promise_kept_line_never_closes_a_later_promise_or_another_friends() {
     let none = c.daemon.reflect_session(stranger).unwrap();
     assert!(none.obligations_fulfilled.is_empty(), "{none:?}");
     assert_eq!(c.open_for_sam(), reflected.obligations_opened);
+
+    // A promise owed to no friend closes alone.
+    let body = json!({"id": "obl-v1", "content": "Tell Sam when the Teams sense is live", "status": "pending"});
+    c.daemon
+        .arc_store()
+        .unwrap()
+        .put_record(KIND_OBLIGATIONS, "obl-v1", &body)
+        .unwrap();
+    let done = c.track(json!({"action": "done", "id": "obl-v1"}));
+    assert!(done.get("alsoClosed").is_none(), "{done}");
+    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
 }

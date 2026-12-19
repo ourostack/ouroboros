@@ -477,10 +477,12 @@ fn open_promises_to(
 
 /// Closes an obligation body in the v1 shape: `fulfilled`, with `cancelledAt` when cancelled,
 /// and `note` (after `cancelled: ` when cancelled) as its latest note.
-fn close_obligation(body: &mut Value, now: &str, cancel: bool, note: Option<&str>) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
+fn close_obligation(
+    obj: &mut serde_json::Map<String, Value>,
+    now: &str,
+    cancel: bool,
+    note: Option<&str>,
+) {
     obj.insert("status".into(), json!("fulfilled"));
     obj.insert("fulfilledAt".into(), json!(now));
     obj.insert("updatedAt".into(), json!(now));
@@ -516,7 +518,9 @@ pub(crate) fn close_reflected_repeats(
                 continue;
             }
             let mut body = record.body;
-            close_obligation(&mut body, &now, cancel, Some(note));
+            if let Some(obj) = body.as_object_mut() {
+                close_obligation(obj, &now, cancel, Some(note));
+            }
             tx.cas_update(KIND_OBLIGATIONS, &record.id, record.generation, &body)?;
             closed.push(record.id);
         }
@@ -603,13 +607,16 @@ fn fulfil_reflected_obligation(
             return Ok(false);
         };
         let mut body = record.body;
-        if body["status"] != "pending" {
+        let Some(obj) = body
+            .as_object_mut()
+            .filter(|obj| obj.get("status").and_then(Value::as_str) == Some("pending"))
+        else {
             return Ok(false);
-        }
+        };
         let note = promise
             .kept_at_turn
             .map(|turn| format!("kept at {}#{turn}", promise.session_id));
-        close_obligation(&mut body, &now, false, note.as_deref());
+        close_obligation(obj, &now, false, note.as_deref());
         tx.cas_update(KIND_OBLIGATIONS, &promise.id, record.generation, &body)?;
         Ok(true)
     })
@@ -735,12 +742,11 @@ impl Reflector {
         }
         for promise in &reflection.promises {
             if promise.agent_owes() {
-                match open_reflected_obligation(arc, promise, now_ms)? {
-                    Opened::Now => out.obligations_opened.push(promise.id.clone()),
-                    Opened::Covered(by) => {
-                        out.obligations_covered.insert(promise.id.clone(), by);
-                    }
-                    Opened::Before => {}
+                let opened = open_reflected_obligation(arc, promise, now_ms)?;
+                if let Opened::Covered(by) = opened {
+                    out.obligations_covered.insert(promise.id.clone(), by);
+                } else if opened == Opened::Now {
+                    out.obligations_opened.push(promise.id.clone());
                 }
             } else if promise.status == PromiseStatus::Kept
                 && fulfil_reflected_obligation(arc, promise, now_ms)?
@@ -6842,5 +6848,44 @@ mod approval_durability_tests {
                 "all concurrent callers must share one initialized SharedState and ArcStore"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod promise_repeat_tests {
+    use super::*;
+    use ouro_mind::reflection::{PromiseKind, PromiseOwner, Speaker};
+
+    #[test]
+    fn a_promise_reflected_again_keeps_its_record_and_one_owed_to_no_friend_always_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let promise = |id: &str| PromiseCandidate {
+            id: id.into(),
+            session_id: "cli:chat".into(),
+            turn_index: 1,
+            quoted_snippet: "I'll send you the deck.".into(),
+            speaker: Speaker::Agent,
+            owner: PromiseOwner::Agent,
+            kind: PromiseKind::AgentCommitment,
+            due_hint: None,
+            status: PromiseStatus::Open,
+            kept_at_turn: None,
+            counterparty: None,
+        };
+        assert_eq!(
+            open_reflected_obligation(&arc, &promise("prom-1"), 0).unwrap(),
+            Opened::Now
+        );
+        assert_eq!(
+            open_reflected_obligation(&arc, &promise("prom-1"), 0).unwrap(),
+            Opened::Before
+        );
+        // With no friend to compare against, the same words open again.
+        assert_eq!(
+            open_reflected_obligation(&arc, &promise("prom-2"), 0).unwrap(),
+            Opened::Now
+        );
     }
 }

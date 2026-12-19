@@ -540,15 +540,15 @@ impl MemoryTools {
         }
 
         let mut body = record.body.clone();
-        if !body.is_object() {
+        let Some(obj) = body.as_object_mut() else {
             return Err(format!(
                 "promise `{id}` is not a JSON object; inspect it with arc_query and repair it with \
                  arc_upsert"
             ));
-        }
+        };
         let now = format_iso8601_utc(now_ms);
         let note = note.map(bounded_text);
-        crate::close_obligation(&mut body, &now, cancel, note.as_deref());
+        crate::close_obligation(obj, &now, cancel, note.as_deref());
         let title = current
             .first()
             .map(|hit| hit.title.clone())
