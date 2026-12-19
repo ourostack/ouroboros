@@ -1587,6 +1587,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         feedbackSignalSection(context),
         SPEECH_TRANSCRIPT_GUIDANCE,
         ownerScoped ? providerSection(channel) : "",
+        `## runtime\nruntime version: ${getPackageVersion()}`,
         productSection(),
         "# my tools",
         toolsSection(options),

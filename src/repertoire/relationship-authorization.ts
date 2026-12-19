@@ -207,13 +207,19 @@ export function loadRelationshipCapabilityRegistry(agentRoot: string): Relations
   return { version: 2, profiles }
 }
 
+/** A family agent peer onboarded without a profile of its own gets the agent-peer profile, the same as every other family peer. */
+export function capabilityProfileIdOf(friend: FriendRecord): string | undefined {
+  return friend.capabilityProfileId ?? (friend.kind === "agent" && friend.trustLevel === "family" ? "sanctuary-agent-peer" : undefined)
+}
+
 export function relationshipSubjectFromFriend(friend: FriendRecord): RelationshipAuthorizationSubject {
+  const capabilityProfileId = capabilityProfileIdOf(friend)
   return {
     friendId: friend.id,
     trustLevel: friend.trustLevel ?? "stranger",
     admissionState: friend.admissionState ?? "unverified",
     initiativePolicy: friend.initiativePolicy ?? "none",
-    ...(friend.capabilityProfileId ? { capabilityProfileId: friend.capabilityProfileId } : {}),
+    ...(capabilityProfileId ? { capabilityProfileId } : {}),
   }
 }
 

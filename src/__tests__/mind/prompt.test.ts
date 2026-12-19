@@ -648,6 +648,14 @@ describe("buildSystem", () => {
       expect(flattenSystemPrompt(await buildSystem("telegram", { relationshipContextScopes: ["household.status"], relationshipProfileId: "sanctuary-household" }, scopedContext))).not.toContain("## my provider")
     })
 
+    // 2026-12-19: right after a release, the Butler couldn't say which version it was running from a peer's chat.
+    it("tells every relationship-scoped turn the running version", async () => {
+      withProduct("")
+      const { buildSystem, flattenSystemPrompt } = await load()
+      const { getPackageVersion } = await import("../../mind/bundle-manifest")
+      expect(flattenSystemPrompt(await buildSystem("a2a", { relationshipContextScopes: ["own_requests"] }, scopedContext))).toContain(`runtime version: ${getPackageVersion()}`)
+    })
+
     it("has no section when there is no PRODUCT.md", async () => {
       withProduct("")
       const { buildSystem, flattenSystemPrompt } = await load()

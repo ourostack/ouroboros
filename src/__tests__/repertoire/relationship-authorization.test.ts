@@ -84,6 +84,18 @@ describe("relationship authorization", () => {
     expect(relationshipSubjectFromFriend({ id: "legacy", name: "Legacy", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 })).toEqual({ friendId: "legacy", trustLevel: "stranger", admissionState: "unverified", initiativePolicy: "none" })
   })
 
+  it("gives a family agent peer without a profile of its own the agent-peer profile", () => {
+    const peer = { id: "slugger", name: "Slugger", kind: "agent" as const, admissionState: "active" as const, initiativePolicy: "proactive" as const, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 as const }
+    const agentPeer = { ...household, id: "sanctuary-agent-peer", toolNames: ["media_queue", "report_failure"] }
+    const evaluator = createRelationshipAuthorizationEvaluator({ friend: { ...peer, trustLevel: "family" }, registry: { version: 2, profiles: { "sanctuary-agent-peer": agentPeer } }, requestId: "task-1", requestPhase: "inbound" })
+    expect(evaluator.profileId).toBe("sanctuary-agent-peer")
+    expect(evaluator.advertisedToolNames).toEqual(["media_queue", "report_failure"])
+    // Only family: a friend-trust peer, a person, or a record naming its own profile keeps what it has.
+    expect(relationshipSubjectFromFriend({ ...peer, trustLevel: "friend" }).capabilityProfileId).toBeUndefined()
+    expect(relationshipSubjectFromFriend({ ...peer, kind: "human", trustLevel: "family" }).capabilityProfileId).toBeUndefined()
+    expect(relationshipSubjectFromFriend({ ...peer, trustLevel: "family", capabilityProfileId: "sanctuary-household" }).capabilityProfileId).toBe("sanctuary-household")
+  })
+
   it("builds one evaluator for prompt, advertisement, execution, and effects", () => {
     const evaluator = createRelationshipAuthorizationEvaluator({
       friend: { id: "brother", name: "Brother", trustLevel: "friend", admissionState: "active", initiativePolicy: "request_follow_up_only", capabilityProfileId: "sanctuary-household", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: "", updatedAt: "", schemaVersion: 1 },
