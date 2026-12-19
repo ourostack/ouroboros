@@ -174,6 +174,20 @@ describe("sendSealedA2AChat refusals", () => {
       .rejects.toThrow(/no reply message/)
   })
 
+  it("counts a task the peer took and answers later as delivered", async () => {
+    const agent = mintIdentity()
+    for (const state of ["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "submitted"]) {
+      const reply = await sendSealedA2AChat({ cardUrl: "https://agent.example/card", text: "hi", conversationId: "c-9", identity: mintIdentity(), sodium, fetchImpl: fakeFetch({ card: card(agent.did), rpc: { jsonrpc: "2.0", id: "1", result: { id: "task-1", status: { state } } } }) })
+      expect(reply).toEqual({ replyLater: true, conversationId: "c-9", taskId: "task-1", peerDid: agent.did, peerName: "Agent" })
+    }
+  })
+
+  it("still refuses an accepted state with no task id", async () => {
+    const agent = mintIdentity()
+    await expect(sendSealedA2AChat({ cardUrl: "https://agent.example/card", text: "hi", identity: mintIdentity(), sodium, fetchImpl: fakeFetch({ card: card(agent.did), rpc: { jsonrpc: "2.0", id: "1", result: { status: { state: "TASK_STATE_SUBMITTED" } } } }) }))
+      .rejects.toThrow(/no reply message/)
+  })
+
   it("refuses a reply signed by anyone but the agent the card names", async () => {
     const agent = mintIdentity()
     const client = mintIdentity()

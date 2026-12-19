@@ -308,4 +308,27 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("says delivered, and exits 0, when the peer takes the message and answers later", async () => {
+    const { ready, didKeyIdentityFromEd25519 } = await import("@ouro.bot/friends/a2a-client")
+    const sodium = await ready()
+    const dir = mkdtempSync(join(tmpdir(), "ouro-a2a-submitted-"))
+    try {
+      const kp = sodium.crypto_sign_keypair()
+      const agent = didKeyIdentityFromEd25519({ sodium, ed25519Pub: kp.publicKey, ed25519Priv: kp.privateKey })
+      const card = { name: "slugger", url: "https://agent.example/a2a", preferredTransport: "JSONRPC", did: agent.did }
+      const rpc = { jsonrpc: "2.0", id: "1", result: { id: "task-7", status: { state: "TASK_STATE_SUBMITTED" } } }
+      const fetchImpl: typeof fetch = async (_input, init) => new Response(JSON.stringify(init?.method === "POST" ? rpc : card), { status: 200, headers: { "content-type": "application/json" } })
+      const identityFile = join(dir, "client.json")
+      const setExitCode = vi.fn()
+      const text = await runOuroCli(["a2a", "message", "--to", "https://agent.example/card", "--text", "page", "--context", "c-3", "--identity-file", identityFile], createMockDeps({ fetchImpl, setExitCode }))
+      expect(text).toBe("slugger: delivered (reply comes later)\n[conversation: c-3]")
+      const json = JSON.parse(await runOuroCli(["a2a", "message", "--to", "https://agent.example/card", "--text", "page", "--identity-file", identityFile, "--json"], createMockDeps({ fetchImpl, setExitCode })))
+      expect(json).toMatchObject({ replyLater: true, taskId: "task-7", peerDid: agent.did, peerName: "slugger" })
+      expect(json.text).toBeUndefined()
+      expect(setExitCode).not.toHaveBeenCalled()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

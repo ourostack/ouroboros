@@ -7222,7 +7222,8 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
       ok: false, reason: data.reason, nothingRan: data.nothingRan, message: (error as Error).message, retry: data.retry, next: data.next,
     }))
   }
-  const message = command.json ? JSON.stringify(reply) : `${reply.peerName}: ${reply.text}\n[conversation: ${reply.conversationId}]`
+  const said = reply.replyLater ? "delivered (reply comes later)" : reply.text
+  const message = command.json ? JSON.stringify(reply) : `${reply.peerName}: ${said}\n[conversation: ${reply.conversationId}]`
   deps.writeStdout(message)
   return message
 }
