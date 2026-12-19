@@ -731,13 +731,11 @@ export function inspectPeerAwait(agentRoot: string, input: { friendId: string; k
   return { active: true }
 }
 
-export function hasActiveRelationshipFollowUp(agentRoot: string, input: { friendId: string; channel: string; key: string; requestId: string; awaitName?: string; allowElapsed?: boolean; now?: number }): boolean {
-  if (input.awaitName) return inspectRelationshipFollowUp(agentRoot, { ...input, awaitName: input.awaitName }).active
+export function hasActiveRelationshipFollowUp(agentRoot: string, input: { friendId: string; channel: string; key: string; requestId: string; allowElapsed?: boolean; now?: number }): boolean {
   const obligation = readVerifiedPendingObligations(agentRoot).find((candidate) => candidate.requestId === input.requestId
     && candidate.origin.friendId === input.friendId && candidate.origin.channel === input.channel && candidate.origin.key === input.key
     && candidate.owedTo?.friendId === input.friendId && candidate.owedTo.channel === input.channel && candidate.owedTo.key === input.key
-    && candidate.currentArtifact?.startsWith("awaiting/") && candidate.currentArtifact.endsWith(".md")
-    && (!input.awaitName || candidate.currentArtifact === `awaiting/${input.awaitName}.md`))
+    && candidate.currentArtifact?.startsWith("awaiting/") && candidate.currentArtifact.endsWith(".md"))
   if (!obligation) return false
   const name = path.basename(obligation.currentArtifact!, ".md")
   if (!VALID_NAME.test(name) || obligation.currentArtifact !== `awaiting/${name}.md`) return false
