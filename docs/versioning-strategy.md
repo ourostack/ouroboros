@@ -35,6 +35,18 @@ The job writes the version into `package.json`, both lockfiles, `packages/ouro.b
 
 A manual run of `container-publish.yml` rebuilds the image for main's head only, and only when npm published main's version from that very commit (npm's `gitHead`), so an image never carries code npm did not ship under its tag. `npm run butler:ship -- <version>` finds a release's commit the same way, then from its `v<version>` tag.
 
+### When npm refuses the publish (trusted publishing)
+
+The publish job holds no npm token. It signs in with GitHub Actions' OIDC token, which npm accepts only while each package (`@ouro.bot/cli`, `ouro.bot`) has a trusted publisher for `ourostack/ouroboros` `coverage.yml`. If npm stops accepting it, its token exchange answers 403 and nothing publishes (2026-12-09 to 2026-12-19, #2458). The publish step then starts its error with "npm refused the trusted-publishing token exchange … (OIDC 403)", and the job opens one `blocked` issue, "npm trusted publishing refused the publish job's token exchange (OIDC 403)", with the failed run and the repair, or comments on the one already open.
+
+The repair is an agent's job. Only the npm owner's 2FA approval needs a person, and Slugger relays each link to their phone:
+
+1. `npx npm@latest login --auth-type=web --registry https://registry.npmjs.org`. Hand the printed link to Slugger. The link lasts about five minutes, so ask Slugger first whether the owner is free.
+2. `npm run release:trust:repair`. It lists each package's trusted publisher, leaves a correct one alone, and revokes and recreates a wrong or stale one. npm asks for 2FA on these calls; hand each approval link to Slugger the same way.
+3. Re-run the failed publish job, check `npm view @ouro.bot/cli version`, then re-run the failed `container-publish.yml` run, which waits for npm.
+
+Agents don't keep an npm account of their own: npm's signup sits behind GitHub's bot check, and GitHub doesn't allow accounts registered by automated means.
+
 To start a new release line (for example `0.2.0-alpha.0`, or a stable `1.0.0`), a pull request sets that version with `npm run release:bump`; the preflight allows a move to a new, higher line and refuses a move within one. That pull request writes the new version's `changelog.json` entry itself and adds no change note, since its own landing publishes that version from that entry; entries worked out for the old line are kept. A branch made before this scheme that still carries a bump runs `npm run release:drop-bump`, which moves the `changelog.json` entries it added into a change note named after the branch (one name main does not have), keeps any fix it made to an older entry, puts the release files back, merges main and rebuilds the branch as one commit on main, which the author pushes with `git push --force-with-lease`. It ends with that one commit because the preflight also refuses any commit on a branch that changes the version, even one a later commit undoes: a rebase merge would replay it on main. If merging main conflicts, it stops; resolve, commit and run it again to finish.
 
 ## 2. Runtime Metadata
