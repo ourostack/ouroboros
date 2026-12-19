@@ -336,7 +336,7 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
         "shell",
         "read_file",
         "subagent_spawn",
-        "subagent_status",
+        "subagent_wait",
         "subagent_cancel",
     ] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");

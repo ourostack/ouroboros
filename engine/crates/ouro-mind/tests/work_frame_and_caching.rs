@@ -425,7 +425,7 @@ fn promises_jobs_and_questions_open_and_close() {
         ),
         Message::assistant(vec![ContentBlock::tool_use(
             "s4",
-            "subagent_status",
+            "subagent_wait",
             json!({"id": "sub-3"}),
         )]),
         result("s4", r#"{"status":"completed"}"#),

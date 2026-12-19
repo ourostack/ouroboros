@@ -395,7 +395,7 @@ impl SubagentSpawner for LoopSubagentSpawner {
     }
 }
 
-/// Adds `subagent_spawn`, `subagent_wait`, `subagent_status` and `subagent_cancel` in front of
+/// Adds `subagent_spawn`, `subagent_wait` and `subagent_cancel` in front of
 /// a tool set.
 pub struct SubagentTools {
     inner: Arc<dyn ToolExecutor>,
@@ -508,28 +508,16 @@ impl SubagentTools {
                         .to_string(),
                     );
                 }
-                other => return self.report(handle, other),
+                SubagentState::Finished(result) => {
+                    return ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_default());
+                }
+                SubagentState::Unknown => {
+                    return ToolOutcome::error(format!(
+                        "no sub-agent `{}`; use an id that subagent_spawn returned",
+                        handle.id
+                    ));
+                }
             }
-        }
-    }
-
-    fn report(&self, handle: &SubagentHandle, state: SubagentState) -> ToolOutcome {
-        match state {
-            SubagentState::Finished(result) => {
-                ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_default())
-            }
-            SubagentState::Running => ToolOutcome::ok(
-                json!({
-                    "id": handle.id,
-                    "status": "running",
-                    "next": "call subagent_wait with this id to block until it finishes",
-                })
-                .to_string(),
-            ),
-            SubagentState::Unknown => ToolOutcome::error(format!(
-                "no sub-agent `{}`; use an id that subagent_spawn returned",
-                handle.id
-            )),
         }
     }
 }
@@ -571,11 +559,6 @@ impl ToolExecutor for SubagentTools {
             }),
         ));
         all.push(ToolDescriptor::new(
-            "subagent_status",
-            "Check a child agent without waiting: its result if it has finished, or that it is still running. To wait for the result, use subagent_wait instead of calling this repeatedly. An id that subagent_spawn did not return is an error.",
-            id_only.clone(),
-        ));
-        all.push(ToolDescriptor::new(
             "subagent_cancel",
             "Cancel a running child agent when its work is no longer needed. It stops at its next step and reports a cancelled result. Returns whether the id names a child of yours.",
             id_only,
@@ -605,13 +588,6 @@ impl ToolExecutor for SubagentTools {
             "subagent_spawn" => self.spawn(&call.input, ctx),
             "subagent_wait" => match handle() {
                 Ok(h) => self.wait(&h, &call.input, cancel),
-                Err(e) => e,
-            },
-            "subagent_status" => match handle() {
-                Ok(h) => {
-                    let state = self.spawner.state(&h);
-                    self.report(&h, state)
-                }
                 Err(e) => e,
             },
             "subagent_cancel" => match handle() {

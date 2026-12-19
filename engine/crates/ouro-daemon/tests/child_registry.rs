@@ -236,8 +236,8 @@ fn a_later_turn_waits_for_the_child_an_earlier_turn_started_in_one_call() {
         &daemon,
         &model,
         "chat-1",
-        "subagent_status",
-        json!({"id": id}),
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 1}),
     );
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(status["id"], id.as_str());
@@ -284,8 +284,8 @@ fn a_later_turn_waits_for_the_child_an_earlier_turn_started_in_one_call() {
         &daemon,
         &model,
         "chat-1",
-        "subagent_status",
-        json!({"id": id}),
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 1}),
     );
     assert_eq!(again["status"], "completed", "{again}");
 }
@@ -304,8 +304,8 @@ fn a_later_turn_cancels_the_child_an_earlier_turn_started() {
         &daemon,
         &model,
         "chat-2",
-        "subagent_status",
-        json!({"id": id}),
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 1}),
     );
     assert!(
         foreign.to_string().contains("no sub-agent"),
@@ -410,8 +410,8 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         &after,
         &model,
         "chat-1",
-        "subagent_status",
-        json!({"id": "sub-1-orphan"}),
+        "subagent_wait",
+        json!({"id": "sub-1-orphan", "timeout_ms": 1}),
     );
     assert_eq!(status["status"], "interrupted", "{status}");
     assert!(
@@ -437,8 +437,8 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         &after,
         &model,
         "chat-1",
-        "subagent_status",
-        json!({"id": "sub-2-legacy"}),
+        "subagent_wait",
+        json!({"id": "sub-2-legacy", "timeout_ms": 1}),
     );
     assert_eq!(legacy["status"], "interrupted", "{legacy}");
 
@@ -447,8 +447,8 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         &after,
         &model,
         "chat-2",
-        "subagent_status",
-        json!({"id": "sub-1-orphan"}),
+        "subagent_wait",
+        json!({"id": "sub-1-orphan", "timeout_ms": 1}),
     );
     assert!(foreign.to_string().contains("no sub-agent"), "{foreign}");
 }
@@ -469,8 +469,8 @@ fn another_daemon_starting_on_the_bundle_leaves_a_live_child_running() {
         &second,
         &model,
         "chat-1",
-        "subagent_status",
-        json!({"id": id}),
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 1}),
     );
     assert_eq!(status["status"], "running", "{status}");
 

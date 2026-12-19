@@ -606,7 +606,7 @@ impl FrameBuilder {
                     self.finish_job(&id);
                 }
             }
-            "subagent_status" => {
+            "subagent_wait" => {
                 let done = matches!(
                     field(&out, "status").as_deref(),
                     Some("completed" | "failed" | "budget_exceeded" | "timed_out" | "cancelled")
