@@ -777,7 +777,7 @@ impl ToolExecutor for DaemonTools {
         vec![
             ToolDescriptor::new(
                 "desk_record_write",
-                "Append a dated entry to today's markdown diary under `desk/_record/diary/`. Accepts a non-empty text string and returns the destination file path without overwriting earlier lines. Persists local bundle state and requires Friend or Family trust. Use this for durable episodic notes and decisions; use friend_note_write for person-specific context, arc_upsert for structured continuity records, and report_friction for broken tools or environment issues.",
+                "Append a dated entry to today's diary under `desk/_record/diary/` and return the file path. Earlier lines are kept.",
                 json!({
                     "type": "object",
                     "required": ["text"],
@@ -789,7 +789,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "friend_note_write",
-                "Append a situated note about a specific person to `desk/_record/notes/friend-<friend>.md`. Accepts a plain friend identifier (without path separators) and text, returning the updated file path while preserving prior notes. Persists local bundle state and requires Friend or Family trust. Use this for durable relationship context; use desk_record_write for general diary entries and track_promise for something I owe someone.",
+                "Append a note about one person to `desk/_record/notes/friend-<friend>.md` and return the file path. Earlier notes are kept.",
                 json!({
                     "type": "object",
                     "required": ["friend", "text"],
@@ -816,7 +816,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "desk_search",
-                "Run a case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/`, and typed continuity records in `state/ouro.db`, returning up to 50 redacted snippets with source pointers. Accepts a required query string and performs no mutations. Read-only with no side effects. Use this for exact literal substrings, IDs, or URLs; use recall_memory for BM25 + recency ranked natural-language recall across memory and friend profiles, and arc_query for SQL filtering, sorting, counts, or schema inspection over `ouro.db`.",
+                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, each with where it came from.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -828,7 +828,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Run a bounded, strictly read-only query over `state/ouro.db` via either a read-only SQL statement (`SELECT`, `WITH ... SELECT`, or allowlisted `PRAGMA table_info(...)`) or a structured table lookup (`obligations`, `episodes`, `intentions`, `habits`, `packets`, `cares`, `commitments`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, or `arc_records`/`records`). Enforces `SQLITE_OPEN_READ_ONLY` plus `PRAGMA query_only = ON`, row/byte limits (default 100 rows / 64 KiB, max 500 rows / 128 KiB), and SecretRedactor scrubbing, returning structured JSON columns and rows. Read-only against SQLite with no mutations; requires Friend or Family trust. Use this instead of shell `sqlite3` or reading `state/ouro.db` with read_file, and use desk_search for full-text prose searches across diary markdown files.",
+                "Read-only query over `state/ouro.db`: a `SELECT`, `WITH ... SELECT` or `PRAGMA table_info(...)` statement, or a lookup by `table`. Returns columns and rows with secrets redacted: 100 rows or 64 KiB by default, at most 500 rows or 128 KiB.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -848,7 +848,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "sense_status",
-                "Inspect the daemon's live runtime state in one structured JSON snapshot: connected senses on `sense.sock`, pause switches, configured and connected `mcpServers` with diagnostics, loaded plugins and skill count, current session sense and effective trust level, active outward/inner model lanes, the friction backlog and whether a drain is due, and `state/ouro.db` size and table row counts. Takes no required arguments and redacts all outputs through SecretRedactor without exposing tokens or credentials. Read-only and available at all trust levels with no side effects. Use this for self-diagnostics instead of running `ps`, inspecting sockets, or reading redacted config files through shell.",
+                "The daemon's live state as JSON: senses and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, the model lanes, the friction backlog, and `state/ouro.db` size and row counts. Secrets are redacted.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -888,7 +888,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message to a conversation through a connected sense; people see it, and it needs Friend or Family trust. From a worker's session (`mcp:`) a message to a chat is not sent: it goes to the turn in that chat, which tells them once, in your voice, with what it is already saying. The receipt says `handed` and `status` (`joined_running_turn`, `queued_behind_turn`, `started_turn` or `already_handed`); don't send it again. Elsewhere it is delivered: the receipt gives `message_id`, each file sent and `session_record`, how it was saved into that chat's history (`recorded`, `deferred` until the turn running there ends, `already_recorded`, `skipped_current_session`, or `failed` with the message still delivered). The same text to the same chat within 10 minutes is refused, since they already have it. Files go before the text, by absolute path from where your shell may read: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, with Family trust and a sense that sends files (iMessage does). In a long turn, use it to tell the current chat (`reply_to` in `<turn_context>`) where things stand; your reply still answers there, so don't repeat what you sent. To answer one earlier message inline, send it here with `in_reply_to` and end your turn with NO_REPLY.",
+                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline; then end your turn with NO_REPLY so it isn't answered twice. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a message to a chat goes to the turn in that chat instead, and the receipt says `handed` with a `status`; otherwise it gives `message_id` and the files sent.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],

@@ -542,7 +542,7 @@ impl ToolExecutor for FsTools {
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a UTF-8 text file inside the workspace root as numbered lines, by default the first 2000 lines or 64 KiB, ending with a footer that gives the range shown, the file's total line count and the start_line that continues. Accepts a workspace-relative path (or an absolute path inside the workspace, such as a shell call's full_output log) with an optional inclusive start_line and end_line, where negative numbers count back from the last line so start_line -100 shows the last 100, or the older offset and limit; files up to 256 MiB can be paged this way and lines over 2000 characters are cut. Read-only with no side effects; binary files and paths escaping the workspace are refused. Use load_skill for skills and arc_query for state/ouro.db instead of reading raw SQLite files or scanning skill directories.",
+                "Read a UTF-8 text file in the workspace as numbered lines: by default the first 2000 lines or 64 KiB, with a footer giving the range shown, the total line count and the next start_line. start_line and end_line are inclusive, and negative values count back from the end. Lines over 2000 characters are cut.",
                 schema(
                     &["path"],
                     json!({
@@ -556,7 +556,7 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create a new UTF-8 text file or completely overwrite an existing file inside the workspace root, creating missing parent directories automatically. Accepts a workspace-relative path and full content string, returning the byte count written; paths outside the workspace or through escaping or dangling symlinks are refused. Modifies local files and requires Friend or Family trust. Prefer edit_file for targeted edits to existing files, and use desk_record_write, friend_note_write, arc_upsert, or report_friction for structured memory and friction records.",
+                "Create or overwrite a UTF-8 text file in the workspace, creating parent directories. Returns the bytes written.",
                 schema(
                     &["path", "content"],
                     json!({
@@ -568,7 +568,7 @@ impl ToolExecutor for FsTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "edit_file",
-                "Replace exact literal text in an existing UTF-8 workspace file while leaving the rest of the file untouched. Accepts path, old, new, and an optional replace_all flag (default false), returning the number of replacements and the lines they start on; refuses when old is absent or matches multiple locations unless replace_all is true, and a multi-line old written with plain newlines also matches a file that uses CRLF line endings. When old is absent the error shows the closest lines in the file with their line numbers and what differs, such as indentation or escaped line breaks, or says the edit already appears to be in place. Modifies local files inside the workspace boundary and requires Friend or Family trust. Use write_file when creating a new file or replacing the entire file, and call read_file first when you need exact surrounding lines.",
+                "Replace exact text in a workspace file. It fails when `old` is missing, or matches more than once without replace_all; a miss shows the closest lines and what differs. Returns the count and the line each replacement starts on.",
                 schema(
                     &["path", "old", "new"],
                     json!({
@@ -582,7 +582,7 @@ impl ToolExecutor for FsTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "glob",
-                "List files inside the workspace root whose relative paths match a glob pattern (`*` and `?` stay within one segment, `**` crosses directories, `{a,b}` matches either), skipping `.git` and capping output at 500 paths. Accepts a glob pattern string and returns sorted relative paths or `no matches`. Read-only with no side effects. Prefer this over shell `find` for discovering workspace files, and use list_skills or arc_query rather than globbing skills or database files.",
+                "List workspace files matching a glob (`*` and `?` within one segment, `**` across directories, `{a,b}` either one), sorted, skipping `.git`, at most 500.",
                 schema(
                     &["pattern"],
                     json!({
@@ -592,7 +592,7 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "grep",
-                "Search text files inside the workspace root with a Rust regular expression, optionally limited to a file or directory path and a glob, where a glob without `/` such as `*.rs` or `*.{ts,tsx}` matches file names at any depth. Accepts pattern plus optional path, glob, case_insensitive, output_mode (`content`, the default, prints `file:line:text`; `files_with_matches` prints each matching file once; `count` prints matches per file and a total) and context_lines, before_lines or after_lines to add surrounding lines as `file-line-text` with `--` between groups, returning up to 500 matches or 64 KiB. Read-only with no side effects; binary files are skipped and files over 16 MiB are listed instead of searched unless named as path. Prefer this over shell `grep` or `rg` for workspace text search, including a shell call's full_output log, and use desk_search or arc_query for searching structured continuity memory.",
+                "Search workspace text files with a Rust regex. Optional path, glob (without `/` it matches file names at any depth), case_insensitive, output_mode (`content`, `files_with_matches` or `count`) and context lines. Returns up to 500 matches or 64 KiB; binary files are skipped.",
                 schema(
                     &["pattern"],
                     json!({

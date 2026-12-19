@@ -126,7 +126,7 @@ pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. On a long multi-step turn, say where things stand with send_message to the turn's reply_to instead of going quiet.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {

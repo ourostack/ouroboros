@@ -857,6 +857,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
         );
     }
 
+    const MAX_DESCRIPTION_CHARS: usize = 600;
     let banned_allcaps = [
         "NEVER",
         "ALWAYS",
@@ -867,15 +868,12 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
         "WARNING",
     ];
     for desc in &descs {
-        let sentences = desc
-            .description
-            .split(". ")
-            .filter(|s| !s.trim().is_empty())
-            .count();
+        // Facts the model needs, short enough to carry on every turn.
         assert!(
-            sentences >= 3,
-            "tool `{}` description should be a crisp 3-4 sentence contract, got {sentences}: {}",
+            !desc.description.is_empty() && desc.description.len() <= MAX_DESCRIPTION_CHARS,
+            "tool `{}` description is {} characters; keep it to {MAX_DESCRIPTION_CHARS}: {}",
             desc.name,
+            desc.description.len(),
             desc.description
         );
         for banned in banned_allcaps {
