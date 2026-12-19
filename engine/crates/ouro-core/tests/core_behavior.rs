@@ -932,7 +932,7 @@ fn subagent_tool_front_ends_spawn_status_cancel() {
     let status = tools.execute(
         &ToolCall {
             id: "2".into(),
-            name: "subagent_status".into(),
+            name: "subagent_wait".into(),
             input: json!({"id": id}),
         },
         &parent_ctx(),

@@ -422,8 +422,8 @@ fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_inte
         &daemon,
         &model,
         SIBLING_SESSION,
-        "subagent_status",
-        json!({"id": live}),
+        "subagent_wait",
+        json!({"id": live, "timeout_ms": 1}),
     );
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(record(&store, &live)["state"], "running");
@@ -435,8 +435,8 @@ fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_inte
         &daemon,
         &model,
         SIBLING_SESSION,
-        "subagent_status",
-        json!({"id": live}),
+        "subagent_wait",
+        json!({"id": live, "timeout_ms": 1}),
     );
     assert_eq!(status["status"], "interrupted", "{status}");
     assert_eq!(record(&store, &live)["state"], "interrupted");

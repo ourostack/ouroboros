@@ -57,7 +57,7 @@ pub fn base_tools(fs: FsTools, shell: ShellTools) -> Arc<dyn ToolExecutor> {
     Arc::new(CompositeTools::new(vec![Arc::new(fs), Arc::new(shell)]))
 }
 
-/// Adds `subagent_spawn`, `subagent_wait`, `subagent_status` and `subagent_cancel` in front of
+/// Adds `subagent_spawn`, `subagent_wait` and `subagent_cancel` in front of
 /// `base`.
 pub fn with_subagents(
     base: Arc<dyn ToolExecutor>,

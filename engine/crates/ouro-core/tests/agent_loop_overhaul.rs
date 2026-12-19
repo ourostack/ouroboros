@@ -900,15 +900,15 @@ fn alternating_between_two_polls_is_judged_only_by_progress() {
     for _ in 0..7 {
         for id in ["a", "b"] {
             assert_eq!(
-                breaker.record("subagent_status", &json!({ "id": id }), "running"),
+                breaker.record("subagent_wait", &json!({ "id": id }), "running"),
                 None
             );
         }
     }
     assert_eq!(
-        breaker.record("subagent_status", &json!({"id": "a"}), "running"),
+        breaker.record("subagent_wait", &json!({"id": "a"}), "running"),
         Some(BreakReason::PollNoProgress {
-            tool: "subagent_status".into(),
+            tool: "subagent_wait".into(),
             count: 8,
         })
     );
@@ -1170,15 +1170,6 @@ fn subagent_wait_blocks_until_the_child_reports() {
         .as_str()
         .unwrap()
         .to_string();
-    let still = tool(&tools, "subagent_status", json!({ "id": id }));
-    assert_eq!(json_of(&still)["status"], "running");
-    assert!(
-        json_of(&still)["next"]
-            .as_str()
-            .unwrap()
-            .contains("subagent_wait")
-    );
-
     let timed_out = tool(&tools, "subagent_wait", json!({"id": id, "timeout_ms": 50}));
     assert!(!timed_out.is_error, "{}", timed_out.content);
     assert_eq!(json_of(&timed_out)["status"], "running");
@@ -1197,16 +1188,14 @@ fn subagent_wait_blocks_until_the_child_reports() {
     assert_eq!(done["status"], "completed");
     assert_eq!(done["summary"], "held reply");
 
-    for name in ["subagent_wait", "subagent_status"] {
-        let unknown = tool(&tools, name, json!({"id": "sub-404"}));
-        assert!(
-            unknown.is_error && unknown.content.contains("no sub-agent `sub-404`"),
-            "{}",
-            unknown.content
-        );
-        let missing = tool(&tools, name, json!({}));
-        assert!(missing.is_error && missing.content.contains("`id`"));
-    }
+    let unknown = tool(&tools, "subagent_wait", json!({"id": "sub-404"}));
+    assert!(
+        unknown.is_error && unknown.content.contains("no sub-agent `sub-404`"),
+        "{}",
+        unknown.content
+    );
+    let missing = tool(&tools, "subagent_wait", json!({}));
+    assert!(missing.is_error && missing.content.contains("`id`"));
 }
 
 #[test]

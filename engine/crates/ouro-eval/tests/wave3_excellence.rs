@@ -1107,12 +1107,8 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
             .count()
     };
     assert_eq!(
-        (
-            calls_to("subagent_spawn"),
-            calls_to("subagent_wait"),
-            calls_to("subagent_status")
-        ),
-        (1, 1, 0),
+        (calls_to("subagent_spawn"), calls_to("subagent_wait")),
+        (1, 1),
         "one spawn and one wait, with no polling"
     );
     let finished = record(&id);
@@ -1158,7 +1154,10 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
     );
 
     // The result outlives the turn that waited for it.
-    let status = format!("/tool subagent_status {}", json!({"id": id}));
+    let status = format!(
+        "/tool subagent_wait {}",
+        json!({"id": id, "timeout_ms": 1_000})
+    );
     let third = world
         .daemon
         .run_turn_arc(
