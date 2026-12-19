@@ -7,15 +7,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{EpisodeRecord, KIND_EPISODES, KIND_OBLIGATIONS};
+use ouro_arc::{EpisodeRecord, KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, Clock, Effect, ManualClock, Message, ModelEvent, ModelExecutor, StopReason,
     ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, DaemonTurnRunner, TurnRequest, build_sense_host,
-    ensure_sense_token,
+    ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools, TurnRequest,
+    build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -602,6 +603,7 @@ fn guidance_a_daemon_turn_never_saw_is_counted_in_its_report() {
 /// that answers each turn with the next scripted reply.
 struct Conversation {
     _dir: tempfile::TempDir,
+    root: PathBuf,
     clock: Arc<ManualClock>,
     daemon: Arc<Daemon>,
     model: Arc<ScriptedModel>,
@@ -631,6 +633,7 @@ impl Conversation {
         let runner = DaemonTurnRunner::new(Arc::clone(&daemon), model.clone(), LaneName::Outward);
         Self {
             _dir: dir,
+            root,
             clock,
             daemon,
             model,
@@ -640,15 +643,21 @@ impl Conversation {
 
     /// Sam writes `text` a minute after the last message; returns the agent's reply.
     fn sam_says(&self, text: &str) -> String {
+        self.says(SAM_SESSION, Some("friend-sam"), text)
+    }
+
+    /// Someone writes `text` in `session` a minute after the last message, as the friend
+    /// `friend_id` or as no friend; returns the agent's reply.
+    fn says(&self, session: &str, friend_id: Option<&str>, text: &str) -> String {
         self.clock.advance(60_000);
         let reply = self.runner.run(
             &SenseTurnRequest {
-                session_id: SAM_SESSION.into(),
+                session_id: session.into(),
                 text: text.into(),
                 sender: BoundSender {
                     transport: "imessage".into(),
                     external_id: SAM_PHONE.into(),
-                    friend_id: Some("friend-sam".into()),
+                    friend_id: friend_id.map(Into::into),
                     display_name: Some("Sam Rivera".into()),
                     friend_trust: Trust::Family,
                     ceiling: Trust::Family,
@@ -666,6 +675,49 @@ impl Conversation {
             panic!("Sam got no reply to {text:?}");
         };
         reply
+    }
+
+    /// Runs `track_promise` with `input` in Sam's session.
+    fn track(&self, input: Value) -> Value {
+        self.clock.advance(1_000);
+        let tools = MemoryTools::new(
+            self.root.clone(),
+            Arc::new(self.daemon.arc_store().unwrap()),
+            Arc::clone(&self.clock) as Arc<dyn Clock>,
+            Arc::new(SecretRedactor::new()),
+        );
+        let outcome = tools.execute(
+            &ToolCall {
+                id: "call-track".into(),
+                name: "track_promise".into(),
+                input,
+            },
+            &ToolContext {
+                bundle_id: "agent".into(),
+                session_id: SAM_SESSION.into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+            },
+        );
+        assert!(!outcome.is_error, "{}", outcome.content);
+        serde_json::from_str(&outcome.content).unwrap()
+    }
+
+    /// The ids of the open obligations owed to Sam.
+    fn open_for_sam(&self) -> Vec<String> {
+        self.daemon
+            .arc_store()
+            .unwrap()
+            .list(KIND_OBLIGATIONS)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                lifecycle_open(KIND_OBLIGATIONS, &r.body) == Some(true)
+                    && r.body["origin"]["friendId"] == "friend-sam"
+            })
+            .map(|r| r.id)
+            .collect()
     }
 
     /// The turn context the model was shown with the person's message on model call `call`.
@@ -870,4 +922,172 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
     // A session with nothing said yet has nothing to reflect on.
     let quiet = c.daemon.reflect_session("imessage:chat-quiet").unwrap();
     assert!(quiet.episodes_saved.is_empty() && quiet.promises.is_empty());
+}
+
+const TEAMS: &str = "Tell Sam when the Teams sense is live";
+
+/// What reflection opened before it checked for repeats: a promise said in passing in another
+/// session, still open.
+fn older_repeat(c: &Conversation, id: &str, content: &str) {
+    let body = json!({
+        "id": id,
+        "origin": {"friendId": "friend-sam", "channel": "imessage", "key": "imessage:chat-older"},
+        "sourceProvenance": {"kind": "agent_promise", "source": "reflection", "ref": "imessage:chat-older#1"},
+        "content": content,
+        "status": "pending",
+        "createdAt": "2026-12-17T10:00:00Z",
+        "updatedAt": "2026-12-17T10:00:00Z",
+    });
+    c.daemon
+        .arc_store()
+        .unwrap()
+        .put_record(KIND_OBLIGATIONS, id, &body)
+        .unwrap();
+}
+
+/// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
+/// in turn after turn. Sam's open items hold one promise, and closing it closes every repeat.
+#[test]
+fn a_tracked_promise_and_its_casual_repeats_are_one_open_item_and_close_together() {
+    let c = Conversation::new(&[
+        "On it. I'll tell you when the Teams sense is live.",
+        "Still wiring it up. I'll tell ya when the Teams sense is live!",
+        "Almost there. I will tell you once the Teams sense is live.",
+        "Nothing else for now.",
+    ]);
+    let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
+    let tracked = tracked["id"].as_str().unwrap().to_string();
+    c.sam_says("Can you hook up Teams?");
+    c.sam_says("How is Teams going?");
+    c.sam_says("Teams yet?");
+
+    let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
+    assert_eq!(reflected.promises.len(), 3, "{reflected:?}");
+    assert!(reflected.obligations_opened.is_empty(), "{reflected:?}");
+    assert_eq!(reflected.obligations_covered.len(), 3, "{reflected:?}");
+    assert!(
+        reflected
+            .obligations_covered
+            .values()
+            .all(|by| *by == tracked),
+        "{reflected:?}"
+    );
+    assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
+    let store = c.daemon.arc_store().unwrap();
+    let repeat = &reflected.promises[1].id;
+    let dropped = store
+        .get_record(KIND_OBLIGATIONS, repeat)
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(dropped["status"], "dropped");
+    assert_eq!(dropped["duplicateOf"], json!(tracked));
+    assert_eq!(dropped["latestNote"], format!("same promise as {tracked}"));
+    c.sam_says("Anything else?");
+    let ctx = c.turn_context(3);
+    assert!(ctx.contains("open_items (1"), "{ctx}");
+    let reflected_events = events(&c.daemon, "daemon", "session_reflected");
+    assert_eq!(reflected_events[0].attrs["obligations_covered"], json!(3));
+
+    // A repeat opened before reflection checked for them closes with the promise it repeats.
+    older_repeat(
+        &c,
+        "prom-older",
+        "I'll ping you once the Teams sense is live.",
+    );
+    let done = c.track(json!({"action": "done", "id": tracked}));
+    assert_eq!(done["as"], "done", "{done}");
+    assert_eq!(done["alsoClosed"], json!(["prom-older"]), "{done}");
+    let older = store
+        .get_record(KIND_OBLIGATIONS, "prom-older")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(older["status"], "fulfilled");
+    assert_eq!(older["latestNote"], format!("same promise as {tracked}"));
+    assert!(c.open_for_sam().is_empty(), "{:?}", c.open_for_sam());
+
+    // Closing it again sweeps a repeat left open since; with none left it changes nothing.
+    older_repeat(
+        &c,
+        "prom-older-2",
+        "I'll tell you when the Teams sense is live.",
+    );
+    let again = c.track(json!({"action": "cancel", "id": tracked}));
+    assert_eq!(again["alsoClosed"], json!(["prom-older-2"]), "{again}");
+    assert_eq!(again["note"], "already closed; closed its repeats");
+    let older = store
+        .get_record(KIND_OBLIGATIONS, "prom-older-2")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(
+        older["latestNote"],
+        format!("cancelled: same promise as {tracked}")
+    );
+    assert!(older["cancelledAt"].is_string(), "{older}");
+    let last = c.track(json!({"action": "done", "id": tracked}));
+    assert_eq!(last["note"], "already closed; nothing changed");
+    assert!(last.get("alsoClosed").is_none(), "{last}");
+    assert!(c.open_for_sam().is_empty());
+}
+
+/// A promise said in one session and reported kept in another with the same friend closes.
+#[test]
+fn a_promise_kept_line_closes_the_same_friends_promise_from_another_session() {
+    let c = Conversation::new(&[
+        "I'll tell you when the Teams sense is live.",
+        "Promise kept: told you the Teams sense is live.",
+    ]);
+    c.sam_says("Can you hook up Teams?");
+    let first = c.daemon.reflect_session(SAM_SESSION).unwrap();
+    assert_eq!(first.obligations_opened.len(), 1, "{first:?}");
+    let promise = first.obligations_opened[0].clone();
+    // A promise the agent tracks itself stays the agent's to close.
+    let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
+    let tracked = tracked["id"].as_str().unwrap().to_string();
+
+    let other = "imessage:chat-sam-work";
+    c.says(other, Some("friend-sam"), "Is Teams live?");
+    let kept = c.daemon.reflect_session(other).unwrap();
+    assert_eq!(
+        kept.obligations_fulfilled,
+        vec![promise.clone()],
+        "{kept:?}"
+    );
+    let closed = c
+        .daemon
+        .arc_store()
+        .unwrap()
+        .get_record(KIND_OBLIGATIONS, &promise)
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(closed["status"], "fulfilled");
+    assert_eq!(closed["latestNote"], format!("kept at {other}#1"));
+    assert_eq!(c.open_for_sam(), vec![tracked]);
+}
+
+/// A kept line closes only promises made before it in its own session, and only promises to
+/// the friend the turn was with.
+#[test]
+fn a_promise_kept_line_never_closes_a_later_promise_or_another_friends() {
+    let c = Conversation::new(&[
+        "Promise kept: told you the Teams sense is live.",
+        "I'll tell you when the Teams sense is live.",
+        "Promise kept: told you the Teams sense is live.",
+    ]);
+    c.sam_says("Is Teams live?");
+    c.sam_says("Tell me when the next Teams build is live.");
+    let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
+    assert_eq!(reflected.obligations_opened.len(), 1, "{reflected:?}");
+    assert!(reflected.obligations_fulfilled.is_empty(), "{reflected:?}");
+    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
+
+    // A turn with no friend: its kept line names no one whose promises it could close.
+    let stranger = "imessage:chat-unknown";
+    c.says(stranger, None, "Is Teams live?");
+    let none = c.daemon.reflect_session(stranger).unwrap();
+    assert!(none.obligations_fulfilled.is_empty(), "{none:?}");
+    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
 }

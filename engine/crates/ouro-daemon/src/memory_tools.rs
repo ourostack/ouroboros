@@ -18,6 +18,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
+use ouro_mind::reflection::same_promise;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -523,36 +524,31 @@ impl MemoryTools {
         if let Some(hit) = current.first()
             && hit.open == Some(false)
         {
-            let payload = json!({
+            let repeats = self.close_repeats(&id, &record.body, cancel, now_ms)?;
+            let mut payload = json!({
                 "already": cite(hit),
                 "id": id,
                 "promise": hit.title,
                 "note": "already closed; nothing changed",
             });
+            if !repeats.is_empty() {
+                self.after_write();
+                payload["note"] = json!("already closed; closed its repeats");
+                payload["alsoClosed"] = json!(repeats);
+            }
             return Ok(self.redacted_json(&payload));
         }
 
         let mut body = record.body.clone();
-        let Some(obj) = body.as_object_mut() else {
+        if !body.is_object() {
             return Err(format!(
                 "promise `{id}` is not a JSON object; inspect it with arc_query and repair it with \
                  arc_upsert"
             ));
-        };
-        let now = format_iso8601_utc(now_ms);
-        obj.insert("status".into(), json!("fulfilled"));
-        obj.insert("fulfilledAt".into(), json!(now));
-        obj.insert("updatedAt".into(), json!(now));
-        if cancel {
-            obj.insert("cancelledAt".into(), json!(now));
-            let reason = note.map_or_else(
-                || "cancelled".to_string(),
-                |n| format!("cancelled: {}", bounded_text(n)),
-            );
-            obj.insert("latestNote".into(), json!(reason));
-        } else if let Some(note) = note {
-            obj.insert("latestNote".into(), json!(bounded_text(note)));
         }
+        let now = format_iso8601_utc(now_ms);
+        let note = note.map(bounded_text);
+        crate::close_obligation(&mut body, &now, cancel, note.as_deref());
         let title = current
             .first()
             .map(|hit| hit.title.clone())
@@ -565,15 +561,44 @@ impl MemoryTools {
                 }
                 other => other.to_string(),
             })?;
+        let repeats = self.close_repeats(&id, &body, cancel, now_ms)?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "closed": cite_tag(KIND_OBLIGATIONS, &id, Some("fulfilled"), Some(false), now_ms),
             "as": if cancel { "cancelled" } else { "done" },
             "id": id,
             "promise": title,
         });
+        if !repeats.is_empty() {
+            payload["alsoClosed"] = json!(repeats);
+        }
         Ok(self.redacted_json(&payload))
+    }
+
+    /// Closes the open promises reflection extracted that say the same as promise `id` (`body`)
+    /// to the same friend: said again in passing, they close with it. Returns their ids.
+    fn close_repeats(
+        &self,
+        id: &str,
+        body: &Value,
+        cancel: bool,
+        now_ms: u64,
+    ) -> Result<Vec<String>, String> {
+        let (Some(friend), Some(content)) = (crate::owed_friend(body), body["content"].as_str())
+        else {
+            return Ok(Vec::new());
+        };
+        crate::close_reflected_repeats(
+            &self.store,
+            friend,
+            |other| same_promise(content, other),
+            None,
+            cancel,
+            &format!("same promise as {id}"),
+            now_ms,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -639,7 +664,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend from start to finish: `open` records it (with `friend`, `promise`, and an optional `due` ISO date or UTC date-time), `done` marks it kept, and `cancel` drops it when it no longer applies (both take the promise `id` or its `[obligation:<id> ...]` citation, plus an optional `note`). Open promises lead that friend's context, soonest due first, until they are closed, and closing a promise that is already closed only reports its status. Writes the obligation to state/ouro.db in the v1 shape (a cancelled promise is stored as fulfilled with `cancelledAt`), returns its citation, and requires Friend or Family trust. Use recall_memory with status `open` to find open promises, and record_episode for things that happened.",
+                "Track a promise I made to a friend from start to finish: `open` records it (with `friend`, `promise`, and an optional `due` ISO date or UTC date-time), `done` marks it kept, and `cancel` drops it when it no longer applies (both take the promise `id` or its `[obligation:<id> ...]` citation, plus an optional `note`). Open promises lead that friend's context, soonest due first, until they are closed, and closing a promise that is already closed only reports its status. Closing one also closes the promises reflection picked up from my saying the same thing in passing to that friend, listed in `alsoClosed`. Writes the obligation to state/ouro.db in the v1 shape (a cancelled promise is stored as fulfilled with `cancelledAt`), returns its citation, and requires Friend or Family trust. Use recall_memory with status `open` to find open promises, and record_episode for things that happened.",
                 json!({
                     "type": "object",
                     "required": ["action"],

@@ -35,8 +35,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, EpisodeRecord, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path,
-    export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
+    KIND_OBLIGATIONS_INNER, Record, RememberOutcome, TYPED_KINDS, TurnStart, Tx, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc, lifecycle_open, update_bundle_runtime_version,
 };
 use ouro_core::hooks::{HookRun, Hooks};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -58,7 +58,9 @@ use ouro_core::{
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::compaction::{FallbackReason, MidLoopTrigger};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
-use ouro_mind::reflection::{PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped};
+use ouro_mind::reflection::{
+    PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped, refers_to, same_promise,
+};
 use ouro_mind::{
     Bundle, BundleError, CompactionConfig, CompactionContext, CompactionError, CompactionReport,
     Compactor, ContextBudget, Diagnostic, FileTranscriptSink, KnownPerson, LaneName, PsycheConfig,
@@ -77,7 +79,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -384,7 +386,12 @@ pub struct SessionReflection {
     pub promises: Vec<PromiseCandidate>,
     /// Obligations opened now for promises the agent owes, each under its promise's id.
     pub obligations_opened: Vec<String>,
-    /// Obligations reflection opened earlier whose promises these turns kept, now `fulfilled`.
+    /// Promises the agent owes that an open promise to the same friend already says, by
+    /// promise id: the id of the open one. Each is stored closed, as `dropped`.
+    pub obligations_covered: BTreeMap<String, String>,
+    /// Obligations reflection opened earlier whose promises these turns kept, now `fulfilled`:
+    /// this session's, and other sessions' promises to the same friend a `Promise kept:` line
+    /// here says.
     pub obligations_fulfilled: Vec<String>,
     /// Lines proposed for `psyche/TACIT.md` and `psyche/LORE.md` from lessons that recur across
     /// episodes, with what was held back. Nothing is written until someone applies one.
@@ -426,25 +433,117 @@ fn known_people(bundle_root: &Path) -> Vec<KnownPerson> {
         .collect()
 }
 
+/// What [`open_reflected_obligation`] did with a promise.
+#[derive(Debug, PartialEq, Eq)]
+enum Opened {
+    Now,
+    /// A record with its id is already there: opened by an earlier reflection, perhaps closed.
+    Before,
+    /// An open promise to the same friend already says it: that one's id.
+    Covered(String),
+}
+
+/// The friend an obligation is owed to: `origin.friendId`, as `track_promise` and reflection
+/// write it.
+fn owed_friend(body: &Value) -> Option<&str> {
+    body.pointer("/origin/friendId").and_then(Value::as_str)
+}
+
+fn from_reflection(body: &Value) -> bool {
+    body.pointer("/sourceProvenance/source")
+        .and_then(Value::as_str)
+        == Some("reflection")
+}
+
+/// The open obligations owed to `friend_id` whose wording `says` matches, the ones
+/// `track_promise` opened first.
+fn open_promises_to(
+    tx: &Tx<'_>,
+    friend_id: &str,
+    says: impl Fn(&str) -> bool,
+) -> ouro_arc::Result<Vec<Record>> {
+    let mut open: Vec<Record> = tx
+        .list_records(KIND_OBLIGATIONS)?
+        .into_iter()
+        .filter(|r| {
+            lifecycle_open(KIND_OBLIGATIONS, &r.body) == Some(true)
+                && owed_friend(&r.body) == Some(friend_id)
+                && r.body["content"].as_str().is_some_and(&says)
+        })
+        .collect();
+    open.sort_by_key(|r| from_reflection(&r.body));
+    Ok(open)
+}
+
+/// Closes an obligation body in the v1 shape: `fulfilled`, with `cancelledAt` when cancelled,
+/// and `note` (after `cancelled: ` when cancelled) as its latest note.
+fn close_obligation(body: &mut Value, now: &str, cancel: bool, note: Option<&str>) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.insert("status".into(), json!("fulfilled"));
+    obj.insert("fulfilledAt".into(), json!(now));
+    obj.insert("updatedAt".into(), json!(now));
+    let note = if cancel {
+        obj.insert("cancelledAt".into(), json!(now));
+        Some(note.map_or_else(|| "cancelled".into(), |n| format!("cancelled: {n}")))
+    } else {
+        note.map(str::to_string)
+    };
+    if let Some(note) = note {
+        obj.insert("latestNote".into(), json!(note));
+    }
+}
+
+/// Closes the open obligations reflection extracted for `friend_id` whose wording `says`
+/// matches, except those from `session`, noting `note`. Returns their ids.
+pub(crate) fn close_reflected_repeats(
+    arc: &ArcStore,
+    friend_id: &str,
+    says: impl Fn(&str) -> bool,
+    session: Option<&str>,
+    cancel: bool,
+    note: &str,
+    now_ms: u64,
+) -> ouro_arc::Result<Vec<String>> {
+    let now = format_utc_iso8601(now_ms);
+    arc.transaction(|tx| {
+        let mut closed = Vec::new();
+        for record in open_promises_to(tx, friend_id, says)? {
+            if !from_reflection(&record.body)
+                || session.is_some_and(|s| record.body.pointer("/origin/key") == Some(&json!(s)))
+            {
+                continue;
+            }
+            let mut body = record.body;
+            close_obligation(&mut body, &now, cancel, Some(note));
+            tx.cas_update(KIND_OBLIGATIONS, &record.id, record.generation, &body)?;
+            closed.push(record.id);
+        }
+        Ok(closed)
+    })
+}
+
 /// Opens the obligation for a promise the agent owes, under the promise's own id, in the shape
-/// `track_promise` writes, unless a record with that id is already there (opened by an earlier
-/// reflection, and perhaps closed since). Returns whether it was opened now.
+/// `track_promise` writes, unless a record with that id is already there or an open promise to
+/// the same friend already says it. A covered promise is stored `dropped`, naming the open
+/// one, so reflecting again never opens it.
 fn open_reflected_obligation(
     arc: &ArcStore,
     promise: &PromiseCandidate,
     now_ms: u64,
-) -> Result<bool> {
+) -> Result<Opened> {
     let now = format_utc_iso8601(now_ms);
     let channel = promise
         .session_id
         .split_once(':')
         .map_or("session", |(channel, _)| channel);
     let mut origin = serde_json::Map::new();
-    if let Some(friend_id) = promise
+    let friend = promise
         .counterparty
         .as_ref()
-        .and_then(|person| person.friend_id.as_deref())
-    {
+        .and_then(|person| person.friend_id.as_deref());
+    if let Some(friend_id) = friend {
         origin.insert("friendId".into(), json!(friend_id));
     }
     origin.insert("channel".into(), json!(channel));
@@ -473,10 +572,20 @@ fn open_reflected_obligation(
     }
     arc.transaction(|tx| {
         if tx.get_record(KIND_OBLIGATIONS, &promise.id)?.is_some() {
-            return Ok(false);
+            return Ok(Opened::Before);
+        }
+        let says = |content: &str| same_promise(&promise.quoted_snippet, content);
+        let covering = match friend {
+            Some(friend_id) => open_promises_to(tx, friend_id, says)?.into_iter().next(),
+            None => None,
+        };
+        if let Some(open) = &covering {
+            body["status"] = json!("dropped");
+            body["duplicateOf"] = json!(open.id);
+            body["latestNote"] = json!(format!("same promise as {}", open.id));
         }
         tx.put_record(KIND_OBLIGATIONS, &promise.id, &body)?;
-        Ok(true)
+        Ok(covering.map_or(Opened::Now, |open| Opened::Covered(open.id)))
     })
     .map_err(DaemonError::from)
 }
@@ -494,21 +603,13 @@ fn fulfil_reflected_obligation(
             return Ok(false);
         };
         let mut body = record.body;
-        let Some(obj) = body
-            .as_object_mut()
-            .filter(|obj| obj.get("status").and_then(Value::as_str) == Some("pending"))
-        else {
+        if body["status"] != "pending" {
             return Ok(false);
-        };
-        obj.insert("status".into(), json!("fulfilled"));
-        obj.insert("fulfilledAt".into(), json!(now));
-        obj.insert("updatedAt".into(), json!(now));
-        if let Some(turn) = promise.kept_at_turn {
-            obj.insert(
-                "latestNote".into(),
-                json!(format!("kept at {}#{turn}", promise.session_id)),
-            );
         }
+        let note = promise
+            .kept_at_turn
+            .map(|turn| format!("kept at {}#{turn}", promise.session_id));
+        close_obligation(&mut body, &now, false, note.as_deref());
         tx.cas_update(KIND_OBLIGATIONS, &promise.id, record.generation, &body)?;
         Ok(true)
     })
@@ -634,14 +735,36 @@ impl Reflector {
         }
         for promise in &reflection.promises {
             if promise.agent_owes() {
-                if open_reflected_obligation(arc, promise, now_ms)? {
-                    out.obligations_opened.push(promise.id.clone());
+                match open_reflected_obligation(arc, promise, now_ms)? {
+                    Opened::Now => out.obligations_opened.push(promise.id.clone()),
+                    Opened::Covered(by) => {
+                        out.obligations_covered.insert(promise.id.clone(), by);
+                    }
+                    Opened::Before => {}
                 }
             } else if promise.status == PromiseStatus::Kept
                 && fulfil_reflected_obligation(arc, promise, now_ms)?
             {
                 out.obligations_fulfilled.push(promise.id.clone());
             }
+        }
+        for closer in &reflection.closers {
+            let Some(friend_id) = closer
+                .counterparty
+                .as_ref()
+                .and_then(|p| p.friend_id.as_deref())
+            else {
+                continue;
+            };
+            out.obligations_fulfilled.extend(close_reflected_repeats(
+                arc,
+                friend_id,
+                |content| refers_to(&closer.quoted_snippet, content),
+                Some(session),
+                false,
+                &format!("kept at {session}#{}", closer.turn_index),
+                now_ms,
+            )?);
         }
         out.promises = reflection.promises;
         let recent: Vec<EpisodeRecord> = arc
@@ -660,6 +783,7 @@ impl Reflector {
         );
         if !(out.episodes_saved.is_empty()
             && out.obligations_opened.is_empty()
+            && out.obligations_covered.is_empty()
             && out.obligations_fulfilled.is_empty())
         {
             self.exporter.mark_dirty();
@@ -672,6 +796,7 @@ impl Reflector {
                 .attr("skipped", out.skipped.len())
                 .attr("promises", out.promises.len())
                 .attr("obligations_opened", out.obligations_opened.len())
+                .attr("obligations_covered", out.obligations_covered.len())
                 .attr("obligations_fulfilled", out.obligations_fulfilled.len())
                 .attr("psyche_proposals", out.psyche.proposals.len()),
         );
