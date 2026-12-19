@@ -297,7 +297,7 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
-        // The owner's quiet hours and idle reflection, from `agent.json`'s `scheduler` block.
+        // The owner's quiet hours, from `agent.json`'s `scheduler` block.
         let scheduler_config = SchedulerConfig::from_bundle(daemon.bundle());
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
@@ -1018,33 +1018,6 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             let asked = percent_decode(session);
             let session = state.daemon.canonical_session(&asked).into_owned();
             HttpResp::json(200, "OK", &cancel_turn(state, &session))
-        }
-        ("POST", ["v1", "sessions", id, "reflect"]) => {
-            let session = percent_decode(id);
-            let reflected = state.daemon.reflect_session(&session).and_then(|r| {
-                let payload = serde_json::to_value(&r)
-                    .map_err(|e| DaemonError::ControlApi(format!("reflection result: {e}")))?;
-                Ok((r, payload))
-            });
-            match reflected {
-                Ok((r, payload)) => {
-                    state.events.publish(
-                        "session_reflected",
-                        json!({
-                            "session": r.session,
-                            "episodes_saved": r.episodes_saved.len(),
-                            "promises": r.promises.len(),
-                            "psyche_proposals": r.psyche.proposals.len(),
-                        }),
-                        state.daemon.clock().now_ms(),
-                    );
-                    HttpResp::json(200, "OK", &payload)
-                }
-                Err(e @ DaemonError::Reflection(_)) => {
-                    HttpResp::err(400, "Bad Request", e.code(), &e.to_string())
-                }
-                Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
-            }
         }
         ("POST", ["v1", "backup"]) => {
             let body = match parse_json_body(&req.body) {
@@ -2265,15 +2238,6 @@ impl ControlClient {
     pub fn cancel_turn(&self, session: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
             &format!("/v1/turns/{}/cancel", percent_encode_segment(session)),
-            &json!({}),
-        ))
-    }
-
-    /// Reflects on `session`'s saved history (`POST /v1/sessions/{id}/reflect`): the episodes
-    /// saved, promises found, obligations opened or closed, and psyche lines proposed.
-    pub fn reflect_session(&self, session: &str) -> std::result::Result<Value, String> {
-        expect_200(self.post_turn(
-            &format!("/v1/sessions/{}/reflect", percent_encode_segment(session)),
             &json!({}),
         ))
     }

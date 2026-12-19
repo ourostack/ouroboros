@@ -112,9 +112,8 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
-# Scenario N: the quiet hours and idle reflection the owner sets in agent.json's `scheduler` block.
+# Scenario N: the quiet hours the owner sets in agent.json's `scheduler` block.
 QUIET_START_HOUR, QUIET_END_HOUR = 22, 7
-IDLE_REFLECTION_MINUTES = 15
 # Scenario O: the wait a rate-limiting provider asks for, and the note a turn sends the friend
 # on its first failure to reach the model (`ouro_sense_host::host`).
 RETRY_AFTER_SECONDS = 1
@@ -139,8 +138,8 @@ NOTE_TITLE = "Water the plants"
 FIX_CODES = ("state_dir_missing", "sense_token_permissions_loose", "habit_frontmatter_missing")
 # Scenario S: the friend's request, with an API key pasted in by mistake (`{key}`, made up at run
 # time by `planted_key`, so no key-shaped text sits in the repository), and the agent's promise,
-# which reflection's deterministic extractor keeps as an agent commitment due Friday. What the
-# owner's commands print shows the key as the redactor writes it (`ouro_core::redact`).
+# said in passing, which opens no obligation (only `track_promise` does). What the owner's
+# commands print shows the key as the redactor writes it (`ouro_core::redact`).
 PROMISE_ASK = "Can you send me the coffee order summary? The vendor key is {key}"
 PROMISE = "I'll send you the coffee order summary by Friday."
 REDACTED_KEY = "[REDACTED:anthropic]"
@@ -1143,10 +1142,9 @@ def habit_note(title: str, cadence: str, status: str) -> str:
 
 def scheduler_block(start_hour: int = QUIET_START_HOUR) -> Dict[str, Any]:
     """agent.json's `scheduler` block: quiet hours in UTC, so the gate's clock and the daemon's
-    agree wherever it runs, and idle reflection. A `start_hour` of 24 is the owner's typo."""
+    agree wherever it runs. A `start_hour` of 24 is the owner's typo."""
     return {
         "quietHours": {"startHour": start_hour, "endHour": QUIET_END_HOUR, "utcOffsetMinutes": 0},
-        "autoReflectIdleMinutes": IDLE_REFLECTION_MINUTES,
     }
 
 
@@ -3328,11 +3326,9 @@ def scenario_m(ctx: Context) -> ScenarioResult:
 
 def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
-    idle_ms = IDLE_REFLECTION_MINUTES * 60_000
 
     def expected(at_ms: int) -> Dict[str, Any]:
-        return {"quiet_hours": quiet_hours_status(QUIET_START_HOUR, QUIET_END_HOUR, 0, at_ms),
-                "auto_reflect_idle_ms": idle_ms}
+        return {"quiet_hours": quiet_hours_status(QUIET_START_HOUR, QUIET_END_HOUR, 0, at_ms)}
 
     def data_of(out: Any) -> Dict[str, Any]:
         data = out.get("data") if isinstance(out, dict) else None
@@ -3377,12 +3373,11 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         message = str(warning.get("message", ""))
         caught = typo["exit"] == 0 and warning.get("severity") == "warning" \
             and warning.get("actor") == "agent-runnable" and "startHour" in message \
-            and "24" in message and typo_scheduler == {"quiet_hours": None,
-                                                        "auto_reflect_idle_ms": idle_ms}
+            and "24" in message and typo_scheduler == {"quiet_hours": None}
         r.check("doctor_names_the_typo", caught,
                 "with `startHour: 24`, doctor --json named an agent-runnable "
-                "`scheduler_settings_invalid` warning, and status --json showed quiet hours off "
-                "and idle reflection on" if caught
+                "`scheduler_settings_invalid` warning, and status --json showed quiet hours off"
+                if caught
                 else f"with `startHour: 24`, doctor --json exited {typo['exit']} with diagnostics "
                      f"{json.dumps(typo_diags)[:400]}; status --json showed scheduler "
                      f"{json.dumps(typo_scheduler)}")
@@ -3397,8 +3392,8 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         r.check("status_shows_quiet_hours_live", live_view,
                 f"status --json shows the running daemon's settings, as its control API does: "
                 f"quiet hours {QUIET_START_HOUR:02}:00 to {QUIET_END_HOUR:02}:00 UTC "
-                f"({'on now, until ' + str(until) if quiet.get('active') else 'off now'}) and "
-                f"idle reflection after {IDLE_REFLECTION_MINUTES} min, with no warnings"
+                f"({'on now, until ' + str(until) if quiet.get('active') else 'off now'}), "
+                "with no warnings"
                 if live_view
                 else f"status --json exited {code}, daemon_running "
                      f"{data.get('daemon_running')!r}, {counts.get('warning')!r} warning(s), "
@@ -3802,13 +3797,10 @@ def scenario_s(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("S", TITLES["S"])
     key = planted_key()
     ask = PROMISE_ASK.format(key=key)
-    follow = "Thanks! Will the coffee order summary come by Friday?"
-    follow_answer = "Yes, you will have it by Friday."
     turn_key = imessage_turn_key("li-s-1")
     runs: Dict[str, Dict[str, Any]] = {}
     with World("S", ctx) as w:
         w.model.add_rule("promise", when_user_ends_with(ask), Reply(text=PROMISE))
-        w.model.add_rule("follow-up", when_user_ends_with(follow), Reply(text=follow_answer))
         w.start()
         # 1. The friend asks, with a key pasted in by mistake, and the agent promises.
         w.deliver("li-s-1", ask)
@@ -3823,45 +3815,20 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                           "data": cli_data(out), "text": text}
             return runs[name]
 
-        # 2. The owner finds the conversation, has the agent reflect on it, then looks up what
-        # it kept. Reflecting again must keep nothing twice.
+        # 2. The owner finds the conversation and lists the agent's promises.
         listed = owner("sessions", "sessions")
         shown = owner("show", "sessions", "--show", IMESSAGE_SESSION)
-        model_calls = len(w.model.requests)
-        reflected = owner("reflect", "reflect", IMESSAGE_SESSION)
-        again = owner("reflect_again", "reflect", IMESSAGE_SESSION)
-        model_calls = len(w.model.requests) - model_calls
         promised = owner("obligations", "obligations")
-        found = owner("memory_search", "memory", "search", "coffee")
-        # 3. The friend writes again: what reflection kept stays out of the turn until asked for.
-        w.deliver("li-s-2", follow)
-        answered = w.wait_reply("li-s-2", follow_answer)
-        asked = w.model.requests_where(when_user_ends_with(follow))
-        block = turn_context_block(asked[0].final_text()) if asked else None
         secrets = {**w.secrets(), "pasted key": key}
         transcript = (w.logs / "ouro-v2-cli.log").read_text(encoding="utf-8", errors="replace")
         sessions = dicts(listed["data"].get("sessions"))
         session = sessions[0] if len(sessions) == 1 else {}
         messages = [(m.get("role"), m.get("text")) for m in dicts(shown["data"].get("messages"))]
-        data = reflected["data"]
-        promises = dicts(data.get("promises"))
-        promise = promises[0] if len(promises) == 1 else {}
-        due = promise.get("dueHint") if isinstance(promise.get("dueHint"), dict) else {}
-        counterparty = promise.get("counterparty") \
-            if isinstance(promise.get("counterparty"), dict) else {}
-        saved = data.get("episodes_saved") if isinstance(data.get("episodes_saved"), list) else []
-        eid = saved[0] if len(saved) == 1 else None
         obligations = dicts(promised["data"].get("obligations"))
-        hits = dicts(found["data"].get("hits"))
-        episode = next((h for h in hits if eid is not None and h.get("id") == eid), {})
         r.metrics.update({
             "cli_exit": {name: run["exit"] for name, run in runs.items()},
             "sessions_listed": [s.get("id") for s in sessions],
-            "promises_found": [p.get("quotedSnippet") for p in promises],
-            "episodes_saved": saved,
-            "model_calls_while_reflecting": model_calls,
             "obligations_listed": [o.get("cite") for o in obligations],
-            "memory_hits": [h.get("cite") for h in hits],
         })
         r.check("promise_made", replied and settled and bubbles == [PROMISE],
                 "the friend asked for the summary with a key pasted in, got the agent's promise "
@@ -3882,63 +3849,15 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                 else f"sessions --json exited {listed['exit']} listing "
                      f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
                      f"showing {json.dumps(messages)[:400]}")
-        kept = reflected["exit"] == 0 and data.get("via") == "daemon" and model_calls == 0 \
-            and (reflected["out"].get("postcondition") or {}).get("holds") is True \
-            and promise.get("quotedSnippet") == PROMISE \
-            and promise.get("kind") == "agent_commitment" and promise.get("status") == "open" \
-            and promise.get("sessionId") == IMESSAGE_SESSION \
-            and is_count(promise.get("turnIndex"), 1) \
-            and counterparty.get("friendId") == FRIEND_ID and due.get("text") == "by Friday" \
-            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(due.get("resolved"))) is not None \
-            and eid is not None
-        r.check("reflect_keeps_the_promise", kept,
-                "reflect --json ran in the live daemon with no model call and kept 1 promise, "
-                "quoting the agent exactly: an open agent commitment to the friend from turn 1 "
-                f"of `{IMESSAGE_SESSION}`, due `by Friday` ({due.get('resolved')}), in the 1 "
-                "episode it saved" if kept
-                else f"reflect --json exited {reflected['exit']} via {data.get('via')!r} after "
-                     f"{model_calls} model call(s), promises {json.dumps(promises)[:600]}, "
-                     f"saved {saved}, postcondition "
-                     f"{json.dumps(reflected['out'].get('postcondition'))[:200]}")
-        skipped = dicts(again["data"].get("skipped"))
-        twice = again["exit"] == 0 and again["out"].get("summary") \
-            == f"reflected on session `{IMESSAGE_SESSION}`: nothing new to keep" \
-            and again["data"].get("promises") == [] \
-            and again["data"].get("episodes_saved") == [] and len(skipped) == 1 \
-            and skipped[0].get("reason") == "already_reflected" \
-            and eid is not None and skipped[0].get("existingId") == eid
-        r.check("reflect_keeps_nothing_twice", twice,
-                "a second reflect --json kept nothing new: it skipped the turns as already "
-                "reflected, in the episode the first saved" if twice
-                else f"a second reflect --json exited {again['exit']}: "
-                     f"{again['out'].get('summary')!r}, skipped {json.dumps(skipped)[:300]}")
         # Only track_promise opens an obligation (docs/design/obligations.md).
         listed_none = promised["exit"] == 0 and is_count(promised["data"].get("count"), 0) \
             and obligations == []
-        r.check("reflect_opens_no_obligation", listed_none,
-                "obligations --json listed no promise: a promise said in passing stays in the "
-                "episode, and only track_promise opens an obligation" if listed_none
+        r.check("a_promise_in_passing_opens_no_obligation", listed_none,
+                "obligations --json listed no promise: the harness keeps none the agent did not "
+                "track, and only track_promise opens an obligation" if listed_none
                 else f"obligations --json exited {promised['exit']}, count "
                      f"{promised['data'].get('count')!r}, listing "
                      f"{json.dumps(obligations)[:600]}")
-        episode_cite = str(episode.get("cite", ""))
-        searched = found["exit"] == 0 \
-            and episode_cite.startswith(f"[episode:{eid} ") \
-            and REDACTED_KEY in str(episode.get("title", "")) \
-            and episode.get("friend_ids") == [FRIEND_ID]
-        r.check("memory_search_finds_it", searched,
-                f"memory search coffee --json found the episode ({episode_cite}), which holds "
-                f"the promise and shows the key as {REDACTED_KEY}" if searched
-                else f"memory search coffee --json exited {found['exit']} with hits "
-                     f"{json.dumps(hits)[:800]}")
-        # Episodes are recalled on request (memory search, recall_memory), never injected.
-        quiet = answered and block is not None and "[episode:" not in block and key not in block
-        r.check("next_turn_injects_no_episode", quiet,
-                "the friend's next message reached the model with no episode in its turn "
-                "context and no pasted key, and the friend got the answer" if quiet
-                else f"answered: {answered}; the next turn's context was "
-                     f"{(block or '')[:900]!r}"
-                     + ("; it held the pasted key" if block and key in block else ""))
         leaked = shown_secrets(transcript, secrets)
         r.check("no_secret_shown", not leaked,
                 f"none of the {len(runs)} owner commands showed the pasted key or any of the "
@@ -4502,9 +4421,8 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     ask = "Can you send me the coffee order summary?"
     key = imessage_turn_key("li-y-1")
     counted = CORE_TABLES + ("turn_attempts",)
-    # What the owner backs up: the conversation reflection keeps, holding the promise, the habit
-    # the owner keeps paused and the friend's one turn.
-    want = {"episodes": 1, "obligations": 0, "cares": 0, "intentions": 0, "habits": 1}
+    # What the owner backs up: the habit the owner keeps paused and the friend's one turn.
+    want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 1}
     runs: Dict[str, Dict[str, Any]] = {}
     habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
     with World("Y", ctx, habits=habits) as w:
@@ -4523,11 +4441,10 @@ def scenario_y(ctx: Context) -> ScenarioResult:
         def listing(folder: Path) -> List[str]:
             return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
 
-        # 1. The friend asks, the agent promises, and the owner has it reflect on that.
+        # 1. The friend asks and the agent promises.
         w.deliver("li-y-1", ask)
         replied = w.wait_reply("li-y-1", PROMISE)
         settled = w.wait_turn_settled(key)
-        reflected = owner("reflect", "reflect", IMESSAGE_SESSION)
         # 2. With the agent running, the owner backs it up, lists the backups and verifies one.
         live = w.record_counts(counted)
         journals = w.journals([key])
@@ -4544,12 +4461,12 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             else {"error": "no file"}
         digest_after = sha256_file(path) if on_disk and path else None
         left = listing(backups)
-        # 3. A copy of it outside the bundle with the page holding its episode overwritten, as a
+        # 3. A copy of it outside the bundle with the page holding its habit overwritten, as a
         # torn write would leave it: verify must find it is no backup.
         name = path.name if path else ""
         damaged = w.root / "damaged" / (name or "missing.db")
         damaged.parent.mkdir()
-        page = table_page(path, "episodes") if on_disk and path else None
+        page = table_page(path, "habits") if on_disk and path else None
         if page is not None and path:
             damaged.write_bytes(damage_page(path.read_bytes(), page))
         refused = owner("verify_damaged", "backup", "verify", str(damaged))
@@ -4577,15 +4494,11 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             if isinstance(rdata.get("problems"), list) else rdata.get("problems"),
         })
         core = {t: live.get(t) for t in CORE_TABLES}
-        rdata_saved = reflected["data"].get("episodes_saved")
-        kept = replied and settled and reflected["exit"] == 0 \
-            and isinstance(rdata_saved, list) and len(rdata_saved) == 1 \
-            and core == want and live.get("turn_attempts") == 1
+        kept = replied and settled and core == want and live.get("turn_attempts") == 1
         r.check("records_to_back_up", kept,
-                "the friend got the agent's promise, and reflect --json kept it: the live store "
-                f"holds {core} and 1 turn" if kept
-                else f"the friend got the promise: {replied}, its turn settled: {settled}; "
-                     f"reflect --json exited {reflected['exit']}, saving {rdata_saved}; the "
+                f"the friend got the agent's promise, and the live store holds {core} and 1 turn"
+                if kept
+                else f"the friend got the promise: {replied}, its turn settled: {settled}; the "
                      f"live store holds {live}")
         in_folder = path is not None and path.parent.resolve() == backups.resolve() \
             and BACKUP_NAME.fullmatch(name) is not None
@@ -4650,7 +4563,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             and rdata.get("ok") is False and isinstance(problems, list) and bool(problems) \
             and beside == [damaged.name]
         r.check("verify_flags_a_damaged_copy", flagged,
-                f"a copy with the page holding the episode (page {page}) overwritten failed "
+                f"a copy with the page holding the habit (page {page}) overwritten failed "
                 f"backup verify --json with exit {DOCTOR_FINDINGS_EXIT}: "
                 f"{str(problems[0])[:160]!r}, writing nothing beside it" if flagged
                 else f"backup verify --json on a copy with page {page} overwritten exited "
@@ -4720,7 +4633,7 @@ TITLES = {
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
-    "S": "Reflection keeps a promise the owner's commands then find, with a pasted key redacted",
+    "S": "The owner's commands find a conversation and open no promise, with a pasted key redacted",
     "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
     "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
     "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",

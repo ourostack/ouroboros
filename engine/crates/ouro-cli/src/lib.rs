@@ -651,33 +651,6 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 sessions --limit 5 --json",
     },
     Command {
-        name: "reflect",
-        aliases: &[],
-        summary: "Reflect on a saved session without a model call: save episodes with the promises in them, propose psyche lines",
-        effect: AxEffect::Private,
-        read_only: false,
-        protocol: false,
-        args: &[Arg {
-            name: "session-id",
-            description: "The saved session to reflect on, as `ouro-v2 sessions` lists it",
-            required: true,
-            rest: false,
-            listed_by: Some("sessions"),
-        }],
-        flags: &[BUNDLE, AGENT],
-        refusals: &[
-            "agent_not_found",
-            "bundle_unreadable",
-            "bundle_not_ready",
-            "session_not_found",
-            "history_unreadable",
-            "reflection_failed",
-            "arc_store_error",
-            "control_api_error",
-        ],
-        example: "ouro-v2 reflect cli --json",
-    },
-    Command {
         name: "friction add",
         aliases: &[],
         summary: "Record friction in desk/_friction/ as the agent's report_friction tool does: deduplicated by fingerprint, reopened if it was closed, secrets redacted",
@@ -1293,7 +1266,7 @@ fn names_arg(arg: &Arg, flag: &str) -> bool {
 }
 
 /// The refusal for a command run without a word it needs. When the word came as a flag
-/// (`reflect --session cli`), the fix is the command with the word in its place.
+/// (`backup verify --path x.db`), the fix is the command with the word in its place.
 fn missing_arg(
     command: &Command,
     spec: &Arg,
@@ -1565,35 +1538,21 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
 pub type Stdout = Option<Box<dyn Write + Send>>;
 
 /// The `status` line for the scheduler's settings (`scheduler` in the status JSON), or `None`
-/// while quiet hours and idle reflection are both off.
+/// while quiet hours are off.
 fn scheduler_line(scheduler: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(quiet) = scheduler.get("quiet_hours").filter(|q| q.is_object()) {
-        let hour = |key: &str| quiet[key].as_u64().unwrap_or_default();
-        let now = if quiet["active"] == json!(true) {
-            ", quiet now"
-        } else {
-            ""
-        };
-        parts.push(format!(
-            "quiet hours {:02}:00 to {:02}:00 ({}){now}",
-            hour("start_hour"),
-            hour("end_hour"),
-            utc_offset_label(quiet["utc_offset_minutes"].as_i64().unwrap_or_default())
-        ));
-    }
-    if let Some(ms) = scheduler
-        .get("auto_reflect_idle_ms")
-        .and_then(Value::as_u64)
-    {
-        let wait = if ms % 60_000 == 0 {
-            format!("{} min", ms / 60_000)
-        } else {
-            format!("{} s", ms.div_ceil(1_000))
-        };
-        parts.push(format!("idle reflection after {wait}"));
-    }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    let quiet = scheduler.get("quiet_hours").filter(|q| q.is_object())?;
+    let hour = |key: &str| quiet[key].as_u64().unwrap_or_default();
+    let now = if quiet["active"] == json!(true) {
+        ", quiet now"
+    } else {
+        ""
+    };
+    Some(format!(
+        "quiet hours {:02}:00 to {:02}:00 ({}){now}",
+        hour("start_hour"),
+        hour("end_hour"),
+        utc_offset_label(quiet["utc_offset_minutes"].as_i64().unwrap_or_default())
+    ))
 }
 
 /// `UTC`, or the offset from it as `UTC-08:00` or `UTC+05:30`.
@@ -3011,7 +2970,7 @@ fn execute(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
-                    // Only while quiet hours or idle reflection is on.
+                    // Only while quiet hours are on.
                     if let Some(line) = scheduler_line(&data["scheduler"]) {
                         lines.push(format!("  scheduler: {line}"));
                     }
@@ -3783,7 +3742,6 @@ fn execute(
         "memory search" => memory_cli::search(p, &daemon, &agent),
         "obligations" => memory_cli::obligations(p, &daemon, &agent),
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
-        "reflect" => memory_cli::reflect(p, &daemon),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),
@@ -4304,35 +4262,22 @@ mod tests {
             json!({"start_hour": 22, "end_hour": 7, "utc_offset_minutes": offset,
                    "active": active, "ends_at_ms": if active { json!(1) } else { Value::Null }})
         };
-        // Both off, or a daemon too old to say: no line.
-        let off = json!({"quiet_hours": null, "auto_reflect_idle_ms": null});
+        // Off, or a daemon too old to say: no line.
+        let off = json!({"quiet_hours": null});
         assert_eq!(scheduler_line(&off), None);
         assert_eq!(scheduler_line(&Value::Null), None);
 
         assert_eq!(
-            scheduler_line(
-                &json!({"quiet_hours": quiet(-480, false), "auto_reflect_idle_ms": null})
-            )
-            .as_deref(),
+            scheduler_line(&json!({"quiet_hours": quiet(-480, false)})).as_deref(),
             Some("quiet hours 22:00 to 07:00 (UTC-08:00)")
         );
         assert_eq!(
-            scheduler_line(
-                &json!({"quiet_hours": quiet(330, true), "auto_reflect_idle_ms": 900_000})
-            )
-            .as_deref(),
-            Some("quiet hours 22:00 to 07:00 (UTC+05:30), quiet now; idle reflection after 15 min")
+            scheduler_line(&json!({"quiet_hours": quiet(330, true)})).as_deref(),
+            Some("quiet hours 22:00 to 07:00 (UTC+05:30), quiet now")
         );
         assert_eq!(
-            scheduler_line(&json!({"quiet_hours": quiet(0, true), "auto_reflect_idle_ms": null}))
-                .as_deref(),
+            scheduler_line(&json!({"quiet_hours": quiet(0, true)})).as_deref(),
             Some("quiet hours 22:00 to 07:00 (UTC), quiet now")
-        );
-        // A host may set idle reflection to a time that is not whole minutes.
-        assert_eq!(
-            scheduler_line(&json!({"quiet_hours": null, "auto_reflect_idle_ms": 90_000}))
-                .as_deref(),
-            Some("idle reflection after 90 s")
         );
         assert_eq!(utc_offset_label(-720), "UTC-12:00");
         assert_eq!(utc_offset_label(840), "UTC+14:00");

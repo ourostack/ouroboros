@@ -8,8 +8,6 @@
 //!   rollback that leaves original files byte-identical.
 //! * [`export_snapshots`] / [`rebuild_from_snapshots`]: the deterministic, git-synced `arc/`
 //!   snapshot and its second-machine rebuild; [`assert_state_ignored`] guards `state/`.
-//! * [`EpisodeRecord`] / [`ArcStore::remember_episode`]: episodes in v1's shape, each reflected
-//!   memory stored once (by id, content fingerprint and session turns).
 //! * [`ArcStore::backup_to`] / [`ArcStore::online_backup`]: a verified, single-file copy of the
 //!   live database taken while the daemon keeps writing, with SHA-256, `PRAGMA integrity_check`
 //!   and retention under `state/backups/`.
@@ -17,7 +15,6 @@
 mod backoff;
 mod backup;
 mod bundle;
-mod episodes;
 mod error;
 mod export;
 mod fts;
@@ -41,9 +38,6 @@ pub use backup::{
 };
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
-};
-pub use episodes::{
-    DuplicateReason, EPISODE_KINDS, EpisodeOrigin, EpisodeRecord, RememberOutcome, SALIENCE_LEVELS,
 };
 pub use error::{ArcError, Result};
 pub use export::{

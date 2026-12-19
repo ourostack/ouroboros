@@ -35,10 +35,10 @@ use crate::tools::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
-    ArcError, ArcStore, DebouncedSnapshotExporter, EpisodeRecord, ExportOptions, ExportReceipt,
+    ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path,
-    export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
+    KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
+    import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -59,11 +59,8 @@ use ouro_core::{
 };
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
-use ouro_mind::reflection::{PromiseCandidate, PsycheTarget, SkipReason, Skipped};
 use ouro_mind::{
-    Bundle, BundleError, ContextBudget, Diagnostic, KnownPerson, LaneName, PsycheConfig,
-    PsycheReview, ReflectionConfig, ReflectionWindow, RepairActor, Severity,
-    propose_psyche_updates, reflect, trim_messages,
+    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
 };
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
@@ -81,8 +78,7 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -158,8 +154,6 @@ pub enum DaemonError {
     UnknownAction(String),
     #[error("invalid action input: {0}")]
     InvalidActionInput(String),
-    #[error("reflection failed: {0}")]
-    Reflection(#[from] ouro_mind::ReflectionError),
 }
 
 impl DaemonError {
@@ -180,7 +174,6 @@ impl DaemonError {
             Self::ControlApi(_) => "control_api_error",
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
-            Self::Reflection(_) => "reflection_failed",
         }
     }
 }
@@ -356,437 +349,6 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
         }
     }
     delivered
-}
-
-/// How many of the newest episodes [`Daemon::reflect_session`] checks a session's content
-/// against, besides the session's own, and reviews for lessons that recur.
-const REFLECTION_RECENT_EPISODES: usize = 200;
-
-/// What [`Daemon::reflect_session`] kept from a session, what it found and what it proposes.
-/// Reflecting again keeps nothing twice: with nothing new said, `episodes_saved` and `promises`
-/// come back empty. Promises are kept in the episodes only; the agent opens the ones it means
-/// to keep with `track_promise` (docs/design/obligations.md).
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
-pub struct SessionReflection {
-    pub session: String,
-    /// Episodes stored now, by id, in turn order.
-    pub episodes_saved: Vec<String>,
-    /// Stretches of turns that gave no new episode, and why: an episode already covers them or
-    /// holds the same content (`existing_id`), or nothing in them was worth keeping.
-    pub skipped: Vec<Skipped>,
-    /// Promises in the turns reflected now, and earlier promises those turns kept, each quoted
-    /// from its turn and cited as `<session>#<turn>`.
-    pub promises: Vec<PromiseCandidate>,
-    /// Lines proposed for `psyche/TACIT.md` and `psyche/LORE.md` from lessons that recur across
-    /// episodes, with what was held back. Nothing is written until someone applies one.
-    pub psyche: PsycheReview,
-}
-
-/// The people reflection recognizes by name: each `friends/*.json` record (its `id`, else its
-/// file name) under its `name` and, for a name of several words, its first word too.
-fn known_people(bundle_root: &Path) -> Vec<KnownPerson> {
-    fn text<'v>(record: &'v Value, key: &str) -> Option<&'v str> {
-        record
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-    let Ok(dir) = std::fs::read_dir(bundle_root.join("friends")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = dir.flatten().map(|entry| entry.path()).collect();
-    files.sort();
-    files
-        .iter()
-        .filter(|path| {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        })
-        .filter_map(|path| {
-            let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-            let id = text(&record, "id").or_else(|| path.file_stem()?.to_str())?;
-            let name = text(&record, "name")?;
-            let mut names = vec![name.to_string()];
-            if let Some(first) = name.split_whitespace().next().filter(|f| *f != name) {
-                names.push(first.to_string());
-            }
-            Some(KnownPerson::new(id, names))
-        })
-        .collect()
-}
-
-/// Why a reflection runs: someone asked, or the daemon reflects on its own
-/// (`reflection.auto` in `agent.json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReflectionTrigger {
-    /// [`Daemon::reflect_session`], as `POST /v1/sessions/:id/reflect` calls it.
-    Request,
-    /// The session stayed quiet for `reflection.idleSeconds` after a turn.
-    Idle,
-}
-
-impl ReflectionTrigger {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Request => "request",
-            Self::Idle => "idle",
-        }
-    }
-}
-
-/// How long a session stays quiet after a turn before the daemon reflects on it unasked, unless
-/// `agent.json` says otherwise (`reflection.idleSeconds`).
-const DEFAULT_REFLECTION_IDLE: Duration = Duration::from_secs(300);
-
-/// The longest quiet spell `reflection.idleSeconds` can ask for: a week.
-const MAX_REFLECTION_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// Reflections the background thread holds at most. One more is dropped and reported
-/// (`auto_reflection_dropped`): the turns stay unreflected only until the next boundary reads
-/// them, since reflection takes every turn no episode covers yet.
-const MAX_PENDING_REFLECTIONS: usize = 16;
-
-/// Whether the daemon reflects on its own: `reflection` in `agent.json`,
-/// `{"auto": true, "idleSeconds": 300}`. Off unless `auto` is `true`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AutoReflection {
-    enabled: bool,
-    /// How long a session stays quiet after its last turn before it is reflected on.
-    idle: Duration,
-}
-
-impl AutoReflection {
-    fn from_bundle(bundle_root: &Path) -> Self {
-        let raw: Value = std::fs::read_to_string(bundle_root.join("agent.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or(Value::Null);
-        let config = &raw["reflection"];
-        Self {
-            enabled: config["auto"].as_bool() == Some(true),
-            idle: config["idleSeconds"]
-                .as_u64()
-                .map_or(DEFAULT_REFLECTION_IDLE, Duration::from_secs)
-                .min(MAX_REFLECTION_IDLE),
-        }
-    }
-}
-
-/// What reflecting on a session needs, held apart from the [`Daemon`] so the background
-/// reflection thread can reflect too.
-struct Reflector {
-    arc: Arc<ArcStore>,
-    exporter: Arc<DebouncedSnapshotExporter>,
-    bundle_root: PathBuf,
-    clock: Arc<dyn Clock>,
-    sink: Arc<MemorySink>,
-}
-
-impl Reflector {
-    /// Reflects on `history`, the whole of `session` as saved at some moment, numbering its
-    /// turns from 0: stores the episodes worth keeping and proposes psyche lines.
-    fn reflect_history(
-        &self,
-        session: &str,
-        history: &[Message],
-        trigger: ReflectionTrigger,
-    ) -> Result<SessionReflection> {
-        let arc = self.arc.as_ref();
-        let now_ms = self.clock.now_ms();
-        let mut existing: Vec<EpisodeRecord> = arc
-            .session_episodes(session)?
-            .into_iter()
-            .map(|record| record.body)
-            .collect();
-        for record in arc.recent_episodes(REFLECTION_RECENT_EPISODES)? {
-            if !existing.iter().any(|e| e.id == record.body.id) {
-                existing.push(record.body);
-            }
-        }
-        let people = known_people(&self.bundle_root);
-        let window = ReflectionWindow::new(session, 0, history, now_ms).with_known_people(&people);
-        let reflection = reflect(&window, &existing, &ReflectionConfig::default())?;
-        let mut out = SessionReflection {
-            session: session.to_string(),
-            skipped: reflection.skipped,
-            ..SessionReflection::default()
-        };
-        for draft in &reflection.episodes {
-            match arc.remember_episode(&draft.to_record())? {
-                RememberOutcome::Stored { id } => out.episodes_saved.push(id),
-                RememberOutcome::Duplicate {
-                    existing_id,
-                    reason,
-                } => out.skipped.push(Skipped {
-                    turns: draft.turns,
-                    reason: match reason {
-                        ouro_arc::DuplicateReason::SameContent => SkipReason::SameContent,
-                        _ => SkipReason::AlreadyReflected,
-                    },
-                    existing_id: Some(existing_id),
-                }),
-            }
-        }
-        out.promises = reflection.promises;
-        let recent: Vec<EpisodeRecord> = arc
-            .recent_episodes(REFLECTION_RECENT_EPISODES)?
-            .into_iter()
-            .map(|record| record.body)
-            .collect();
-        let psyche = |target: PsycheTarget| {
-            std::fs::read_to_string(self.bundle_root.join(target.path())).unwrap_or_default()
-        };
-        out.psyche = propose_psyche_updates(
-            &recent,
-            &psyche(PsycheTarget::Tacit),
-            &psyche(PsycheTarget::Lore),
-            &PsycheConfig::default(),
-        );
-        if !out.episodes_saved.is_empty() {
-            self.exporter.mark_dirty();
-        }
-        self.sink.emit(
-            TelemetryEvent::new("daemon", "session_reflected", Level::Info, now_ms)
-                .attr("session_id", session)
-                .attr("trigger", trigger.as_str())
-                .attr("episodes_saved", out.episodes_saved.len())
-                .attr("skipped", out.skipped.len())
-                .attr("promises", out.promises.len())
-                .attr("psyche_proposals", out.psyche.proposals.len()),
-        );
-        Ok(out)
-    }
-}
-
-/// A reflection the background thread owes: a copy of a session's history, to read once `due`.
-struct PendingReflection {
-    session: String,
-    history: Vec<Message>,
-    trigger: ReflectionTrigger,
-    due: Instant,
-}
-
-#[derive(Default)]
-struct ReflectionQueue {
-    pending: Vec<PendingReflection>,
-    /// Whether the thread is reflecting now.
-    busy: bool,
-    closed: bool,
-}
-
-/// The reflections the daemon runs on its own (`reflection.auto`), one at a time on one
-/// background thread, so no turn waits for one.
-///
-/// After each turn it gets the saved history, and runs it once the session has been quiet for the
-/// idle time: a later turn of the same session replaces the copy and starts the wait again, so
-/// one quiet stretch makes one episode. Reflecting twice stores nothing twice. A queue
-/// already holding [`MAX_PENDING_REFLECTIONS`] drops the new copy and reports it. Dropping the
-/// daemon ends the thread; what is still waiting is read at the next boundary instead.
-struct AutoReflector {
-    queue: Mutex<ReflectionQueue>,
-    changed: Condvar,
-    idle: Duration,
-    sink: Arc<MemorySink>,
-    clock: Arc<dyn Clock>,
-}
-
-impl AutoReflector {
-    fn start(reflector: Reflector, idle: Duration) -> Arc<Self> {
-        let this = Arc::new(Self {
-            queue: Mutex::default(),
-            changed: Condvar::new(),
-            idle,
-            sink: Arc::clone(&reflector.sink),
-            clock: Arc::clone(&reflector.clock),
-        });
-        let worker = Arc::clone(&this);
-        let spawned = std::thread::Builder::new()
-            .name("ouro-reflection".into())
-            .spawn(move || worker.work(&reflector));
-        if let Err(error) = spawned {
-            this.lock().closed = true;
-            this.sink.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "auto_reflection_unavailable",
-                    Level::Warn,
-                    this.clock.now_ms(),
-                )
-                .attr("error", error.to_string()),
-            );
-        }
-        this
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ReflectionQueue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Queues a reflection on `history`, the whole of `session`. Returns whether it is queued.
-    fn submit(&self, session: &str, history: Vec<Message>, trigger: ReflectionTrigger) -> bool {
-        let now = Instant::now();
-        let mut queue = self.lock();
-        let held = |queue: &ReflectionQueue, trigger| {
-            queue
-                .pending
-                .iter()
-                .position(|p| p.session == session && p.trigger == trigger)
-        };
-        let closed = queue.closed;
-        let queued = if closed {
-            false
-        } else {
-            match trigger {
-                // The newest quiet copy replaces the one before it and waits the idle time again.
-                ReflectionTrigger::Idle => match held(&queue, trigger) {
-                    Some(i) => {
-                        queue.pending[i].history = history;
-                        queue.pending[i].due = now + self.idle;
-                        true
-                    }
-                    None => self.push(&mut queue, session, history, trigger, now + self.idle),
-                },
-                // The copy holds every turn a waiting quiet copy holds, word for word.
-                _ => {
-                    if let Some(i) = held(&queue, ReflectionTrigger::Idle) {
-                        queue.pending.remove(i);
-                    }
-                    self.push(&mut queue, session, history, trigger, now)
-                }
-            }
-        };
-        drop(queue);
-        if queued {
-            self.changed.notify_all();
-        } else {
-            self.sink.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "auto_reflection_dropped",
-                    Level::Warn,
-                    self.clock.now_ms(),
-                )
-                .attr("session_id", session)
-                .attr("trigger", trigger.as_str())
-                .attr("reason", if closed { "stopped" } else { "queue_full" }),
-            );
-        }
-        queued
-    }
-
-    fn push(
-        &self,
-        queue: &mut ReflectionQueue,
-        session: &str,
-        history: Vec<Message>,
-        trigger: ReflectionTrigger,
-        due: Instant,
-    ) -> bool {
-        if queue.pending.len() >= MAX_PENDING_REFLECTIONS {
-            return false;
-        }
-        queue.pending.push(PendingReflection {
-            session: session.to_string(),
-            history,
-            trigger,
-            due,
-        });
-        true
-    }
-
-    /// The thread: runs each reflection once it is due, earliest first, until the queue closes.
-    fn work(&self, reflector: &Reflector) {
-        loop {
-            let job = {
-                let mut queue = self.lock();
-                loop {
-                    if queue.closed {
-                        return;
-                    }
-                    let now = Instant::now();
-                    let next = queue
-                        .pending
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, p)| p.due)
-                        .map(|(i, p)| (i, p.due));
-                    queue = match next {
-                        Some((i, due)) if due <= now => {
-                            queue.busy = true;
-                            break queue.pending.remove(i);
-                        }
-                        Some((_, due)) => {
-                            self.changed
-                                .wait_timeout(queue, due.saturating_duration_since(now))
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .0
-                        }
-                        None => self
-                            .changed
-                            .wait(queue)
-                            .unwrap_or_else(PoisonError::into_inner),
-                    };
-                }
-            };
-            if let Err(error) = reflector.reflect_history(&job.session, &job.history, job.trigger) {
-                self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "auto_reflection_failed",
-                        Level::Warn,
-                        self.clock.now_ms(),
-                    )
-                    .attr("session_id", job.session.as_str())
-                    .attr("trigger", job.trigger.as_str())
-                    .attr("error", error.to_string()),
-                );
-            }
-            self.lock().busy = false;
-            self.changed.notify_all();
-        }
-    }
-
-    /// Blocks until nothing is waiting or running, or `timeout` passes. Returns whether it
-    /// settled.
-    fn settle(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let mut queue = self.lock();
-        while !queue.closed && (queue.busy || !queue.pending.is_empty()) {
-            queue = match deadline {
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return false;
-                    }
-                    self.changed
-                        .wait_timeout(queue, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-                None => self
-                    .changed
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner),
-            };
-        }
-        true
-    }
-
-    fn close(&self) {
-        self.lock().closed = true;
-        self.changed.notify_all();
-    }
-}
-
-/// The daemon's hold on its reflection thread: dropping it, with the daemon, ends the thread.
-struct AutoReflectorHandle(Arc<AutoReflector>);
-
-impl Drop for AutoReflectorHandle {
-    fn drop(&mut self) {
-        self.0.close();
-    }
 }
 
 struct SharedState {
@@ -1002,10 +564,6 @@ pub struct Daemon {
     lane_lookup: Mutex<CredentialLookup>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
-    /// `reflection` in `agent.json`, read on first use.
-    auto_reflection: OnceLock<AutoReflection>,
-    /// The reflection thread, started on first use when `reflection.auto` is on.
-    auto_reflector: OnceLock<AutoReflectorHandle>,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
@@ -2139,8 +1697,6 @@ impl Daemon {
             lanes: Arc::new(Mutex::new(None)),
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
-            auto_reflection: OnceLock::new(),
-            auto_reflector: OnceLock::new(),
         })
     }
 
@@ -2511,65 +2067,6 @@ impl Daemon {
         let mut descs = self.ensure_state()?.base_tools.descriptors();
         sort_tool_descriptors(&mut descs);
         Ok(descs)
-    }
-
-    /// Reflects on `session`'s saved history with the deterministic extractor
-    /// ([`ouro_mind::reflect`], no model call): stores the episodes worth keeping and
-    /// proposes psyche lines from lessons that recur across episodes, without writing them.
-    /// Holds the session's lock, so it never reads a turn half-written.
-    ///
-    /// Reflecting again stores nothing twice: turns an episode of this session covers are
-    /// skipped, and an episode already stored is left as it is.
-    pub fn reflect_session(&self, session: &str) -> Result<SessionReflection> {
-        let shared = self.ensure_state()?;
-        let canonical = self.canonical_session(session);
-        let session: &str = &canonical;
-        let session_lock = self.session_lock(session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let history = self.load_history(session)?;
-        self.reflector(shared)
-            .reflect_history(session, &history, ReflectionTrigger::Request)
-    }
-
-    /// Waits until the reflections the daemon runs on its own (`reflection.auto` in
-    /// `agent.json`) have all finished, or `timeout` passes. Returns whether they finished;
-    /// true at once when there are none.
-    pub fn settle_reflections(&self, timeout: Duration) -> bool {
-        self.auto_reflector
-            .get()
-            .is_none_or(|handle| handle.0.settle(timeout))
-    }
-
-    fn reflector(&self, shared: &SharedState) -> Reflector {
-        Reflector {
-            arc: Arc::clone(&shared.arc),
-            exporter: Arc::clone(&shared.exporter),
-            bundle_root: self.bundle().root().to_path_buf(),
-            clock: Arc::clone(&self.clock),
-            sink: Arc::clone(&self.sink),
-        }
-    }
-
-    /// The reflection thread, started on first use, or `None` when `reflection.auto` is off.
-    fn auto_reflector(&self, shared: &SharedState) -> Option<&AutoReflector> {
-        let config = *self
-            .auto_reflection
-            .get_or_init(|| AutoReflection::from_bundle(self.bundle().root()));
-        if !config.enabled {
-            return None;
-        }
-        let handle = self.auto_reflector.get_or_init(|| {
-            AutoReflectorHandle(AutoReflector::start(self.reflector(shared), config.idle))
-        });
-        Some(handle.0.as_ref())
-    }
-
-    /// After a turn is saved: once `session` stays quiet for `reflection.idleSeconds`, the
-    /// reflection thread reflects on `history`. Does nothing when `reflection.auto` is off.
-    fn reflect_when_idle(&self, shared: &SharedState, session: &str, history: &[Message]) {
-        if let Some(reflector) = self.auto_reflector(shared) {
-            reflector.submit(session, history.to_vec(), ReflectionTrigger::Idle);
-        }
     }
 
     pub fn mark_snapshots_dirty(&self) {
@@ -4866,7 +4363,6 @@ impl Daemon {
         let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
         history_gen.set(new_gen);
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
-        self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
@@ -5244,9 +4740,7 @@ impl Daemon {
                 };
             }
         };
-        let saved = looped.saved(&history);
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
-        self.reflect_when_idle(shared, &req.session, &saved);
         self.drain_outbound_records(&req.session);
         let _ = shared.exporter.flush_if_due();
         let mut report = self.render("resume", outcome, 0);

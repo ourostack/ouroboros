@@ -178,8 +178,7 @@ pub struct AgentConfig {
     pub habit_paid_turns_per_day: Option<u32>,
     /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
     pub presence: PresenceConfig,
-    /// The owner's quiet hours and idle reflection (`scheduler` in `agent.json`), each off unless
-    /// set.
+    /// The owner's quiet hours (`scheduler` in `agent.json`), off unless set.
     pub scheduler: SchedulerSettings,
 }
 
@@ -482,14 +481,12 @@ const READ_KEYS: &[&str] = &[
     "habits",
     "presence",
     "scheduler",
-    "reflection",
     "mcpServers",
     "integrations",
     "smtp",
 ];
-/// Keys read inside `context` and `reflection`.
+/// Keys read inside `context`.
 const CONTEXT_KEYS: &[&str] = &["maxTokens", "max_tokens", "contextMargin", "context_margin"];
-const REFLECTION_KEYS: &[&str] = &["auto", "idleSeconds"];
 
 fn is_read_top_level(key: &str) -> bool {
     READ_KEYS.contains(&key)
@@ -516,15 +513,13 @@ fn unread_key_diagnostics(root: &Map<String, Value>) -> Vec<Diagnostic> {
         .filter(|k| !is_read_top_level(k))
         .map(|k| unread(k.clone()))
         .collect();
-    for (section, known) in [("context", CONTEXT_KEYS), ("reflection", REFLECTION_KEYS)] {
-        if let Some(block) = root.get(section).and_then(Value::as_object) {
-            out.extend(
-                block
-                    .keys()
-                    .filter(|k| !known.contains(&k.as_str()))
-                    .map(|k| unread(format!("{section}.{k}"))),
-            );
-        }
+    if let Some(block) = root.get("context").and_then(Value::as_object) {
+        out.extend(
+            block
+                .keys()
+                .filter(|k| !CONTEXT_KEYS.contains(&k.as_str()))
+                .map(|k| unread(format!("context.{k}"))),
+        );
     }
     out
 }

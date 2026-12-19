@@ -10,14 +10,11 @@
 use ouro_arc::{KIND_HABITS, ScheduledTask, extract_habit_status, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Trust,
+    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
 };
 use ouro_daemon::{
-    BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest,
-    run_habit_now_on_daemon,
+    BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, run_habit_now_on_daemon,
 };
-use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,7 +23,6 @@ const MINUTE_MS: u64 = 60_000;
 const HEARTBEAT: &str = "Check the owner's open loops.";
 const STANDUP: &str = "Draft the standup notes.";
 const SAM_PHONE: &str = "+15550100002";
-const SAM_SESSION: &str = "imessage:chat-sam";
 
 fn at(iso: &str) -> u64 {
     parse_iso8601_utc_ms(iso).unwrap()
@@ -518,54 +514,6 @@ fn quiet_hours_added_to_agent_json_hold_a_due_task_at_the_next_tick_and_status_s
     assert_eq!(report.deferred_quiet_hours, 0, "{report:?}");
     assert_eq!(shown.status_json(night)["quiet_hours"], Value::Null);
     assert_eq!(events(&daemon, "scheduler", "settings_reloaded").len(), 2);
-}
-
-#[test]
-fn idle_reflection_turned_on_in_agent_json_reflects_without_a_restart() {
-    let idle_ms = 10 * MINUTE_MS;
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
-    let (clock, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
-    // Sam asks for something, and the agent promises it.
-    let reply = Arc::new(ScriptedModel::new(Box::new(|_, _| {
-        Ok(vec![
-            ModelEvent::TextDelta("I'll send you the draft tomorrow morning.".into()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ])
-    })));
-    let mut req = TurnRequest::new(SAM_SESSION, "Can you draft the quarterly report?");
-    req.trust = Trust::Family;
-    req.transport = Some("imessage".into());
-    req.sender_name = Some("Sam Rivera".into());
-    req.friend_id = Some("friend-sam".into());
-    let said = daemon
-        .run_turn_arc(&req, reply as Arc<dyn ModelExecutor>)
-        .unwrap();
-    assert_eq!(said.status, "completed", "{said:?}");
-
-    let model = Recorder::new();
-    let config = SchedulerConfig::from_bundle(daemon.bundle());
-    let shown = config.clone();
-    let scheduler = scheduler_with(&daemon, &model, config);
-    clock.advance(idle_ms);
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-
-    // The owner turns idle reflection on. Quiet is counted from the tick that first sees it.
-    write_file(
-        &root,
-        "agent.json",
-        &agent_json(Some(json!({"autoReflectIdleMinutes": 10}))),
-    );
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    assert_eq!(
-        shown.status_json(clock.now_ms())["auto_reflect_idle_ms"],
-        idle_ms
-    );
-    clock.advance(idle_ms);
-    let report = scheduler.tick();
-    assert_eq!(report.sessions_reflected, [SAM_SESSION], "{report:?}");
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(model.count(), 0);
 }
 
 #[test]

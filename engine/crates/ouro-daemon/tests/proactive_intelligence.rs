@@ -1,35 +1,24 @@
-//! Quiet hours and idle reflection, driven by a manual clock.
+//! Quiet hours, driven by a manual clock.
 //!
 //! While the owner's quiet hours last, a due task that can wait is held until they end and runs
-//! the moment they do, while a reminder that can't wait goes off on time. A conversation that has
-//! gone quiet is reflected on once, with no model call and so no paid turn, and never while a
-//! turn is using it.
+//! the moment they do, while a reminder that can't wait goes off on time.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, day_from_ms, parse_iso8601_utc_ms};
+use ouro_arc::{ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Trust,
+    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
+    Trust,
 };
 use ouro_daemon::scheduler::{KIND_TASK_URGENCY, QuietHours, TaskUrgency};
-use ouro_daemon::{
-    BackgroundScheduler, Daemon, EventBus, SchedulerConfig, SyntheticModel, TickReport, TurnRequest,
-};
-use ouro_mind::testing::ScriptedModel;
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
 
-const WAIT: Duration = Duration::from_secs(20);
 const SAM_PHONE: &str = "+15550100001";
-const SAM_SESSION: &str = "imessage:chat-sam";
-const PROMISE: &str = "I'll send you the draft tomorrow morning.";
-/// Ten minutes: how long a conversation stays quiet before it is reflected on, in these tests.
-const IDLE_MS: u64 = 600_000;
 
 fn at(iso: &str) -> u64 {
     parse_iso8601_utc_ms(iso).unwrap()
@@ -133,20 +122,6 @@ impl ModelExecutor for CountingModel {
         self.prompts.lock().unwrap().push(asked);
         SyntheticModel.complete(request, cancel)
     }
-}
-
-/// A model that answers its calls with `replies`, in order.
-fn scripted(replies: &[&str]) -> Arc<ScriptedModel> {
-    let replies: Vec<String> = replies.iter().map(ToString::to_string).collect();
-    Arc::new(ScriptedModel::new(Box::new(move |_, call| {
-        let reply = replies
-            .get(call)
-            .unwrap_or_else(|| panic!("no reply scripted for model call {call}"));
-        Ok(vec![
-            ModelEvent::TextDelta(reply.clone()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ])
-    })))
 }
 
 fn make_scheduler(
@@ -271,51 +246,6 @@ fn stored_task(id: &str, one_shot: bool, next_run_ms: u64) -> ScheduledTask {
         created_at_ms: Some(next_run_ms),
         trust: Some("family".into()),
     }
-}
-
-/// Sam writes `text` a minute after the last message, and the agent answers with `model`.
-fn sam_says(daemon: &Daemon, clock: &ManualClock, model: &Arc<ScriptedModel>, text: &str) {
-    clock.advance(60_000);
-    let mut req = TurnRequest::new(SAM_SESSION, text);
-    req.trust = Trust::Family;
-    req.transport = Some("imessage".into());
-    req.sender_name = Some("Sam Rivera".into());
-    req.friend_id = Some("friend-sam".into());
-    let report = daemon
-        .run_turn_arc(&req, Arc::clone(model) as Arc<dyn ModelExecutor>)
-        .unwrap();
-    assert_eq!(report.status, "completed", "{report:?}");
-}
-
-/// The history file the daemon saved `session` under: a hashed stand-in for an id such as
-/// `imessage:chat-old`, saved as `imessage_chat-old-<hash>.history.json`.
-fn history_file(root: &Path, session: &str) -> PathBuf {
-    let prefix = format!("{}-", session.replace(':', "_"));
-    std::fs::read_dir(root.join("state").join("sessions"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            let name = path.file_name().unwrap().to_str().unwrap();
-            name.starts_with(&prefix) && name.ends_with(".history.json")
-        })
-        .unwrap_or_else(|| panic!("no history saved for {session}"))
-}
-
-/// Ticks `scheduler` on another thread while the test holds `guard`, a conversation's lock.
-/// The lock is let go before the result is checked, so a tick that waits on it fails the test
-/// instead of hanging it.
-fn tick_while_held(scheduler: &BackgroundScheduler, guard: MutexGuard<'_, ()>) -> TickReport {
-    let (tx, rx) = mpsc::channel();
-    let report = std::thread::scope(|s| {
-        s.spawn(move || {
-            let _ = tx.send(scheduler.tick());
-        });
-        let report = rx.recv_timeout(WAIT);
-        drop(guard);
-        report
-    });
-    report.expect("the tick waited for a busy conversation instead of leaving it for later")
 }
 
 #[test]
@@ -794,252 +724,4 @@ fn without_quiet_hours_a_batch_task_runs_at_its_time() {
     assert_eq!(report.deferred_quiet_hours, 0, "{report:?}");
     assert!(events(&daemon, "scheduler", "deferred_quiet_hours").is_empty());
     assert_eq!(model.count(), 2);
-}
-
-#[test]
-fn a_quiet_conversation_is_reflected_on_once_with_no_model_call_and_never_while_a_turn_holds_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), json!({}));
-    let (clock, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
-    let store = daemon.arc_store().unwrap();
-
-    let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
-    let sam_model = scripted(&[
-        &decided,
-        "Promise kept: send you the draft tomorrow morning.",
-    ]);
-    sam_says(
-        &daemon,
-        &clock,
-        &sam_model,
-        "Can you draft the quarterly report for the board?",
-    );
-    // A run of the scheduler's own that makes the same promise; it is no conversation.
-    let mut run = TurnRequest::new(
-        "scheduled:task-earlier",
-        "[Scheduled Task: Draft check (id: task-earlier)]",
-    );
-    run.trust = Trust::Family;
-    run.transport = Some("scheduler".into());
-    daemon
-        .run_turn_arc(&run, scripted(&[PROMISE]) as Arc<dyn ModelExecutor>)
-        .unwrap();
-
-    let bus = Arc::new(EventBus::new());
-    let (_, frames) = bus.subscribe();
-    let model = CountingModel::new();
-    let scheduler = make_scheduler(
-        &daemon,
-        &model,
-        SchedulerConfig {
-            auto_reflect_idle_ms: Some(IDLE_MS),
-            ..SchedulerConfig::default()
-        },
-    )
-    .with_events(Arc::clone(&bus));
-
-    // Quiet is counted from when the scheduler first sees the conversation as it is.
-    let first = scheduler.tick();
-    assert!(first.sessions_reflected.is_empty(), "{first:?}");
-    clock.advance(IDLE_MS - 1);
-    let almost = scheduler.tick();
-    assert!(almost.sessions_reflected.is_empty(), "{almost:?}");
-    clock.advance(1);
-
-    // It is off unless set: a scheduler without `auto_reflect_idle_ms` reflects on nothing.
-    let unset = make_scheduler(&daemon, &model, SchedulerConfig::default()).tick();
-    assert!(
-        unset.sessions_reflected.is_empty() && unset.reflections_skipped_busy == 0,
-        "{unset:?}"
-    );
-
-    // Quiet long enough, but a turn holds the conversation: it is left for a later tick.
-    let lock = daemon.session_lock(SAM_SESSION);
-    let busy = tick_while_held(&scheduler, lock.lock().unwrap());
-    assert_eq!(busy.reflections_skipped_busy, 1, "{busy:?}");
-    assert!(busy.sessions_reflected.is_empty(), "{busy:?}");
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-    let waited = events(&daemon, "scheduler", "session_busy");
-    assert_eq!(waited.len(), 1, "{waited:?}");
-    assert_eq!(waited[0].attrs["session_id"], SAM_SESSION);
-    assert_eq!(waited[0].attrs["purpose"], "auto_reflect");
-
-    // Free again: the next tick reflects on it and keeps the promise in an episode, opening no
-    // obligation: only track_promise does that.
-    let reflected = scheduler.tick();
-    assert_eq!(
-        reflected.sessions_reflected,
-        vec![SAM_SESSION],
-        "{reflected:?}"
-    );
-    assert!(reflected.errors.is_empty(), "{reflected:?}");
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-    let episodes = store.list(KIND_EPISODES).unwrap();
-    assert_eq!(episodes.len(), 1, "{episodes:?}");
-    assert!(
-        episodes[0].body.to_string().contains(PROMISE),
-        "{episodes:?}"
-    );
-    let noted = events(&daemon, "scheduler", "session_auto_reflected");
-    assert_eq!(noted.len(), 1, "{noted:?}");
-    assert_eq!(noted[0].attrs["session_id"], SAM_SESSION);
-    assert_eq!(noted[0].attrs["quiet_ms"], json!(IDLE_MS));
-    assert_eq!(noted[0].attrs["episodes_saved"], json!(1));
-    let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
-    assert_eq!(frame["type"], "session_reflected");
-    assert_eq!(frame["data"]["session"], SAM_SESSION);
-    assert_eq!(frame["data"]["episodes_saved"], 1);
-    assert_eq!(frame["data"]["automatic"], true);
-
-    // No model call, so no paid turn and no receipt.
-    assert_eq!(model.count(), 0);
-    let day = day_from_ms(clock.now_ms());
-    assert_eq!(store.count_paid_habit_turns_for_day(&day).unwrap(), 0);
-    assert!(store.list_habit_receipts(None).unwrap().is_empty());
-
-    // Nothing new was said, so it isn't reflected on again; and the scheduler's own run never
-    // was: only Sam's conversation was reflected on.
-    clock.advance(IDLE_MS);
-    let settled = scheduler.tick();
-    assert!(settled.sessions_reflected.is_empty(), "{settled:?}");
-    let reflections = events(&daemon, "daemon", "session_reflected");
-    assert_eq!(reflections.len(), 1, "{reflections:?}");
-    assert_eq!(reflections[0].attrs["session_id"], SAM_SESSION);
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-
-    // Sam writes again; quiet starts over from the new message, and once it has lasted the new
-    // turns are reflected on.
-    sam_says(
-        &daemon,
-        &clock,
-        &sam_model,
-        "Thanks! How did the report come out?",
-    );
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(IDLE_MS - 1);
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(1);
-    let kept = scheduler.tick();
-    assert_eq!(kept.sessions_reflected, vec![SAM_SESSION], "{kept:?}");
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-    assert_eq!(model.count(), 0);
-    assert!(store.list_habit_receipts(None).unwrap().is_empty());
-}
-
-#[test]
-fn idle_reflection_takes_a_few_conversations_a_tick_waits_while_paused_and_reports_a_failure_once()
-{
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), json!({}));
-    let (clock, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
-    for n in 1..=5 {
-        let mut req = TurnRequest::new(&format!("imessage:chat-{n}"), "Hello there.");
-        req.trust = Trust::Family;
-        daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
-    }
-    // A history that can't be read.
-    write_file(&root, "state/sessions/broken.history.json", "not json");
-
-    let model = CountingModel::new();
-    let scheduler = make_scheduler(
-        &daemon,
-        &model,
-        SchedulerConfig {
-            auto_reflect_idle_ms: Some(IDLE_MS),
-            ..SchedulerConfig::default()
-        },
-    );
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(IDLE_MS);
-
-    // While the agent is paused, nothing is reflected on.
-    daemon.set_paused(true).unwrap();
-    let paused = scheduler.tick();
-    assert!(paused.skipped_paused, "{paused:?}");
-    assert!(paused.sessions_reflected.is_empty(), "{paused:?}");
-    daemon.set_paused(false).unwrap();
-
-    // Four at most in one tick, oldest first; the history that can't be read is reported once.
-    let first = scheduler.tick();
-    assert_eq!(
-        first.sessions_reflected.len() + first.errors.len(),
-        4,
-        "{first:?}"
-    );
-    assert_eq!(first.errors.len(), 1, "{first:?}");
-    let failed = events(&daemon, "scheduler", "auto_reflect_failed");
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].attrs["session_id"], "broken");
-    let second = scheduler.tick();
-    assert_eq!(second.sessions_reflected.len(), 2, "{second:?}");
-    assert!(second.errors.is_empty(), "{second:?}");
-    let mut all: Vec<String> = first.sessions_reflected.clone();
-    all.extend(second.sessions_reflected.clone());
-    assert_eq!(
-        sorted(all),
-        (1..=5)
-            .map(|n| format!("imessage:chat-{n}"))
-            .collect::<Vec<_>>()
-    );
-    let third = scheduler.tick();
-    assert!(
-        third.sessions_reflected.is_empty() && third.errors.is_empty(),
-        "{third:?}"
-    );
-    assert_eq!(model.count(), 0);
-}
-
-#[test]
-fn a_conversation_quiet_since_long_before_the_scheduler_started_waits_for_its_next_message() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), json!({}));
-    let (clock, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
-    let say = |session: &str| {
-        clock.advance(10);
-        let mut req = TurnRequest::new(session, "Hello there.");
-        req.trust = Trust::Family;
-        daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
-    };
-    say("imessage:chat-old");
-    say("imessage:chat-new");
-    // The old conversation last changed three days before the scheduler started.
-    std::fs::File::options()
-        .write(true)
-        .open(history_file(&root, "imessage:chat-old"))
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(3 * 86_400))
-        .unwrap();
-
-    let model = CountingModel::new();
-    let scheduler = make_scheduler(
-        &daemon,
-        &model,
-        SchedulerConfig {
-            auto_reflect_idle_ms: Some(IDLE_MS),
-            ..SchedulerConfig::default()
-        },
-    );
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(IDLE_MS);
-    // Only the conversation that was active lately is reflected on.
-    let recent = scheduler.tick();
-    assert_eq!(
-        recent.sessions_reflected,
-        vec!["imessage:chat-new"],
-        "{recent:?}"
-    );
-    clock.advance(IDLE_MS);
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-
-    // A new message brings the old conversation back, and it is reflected on once quiet again.
-    say("imessage:chat-old");
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(IDLE_MS);
-    let revived = scheduler.tick();
-    assert_eq!(
-        revived.sessions_reflected,
-        vec!["imessage:chat-old"],
-        "{revived:?}"
-    );
-    assert_eq!(model.count(), 0);
 }

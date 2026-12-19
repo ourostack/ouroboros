@@ -1,19 +1,15 @@
-//! Two things the daemon keeps true across reflections and processes:
-//!
-//! * With `reflection.auto` on, the daemon reflects on its own after a quiet spell, opens each
-//!   promise's obligation once, and reflecting again opens nothing.
-//! * Opening a bundle another live daemon process uses leaves that daemon's running sub-agents
-//!   running. Only a child whose process is gone reads `interrupted`, and it does once that
-//!   process stops.
+//! Opening a bundle another live daemon process uses leaves that daemon's running sub-agents
+//! running. Only a child whose process is gone reads `interrupted`, and it does once that
+//! process stops.
 //!
 //! The sibling daemon is a real second process: this test binary, run again on its own helper.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{ArcStore, KIND_EPISODES};
+use ouro_arc::ArcStore;
 use ouro_core::{
-    CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Usage,
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    Role, StopReason, Usage,
 };
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
@@ -26,9 +22,6 @@ use std::time::{Duration, Instant};
 
 /// Longer than any check here should take; a wait this long means the test is broken.
 const PATIENCE: Duration = Duration::from_secs(60);
-
-const AGENDA: &str = "I'll send the agenda by Friday.";
-const ROOM: &str = "I'll book the room by Monday.";
 
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -67,109 +60,6 @@ fn reply(text: String) -> ModelStream {
         ]
         .into_iter(),
     )
-}
-
-/// Answers each turn by the cue its user message carries, so the test says exactly what the
-/// agent promised and in which turn: `[agenda]` and `[room]` get a promise, anything else a
-/// plain acknowledgement.
-struct Script;
-
-impl ModelExecutor for Script {
-    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        let said = request
-            .messages
-            .last()
-            .filter(|m| m.role == Role::User)
-            .map(Message::text)
-            .unwrap_or_default();
-        let text = if said.contains("[agenda]") {
-            AGENDA
-        } else if said.contains("[room]") {
-            ROOM
-        } else {
-            "Noted."
-        };
-        Ok(reply(text.to_string()))
-    }
-}
-
-/// `line` with a long paragraph after it, so a summary of the turn is shorter than the turn.
-fn long(line: &str) -> String {
-    let notes = "The planning notes cover travel, rooms, meals and the schedule for each day. ";
-    format!("{line} {}", notes.repeat(12))
-}
-
-fn say(daemon: &Daemon, session: &str, text: &str) {
-    let model: Arc<dyn ModelExecutor> = Arc::new(Script);
-    let report = daemon
-        .run_turn_arc(&TurnRequest::new(session, text), model)
-        .unwrap();
-    assert_eq!(report.status, "completed", "{report:?}");
-}
-
-/// The episodes stored that mention `content`, however many reflections read it.
-fn episodes_for(store: &ArcStore, content: &str) -> usize {
-    store
-        .list(KIND_EPISODES)
-        .unwrap()
-        .iter()
-        .filter(|record| record.body.to_string().contains(content))
-        .count()
-}
-
-/// The `trigger` of every `session_reflected` event so far.
-fn reflection_triggers(daemon: &Daemon) -> Vec<String> {
-    daemon
-        .telemetry()
-        .iter()
-        .filter(|e| e.component == "daemon" && e.name == "session_reflected")
-        .map(|e| e.attrs["trigger"].as_str().unwrap_or_default().to_string())
-        .collect()
-}
-
-#[test]
-fn with_auto_reflection_on_the_daemon_reflects_after_a_quiet_spell() {
-    let dir = tempfile::tempdir().unwrap();
-    let auto = json!({"reflection": {"auto": true, "idleSeconds": 0}});
-    let daemon = Daemon::open(bundle(dir.path(), auto)).unwrap();
-    let session = "chat-auto";
-    say(
-        &daemon,
-        session,
-        &long("We are planning the team offsite for March."),
-    );
-    say(
-        &daemon,
-        session,
-        &long("The venue holds forty people. [agenda]"),
-    );
-    say(&daemon, session, &long("Catering is sorted."));
-    assert!(daemon.settle_reflections(PATIENCE));
-    let store = daemon.arc_store().unwrap();
-    assert_eq!(episodes_for(&store, AGENDA), 1, "no one asked to reflect");
-    assert!(reflection_triggers(&daemon).contains(&"idle".to_string()));
-
-    say(&daemon, session, "One more thing for the offsite. [room]");
-    assert!(daemon.settle_reflections(PATIENCE));
-    assert_eq!(episodes_for(&store, AGENDA), 1);
-    assert_eq!(episodes_for(&store, ROOM), 1);
-    // Asked to reflect now, it finds the daemon already did.
-    let asked = daemon.reflect_session(session).unwrap();
-    assert!(asked.episodes_saved.is_empty(), "{asked:?}");
-}
-
-#[test]
-fn auto_reflection_stays_off_unless_agent_json_turns_it_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = Daemon::open(bundle(dir.path(), json!({}))).unwrap();
-    say(
-        &daemon,
-        "chat-manual",
-        "The venue holds forty people. [agenda]",
-    );
-    assert!(daemon.settle_reflections(Duration::ZERO));
-    assert!(reflection_triggers(&daemon).is_empty());
-    assert_eq!(episodes_for(&daemon.arc_store().unwrap(), AGENDA), 0);
 }
 
 #[derive(Default)]

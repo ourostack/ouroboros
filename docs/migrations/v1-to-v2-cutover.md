@@ -87,7 +87,7 @@ ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro
 - The daemon listens for senses on `<bundle>/state/sense.sock` (`--sense-socket` overrides it) and writes a token for each sense enabled under `senses` in `agent.json` to `<bundle>/state/sense-tokens/<sense>.token` (mode `0600`). v1's `~/.ouro-cli/sockets/` and `~/.ouro-cli/tokens/` paths are not used.
 - It creates `<bundle>/state/media` at startup and accepts files staged under `<bundle>/state/senses/`, so give each sense a staging folder there (`state/senses/imessage-staging`, `state/senses/teams-staging`).
 - A sense started with these socket and token paths finds the bundle's `state/` folder from them and keeps its own files under `state/senses/<sense>/`; `--state-dir` sets it explicitly.
-- The daemon reloads `agent.json`, the psyche files, skills and habits when they change, before the next turn or scheduler tick, without a restart. A few settings are read only at startup: the lanes (`ouro-v2 doctor` shows `lane_change_needs_restart` while a lane edit waits), `mcpServers` and `reflection`. Run `ouro-v2 down` and `ouro-v2 up` after changing those.
+- The daemon reloads `agent.json`, the psyche files, skills and habits when they change, before the next turn or scheduler tick, without a restart. A few settings are read only at startup: the lanes (`ouro-v2 doctor` shows `lane_change_needs_restart` while a lane edit waits) and `mcpServers`. Run `ouro-v2 down` and `ouro-v2 up` after changing those.
 - Each network sense answers a loopback `GET /health`. Set the address each one listens on in its `senses.<sense>` entry, as below, so `ouro-v2 doctor` can check it.
 - Once the daemon is up, back up the migrated database (`agent-runnable`). The running daemon copies it without stopping, checks the copy with `PRAGMA integrity_check`, hashes it and puts it in `state/backups/`, keeping the newest 7 (`--keep` changes that). Then check the copy by the file name the backup printed:
 
@@ -210,12 +210,12 @@ v2 runs every `shell` command in the OS sandbox. Friend and lower trust get only
 
 Only Family-trust turns get these grants, and only macOS applies `ownerExecution` today; an unrecognized value keeps the strict sandbox and `ouro-v2 doctor` reports `shell_config_invalid`. Habits run with Family trust by default in v2, so give a habit `trust: friend` in its frontmatter when it should not get them. Every value is described in [the architecture doc](../architecture/rust-v2-architecture.md#owner-machine-execution-shell-in-agentjson).
 
-### 3.8 Quiet Hours, Reflection & Hooks (`human-choice`)
+### 3.8 Quiet Hours & Hooks (`human-choice`)
 
-All three are off until the person turns them on:
+Both are off until the person turns them on:
 
 - **Quiet hours** hold scheduled tasks that can wait: `"scheduler": {"quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480}}`, in the owner's local time at a fixed offset from UTC. The scheduler reads them at every tick, and `ouro-v2 status` shows the hours in force; a setting the daemon can't use stays off with a `scheduler_settings_invalid` warning in `ouro-v2 doctor`.
-- **Reflection without asking** saves episodes and promises from quiet conversations, with no model call: `scheduler.autoReflectIdleMinutes` (read at every tick), or `"reflection": {"auto": true, "idleSeconds": 300}` (read once, so restart the daemon after changing it). `ouro-v2 reflect <session-id>` reflects on one conversation now.
+- **Reflection** is gone from v2: nothing writes episodes, promises or psyche proposals from conversations for the agent. `ouro-v2` ignores, with a warning, the old `reflection` block and `scheduler.autoReflectIdleMinutes`.
 - **Hooks** in `<bundle>/hooks.json` run at turn start, around tools, before compaction and at turn end, from the next turn after an edit, and an existing Claude Code or Copilot CLI hooks file loads too. A `hooks.json` that does not load stops every turn, so run `ouro-v2 doctor` after writing one and check `hooks_load`. The events and contract are in [the architecture doc](../architecture/rust-v2-architecture.md#hot-reload--lifecycle-hooks).
 
 ---

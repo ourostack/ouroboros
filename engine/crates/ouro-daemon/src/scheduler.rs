@@ -19,14 +19,11 @@
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
 //! `daemon.habit_retired`. A habit saved any other way is left alone.
 //!
-//! Two opt-in behaviors, both off by default. `agent.json`'s `scheduler` block turns them on
+//! Quiet hours are opt-in, off by default. `agent.json`'s `scheduler` block turns them on
 //! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with), and each
-//! tick reads the block again, so an edit to it takes effect without a restart:
-//! - Quiet hours ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that
-//!   can wait, by its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
-//! - Idle reflection ([`SchedulerConfig::auto_reflect_idle_ms`],
-//!   `scheduler.autoReflectIdleMinutes`) reflects on a conversation once it has been quiet that
-//!   long, with the daemon's deterministic reflection: no model call, so no paid turn.
+//! tick reads the block again, so an edit to it takes effect without a restart. Quiet hours
+//! ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that can wait, by
+//! its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
@@ -54,12 +51,11 @@ use ouro_mind::{Bundle, ContextBudget, LaneName, SchedulerSettings};
 use ouro_providers::model_context_window;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
@@ -68,13 +64,6 @@ const MAX_SUMMARY_CHARS: usize = 1_000;
 pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
 /// How long an undelivered reminder waits before its second and third runs.
 const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
-/// Most conversations reflected on in one tick, so a tick stays short and shutdown prompt.
-const MAX_REFLECTIONS_PER_TICK: usize = 4;
-/// When idle reflection first sees a conversation's history, as the scheduler starts, how much
-/// longer ago than `auto_reflect_idle_ms` it may have last changed and still be reflected on. An
-/// older one counts as reflected on until it changes, so a restart doesn't reflect on every
-/// conversation ever saved.
-const RECENT_HISTORY_MS: u64 = 86_400_000;
 
 /// Where a scheduled task's urgency is kept when `schedule_task` is given one: a record in
 /// `ouro.db`'s generic records under the task's id, `{"task_id", "urgency"}`, exported with the
@@ -176,17 +165,10 @@ pub struct SchedulerConfig {
     /// it wait is held until they end. `None` (the default) holds nothing;
     /// [`SchedulerConfig::from_bundle`] reads them from `agent.json`'s `scheduler.quietHours`.
     pub quiet_hours: Option<QuietHours>,
-    /// Reflect on a conversation once its history has gone this many milliseconds without a
-    /// change, with [`Daemon::reflect_session`]: no model call, so no paid turn. As the scheduler
-    /// starts, a conversation that went quiet more than a day before that waits for its next
-    /// message. `None` (the default) leaves reflection to `POST /v1/sessions/{id}/reflect`;
-    /// [`SchedulerConfig::from_bundle`] reads it from `agent.json`'s
-    /// `scheduler.autoReflectIdleMinutes`.
-    pub auto_reflect_idle_ms: Option<u64>,
-    /// Set by [`SchedulerConfig::from_bundle`]: the scheduler then reads quiet hours and idle
-    /// reflection from `agent.json` again at every tick, so an edit to its `scheduler` block
-    /// takes effect without a restart, and the two fields above only say what the block set as
-    /// the config was made. `None` (the default) runs on those two fields as set.
+    /// Set by [`SchedulerConfig::from_bundle`]: the scheduler then reads quiet hours from
+    /// `agent.json` again at every tick, so an edit to its `scheduler` block takes effect
+    /// without a restart, and the field above only says what the block set as the config was
+    /// made. `None` (the default) runs on that field as set.
     pub live: Option<LiveSchedulerSettings>,
 }
 
@@ -199,16 +181,14 @@ impl Default for SchedulerConfig {
             max_runs_per_tick: DEFAULT_MAX_RUNS_PER_TICK,
             run_on_start: true,
             quiet_hours: None,
-            auto_reflect_idle_ms: None,
             live: None,
         }
     }
 }
 
 impl SchedulerConfig {
-    /// The defaults with the owner's settings from `agent.json`'s `scheduler` block: quiet hours
-    /// and idle reflection, each off unless the block sets it. A setting the block gets wrong
-    /// stays off, and the bundle carries a `scheduler_settings_invalid` warning saying why.
+    /// The defaults with the owner's settings from `agent.json`'s `scheduler` block: quiet hours,
+    /// off unless the block sets them. A setting the block gets wrong stays off, and the bundle carries a `scheduler_settings_invalid` warning saying why.
     /// `ControlServer` starts its scheduler with these, so `ouro-v2 up` keeps them. The
     /// scheduler reads the block again at every tick ([`SchedulerConfig::live`]), so an edit to
     /// it takes effect without a restart.
@@ -216,27 +196,24 @@ impl SchedulerConfig {
         let settings = bundle.agent.scheduler;
         Self {
             quiet_hours: settings.quiet_hours,
-            auto_reflect_idle_ms: settings.auto_reflect_idle_ms,
             live: Some(LiveSchedulerSettings::new(settings)),
             ..Self::default()
         }
     }
 
-    /// The quiet hours and idle reflection in force: for a config made by
-    /// [`SchedulerConfig::from_bundle`], what its scheduler's latest tick read from `agent.json`;
-    /// otherwise [`SchedulerConfig::quiet_hours`] and [`SchedulerConfig::auto_reflect_idle_ms`].
+    /// The quiet hours in force: for a config made by [`SchedulerConfig::from_bundle`], what its
+    /// scheduler's latest tick read from `agent.json`; otherwise [`SchedulerConfig::quiet_hours`].
     pub fn settings(&self) -> SchedulerSettings {
         match &self.live {
             Some(live) => live.get(),
             None => SchedulerSettings {
                 quiet_hours: self.quiet_hours,
-                auto_reflect_idle_ms: self.auto_reflect_idle_ms,
             },
         }
     }
 
     /// The settings `GET /v1/status` and `ouro-v2 status` show as `scheduler`, as the running
-    /// scheduler uses them ([`SchedulerConfig::settings`]): each is `null` while off. Quiet hours
+    /// scheduler uses them ([`SchedulerConfig::settings`]): `quiet_hours` is `null` while off. Quiet hours
     /// also say whether they are on at `now_ms` (`active`) and, while they are, when they end
     /// (`ends_at_ms`).
     pub fn status_json(&self, now_ms: u64) -> Value {
@@ -256,13 +233,10 @@ fn settings_json(settings: SchedulerSettings, now_ms: u64) -> Value {
             "ends_at_ms": ends_at_ms,
         })
     });
-    json!({
-        "quiet_hours": quiet_hours,
-        "auto_reflect_idle_ms": settings.auto_reflect_idle_ms,
-    })
+    json!({ "quiet_hours": quiet_hours })
 }
 
-/// The quiet hours and idle reflection a scheduler started from `agent.json` runs on, as its
+/// The quiet hours a scheduler started from `agent.json` runs on, as its
 /// latest tick read them. A config's clones share them, so the copy `ControlServer` keeps for
 /// `GET /v1/status` shows what the running scheduler uses, not what it started with.
 #[derive(Debug, Clone, Default)]
@@ -300,33 +274,6 @@ pub struct TickReport {
     pub errors: Vec<String>,
     /// Due tasks held until quiet hours end.
     pub deferred_quiet_hours: usize,
-    /// Conversations reflected on because they went quiet, by canonical session id.
-    pub sessions_reflected: Vec<String>,
-    /// Quiet conversations left for a later tick because a turn was using them.
-    pub reflections_skipped_busy: usize,
-}
-
-/// What the scheduler saw of a conversation's history file: a change in either is activity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HistorySeen {
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-/// One conversation's history as idle reflection last saw it.
-#[derive(Debug)]
-struct WatchedHistory {
-    seen: HistorySeen,
-    /// When, on the daemon's clock, the history was first seen as it is now.
-    since_ms: u64,
-    /// Reflected on as it is now, or never to be (a scheduler session, or a reflection that
-    /// failed and was reported once).
-    settled: bool,
-}
-
-/// Whether `session` is one this scheduler runs its habits or tasks in, not a conversation.
-fn is_scheduler_session(session: &str) -> bool {
-    session.starts_with("habit:") || session.starts_with("scheduled:")
 }
 
 /// Moves a due task's next run to `until_ms` in one generation-checked write. Unlike
@@ -699,8 +646,6 @@ pub struct BackgroundScheduler {
     swept_at_ms: AtomicU64,
     ownership_logged: AtomicBool,
     deferred_logged: Mutex<HashMap<String, String>>,
-    /// Each conversation history by file name, as idle reflection last saw it.
-    watched: Mutex<HashMap<String, WatchedHistory>>,
 }
 
 impl BackgroundScheduler {
@@ -730,7 +675,6 @@ impl BackgroundScheduler {
             swept_at_ms: AtomicU64::new(0),
             ownership_logged: AtomicBool::new(false),
             deferred_logged: Mutex::new(HashMap::new()),
-            watched: Mutex::new(HashMap::new()),
         }
     }
 
@@ -812,7 +756,7 @@ impl BackgroundScheduler {
         None
     }
 
-    /// The quiet hours and idle reflection this tick runs on. A scheduler started from
+    /// The quiet hours this tick runs on. A scheduler started from
     /// `agent.json` takes them from the bundle as it is now, which the tick has just reloaded,
     /// keeps them for status and logs `scheduler.settings_reloaded` when they changed.
     fn settings_now(&self, now_ms: u64) -> SchedulerSettings {
@@ -824,11 +768,7 @@ impl BackgroundScheduler {
             let shown = settings_json(settings, now_ms);
             self.emit(
                 TelemetryEvent::new("scheduler", "settings_reloaded", Level::Info, now_ms)
-                    .attr("quiet_hours", shown["quiet_hours"].clone())
-                    .attr(
-                        "auto_reflect_idle_ms",
-                        shown["auto_reflect_idle_ms"].clone(),
-                    ),
+                    .attr("quiet_hours", shown["quiet_hours"].clone()),
             );
         }
         settings
@@ -909,169 +849,16 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Reflects on each conversation whose history has gone `auto_reflect_idle_ms` without a
-    /// change, once per change, with [`Daemon::reflect_session`]: deterministic, with no model
-    /// call, so no paid turn. A conversation a turn is using is left for a later tick. Quiet is
-    /// timed on the daemon's clock from when the scheduler first saw the history as it is. As the
-    /// scheduler starts, a history that changed within [`RECENT_HISTORY_MS`] beyond the idle
-    /// threshold is reflected on once more, which stores nothing twice; an older one waits for
-    /// its next change.
-    fn reflect_quiet_sessions(&self, auto_reflect_idle_ms: Option<u64>, report: &mut TickReport) {
-        let Some(idle_ms) = auto_reflect_idle_ms else {
-            return;
-        };
-        let now_ms = self.daemon.clock().now_ms();
-        let dir = self.daemon.bundle().root().join("state").join("sessions");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        let histories: HashMap<String, HistorySeen> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let file = entry.file_name();
-                let name = file.to_str()?.strip_suffix(".history.json")?.to_string();
-                let meta = entry.metadata().ok()?;
-                let seen = HistorySeen {
-                    len: meta.len(),
-                    modified: meta.modified().ok(),
-                };
-                Some((name, seen))
-            })
-            .collect();
-
-        // How old a history may be, on the wall clock its modified time is on, to count as recent.
-        let wall_now = SystemTime::now();
-        let recent = Duration::from_millis(idle_ms.saturating_add(RECENT_HISTORY_MS));
-        let mut quiet: Vec<(u64, String, HistorySeen)> = Vec::new();
-        {
-            let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-            watched.retain(|name, _| histories.contains_key(name));
-            for (name, seen) in &histories {
-                let fresh = |settled| WatchedHistory {
-                    seen: *seen,
-                    since_ms: now_ms,
-                    settled,
-                };
-                let entry = match watched.entry(name.clone()) {
-                    Entry::Occupied(slot) => {
-                        let entry = slot.into_mut();
-                        // It changed since the last tick: quiet starts over.
-                        if entry.seen != *seen {
-                            *entry = fresh(false);
-                        }
-                        entry
-                    }
-                    // Seen for the first time. One that hasn't changed lately is taken as
-                    // reflected on already, until it changes.
-                    Entry::Vacant(slot) => {
-                        let stale = seen
-                            .modified
-                            .and_then(|at| wall_now.duration_since(at).ok())
-                            .is_some_and(|age| age > recent);
-                        slot.insert(fresh(stale))
-                    }
-                };
-                if !entry.settled && now_ms.saturating_sub(entry.since_ms) >= idle_ms {
-                    quiet.push((entry.since_ms, name.clone(), *seen));
-                }
-            }
-        }
-        quiet.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        let mut reflected = 0usize;
-        for (since_ms, name, seen) in quiet {
-            if reflected >= MAX_REFLECTIONS_PER_TICK {
-                break;
-            }
-            if self.daemon.is_paused() {
-                report.skipped_paused = true;
-                return;
-            }
-            let session = self.daemon.canonical_session(&name).into_owned();
-            if is_scheduler_session(&session) {
-                self.settle_history(&name, seen);
-                continue;
-            }
-            if self.daemon.is_session_busy(&session) {
-                report.reflections_skipped_busy += 1;
-                self.emit(
-                    TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
-                        .attr("session_id", session.as_str())
-                        .attr("purpose", "auto_reflect"),
-                );
-                continue;
-            }
-            reflected += 1;
-            match self.daemon.reflect_session(&session) {
-                Ok(r) => {
-                    self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "session_auto_reflected",
-                            Level::Info,
-                            now_ms,
-                        )
-                        .attr("session_id", session.as_str())
-                        .attr("quiet_ms", now_ms.saturating_sub(since_ms))
-                        .attr("episodes_saved", r.episodes_saved.len()),
-                    );
-                    self.publish_event(
-                        "session_reflected",
-                        json!({
-                            "session": r.session,
-                            "episodes_saved": r.episodes_saved.len(),
-                            "promises": r.promises.len(),
-                            "psyche_proposals": r.psyche.proposals.len(),
-                            "automatic": true,
-                        }),
-                        now_ms,
-                    );
-                    report.sessions_reflected.push(session);
-                }
-                Err(e) => {
-                    let error = self.daemon.redactor().redact(&e.to_string());
-                    self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "auto_reflect_failed",
-                            Level::Warn,
-                            now_ms,
-                        )
-                        .attr("session_id", session.as_str())
-                        .attr("error", error.as_str()),
-                    );
-                    report.errors.push(error);
-                }
-            }
-            self.settle_history(&name, seen);
-        }
-    }
-
-    /// Marks the history saved under `name` as settled, unless it changed since it was `seen`.
-    fn settle_history(&self, name: &str, seen: HistorySeen) {
-        let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = watched.get_mut(name)
-            && entry.seen == seen
-        {
-            entry.settled = true;
-        }
-    }
-
     /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`. It first picks up
     /// edits to the bundle, as a turn does when it starts, so nothing is chosen from a stale
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store, and a
     /// scheduler started from `agent.json` takes its `scheduler` block as it is now. Then it runs
-    /// the due scheduled tasks and habits, and reflects on conversations that went quiet when
-    /// that is on.
+    /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let settings = self.settings_now(self.daemon.clock().now_ms());
-        let mut report = self.run_due(settings.quiet_hours);
-        if !report.skipped_paused {
-            self.reflect_quiet_sessions(settings.auto_reflect_idle_ms, &mut report);
-        }
-        report
+        self.run_due(settings.quiet_hours)
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files

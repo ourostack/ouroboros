@@ -1,13 +1,13 @@
-//! Live steering, continuity and reflection, end to end through the daemon.
+//! Live steering and continuity, end to end through the daemon.
 //!
 //! Guidance sent to a running turn reaches it before its next model step, whether a sense or
 //! the Control API started the turn, and a barge-in stops it; the next turn carries the open
 //! promises and the relevant past episodes on its own user message while `system` stays
-//! byte-identical; and reflecting on a session keeps what it found exactly once.
+//! byte-identical.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{EpisodeRecord, KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -20,7 +20,6 @@ use ouro_daemon::{
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
-use ouro_mind::reflection::SkipReason;
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
@@ -746,9 +745,24 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
         "{first}"
     );
 
-    let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(reflected.episodes_saved.len(), 1, "{reflected:?}");
-    let episode = &reflected.episodes_saved[0];
+    // The agent remembers what was decided, as its own episode.
+    let store = c.daemon.arc_store().unwrap();
+    let episode = &"ep-march-numbers".to_string();
+    store
+        .put_record(
+            KIND_EPISODES,
+            episode,
+            &json!({
+                "id": episode,
+                "timestamp": "2026-12-10T09:01:00Z",
+                "kind": "turning_point",
+                "summary": "Sam and the agent decided the quarterly report uses the March numbers",
+                "whyItMattered": "the board draft depends on it",
+                "salience": "high",
+                "friendIds": ["friend-sam"],
+            }),
+        )
+        .unwrap();
     // The agent tracks the promise it means to keep; it is due tomorrow, so the turn shows it.
     let tracked = c.track(json!({
         "action": "open",
@@ -758,23 +772,19 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
     }));
     let promise = &tracked["id"].as_str().unwrap().to_string();
     // An older, hand-written memory of Sam's that has nothing to do with the report.
-    let coffee = EpisodeRecord {
-        id: "ep-harbor-coffee".into(),
-        timestamp: "2026-12-01T10:00:00Z".into(),
-        kind: "care_event".into(),
-        summary: "Sam and the agent planned a coffee catch-up at the harbor".into(),
-        why_it_mattered: "a standing ritual".into(),
-        salience: "medium".into(),
-        friend_ids: vec!["friend-sam".into()],
-        ..EpisodeRecord::default()
-    };
-    c.daemon
-        .arc_store()
-        .unwrap()
+    store
         .put_record(
             KIND_EPISODES,
-            &coffee.id,
-            &serde_json::to_value(&coffee).unwrap(),
+            "ep-harbor-coffee",
+            &json!({
+                "id": "ep-harbor-coffee",
+                "timestamp": "2026-12-01T10:00:00Z",
+                "kind": "care_event",
+                "summary": "Sam and the agent planned a coffee catch-up at the harbor",
+                "whyItMattered": "a standing ritual",
+                "salience": "medium",
+                "friendIds": ["friend-sam"],
+            }),
         )
         .unwrap();
 
@@ -815,80 +825,6 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
     );
 }
 
-#[test]
-fn reflecting_twice_keeps_nothing_twice_and_opens_no_obligation() {
-    let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
-    let c = Conversation::new(&[
-        &decided,
-        "Promise kept: send you the draft tomorrow morning.\nWe decided to lead with the revenue chart because it tells the story.",
-    ]);
-    c.sam_says("Can you draft the quarterly report for the board?");
-    let store = c.daemon.arc_store().unwrap();
-
-    let first = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(first.session, SAM_SESSION);
-    assert_eq!(first.episodes_saved.len(), 1, "{first:?}");
-    assert_eq!(first.promises.len(), 1, "{first:?}");
-    let promise = &first.promises[0];
-    assert_eq!(promise.quoted_snippet, PROMISE);
-    assert_eq!(promise.turn_index, 1);
-    let episodes = store.session_episodes(SAM_SESSION).unwrap();
-    assert_eq!(episodes.len(), 1);
-    assert_eq!(episodes[0].body.id, first.episodes_saved[0]);
-    assert_eq!(episodes[0].body.friend_ids, vec!["friend-sam".to_string()]);
-
-    // Nothing new was said: a second pass writes nothing and names what already covers the turns.
-    let again = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert!(
-        again.episodes_saved.is_empty() && again.promises.is_empty(),
-        "{again:?}"
-    );
-    assert_eq!(again.skipped.len(), 1, "{again:?}");
-    assert_eq!(again.skipped[0].reason, SkipReason::AlreadyReflected);
-    assert_eq!(
-        again.skipped[0].existing_id.as_deref(),
-        Some(first.episodes_saved[0].as_str())
-    );
-    assert_eq!(store.session_episodes(SAM_SESSION).unwrap().len(), 1);
-
-    // The same through the Control API.
-    let mut server = ControlServer::start(
-        Arc::clone(&c.daemon),
-        c.model.clone(),
-        None,
-        control_config(),
-    )
-    .unwrap();
-    let via_api = server.client().reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(via_api["session"], SAM_SESSION);
-    assert_eq!(via_api["episodes_saved"], json!([]));
-    assert_eq!(via_api["promises"], json!([]));
-    assert_eq!(via_api["skipped"][0]["reason"], "already_reflected");
-    assert_eq!(
-        via_api["skipped"][0]["existingId"],
-        json!(first.episodes_saved[0])
-    );
-    server.shutdown();
-
-    // The session goes on; the kept promise lands in the next episode.
-    c.sam_says("Thanks! How did the report come out?");
-    let kept = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(kept.episodes_saved.len(), 1, "{kept:?}");
-    let last = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert!(
-        last.episodes_saved.is_empty() && last.promises.is_empty(),
-        "{last:?}"
-    );
-    assert_eq!(store.session_episodes(SAM_SESSION).unwrap().len(), 2);
-    assert_eq!(events(&c.daemon, "daemon", "session_reflected").len(), 5);
-    // Promises said in passing stay in the episodes: reflection never opens an obligation.
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-
-    // A session with nothing said yet has nothing to reflect on.
-    let quiet = c.daemon.reflect_session("imessage:chat-quiet").unwrap();
-    assert!(quiet.episodes_saved.is_empty() && quiet.promises.is_empty());
-}
-
 const TEAMS: &str = "Tell Sam when the Teams sense is live";
 
 /// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
@@ -907,8 +843,6 @@ fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
     c.sam_says("Can you hook up Teams?");
     c.sam_says("How is Teams going?");
 
-    let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(reflected.promises.len(), 2, "{reflected:?}");
     assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
     c.sam_says("Anything else?");
     let ctx = c.turn_context(2);
