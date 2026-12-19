@@ -369,9 +369,9 @@ const digestIds = (entry) => { try { const ids = JSON.parse(entry.args).finding_
 const refusedBeforeRunning = (call) => /^error: McpCallRejectedError\b/.test(call.result) || /"nothingRan"\s*:\s*true/.test(call.result)
 // A dry run (the replay guard forces one where the tool declares dry_run) returns a plan and changes nothing.
 const ranAsDryRun = (call) => /"result"\s*:\s*"dry_run"/.test(call.result)
-// Results with which a blocklist tool says it changed nothing: it kept every download, found none to remove, wanted the
-// owner's words or queue ids first, or refused the item. Anything else, an unreadable result included, counts as a removal.
-const NOTHING_REMOVED = new Set(["kept_downloads", "nothing_to_blocklist", "owner_words_need_queue_ids", "owner_words_required", "family_only", "blocklist_id_not_for_item", "service_id_required"])
+// Results with which a blocklist tool says it changed nothing: it kept every download, found none to remove, wanted a
+// go-ahead, the owner's words or queue ids first, or refused the item. Anything else, an unreadable result included, counts as a removal.
+const NOTHING_REMOVED = new Set(["kept_downloads", "nothing_to_blocklist", "go_ahead_needs_queue_ids", "owner_words_required", "family_only", "blocklist_id_not_for_item", "service_id_required"])
 const removedNothing = (call) => {
   const result = parseResult(call)
   if (!result || typeof result !== "object") return false

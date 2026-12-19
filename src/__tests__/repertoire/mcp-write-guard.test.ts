@@ -89,7 +89,7 @@ describe("guardMcpArgs", () => {
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: 7 }, "remove_ids"],
       // Deleting a file on the shelf with the owner's words is family-only.
       ["media_blocklist", { kind: "movie", service_id: 3, action: "reject_file", owner_words: "delete it" }, "owner_words"],
-      ["media_blocklist_stalled", { kind: "series", owner_words: "yes remove it" }, "owner_words"],
+      ["media_blocklist_stalled", { kind: "series", go_ahead: "yes remove it" }, "go_ahead"],
       ["media_fill_missing", { series: "Bluey", retry_blocklisted: ["S01E02"] }, "retry_blocklisted"],
     ])("refuses a friend %s with %j, naming the argument", (toolName, args, argument) => {
       const out = guardMcpArgs({ toolName, declaresDryRun: true, args, ctx: friend })
@@ -105,13 +105,19 @@ describe("guardMcpArgs", () => {
       ["media_blocklist", { kind: "movie", service_id: 3, action: "reject_file" }],
       ["media_blocklist", { kind: "movie", service_id: 3, action: "list", owner_words: "delete it" }],
       ["media_blocklist_stalled", { kind: "series" }],
-      ["media_blocklist_stalled", { kind: "series", owner_words: "  " }],
-      ["media_blocklist_stalled", { kind: "series", owner_words: null }],
+      ["media_blocklist_stalled", { kind: "series", go_ahead: "  " }],
+      ["media_blocklist_stalled", { kind: "series", go_ahead: null }],
       ["media_fill_missing", { series: "Bluey" }],
       ["media_search", { q: "Bluey" }],
       ["media_search_now", { kind: "series", service_id: 3 }],
     ])("lets a friend find and fix: %s with %j", (toolName, args) => {
       expect(guardMcpArgs({ toolName, declaresDryRun: true, args, ctx: friend })).toHaveProperty("args")
+    })
+
+    it("lets a family-trust agent peer such as Slugger force-clear a stalled download", () => {
+      const slugger = ctxFor("slugger-1", "sanctuary-agent-peer", "Slugger", "family")
+      const args = { kind: "movie", service_id: 1073, queue_ids: [544029110], go_ahead: "Yes, clear Harry. Blocklist AMIABLE and re-search." }
+      expect(guardMcpArgs({ toolName: "media_blocklist_stalled", declaresDryRun: true, args, ctx: slugger })).toEqual({ args })
     })
 
     it("stamps media_manual_import with the rung, overwriting one the model wrote", () => {

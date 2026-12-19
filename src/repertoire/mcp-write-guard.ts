@@ -35,7 +35,7 @@ export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string |
     argument: (args) => (nonEmpty(args.remove_ids) ? "remove_ids" : "owner_words"),
     used: (args) => nonEmpty(args.remove_ids) || (args.action === "reject_file" && nonEmpty(args.owner_words)),
   },
-  media_blocklist_stalled: { argument: "owner_words", used: (args) => nonEmpty(args.owner_words) },
+  media_blocklist_stalled: { argument: "go_ahead", used: (args) => nonEmpty(args.go_ahead) },
   media_fill_missing: { argument: "retry_blocklisted", used: (args) => nonEmpty(args.retry_blocklisted) },
 }
 

@@ -73,6 +73,7 @@ describe("media MCP — one stall classification", () => {
   const now = Date.parse("2026-10-08T03:02:00Z")
   const chef = { id: 1, seriesId: 191, size: 5914587502, sizeleft: 1426063360, title: "The Chef Show [Season 2] (2020) [WEB-DL 1080p]", estimatedCompletionTime: "2026-10-08T03:02:00Z", added: "2026-10-05T12:38:51Z", status: "downloading", trackedDownloadStatus: "ok", trackedDownloadState: "downloading", statusMessages: [], downloadId: "743E301E6B70ABD0C6EBE35A686C88F2935561F6", protocol: "torrent", downloadClient: "Deluge", timeleft: "00:00:00" }
   const seen = { sizeleft: 1426063360, at: Date.parse("2026-10-06T00:00:00Z"), seen: now - 60_000 }
+  const moved = { sizeleft: 1426063360 + 50_000_000, at: now - 31 * 60_000, seen: now - 60_000 }
   const status = (rows: any[], previous?: any) => {
     const download = computeDownloadState(rows, now, () => previous)
     return { download, dx: diagnose({ shelf: {}, result: baseResult({ download }), chain: healthyChain, entity: { monitored: true }, kind: "series" }) }
@@ -103,7 +104,7 @@ describe("media MCP — one stall classification", () => {
     expect(suspected.stall).toMatchObject({ state: "suspected" })
     expect(suspected.stall).not.toHaveProperty("owner_decision_needed")
     expect(suspected.stall).not.toHaveProperty("choices")
-    expect(queueRowView({ ...chef, timeleft: "01:20:00" }, now, seen)).not.toHaveProperty("stall")
+    expect(queueRowView({ ...chef, timeleft: "01:20:00" }, now, moved)).not.toHaveProperty("stall")
   })
 
   it("reports a first sighting with no ETA as suspected only", () => {
@@ -115,10 +116,15 @@ describe("media MCP — one stall classification", () => {
   })
 
   it("does not call a moving torrent with a real timeleft stalled", () => {
-    const { download } = status([{ ...chef, timeleft: "01:20:00" }], seen)
+    const { download } = status([{ ...chef, timeleft: "01:20:00" }], moved)
     expect(download.stalled).toBe(false)
     expect(download.suspected_items).toEqual([])
-    expect(classifyStall({ ...chef, timeleft: "01:20:00" }, now, seen)).toBeNull()
+    expect(classifyStall({ ...chef, timeleft: "01:20:00" }, now, moved)).toBeNull()
+  })
+
+  it("trusts measured bytes over an ETA: flat for hours is stalled even while the client shows one", () => {
+    // Deluge shows an ETA whenever a trickle blips; on 2026-12-19 Harry's flickered on and off while flat.
+    expect(classifyStall({ ...chef, timeleft: "01:20:00" }, now, seen)).toMatchObject({ kind: "no_peers", confirmed: true, unchanged_since: "2026-10-06T00:00:00.000Z" })
   })
 
   it("keeps blocklist-and-research for a download that never started", () => {
@@ -512,22 +518,76 @@ describe("media MCP — search_now and blocklist_stalled", () => {
     expect(mod.removalVerdict(stalledRow(1, { added: hoursAgo(now, 1) }), now, undefined)).toBe("not_started_yet")
     expect(mod.removalVerdict(stalledRow(1, { sizeleft: GB, status: "failed" }), now, undefined)).toBe("dead")
     expect(mod.removalVerdict({ id: 2, sizeleft: 5, status: "downloading", timeleft: null }, now, { sizeleft: 5, at: now - 31 * 60_000 })).toBe("dead")
-    expect(mod.removalVerdict({ id: 2, sizeleft: 5, status: "downloading" }, now, { sizeleft: 6, at: now - 31 * 60_000 })).toBe("stall_unconfirmed")
+    expect(mod.removalVerdict({ id: 2, sizeleft: 5, status: "downloading" }, now, { sizeleft: 6, at: now - 31 * 60_000 })).toBe("dead")
+    expect(mod.removalVerdict({ id: 2, sizeleft: 5, status: "downloading" }, now, { sizeleft: 6, at: now - 5 * 60_000 })).toBe("stall_unconfirmed")
+    // A paused or finished download is not dead for sitting still.
+    expect(mod.removalVerdict({ id: 2, sizeleft: 5, status: "paused" }, now, { sizeleft: 5, at: now - 31 * 60_000 })).toBe("stall_unconfirmed")
+    expect(mod.removalVerdict({ id: 2, size: 9, sizeleft: 0, status: "completed" }, now, { sizeleft: 0, at: now - 31 * 60_000 })).toBe("stall_unconfirmed")
   })
 
-  it("removes named downloads on the owner's own words and echoes them", async () => {
+  // Live 2026-12-19: The Trouble with Harry (AMIABLE, 66.5%, 2.75 GB left, 41 days old) trickled 16 KB in 45 minutes,
+  // then sat flat, with Deluge's ETA flickering on and off. The tool called it alive both times.
+  describe("a download measured over 30 minutes", () => {
+    const MB = 1024 * 1024
+    const harry = (extra: Record<string, unknown> = {}) => stalledRow(544029110, { movieId: 1073, downloadId: "A9F1A0D5", title: "The.Trouble.with.Harry.1955.1080p.BluRay.X264-AMIABLE", size: 8217250841, sizeleft: 2753268761, timeleft: "00:00:00", added: "2026-11-08T00:14:22Z", ...extra })
+    const twoCalls = async (secondLeft: number, extra: Record<string, unknown> = {}) => {
+      vi.useFakeTimers({ toFake: ["Date"] })
+      try {
+        queues.radarr = [harry()]
+        expect((await mod.mediaBlocklistStalled({ kind: "movie", service_id: 1073 })).result).toBe("kept_downloads")
+        vi.setSystemTime(Date.now() + 31 * 60_000)
+        queues.radarr = [harry({ sizeleft: secondLeft, ...extra })]
+        return await mod.mediaBlocklistStalled({ kind: "movie", service_id: 1073 })
+      } finally { vi.useRealTimers() }
+    }
+
+    it("is stalled when its bytes left did not change", async () => {
+      const out = await twoCalls(2753268761)
+      expect(out).toMatchObject({ result: "removed", removed: [544029110], command: { name: "MoviesSearch" } })
+      expect(out.summary).toMatch(/Removed and blocklisted 1 download; monitoring is unchanged\. A new search started/u)
+      expect(deletes()[0].url).toContain("/queue/544029110?removeFromClient=true&blocklist=true")
+    })
+
+    it("is stalled when it only trickled, even while the client shows an ETA", async () => {
+      const out = await twoCalls(2753268761 - 16 * 1024, { timeleft: "212.03:10:00" })
+      expect(out.removed).toEqual([544029110])
+    })
+
+    it("is alive when it moved real data, and the reply says how to confirm or clear it", async () => {
+      const out = await twoCalls(2753268761 - 50 * MB)
+      expect(out).toMatchObject({ result: "kept_downloads", kept: [{ queue_id: 544029110, reason: "stall_unconfirmed" }] })
+      expect(out.message).toMatch(/under 1 MB in 30 minutes/u)
+      expect(out.message).toMatch(/go_ahead/u)
+      expect(deletes()).toHaveLength(0)
+    })
+
+    it("keeps its measuring point through small moves, so a slow trickle cannot reset the clock", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] })
+      try {
+        for (const [minutes, left] of [[0, 2753268761], [20, 2753268761 - 16 * 1024], [40, 2753268761 - 32 * 1024]] as const) {
+          if (minutes) vi.setSystemTime(Date.now() + 20 * 60_000)
+          queues.radarr = [harry({ sizeleft: left })]
+          const out = await mod.mediaBlocklistStalled({ kind: "movie", service_id: 1073, research: false })
+          expect(out.result).toBe(minutes < 40 ? "kept_downloads" : "removed")
+        }
+      } finally { vi.useRealTimers() }
+    })
+  })
+
+  it("removes named downloads on a family-trust agent's go-ahead and echoes it", async () => {
     queues.sonarr = [chefPack()]
-    const out = await mod.mediaBlocklistStalled({ kind: "series", service_id: 7, queue_ids: [477226420], owner_words: " clear the stuck chef download ", research: false })
-    expect(out.removed).toEqual([477226420])
-    expect(out.removed_on_owner_words).toBe("clear the stuck chef download")
+    const out = await mod.mediaBlocklistStalled({ kind: "series", service_id: 7, queue_ids: [477226420], go_ahead: " Slugger: yes, clear the stuck chef download ", research: false })
+    expect(out).toMatchObject({ result: "removed", removed: [477226420], command: null })
+    expect(out.removed_on_go_ahead).toBe("Slugger: yes, clear the stuck chef download")
+    expect(out.summary).toContain("No new search was started")
     expect(out.kept).toBeUndefined()
     expect(deletes()).toHaveLength(1)
   })
 
-  it("refuses owner words without named queue ids", async () => {
+  it("refuses a go-ahead without named queue ids", async () => {
     queues.sonarr = [chefPack()]
-    const out = await mod.mediaBlocklistStalled({ kind: "series", service_id: 7, owner_words: "clear everything" })
-    expect(out.result).toBe("owner_words_need_queue_ids")
+    const out = await mod.mediaBlocklistStalled({ kind: "series", service_id: 7, go_ahead: "clear everything" })
+    expect(out.result).toBe("go_ahead_needs_queue_ids")
     expect(deletes()).toHaveLength(0)
   })
 
@@ -665,7 +725,10 @@ describe("media MCP — search_now and blocklist_stalled", () => {
     expect(out.result).toBe("nothing_to_blocklist")
     expect(out.queue).toHaveLength(1)
     expect(out.on_shelf).toMatch(/media_blocklist action reject_file/u)
+    expect(out.message).toMatch(/no download here looks stalled/u)
     expect(deletes()).toHaveLength(0)
+    queues.sonarr = []
+    expect((await mod.mediaBlocklistStalled({ kind: "series", service_id: 7 })).message).toMatch(/nothing for this is in the queue/u)
     expect((await mod.mediaBlocklistStalled({ kind: "series" })).result).toBe("service_id_required")
   })
 
@@ -1305,7 +1368,7 @@ describe("media MCP — media_fill_missing", () => {
     history = [14472, 14473, 14474, 14475, 14476].map((episodeId) => ({ episodeId, downloadId: "743E301E", date: "2026-10-01T00:00:00Z" }))
     releases["seasonNumber=2"].push(rel("g-alt", "The Chef Show Season 2 2020 1080p NF WEB-DL", 12, { fullSeason: true, seasonNumber: 2 }))
     for (const [i, at] of [now, now + 31 * 60_000].entries()) {
-      queue = [packRow(1, 14460, { timeleft: "05:00:00", added: "2026-10-01T00:00:00Z", sizeleft: 1426063360 - i * 1_000_000 })]
+      queue = [packRow(1, 14460, { timeleft: "05:00:00", added: "2026-10-01T00:00:00Z", sizeleft: 1426063360 - i * 20_000_000 })]
       const out = await mod.mediaFillMissing({ service_id: 191 }, { nowMs: at })
       expect(out.in_flight[0].state).not.toBe("stalled")
       expect(posts()).toEqual([])
@@ -1404,7 +1467,10 @@ describe("media MCP — media_fill_missing", () => {
     expect(mod.stallReason(row({}), now)).toEqual({ stall: "no_peers", confirmed: false })
     expect(mod.stallReason(row({}), now, { sizeleft: 40, at: now - 31 * 60_000 })).toEqual({ stall: "no_peers", confirmed: true })
     expect(mod.stallReason(row({}), now, { sizeleft: 40, at: now - 5 * 60_000 })).toEqual({ stall: "no_peers", confirmed: false })
-    expect(mod.stallReason(row({}), now, { sizeleft: 50, at: now - 31 * 60_000 })).toEqual({ stall: "no_peers", confirmed: false })
+    // A few bytes is a trickle, not progress; a few megabytes is progress.
+    expect(mod.stallReason(row({}), now, { sizeleft: 50, at: now - 31 * 60_000 })).toEqual({ stall: "no_peers", confirmed: true })
+    expect(mod.stallReason(row({}), now, { sizeleft: 40 + 2 * 1024 * 1024, at: now - 31 * 60_000 })).toEqual({ stall: "no_peers", confirmed: false })
+    expect(mod.stallReason(row({ timeleft: "01:00:00" }), now, { sizeleft: 40, at: now - 31 * 60_000 })).toEqual({ stall: "no_peers", confirmed: true })
     expect(mod.stallReason(row({ timeleft: "01:00:00" }), now)).toBeNull()
     expect(mod.stallReason(row({ added: "2026-10-05T06:00:00Z" }), now)).toBeNull()
     expect(mod.stallReason(row({ status: "paused" }), now)).toBeNull()

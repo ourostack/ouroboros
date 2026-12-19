@@ -692,14 +692,12 @@ export const STALL_OWNER_CHOICES = ["keep_waiting", "find_another_release", "giv
 export function classifyStall(row, nowMs, previous) {
   const why = stallReason(row, nowMs, previous)
   if (!why) return null
-  const left = row.sizeleft ?? 0
-  const noEta = row.timeleft === undefined || row.timeleft === null || row.timeleft === "00:00:00"
-  const unchanged = previous && previous.sizeleft === left ? previous.at : null
+  const unchanged = barelyMoved(previous, row.sizeleft ?? 0) ? previous.at : null
   return {
     kind: why.stall, confirmed: why.confirmed, state: why.confirmed ? "stalled" : "suspected",
     percent_complete: rowPercent(row),
     age_hours: row.added ? Math.round((nowMs - Date.parse(row.added)) / 3_600_000) : null,
-    no_eta: noEta,
+    no_eta: !hasEta(row),
     unchanged_since: unchanged === null ? null : new Date(unchanged).toISOString(),
     unchanged_hours: unchanged === null ? null : Math.round((nowMs - unchanged) / 3_600_000),
   }
@@ -759,8 +757,8 @@ export function diagnose({ shelf, result, chain, entity, kind }) {
     const partials = items.filter((i) => i.kind !== "never_started")
     const neverStarted = items.filter((i) => i.kind === "never_started")
     if (partials.length) {
-      // A partial download holds progress that removing it loses, and the owner's standing
-      // instruction for this case is to be asked, so nothing here acts on its own.
+      // A partial download holds progress that removing it loses, so nothing here acts on its own:
+      // the household or a family-trust agent decides, and its go-ahead is enough.
       const facts = partials.map((i) => {
         const since = i.unchanged_since ? ` since ${i.unchanged_since} (${i.unchanged_hours} hours)` : ""
         return `${i.title ?? "A release"} is stuck at ${i.percent_complete}% with no download activity${since}; no seeders are serving the rest`
@@ -771,7 +769,7 @@ export function diagnose({ shelf, result, chain, entity, kind }) {
                percent_complete: result.download.percent_complete,
                detail: items,
                ...(neverStarted.length ? { never_started: { likely_fix: "blocklist_and_research", items: neverStarted } } : {}),
-               summary: `${facts.join(". ")}. Whether to keep waiting, find another release, or give up is the owner's choice: removing a partial download loses its progress, so this leaves it in place.${neverStarted.length ? ` Separately, ${neverStarted.length} download(s) didn't start (${neverStarted.map((i) => i.title ?? "a release").join("; ")}); those can be blocklisted and searched again (blocklist_and_research) without asking.` : ""} media_fill_missing can look for a seeded alternative without deleting the partial first; it removes the partial only after a seeded replacement is grabbed.` }
+               summary: `${facts.join(". ")}. Whether to keep waiting, find another release, or give up is for the household to choose (the owner, family, or a family-trust agent such as Slugger): removing a partial download loses its progress, so this leaves it in place until one of them says to clear it, then media_blocklist_stalled with its queue_ids and go_ahead does.${neverStarted.length ? ` Separately, ${neverStarted.length} download(s) didn't start (${neverStarted.map((i) => i.title ?? "a release").join("; ")}); those can be blocklisted and searched again (blocklist_and_research) without asking.` : ""} media_fill_missing can look for a seeded alternative without deleting the partial first; it removes the partial only after a seeded replacement is grabbed.` }
     }
     const oldest = Math.max(...items.map((i) => i.age_hours))
     return { stuck_stage: "download", stuck_reason: "stalled_no_progress",
@@ -1129,18 +1127,14 @@ export async function mediaSearchNow(a) {
   return { result: "search_started", kind: a.kind, service_id: item.id, title: item.title, command, queue, summary }
 }
 
-// Whether a download may be removed without the owner naming it. A download that has never
-// started is dead once past the stall window. A partial one is dead only when observed with no
-// ETA and no progress across 30 minutes: age alone is not enough (a 75.9% pack with no seeders
-// today can finish when one returns), and anything with an ETA is still moving.
+// Whether a download may be removed unasked: never started past the stall window, or measured moving under 1 MB in
+// 30 minutes. Age alone is not enough (a 75.9% pack can finish when a seeder returns); the measure beats a flickering ETA.
 const hasEta = (row) => row.timeleft !== undefined && row.timeleft !== null && row.timeleft !== "00:00:00"
 export function removalVerdict(row, nowMs, previous) {
-  if (hasEta(row)) return "still_downloading"
   const left = row.sizeleft ?? 0
   if ((row.size ?? 0) > 0 && left >= row.size) return isStalledRow(row, nowMs) ? "dead" : "not_started_yet"
-  if (row.status === "failed") return "dead"
-  const unchanged = previous && previous.sizeleft === left && nowMs - previous.at >= FILL_STALL_CONFIRM_MS
-  return unchanged ? "dead" : "stall_unconfirmed"
+  if (row.status === "failed" || (left > 0 && isActive(row) && stuckFor30(previous, left, nowMs))) return "dead"
+  return hasEta(row) ? "still_downloading" : "stall_unconfirmed"
 }
 
 export async function mediaBlocklistStalled(a) {
@@ -1156,8 +1150,8 @@ export async function mediaBlocklistStalled(a) {
     if (foreign.length) return { result: "queue_id_not_for_item", foreign_queue_ids: foreign, queue: queueReport(rows, a.kind) }
     targets = rows.filter((r) => a.queue_ids.includes(r.id))
   } else {
-    // Candidates only: removalVerdict below confirms a no-ETA partial against the progress memory.
-    targets = rows.filter((r) => stallReason(r, now, undefined) !== null)
+    // Candidates only: removalVerdict below confirms a partial against the progress memory.
+    targets = rows.filter((r) => stallReason(r, now, peekProgress(progressKey(r, a.kind), r.sizeleft ?? 0, now)) !== null)
   }
   // A season pack is many queue rows sharing one downloadId; deleting one removes
   // the download for all, so delete once per download.
@@ -1168,16 +1162,14 @@ export async function mediaBlocklistStalled(a) {
     seen.add(key)
     return true
   })
-  // Removing a download deletes its progress. Unless the owner asked for this download to go,
-  // only a download confirmed dead is removed: one still moving, or stalled without a second
-  // observation 30 minutes apart, may yet finish (2026-10-05: a 75.9% pack, the only copy, was
-  // deleted on "yes please get them").
-  const ownerWords = typeof a.owner_words === "string" ? a.owner_words.trim() : ""
-  if (ownerWords && !(Array.isArray(a.queue_ids) && a.queue_ids.length)) {
-    return { result: "owner_words_need_queue_ids", message: "owner_words removes only downloads the owner named: pass their queue_ids too.", queue: queueReport(rows, a.kind) }
+  // Unasked, only a confirmed-dead download goes (2026-10-05: the only copy, a 75.9% pack, went on "yes please get them").
+  // Anyone in the household or a family-trust agent may say to clear one (2026-12-19: Slugger's go-ahead was refused).
+  const goAhead = typeof a.go_ahead === "string" ? a.go_ahead.trim() : ""
+  if (goAhead && !(Array.isArray(a.queue_ids) && a.queue_ids.length)) {
+    return { result: "go_ahead_needs_queue_ids", message: "go_ahead removes only the downloads it names: call again with their queue_ids.", queue: queueReport(rows, a.kind) }
   }
   const kept = []
-  if (!ownerWords) {
+  if (!goAhead) {
     targets = targets.filter((r) => {
       const verdict = removalVerdict(r, now, observeProgress(progressKey(r, a.kind), r.sizeleft ?? 0, now))
       if (verdict === "dead") return true
@@ -1187,13 +1179,15 @@ export async function mediaBlocklistStalled(a) {
   }
   if (!targets.length && kept.length) {
     return { result: "kept_downloads", kept, queue: queueReport(rows, a.kind),
-             message: "Nothing removed. These downloads are not confirmed dead, and removing one deletes its progress. A partial download counts as dead only after two calls at least 30 minutes apart see no progress and no ETA; call again later to confirm. For missing episodes call media_fill_missing instead: it replaces a stalled download only when a seeded alternative exists. Pass owner_words only with the owner's own words asking to remove, clear or cancel this download; 'get them' is not that." }
+             message: "Nothing removed: these downloads are not confirmed dead, and removing one deletes its progress. A partial download is dead once it moves under 1 MB in 30 minutes, so call again 30 minutes after the first call to confirm. If someone already told you to clear it (the owner, family, or a family-trust agent such as Slugger), call again with its queue_ids and go_ahead set to their words; 'get them' is not a go-ahead to remove. For missing episodes call media_fill_missing instead: it replaces a stalled download only when a seeded alternative exists." }
   }
-  if (!targets.length) return { result: "nothing_to_blocklist", queue: queueReport(rows, a.kind), on_shelf: "A copy already on the shelf that is fake or bad is removed with media_blocklist action reject_file." }
+  if (!targets.length) return { result: "nothing_to_blocklist", queue: queueReport(rows, a.kind),
+                                message: rows.length ? "Nothing removed: no download here looks stalled. To check one, call again with its queue_ids; to clear one someone told you to clear, add go_ahead with their words." : "Nothing removed: nothing for this is in the queue.",
+                                on_shelf: "A copy already on the shelf that is fake or bad is removed with media_blocklist action reject_file." }
   // A dry run returns the plan: no DELETE, no blocklist entry, no new search.
   if (a.dry_run === true) {
     return { result: "dry_run", would_remove: targets.map((r) => ({ queue_id: r.id, title: r.title ?? null, percent: pct(r) })), would_search_again: a.research !== false,
-             ...(kept.length ? { kept } : {}), ...(ownerWords ? { owner_words: ownerWords } : {}), queue: queueReport(rows, a.kind) }
+             ...(kept.length ? { kept } : {}), ...(goAhead ? { go_ahead: goAhead } : {}), queue: queueReport(rows, a.kind) }
   }
   const removed = []
   const failed = []
@@ -1208,7 +1202,9 @@ export async function mediaBlocklistStalled(a) {
     }
   }
   const command = a.research === false ? null : await runSearch(a.kind, serviceId)
-  return { removed, ...(failed.length ? { failed } : {}), ...(kept.length ? { kept } : {}), ...(ownerWords ? { removed_on_owner_words: ownerWords } : {}), command, queue: queueReport(await itemQueue(a.kind, serviceId), a.kind) }
+  return { result: failed.length ? "partly_removed" : "removed", removed, ...(failed.length ? { failed } : {}), ...(kept.length ? { kept } : {}), ...(goAhead ? { removed_on_go_ahead: goAhead } : {}), command,
+           summary: `Removed and blocklisted ${removed.length} download${removed.length === 1 ? "" : "s"}; monitoring is unchanged. ${command ? "A new search started: check media_queue in a few minutes for the new grab, or none if no release is left." : "No new search was started (research false)."}`,
+           queue: queueReport(await itemQueue(a.kind, serviceId), a.kind) }
 }
 
 // ------------------------------- tools: episodes / releases / blocklist / import
@@ -1712,8 +1708,12 @@ const FILL_MAX_PASSES = 3
 const FILL_MIN_PASS_MS = 20_000
 const FILL_RECENT_GRAB_MS = 15 * 60_000
 const FILL_EVIDENCE_ROWS = 5
-// A torrent with no ETA is called stalled only after its remaining size has not moved for this long.
+// Under 1 MB in 30 minutes is stalled, not slow (2026-12-19: Harry trickled 16 KB in 45 minutes with 2.7 GB to go).
 const FILL_STALL_CONFIRM_MS = 30 * 60_000
+const STALL_FLOOR_BYTES = 1024 * 1024
+const barelyMoved = (previous, left) => Boolean(previous) && left <= previous.sizeleft && previous.sizeleft - left < STALL_FLOOR_BYTES
+const stuckFor30 = (previous, left, nowMs) => barelyMoved(previous, left) && nowMs - previous.at >= FILL_STALL_CONFIRM_MS
+const isActive = (row) => row.status === "downloading" || row.status === "warning"
 
 // Years in a release name, ignoring resolutions such as 1920x1080 and 2160p.
 const yearsIn = (title) => new Set((String(title ?? "").match(/(?<![0-9x])(?:19|20)[0-9]{2}(?![0-9px])/gi) ?? []).map(Number))
@@ -1799,21 +1799,19 @@ function matchUnblocked(release, { seriesId, seriesTitle, seriesYear, wanted, ha
 // download is reported but never replaced.
 export function stallReason(row, nowMs, previous) {
   const left = row.sizeleft ?? 0
-  const noEta = row.timeleft === undefined || row.timeleft === null || row.timeleft === "00:00:00"
-  const unchangedFor30 = Boolean(previous && previous.sizeleft === left && nowMs - previous.at >= FILL_STALL_CONFIRM_MS)
+  const noEta = !hasEta(row)
+  const stuck = stuckFor30(previous, left, nowMs)
   if (isStalledRow(row, nowMs)) {
     if (left >= (row.size ?? 0)) return { stall: "never_started", confirmed: true }
     // Old and unfinished is not dead by age alone: a slow torrent with a real ETA is still moving.
-    return noEta || unchangedFor30 ? { stall: "unfinished_for_days", confirmed: true } : null
+    return noEta || stuck ? { stall: "unfinished_for_days", confirmed: true } : null
   }
   const ageHours = row.added ? (nowMs - Date.parse(row.added)) / 3_600_000 : 0
-  const moving = row.status === "downloading" || row.status === "warning"
-  if (!(moving && left > 0 && noEta && ageHours >= STALL_AFTER_HOURS)) return null
-  const unchanged = previous && previous.sizeleft === left && nowMs - previous.at >= FILL_STALL_CONFIRM_MS
-  return { stall: "no_peers", confirmed: Boolean(unchanged) }
+  if (!(isActive(row) && left > 0 && (noEta || stuck) && ageHours >= STALL_AFTER_HOURS)) return null
+  return { stall: "no_peers", confirmed: stuck }
 }
 
-// Remaining size per download, as first seen at that size, so a later call can tell stopped from slow.
+// Remaining size per download when it last moved at least STALL_FLOOR_BYTES, so a later call can tell stopped from slow.
 // Kept on disk: every Butler restart starts a new MCP process, and an observation lost with it
 // would leave a dead download unconfirmable (or make a fresh one look confirmed too early).
 const PROGRESS_FORGET_MS = 14 * 24 * 3_600_000
@@ -1863,7 +1861,7 @@ function observeProgress(downloadId, sizeleft, nowMs) {
   for (const [k, v] of seen) if (nowMs - v.seen > PROGRESS_FORGET_MS) seen.delete(k)
   let previous = seen.get(downloadId)
   if (previous && nowMs - previous.seen > PROGRESS_CONTINUITY_MS) previous = undefined
-  if (!previous || previous.sizeleft !== sizeleft) seen.set(downloadId, { sizeleft, at: nowMs, seen: nowMs })
+  if (!barelyMoved(previous, sizeleft)) seen.set(downloadId, { sizeleft, at: nowMs, seen: nowMs })
   else seen.set(downloadId, { ...previous, seen: nowMs })
   saveProgress(nowMs)
   return previous
@@ -2475,13 +2473,13 @@ const TOOL_LIST = [
   },
   {
     name: "media_blocklist_stalled",
-    description: "Clear stuck downloads for a series or movie already in Sonarr/Radarr: remove stalled queue rows from the download client, blocklist those releases so they are not grabbed again, then search again (research, default true). Use this to clear stuck or stalled downloads; no Jellyseerr request id is needed. Without queue_ids it targets the item's stalled rows; with queue_ids only those, and each must belong to the item. A download still moving, or stalled but not yet confirmed dead, is kept (result kept_downloads) because removing it deletes its progress: a partial download counts as dead only after two calls at least 30 minutes apart see no ETA and no progress. Pass owner_words, with queue_ids, only when the owner's own message asked to remove, clear or cancel those downloads. For missing episodes use media_fill_missing instead. Rows of one season pack are removed once; a delete that fails is reported in `failed` and the re-search still runs.",
+    description: "Clear stuck downloads for a series or movie already in Sonarr/Radarr: remove stalled queue rows from the download client, blocklist those releases so they are not grabbed again, then search again (research, default true). Use this to clear stuck or stalled downloads; no Jellyseerr request id is needed. Without queue_ids it targets the item's stalled rows; with queue_ids only those, and each must belong to the item. A download still moving, or stalled but not yet confirmed dead, is kept (result kept_downloads) because removing it deletes its progress: a partial download counts as dead once two calls at least 30 minutes apart see it move under 1 MB. When someone has told you to clear a download (the owner, family, or a family-trust agent such as Slugger), pass its queue_ids and go_ahead with their words: it is removed whatever its state. For missing episodes use media_fill_missing instead. Rows of one season pack are removed once; a delete that fails is reported in `failed` and the re-search still runs.",
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: ["series", "movie"] },
       service_id: { type: "number", description: "Sonarr series id or Radarr movie id (media_search_now returns it)." },
       queue_ids: { type: "array", items: { type: "number" } },
       research: { type: "boolean", description: "Search again afterwards. Default true." },
-      owner_words: { type: "string", description: "The owner's exact words asking to remove, clear or cancel these downloads; requires queue_ids. Not for 'get them'." },
+      go_ahead: { type: "string", description: "The words of whoever told you to clear these downloads: the owner, family, or a family-trust agent such as Slugger. Requires queue_ids. 'Get them' is not a go-ahead to remove." },
       dry_run: { type: "boolean", description: "true returns the plan (would_remove) and changes nothing. Default false." },
     }, required: ["kind", "service_id"] },
   },
