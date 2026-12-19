@@ -27,14 +27,6 @@ const HOUR_MS: u64 = 3_600_000;
 /// How long a `medium` or worse record may stay open, unfixed and unclaimed, before it alone
 /// makes a drain due: it is breaking work now, so it shouldn't wait for a count to cross.
 pub const UNOWNED_AFTER_HOURS: u64 = 2;
-/// What `report_friction` answers for a `medium` or worse record.
-const FIX_NOW: &str = "This is broken now. Unless it's low-grade drag, start its fix this turn \
-(hand it to a coding agent or open a lane) instead of working around it. Check whether you can \
-push to the repo it lives in (for example `gh api repos/<owner>/<repo> --jq .permissions.push`), \
-don't assume: if you can, fix it and ship it (pull request, merge on green, release, install); if \
-you can't, fix what you own (your bundle, config, skills) now and send the fix upstream as a pull \
-request from a fork, or an issue with evidence and a suggested fix. Then close this record with \
-resolve_friction linking it.";
 const MAX_EVIDENCE: usize = 20;
 /// Most open records a drain prompt lists; the rest are counted.
 const MAX_PROMPT_RECORDS: usize = 40;
@@ -218,9 +210,7 @@ pub(crate) fn record(
         (fresh, false, false)
     };
     write_entry(&dir, &file_name, &entry)?;
-    let broken_now = entry["severity"].as_str().and_then(severity_rank) >= Some(2);
     Ok(json!({
-        "next": broken_now.then_some(FIX_NOW),
         "recorded": true,
         "deduplicated": deduplicated,
         "reopened": reopened,
@@ -931,19 +921,6 @@ mod tests {
         .unwrap();
         assert!(!Backlog::scan(root, 11 * H).drain_due());
         assert!(Backlog::scan(root, 12 * H).drain_due());
-    }
-
-    #[test]
-    fn record_tells_the_agent_to_fix_medium_or_worse_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let low = record(root, with_fp(report("c", "low", "s"), "a"), "s", 1).unwrap();
-        assert!(low["next"].is_null());
-        // A low report merged into a medium record is still broken now.
-        record(root, with_fp(report("c", "medium", "s"), "a"), "s", 2).unwrap();
-        let again = record(root, with_fp(report("c", "low", "s"), "a"), "s", 3).unwrap();
-        assert_eq!(again["next"], FIX_NOW);
-        assert!(FIX_NOW.contains("start its fix this turn"));
     }
 
     #[test]

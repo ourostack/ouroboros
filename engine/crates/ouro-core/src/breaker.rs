@@ -62,7 +62,6 @@ pub struct LoopBreaker {
     steps: u32,
     history: Vec<String>,
     poll_results: HashMap<String, (String, u32)>,
-    failures: HashMap<String, u32>,
 }
 
 pub fn call_signature(name: &str, input: &Value) -> String {
@@ -82,7 +81,6 @@ impl LoopBreaker {
             steps: 0,
             history: Vec::new(),
             poll_results: HashMap::new(),
-            failures: HashMap::new(),
         }
     }
 
@@ -106,14 +104,6 @@ impl LoopBreaker {
             .poll_tools
             .iter()
             .any(|p| name.contains(p.as_str()))
-    }
-
-    /// Counts a failed call of tool `name`; true on its second failure this turn, when it is
-    /// broken rather than a blip.
-    pub fn record_failure(&mut self, name: &str) -> bool {
-        let n = self.failures.entry(name.to_string()).or_default();
-        *n += 1;
-        *n == 2
     }
 
     /// Records a finished tool call and its result.
