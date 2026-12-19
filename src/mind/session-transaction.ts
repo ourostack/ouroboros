@@ -6,7 +6,7 @@ import type Database from "better-sqlite3"
 import { openDatabase } from "../heart/sqlite"
 
 import { emitNervesEvent } from "../nerves/runtime"
-import { probeHabitBootIdentity, probeHabitProcessStartedAt } from "../heart/habits/habit-lifecycle"
+import { probeHabitBootIdentity, probeHabitProcessLiveness, probeHabitProcessStartedAt } from "../heart/habits/habit-lifecycle"
 
 export class SessionTurnBusyError extends Error {
   readonly retryable = true
@@ -85,12 +85,7 @@ function revision(bytes: string): string {
 }
 
 function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
+  return probeHabitProcessLiveness(pid) !== "missing"
 }
 
 function sleep(ms: number): Promise<void> {
@@ -512,8 +507,7 @@ export function withImmediateSessionTurnLease<T>(
 }
 
 /**
- * Whether a turn is running in this session right now, in any process: its lease row is held by a live process. Read
- * only, so a caller outside the turn (a proactive notice) can wait for the answer instead of talking over it.
+ * Treat a turn as active while its holder may still be alive, so a proactive notice can wait instead of talking over it.
  */
 export function sessionTurnInFlight(sessionPath: string, isProcessAlive: (pid: number) => boolean = processAlive): boolean {
   const lockPath = `${canonicalSessionPath(sessionPath)}.turn.lock`
