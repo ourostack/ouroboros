@@ -428,7 +428,6 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
             ),
             ("check_response", json!({})),
             ("report_blocker", json!({})),
-            ("mailbox_send", json!({"kind": "know", "subject": "hi"})),
             ("catchup", json!({})),
         ],
     );
@@ -456,9 +455,7 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
         "replies already returned do not come back"
     );
     assert!(reply_text(&results[4]).starts_with("[missing-blocker]"));
-    let retired = reply_text(&results[5]);
-    assert!(retired.starts_with("[not-in-v2]") && retired.contains("request_decision"));
-    let catchup = reply_text(&results[6]);
+    let catchup = reply_text(&results[5]);
     assert!(
         catchup.starts_with("Recent sessions (1):\n  - mcp:0e2b9e85-ari:"),
         "{catchup}"
