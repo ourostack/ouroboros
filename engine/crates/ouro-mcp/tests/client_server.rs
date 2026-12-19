@@ -270,16 +270,9 @@ fn unsupported_server_version_fails_the_handshake() {
 
 #[test]
 fn resources_and_prompts_round_trip_with_app_views() {
-    use ouro_mcp::{AppView, OuroBackend, TurnDriver, TurnResult};
+    use ouro_mcp::{AppView, OuroBackend, TurnDriver};
     struct D;
     impl TurnDriver for D {
-        fn run_turn(&self, _s: &str, m: &str) -> ouro_mcp::Result<TurnResult> {
-            Ok(TurnResult {
-                status: "ok".into(),
-                text: format!("heard {m}"),
-                approval: None,
-            })
-        }
         fn status(&self) -> Value {
             json!({"healthy": true})
         }
@@ -302,12 +295,7 @@ fn resources_and_prompts_round_trip_with_app_views() {
 
     let tools = client.tools().unwrap();
     let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
-    for n in [
-        "ouro_send_message",
-        "ouro_status",
-        "ouro_search",
-        "ouro_delegate",
-    ] {
+    for n in ["ouro_status", "ouro_search", "ouro_delegate"] {
         assert!(names.contains(&n), "{n}");
     }
     let status = tools.iter().find(|t| t.name == "ouro_status").unwrap();
@@ -326,13 +314,9 @@ fn resources_and_prompts_round_trip_with_app_views() {
         Err(McpError::Rpc(_))
     ));
 
-    let said = client
-        .call_tool("ouro_send_message", json!({"message": "yo"}))
-        .unwrap();
-    assert!(said.text().contains("heard yo"));
     let st = client.call_tool("ouro_status", json!({})).unwrap();
     assert_eq!(st.structured_content.unwrap()["healthy"], true);
-    let missing = client.call_tool("ouro_send_message", json!({})).unwrap();
+    let missing = client.call_tool("ouro_search", json!({})).unwrap();
     assert!(missing.is_error);
     let _ = AppView::new("ui://x", "x", "<html></html>");
 }

@@ -25,13 +25,13 @@
   ],
   "tools": [
     {
-      "id": "ouro_send_message",
-      "name": "ouro_send_message",
+      "id": "send_message",
+      "name": "send_message",
       "label": "Talk to the Ouroboros agent",
-      "description": "Send a message to the configured Ouroboros agent persona and receive its reply for this turn.",
-      "agent": "Consult the Ouroboros agent persona with its durable memory, psyche, and continuity state; pass a stable session id to continue the same thread.",
+      "description": "Send a message to the configured Ouroboros agent persona; it runs a full turn in the agent's running daemon and the reply comes back here.",
+      "agent": "Talk to the Ouroboros agent persona with its durable memory, psyche, and continuity state; this server's session keeps earlier turns. Say what you need in your own words: a question, a hand-off, a decision, progress, a blocker or a finished job.",
       "consent": "write",
-      "when": "Pick this to ask the Ouroboros persona a question, check preferences or prior commitments, or continue an existing consultation thread.",
+      "when": "Pick this for anything you want to say to the Ouroboros persona: a question, work to hand off, a decision you need, progress, a blocker or a finished job.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -39,10 +39,6 @@
             "type": "string",
             "minLength": 1,
             "description": "The prompt or question for the Ouroboros agent."
-          },
-          "session": {
-            "type": "string",
-            "description": "Optional conversation identifier to continue; defaults to the shared MCP session."
           }
         },
         "required": [
@@ -78,19 +74,24 @@
       },
       "errors": [
         {
-          "code": "bundle-not-ready",
-          "means": "The target .ouro bundle is missing, locked, or failed readiness checks.",
-          "fix": "Run `ouro-v2 doctor --bundle <path> --json` and fix the reported findings before retrying."
+          "code": "missing-message",
+          "means": "message is empty or missing, so no turn ran.",
+          "fix": "Call send_message again with message set to what you want to say."
         },
         {
-          "code": "credential-required",
-          "means": "The configured provider lane has no unlocked credential available to mcp-serve.",
-          "fix": "Supply `--credential-file <path>` (or unlock the agent vault) and reconnect the MCP server."
+          "code": "daemon-not-running",
+          "means": "The Ouro daemon isn't running, so the agent never got this.",
+          "fix": "Start it with `ouro-v2 up --agent <name>`, then call send_message again."
+        },
+        {
+          "code": "turn-timed-out",
+          "means": "The agent's turn ran past its time limit or the daemon dropped the reply; it may still be running and may already have acted.",
+          "fix": "Don't send the same request again; call check_response for the reply."
         },
         {
           "code": "turn-failed",
           "means": "The turn failed inside the agent runtime; the error text reports the cause.",
-          "fix": "Call `ouro_status` to check agent health before retrying once."
+          "fix": "Call `status` to check agent health before retrying once."
         }
       ]
     },

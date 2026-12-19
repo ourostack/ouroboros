@@ -543,13 +543,13 @@ fn mcp_serve_speaks_mcp_over_stdio_and_drives_a_turn() {
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "ouro_send_message", "arguments": {"message": "hello over mcp"}}}),
+                "name": "ouro_delegate", "arguments": {"task": "hello over mcp"}}}),
         ],
     );
     let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["name"] == "ouro_send_message"));
+    assert!(tools.iter().any(|t| t["name"] == "send_message"));
     assert_ne!(by_id(3)["result"]["isError"], json!(true), "{}", by_id(3));
     assert!(by_id(3)["result"].to_string().contains("completed"));
 }
@@ -1099,7 +1099,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
                 "name": "ouro_obligations", "arguments": {}}}),
             json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": "ouro_send_message", "arguments": {"session": "live-mcp", "message": "hello live daemon"}}}),
+                "name": "send_message", "arguments": {"message": "hello live daemon"}}}),
             json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
                 "name": "ouro_delegate", "arguments": {"task": "live subtask"}}}),
         ],

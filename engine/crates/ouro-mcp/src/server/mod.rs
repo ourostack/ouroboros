@@ -10,10 +10,10 @@ pub use conn::{serve_in_memory, serve_stdio};
 pub use http::{DEFAULT_MAX_BODY, HttpServer};
 pub use ouro::{
     APPROVALS_VIEW_URI, OBLIGATIONS_VIEW_URI, OuroBackend, SENSES_VIEW_URI, STATUS_VIEW_URI,
-    TurnDriver, TurnResult,
+    TurnDriver,
 };
 pub use types::*;
-pub use v1::{LinkError, ReadReply, V1Backend, V1Driver};
+pub use v1::{LinkError, ReadReply, TurnResult, V1Backend, V1Driver};
 
 use crate::jsonrpc::{
     INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RpcError,

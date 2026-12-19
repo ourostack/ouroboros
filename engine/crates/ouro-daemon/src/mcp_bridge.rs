@@ -7,7 +7,7 @@ use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
 use ouro_mcp::{
     AcpStopReason, AgentDriver, ApprovalRequest, DEFAULT_MAX_BODY, DriverEvent, DriverOutcome,
-    HttpServer, McpError, McpServer, OuroBackend, TurnDriver, TurnResult, serve_acp, serve_stdio,
+    HttpServer, McpError, McpServer, OuroBackend, TurnDriver, serve_acp, serve_stdio,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -47,15 +47,6 @@ impl DaemonMcpDriver {
 }
 
 impl TurnDriver for DaemonMcpDriver {
-    fn run_turn(&self, session: &str, message: &str) -> Result<TurnResult, McpError> {
-        let r = self.turn(session, message).map_err(McpError::Protocol)?;
-        Ok(TurnResult {
-            status: r.status,
-            text: r.text,
-            approval: r.approval,
-        })
-    }
-
     fn status(&self) -> Value {
         self.daemon
             .status()

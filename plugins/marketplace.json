@@ -42,7 +42,7 @@
       "description": "Consult or delegate work to an Ouroboros v2 agent persona from Copilot CLI, Claude Code, Codex, or ACP clients over MCP 2025-11-25.",
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "477c5cd7ef053dfff0522aa912efb41f19a28e6bbcdcfbc14cbca9abe3d12028",
+        "sha256": "7985688266f31f04383b0bf79c07fc58ac04f26a109ee804ac71761ff615e99e",
         "fileCount": 7
       }
     },
