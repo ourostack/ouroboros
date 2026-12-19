@@ -1,0 +1,1 @@
+An agent can now state the version it runs on without hedging. The `runtime version:` line in every prompt now says it was read from the running process at the start of the turn. Before, the Butler saw the right version but called it unverified, because nothing said where the number came from.

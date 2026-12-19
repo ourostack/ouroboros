@@ -653,7 +653,7 @@ describe("buildSystem", () => {
       withProduct("")
       const { buildSystem, flattenSystemPrompt } = await load()
       const { getPackageVersion } = await import("../../mind/bundle-manifest")
-      expect(flattenSystemPrompt(await buildSystem("a2a", { relationshipContextScopes: ["own_requests"] }, scopedContext))).toContain(`runtime version: ${getPackageVersion()}`)
+      expect(flattenSystemPrompt(await buildSystem("a2a", { relationshipContextScopes: ["own_requests"] }, scopedContext))).toContain(`runtime version: ${getPackageVersion()} (read from this running process`)
     })
 
     it("has no section when there is no PRODUCT.md", async () => {

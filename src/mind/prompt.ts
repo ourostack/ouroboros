@@ -440,6 +440,11 @@ function daemonStatus(preRead?: boolean): string {
   }
 }
 
+/** The running version, said once for every prompt: it is read from this process, so the agent can state it as fact. */
+function runtimeVersionLine(version: string): string {
+  return `runtime version: ${version} (read from this running process at the start of the turn, so it is the version i am on now)`
+}
+
 export function runtimeInfoSection(channel: Channel, options?: BuildSystemOptions): string {
   const lines: string[] = [];
   const agentName = getAgentName();
@@ -447,7 +452,7 @@ export function runtimeInfoSection(channel: Channel, options?: BuildSystemOption
 
   lines.push(`## runtime`);
   lines.push(`agent: ${agentName}`);
-  lines.push(`runtime version: ${currentVersion}`);
+  lines.push(runtimeVersionLine(currentVersion));
 
   /* v8 ignore next -- branch: pre-read path exercised via pipeline TurnContext, not unit-testable in isolation @preserve */
   const bundleMeta = options?.bundleMeta !== undefined ? options.bundleMeta : readBundleMeta()
@@ -1587,7 +1592,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         feedbackSignalSection(context),
         SPEECH_TRANSCRIPT_GUIDANCE,
         ownerScoped ? providerSection(channel) : "",
-        `## runtime\nruntime version: ${getPackageVersion()}`,
+        `## runtime\n${runtimeVersionLine(getPackageVersion())}`,
         productSection(),
         "# my tools",
         toolsSection(options),
