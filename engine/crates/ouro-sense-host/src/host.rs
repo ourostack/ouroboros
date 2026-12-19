@@ -10,11 +10,7 @@
 //! A turn the model could not answer is replayed after a backoff wait while its sense stays
 //! connected, not only when the sense reconnects (see [`crate::outage_replay`]).
 //!
-//! A choice card the agent sends ([`Host::send_choice_card`]) stays open in its conversation
-//! for a day: the reply that picks one of its options reaches that conversation's turn marked
-//! with the option picked, once.
-//!
-//! Pending approvals and open choice cards are kept in the store as well as in memory, so a
+//! Pending approvals are kept in the store as well as in memory, so a
 //! restarted host still knows them. A turn that answers one records its decision before the card
 //! is let go, and a replay of that turn applies the recorded decision: an outage between an
 //! answer and its reply never loses the answer or runs an approved step twice.
@@ -62,7 +58,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-// The host's own store of approvals, choice cards and the decisions turns made on them.
+// The host's own store of approvals and the decisions turns made on them.
 #[path = "decisions.rs"]
 mod decisions;
 
@@ -86,41 +82,6 @@ pub const QUOTE_SNIPPET_CHARS: usize = 240;
 
 /// Longest message id the host looks up when quoting a reply; longer ones are not ids.
 const MAX_QUOTED_ID_CHARS: usize = 512;
-
-/// How long a choice card answers after it is sent: a day.
-pub const CHOICE_OPEN_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// Most choice cards one conversation keeps, open or answered. One more forgets the oldest
-/// answered card, or else closes the oldest open one.
-pub const MAX_CHOICE_CARDS: usize = 5;
-
-/// The letter the host's own choice card codes start with: `Q1`, `Q2` and on. It is no hex
-/// digit, so however high a conversation counts, a code never reads as a machine id.
-const CHOICE_CODE_LETTER: char = 'Q';
-
-/// A choice card for [`Host::send_choice_card`] to send: the fields [`compose::choice_card`]
-/// checks, with the code left to the host when `code` is `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChoiceCard {
-    pub code: Option<String>,
-    pub title: String,
-    /// One line of context under the title; empty for none.
-    pub prompt: String,
-    pub options: Vec<compose::ChoiceOption>,
-}
-
-/// A choice card the host delivered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChoiceSent {
-    pub message_id: String,
-    /// The card as sent, its code included.
-    pub choice: compose::Choice,
-    /// Whether the sense drew it with buttons, rather than as its numbered text form.
-    pub buttons: bool,
-    /// The codes of older open cards in the conversation that this one closed, to keep at most
-    /// [`MAX_CHOICE_CARDS`] there.
-    pub closed: Vec<String>,
-}
 
 /// Something a person should look at: surfaced, never acted on automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,21 +334,6 @@ struct PendingApproval {
     delivered: bool,
 }
 
-/// A choice card the agent sent into a conversation. It answers once, until [`CHOICE_OPEN_MS`]
-/// after it was sent. An answered card is kept until then too, so a second press of one of its
-/// buttons is told apart from a new message.
-struct PendingChoice {
-    /// Its number in the decision store.
-    id: u64,
-    choice: compose::Choice,
-    ui: ComposedUi,
-    /// The idempotency key it was sent under.
-    key: String,
-    open_until_ms: u64,
-    /// The number of the option picked, once one is.
-    picked: Option<usize>,
-}
-
 struct ActionEntry {
     sense_id: String,
     request: ActionRequest,
@@ -420,8 +366,6 @@ struct Inner {
     recovering: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
-    /// Each conversation's choice cards, oldest first, by `{transport}:{conversation_id}`.
-    choices: Mutex<HashMap<String, Vec<PendingChoice>>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -490,8 +434,7 @@ fn digest_of(v: &Value) -> String {
 }
 
 impl Host {
-    /// A host on `parts.store`, with the approvals and choice cards an earlier host left open
-    /// there open again.
+    /// A host on `parts.store`, with the approvals an earlier host left open there open again.
     pub fn new(parts: HostParts) -> Self {
         let notices = NoticeRouter::new(parts.store.clone(), &parts.config);
         let host = Self {
@@ -512,7 +455,6 @@ impl Host {
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
-                choices: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
@@ -525,28 +467,20 @@ impl Host {
         host
     }
 
-    /// Opens again the approvals and choice cards still open in the store.
+    /// Opens again the approvals still open in the store.
     fn restore_decisions(&self) {
         let restored = match self.decisions().restore(self.now()) {
             Ok(restored) => restored,
             Err(e) => return self.decision_store_failed("restore", &e),
         };
         let approvals = restored.approvals.len();
-        let choices = restored.choices.len();
         lock(&self.inner.approvals).extend(restored.approvals);
-        {
-            let mut open = lock(&self.inner.choices);
-            for (ck, card) in restored.choices {
-                open.entry(ck).or_default().push(card);
-            }
-        }
-        if approvals + choices + restored.settled > 0 {
+        if approvals + restored.settled > 0 {
             self.emit(
                 "decisions_restored",
                 Level::Info,
                 &[
                     ("approvals", json!(approvals)),
-                    ("choices", json!(choices)),
                     ("settled", json!(restored.settled)),
                 ],
             );
@@ -1320,18 +1254,9 @@ impl Host {
         } else {
             None
         };
-        let replayed_note = match decided {
-            Some(Decided::Approval(approved)) => return self.replay_approval(ctx, &ck, approved),
-            Some(Decided::Choice { note }) => {
-                self.emit(
-                    "decision_replayed",
-                    Level::Info,
-                    &[("kind", json!("choice")), ("how", json!("note"))],
-                );
-                Some(note)
-            }
-            None => None,
-        };
+        if let Some(Decided::Approval(approved)) = decided {
+            return self.replay_approval(ctx, &ck, approved);
+        }
         let mut text = String::new();
         let mut answer: Option<(String, String, Decision)> = None;
         for block in &p.content_blocks {
@@ -1388,10 +1313,9 @@ impl Host {
         if let Some((request_id, digest, decision)) = answer {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
         }
-        let mut choice_note = replayed_note;
         // A relayed item is the agent's own, not the person's: it never answers a card or runs
         // a control phrase, whatever it says.
-        if has_words && choice_note.is_none() && !relay::is_relay(&p.transport_meta) {
+        if has_words && !relay::is_relay(&p.transport_meta) {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
             if one_text
                 && let Some(intent) = control::classify(&text)
@@ -1408,103 +1332,84 @@ impl Host {
                 .as_ref()
                 .filter(|(pending, _)| approval_binding_matches(&ctx.job.bound_approval, pending))
                 .cloned();
-            // A reply that fits the bound approval and a choice card too answers neither.
-            choice_note = match self.answer_choice(
-                &ck,
-                &ctx.job.key,
-                &text,
-                bound_approval_match.is_some(),
-            ) {
-                Ok(note) => note,
-                Err(e) => {
-                    self.decision_store_failed("decide", &e);
-                    return false;
-                }
-            };
-            if choice_note.is_none() {
-                if let Some((pending, granted)) = bound_approval_match {
-                    let decision = if granted {
-                        Decision::Granted
-                    } else {
-                        Decision::Denied
-                    };
-                    return self.handle_answer(
-                        ctx,
-                        &ck,
-                        &pending.prompt.checkpoint_id,
-                        &pending.prompt.digest,
-                        decision,
-                    );
-                }
-                if let Some((pending, _)) = approval_match {
-                    if pending.prompt.expires_at_ms <= self.now() {
-                        let mut approvals = lock(&self.inner.approvals);
-                        if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
-                            approvals.remove(&ck);
-                        }
-                        drop(approvals);
-                        self.settle_cards(&[pending.id], "expired");
-                        return self.deliver(
-                            ctx,
-                            OutboundKind::Message,
-                            None,
-                            "That approval expired, so I did nothing.",
-                            None,
-                        );
+            if let Some((pending, granted)) = bound_approval_match {
+                let decision = if granted {
+                    Decision::Granted
+                } else {
+                    Decision::Denied
+                };
+                return self.handle_answer(
+                    ctx,
+                    &ck,
+                    &pending.prompt.checkpoint_id,
+                    &pending.prompt.digest,
+                    decision,
+                );
+            }
+            if let Some((pending, _)) = approval_match {
+                if pending.prompt.expires_at_ms <= self.now() {
+                    let mut approvals = lock(&self.inner.approvals);
+                    if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
+                        approvals.remove(&ck);
                     }
-                    // The message matches a typed approval reply for the active card, but either
-                    // the card was never confirmed delivered, the journal entry lacked an
-                    // ingress-time binding (legacy fail-closed), or it arrived before this card
-                    // was open. Refuse cleanly and keep the active card pending.
-                    self.emit(
-                        "approval_binding_mismatch",
-                        Level::Warn,
-                        &[
-                            ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
-                            ("delivered", json!(pending.delivered)),
-                            (
-                                "bound_checkpoint_id",
-                                match &ctx.job.bound_approval {
-                                    IngressApprovalContext::Open(b) => json!(b.checkpoint_id),
-                                    IngressApprovalContext::NoneOpen => Value::Null,
-                                    IngressApprovalContext::Unrecorded => json!("unrecorded"),
-                                },
-                            ),
-                        ],
-                    );
-                    let refusal = if !pending.delivered {
-                        "That approval card hasn't been delivered yet, so I left the request \
-                         waiting."
-                    } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
-                        "I couldn't verify which approval card your message was replying to, so I \
-                         left the current request waiting. Reply again to approve or deny it."
-                    } else {
-                        "A newer approval card appeared after your message was sent, so I left it \
-                         waiting. Reply again to approve or deny the current request."
-                    };
-                    return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
-                }
-                if active_approval.is_none()
-                    && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
-                    && is_typed_approval_reply(&text)
-                {
+                    drop(approvals);
+                    self.settle_cards(&[pending.id], "expired");
                     return self.deliver(
                         ctx,
                         OutboundKind::Message,
                         None,
-                        "That approval isn't current, so I did nothing.",
+                        "That approval expired, so I did nothing.",
                         None,
                     );
                 }
+                // The message matches a typed approval reply for the active card, but either
+                // the card was never confirmed delivered, the journal entry lacked an
+                // ingress-time binding (legacy fail-closed), or it arrived before this card
+                // was open. Refuse cleanly and keep the active card pending.
+                self.emit(
+                    "approval_binding_mismatch",
+                    Level::Warn,
+                    &[
+                        ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
+                        ("delivered", json!(pending.delivered)),
+                        (
+                            "bound_checkpoint_id",
+                            match &ctx.job.bound_approval {
+                                IngressApprovalContext::Open(b) => json!(b.checkpoint_id),
+                                IngressApprovalContext::NoneOpen => Value::Null,
+                                IngressApprovalContext::Unrecorded => json!("unrecorded"),
+                            },
+                        ),
+                    ],
+                );
+                let refusal = if !pending.delivered {
+                    "That approval card hasn't been delivered yet, so I left the request \
+                     waiting."
+                } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
+                    "I couldn't verify which approval card your message was replying to, so I \
+                     left the current request waiting. Reply again to approve or deny it."
+                } else {
+                    "A newer approval card appeared after your message was sent, so I left it \
+                     waiting. Reply again to approve or deny the current request."
+                };
+                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
+            }
+            if active_approval.is_none()
+                && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
+                && is_typed_approval_reply(&text)
+            {
+                return self.deliver(
+                    ctx,
+                    OutboundKind::Message,
+                    None,
+                    "That approval isn't current, so I did nothing.",
+                    None,
+                );
             }
         }
         if !has_words && media_notes.is_empty() {
             // A bare reaction is evidence, not a reason to wake the model.
             return true;
-        }
-        // The person's own words stay as they wrote them, after the line saying what they picked.
-        if let Some(note) = choice_note {
-            text = format!("{note}\n{text}");
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
         if let Some(marker) = self.reply_marker(p)
@@ -2304,351 +2209,11 @@ impl Host {
         })
     }
 
-    // ---- choice cards --------------------------------------------------------------------
-
-    /// Sends a choice card into a conversation through a connected sense, journaled and paused
-    /// like [`Host::send_proactive`], and keeps it open there for [`CHOICE_OPEN_MS`]. The reply
-    /// that picks one of its options (a button press, the option's number, label or id, or the
-    /// card's code and the number, "Q1 2") reaches the conversation's turn after a line saying
-    /// what was picked, and closes the card. A sense without cards gets its numbered text form.
-    ///
-    /// `card.code` must be new to the conversation, so an old card's buttons never answer a new
-    /// one; without one, the card gets the conversation's next free `Q<n>`. A card the checks of
-    /// [`compose::choice_card`] refuse uses no code up. A retry under the same `idempotency_key`
-    /// sends nothing and returns the first delivery, its code included.
-    pub fn send_choice_card(
-        &self,
-        sense_id: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
-        card: &ChoiceCard,
-        idempotency_key: &str,
-    ) -> Result<ChoiceSent, String> {
-        if sense_id.trim().is_empty() {
-            return Err("sense_id must not be empty".into());
-        }
-        if conversation_id.trim().is_empty() {
-            return Err("conversation_id must not be empty".into());
-        }
-        if idempotency_key.trim().is_empty() {
-            return Err("idempotency_key must not be empty".into());
-        }
-        if let Some(sent) = self.choice_already_sent(card, idempotency_key)? {
-            return Ok(sent);
-        }
-        let transport = self.unprompted_transport(sense_id);
-        let ck = conv_key(&transport, conversation_id);
-        let conv = choice_conv(&ck);
-        // Checked before a code is taken. A card without its own code is checked under the one
-        // it would get now, so a refusal names the code the fixed card will most likely have.
-        let probe = match &card.code {
-            Some(code) => code.clone(),
-            None => self.choice_code_after(&conv)?,
-        };
-        build_choice(&probe, card)?;
-        self.check_unprompted(sense_id)?;
-        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
-        let code = match &card.code {
-            Some(code) => self.claim_choice_code(&conv, code)?,
-            None => self.next_choice_code(&conv)?,
-        };
-        let (ui, choice) = build_choice(&code, card)?;
-        let buttons = link.capabilities.composed_ui;
-        let params = OutboundParams {
-            meta: SenseLink::blank_meta(),
-            idempotency_key: idempotency_key.into(),
-            transport: transport.clone(),
-            conversation_id: conversation_id.into(),
-            thread_id: None,
-            in_reply_to: in_reply_to.map(str::to_string),
-            kind: OutboundKind::Message,
-            stream_id: None,
-            text: compose::text_fallback(&ui),
-            composed_ui: buttons.then(|| ui.clone()),
-            attachments: Vec::new(),
-        };
-        // Open before it goes out, so even a press that beats the send's receipt finds it, and
-        // kept in the store, so it still answers after a restart.
-        let mut pending = PendingChoice {
-            id: 0,
-            choice: choice.clone(),
-            ui,
-            key: idempotency_key.into(),
-            open_until_ms: self.now().saturating_add(CHOICE_OPEN_MS),
-            picked: None,
-        };
-        self.decisions()
-            .open_choice(&ck, &mut pending)
-            .map_err(|e| format!("failed to keep choice card {code} open: {e}"))?;
-        lock(&self.inner.choices)
-            .entry(ck.clone())
-            .or_default()
-            .push(pending);
-        let message_id = match self.send_unprompted(&link, &params) {
-            Ok(message_id) => message_id,
-            Err(e) => {
-                self.drop_choice(&ck, idempotency_key);
-                return Err(e);
-            }
-        };
-        let closed = self.trim_choices(&ck);
-        self.emit(
-            "choice_card_sent",
-            Level::Info,
-            &[
-                ("sense_id", json!(sense_id)),
-                ("transport", json!(transport)),
-                ("code", json!(choice.code)),
-                ("options", json!(choice.options.len())),
-                ("buttons", json!(buttons)),
-                ("closed", json!(closed.len())),
-            ],
-        );
-        Ok(ChoiceSent {
-            message_id,
-            choice,
-            buttons,
-            closed,
-        })
-    }
-
-    /// The first delivery of the choice card sent under `key`, when one was: a retry sends
-    /// nothing. The code the first send gave the card is read back from the text it journaled,
-    /// which starts with it.
-    fn choice_already_sent(
-        &self,
-        card: &ChoiceCard,
-        key: &str,
-    ) -> Result<Option<ChoiceSent>, String> {
-        let store = &self.inner.store;
-        let Some(record) = store
-            .get_side_effect(key)
-            .map_err(|e| format!("failed to read the outbound journal: {e}"))?
-        else {
-            return Ok(None);
-        };
-        let Some(receipt) = record.receipt else {
-            return Err(format!(
-                "outbound `{key}` already attempted without receipt; refusing duplicate send"
-            ));
-        };
-        let sent = store
-            .side_effect_payload(key)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok());
-        let code: Option<String> = sent.as_ref().map(|s| {
-            s.text
-                .chars()
-                .take_while(char::is_ascii_alphanumeric)
-                .collect()
-        });
-        let same = sent.as_ref().zip(code).and_then(|(sent, code)| {
-            let (ui, choice) = build_choice(&code, card).ok()?;
-            (compose::text_fallback(&ui) == sent.text).then_some(choice)
-        });
-        let (Some(sent), Some(choice)) = (sent, same) else {
-            return Err(format!(
-                "idempotency key `{key}` was already used for a different message"
-            ));
-        };
-        Ok(Some(ChoiceSent {
-            message_id: receipt_message_id(&receipt, key),
-            choice,
-            buttons: sent.composed_ui.is_some(),
-            closed: Vec::new(),
-        }))
-    }
-
-    /// The code the conversation's next card gets unless it is taken first: `Q<n>`, one past
-    /// the last the host handed out there.
-    fn choice_code_after(&self, conv: &str) -> Result<String, String> {
-        let n = self
-            .inner
-            .store
-            .counter(&choice_count_name(conv))
-            .map_err(|e| format!("failed to read choice card codes: {e}"))?;
-        Ok(format!("{CHOICE_CODE_LETTER}{}", n.saturating_add(1)))
-    }
-
-    /// Hands out the conversation's next free code, `Q1`, `Q2` and on. The count is kept in the
-    /// store, so after a restart no new card gets a code an earlier card's buttons still send.
-    fn next_choice_code(&self, conv: &str) -> Result<String, String> {
-        loop {
-            let n = self
-                .inner
-                .store
-                .incr_counter(&choice_count_name(conv), 1)
-                .map_err(|e| format!("failed to count choice card codes: {e}"))?;
-            let code = format!("{CHOICE_CODE_LETTER}{n}");
-            if self.take_choice_code(conv, &code)? {
-                return Ok(code);
-            }
-        }
-    }
-
-    /// Takes `code`, a card's own, in the conversation: refused when a card there had it
-    /// before, since that card's buttons would answer this one.
-    fn claim_choice_code(&self, conv: &str, code: &str) -> Result<String, String> {
-        if self.take_choice_code(conv, code)? {
-            return Ok(code.to_string());
-        }
-        Err(format!(
-            "choice card code \"{code}\" was used in this conversation before, and that card's \
-             buttons still send \"{code} 1\" and on, which would answer this one. Fix: leave the \
-             code out to get a fresh one, or use a code not used here."
-        ))
-    }
-
-    /// Marks `code` used in the conversation, and says whether it was free.
-    fn take_choice_code(&self, conv: &str, code: &str) -> Result<bool, String> {
-        let uses = self
-            .inner
-            .store
-            .incr_counter(&format!("choice_code:{conv}:{code}"), 1)
-            .map_err(|e| format!("failed to mark choice card code {code} used: {e}"))?;
-        Ok(uses == 1)
-    }
-
-    /// Lets go of the card sent under `key`, which never went out.
-    fn drop_choice(&self, ck: &str, key: &str) {
-        let mut unsent = Vec::new();
-        {
-            let mut choices = lock(&self.inner.choices);
-            if let Some(cards) = choices.get_mut(ck) {
-                cards.retain(|c| {
-                    let keep = c.key != key;
-                    if !keep {
-                        unsent.push(c.id);
-                    }
-                    keep
-                });
-                if cards.is_empty() {
-                    choices.remove(ck);
-                }
-            }
-        }
-        self.settle_cards(&unsent, "unsent");
-    }
-
-    /// Forgets every conversation's expired cards, then, while `ck` keeps more than
-    /// [`MAX_CHOICE_CARDS`], its oldest answered ones, then closes its oldest open ones. Returns
-    /// the codes of the cards it closed.
-    fn trim_choices(&self, ck: &str) -> Vec<String> {
-        let now = self.now();
-        let mut expired = Vec::new();
-        let mut forgotten = Vec::new();
-        let mut closed = Vec::new();
-        let codes = {
-            let mut choices = lock(&self.inner.choices);
-            choices.retain(|_, cards| {
-                expired.extend(forget_expired(cards, now));
-                !cards.is_empty()
-            });
-            match choices.get_mut(ck) {
-                Some(cards) => {
-                    while cards.len() > MAX_CHOICE_CARDS
-                        && let Some(answered) = cards.iter().position(|c| c.picked.is_some())
-                    {
-                        forgotten.push(cards.remove(answered).id);
-                    }
-                    let excess = cards.len().saturating_sub(MAX_CHOICE_CARDS);
-                    cards
-                        .drain(..excess)
-                        .map(|c| {
-                            closed.push(c.id);
-                            c.choice.code
-                        })
-                        .collect()
-                }
-                None => Vec::new(),
-            }
-        };
-        self.settle_cards(&expired, "expired");
-        self.settle_cards(&forgotten, "forgotten");
-        self.settle_cards(&closed, "closed");
-        codes
-    }
-
-    /// What a person's reply does to the conversation's choice cards, as the line its turn's
-    /// text starts with; `None` when it does nothing to them. A reply that picks an option on
-    /// exactly one open card, and fits no approval waiting there (`approval_fits`), answers that
-    /// card: the card closes, and the line says what was picked. A reply that fits more than one
-    /// card, the approval included, answers none of them and says so, rather than guess. A
-    /// coded answer ("Q1 2") to a card already answered, as a second press of one of its
-    /// buttons sends, picks nothing and says so.
-    ///
-    /// The line is recorded as the decision of the turn `turn_key` before the card changes, so
-    /// a replay of the turn starts with the same line; it fails only when that record does.
-    fn answer_choice(
-        &self,
-        ck: &str,
-        turn_key: &str,
-        text: &str,
-        approval_fits: bool,
-    ) -> ouro_arc::Result<Option<String>> {
-        let now = self.now();
-        let transport = ck.split_once(':').map_or(ck, |(t, _)| t);
-        let mut pick_failed = None;
-        let (answer, expired) = {
-            let mut choices = lock(&self.inner.choices);
-            let Some(cards) = choices.get_mut(ck) else {
-                return Ok(None);
-            };
-            let expired = forget_expired(cards, now);
-            let answer = read_choice_answer(cards, text, approval_fits);
-            if let Some(answer) = &answer {
-                let note = answer.note.clone();
-                self.decisions()
-                    .decide(turn_key, &Decided::Choice { note })?;
-                if let Some((i, number)) = answer.pick
-                    && let Some(card) = cards.get_mut(i)
-                {
-                    pick_failed = self.decisions().pick(card.id, number).err();
-                    card.picked = Some(number);
-                }
-            }
-            if cards.is_empty() {
-                choices.remove(ck);
-            }
-            (answer, expired)
-        };
-        self.settle_cards(&expired, "expired");
-        if let Some(e) = pick_failed {
-            self.decision_store_failed("pick", &e);
-        }
-        let Some(answer) = answer else {
-            return Ok(None);
-        };
-        self.emit(
-            answer.event,
-            Level::Info,
-            &[
-                ("transport", json!(transport)),
-                ("code", json!(answer.code)),
-            ],
-        );
-        Ok(Some(answer.note))
-    }
-
-    /// Whether a reply is for one of the conversation's choice cards: it picks an option on an
-    /// open one, or is a coded answer to one already answered.
-    fn choice_takes(&self, ck: &str, text: &str) -> bool {
-        let now = self.now();
-        lock(&self.inner.choices).get(ck).is_some_and(|cards| {
-            cards.iter().any(|c| {
-                c.open_until_ms > now
-                    && picked_number(c, text).is_some()
-                    && (c.picked.is_none() || starts_with_code(text, &c.choice.code))
-            })
-        })
-    }
-
     // ---- steering ------------------------------------------------------------------------
 
     /// The words an inbound message steers with (see [`steer::guidance`]), framed like a turn's
-    /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card or
-    /// one of the conversation's choice cards, which its own turn reads.
+    /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card,
+    /// which its own turn reads.
     fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
         if relay::is_relay(&p.transport_meta) {
@@ -2658,8 +2223,7 @@ impl Host {
         let answers_card = lock(&self.inner.approvals)
             .get(&ck)
             .filter(|pending| pending.delivered)
-            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some())
-            || self.choice_takes(&ck, &words);
+            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some());
         if answers_card {
             return None;
         }
@@ -4505,176 +4069,6 @@ fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
                 approval_digest: Some(p.digest.clone()),
             },
         ],
-    }
-}
-
-/// A choice card as the agent's history keeps it: its code and title, its prompt, and each
-/// option by number, label, id and what picking it does, one line each. `send_choice_card`
-/// records this in the conversation the card went to.
-pub fn choice_summary(choice: &compose::Choice) -> String {
-    let mut lines = vec![format!(
-        "choice card {} \u{b7} {}",
-        choice.code, choice.title
-    )];
-    lines.extend(choice.prompt.clone());
-    lines.extend(
-        choice
-            .options
-            .iter()
-            .enumerate()
-            .map(|(i, o)| option_line(i + 1, o)),
-    );
-    lines.join("\n")
-}
-
-/// An option as the agent reads it: "2 Ouro (id "ouro") — Ship as Ouro."
-fn option_line(number: usize, option: &compose::ChoiceOption) -> String {
-    format!(
-        "{number} {} (id \"{}\") \u{2014} {}",
-        option.label, option.id, option.effect
-    )
-}
-
-/// The card `card` asks for under `code`, as a sense draws it and as its fields were checked.
-fn build_choice(code: &str, card: &ChoiceCard) -> Result<(ComposedUi, compose::Choice), String> {
-    let ui = compose::choice_card(code, &card.title, &card.prompt, &card.options)
-        .map_err(|e| e.to_string())?;
-    let choice = compose::read_choice(&ui)
-        .ok_or_else(|| format!("choice card {code} does not read back as the card it is"))?;
-    Ok((ui, choice))
-}
-
-/// A conversation as choice card counters name it: a digest of its key, so no counter holds a
-/// person's handle or chat id.
-fn choice_conv(ck: &str) -> String {
-    Sha256::digest(ck.as_bytes())[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// The counter of the choice card codes the host handed out in a conversation.
-fn choice_count_name(conv: &str) -> String {
-    format!("choice_cards:{conv}")
-}
-
-/// The number of the option a reply picks on `card`, when it picks one.
-fn picked_number(card: &PendingChoice, text: &str) -> Option<usize> {
-    match compose::read_reply(&card.ui, text) {
-        compose::ReplyMatch::Picked { number, .. } => Some(number),
-        _ => None,
-    }
-}
-
-/// Whether a reply starts with `code` as a word, as a coded answer ("Q1 2") and a press of a
-/// card's button do.
-fn starts_with_code(text: &str, code: &str) -> bool {
-    text.trim_start()
-        .trim_start_matches(['"', '\'', '\u{201C}', '\u{2018}'])
-        .split_whitespace()
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case(code))
-}
-
-/// Drops the cards expired at `now`, and returns their numbers in the decision store.
-fn forget_expired(cards: &mut Vec<PendingChoice>, now: u64) -> Vec<u64> {
-    let mut expired = Vec::new();
-    cards.retain(|c| {
-        let open = c.open_until_ms > now;
-        if !open {
-            expired.push(c.id);
-        }
-        open
-    });
-    expired
-}
-
-/// What a reply does to a conversation's choice cards (see [`Host::answer_choice`]).
-struct ChoiceAnswer {
-    event: &'static str,
-    code: String,
-    /// The line the turn's text starts with.
-    note: String,
-    /// The card it picks an option on, by its place among the cards, and the option's number.
-    pick: Option<(usize, usize)>,
-}
-
-/// What `text` does to `cards`, read before any of them changes; `None` when it does nothing to
-/// them. `approval_fits` says it fits the approval waiting in the conversation too.
-fn read_choice_answer(
-    cards: &[PendingChoice],
-    text: &str,
-    approval_fits: bool,
-) -> Option<ChoiceAnswer> {
-    let fits: Vec<(usize, usize)> = cards
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.picked.is_none())
-        .filter_map(|(i, c)| picked_number(c, text).map(|n| (i, n)))
-        .collect();
-    match fits.as_slice() {
-        [] => {
-            let card = cards.iter().find(|c| {
-                c.picked.is_some()
-                    && starts_with_code(text, &c.choice.code)
-                    && picked_number(c, text).is_some()
-            })?;
-            let earlier = card
-                .picked
-                .and_then(|n| Some((n, card.choice.options.get(n.checked_sub(1)?)?)))
-                .map(|(n, o)| format!(" ({n} {})", o.label))
-                .unwrap_or_default();
-            Some(ChoiceAnswer {
-                event: "choice_card_answered_again",
-                code: card.choice.code.clone(),
-                note: format!(
-                    "[your choice card {} was already answered{earlier}, so this picked nothing]",
-                    card.choice.code
-                ),
-                pick: None,
-            })
-        }
-        [(i, number)] if !approval_fits => {
-            let card = cards.get(*i)?;
-            let option = number
-                .checked_sub(1)
-                .and_then(|n| card.choice.options.get(n))?;
-            Some(ChoiceAnswer {
-                event: "choice_card_answered",
-                code: card.choice.code.clone(),
-                note: format!(
-                    "[picked on your choice card {} \"{}\": {}]",
-                    card.choice.code,
-                    card.choice.title,
-                    option_line(*number, option)
-                ),
-                pick: Some((*i, *number)),
-            })
-        }
-        _ => {
-            let codes: Vec<String> = fits
-                .iter()
-                .filter_map(|(i, _)| cards.get(*i))
-                .map(|c| c.choice.code.clone())
-                .collect();
-            let fitted = approval_fits
-                .then(|| "the approval card".to_string())
-                .into_iter()
-                .chain(codes.iter().map(|c| format!("choice card {c}")))
-                .collect::<Vec<_>>();
-            let fitted = match fitted.split_last() {
-                Some((last, rest)) if !rest.is_empty() => {
-                    format!("{} and {last}", rest.join(", "))
-                }
-                _ => fitted.join(""),
-            };
-            Some(ChoiceAnswer {
-                event: "choice_card_unclear",
-                code: codes.join(","),
-                note: format!("[this reply fits {fitted}, so it answered none of them]"),
-                pick: None,
-            })
-        }
     }
 }
 

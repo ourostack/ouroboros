@@ -11,7 +11,7 @@
 //!   one message the person gets.
 //!
 //! The item is journaled like an inbound message, so it survives a restart, and it is marked
-//! `transport_meta.relay`, so it never answers an approval or choice card or runs a control
+//! `transport_meta.relay`, so it never answers an approval card or runs a control
 //! phrase, whatever it says. Its turn runs with the lower of the person's trust and the
 //! sending session's, and it joins a running turn only when the sender is trusted as much as
 //! the person that turn answers.

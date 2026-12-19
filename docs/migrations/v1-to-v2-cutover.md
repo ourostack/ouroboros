@@ -137,7 +137,6 @@ Add `--allow-loopback-http` when the BlueBubbles server runs on the same machine
 - A 1:1 chat is one session. An inline reply stays in it, and its turn opens with a quote of the message it answers.
 - `send_message` can attach files (up to 10, 25 MiB each) from Family-trust turns.
 - Replies read like texts: Markdown markers come off, a link reads as `label (url)`, and a long reply splits at a paragraph, line or sentence break. A tapback is recorded on the message it reacts to without asking the model or replying.
-- A choice card from `send_choice_card` arrives as numbered text ending with the replies that answer it, such as `Reply "Q1 1", "Q1 2" or "Q1 3".`
 - `ouro-v2 doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns on rejected webhooks or failing sends.
 
 ### 3.3 Thin Teams Sense (`sense-teams`)
@@ -155,7 +154,7 @@ sense-teams \
   --allowed-tenant <tenant-id>
 ```
 
-Conversation references persist to `state/senses/teams/conversations.json` (`--conversations-file` overrides it), so replies and proactive messages reach the right chat after a restart. A chat stays one conversation, even for quoted replies. Approval cards arrive as Adaptive Cards 1.5 with one button per action, and choice cards as Adaptive Cards with one button per option. Set `senses.teams.listen` to the `--listen` address so `ouro-v2 doctor` checks the sense's `/health` (a `0.0.0.0:<port>` address is checked at `127.0.0.1:<port>`). Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
+Conversation references persist to `state/senses/teams/conversations.json` (`--conversations-file` overrides it), so replies and proactive messages reach the right chat after a restart. A chat stays one conversation, even for quoted replies. Approval cards arrive as Adaptive Cards 1.5 with one button per action. Set `senses.teams.listen` to the `--listen` address so `ouro-v2 doctor` checks the sense's `/health` (a `0.0.0.0:<port>` address is checked at `127.0.0.1:<port>`). Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
 
 ### 3.4 Hosted Mail Sense (`sense-mail`) & Retiring Embedded SMTP
 

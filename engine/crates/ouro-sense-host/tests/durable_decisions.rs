@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Durable decisions: a pending approval or choice card outlives a restart, and a turn that
-//! answered one is replayed from the decision its first attempt recorded. After a provider
-//! outage the approved step has run exactly once and the person gets the real answer, never
-//! "I did nothing"; a pick on a card sent before a restart reaches the model once the provider
-//! is back. Every test runs on a manual clock and polls replays by hand.
+//! Durable decisions: a pending approval outlives a restart, and a turn that answered one is
+//! replayed from the decision its first attempt recorded. After a provider outage the approved
+//! step has run exactly once and the person gets the real answer, never "I did nothing". Every
+//! test runs on a manual clock and polls replays by hand.
 
 mod common;
 
@@ -26,9 +25,8 @@ use ouro_core::turn::{
     HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps, TurnError, TurnObserver,
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
-use ouro_sense_host::compose::{ChoiceOption, choice_card};
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{ChoiceCard, Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
@@ -812,90 +810,33 @@ impl Provider {
     }
 }
 
-fn which_name() -> ChoiceCard {
-    ChoiceCard {
-        code: None,
-        title: "Slugger asks: Which name ships?".into(),
-        prompt: String::new(),
-        options: vec![
-            ChoiceOption::new("ouro", "Ouro", "Ship as Ouro."),
-            ChoiceOption::new("serpent", "Serpent", "Ship as Serpent."),
-        ],
-    }
-}
-
 #[test]
-fn a_pick_on_a_card_sent_before_a_restart_reaches_the_model_once_after_an_outage() {
+fn a_pick_recorded_on_a_choice_card_before_they_were_removed_replays_as_plain_words() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let provider = Arc::new(Provider::default());
-    let first = host_on(dir.path(), &clock, provider.runner());
-    let (client, rec) = connected(&first);
-    let sent = first
-        .host
-        .send_choice_card("chat", "c1", None, &which_name(), "card-1")
-        .unwrap();
-    assert_eq!(sent.choice.code, "Q1");
-    assert!(rec.texts()[0].starts_with("Q1"), "{:?}", rec.texts());
+    let rig = host_on(dir.path(), &clock, provider.runner());
+    let (client, rec) = connected(&rig);
 
-    // The host stops, and a new one starts on the same database.
-    stop(first, client);
-    let second = host_on(dir.path(), &clock, provider.runner());
-    let (client, rec) = connected(&second);
-
-    // The person picks option 2 while the model is down.
+    // A heart, sent while the model is down, whose first attempt an older host read as a pick.
     provider.set_down(true);
-    client.send_inbound(&dm("m1", "2")).unwrap();
-    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
-    assert_eq!(turn(&second, "m1"), (TurnStatus::Pending, 1));
-    assert_eq!(rec.texts(), vec![OUTAGE_NOTICE]);
+    client.send_inbound(&dm("m1", "<3")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    rig.store
+        .save_side_effect_payload(
+            &format!("decisions:turn:{}", turn_key("m1")),
+            &json!({"kind": "choice", "note": "[picked on your choice card NAME: 3 Glowworm]"}),
+        )
+        .unwrap();
 
     provider.set_down(false);
     clock.advance(15_000);
-    assert_eq!(second.host.poll_outage_replays(), 1);
-    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
-
-    let pick = "[picked on your choice card Q1 \"Slugger asks: Which name ships?\": 2 Serpent \
-                (id \"serpent\") \u{2014} Ship as Serpent.]\n2";
-    assert_eq!(
-        provider.heard(),
-        vec![pick, pick],
-        "both attempts carry the pick"
-    );
-    assert_eq!(
-        rec.texts(),
-        vec![OUTAGE_NOTICE.to_string(), format!("answer: {pick}")]
-    );
-    assert_eq!(
-        keys(&rec),
-        vec![
-            format!("notice:{}:1:1", turn_key("m1")),
-            format!("out:{}:1", turn_key("m1")),
-        ]
-    );
-    assert_eq!(turn(&second, "m1"), (TurnStatus::Completed, 2));
-    let restored = host_events(&second, "decisions_restored");
-    assert_eq!(restored.len(), 1);
-    assert_eq!(attr(&restored[0], "choices"), 1);
-    assert_eq!(attr(&restored[0], "approvals"), 0);
-    assert_eq!(host_events(&second, "choice_card_answered").len(), 1);
-    assert!(host_events(&second, "choice_card_answered_again").is_empty());
-    let replayed = host_events(&second, "decision_replayed");
-    assert_eq!(replayed.len(), 1);
-    assert_eq!(attr(&replayed[0], "kind"), "choice");
-
-    // The card stays answered across the next restart: a second press picks nothing.
-    stop(second, client);
-    let third = host_on(dir.path(), &clock, provider.runner());
-    let (client, rec) = connected(&third);
-    client.send_inbound(&dm("m2", "Q1 1")).unwrap();
-    assert!(third.host.wait_idle(T), "{}", idle_report(&third));
-    assert_eq!(
-        provider.heard().last().unwrap(),
-        "[your choice card Q1 was already answered (2 Serpent), so this picked nothing]\nQ1 1"
-    );
-    assert_eq!(rec.texts().len(), 1);
-    stop(third, client);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(provider.heard(), vec!["<3", "<3"]);
+    assert_eq!(rec.texts(), vec![OUTAGE_NOTICE, "answer: <3"]);
+    assert_eq!(turn(&rig, "m1"), (TurnStatus::Completed, 2));
+    stop(rig, client);
 }
 
 // ---- approvals across restarts, crashes and denials ----------------------------------------
@@ -1105,19 +1046,6 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
     let clock = Arc::new(ManualClock::new(START_MS));
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let live = START_MS + 60_000;
-    let card_ui = serde_json::to_value(
-        choice_card(
-            "Q1",
-            "Slugger asks: Which name ships?",
-            "",
-            &[
-                ChoiceOption::new("ouro", "Ouro", "Ship as Ouro."),
-                ChoiceOption::new("serpent", "Serpent", "Ship as Serpent."),
-            ],
-        )
-        .unwrap(),
-    )
-    .unwrap();
     store.incr_counter("decisions:opened", 8).unwrap();
     // 1: a card no host can read.
     seed_card(&store, 1, json!({"kind": "letter"}));
@@ -1136,38 +1064,22 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
             &json!({"delivered": true, "checkpoint_id": "cp1", "digest": "dig1"}),
         )
         .unwrap();
-    // 5: a choice card whose card no longer reads back as one.
-    seed_card(
-        &store,
-        5,
-        json!({"kind": "choice", "conversation": "chat-dm:c2", "key": "k5", "ui": approval_ui(), "open_until_ms": live}),
-    );
+    // 5 and 8: choice cards, kept from before choice cards were removed.
+    let choice = |key: &str| json!({"kind": "choice", "conversation": "chat-dm:c1", "key": key, "ui": approval_ui(), "open_until_ms": live});
+    seed_card(&store, 5, choice("k5"));
+    seed_card(&store, 8, choice("k8"));
     // 6: a number given out to a card never written.
-    // 7: a choice card already settled.
-    seed_card(
-        &store,
-        7,
-        json!({"kind": "choice", "conversation": "chat-dm:c2", "key": "k7", "ui": card_ui, "open_until_ms": live}),
-    );
+    // 7: a card already settled.
+    seed_card(&store, 7, choice("k7"));
     store
         .save_side_effect_payload("decisions:closed:7", &json!({"reason": "closed"}))
-        .unwrap();
-    // 8: a choice card answered with its first option.
-    seed_card(
-        &store,
-        8,
-        json!({"kind": "choice", "conversation": "chat-dm:c1", "key": "k8", "ui": card_ui, "open_until_ms": live}),
-    );
-    store
-        .save_side_effect_payload("decisions:picked:8", &json!({"number": 1}))
         .unwrap();
 
     let rig = host_on(dir.path(), &clock, echo_and_resume());
     let restored = host_events(&rig, "decisions_restored");
     assert_eq!(restored.len(), 1);
     assert_eq!(attr(&restored[0], "approvals"), 1);
-    assert_eq!(attr(&restored[0], "choices"), 1);
-    assert_eq!(attr(&restored[0], "settled"), 4);
+    assert_eq!(attr(&restored[0], "settled"), 5);
     let reason = |id: u64| {
         rig.store
             .side_effect_payload(&format!("decisions:closed:{id}"))
@@ -1178,23 +1090,16 @@ fn a_restart_settles_the_cards_it_cannot_use_and_opens_the_rest() {
     assert_eq!(reason(2), Some(json!("expired")));
     assert_eq!(reason(3), Some(json!("replaced")));
     assert_eq!(reason(5), Some(json!("unreadable")));
+    assert_eq!(reason(8), Some(json!("unreadable")));
     assert_eq!(reason(4), None);
     // Everything before the first card still open is settled, and not read again.
     assert_eq!(rig.store.counter("decisions:settled").unwrap(), 3);
 
-    // The answered card stays answered, and the newer approval still answers.
+    // The newer approval still answers.
     let (client, rec) = connected(&rig);
-    client.send_inbound(&dm("a1", "Q1 2")).unwrap();
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-    assert_eq!(
-        rec.texts(),
-        vec![
-            "echo: [your choice card Q1 was already answered (1 Ouro), so this picked nothing]\nQ1 2"
-        ]
-    );
     client.send_inbound(&dm("a2", "1")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-    assert_eq!(rec.texts()[1], "approved=true");
+    assert_eq!(rec.texts()[0], "approved=true");
     assert_eq!(reason(4), Some(json!("answered")));
     stop(rig, client);
 }
