@@ -266,7 +266,10 @@ export async function getA2ATask(input: {
 }
 
 export interface SealedA2AChatReply {
-  text: string
+  /** The peer's answer. Absent when the peer took the message and answers later (`replyLater`), as a v2 peer does. */
+  text?: string
+  /** The peer accepted the message (its task is submitted or working) and will reply on its own, not in this response. */
+  replyLater?: true
   /** The conversation id to pass back to continue this conversation. */
   conversationId: string
   taskId: string
@@ -319,6 +322,9 @@ async function sealedChatRequest(input: {
   return { card, peerDid, peerEd25519Pub: parsed.ed25519Pub, endpointUrl: endpointForCard(card)!, conversationId, request }
 }
 
+/** Task states that mean the peer has the message and is still on it. */
+const ACCEPTED_STATES = new Set(["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "submitted", "working"])
+
 /**
  * Talk to an A2A agent as a verified friend: seal `text` to the agent's card DID,
  * signed by `identity`, send it, and open the sealed reply. The card must serve a
@@ -345,7 +351,14 @@ export async function sendSealedA2AChat(input: {
   if ("error" in rpc) throw new A2ARpcError(rpc.error)
   const task = rpc.result as A2ATask
   const replyMessage = task?.status?.message as A2AMessage | undefined
-  if (!replyMessage) throw new Error("A2A chat returned no reply message")
+  if (!replyMessage) {
+    // A peer that takes the message and answers later (v2's sense-a2a: TASK_STATE_SUBMITTED) has it: delivered, not failed.
+    if (typeof task?.id === "string" && ACCEPTED_STATES.has(String(task.status?.state))) {
+      emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_end", message: "the peer took the sealed A2A chat message; its reply comes later", meta: { endpointUrl, peerDid, taskId: task.id, state: task.status.state } })
+      return { replyLater: true, conversationId, taskId: task.id, peerDid, peerName: card.name }
+    }
+    throw new Error("A2A chat returned no reply message")
+  }
   const opened = await openChatMessage({ sodium, self: input.identity, message: replyMessage, senderDid: peerDid, senderEd25519Pub: peerEd25519Pub, ...(input.seen ? { seen: input.seen } : {}) })
   if (!opened.ok) throw replyRefusedError("chat", opened.reason)
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_end", message: "received sealed A2A chat reply", meta: { endpointUrl, peerDid, taskId: task.id } })
