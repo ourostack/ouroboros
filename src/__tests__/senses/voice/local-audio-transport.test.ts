@@ -4,7 +4,8 @@ import { EventEmitter } from "events"
 import * as os from "os"
 import * as path from "path"
 import { PassThrough } from "stream"
-import { WebSocketServer, type WebSocket } from "ws"
+import type { WebSocket } from "ws"
+import { loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as atomicFile from "../../../heart/atomic-file"
 import * as nerves from "../../../nerves/runtime"
@@ -713,8 +714,7 @@ describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () =
 
   it("drives the real Realtime session end-to-end: answers after paced playback mark, records room silence, and leaves quietly", async () => {
     vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
-    const server = new WebSocketServer({ port: 0 })
-    await new Promise<void>((resolve) => server.once("listening", () => resolve()))
+    const { server, url } = await loopbackWebSocketServer()
     const sockets: WebSocket[] = []
     const received: Array<Record<string, unknown>> = []
     server.on("connection", (ws) => {
@@ -722,7 +722,6 @@ describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () =
       ws.on("message", (raw) => { received.push(JSON.parse(String(raw)) as Record<string, unknown>) })
     })
     try {
-      const port = (server.address() as { port: number }).port
       const h = harness({ request: { silentConsent: "Ari said everyone agreed to a silent join", idleSilenceMs: 60_000 } })
       const transport = new LocalAudioDeviceTransport(
         { agentName: "slugger", silentConsent: "Ari said everyone agreed to a silent join", idleSilenceMs: 60_000 },
@@ -736,7 +735,7 @@ describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () =
           bridgeOptions: {
             ...h.deps.bridgeOptions,
             conversationEngine: "openai-realtime",
-            openaiRealtime: { apiKey: "fixture-key", websocketUrl: `ws://127.0.0.1:${port}` } as never,
+            openaiRealtime: { apiKey: "fixture-key", websocketUrl: url } as never,
           },
         },
       )

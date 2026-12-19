@@ -1,6 +1,7 @@
 import * as fs from "fs/promises"
 import * as path from "path"
-import { WebSocket, WebSocketServer } from "ws"
+import { WebSocket } from "ws"
+import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
@@ -590,10 +591,8 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () =>
     const f = await fixture()
     const openaiSockets: WebSocket[] = []
     const received: Array<Record<string, unknown>> = []
-    const server = new WebSocketServer({ port: 0 })
-    closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
-    const address = server.address()
-    if (!address || typeof address === "string") throw new Error("no port")
+    const { server, url } = await loopbackWebSocketServer()
+    closers.push(() => closeWebSocketServer(server))
     server.on("connection", (ws) => {
       openaiSockets.push(ws as WebSocket)
       ws.on("message", (raw) => {
@@ -604,7 +603,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () =>
       })
     })
     closers.push(async () => { for (const socket of openaiSockets) socket.terminate() })
-    f.options.openaiRealtime = { apiKey: "k", websocketUrl: `ws://127.0.0.1:${address.port}`, model: "gpt-realtime-2" } as never
+    f.options.openaiRealtime = { apiKey: "k", websocketUrl: url, model: "gpt-realtime-2" } as never
     f.options.conversationEngine = "openai-realtime"
     const fake = fakeSocket()
     const lifecycle = { onIdentityChange: vi.fn(), onClose: vi.fn() }

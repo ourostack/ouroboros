@@ -1,7 +1,8 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { WebSocketServer, type WebSocket } from "ws"
+import type { WebSocket } from "ws"
+import { loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import * as atomicFile from "../../../heart/atomic-file"
@@ -36,8 +37,7 @@ afterEach(async () => {
 
 /** A fake OpenAI Realtime server: it records what the call sends and lets a test speak for OpenAI. */
 async function fakeOpenAI() {
-  const server = new WebSocketServer({ port: 0 })
-  await new Promise<void>((resolve) => server.once("listening", () => resolve()))
+  const { server, url } = await loopbackWebSocketServer()
   const sockets: WebSocket[] = []
   const received: Array<Record<string, unknown>> = []
   server.on("connection", (ws) => {
@@ -48,9 +48,8 @@ async function fakeOpenAI() {
     for (const ws of sockets) ws.terminate()
     server.close(() => resolve())
   }))
-  const address = server.address() as { port: number }
   return {
-    url: `ws://127.0.0.1:${address.port}/v1/realtime`,
+    url: `${url}/v1/realtime`,
     sockets,
     received,
     send(event: Record<string, unknown>) { sockets[0]!.send(JSON.stringify(event)) },

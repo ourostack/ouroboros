@@ -2,7 +2,8 @@ import * as fs from "fs/promises"
 import * as os from "os"
 import * as path from "path"
 import * as crypto from "node:crypto"
-import { WebSocket, WebSocketServer } from "ws"
+import { WebSocket } from "ws"
+import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { describe, expect, it, vi } from "vitest"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import { loadSession } from "../../../mind/context"
@@ -283,12 +284,6 @@ function removeTempDir(dir: string): Promise<void> {
   return fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 }
 
-function closeWebSocketServer(server: WebSocketServer): Promise<void> {
-  return new Promise((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve())
-  })
-}
-
 async function startOpenAISipMock(expectedCallId: string, onConnection?: (socket: WebSocket) => void) {
   const openaiMessages: Record<string, unknown>[] = []
   const openaiMessageTimes: number[] = []
@@ -298,23 +293,7 @@ async function startOpenAISipMock(expectedCallId: string, onConnection?: (socket
   const notifyWaiters = () => {
     for (const waiter of [...waiters]) waiter.check()
   }
-  const openaiServer = new WebSocketServer({ port: 0, host: "127.0.0.1" })
-  if (!openaiServer.address()) {
-    await new Promise<void>((resolve, reject) => {
-      const onListening = () => {
-        openaiServer.off("error", onError)
-        resolve()
-      }
-      const onError = (error: Error) => {
-        openaiServer.off("listening", onListening)
-        reject(error)
-      }
-      openaiServer.once("listening", onListening)
-      openaiServer.once("error", onError)
-    })
-  }
-  const address = openaiServer.address()
-  if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
+  const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
   openaiServer.on("connection", (ws, request) => {
     openaiSockets.push(ws as WebSocket)
     expect(request.url).toContain(`call_id=${expectedCallId}`)
@@ -367,7 +346,7 @@ async function startOpenAISipMock(expectedCallId: string, onConnection?: (socket
     })
   }
   return {
-    websocketBaseUrl: `ws://127.0.0.1:${address.port}/v1/realtime`,
+    websocketBaseUrl: `${openaiUrl}/v1/realtime`,
     openaiMessages,
     openaiMessageTimes,
     openaiSockets,
@@ -1582,10 +1561,8 @@ describe("Twilio phone voice bridge", () => {
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
     const openaiRequests: Array<{ input: string; body: string; auth: string | null }> = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}/v1/realtime`
+    const { server: openaiServer, url } = await loopbackWebSocketServer()
+    const openaiUrl = `${url}/v1/realtime`
     const webhookSecret = `whsec_${Buffer.from("sip-webhook-secret").toString("base64")}`
     const mcpAcquire = vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
     try {
@@ -2103,10 +2080,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     const options = {
       ...baseBridgeOptions(outputDir),
       agentRoot: path.join(outputDir, "slugger.ouro"),
@@ -2319,10 +2293,7 @@ describe("Twilio phone voice bridge", () => {
     const agentRoot = path.join(outputDir, "slugger.ouro")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     const twilioSockets: WebSocket[] = []
     try {
@@ -2450,10 +2421,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -2573,10 +2541,7 @@ describe("Twilio phone voice bridge", () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -4814,10 +4779,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -4927,10 +4889,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -5020,10 +4979,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -5154,10 +5110,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
@@ -5266,10 +5219,7 @@ describe("Twilio phone voice bridge", () => {
     const realtimeGreetingPayload = Buffer.alloc(160, 0x7f).toString("base64")
     const openaiMessages: Record<string, unknown>[] = []
     const openaiSockets: WebSocket[] = []
-    const openaiServer = new WebSocketServer({ port: 0 })
-    const address = openaiServer.address()
-    if (!address || typeof address === "string") throw new Error("OpenAI test server did not bind to a TCP port")
-    const openaiUrl = `ws://127.0.0.1:${address.port}`
+    const { server: openaiServer, url: openaiUrl } = await loopbackWebSocketServer()
     let server: Awaited<ReturnType<typeof startTwilioPhoneBridgeServer>> | undefined
     let socket: WebSocket | undefined
     try {
