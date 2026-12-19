@@ -36,6 +36,20 @@ function mutate(file: string, work: (database: Database.Database) => void) {
   try { work(database) } finally { database.close() }
 }
 
+const MiB = 1024 * 1024
+
+// Simulate only this store's page count. SQLite still supplies the page size and runs every transaction.
+function simulateSize(file: string) {
+  const size = { bytes: 0, pageSize: 0 }
+  mutate(file, db => { size.pageSize = Number(db.pragma("page_size", { simple: true })) })
+  const pragma = Database.prototype.pragma
+  vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database.Database, source, options) {
+    if (this.name === file && source === "page_count" && options?.simple) return size.bytes / size.pageSize
+    return pragma.call(this, source, options)
+  })
+  return size
+}
+
 describe("private cross-trigger check-in custody", () => {
   it("uses the existing Shepherd state directory and private database modes", () => {
     expect(checkInStorePath("/agent")).toBe("/agent/state/senses/shepherd/checkins/custody.sqlite")
@@ -230,20 +244,29 @@ describe("private cross-trigger check-in custody", () => {
 
   it("warns at 48 MiB using telemetry only and refuses writes at 64 MiB without eviction", () => {
     const { store, file } = open()
-    mutate(file, db => {
-      db.exec("CREATE TABLE capacity_fixture (data BLOB)")
-      db.prepare("INSERT INTO capacity_fixture VALUES(zeroblob(?))").run(48 * 1024 * 1024)
-    })
+    const size = simulateSize(file)
+    const event = "senses.shepherd_checkin_capacity_warning"
+    size.bytes = 48 * MiB - size.pageSize
+    store.markNotified("existing", "2026-10-16T04:00:00Z")
+    expect(emitNervesEvent).not.toHaveBeenCalledWith(expect.objectContaining({ event }))
+
+    size.bytes = 48 * MiB
     const claim = store.claimDispatch(input(), "one")!
     expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-      level: "warn", event: "senses.shepherd_checkin_capacity_warning",
+      level: "warn", event, meta: { bytes: 48 * MiB, limit: 64 * MiB },
     }))
     store.completeDispatch(claim.id, "one", { state: "unknown" })
-    mutate(file, db => db.prepare("UPDATE capacity_fixture SET data=zeroblob(?)").run(64 * 1024 * 1024))
+
+    size.bytes = 64 * MiB
     expect(() => store.claimDispatch(input({ session: "other" }), "two")).toThrow("capacity")
     expect(() => store.markNotified("new-signature", "2026-10-16T05:00:00Z")).toThrow("capacity")
     store.close()
+    size.bytes += size.pageSize
     expect(() => openCheckInStore(file)).toThrow("capacity")
+    mutate(file, db => {
+      expect(db.prepare("SELECT id FROM dispatches").all()).toEqual([{ id: claim.id }])
+      expect(db.prepare("SELECT signature FROM notices").all()).toEqual([{ signature: "existing" }])
+    })
   })
 
   it("binds host receipts to the original request, surface, process and honest input outcome", () => {
@@ -332,17 +355,17 @@ describe("private cross-trigger check-in custody", () => {
 
   it("reports refusal headroom at the capacity boundary without pretending the store is empty", () => {
     const { store, file } = open()
-    store.claimDispatch(input(), "owner")
-    mutate(file, db => {
-      db.exec("CREATE TABLE capacity_fixture (data BLOB)")
-      const current = Number(db.pragma("page_count", { simple: true })) * Number(db.pragma("page_size", { simple: true }))
-      db.prepare("INSERT INTO capacity_fixture VALUES(zeroblob(?))").run(64 * 1024 * 1024 - current - 65536)
-    })
+    const size = simulateSize(file)
+    size.bytes = 64 * MiB - 65536
+    expect(store.claimDispatch(input(), "owner")).not.toBeNull()
     const db = openCustodyDatabase(file, "read")!
     try {
-      expect(custodyCapacity(db)).toMatchObject({ capacity: "refused" })
-      expect(custodyCapacity(db).bytes).toBeLessThanOrEqual(64 * 1024 * 1024)
+      expect(custodyCapacity(db)).toEqual({ capacity: "warning", bytes: size.bytes })
+      size.bytes += size.pageSize
+      expect(custodyCapacity(db)).toEqual({ capacity: "refused", bytes: size.bytes })
+      expect(() => store.claimDispatch(input({ session: "new" }), "retry")).toThrow(/capacity/)
+      size.bytes = 64 * MiB
+      expect(custodyCapacity(db)).toEqual({ capacity: "refused", bytes: 64 * MiB })
     } finally { db.close() }
-    expect(() => store.claimDispatch(input({ session: "new" }), "retry")).toThrow(/capacity/)
   })
 })
