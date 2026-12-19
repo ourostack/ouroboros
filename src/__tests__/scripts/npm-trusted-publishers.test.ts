@@ -17,6 +17,8 @@ const {
   trustInteractiveAuthCommand,
   trustListCommand,
   trustOutputMatchesExpected,
+  raiseTrustAlarm,
+  TRUST_ALARM_TITLE,
   validateTrustedPublisherLocalContract,
 } = require(path.resolve(__dirname, "../../../scripts/npm-trusted-publishers.cjs"))
 
@@ -485,5 +487,50 @@ publish:
       stdin: { isTTY: false },
       stdout: { isTTY: false },
     })).toThrow(/requires human npm login\/2FA/)
+  })
+})
+
+describe("npm trusted-publisher alarm", () => {
+  const RUN = "https://github.com/ourostack/ouroboros/actions/runs/1"
+  function fakeGh(openIssues: Array<{ number: number; title: string }>, failOn?: string) {
+    const calls: string[][] = []
+    const gh = (args: string[]) => {
+      calls.push(args)
+      if (failOn && args[0] === failOn) return { status: 1, stdout: "", stderr: "gh: boom", output: "gh: boom" }
+      if (args[0] === "issue" && args[1] === "list") return { status: 0, stdout: JSON.stringify(openIssues), stderr: "", output: "" }
+      return { status: 0, stdout: "https://github.com/ourostack/ouroboros/issues/9\n", stderr: "", output: "" }
+    }
+    return { gh, calls }
+  }
+
+  it("opens one blocked issue that says what broke and how to repair it", () => {
+    const fake = fakeGh([{ number: 3, title: "something else" }])
+    const result = raiseTrustAlarm({ runUrl: RUN, gh: fake.gh })
+    expect(result).toEqual({ action: "opened" })
+    const create = fake.calls.find((args) => args[1] === "create")!
+    expect(create).toEqual(expect.arrayContaining(["--title", TRUST_ALARM_TITLE, "--label", "blocked"]))
+    const body = create[create.indexOf("--body") + 1]
+    expect(body).toContain(RUN)
+    expect(body).toContain("npm run release:trust:repair")
+    expect(body).toContain("npm@latest login --auth-type=web")
+    expect(body).toContain("Slugger")
+  })
+
+  it("comments on the open alarm instead of opening a second one", () => {
+    const fake = fakeGh([{ number: 7, title: TRUST_ALARM_TITLE }])
+    expect(raiseTrustAlarm({ runUrl: RUN, gh: fake.gh })).toEqual({ action: "commented", issue: 7 })
+    const comment = fake.calls.find((args) => args[1] === "comment")!
+    expect(comment.slice(0, 3)).toEqual(["issue", "comment", "7"])
+    expect(comment[comment.indexOf("--body") + 1]).toContain(RUN)
+    expect(fake.calls.some((args) => args[1] === "create")).toBe(false)
+  })
+
+  it("fails loudly when GitHub can't be read or written", () => {
+    expect(() => raiseTrustAlarm({ runUrl: RUN, gh: fakeGh([], "issue").gh })).toThrow("gh issue list failed: gh: boom")
+    const writeFails = (args: string[]) => args[1] === "list"
+      ? { status: 0, stdout: "[]", stderr: "", output: "" }
+      : { status: 1, stdout: "", stderr: "HTTP 403", output: "HTTP 403" }
+    expect(() => raiseTrustAlarm({ runUrl: RUN, gh: writeFails })).toThrow("gh issue create failed: HTTP 403")
+    expect(() => raiseTrustAlarm({ runUrl: "", gh: fakeGh([]).gh })).toThrow("alarm needs --run-url")
   })
 })

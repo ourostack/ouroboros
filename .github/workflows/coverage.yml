@@ -597,6 +597,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # Only for the trusted-publisher alarm below, which opens or comments on one issue.
+      issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -688,6 +690,7 @@ jobs:
           echo "publishing @ouro.bot/cli with dist-tag ${TAG}"
 
       - name: Publish @ouro.bot/cli
+        id: cli-publish
         if: steps.release-version.outputs.release == 'true'
         run: node scripts/npm-publish-idempotency.cjs publish "${{ steps.cli-publish-tag.outputs.tag }}"
 
@@ -735,10 +738,19 @@ jobs:
           echo "publishing ouro.bot with dist-tag ${TAG}"
 
       - name: Publish ouro.bot
+        id: wrapper-publish
         if: steps.release-version.outputs.release == 'true' && steps.wrapper-check.outputs.should_publish == 'true'
         run: |
           cd packages/ouro.bot
           node ../../scripts/npm-publish-idempotency.cjs publish "${{ steps.wrapper-publish-tag.outputs.tag }}"
+
+      # npm refused the token exchange (OIDC 403): the trusted publisher on npmjs.com is missing or stale (#2458).
+      # Opens one blocked issue, or comments on the open one, so the drain starts the repair at once.
+      - name: Raise the npm trusted-publisher alarm
+        if: failure() && (steps.cli-publish.outputs.trust_refused == 'true' || steps.wrapper-publish.outputs.trust_refused == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/npm-trusted-publishers.cjs alarm --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
 
   # Waits out npm's registry propagation, then hands the exact published bytes to the

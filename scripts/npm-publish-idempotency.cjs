@@ -157,6 +157,10 @@ function debugLogExcerpt(logsDir) {
   }
 }
 
+// npm's debug log line for a token exchange the registry refused, e.g.
+// "37 http fetch POST 403 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@ouro.bot%2fcli 868ms".
+const TRUST_EXCHANGE_REFUSED = /^\d+ http fetch POST 403 \S*\/oidc\/token\/exchange\//m;
+
 function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
   const { attempts = 40, intervalMs = 15000, sleep = sleepSync } = wait;
   const { name, version } = readPackageIdentity(cwd);
@@ -177,11 +181,21 @@ function publishPackageIdempotently({ cwd, tag }, npm = runNpm, wait = {}) {
         // Only the registry's own "version already exists" answers; any other 403 is policy or auth.
         const staged = /\bE409\b/.test(output) || (/\bE403\b/.test(output) && /previously published versions/.test(output));
         if (!staged || !waitForStagedVersion(spec, npm, { attempts, intervalMs, sleep })) {
-          throw new Error(
+          const excerpt = debugLogExcerpt(logsDir);
+          const failure =
             `npm publish ${spec} failed: ${describeNpmFailure(published)}` +
-              (staged ? ` (published or staged by another publish but still unreadable after ${attempts} polls)` : "") +
-              `\n${debugLogExcerpt(logsDir)}`,
-          );
+            (staged ? ` (published or staged by another publish but still unreadable after ${attempts} polls)` : "") +
+            `\n${excerpt}`;
+          if (TRUST_EXCHANGE_REFUSED.test(excerpt)) {
+            // The registry turned the token exchange away before the upload, so the E404 that follows is not the cause (#2458).
+            const error = new Error(
+              `npm refused the trusted-publishing token exchange for ${name} (OIDC 403): its trusted publisher on npmjs.com is missing or stale. ` +
+                `Repair it with npm run release:trust:repair (an npm owner's sign-in and one 2FA approval); see ourostack/ouroboros#2458.\n${failure}`,
+            );
+            error.trustRefused = true;
+            throw error;
+          }
+          throw new Error(failure);
         }
       }
       console.error(`npm publish ${spec} failed, but the registry now holds ${spec}; verifying its contents`);
@@ -211,6 +225,8 @@ if (require.main === module) {
     console.log(`${result.spec}: ${result.outcome}`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
+    // Tells the publish job to raise the trusted-publisher alarm (scripts/npm-trusted-publishers.cjs alarm).
+    if (error && error.trustRefused && process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, "trust_refused=true\n");
     // Avoids process.exit with a long message possibly still queued on a piped stderr (suspected, not shown, to have cut one).
     process.exitCode = 1;
   }
