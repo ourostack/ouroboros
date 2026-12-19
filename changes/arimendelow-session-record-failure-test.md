@@ -1,0 +1,1 @@
+- Tests only: a delivered `send_message` whose chat history can't be saved now has a test showing its receipt still says `delivered: true`, and says `session_record: failed` with the error.
