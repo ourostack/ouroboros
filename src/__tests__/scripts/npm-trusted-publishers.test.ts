@@ -163,6 +163,19 @@ publish:
     })).toBe(false)
   })
 
+  it("recognises the publish permission in the shape npm trust list --json returns (2026-12-19)", () => {
+    const registryShape = {
+      id: "4fcf5e29-1663-4e8e-9927-5629f3a310a7",
+      type: "github",
+      file: "coverage.yml",
+      repository: "ourostack/ouroboros",
+      permissions: ["createPackage", "createStagedPackage"],
+    }
+    expect(trustOutputMatchesExpected(registryShape)).toBe(true)
+    expect(trustOutputMatchesExpected({ ...registryShape, permissions: ["createStagedPackage"] })).toBe(false)
+    expect(trustOutputMatchesExpected({ ...registryShape, permissions: [] })).toBe(false)
+  })
+
   it("collects trust relationship ids from nested npm trust JSON shapes", () => {
     expect(Array.from(collectTrustIds({
       trustedPublishers: [

@@ -225,7 +225,8 @@ function trustOutputMatchesExpected(value) {
   const serialized = JSON.stringify(value)
   return serialized.includes(EXPECTED_REPOSITORY) &&
     serialized.includes(EXPECTED_WORKFLOW) &&
-    /allow(?:ed)?[-_ ]?publish|npm publish|publish/i.test(serialized)
+    // npm trust list --json names the publish permission "createPackage" ("createStagedPackage" alone is staged publishing only).
+    /allow(?:ed)?[-_ ]?publish|npm publish|publish|"createPackage"/i.test(serialized)
 }
 
 function parseTrustListOutput(output) {
