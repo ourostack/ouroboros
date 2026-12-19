@@ -53,7 +53,7 @@ pub use export::{
 pub use fts::{
     DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
-    build_fts_query_candidates,
+    build_fts_query_candidates, lifecycle_open,
 };
 pub use habits::{
     HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,

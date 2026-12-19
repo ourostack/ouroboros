@@ -344,6 +344,18 @@ impl PromiseCandidate {
     }
 }
 
+/// A line where the agent says a promise is kept (`Promise kept: ...`), with where it was said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromiseCloser {
+    pub turn_index: u64,
+    /// The words after the label, as written.
+    pub quoted_snippet: String,
+    /// Whom the turn was with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty: Option<Person>,
+}
+
 /// Whether a lesson says to do something or to stop doing something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -592,6 +604,9 @@ pub struct Reflection {
     /// Promises made in the turns reflected now, and earlier promises these turns kept. A
     /// promise reported again (its turns not yet in an episode) has the same id.
     pub promises: Vec<PromiseCandidate>,
+    /// Lines in the turns reflected now that say a promise is kept, which can close promises
+    /// made in other sessions.
+    pub closers: Vec<PromiseCloser>,
     /// Corrections given in the turns reflected now.
     pub corrections: Vec<CorrectionSignal>,
     pub skipped: Vec<Skipped>,
@@ -831,7 +846,7 @@ fn is_substantive(text: &str) -> bool {
 /// Whether a `Promise kept:` style closer refers to a promise: shared obligation ids decide when
 /// both carry one; otherwise one text contains the other, or most of the closer's significant
 /// words appear in the promise (the work frame's rule).
-fn refers_to(closer: &str, promise: &str) -> bool {
+pub fn refers_to(closer: &str, promise: &str) -> bool {
     let ids = |t: &str| -> BTreeSet<String> {
         extract_obligation_ids(t)
             .into_iter()
@@ -851,6 +866,11 @@ fn refers_to(closer: &str, promise: &str) -> bool {
     }
     let (cw, pw) = (significant_words(&c), significant_words(&p));
     cw.len() >= 2 && cw.intersection(&pw).count() * 10 >= cw.len() * 6
+}
+
+/// Whether two wordings say the same promise: either [`refers_to`] the other.
+pub fn same_promise(a: &str, b: &str) -> bool {
+    refers_to(a, b) || refers_to(b, a)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1579,15 +1599,15 @@ fn promise_in(sentence: &str, speaker: Speaker, narrating: bool, roster: &Roster
     })
 }
 
-fn close_promises(promises: &mut [PromiseCandidate], closers: &[(u64, String)]) {
-    for (turn, closer) in closers {
+fn close_promises(promises: &mut [PromiseCandidate], closers: &[PromiseCloser]) {
+    for c in closers {
         for p in promises.iter_mut() {
             if p.status == PromiseStatus::Open
-                && p.turn_index < *turn
-                && refers_to(closer, &p.quoted_snippet)
+                && p.turn_index < c.turn_index
+                && refers_to(&c.quoted_snippet, &p.quoted_snippet)
             {
                 p.status = PromiseStatus::Kept;
-                p.kept_at_turn = Some(*turn);
+                p.kept_at_turn = Some(c.turn_index);
             }
         }
     }
@@ -1845,7 +1865,7 @@ struct Ctx<'a> {
     roster: Roster,
     /// Every promise in the window, with its status as of the window's end.
     promises: Vec<PromiseCandidate>,
-    closers: Vec<(u64, String)>,
+    closers: Vec<PromiseCloser>,
     corrections: Vec<CorrectionSignal>,
 }
 
@@ -1945,7 +1965,11 @@ impl<'a> Ctx<'a> {
                         continue;
                     }
                     if KEPT_LABELS.contains(&head) {
-                        self.closers.push((turn, value.to_string()));
+                        self.closers.push(PromiseCloser {
+                            turn_index: turn,
+                            quoted_snippet: snippet(value, SNIPPET_MAX_BYTES),
+                            counterparty: self.views[i].sender.clone(),
+                        });
                         continue;
                     }
                     if LESSON_LABELS.contains(&head) {
@@ -2509,6 +2533,13 @@ impl Reflection {
                 .promises
                 .iter()
                 .filter(|p| reflected(p.turn_index) || p.kept_at_turn.is_some_and(reflected))
+                .cloned()
+                .collect(),
+            closers: analysis
+                .ctx
+                .closers
+                .iter()
+                .filter(|c| reflected(c.turn_index))
                 .cloned()
                 .collect(),
             corrections: analysis

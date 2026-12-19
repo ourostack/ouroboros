@@ -957,7 +957,7 @@ fn is_present(value: &Value) -> bool {
 }
 
 /// Whether a lifecycle record is still open: `None` for kinds without a lifecycle.
-fn lifecycle_open(kind: &str, body: &Value) -> Option<bool> {
+pub fn lifecycle_open(kind: &str, body: &Value) -> Option<bool> {
     if !LIFECYCLE_KINDS.contains(&kind) {
         return None;
     }

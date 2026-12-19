@@ -611,6 +611,17 @@ fn a_promise_kept_line_closes_the_promise_it_names() {
     assert_eq!(ep.kind, "obligation_shift");
     assert!(ep.summary.contains("Kept 1 promise."), "{}", ep.summary);
 
+    // The line is reported too, with whom the turn was with, so it can close the same promise
+    // made in another session.
+    assert_eq!(
+        r.closers,
+        vec![PromiseCloser {
+            turn_index: 3,
+            quoted_snippet: "send you the slides by tomorrow.".into(),
+            counterparty: Some(sam_person()),
+        }]
+    );
+
     let mut both = messages.clone();
     both.push(agent("Promise kept: get back to you about the budget."));
     let w = ReflectionWindow::new(SESSION, 0, &both, now());
@@ -618,6 +629,21 @@ fn a_promise_kept_line_closes_the_promise_it_names() {
     let ep = &r.episodes[0];
     assert!(ep.open_promises.is_empty(), "{:?}", ep.open_promises);
     assert!(ep.summary.contains("Kept 2 promises."), "{}", ep.summary);
+}
+
+#[test]
+fn the_same_promise_said_two_ways_matches_either_way() {
+    let tracked = "Tell Sam when the Teams sense is live";
+    assert!(same_promise(
+        tracked,
+        "I'll tell you when the Teams sense is live."
+    ));
+    assert!(same_promise(
+        "I'll tell you when the Teams sense is live.",
+        tracked
+    ));
+    assert!(same_promise("Teams sense", tracked), "one holds the other");
+    assert!(!same_promise(tracked, "I'll book the Friday dinner."));
 }
 
 // ---------------------------------------------------------------------------------------------
