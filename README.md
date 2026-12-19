@@ -31,7 +31,7 @@ Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offl
 
 ## What v2 is good at
 
-- **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice, which ships no live media bridge, refuses calls and says so.
+- **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice answers phone calls through Twilio and OpenAI Realtime, or refuses them and names the missing credential.
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
 - **Remembering who it owes what.** Every conversation turn opens with what the agent owes the person it is talking to and the most relevant moments they have shared. `recall_memory` searches the rest, and long tool loops compact without losing track of the work.
 - **Minding the house.** Every shell command runs in the OS sandbox (Seatbelt, Landlock with seccomp, AppContainer). The owner decides how much more of the machine Family-trust turns may reach (`shell.ownerExecution`), and actions that need confirmation wait for a digest-bound approval.
