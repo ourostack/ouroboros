@@ -3191,8 +3191,6 @@ fn reflection_lines(session: &str, data: &Value) -> Vec<String> {
     let list = |k: &str| data[k].as_array().cloned().unwrap_or_default();
     let episodes = list("episodes_saved");
     let promises = list("promises");
-    let opened = list("obligations_opened");
-    let kept = list("obligations_fulfilled");
     let skipped = list("skipped");
     let proposals = data
         .pointer("/psyche/proposals")
@@ -3200,17 +3198,15 @@ fn reflection_lines(session: &str, data: &Value) -> Vec<String> {
         .cloned()
         .unwrap_or_default();
     let mut lines = Vec::new();
-    if episodes.len() + promises.len() + opened.len() + kept.len() + proposals.len() == 0 {
+    if episodes.len() + promises.len() + proposals.len() == 0 {
         lines.push(format!(
             "reflected on session `{session}`: nothing new to keep"
         ));
     } else {
         lines.push(format!(
-            "reflected on session `{session}`: {} episode(s) saved, {} promise(s) found, {} obligation(s) opened, {} kept, {} psyche line(s) proposed",
+            "reflected on session `{session}`: {} episode(s) saved, {} promise(s) found, {} psyche line(s) proposed",
             episodes.len(),
             promises.len(),
-            opened.len(),
-            kept.len(),
             proposals.len()
         ));
     }
@@ -3866,7 +3862,7 @@ should-not-run
     #[test]
     fn reflection_reports_list_promises_episodes_and_proposals() {
         let empty = json!({"session": "s", "episodes_saved": [], "promises": [], "skipped": [],
-            "obligations_opened": [], "obligations_fulfilled": [], "psyche": {"proposals": []}});
+            "psyche": {"proposals": []}});
         assert_eq!(
             reflection_lines("s", &empty),
             ["reflected on session `s`: nothing new to keep"]
@@ -3878,8 +3874,6 @@ should-not-run
         let full = json!({
             "episodes_saved": ["ep-1"],
             "promises": (0..7).map(promise).collect::<Vec<_>>(),
-            "obligations_opened": ["o-1"],
-            "obligations_fulfilled": [],
             "skipped": [{"reason": "below_salience"}, {"reason": "already_reflected"},
                 {"reason": "below_salience"}],
             "psyche": {"proposals": [{"target": "lore", "line": "- Ship small."},
@@ -3888,7 +3882,7 @@ should-not-run
         let lines = reflection_lines("s", &full);
         assert_eq!(
             lines[0],
-            "reflected on session `s`: 1 episode(s) saved, 7 promise(s) found, 1 obligation(s) opened, 0 kept, 2 psyche line(s) proposed"
+            "reflected on session `s`: 1 episode(s) saved, 7 promise(s) found, 2 psyche line(s) proposed"
         );
         assert_eq!(
             lines[1],

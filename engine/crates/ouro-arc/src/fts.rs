@@ -976,6 +976,16 @@ pub fn lifecycle_open(kind: &str, body: &Value) -> Option<bool> {
     Some(!closed)
 }
 
+/// When a record is due (its first due field, such as `dueAt`), as epoch milliseconds.
+pub fn record_due_ms(body: &Value) -> Option<u64> {
+    extract_due(body).1
+}
+
+/// A record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), as epoch milliseconds.
+pub fn record_time_ms(body: &Value) -> Option<u64> {
+    extract_timestamp_ms(body)
+}
+
 /// The record's status as written, bounded for display.
 fn extract_status(body: &Value) -> Option<String> {
     body.as_object()

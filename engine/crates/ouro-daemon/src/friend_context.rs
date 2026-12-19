@@ -532,13 +532,17 @@ impl Budget {
 
 /// `- [label] title (due: ...) [tag]` within `max_chars`, shortening only the title: the
 /// provenance tag and due time always survive.
-fn format_open_item(hit: &MemoryHit, max_chars: usize) -> String {
+fn format_open_item(hit: &MemoryHit, max_chars: usize, now_ms: u64) -> String {
     let label = kind_label(&hit.kind);
-    let due = hit
-        .due
-        .as_deref()
-        .map(|d| format!(" (due: {d})"))
-        .unwrap_or_default();
+    let due = match (promise_due_ms(hit), hit.due.as_deref()) {
+        (Some(ms), written) if ms < now_ms => {
+            let day = written.map_or_else(|| ouro_arc::day_from_ms(ms), str::to_string);
+            format!(" (overdue: due {day})")
+        }
+        (_, Some(d)) => format!(" (due: {d})"),
+        (Some(ms), None) => format!(" (due: {})", ouro_arc::day_from_ms(ms)),
+        (None, None) => String::new(),
+    };
     let tag = cite(hit);
     let fixed = char_len(label) + char_len(&due) + char_len(&tag) + 6; // "- [" "] " " "
     let room = max_chars.saturating_sub(fixed).max(MIN_TITLE_CHARS);
@@ -616,11 +620,25 @@ fn read_friend_notes_tail(
     Some(selected.join(" | "))
 }
 
+/// When an open promise is due ([`crate::obligations::due_ms`]); `None` for other kinds.
+fn promise_due_ms(hit: &MemoryHit) -> Option<u64> {
+    crate::obligations::PROMISE_KINDS
+        .contains(&hit.kind.as_str())
+        .then(|| {
+            crate::obligations::due_ms(hit.due_at_ms, Some(hit.updated_at_ms).filter(|t| *t > 0))
+        })
+        .flatten()
+}
+
+/// The open items linked to this person, soonest due first, with whether there may be more than
+/// were read and how many promises were left out because they are not due within
+/// [`crate::obligations::DUE_SOON_MS`] of `now_ms`.
 fn open_items(
     store: &ArcStore,
     roster: &FriendRoster,
     identity: &FriendIdentity,
-) -> (Vec<MemoryHit>, bool) {
+    now_ms: u64,
+) -> (Vec<MemoryHit>, bool, usize) {
     let options = MemorySearchOptions {
         kinds: OPEN_ITEM_KINDS.iter().map(|k| (*k).to_string()).collect(),
         limit: MAX_MEMORY_LIMIT,
@@ -631,18 +649,24 @@ fn open_items(
         .recall_memory(None, &options, &keep)
         .unwrap_or_default();
     let maybe_more = items.len() >= MAX_MEMORY_LIMIT;
+    // With no clock (`now_ms` 0, as [`build_friend_context`] has) every open item is listed.
+    let soon = now_ms.saturating_add(crate::obligations::DUE_SOON_MS);
+    let read = items.len();
+    items.retain(|hit| now_ms == 0 || promise_due_ms(hit).is_none_or(|due| due <= soon));
+    let later = read - items.len();
     let kind_rank = |kind: &str| OPEN_ITEM_KINDS.iter().position(|k| *k == kind);
+    let due = |hit: &MemoryHit| promise_due_ms(hit).or(hit.due_at_ms);
     items.sort_by(|a, b| {
-        a.due_at_ms
+        due(a)
             .is_none()
-            .cmp(&b.due_at_ms.is_none())
-            .then_with(|| a.due_at_ms.cmp(&b.due_at_ms))
+            .cmp(&due(b).is_none())
+            .then_with(|| due(a).cmp(&due(b)))
             .then_with(|| a.due.is_none().cmp(&b.due.is_none()))
             .then_with(|| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)))
             .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
-    (items, maybe_more)
+    (items, maybe_more, later)
 }
 
 /// Episodes linked to this person: the ones most relevant to `turn_text` (BM25 with recency),
@@ -696,15 +720,20 @@ fn build_context(
     let roster = FriendRoster::load(bundle_root);
     let identity = roster.identity_for_turn(friend_id);
 
-    let (open, maybe_more) = arc_store
-        .map(|store| open_items(store, &roster, &identity))
+    let (open, maybe_more, later) = arc_store
+        .map(|store| open_items(store, &roster, &identity, req.now_ms))
         .unwrap_or_default();
     let recent_notes = read_friend_notes_tail(bundle_root, &roster, &identity);
     let (episodes, ranked) = arc_store
         .map(|store| linked_episodes(store, &roster, &identity, req.turn_text, req.now_ms))
         .unwrap_or_default();
     let profile = identity.profile.as_ref();
-    if profile.is_none() && open.is_empty() && recent_notes.is_none() && episodes.is_empty() {
+    if profile.is_none()
+        && open.is_empty()
+        && later == 0
+        && recent_notes.is_none()
+        && episodes.is_empty()
+    {
         return None;
     }
 
@@ -736,21 +765,29 @@ fn build_context(
     let header = truncate_chars(&header, MAX_HEADER_CHARS.min(req.max_chars));
     budget.push(header);
 
-    // 2. What I owe them and am watching for them, soonest due first. Notes and episodes get
-    // space only once every open item the cap allows is shown, so no promise is ever cut while
-    // a note or an episode is shown.
+    // 2. What I owe them and am watching for them, soonest due first; a promise only once it is
+    // due within two days. Notes and episodes get space only once every open item the cap
+    // allows is shown, so no promise is ever cut while a note or an episode is shown.
+    let more_line = |hidden: usize| {
+        let plus = if maybe_more { "+" } else { "" };
+        let when = if later > 0 {
+            ", the rest not due yet"
+        } else {
+            ""
+        };
+        format!(
+            "- {hidden}{plus} more open{when}: recall_memory with friend `{}` and status `open` lists them",
+            identity.id
+        )
+    };
+    if open.is_empty() && later > 0 {
+        budget.push(more_line(later));
+    }
     if !open.is_empty() {
         let total = open.len();
-        let more_line = |hidden: usize| {
-            let plus = if maybe_more { "+" } else { "" };
-            format!(
-                "- {hidden}{plus} more open: recall_memory with friend `{}` and status `open` lists them",
-                identity.id
-            )
-        };
         let heading = format!(
             "open_items ({total}{}, soonest due first):",
-            if maybe_more { "+" } else { "" }
+            if maybe_more && later == 0 { "+" } else { "" }
         );
         if !budget.fits(&heading, 0) {
             return Some(budget.finish());
@@ -759,14 +796,14 @@ fn build_context(
         let mut shown = 0usize;
         let mut cut_by_budget = false;
         for hit in open.iter().take(MAX_OPEN_ITEMS) {
-            let hidden_after = total - shown - 1;
+            let hidden_after = total - shown - 1 + later;
             let reserve = if hidden_after > 0 {
                 char_len(&more_line(hidden_after)) + 1
             } else {
                 0
             };
             let room = budget.remaining().saturating_sub(reserve + 1);
-            let line = format_open_item(hit, MAX_ITEM_CHARS.min(room));
+            let line = format_open_item(hit, MAX_ITEM_CHARS.min(room), req.now_ms);
             if !budget.fits(&line, reserve) {
                 cut_by_budget = true;
                 break;
@@ -774,8 +811,8 @@ fn build_context(
             budget.push(line);
             shown += 1;
         }
-        if shown < total {
-            budget.push(more_line(total - shown));
+        if shown < total || later > 0 {
+            budget.push(more_line(total - shown + later));
         }
         if cut_by_budget {
             return Some(budget.finish());
@@ -1174,5 +1211,88 @@ mod tests {
             ..hit
         };
         assert_eq!(cite(&note), "[note:friend-jordan.md]");
+    }
+
+    #[test]
+    fn a_turn_shows_promises_due_within_two_days_and_marks_the_overdue_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        friend(
+            root,
+            "friend-sam",
+            json!({"id": "friend-sam", "name": "Sam"}),
+        );
+        let store = ArcStore::open_bundle(root).unwrap();
+        let promise = |id: &str, extra: Value| {
+            let mut body = json!({
+                "origin": {"friendId": "friend-sam"},
+                "content": format!("Promise {id}"),
+                "status": "pending",
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            store.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
+        };
+        // 2026-12-19T12:00:00Z.
+        let now = 1_797_681_600_000;
+        promise("late", json!({"dueAt": "2026-12-15"}));
+        promise("soon", json!({"dueAt": "2026-12-20T09:00:00Z"}));
+        promise("later", json!({"dueAt": "2027-01-02"}));
+        // No date: due 14 days after it last changed, so overdue since 2026-12-17.
+        promise("undated", json!({"updatedAt": "2026-12-03T00:00:00Z"}));
+        store
+            .put_record(
+                KIND_CARES,
+                "care-sam",
+                &json!({"friendId": "friend-sam", "summary": "Sam's move", "status": "active"}),
+            )
+            .unwrap();
+
+        let ctx = build_turn_continuity_context(
+            root,
+            Some(&store),
+            "friend-sam",
+            None,
+            now,
+            MAX_FRIEND_CONTEXT_CHARS,
+        )
+        .unwrap();
+        assert!(ctx.contains("open_items (4, soonest due first):"), "{ctx}");
+        let late = ctx.find("Promise late (overdue: due 2026-12-15)").unwrap();
+        let undated = ctx
+            .find("Promise undated (overdue: due 2026-12-17)")
+            .unwrap();
+        let soon = ctx
+            .find("Promise soon (due: 2026-12-20T09:00:00Z)")
+            .unwrap();
+        let care = ctx.find("[care] Sam's move").unwrap();
+        assert!(late < undated && undated < soon && soon < care, "{ctx}");
+        assert!(!ctx.contains("Promise later"), "{ctx}");
+        assert!(
+            ctx.contains(
+                "- 1 more open, the rest not due yet: recall_memory with friend `friend-sam`"
+            ),
+            "{ctx}"
+        );
+
+        // Nothing due soon: only the pointer.
+        let early = build_turn_continuity_context(
+            root,
+            Some(&store),
+            "friend-sam",
+            None,
+            1_765_000_000_000,
+            MAX_FRIEND_CONTEXT_CHARS,
+        )
+        .unwrap();
+        assert!(
+            early.contains("open_items (1, soonest due first):"),
+            "{early}"
+        );
+        assert!(
+            early.contains("- 4 more open, the rest not due yet"),
+            "{early}"
+        );
     }
 }

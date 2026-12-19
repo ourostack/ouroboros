@@ -1034,8 +1034,6 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                             "session": r.session,
                             "episodes_saved": r.episodes_saved.len(),
                             "promises": r.promises.len(),
-                            "obligations_opened": r.obligations_opened.len(),
-                            "obligations_fulfilled": r.obligations_fulfilled.len(),
                             "psyche_proposals": r.psyche.proposals.len(),
                         }),
                         state.daemon.clock().now_ms(),

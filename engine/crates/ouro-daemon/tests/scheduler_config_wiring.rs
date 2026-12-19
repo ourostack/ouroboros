@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{KIND_OBLIGATIONS, ScheduledTask, parse_iso8601_utc_ms};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -673,10 +673,15 @@ fn a_scheduler_started_from_the_bundle_reflects_on_a_conversation_quiet_for_the_
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].attrs["session_id"], SAM_SESSION);
     assert_eq!(noted[0].attrs["quiet_ms"], json!(idle_ms));
-    // The promise made to Sam is kept as an obligation, with no model call.
-    let obligations = daemon.arc_store().unwrap().list(KIND_OBLIGATIONS).unwrap();
-    assert_eq!(obligations.len(), 1, "{obligations:?}");
-    assert_eq!(obligations[0].body["content"], PROMISE);
+    // The promise made to Sam is kept in an episode, with no model call and no obligation.
+    let store = daemon.arc_store().unwrap();
+    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
+    let episodes = store.list(KIND_EPISODES).unwrap();
+    assert_eq!(episodes.len(), 1, "{episodes:?}");
+    assert!(
+        episodes[0].body.to_string().contains(PROMISE),
+        "{episodes:?}"
+    );
     assert_eq!(model.count(), 0);
 
     // A bundle without the block never reflects on its own, however long a conversation is quiet.

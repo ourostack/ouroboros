@@ -1229,7 +1229,6 @@ fn reflect_reports_what_it_kept_offline_and_beside_a_daemon() {
             json!({"session": "plans", "episodes_saved": ["ep-9"], "skipped": [],
                 "promises": [{"quotedSnippet": "I'll send the deck", "kind": "agent_commitment",
                     "status": "open", "sessionId": "plans", "turnIndex": 3}],
-                "obligations_opened": ["ob-1"], "obligations_fulfilled": [],
                 "psyche": {"proposals": []}}),
         ),
         ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
@@ -1249,7 +1248,7 @@ fn reflect_reports_what_it_kept_offline_and_beside_a_daemon() {
     assert_eq!(
         lines,
         [
-            "reflected on session `plans`: 1 episode(s) saved, 1 promise(s) found, 1 obligation(s) opened, 0 kept, 0 psyche line(s) proposed".to_string(),
+            "reflected on session `plans`: 1 episode(s) saved, 1 promise(s) found, 0 psyche line(s) proposed".to_string(),
             "  promise: “I'll send the deck” (agent commitment, open) [plans#3]".to_string(),
             "  episode saved: ep-9".to_string(),
             "started new session `other`".to_string(),
@@ -1456,7 +1455,7 @@ fn a_session_id_with_spaces_reaches_the_daemon_encoded() {
         ("POST", "/v1/sessions/a%2Fb%20c/reflect") => (
             200,
             json!({"session": "a/b c", "episodes_saved": [], "promises": [], "skipped": [],
-                "obligations_opened": [], "obligations_fulfilled": [], "psyche": {"proposals": []}}),
+                "psyche": {"proposals": []}}),
         ),
         ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
         _ => not_found(seen),

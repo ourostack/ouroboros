@@ -1378,3 +1378,50 @@ fn friction_drain_honors_the_opt_out_and_the_daily_cap() {
     clock.advance(24 * 3_600_000);
     assert_eq!(scheduler.tick().habits_ran, vec!["friction-drain"]);
 }
+
+#[test]
+fn the_hourly_sweep_closes_a_promise_a_week_past_due_and_says_so_in_the_diary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "promise-agent", json!({}));
+    let now = parse_iso8601_utc_ms("2026-12-19T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon
+        .arc_store()
+        .unwrap()
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "late",
+            &json!({"content": "Send Sam the deck", "status": "pending", "dueAt": "2026-12-11"}),
+        )
+        .unwrap();
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    scheduler.tick();
+
+    let late = daemon
+        .arc_store()
+        .unwrap()
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "late")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(late["cancelledAt"], "2026-12-19T12:00:00Z", "{late}");
+    let diary = std::fs::read_to_string(root.join("desk/_record/diary/2026-12-19.md")).unwrap();
+    assert!(
+        diary
+            .contains("closed unkept promise [obligation:late], due 2026-12-11: Send Sam the deck"),
+        "{diary}"
+    );
+    let swept: Vec<_> = daemon
+        .telemetry()
+        .into_iter()
+        .filter(|e| e.component == "scheduler" && e.name == "state_swept")
+        .collect();
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].attrs["promises_lapsed"], json!(1));
+    assert_eq!(swept[0].attrs["promises_pruned"], json!(0));
+}

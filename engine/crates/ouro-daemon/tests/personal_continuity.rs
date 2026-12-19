@@ -229,31 +229,27 @@ fn open_promises_lead_the_friend_context_and_verbose_notes_never_cut_them() {
         out
     };
 
-    // Room for the promises but not for a note: every promise and its citation, no note.
-    let promises_only = continuity(ctx[..at("preferences:")].chars().count() + 10);
-    for cite in [&soon, &later, &undated] {
-        assert!(
-            promises_only.contains(cite.as_str()),
-            "missing {cite} in:\n{promises_only}"
-        );
+    // On the turn, with a clock: the promise due within two days, then a pointer to the two
+    // due later (the undated one is due 14 days after it was made), then the notes.
+    let shown = continuity(MAX_FRIEND_CONTEXT_CHARS);
+    assert!(shown.contains(soon.as_str()), "{shown}");
+    for cite in [&later, &undated] {
+        assert!(!shown.contains(cite.as_str()), "{shown}");
     }
-    assert!(!promises_only.contains("more open"), "{promises_only}");
-    assert!(!promises_only.contains("notes:"), "{promises_only}");
-    assert!(!promises_only.contains("preferences:"), "{promises_only}");
+    let pointer = "- 2 more open, the rest not due yet: recall_memory with friend `friend-jordan` and status `open` lists them";
+    let pointer_at = shown
+        .find(pointer)
+        .unwrap_or_else(|| panic!("no pointer in:\n{shown}"));
+    assert!(pointer_at < shown.find("preferences:").unwrap(), "{shown}");
 
-    // Too little room for every promise: the soonest, a pointer to the rest, and no note at all.
-    let tight = continuity(420);
+    // Room for the promise and its pointer only: no note at all.
+    let tight = continuity(shown[..pointer_at + pointer.len()].chars().count() + 10);
     assert!(tight.contains(soon.as_str()), "{tight}");
-    assert!(
-        tight.contains(
-            "- 2 more open: recall_memory with friend `friend-jordan` and status `open` lists them"
-        ),
-        "{tight}"
-    );
+    assert!(tight.contains(pointer), "{tight}");
     for section in ["preferences:", "notes:", "episodes:"] {
         assert!(
             !tight.contains(section),
-            "`{section}` shown while a promise was cut:\n{tight}"
+            "`{section}` shown with no room:\n{tight}"
         );
     }
 }

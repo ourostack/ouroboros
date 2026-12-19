@@ -318,29 +318,6 @@ pub struct PromiseCandidate {
     pub counterparty: Option<Person>,
 }
 
-impl PromiseCandidate {
-    /// The v1 obligation `sourceProvenance.kind` for what the agent owes: `agent_promise` when
-    /// the agent committed, `human_request` when a person asked. `None` when the agent owes
-    /// nothing.
-    pub fn provenance_kind(&self) -> Option<&'static str> {
-        match (self.owner, self.speaker) {
-            (PromiseOwner::Agent, Speaker::Agent) => Some("agent_promise"),
-            (PromiseOwner::Agent, Speaker::Human) => Some("human_request"),
-            _ => None,
-        }
-    }
-
-    /// `<session>#<turn>`: the v1 obligation `sourceProvenance.ref`.
-    pub fn provenance_ref(&self) -> String {
-        format!("{}#{}", self.session_id, self.turn_index)
-    }
-
-    /// Whether the agent still owes it.
-    pub fn agent_owes(&self) -> bool {
-        self.owner == PromiseOwner::Agent && self.status == PromiseStatus::Open
-    }
-}
-
 /// A line where the agent says a promise is kept (`Promise kept: ...`), with where it was said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -863,11 +840,6 @@ pub fn refers_to(closer: &str, promise: &str) -> bool {
     }
     let (cw, pw) = (significant_words(&c), significant_words(&p));
     cw.len() >= 2 && cw.intersection(&pw).count() * 10 >= cw.len() * 6
-}
-
-/// Whether two wordings say the same promise: either [`refers_to`] the other.
-pub fn same_promise(a: &str, b: &str) -> bool {
-    refers_to(a, b) || refers_to(b, a)
 }
 
 // ---------------------------------------------------------------------------------------------
