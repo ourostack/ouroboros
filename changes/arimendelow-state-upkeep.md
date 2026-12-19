@@ -1,0 +1,1 @@
+The v2 daemon now keeps what it leaves in `state/` bounded, without archives. Once an hour it deletes shell full-output logs in `state/overflow/` that are more than a week old. It also cuts any log in `state/daemon/logs/` that passes 5 MB down to its newest 1 MB of whole lines, in place, so a process still writing to the file carries on.

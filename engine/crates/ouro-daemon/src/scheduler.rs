@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -696,6 +696,8 @@ pub struct BackgroundScheduler {
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
+    /// When the last `state/` sweep ran ([`crate::upkeep`]), in ms; 0 before the first.
+    swept_at_ms: AtomicU64,
     ownership_logged: AtomicBool,
     deferred_logged: Mutex<HashMap<String, String>>,
     /// Each conversation history by file name, as idle reflection last saw it.
@@ -726,6 +728,7 @@ impl BackgroundScheduler {
             config,
             events: None,
             reconciled: AtomicBool::new(false),
+            swept_at_ms: AtomicU64::new(0),
             ownership_logged: AtomicBool::new(false),
             deferred_logged: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashMap::new()),
@@ -1067,12 +1070,35 @@ impl BackgroundScheduler {
     /// that is on.
     pub fn tick(&self) -> TickReport {
         self.daemon.refresh_bundle();
+        self.sweep_state();
         let settings = self.settings_now(self.daemon.clock().now_ms());
         let mut report = self.run_due(settings.quiet_hours);
         if !report.skipped_paused {
             self.reflect_quiet_sessions(settings.auto_reflect_idle_ms, &mut report);
         }
         report
+    }
+
+    /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
+    /// in `state/` ([`crate::upkeep`]), so nothing the bundle leaves behind grows forever.
+    fn sweep_state(&self) {
+        const EVERY_MS: u64 = 60 * 60 * 1000;
+        let now_ms = self.daemon.clock().now_ms();
+        let last = self.swept_at_ms.load(Ordering::SeqCst);
+        if last != 0 && now_ms.saturating_sub(last) < EVERY_MS {
+            return;
+        }
+        self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
+        let swept = crate::upkeep::sweep(self.daemon.bundle().root(), now);
+        if swept != crate::upkeep::Swept::default() {
+            self.emit(
+                TelemetryEvent::new("scheduler", "state_swept", Level::Info, now_ms)
+                    .attr("overflow_removed", swept.overflow_removed as u64)
+                    .attr("logs_cut", swept.logs_cut as u64)
+                    .attr("bytes_freed", swept.bytes_freed),
+            );
+        }
     }
 
     /// Runs the due scheduled tasks and habits, holding the ones that can wait while `quiet`

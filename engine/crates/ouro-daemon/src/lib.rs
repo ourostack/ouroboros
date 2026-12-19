@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod sense_bridge;
 pub mod synthetic;
 pub mod tools;
+pub mod upkeep;
 
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
