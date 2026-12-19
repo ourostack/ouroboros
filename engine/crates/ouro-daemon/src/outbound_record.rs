@@ -717,6 +717,7 @@ mod tests {
             steered: false,
         };
         let failed = send(SessionRecord::Failed(error.clone())).receipt("teams", "x");
+        assert_eq!(failed["delivered"], true, "{failed}");
         assert_eq!(failed["session_record"], "failed");
         assert_eq!(failed["session_record_error"], error.as_str());
         let saved = send(SessionRecord::Recorded).receipt("teams", "x");

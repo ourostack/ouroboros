@@ -284,6 +284,12 @@ impl World {
     /// Runs a turn in `session` whose model calls `send_message` to `conversation_id`, and
     /// returns the tool's receipt.
     fn send_message(&self, session: &str, conversation_id: &str, text: &str) -> Value {
+        let receipt = self.send_message_text(session, conversation_id, text);
+        serde_json::from_str(&receipt).unwrap_or_else(|e| panic!("receipt {receipt:?}: {e}"))
+    }
+
+    /// The tool result as the model saw it (a long one is cut short).
+    fn send_message_text(&self, session: &str, conversation_id: &str, text: &str) -> String {
         let call = json!({"sense": "imessage", "conversation_id": conversation_id, "text": text});
         let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
         req.trust = Trust::Family;
@@ -291,11 +297,11 @@ impl World {
         let executor: Arc<dyn ModelExecutor> = self.model.clone();
         let report = self.daemon.run_turn_arc(&req, executor).unwrap();
         assert_eq!(report.status, "completed", "{}", report.text);
-        let receipt = report
+        report
             .text
             .strip_prefix("synthetic: tool result: ")
-            .unwrap_or_else(|| panic!("no tool result in {:?}", report.text));
-        serde_json::from_str(receipt).unwrap_or_else(|e| panic!("receipt {receipt:?}: {e}"))
+            .unwrap_or_else(|| panic!("no tool result in {:?}", report.text))
+            .to_string()
     }
 
     /// A person writes `text` in `conversation_id`; returns once the host accepted it.
@@ -413,6 +419,27 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     );
     assert_eq!(world.records("imessage:chat-1"), vec![record]);
     assert!(world.records("cli:owner").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    // A read-only outbound-records folder: the send goes, saving it into the chat cannot.
+    let records = world.root.join("state/outbound-records");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let receipt = world.send_message_text("cli:owner", "chat-9", "The keys are under the mat.");
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for part in [
+        r#""delivered":true"#,
+        r#""session_record":"failed""#,
+        r#""session_record_error":"cannot write "#,
+    ] {
+        assert!(receipt.contains(part), "{receipt}");
+    }
+    assert_eq!(world.outbox.sent().len(), 1);
 }
 
 #[test]
