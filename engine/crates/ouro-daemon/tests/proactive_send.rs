@@ -577,3 +577,48 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
         ]
     );
 }
+
+#[test]
+fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers() {
+    let world = World::new();
+    // The held turn sends itself an update first, so it takes one more model step after the
+    // relayed send arrives.
+    world.deliver_from(FAMILY_PHONE, "chat-10", &format!("{HOLD} {UPDATE} yes"));
+    world.model.wait_until_held();
+
+    let idle = world.send_message("mcp-v1:worker", "chat-11", "Elsewhere: lunch at 1.");
+    assert_eq!(idle["session_record"], "recorded");
+    assert!(idle.get("steered_running_turn").is_none(), "{idle}");
+    let link = "Sign in to npm: https://example.test/login";
+    let relayed = world.send_message("mcp-v1:worker", "chat-10", link);
+    assert_eq!(relayed["session_record"], "deferred");
+    assert_eq!(relayed["steered_running_turn"], true, "{relayed}");
+
+    world.model.release();
+    let sent = world.outbox.wait_for(4);
+    assert_eq!(sent[3].0, "chat-10");
+    let guidance = "[you sent this to this chat via send_message from mcp-v1:worker at ";
+    let requests = world.model.requests.lock().unwrap();
+    let answering = requests
+        .iter()
+        .find(|r| {
+            r.messages.last().is_some_and(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ouro_core::ContentBlock::Text { text, .. }
+                        if text.starts_with(guidance) && text.ends_with(&format!("Z] {link}")))
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("the running turn never saw the link: {requests:?}"));
+    let shown = serde_json::to_string(&answering.messages).unwrap();
+    assert!(!shown.contains("lunch at 1"), "{shown}");
+    drop(requests);
+
+    let history = serde_json::to_string(&world.history("imessage:chat-10")).unwrap();
+    assert_eq!(history.matches(link).count(), 1, "{history}");
+    assert!(world.records("imessage:chat-10").is_empty());
+    assert_eq!(
+        world.records("imessage:chat-11"),
+        vec!["[you sent this via send_message] Elsewhere: lunch at 1."]
+    );
+}

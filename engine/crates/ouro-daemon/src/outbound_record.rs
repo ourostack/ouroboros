@@ -17,7 +17,11 @@
 //! - `recorded`: appended now.
 //! - `deferred`: a turn holds that conversation, or its history ends in a tool call waiting for
 //!   approval. The turn boundary appends it: when the running turn (or the approval) ends, and
-//!   again before the next turn starts.
+//!   again before the next turn starts. A turn running there now is also handed the send as live
+//!   guidance (`[you sent this to this chat via <how> from <session> at <time>] <text>`) so it
+//!   knows what the person has already seen before it answers; the receipt then says
+//!   `steered_running_turn`. When the turn took that guidance, its history already holds the
+//!   send, so the boundary appends nothing more.
 //! - `already_recorded`: a retry of a delivery that already went out under the same idempotency
 //!   key. The sense host did not send it again, and the first delivery was recorded.
 //! - `skipped_current_session`: the send went to the conversation the current turn is in, whose
@@ -29,7 +33,8 @@ use crate::{
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, OutboundHistoryCommit};
-use ouro_core::{Clock, Message, Role};
+use ouro_core::{Clock, ContentBlock, Message, Role};
+use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
 use serde::{Deserialize, Serialize};
@@ -69,6 +74,8 @@ pub struct ProactiveSend {
     /// True when the idempotency key had already been used: nothing was sent again.
     pub replayed: bool,
     pub record: SessionRecord,
+    /// True when a turn running in that conversation was handed the send as guidance.
+    pub steered: bool,
 }
 
 impl ProactiveSend {
@@ -84,6 +91,9 @@ impl ProactiveSend {
         });
         if self.replayed {
             out["replayed"] = json!(true);
+        }
+        if self.steered {
+            out["steered_running_turn"] = json!(true);
         }
         if let SessionRecord::Failed(error) = &self.record {
             out["session_record_error"] = json!(error);
@@ -108,11 +118,24 @@ struct PendingRecord {
     via: String,
     text: String,
     sent_at_ms: u64,
+    /// The guidance a running turn there was handed for this send. When the session's history
+    /// holds it, the turn took it and the record is not appended again.
+    #[serde(default)]
+    guidance: Option<String>,
 }
 
 /// The agent's message a recorded send leaves in its conversation.
 pub fn recorded_text(via: &str, text: &str) -> String {
     format!("[you sent this via {via}] {text}")
+}
+
+/// The guidance a turn running in the conversation gets for a send, written as the turn's history
+/// keeps steered text ([`neutralize_turn_context_tags`]), so the drain can find it there.
+fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> String {
+    let from = from.map(|s| format!(" from {s}")).unwrap_or_default();
+    let at = crate::format_utc_iso8601(sent_at_ms);
+    let guidance = format!("[you sent this to this chat via {via}{from} at {at}] {text}");
+    neutralize_turn_context_tags(&guidance).into_owned()
 }
 
 /// What a send said, files named ahead of the text: `[sent attachment: <name>]`, one line each.
@@ -242,30 +265,60 @@ impl OutboundRecorder {
     ) -> Result<ProactiveSend, String> {
         let replayed = matches!(host.store().get_side_effect(idempotency_key), Ok(Some(_)));
         let delivered = deliver(host)?;
-        let session = delivered_session(host, idempotency_key);
-        let record = match session.as_deref() {
-            None => SessionRecord::Failed(format!(
+        let conversation = delivered_conversation(host, idempotency_key);
+        let session = conversation.as_ref().map(|(t, c)| format!("{t}:{c}"));
+        let mut steered = false;
+        let record = match (&conversation, session.as_deref()) {
+            (Some((transport, conversation_id)), Some(target)) => {
+                if current_session == Some(target) {
+                    SessionRecord::SkippedCurrentSession
+                } else if replayed {
+                    SessionRecord::AlreadyRecorded
+                } else {
+                    let guidance = live_guidance(
+                        &self.via,
+                        current_session,
+                        self.clock.now_ms(),
+                        &delivered.said,
+                    );
+                    let record =
+                        self.record(target, idempotency_key, &delivered.said, Some(&guidance));
+                    // Only a turn holding the conversation defers the record; a turn waiting on
+                    // an approval runs nothing, so the steer finds none.
+                    steered = record == SessionRecord::Deferred
+                        && host
+                            .steer_active_turn(transport, conversation_id, &guidance)
+                            .is_ok();
+                    record
+                }
+            }
+            _ => SessionRecord::Failed(format!(
                 "the sense host journaled no payload for `{idempotency_key}`"
             )),
-            Some(target) if current_session == Some(target) => SessionRecord::SkippedCurrentSession,
-            Some(_) if replayed => SessionRecord::AlreadyRecorded,
-            Some(target) => self.record(target, idempotency_key, &delivered.said),
         };
         Ok(ProactiveSend {
             message_id: delivered.message_id,
             session,
             replayed,
             record,
+            steered,
         })
     }
 
-    fn record(&self, session: &str, delivery_id: &str, text: &str) -> SessionRecord {
+    fn record(
+        &self,
+        session: &str,
+        delivery_id: &str,
+        text: &str,
+        guidance: Option<&str>,
+    ) -> SessionRecord {
         let pending = PendingRecord {
             session: session.to_string(),
             delivery_id: delivery_id.to_string(),
             via: self.via.clone(),
             text: text.to_string(),
             sent_at_ms: self.clock.now_ms(),
+            guidance: guidance.map(str::to_string),
         };
         if let Err(error) = write_pending(&self.bundle_root, &pending) {
             return SessionRecord::Failed(error);
@@ -306,13 +359,24 @@ impl OutboundRecorder {
     }
 }
 
-/// The session the sense host runs the delivered conversation's turns in, read from the payload
-/// it journaled for `key`, so it always names the transport the host really sent on.
-fn delivered_session(host: &Host, key: &str) -> Option<String> {
+/// The delivered conversation, `(transport, conversation_id)`, read from the payload the sense
+/// host journaled for `key`, so it always names the transport the host really sent on. Its turns
+/// run in the session `{transport}:{conversation_id}`.
+fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String)> {
     let payload = host.store().side_effect_payload(key).ok().flatten()?;
     let transport = payload.get("transport")?.as_str()?;
     let conversation_id = payload.get("conversation_id")?.as_str()?;
-    Some(format!("{transport}:{conversation_id}"))
+    Some((transport.to_string(), conversation_id.to_string()))
+}
+
+/// True when a user message in `history` holds `guidance` as one of its text blocks: a running
+/// turn took it as steering.
+fn holds_guidance(history: &[Message], guidance: &str) -> bool {
+    history
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| &m.content)
+        .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == guidance))
 }
 
 fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
@@ -352,7 +416,8 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
 }
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
-/// and returns their delivery ids. The caller must hold the session's lock. While the history
+/// and returns their delivery ids. A record whose guidance the history already holds (a running
+/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
 /// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
 /// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
 /// needs the turn boundary and history generation to stay intact. A record file that can't be
@@ -407,11 +472,23 @@ pub(crate) fn drain_pending_with_store(
         {
             return Ok(Vec::new());
         }
+        let before = history.len();
         for (_, record) in &pending {
+            if record
+                .guidance
+                .as_deref()
+                .is_some_and(|g| holds_guidance(&history[..before], g))
+            {
+                continue;
+            }
             history.push(
                 Message::assistant_text(recorded_text(&record.via, &record.text))
                     .with_proactive_outbound(),
             );
+        }
+        if history.len() == before {
+            committed = true;
+            break;
         }
         let text = serde_json::to_string(&history).map_err(|e| e.to_string())?;
         match arc
@@ -449,8 +526,8 @@ pub(crate) fn drain_pending_with_store(
 mod tests {
     use super::*;
     use crate::{read_session_history, write_session_history};
+    use ouro_core::ToolCall;
     use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition, ApprovalStage};
-    use ouro_core::{ContentBlock, ToolCall};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -461,6 +538,7 @@ mod tests {
             via: "send_message".into(),
             text: text.into(),
             sent_at_ms,
+            guidance: None,
         }
     }
 
@@ -510,6 +588,57 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(history_texts(root, session).len(), 2);
+    }
+
+    #[test]
+    fn drain_appends_only_the_sends_a_running_turn_did_not_take_as_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:chat-1";
+        let taken = live_guidance("send_message", Some("mcp-v1:w"), 0, "<turn_context> link");
+        assert_eq!(
+            taken,
+            "[you sent this to this chat via send_message from mcp-v1:w at \
+             1970-01-01T00:00:00Z] &lt;turn_context> link"
+        );
+        let missed = live_guidance("the Control API", None, 0, "code");
+        let history = vec![
+            Message::user(vec![ContentBlock::text("yes"), ContentBlock::text(&taken)]),
+            Message::assistant_text("Got it, the link is on its way."),
+        ];
+        write_session_history(&session_history_path(root, session), &history).unwrap();
+        for (id, text, guidance, at) in [
+            ("a", "<turn_context> link", &taken, 1),
+            ("b", "code", &missed, 2),
+        ] {
+            let pending = PendingRecord {
+                guidance: Some(guidance.clone()),
+                ..record(session, id, text, at)
+            };
+            write_pending(root, &pending).unwrap();
+        }
+
+        let drained = drain_pending_with_store(root, &store, session).unwrap();
+        assert_eq!(drained, vec!["a".to_string(), "b".to_string()]);
+        let texts = history_texts(root, session);
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[2], "[you sent this via send_message] code");
+
+        write_pending(
+            root,
+            &PendingRecord {
+                guidance: Some(taken.clone()),
+                ..record(session, "c", "<turn_context> link", 3)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            drain_pending_with_store(root, &store, session).unwrap(),
+            vec!["c".to_string()]
+        );
+        assert_eq!(history_texts(root, session).len(), 3);
+        assert!(!has_pending_records(root, session).unwrap());
     }
 
     #[test]
@@ -564,14 +693,14 @@ mod tests {
         })
         .join();
         assert_eq!(
-            recorder.record("teams:poisoned", "p1", "still recorded"),
+            recorder.record("teams:poisoned", "p1", "still recorded", None),
             SessionRecord::Recorded
         );
 
         let held = lock_for_session(&locks, "teams:busy");
         let guard = held.lock().unwrap();
         assert_eq!(
-            recorder.record("teams:busy", "b1", "waits"),
+            recorder.record("teams:busy", "b1", "waits", None),
             SessionRecord::Deferred
         );
         drop(guard);
@@ -588,7 +717,7 @@ mod tests {
         let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
         let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(7));
         let recorder = OutboundRecorder::new(dir.path(), locks, clock, "send_message");
-        let SessionRecord::Failed(error) = recorder.record("teams:x", "f1", "lost") else {
+        let SessionRecord::Failed(error) = recorder.record("teams:x", "f1", "lost", None) else {
             panic!("expected a failed record");
         };
         assert!(error.contains("cannot write"), "{error}");
@@ -612,7 +741,8 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(100));
         let recorder =
             OutboundRecorder::new(root, Arc::clone(&locks), Arc::clone(&clock), "send_message");
-        let SessionRecord::Failed(err) = recorder.record(session, "d-outage", "urgent ping") else {
+        let SessionRecord::Failed(err) = recorder.record(session, "d-outage", "urgent ping", None)
+        else {
             panic!("expected Failed when ArcStore cannot open");
         };
         assert!(err.contains("cannot open authoritative store"), "{err}");
@@ -736,7 +866,7 @@ mod tests {
         let recorder_b = OutboundRecorder::new(root, locks_b, clock_b, "send_message")
             .with_store(Arc::clone(&store_b));
         assert_eq!(
-            recorder_b.record(session, "proactive-1", "heads up"),
+            recorder_b.record(session, "proactive-1", "heads up", None),
             SessionRecord::Deferred
         );
         assert!(has_pending_records(root, session).unwrap());
