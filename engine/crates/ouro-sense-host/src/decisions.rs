@@ -1,5 +1,5 @@
-//! The host's decisions, kept in the store: each pending approval and open choice card, and
-//! what each turn that answered one decided. A restarted host opens again the cards still open,
+//! The host's decisions, kept in the store: each pending approval, and what each turn that
+//! answered one decided. A restarted host opens again the cards still open,
 //! and a replayed turn applies the decision its first attempt recorded instead of deciding
 //! again, so neither a provider outage nor a crash between an answer and its reply loses the
 //! answer or runs an approved step twice.
@@ -8,8 +8,7 @@
 //! write-once facts in `side_effect_payloads` under `decisions:` keys, numbered by a store
 //! counter. Never arc records, which the bundle export copies into git.
 
-use super::{PendingApproval, PendingChoice};
-use crate::compose;
+use super::PendingApproval;
 use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
 use ouro_core::exec::Trust;
@@ -140,12 +139,6 @@ enum Card {
         expires_at_ms: u64,
         ui: ComposedUi,
     },
-    Choice {
-        conversation: String,
-        key: String,
-        ui: ComposedUi,
-        open_until_ms: u64,
-    },
 }
 
 /// What a turn decided when it answered a card, recorded before the card is let go.
@@ -154,8 +147,6 @@ enum Card {
 pub(super) enum Decided {
     /// It answered the pending approval: the decision its session resumes with.
     Approval(Approved),
-    /// It did something to the conversation's choice cards: the line its text starts with.
-    Choice { note: String },
 }
 
 /// An answer to a pending approval, as the session resumes with it.
@@ -237,7 +228,6 @@ impl ResumedRecord {
 #[derive(Default)]
 pub(super) struct Restored {
     pub approvals: Vec<(String, PendingApproval)>,
-    pub choices: Vec<(String, PendingChoice)>,
     /// Cards found expired, replaced or unreadable, and settled now.
     pub settled: usize,
 }
@@ -259,17 +249,6 @@ impl Decisions<'_> {
             min_trust: p.min_trust,
             expires_at_ms: p.expires_at_ms,
             ui: pending.ui.clone(),
-        })?;
-        Ok(())
-    }
-
-    /// Keeps `card` open in `conversation` and gives it its number.
-    pub fn open_choice(&self, conversation: &str, card: &mut PendingChoice) -> Result<()> {
-        card.id = self.open(&Card::Choice {
-            conversation: conversation.into(),
-            key: card.key.clone(),
-            ui: card.ui.clone(),
-            open_until_ms: card.open_until_ms,
         })?;
         Ok(())
     }
@@ -349,12 +328,6 @@ impl Decisions<'_> {
         Ok(ct_eq_str(&rec.digest, &expected_payload_digest))
     }
 
-    /// Records the option picked on choice card `id`.
-    pub fn pick(&self, id: u64, number: usize) -> Result<()> {
-        self.0
-            .save_side_effect_payload(&fact("picked", id), &json!({ "number": number }))
-    }
-
     /// Records what the turn `turn_key` decided. The first record stands, so every replay of
     /// the turn reads the same.
     pub fn decide(&self, turn_key: &str, decided: &Decided) -> Result<()> {
@@ -367,6 +340,10 @@ impl Decisions<'_> {
         let Some(raw) = self.0.side_effect_payload(&fact("turn", turn_key))? else {
             return Ok(None);
         };
+        // A pick on a choice card, recorded before choice cards were removed, decides nothing.
+        if raw["kind"] == "choice" {
+            return Ok(None);
+        }
         Ok(Some(serde_json::from_value(raw)?))
     }
 
@@ -430,7 +407,6 @@ impl Decisions<'_> {
         let last = self.0.counter(OPENED)?;
         let settled = self.0.counter(SETTLED)?;
         let mut approvals: HashMap<String, PendingApproval> = HashMap::new();
-        let mut choices = Vec::new();
         let mut stale = Vec::new();
         for id in settled.saturating_add(1)..=last {
             if self.0.side_effect_payload(&fact("closed", id))?.is_some() {
@@ -471,28 +447,6 @@ impl Decisions<'_> {
                         stale.push((older.id, "replaced"));
                     }
                 }
-                Ok(Card::Choice {
-                    conversation,
-                    key,
-                    ui,
-                    open_until_ms,
-                }) if open_until_ms > now_ms => match compose::read_choice(&ui) {
-                    Some(choice) => {
-                        let picked = self.picked(id)?;
-                        choices.push((
-                            conversation,
-                            PendingChoice {
-                                id,
-                                choice,
-                                ui,
-                                key,
-                                open_until_ms,
-                                picked,
-                            },
-                        ));
-                    }
-                    None => stale.push((id, "unreadable")),
-                },
                 Ok(_) => stale.push((id, "expired")),
                 Err(_) => stale.push((id, "unreadable")),
             }
@@ -500,11 +454,7 @@ impl Decisions<'_> {
         for (id, reason) in &stale {
             self.close(*id, reason)?;
         }
-        let first_open = approvals
-            .values()
-            .map(|p| p.id)
-            .chain(choices.iter().map(|(_, c)| c.id))
-            .min();
+        let first_open = approvals.values().map(|p| p.id).min();
         let now_settled = first_open.map_or(last, |id| id.saturating_sub(1));
         if now_settled > settled {
             self.0.incr_counter(SETTLED, now_settled - settled)?;
@@ -513,17 +463,7 @@ impl Decisions<'_> {
         approvals.sort_by_key(|(_, p)| p.id);
         Ok(Restored {
             approvals,
-            choices,
             settled: stale.len(),
         })
-    }
-
-    /// The option picked on choice card `id`, once one is.
-    fn picked(&self, id: u64) -> Result<Option<usize>> {
-        Ok(self
-            .0
-            .side_effect_payload(&fact("picked", id))?
-            .and_then(|v| v.get("number")?.as_u64())
-            .and_then(|n| usize::try_from(n).ok()))
     }
 }

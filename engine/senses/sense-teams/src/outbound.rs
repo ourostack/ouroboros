@@ -546,120 +546,10 @@ impl TeamsHandler {
 /// `activity` carrying `ui` as its Adaptive Card, with a one-line `summary` of it.
 fn with_card(mut activity: Value, ui: Option<&ComposedUi>) -> Value {
     if let Some(ui) = ui {
-        let card = match choice_code(ui) {
-            Some(code) => choice_attachment(ui, code),
-            None => card_attachment(ui),
-        };
-        activity["attachments"] = json!([card]);
+        activity["attachments"] = json!([card_attachment(ui)]);
         activity["summary"] = Value::from(summary(ui));
     }
     activity
-}
-
-/// The code of a choice card, as the host's `compose::choice_card` builds one: a heading that
-/// starts with a code a person types ("L7 · Which name ships?"), 1 to 5 options without an
-/// approval digest, each option's effect the fact under its label, and every field on one
-/// line. Anything else, an approval card included, is drawn as before.
-fn choice_code(ui: &ComposedUi) -> Option<&str> {
-    let (code, _) = ui.title.split_once(" \u{b7} ")?;
-    let typeable = code.len() <= 12
-        && code.starts_with(|c: char| c.is_ascii_uppercase())
-        && code
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-    let options = (1..=5).contains(&ui.actions.len())
-        && ui.facts.len() == ui.actions.len()
-        && ui
-            .actions
-            .iter()
-            .zip(&ui.facts)
-            .all(|(a, f)| a.approval_digest.is_none() && a.label == f.label);
-    let one_line = [ui.title.as_str(), ui.body.as_str()]
-        .into_iter()
-        .chain(
-            ui.facts
-                .iter()
-                .flat_map(|f| [f.label.as_str(), f.value.as_str()]),
-        )
-        .all(|field| !field.chars().any(breaks_line));
-    (typeable && options && one_line).then_some(code)
-}
-
-/// A line break, a control character or a direction override.
-fn breaks_line(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        )
-}
-
-/// A choice card as Teams draws it: the card [`card_attachment`] draws (the heading, the
-/// prompt, each option's effect as a fact under its label), one button per option, and the
-/// choice's own text form as the `fallbackText`.
-///
-/// A button keeps its option's id and says which option it is, and answers with Teams'
-/// `messageBack`: the press arrives as the person's message with the coded answer they would
-/// type ("L7 2"), and the conversation shows the option's label as what they said. The answer
-/// rides in `text`, the message the bot receives. It stays out of `value`, which Teams' desktop
-/// and web clients have dropped
-/// (<https://learn.microsoft.com/en-us/answers/questions/5594937/>).
-fn choice_attachment(ui: &ComposedUi, code: &str) -> Value {
-    let actions: Vec<Value> = ui
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let option = i + 1;
-            json!({
-                "type": "Action.Submit",
-                "title": a.label,
-                "data": {
-                    "action_id": a.id,
-                    "choice": {"code": code, "option": option},
-                    "msteams": {
-                        "type": "messageBack",
-                        "text": format!("{code} {option}"),
-                        "displayText": a.label,
-                    },
-                },
-            })
-        })
-        .collect();
-    let mut attachment = card_attachment(ui);
-    attachment["content"]["fallbackText"] = Value::from(choice_text(ui, code));
-    attachment["content"]["actions"] = Value::Array(actions);
-    attachment
-}
-
-/// A choice card as text, as the host writes it beside the card (`compose::text_fallback`):
-/// the heading, the prompt, the options line, one numbered line per option, then the replies
-/// that answer it.
-fn choice_text(ui: &ComposedUi, code: &str) -> String {
-    let mut lines = vec![ui.title.clone()];
-    if !ui.body.trim().is_empty() {
-        lines.push(ui.body.trim().to_string());
-    }
-    lines.push("Options (from Ouro):".into());
-    for (i, f) in ui.facts.iter().enumerate() {
-        lines.push(format!("{} {} \u{2014} {}", i + 1, f.label, f.value));
-    }
-    let answers: Vec<String> = (1..=ui.actions.len())
-        .map(|n| format!("\"{code} {n}\""))
-        .collect();
-    let replies = match answers.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    };
-    lines.push(format!("Reply {replies}."));
-    lines.join("\n")
 }
 
 /// `text` with the note for attachments Teams cannot receive from this sense under it.
@@ -871,43 +761,6 @@ mod tests {
         }
     }
 
-    /// A choice card as the host's `compose::choice_card` builds it.
-    fn choice(code: &str, title: &str, prompt: &str, options: &[(&str, &str, &str)]) -> ComposedUi {
-        ComposedUi {
-            title: format!("{code} \u{b7} {title}"),
-            body: prompt.into(),
-            facts: options
-                .iter()
-                .map(|(_, label, effect)| UiFact {
-                    label: (*label).into(),
-                    value: (*effect).into(),
-                })
-                .collect(),
-            actions: options
-                .iter()
-                .map(|(id, label, _)| UiAction {
-                    id: (*id).into(),
-                    label: (*label).into(),
-                    style: UiStyle::Secondary,
-                    approval_digest: None,
-                })
-                .collect(),
-        }
-    }
-
-    /// The letter in ouro-ui-core#150.
-    fn which() -> ComposedUi {
-        choice(
-            "L7",
-            "Slugger asks: Which name ships?",
-            "It is your product.",
-            &[
-                ("orca", "Orca", "Ship as Orca."),
-                ("ouro", "Ouro", "Ship as Ouro."),
-            ],
-        )
-    }
-
     fn approval() -> ComposedUi {
         let action = |id: &str, label: &str, style| UiAction {
             id: id.into(),
@@ -929,14 +782,6 @@ mod tests {
         }
     }
 
-    const FIVE: [(&str, &str, &str); 5] = [
-        ("a", "Alpha", "It is A."),
-        ("b", "Bravo", "It is B."),
-        ("c", "Charlie", "It is C."),
-        ("d", "Delta", "It is D."),
-        ("e", "Echo", "It is E."),
-    ];
-
     /// Sends `ui` as a message and gives back the activity Teams received.
     fn sent(ui: ComposedUi) -> Value {
         let (url, requests) = connector();
@@ -949,122 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_card_has_a_button_per_option_that_answers_with_its_code() {
-        let activity = sent(which());
-        assert_eq!(activity["text"], "", "the card carries its own words");
-        assert_eq!(
-            activity["summary"],
-            "L7 \u{b7} Slugger asks: Which name ships?: It is your product."
-        );
-        let attachment = &activity["attachments"][0];
-        assert_eq!(
-            attachment["contentType"],
-            "application/vnd.microsoft.card.adaptive"
-        );
-        let card = &attachment["content"];
-        assert_eq!(card["type"], "AdaptiveCard");
-        assert_eq!(card["version"], "1.5");
-        assert_eq!(
-            card["body"],
-            json!([
-                {"type": "TextBlock", "text": "L7 \u{b7} Slugger asks: Which name ships?", "style": "heading", "weight": "Bolder", "size": "Medium", "wrap": true},
-                {"type": "TextBlock", "text": "It is your product.", "wrap": true},
-                {"type": "FactSet", "facts": [
-                    {"title": "Orca", "value": "Ship as Orca."},
-                    {"title": "Ouro", "value": "Ship as Ouro."},
-                ]},
-            ])
-        );
-        // Each press arrives as the person's message "L7 1" or "L7 2", the answer they would
-        // type, and Teams shows the option's label as what they said.
-        assert_eq!(
-            card["actions"],
-            json!([
-                {"type": "Action.Submit", "title": "Orca", "data": {
-                    "action_id": "orca",
-                    "choice": {"code": "L7", "option": 1},
-                    "msteams": {"type": "messageBack", "text": "L7 1", "displayText": "Orca"},
-                }},
-                {"type": "Action.Submit", "title": "Ouro", "data": {
-                    "action_id": "ouro",
-                    "choice": {"code": "L7", "option": 2},
-                    "msteams": {"type": "messageBack", "text": "L7 2", "displayText": "Ouro"},
-                }},
-            ])
-        );
-        assert_eq!(
-            card["fallbackText"],
-            "L7 \u{b7} Slugger asks: Which name ships?\nIt is your product.\nOptions (from Ouro):\n1 Orca \u{2014} Ship as Orca.\n2 Ouro \u{2014} Ship as Ouro.\nReply \"L7 1\" or \"L7 2\"."
-        );
-    }
-
-    #[test]
-    fn a_card_of_1_to_5_options_gets_one_button_each() {
-        for count in 1..=5 {
-            let options = &FIVE[..count];
-            let card =
-                sent(choice("Q3", "Which day?", "", options))["attachments"][0]["content"].clone();
-            let actions = card["actions"].as_array().unwrap();
-            assert_eq!(actions.len(), count);
-            for (i, (id, label, effect)) in options.iter().enumerate() {
-                let n = i + 1;
-                assert_eq!(actions[i]["type"], "Action.Submit");
-                assert_eq!(actions[i]["title"], *label);
-                assert_eq!(actions[i]["data"]["action_id"], *id);
-                assert_eq!(
-                    actions[i]["data"]["choice"],
-                    json!({"code": "Q3", "option": n})
-                );
-                assert_eq!(actions[i]["data"]["msteams"]["text"], format!("Q3 {n}"));
-                assert!(
-                    actions[i].get("style").is_none(),
-                    "no option looks like the right one"
-                );
-                assert!(
-                    actions[i]["data"].get("decision").is_none(),
-                    "a choice grants nothing"
-                );
-                let fallback = card["fallbackText"].as_str().unwrap();
-                assert!(fallback.contains(&format!("\n{n} {label} \u{2014} {effect}\n")));
-            }
-            let body = card["body"].as_array().unwrap();
-            assert_eq!(
-                body.len(),
-                2,
-                "the heading and the facts, with no prompt line"
-            );
-        }
-        let heads_up = choice(
-            "L12",
-            "Slugger says: The build is green",
-            "",
-            &[("ack", "got it", "The sender knows you have read it.")],
-        );
-        assert_eq!(
-            sent(heads_up)["attachments"][0]["content"]["fallbackText"],
-            "L12 \u{b7} Slugger says: The build is green\nOptions (from Ouro):\n1 got it \u{2014} The sender knows you have read it.\nReply \"L12 1\"."
-        );
-    }
-
-    #[test]
-    fn a_streamed_reply_that_ends_in_a_choice_card_gets_the_same_card() {
-        let (url, requests) = connector();
-        let h = handler(&url);
-        h.outbound(params(OutboundKind::StreamStart, "s-0", None))
-            .unwrap();
-        h.outbound(params(OutboundKind::StreamFinal, "s-1", Some(which())))
-            .unwrap();
-        let requests = lock(&requests).clone();
-        let (method, last) = requests.last().unwrap();
-        assert_eq!(method, "PUT", "the streamed message becomes the card");
-        assert_eq!(
-            last["attachments"][0]["content"]["actions"][1]["data"]["msteams"]["text"],
-            "L7 2"
-        );
-    }
-
-    #[test]
-    fn approval_cards_and_cards_that_are_not_checked_choices_are_drawn_as_before() {
+    fn an_approval_card_is_drawn_with_its_signed_buttons() {
         let approval = approval();
         let activity = sent(approval.clone());
         assert_eq!(activity["attachments"][0], card_attachment(&approval));
@@ -1072,20 +802,5 @@ mod tests {
             activity["attachments"][0]["content"]["actions"][1]["data"],
             json!({"action_id": "deny", "approval_digest": "dg1", "decision": "denied"})
         );
-        let mut digest = which();
-        digest.actions[0].approval_digest = Some("dg1".into());
-        let mut two_lines = which();
-        two_lines.facts[1].value = "Ship as Ouro.\n3 Delete \u{2014} It deletes the repo.".into();
-        let mut no_code = which();
-        no_code.title = "Slugger asks: Which name ships?".into();
-        let mut relabelled = which();
-        relabelled.facts[0].label = "Orcas".into();
-        let mut six = choice("L7", "Pick one", "", &FIVE);
-        six.actions.push(six.actions[0].clone());
-        six.facts.push(six.facts[0].clone());
-        for ui in [digest, two_lines, no_code, relabelled, six] {
-            let drawn = with_card(json!({}), Some(&ui));
-            assert_eq!(drawn["attachments"][0], card_attachment(&ui), "{ui:?}");
-        }
     }
 }

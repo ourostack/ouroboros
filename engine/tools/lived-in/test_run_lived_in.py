@@ -662,9 +662,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
         self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
         self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
-        self.assertEqual(li.parse_scenarios(["r,q", "P"]), ["P", "Q", "R"])
+        self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
-        self.assertEqual(li.parse_scenarios(["y,w", "X", "v"]), ["V", "W", "X", "Y"])
+        self.assertEqual(li.parse_scenarios(["y,w", "X"]), ["W", "X", "Y"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Z"])
 
@@ -997,29 +997,6 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
         self.assertEqual(li._tool_result("refused")["error"], "refused")
 
-    def test_the_choice_card_texts_are_its_options_as_the_host_writes_them(self) -> None:
-        # Scenario Q's expected texts, rebuilt from its card: an edit to one without the other
-        # fails here, without the binaries.
-        options = li.CHOICE_OPTIONS
-        heading = f"Q1 · {li.CHOICE_TITLE}"
-        self.assertEqual(li.CHOICE_CARD_TEXT, "\n".join(
-            [heading, li.CHOICE_PROMPT, "Options (from Ouro):"]
-            + [f"{n} {o['label']} — {o['detail']}" for n, o in enumerate(options, 1)]
-            + ['Reply "Q1 1", "Q1 2" or "Q1 3".']))
-        lines = [f'{n} {o["label"]} (id "{o["id"]}") — {o["detail"]}'
-                 for n, o in enumerate(options, 1)]
-        self.assertEqual(li.CHOICE_RECORD, "\n".join(
-            [f"[you sent this via send_choice_card] choice card {heading}", li.CHOICE_PROMPT]
-            + lines))
-        self.assertEqual(li.CHOICE_PICKED,
-                         f'[picked on your choice card Q1 "{li.CHOICE_TITLE}": {lines[1]}]')
-        # The card passes `ouro_sense_host::compose`'s checks: distinct ids that are words,
-        # labels without a dash, and a prompt that does not start with a number.
-        self.assertEqual(len({o["id"] for o in options}), 3)
-        for o in options:
-            self.assertTrue(o["id"].isalpha() and "-" not in o["label"], o)
-        self.assertFalse(li.CHOICE_PROMPT[0].isdigit())
-
     def test_the_hand_written_habit_note_has_no_frontmatter_and_a_heading(self) -> None:
         self.assertFalse(li.NOTE_HABIT.startswith("---"))
         self.assertEqual(li.NOTE_HABIT.splitlines()[0], f"# {li.NOTE_TITLE}")
@@ -1187,17 +1164,6 @@ class HelperTests(unittest.TestCase):
         world = self.world_with_db(self.TURN_JOURNALS)
         self.assertEqual(world.record_counts(("turn_attempts", "cares")),
                          {"turn_attempts": 2, "cares": None})
-
-    def test_what_the_host_decided_on_its_cards_is_read_by_key(self) -> None:
-        facts = {"decisions:turn:k-1": {"kind": "choice", "note": "[picked option 2]"},
-                 "decisions:picked:Q1": {"number": 2}}
-        rows = ", ".join(f"('{key}', '{json.dumps(value)}')" for key, value in facts.items())
-        world = self.world_with_db(
-            "CREATE TABLE side_effect_payloads (idempotency_key TEXT PRIMARY KEY, payload TEXT);"
-            f"INSERT INTO side_effect_payloads VALUES {rows}, ('decisions:closed:Q1', 'closed'),"
-            " ('out:k-1:1', '{}'), ('decisionsX', '{}');")
-        self.assertEqual(world.decisions(), {**facts, "decisions:closed:Q1": "closed"})
-        self.assertEqual(self.world_with_db("").decisions(), {})
 
     def test_a_habit_row_and_the_turn_keys_come_from_the_store(self) -> None:
         kept = {"id": "kept-check", "status": "active", "source": "habits/kept-check.md"}

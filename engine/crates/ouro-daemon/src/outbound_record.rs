@@ -1,14 +1,13 @@
 //! Records a proactive send in the conversation it went to.
 //!
-//! `send_message`, `send_choice_card` and the Control API's `POST /v1/senses/{id}/send` deliver
+//! `send_message` and the Control API's `POST /v1/senses/{id}/send` deliver
 //! through the sense host outside any turn in the conversation they reach. Unless the send is
 //! written into that conversation's history, the next turn there has no idea the agent said
 //! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
 //! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
 //! conversation's inbound turns in, as the agent's message `[you sent this via <how>] <text>`. A
 //! send with files names each one first, `[sent attachment: <name>]`; the record never holds a
-//! file's bytes. A choice card is recorded as its summary
-//! ([`ouro_sense_host::host::choice_summary`]).
+//! file's bytes.
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
 //! [`drain_pending_with_store`] under that session's lock, oldest first, so history keeps the order

@@ -9,9 +9,8 @@ use common::*;
 use ouro_arc::{ArcStore, TurnStatus};
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::compose::ChoiceOption;
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{ChoiceCard, Host, HostParts, REPEAT_WINDOW_MS};
+use ouro_sense_host::host::{Host, HostParts, REPEAT_WINDOW_MS};
 use ouro_sense_host::relay::{Relayed, framed};
 use ouro_sense_host::runner::TurnReply;
 use std::sync::{Arc, Condvar, Mutex};
@@ -250,38 +249,6 @@ fn a_hand_off_needs_someone_to_have_written_in_the_chat() {
     );
     assert!(heard.lock().unwrap().is_empty());
     assert!(rec.texts().is_empty());
-    client.shutdown();
-}
-
-#[test]
-fn a_hand_off_never_answers_the_persons_choice_card() {
-    let (runner, heard) = listening();
-    let rig = rig_with(runner, |_| {});
-    let (client, _rec) = chat_with_alice(&rig);
-    let card = ChoiceCard {
-        code: None,
-        title: "Slugger asks: Which name ships?".into(),
-        prompt: String::new(),
-        options: vec![
-            ChoiceOption::new("ouro", "Ouro", "Ship as Ouro."),
-            ChoiceOption::new("serpent", "Serpent", "Ship as Serpent."),
-        ],
-    };
-    rig.host
-        .send_choice_card("chat", "c1", None, &card, "card-1")
-        .unwrap();
-
-    rig.host
-        .relay("chat", "c1", "Q1 2", FROM, Trust::Family, "h4")
-        .unwrap();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(heard.lock().unwrap().last().unwrap(), &framed(FROM, "Q1 2"));
-
-    // The card is still the person's to answer.
-    client.send_inbound(&dm("k5", "2")).unwrap();
-    assert!(rig.host.wait_idle(T));
-    let last = heard.lock().unwrap().last().unwrap().clone();
-    assert!(last.starts_with("[picked on your choice card Q1"), "{last}");
     client.shutdown();
 }
 

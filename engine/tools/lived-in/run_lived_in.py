@@ -66,7 +66,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "Q", "R", "S", "T", "U", "V", "W", "X", "Y")
+                "R", "S", "T", "U", "W", "X", "Y")
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -131,36 +131,6 @@ OUTAGE_ANSWER_SECONDS = 120.0
 MCP_SERVER = "pinger"
 MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
 MCP_CRASH_CODE = 3
-# Scenario Q: the choice card the agent sends the friend with `send_choice_card`. The friend's
-# phone shows its numbered text form, since iMessage has no buttons (`ouro_sense_host::compose`),
-# and the first card in a conversation gets the code `Q1`. The model reads the card in its
-# history, and the friend's pick at the head of their turn, as `ouro_sense_host::host` writes
-# them. `·` is a middle dot and `—` an em dash.
-CHOICE_TITLE = "Which train on Friday?"
-CHOICE_PROMPT = "I will book whichever you pick."
-CHOICE_OPTIONS = (
-    {"id": "early", "label": "Early train", "detail": "The 7:10, in by 9:05."},
-    {"id": "midday", "label": "Midday train", "detail": "The 12:40, in by 14:30."},
-    {"id": "evening", "label": "Evening train", "detail": "The 18:15, in by 20:00."},
-)
-CHOICE_CARD_TEXT = (
-    "Q1 · Which train on Friday?\n"
-    "I will book whichever you pick.\n"
-    "Options (from Ouro):\n"
-    "1 Early train — The 7:10, in by 9:05.\n"
-    "2 Midday train — The 12:40, in by 14:30.\n"
-    "3 Evening train — The 18:15, in by 20:00.\n"
-    'Reply "Q1 1", "Q1 2" or "Q1 3".'
-)
-CHOICE_RECORD = (
-    "[you sent this via send_choice_card] choice card Q1 · Which train on Friday?\n"
-    "I will book whichever you pick.\n"
-    '1 Early train (id "early") — The 7:10, in by 9:05.\n'
-    '2 Midday train (id "midday") — The 12:40, in by 14:30.\n'
-    '3 Evening train (id "evening") — The 18:15, in by 20:00.'
-)
-CHOICE_PICKED = ('[picked on your choice card Q1 "Which train on Friday?": '
-                 '2 Midday train (id "midday") — The 12:40, in by 14:30.]')
 # Scenario R: the habit note the owner wrote by hand, with no frontmatter (the em dash checks that
 # a body beyond ASCII is kept byte for byte), the title `doctor --fix` takes from its first
 # heading, and the code of each repair `doctor --fix` makes (`ouro_cli::doctor_fix`).
@@ -194,15 +164,6 @@ SECURITY = "/usr/bin/security"
 PROXIED_FROM = "203.0.113.9"
 # What `ouro-v2 doctor` exits with when it has findings (`EXIT_FINDINGS`, `ouro_cli::ax`).
 DOCTOR_FINDINGS_EXIT = 3
-# Scenario V: what the model answers while its provider is down (a `503` is an outage the sense
-# host waits out, `ouro_providers::wire`); where the host keeps what a turn decided on a card
-# before it lets the card go (write-once facts under `decisions:` keys in `side_effect_payloads`,
-# `ouro_sense_host::decisions`); and what no reply may tell the friend after their pick, as if
-# it had been lost.
-UNAVAILABLE = {"error": {"message": "lived-in-model is down for maintenance; try again shortly.",
-                         "type": "service_unavailable", "code": "unavailable"}}
-DECISION_PREFIX = "decisions:"
-DID_NOTHING = "did nothing"
 # Scenario W: three habits that are due every 20s, so each is due again by the scheduler's next
 # tick, 30s after the one at startup (`DEFAULT_SCHEDULER_TICK` in `ouro_daemon::scheduler`). The
 # owner pauses one in its file and deletes another's file between the two ticks.
@@ -2054,24 +2015,6 @@ class World:
         except sqlite3.Error:
             return []
 
-    def decisions(self) -> Dict[str, Any]:
-        """What the sense host decided on its cards, as it keeps it: each `decisions:` fact in
-        `side_effect_payloads`, by key, with its JSON parsed (the text when it is not JSON)."""
-        try:
-            rows = self.db_rows(
-                "SELECT idempotency_key, payload FROM side_effect_payloads "
-                "WHERE substr(idempotency_key, 1, ?) = ?",
-                (len(DECISION_PREFIX), DECISION_PREFIX))
-        except sqlite3.Error:
-            return {}
-        out: Dict[str, Any] = {}
-        for key, payload in rows:
-            try:
-                out[str(key)] = json.loads(payload)
-            except (TypeError, ValueError):
-                out[str(key)] = payload
-        return out
-
     def record_counts(self, tables: Tuple[str, ...]) -> Dict[str, Optional[int]]:
         """How many records each of `tables` holds in the live database (`count_records`)."""
         con = sqlite3.connect(str(self.state / "ouro.db"), timeout=5)
@@ -3706,123 +3649,6 @@ def scenario_p(ctx: Context) -> ScenarioResult:
     return r
 
 
-def scenario_q(ctx: Context) -> ScenarioResult:
-    r = ScenarioResult("Q", TITLES["Q"])
-    # The owner asks at the CLI; the agent asks the friend with its `send_choice_card` tool.
-    owner_ask = "Ask Alex which train they want on Friday, then book the one they pick."
-    owner_done = "I sent Alex a choice card with the three Friday trains."
-    answer = "Booked: the 12:40 midday train on Friday, in by 14:30."
-    again = "The 12:40 is already booked for you."
-    key, again_key = imessage_turn_key("li-q-1"), imessage_turn_key("li-q-2")
-    with World("Q", ctx) as w:
-        w.model.add_rule("ask-alex", when_user_says(owner_ask), Reply(
-            tool_name="send_choice_card",
-            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "title": CHOICE_TITLE,
-                       "prompt": CHOICE_PROMPT, "options": [dict(o) for o in CHOICE_OPTIONS]}))
-        w.model.add_rule("card-sent", when_tool_returned(), Reply(text=owner_done))
-        # Matched loosely, so a pick line that reads wrong still gets its answer, and is reported.
-        w.model.add_rule("picked", when_user_says("[picked on your choice card"),
-                         Reply(text=answer))
-        w.model.add_rule("again", when_user_ends_with("2"), Reply(text=again))
-        w.start()
-        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
-            "message": owner_ask, "trust": "family"}, timeout=60)
-        wait_until(lambda: w.bb.calls_where("POST", r"/api/v1/message/text"), 10)
-        results = w.model.requests_where(when_tool_returned())
-        receipt = _tool_result(results[0].final_text()) if results else {}
-        sends = w.bb.calls_where("POST", r"/api/v1/message/text")
-        sent = [str(c["body"].get("message", "")) if isinstance(c["body"], dict) else ""
-                for c in sends]
-        chats = [c["body"].get("chatGuid") if isinstance(c["body"], dict) else None
-                 for c in sends]
-        others = [(c["method"], c["path"]) for c in reply_calls(w.bb.snapshot()["calls"])
-                  if c["path"] != "/api/v1/message/text" and not c["path"].endswith("/typing")]
-        card_bubbles = [b for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
-        # The friend answers the card with its second option's number, as they would type it.
-        before = len(w.model.requests)
-        w.deliver("li-q-1", "2")
-        replied = w.wait_reply("li-q-1", answer)
-        settled = w.wait_turn_settled(key)
-        turn = w.model.requests_where(lambda q: q.seq > before)
-        pick = turn[0] if turn else None
-        final = pick.final_text() if pick else ""
-        everywhere = sum(t.count(CHOICE_PICKED) for t in pick.all_texts()) if pick else 0
-        recorded = sum(t.count(CHOICE_RECORD) for t in pick.prior_texts()) if pick else 0
-        answered = [b.text for b in w.bb.agent_bubbles_after("li-q-1")]
-        # Then they send "2" again: the card was answered, so this is just a "2".
-        before_again = len(w.model.requests)
-        w.deliver("li-q-2", "2")
-        replied_again = w.wait_reply("li-q-2", again)
-        settled_again = w.wait_turn_settled(again_key)
-        later = w.model.requests_where(lambda q: q.seq > before_again)
-        second = later[0].final_text() if later else ""
-        r.metrics.update({
-            "owner_turn_status": owner_status,
-            "send_choice_card_receipt": {k: receipt.get(k) for k in (
-                "delivered", "code", "shown_as", "session_record", "message_id", "error")
-                if k in receipt},
-            "text_sends": len(sends),
-            "recipient_sees": [b["text"] for b in card_bubbles],
-            "pick_request": {"seq": pick.seq, "rule": pick.rule, "stream": pick.body.get("stream"),
-                             "final_role": pick.final_role(),
-                             "ends_with": final[-len(CHOICE_PICKED) - 40:]} if pick else None,
-            "model_runs_for_pick": len(turn),
-            "model_runs_for_second_2": len(later),
-        })
-        card = sent[0] if len(sent) == 1 else ""
-        clean = owner_status == 200 and sent == [CHOICE_CARD_TEXT] and chats == [CHAT_GUID] \
-            and not others and [b["text"] for b in card_bubbles] == [CHOICE_CARD_TEXT]
-        r.check("card_reaches_friend_as_text", clean,
-                "the friend sees one plain-text message, the card's numbered text form byte for "
-                "byte, from one text send to their chat, with no upload, edit or reaction"
-                if clean
-                else f"the owner's turn answered {owner_status}; {len(sends)} text send(s) to "
-                     f"{chats}, the first differing from the card at "
-                     f"{first_difference(card, CHOICE_CARD_TEXT)}; other calls {others}; the "
-                     f"friend sees {[b['text'] for b in card_bubbles]!r}")
-        guid = card_bubbles[0]["guid"] if len(card_bubbles) == 1 else None
-        named = receipt.get("delivered") is True and receipt.get("code") == "Q1" \
-            and receipt.get("shown_as") == "text" and receipt.get("session_record") == "recorded" \
-            and receipt.get("sense") == "imessage" and receipt.get("conversation_id") == CHAT_GUID \
-            and guid is not None and receipt.get("message_id") == guid
-        r.check("receipt_names_the_card", named,
-                f"send_choice_card says delivered and recorded, code Q1, shown as text, with the "
-                f"friend's message {guid}" if named
-                else f"send_choice_card answered {json.dumps(receipt)[:400]}; the friend's "
-                     f"message is {guid!r}")
-        streamed = pick is not None and pick.body.get("stream") is True \
-            and pick.streamed.startswith(b"data: ")
-        clean_pick = streamed and pick.final_role() == "user" and final.count(CHOICE_PICKED) == 1 \
-            and everywhere == 1 and final.rstrip().endswith(f"{CHOICE_PICKED}\n2")
-        r.check("pick_reaches_model", clean_pick,
-                "the next model request, streamed, opens the friend's turn with what they "
-                "picked, option 2's label and id, once, then their own `2`" if clean_pick
-                else "the friend's `2` never reached the model" if pick is None
-                else f"the next model request (stream {pick.body.get('stream')!r}, "
-                     f"{len(pick.streamed)} bytes answered) holds the pick line {everywhere} "
-                     f"time(s), its last message ({pick.final_role()}) ending "
-                     f"{final[-len(CHOICE_PICKED) - 20:]!r}")
-        r.check("model_knows_the_card", recorded == 1,
-                f"that request's history holds the card, each option with its id, "
-                f"{recorded} time(s)")
-        once = replied and settled and answered == [answer] and len(turn) == 1
-        r.check("pick_answered_once", once,
-                "the friend got the answer once, the model ran once and the turn completed"
-                if once
-                else f"after the `2` the friend sees {answered!r}; the model ran {len(turn)} "
-                     f"time(s); the turn is {w.turn_status(key)!r}")
-        closed = replied_again and settled_again and len(later) == 1 \
-            and second.rstrip().endswith("2") and "[picked on your choice card" not in second \
-            and "[your choice card" not in second and "[this reply fits" not in second
-        r.check("card_answers_once", closed,
-                "a second `2` reached the model as just `2`, with nothing about the card, and "
-                "was answered" if closed
-                else f"a second `2` reached the model {len(later)} time(s) as "
-                     f"{second[-240:]!r}; answered: {replied_again}, turn "
-                     f"{w.turn_status(again_key)!r}")
-    return r
-
-
 def scenario_r(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("R", TITLES["R"])
     ask = "Are you back up and running?"
@@ -4407,118 +4233,6 @@ def scenario_u(ctx: Context) -> ScenarioResult:
     return r
 
 
-def scenario_v(ctx: Context) -> ScenarioResult:
-    r = ScenarioResult("V", TITLES["V"])
-    # Scenario Q's card, sent the same way; this time the provider is down when the friend picks.
-    owner_ask = "Ask Alex which Friday train suits them, then book the one they pick."
-    owner_done = "I sent Alex a choice card with the three Friday trains."
-    answer = "Booked option 2 for you: the 12:40 midday train on Friday, in by 14:30."
-    lost = "Sorry, I am not sure what the 2 refers to."
-    key = imessage_turn_key("li-v-1")
-    with World("V", ctx) as w:
-        w.model.add_rule("ask-alex", when_user_says(owner_ask), Reply(
-            tool_name="send_choice_card",
-            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "title": CHOICE_TITLE,
-                       "prompt": CHOICE_PROMPT, "options": [dict(o) for o in CHOICE_OPTIONS]}))
-        w.model.add_rule("card-sent", when_tool_returned(), Reply(text=owner_done))
-        # The friend's pick, as the host writes it: refused while the provider is down, then
-        # answered once it is back.
-        w.model.add_sequence("picked", when_user_says("[picked on your choice card"),
-                             [Reply(status=503, error=UNAVAILABLE), Reply(text=answer)])
-        # A try that lost the pick shows the model a bare `2`, and the friend a reply that says so.
-        w.model.add_rule("lost", when_user_ends_with("2"), Reply(text=lost))
-        w.start()
-        pid = w.daemon.pid if w.daemon is not None else None
-        owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
-            "message": owner_ask, "trust": "family"}, timeout=60)
-        wait_until(lambda: w.bb.calls_where("POST", r"/api/v1/message/text"), 10)
-        card = [b["text"] for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
-        # 1. The friend answers `2` while the provider is down: the turn waits for another try.
-        before = len(w.model.requests)
-        started = time.monotonic()
-        w.deliver("li-v-1", "2")
-        failed = wait_until(lambda: w.turn(key) == {"status": "pending", "attempts": 1},
-                            FAILURE_SECONDS)
-        failure = {**(w.turn(key) or {}), "error": w.turn_error(key)}
-        kept = w.decisions()
-        # 2. The sense host tries the turn again 15s later, with the provider back.
-        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), OUTAGE_ANSWER_SECONDS, 0.25)
-        seconds = round(time.monotonic() - started, 1) if answered else None
-        settled = w.wait_turn_settled(key)
-        time.sleep(GRACE_SECONDS)
-        tries = w.model.requests_where(lambda q: q.seq > before)
-        none = ModelRequest(0, "", {}, {})
-        refused, replayed = (tries + [none, none])[:2]
-        texts = [b.text for b in w.bb.agent_bubbles_after("li-v-1")]
-        said = [b["text"] for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
-        turn = w.turn(key)
-        sends = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
-        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid
-        decided = kept.get(f"{DECISION_PREFIX}turn:{key}")
-        picks = [v for k, v in sorted(kept.items()) if k.startswith(f"{DECISION_PREFIX}picked:")]
-        gap = round(replayed.arrived - refused.arrived, 1) if refused.seq and replayed.seq else None
-        r.metrics.update({
-            "owner_turn_status": owner_status,
-            "model_answers_to_the_pick": [{"rule": q.rule, "status": q.status} for q in tries],
-            "journal_after_the_outage": failure,
-            "decisions_kept": kept,
-            "seconds_before_retry": gap,
-            "seconds_to_answer": seconds,
-            "turn": turn,
-            "answer_sends": sends,
-            "recipient_sees": texts,
-        })
-        shown = owner_status == 200 and card == [CHOICE_CARD_TEXT]
-        r.check("card_reaches_friend", shown,
-                "the owner's turn sent the friend the card, its numbered text form byte for byte"
-                if shown else f"the owner's turn answered {owner_status}; the friend sees {card!r}")
-        # Without this the scenario would pass without having tested anything.
-        error = str(failure.get("error") or "")
-        struck = failed and refused.status == 503 and refused.rule == "picked[1]" and "503" in error
-        r.check("outage_struck_the_pick", struck,
-                f"the model refused the try that carried the pick with 503, and the turn journal "
-                f"kept the turn for another try: {error!r}" if struck
-                else f"the model's answers to the friend's `2`: "
-                     f"{r.metrics['model_answers_to_the_pick']}; the turn journal said {failure}")
-        durable = decided == {"kind": "choice", "note": CHOICE_PICKED} and picks == [{"number": 2}]
-        r.check("pick_kept_through_the_outage", durable,
-                "while the turn waited, the store held what it decided, the pick line, and the "
-                "card's pick, option 2" if durable
-                else f"while the turn waited, the store held {json.dumps(kept)[:600]}")
-
-        def carries_pick(q: ModelRequest) -> bool:
-            return q.final_role() == "user" \
-                and sum(t.count(CHOICE_PICKED) for t in q.all_texts()) == 1 \
-                and q.final_text().rstrip().endswith(f"{CHOICE_PICKED}\n2")
-
-        bare = [q.seq for q in tries if q.rule == "lost"]
-        same_pick = len(tries) == 2 and carries_pick(refused) and carries_pick(replayed) \
-            and replayed.rule == "picked[2]" and not bare
-        ending = tries[-1].final_text()[-len(CHOICE_PICKED) - 20:] if tries else ""
-        r.check("replay_shows_the_same_pick", same_pick,
-                f"both tries, {gap}s apart, opened the friend's turn with the same pick line, "
-                "option 2 with its label and id, once, then their `2`" if same_pick
-                else f"the model was asked {len(tries)} time(s) for the friend's `2` "
-                     f"({[q.rule for q in tries]}), {len(bare)} of them without the pick; the "
-                     f"last ended {ending!r}")
-        nothing = [t for t in said if DID_NOTHING in t.lower()]
-        told = [norm(t) for t in texts] == [norm(OUTAGE_NOTICE), norm(answer)] and not nothing
-        r.check("told_once_then_answered_option_2", told,
-                f"the friend was told once that the model could not be reached, then got the "
-                f"booking for option 2, the 12:40, {seconds}s after their `2`, and nothing else"
-                if told
-                else f"the friend sees {texts!r}"
-                     + (f"; told it did nothing: {nothing!r}" if nothing else ""))
-        done = settled and turn == {"status": "completed", "attempts": 2} \
-            and sends == [("receipt", 1)] and same
-        r.check("turn_completed_once", done,
-                "the turn journal completed the turn after 2 attempts in the same ouro-v2 "
-                "process, and its answer was sent once, with a receipt" if done
-                else f"turn {turn}, answer sends {sends} (status, attempts), same ouro-v2 "
-                     f"process: {same}")
-    return r
-
-
 def scenario_w(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("W", TITLES["W"])
     ids = (KEPT_HABIT, PAUSED_HABIT, RETIRED_HABIT)
@@ -4991,12 +4705,10 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "N": scenario_n,
     "O": scenario_o,
     "P": scenario_p,
-    "Q": scenario_q,
     "R": scenario_r,
     "S": scenario_s,
     "T": scenario_t,
     "U": scenario_u,
-    "V": scenario_v,
     "W": scenario_w,
     "X": scenario_x,
     "Y": scenario_y,
@@ -5018,12 +4730,10 @@ TITLES = {
     "N": "Quiet hours set in agent.json show live in status, and a typo in them is named",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
-    "Q": "A choice card reads cleanly on a phone, and a reply of `2` reaches the model as the pick",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
     "S": "Reflection keeps a promise the owner's commands then find, with a pasted key redacted",
     "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
     "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
-    "V": "A pick on a choice card survives a model outage, and the retry answers option 2",
     "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",
     "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
     "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
