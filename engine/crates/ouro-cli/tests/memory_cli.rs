@@ -1100,12 +1100,7 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
     );
     assert_eq!(first["target"]["kind"], "friction");
     assert_eq!(first["postcondition"]["holds"], true, "{first}");
-    assert!(
-        first["data"]["next"]
-            .as_str()
-            .unwrap()
-            .contains("resolve_friction")
-    );
+    assert!(first["data"]["next"].is_null(), "{first}");
     let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
     assert_eq!(on_disk["schema"], "friction/1");
     assert_eq!(on_disk["status"], "open");
@@ -1135,7 +1130,7 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
     assert_eq!(on_disk["status"], "open");
     assert_eq!(on_disk["previous_resolution"]["resolution"], "fixed in #1");
 
-    // Text mode: the summary, then what to do about something broken now.
+    // Text mode: the summary alone.
     let text = call(&[
         "friction",
         "add",
@@ -1154,11 +1149,7 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
         text.stdout.starts_with("recorded new friction `fp-"),
         "{text:?}"
     );
-    assert_eq!(
-        text.stdout.trim_end().lines().count(),
-        1,
-        "low friction asks for no fix now"
-    );
+    assert_eq!(text.stdout.trim_end().lines().count(), 1, "{text:?}");
 }
 
 #[test]
