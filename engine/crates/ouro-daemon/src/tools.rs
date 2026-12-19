@@ -789,7 +789,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "friend_note_write",
-                "Append a situated note about a specific person to `desk/_record/notes/friend-<friend>.md`. Accepts a plain friend identifier (without path separators) and text, returning the updated file path while preserving prior notes. Persists local bundle state and requires Friend or Family trust. Use this for durable relationship context; use desk_record_write for general diary entries and arc_upsert for structured commitments or obligations.",
+                "Append a situated note about a specific person to `desk/_record/notes/friend-<friend>.md`. Accepts a plain friend identifier (without path separators) and text, returning the updated file path while preserving prior notes. Persists local bundle state and requires Friend or Family trust. Use this for durable relationship context; use desk_record_write for general diary entries and track_promise for something I owe someone.",
                 json!({
                     "type": "object",
                     "required": ["friend", "text"],
@@ -802,7 +802,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "arc_upsert",
-                "Create or atomically update one structured continuity record in `state/ouro.db` (such as `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`). Accepts kind, id, and a JSON object body, returning the saved record path and monotonic generation while marking git-sync snapshots dirty. Mutates `ouro.db` and requires Friend or Family trust. Use arc_query to read existing rows before overwriting, and use desk_record_write for freeform diary prose.",
+                "Create or atomically update one structured continuity record in `state/ouro.db` (such as `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`). Accepts kind, id, and a JSON object body, returning the saved record path and monotonic generation while marking git-sync snapshots dirty. Mutates `ouro.db` and requires Friend or Family trust. Use arc_query to read existing rows before overwriting, track_promise to open or close a promise, and desk_record_write for freeform diary prose.",
                 json!({
                     "type": "object",
                     "required": ["kind", "id", "body"],

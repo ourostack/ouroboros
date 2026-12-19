@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
+use ouro_arc::{ArcStore, KIND_EPISODES};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, Role, StopReason, Usage,
@@ -107,13 +107,13 @@ fn say(daemon: &Daemon, session: &str, text: &str) {
     assert_eq!(report.status, "completed", "{report:?}");
 }
 
-/// The obligations stored for `content`, however many reflections read it.
-fn obligations_for(store: &ArcStore, content: &str) -> usize {
+/// The episodes stored that mention `content`, however many reflections read it.
+fn episodes_for(store: &ArcStore, content: &str) -> usize {
     store
-        .list(KIND_OBLIGATIONS)
+        .list(KIND_EPISODES)
         .unwrap()
         .iter()
-        .filter(|record| record.body["content"] == content)
+        .filter(|record| record.body.to_string().contains(content))
         .count()
 }
 
@@ -146,20 +146,16 @@ fn with_auto_reflection_on_the_daemon_reflects_after_a_quiet_spell() {
     say(&daemon, session, &long("Catering is sorted."));
     assert!(daemon.settle_reflections(PATIENCE));
     let store = daemon.arc_store().unwrap();
-    assert_eq!(
-        obligations_for(&store, AGENDA),
-        1,
-        "no one asked to reflect"
-    );
+    assert_eq!(episodes_for(&store, AGENDA), 1, "no one asked to reflect");
     assert!(reflection_triggers(&daemon).contains(&"idle".to_string()));
 
     say(&daemon, session, "One more thing for the offsite. [room]");
     assert!(daemon.settle_reflections(PATIENCE));
-    assert_eq!(obligations_for(&store, AGENDA), 1);
-    assert_eq!(obligations_for(&store, ROOM), 1);
+    assert_eq!(episodes_for(&store, AGENDA), 1);
+    assert_eq!(episodes_for(&store, ROOM), 1);
     // Asked to reflect now, it finds the daemon already did.
     let asked = daemon.reflect_session(session).unwrap();
-    assert!(asked.obligations_opened.is_empty(), "{asked:?}");
+    assert!(asked.episodes_saved.is_empty(), "{asked:?}");
 }
 
 #[test]
@@ -173,7 +169,7 @@ fn auto_reflection_stays_off_unless_agent_json_turns_it_on() {
     );
     assert!(daemon.settle_reflections(Duration::ZERO));
     assert!(reflection_triggers(&daemon).is_empty());
-    assert_eq!(obligations_for(&daemon.arc_store().unwrap(), AGENDA), 0);
+    assert_eq!(episodes_for(&daemon.arc_store().unwrap(), AGENDA), 0);
 }
 
 #[derive(Default)]

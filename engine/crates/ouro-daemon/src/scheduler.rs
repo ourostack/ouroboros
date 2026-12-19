@@ -1014,9 +1014,7 @@ impl BackgroundScheduler {
                         )
                         .attr("session_id", session.as_str())
                         .attr("quiet_ms", now_ms.saturating_sub(since_ms))
-                        .attr("episodes_saved", r.episodes_saved.len())
-                        .attr("obligations_opened", r.obligations_opened.len())
-                        .attr("obligations_fulfilled", r.obligations_fulfilled.len()),
+                        .attr("episodes_saved", r.episodes_saved.len()),
                     );
                     self.publish_event(
                         "session_reflected",
@@ -1024,8 +1022,6 @@ impl BackgroundScheduler {
                             "session": r.session,
                             "episodes_saved": r.episodes_saved.len(),
                             "promises": r.promises.len(),
-                            "obligations_opened": r.obligations_opened.len(),
-                            "obligations_fulfilled": r.obligations_fulfilled.len(),
                             "psyche_proposals": r.psyche.proposals.len(),
                             "automatic": true,
                         }),
@@ -1080,7 +1076,8 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::upkeep`]), so nothing the bundle leaves behind grows forever.
+    /// in `state/` ([`crate::upkeep`]), and closes promises a week past due and deletes long
+    /// closed ones ([`crate::obligations`]), so nothing the bundle leaves behind grows forever.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -1090,13 +1087,30 @@ impl BackgroundScheduler {
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
-        let swept = crate::upkeep::sweep(self.daemon.bundle().root(), now);
-        if swept != crate::upkeep::Swept::default() {
+        let root = self.daemon.bundle().root();
+        let swept = crate::upkeep::sweep(root, now);
+        let promises = if bundle_db_path(root).exists() {
+            self.daemon
+                .arc_store()
+                .ok()
+                .map(|arc| crate::obligations::sweep(&arc, root, now_ms))
+                .unwrap_or_default()
+        } else {
+            crate::obligations::Swept::default()
+        };
+        if promises != crate::obligations::Swept::default() {
+            self.daemon.mark_snapshots_dirty();
+        }
+        if swept != crate::upkeep::Swept::default()
+            || promises != crate::obligations::Swept::default()
+        {
             self.emit(
                 TelemetryEvent::new("scheduler", "state_swept", Level::Info, now_ms)
                     .attr("overflow_removed", swept.overflow_removed as u64)
                     .attr("logs_cut", swept.logs_cut as u64)
-                    .attr("bytes_freed", swept.bytes_freed),
+                    .attr("bytes_freed", swept.bytes_freed)
+                    .attr("promises_lapsed", promises.lapsed.len() as u64)
+                    .attr("promises_pruned", promises.pruned as u64),
             );
         }
     }

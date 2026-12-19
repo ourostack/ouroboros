@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{KIND_OBLIGATIONS, ScheduledTask, day_from_ms, parse_iso8601_utc_ms};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, day_from_ms, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -864,7 +864,8 @@ fn a_quiet_conversation_is_reflected_on_once_with_no_model_call_and_never_while_
     assert_eq!(waited[0].attrs["session_id"], SAM_SESSION);
     assert_eq!(waited[0].attrs["purpose"], "auto_reflect");
 
-    // Free again: the next tick reflects on it and keeps the promise as an obligation.
+    // Free again: the next tick reflects on it and keeps the promise in an episode, opening no
+    // obligation: only track_promise does that.
     let reflected = scheduler.tick();
     assert_eq!(
         reflected.sessions_reflected,
@@ -872,26 +873,22 @@ fn a_quiet_conversation_is_reflected_on_once_with_no_model_call_and_never_while_
         "{reflected:?}"
     );
     assert!(reflected.errors.is_empty(), "{reflected:?}");
-    let obligations = store.list(KIND_OBLIGATIONS).unwrap();
-    assert_eq!(obligations.len(), 1, "{obligations:?}");
-    let promise = &obligations[0].body;
-    assert_eq!(promise["status"], "pending");
-    assert_eq!(promise["content"], PROMISE);
-    assert_eq!(promise["sourceProvenance"]["source"], "reflection");
-    assert_eq!(
-        promise["sourceProvenance"]["ref"],
-        format!("{SAM_SESSION}#1")
+    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
+    let episodes = store.list(KIND_EPISODES).unwrap();
+    assert_eq!(episodes.len(), 1, "{episodes:?}");
+    assert!(
+        episodes[0].body.to_string().contains(PROMISE),
+        "{episodes:?}"
     );
     let noted = events(&daemon, "scheduler", "session_auto_reflected");
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].attrs["session_id"], SAM_SESSION);
     assert_eq!(noted[0].attrs["quiet_ms"], json!(IDLE_MS));
     assert_eq!(noted[0].attrs["episodes_saved"], json!(1));
-    assert_eq!(noted[0].attrs["obligations_opened"], json!(1));
     let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
     assert_eq!(frame["type"], "session_reflected");
     assert_eq!(frame["data"]["session"], SAM_SESSION);
-    assert_eq!(frame["data"]["obligations_opened"], 1);
+    assert_eq!(frame["data"]["episodes_saved"], 1);
     assert_eq!(frame["data"]["automatic"], true);
 
     // No model call, so no paid turn and no receipt.
@@ -908,10 +905,10 @@ fn a_quiet_conversation_is_reflected_on_once_with_no_model_call_and_never_while_
     let reflections = events(&daemon, "daemon", "session_reflected");
     assert_eq!(reflections.len(), 1, "{reflections:?}");
     assert_eq!(reflections[0].attrs["session_id"], SAM_SESSION);
-    assert_eq!(store.list(KIND_OBLIGATIONS).unwrap().len(), 1);
+    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
 
-    // Sam writes again and the agent keeps its promise. Quiet starts over from the new message;
-    // once it has lasted, reflection closes the obligation.
+    // Sam writes again; quiet starts over from the new message, and once it has lasted the new
+    // turns are reflected on.
     sam_says(
         &daemon,
         &clock,
@@ -924,11 +921,7 @@ fn a_quiet_conversation_is_reflected_on_once_with_no_model_call_and_never_while_
     clock.advance(1);
     let kept = scheduler.tick();
     assert_eq!(kept.sessions_reflected, vec![SAM_SESSION], "{kept:?}");
-    let closed = store.list(KIND_OBLIGATIONS).unwrap();
-    assert_eq!(closed.len(), 1, "{closed:?}");
-    assert_eq!(closed[0].body["status"], "fulfilled");
-    let noted = events(&daemon, "scheduler", "session_auto_reflected");
-    assert_eq!(noted[1].attrs["obligations_fulfilled"], json!(1));
+    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
     assert_eq!(model.count(), 0);
     assert!(store.list_habit_receipts(None).unwrap().is_empty());
 }
