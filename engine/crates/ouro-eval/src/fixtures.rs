@@ -41,7 +41,7 @@ pub fn create_synthetic_bundle(
             "name": name,
             "humanFacing": { "provider": "synthetic", "model": "synthetic-outward-1" },
             "agentFacing": { "provider": "synthetic", "model": "synthetic-inner-1" },
-            "context": { "soft_compaction_ratio": 0.72, "hard": 0.92 },
+            "context": { "contextMargin": 20 },
             "phrases": {
                 "thinking": ["considering the details..."],
                 "followup": ["circling back on this"]
@@ -61,7 +61,7 @@ pub fn create_synthetic_bundle(
             "name": name,
             "outward": { "provider": "synthetic", "model": "synthetic-outward-1" },
             "inner": { "provider": "synthetic", "model": "synthetic-inner-1" },
-            "context": { "soft_compaction_ratio": 0.72, "hard": 0.92 },
+            "context": { "contextMargin": 20 },
             "phrases": {
                 "thinking": ["considering the details..."],
                 "followup": ["circling back on this"]

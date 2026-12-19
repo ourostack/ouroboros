@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use ouro_core::{CacheControl, ContentBlock, Message, ToolDescriptor};
-use ouro_mind::{BudgetState, Bundle, ContextBudget, PromptInput, assemble};
+use ouro_mind::{Bundle, ContextBudget, PromptInput, assemble};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -43,7 +43,7 @@ fn marked(messages: &[Message]) -> Vec<(usize, usize)> {
 }
 
 fn budget() -> ContextBudget {
-    ContextBudget::new(10_000, 0.72, 0.92, 1_000)
+    ContextBudget::new(10_000, 20)
 }
 
 #[test]
@@ -155,37 +155,31 @@ fn budget_reports_deterministic_ratio_and_state() {
         "{}",
         p1.budget.ratio
     );
-    assert_eq!(p1.budget.state, BudgetState::Soft);
+    assert!(p1.budget.over_target);
+    assert_eq!(p1.budget.target_tokens, 8_000);
     assert_eq!(p1.budget.context_window, 10_000);
 
     let small = vec![Message::user_text("hi")];
-    assert_eq!(
-        assemble(&PromptInput::new(&b, "", vec![], &small, budget()))
+    assert!(
+        !assemble(&PromptInput::new(&b, "", vec![], &small, budget()))
             .budget
-            .state,
-        BudgetState::Ok
+            .over_target
     );
     let huge = vec![
         Message::user_text("x".repeat(4 * 9_500)),
         Message::user_text("now"),
     ];
-    assert_eq!(
-        assemble(&PromptInput::new(&b, "", vec![], &huge, budget()))
-            .budget
-            .state,
-        BudgetState::Hard
-    );
+    let over = assemble(&PromptInput::new(&b, "", vec![], &huge, budget())).budget;
+    assert!(over.over_target);
+    assert_eq!(over.headroom_tokens, 10_000 - over.used_tokens);
 }
 
 #[test]
-fn reserve_headroom_lowers_the_soft_threshold_and_defaults_follow_the_rfc() {
-    assert_eq!(ContextBudget::default_reserve(1_000), 8_000);
-    assert_eq!(ContextBudget::default_reserve(10_000), 20_000);
-    let b = ContextBudget::new(100_000, 0.72, 0.92, 40_000);
-    assert_eq!(b.soft_threshold(), 60_000);
-    assert_eq!(b.hard_threshold(), 92_000);
-    let tiny = ContextBudget::new(1_000, 0.72, 0.92, 8_000);
-    assert_eq!(tiny.soft_threshold(), 500);
+fn the_target_is_max_tokens_less_the_context_margin() {
+    assert_eq!(ContextBudget::new(200_000, 20).target_tokens(), 160_000);
+    assert_eq!(ContextBudget::new(100_000, 0).target_tokens(), 100_000);
+    assert_eq!(ContextBudget::new(100_000, 100).target_tokens(), 0);
+    assert_eq!(ContextBudget::new(100_000, 250).context_margin, 100);
 }
 
 #[test]

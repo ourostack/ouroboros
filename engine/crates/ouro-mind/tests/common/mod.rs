@@ -20,7 +20,7 @@ pub fn agent_json() -> Value {
         "agentFacing": {"provider": "openai-codex", "model": "model-b"},
         "senses": {"cli": {"enabled": true}, "teams": {"enabled": false}, "mail": {"enabled": true}},
         "vault": {"email": "testagent@example.invalid", "serverUrl": "https://vault.example.invalid"},
-        "context": {"soft_compaction_ratio": 0.7, "hard": 0.9, "compaction_reserve_tokens": 9000},
+        "context": {"contextMargin": 15, "maxTokens": 120000},
         "desks": {"main": {"path": "desk"}},
         "providerFallback": {"enabled": true}
     })

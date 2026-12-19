@@ -96,20 +96,19 @@ pub struct VaultCoordinates {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// `context` in `agent.json` (docs/design/context.md).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextSettings {
-    pub soft_compaction_ratio: f64,
-    pub hard: f64,
-    pub compaction_reserve_tokens: Option<usize>,
+    /// `contextMargin`: percent of the window kept free; history is trimmed past the rest.
+    pub context_margin: u8,
+    /// `maxTokens`: a window tighter than the model's.
     pub max_tokens: Option<usize>,
 }
 
 impl Default for ContextSettings {
     fn default() -> Self {
         Self {
-            soft_compaction_ratio: 0.72,
-            hard: 0.92,
-            compaction_reserve_tokens: None,
+            context_margin: crate::budget::DEFAULT_CONTEXT_MARGIN,
             max_tokens: None,
         }
     }
@@ -465,15 +464,11 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
     let Some(ctx) = root.get("context").and_then(Value::as_object) else {
         return defaults;
     };
-    let ratio = |keys: &[&str]| first_key(ctx, keys).map(Value::as_f64);
-    let soft = ratio(&["soft_compaction_ratio", "softCompactionRatio"]);
-    let hard = ratio(&["hard", "hard_compaction_ratio", "hardCompactionRatio"]);
     let uint = |keys: &[&str]| {
         first_key(ctx, keys)
             .and_then(Value::as_u64)
             .map(|n| n as usize)
     };
-    let reserve = uint(&["compaction_reserve_tokens", "compactionReserveTokens"]);
     let raw_max_tokens = uint(&["max_tokens", "maxTokens"]);
     let max_tokens = match raw_max_tokens {
         Some(0) => {
@@ -491,7 +486,7 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
                 Severity::Info,
                 codes::CONTEXT_WINDOW_SMALL,
                 format!(
-                    "context.maxTokens is set to {n}, which is smaller than modern model windows and will trigger compaction early"
+                    "context.maxTokens is set to {n}, which is smaller than modern model windows, so history is trimmed early"
                 ),
                 RepairActor::HumanChoice,
                 "Raise or remove `context.maxTokens` in agent.json to use the model's full context window.",
@@ -501,29 +496,27 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
         other => other,
     };
 
-    let bad_type = matches!(soft, Some(None)) || matches!(hard, Some(None));
-    let soft_v = soft.flatten().unwrap_or(defaults.soft_compaction_ratio);
-    let hard_v = hard.flatten().unwrap_or(defaults.hard);
-    let ok = !bad_type && soft_v > 0.0 && soft_v < hard_v && hard_v <= 1.0;
-    if !ok {
-        diags.push(Diagnostic::new(
-            Severity::Error,
-            codes::CONTEXT_SETTINGS_INVALID,
-            format!(
-                "context settings need numbers with 0 < soft_compaction_ratio < hard <= 1 (got soft {soft_v}, hard {hard_v}); defaults 0.72/0.92 are used meanwhile"
-            ),
-            RepairActor::AgentRunnable,
-            "Edit `context` in agent.json so the soft ratio is below the hard ratio and both are at most 1.",
-        ));
-    }
-    ContextSettings {
-        soft_compaction_ratio: if ok {
-            soft_v
-        } else {
-            defaults.soft_compaction_ratio
+    let context_margin = match first_key(ctx, &["contextMargin", "context_margin"]) {
+        None => defaults.context_margin,
+        Some(value) => match value.as_u64().filter(|n| *n <= 100) {
+            Some(n) => n as u8,
+            None => {
+                diags.push(Diagnostic::new(
+                    Severity::Error,
+                    codes::CONTEXT_SETTINGS_INVALID,
+                    format!(
+                        "context.contextMargin must be a whole percent from 0 to 100 (got {value}); {} is used meanwhile",
+                        defaults.context_margin
+                    ),
+                    RepairActor::AgentRunnable,
+                    "Set `context.contextMargin` in agent.json to a whole number from 0 to 100, or remove it.",
+                ));
+                defaults.context_margin
+            }
         },
-        hard: if ok { hard_v } else { defaults.hard },
-        compaction_reserve_tokens: reserve,
+    };
+    ContextSettings {
+        context_margin,
         max_tokens,
     }
 }

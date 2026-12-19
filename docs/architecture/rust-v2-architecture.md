@@ -45,7 +45,7 @@ Objective comparison of public harness architectures across personal-agent conti
 
 Rust v2 applies systematic harness unhobbling (detailed with before/after measurements in [`unhobbling-audit.md`](unhobbling-audit.md)):
 
-- **Output & context headroom:** Default `TurnConfig` and `ModelRequest` `max_tokens` is `16,384` (safely clamped per model via `clamp_max_tokens` against discovered or static catalog ceilings). Context windows resolve per model (`model_context_window`, up to `1,048,576` for 1M-class models and `200,000` default) instead of prematurely compacting at 128k.
+- **Output & context headroom:** Default `TurnConfig` and `ModelRequest` `max_tokens` is `16,384` (safely clamped per model via `clamp_max_tokens` against discovered or static catalog ceilings). Context windows resolve per model (`model_context_window`, up to `1,048,576` for 1M-class models and `200,000` default) instead of trimming at 128k.
 - **Unified effort & adaptive thinking:** `agent.json` lanes (`outward`, `inner`) accept optional `effort` (`low | medium | high | xhigh | max`), `thinking` (`true | false | "adaptive" | {type, budgetTokens}`), and `maxTokens`, negotiated gracefully per provider (`Anthropic`, `OpenAI Chat/Azure`, `Responses`, and all `GitHub Copilot` routes).
 - **3-breakpoint prompt cache (`ouro-mind` + `ouro-core`):**
   1. **Breakpoint 1 (`system[0]`, `CacheControl::ephemeral()`):** Verbatim ordered `psyche/` files (`SOUL.md`, `IDENTITY.md`, `LORE.md`, `TACIT.md`, `ASPIRATIONS.md`) + concise static instructions, plus the fixed turn-context contract on conversation turns. Never contains dates, sender names, or run bounds.
@@ -66,12 +66,12 @@ Rust v2 applies systematic harness unhobbling (detailed with before/after measur
 
 ## Terminal Chat & Control API
 
-`ouro-v2 chat --bundle <path>` is the owner's terminal. When a daemon is running for the bundle, the chat talks to it over the Control API and never opens the daemon's state itself, so turns, approvals, `/compact` and `/reflect` cannot race the daemon's locks. With no daemon up, it runs turns in its own process.
+`ouro-v2 chat --bundle <path>` is the owner's terminal. When a daemon is running for the bundle, the chat talks to it over the Control API and never opens the daemon's state itself, so turns, approvals and `/reflect` cannot race the daemon's locks. With no daemon up, it runs turns in its own process.
 
 - **In a terminal,** replies stream in as the model writes them, tool calls show as they run, and a line under each turn says what it cost, whether the turn runs in the daemon or in the chat's own process. Ctrl-C, or `/cancel` typed while a turn runs, stops the turn at its current step and keeps the chat open.
 - **A message typed while a turn runs steers it,** or runs next when the turn cannot take guidance. Piped, the chat reads whole lines and prints only replies and command output, so scripts can rely on what it writes.
 - **A daemon still running from before an upgrade** answers each turn whole, and Ctrl-C there only stops the chat waiting; that daemon still finishes the turn and saves the reply to the session.
-- **Slash commands:** `/help`, `/status`, `/model`, `/effort`, `/sessions`, `/resume <id>`, `/new [id]`, `/skills`, `/tools`, `/habits`, `/approvals`, `/approve <id>` and `/deny <id>`, `/cancel` (stops the running turn, or with none running declines the approvals this session waits on), `/compact`, `/reflect`, `/doctor`, `/quit` and `/exit`.
+- **Slash commands:** `/help`, `/status`, `/model`, `/effort`, `/sessions`, `/resume <id>`, `/new [id]`, `/skills`, `/tools`, `/habits`, `/approvals`, `/approve <id>` and `/deny <id>`, `/cancel` (stops the running turn, or with none running declines the approvals this session waits on), `/reflect`, `/doctor`, `/quit` and `/exit`.
 
 The Control API listens on loopback only. `ouro-v2 up` writes its address and bearer token to `<bundle>/state/daemon.json` (mode `0600`). Every route needs `Authorization: Bearer <token>` (`401` without it), and a request whose `Host` or `Origin` names another machine gets `403`.
 
@@ -84,18 +84,17 @@ The Control API listens on loopback only. `ouro-v2 up` writes its address and be
 | `POST /v1/turns/:session/steer` | Sends guidance to the turn running in that session (`202`, or `409 not_steerable`) |
 | `POST /v1/turns/:session/cancel` | Stops the turn running in that session at its current step, whether the Control API or the daemon started it (a habit, a resumed approval); `cancelled` says whether one stopped. A sense's turn cannot be stopped this way yet |
 | `POST /v1/sessions/:id/reflect` | Reflects on a saved session without a model call |
-| `POST /v1/sessions/:id/compact` | Compacts a session with its lane's model, inside the session's lock (optional `lane` and `trust`) |
 | `POST /v1/backup` | Takes an online backup of `state/ouro.db` (optional `keep`) |
 | `GET /v1/obligations` | Open promises |
 | `GET /v1/senses`, `POST /v1/senses/:id/send` | Connected senses, or a proactive message through one |
 | `GET /v1/approvals`, `POST /v1/approvals/:id/decide` | Approvals waiting, or a decision bound to the approval's digest |
 | `POST /v1/actions/:name`, `GET /v1/composed-ui/:view` | Ouro Actions and Composed UI views for the companions |
-| `WS /v1/events` | Live events, such as `session_reflected`, `session_compacted`, `backup_created` and `turn_cancelled` |
+| `WS /v1/events` | Live events, such as `session_reflected`, `backup_created` and `turn_cancelled` |
 
-## Memory, Compaction & Cache Telemetry
+## Memory, Context & Cache Telemetry
 
 - **Cache use is measured on every turn.** Each turn report carries `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_tokens` and `usage.cache_write_tokens`, and the daemon logs them with the session, lane, model and step count as the `turn_usage` event. The system prompt and sorted tools stay byte-identical from turn to turn, so a drop in `cache_read_tokens` points at a real regression.
-- **Long tool loops compact mid-turn.** Before a step whose session has crossed the soft threshold (`context.softCompactionRatio` in `agent.json`, default `0.72`; the hard threshold defaults to `0.92`), the turn compacts the session and carries on (`mid_loop_compactions` in the turn report). The summary keeps an Active Work Frame: the objective, the latest request, the last verified state, decisions, open questions, what the agent is waiting for, promises, active jobs and the next action, so the loop resumes the same work. If the provider still rejects a step as too long for its window, the daemon compacts once and sends the step again (`overflow_retries`, logged as `context_overflow_retry`) instead of failing the turn. The raw transcript is stored before every compaction.
+- **History is trimmed, never summarized** ([docs/design/context.md](../design/context.md)). Before each turn, while the session measures over `context.maxTokens × (1 − context.contextMargin/100)` (`maxTokens` defaults to the model's window, `contextMargin` to 20), the oldest messages are dropped, a tool call always with its result, and the history restarts at a person's message; the turn report's `trimmed_messages` counts them and the daemon logs `context_trimmed`. If the provider still rejects a step as too long for its window, the daemon drops the oldest messages before the turn once more and sends the step again (`overflow_retries`, logged as `context_overflow_retry`) instead of failing the turn. What the agent should keep, it writes down as it goes.
 - **Friend context is exact.** A conversation turn's `<turn_context>` holds the context of the one friend the sender resolved to (up to 2,000 characters and 8 open items): what the agent owes them comes first, then the past episodes most relevant to what they just wrote, ranked by full-text match and recency, under `relevant_episodes:` and cited as `[episode:<id> <date>]`. When nothing matches, the most recent episodes are shown.
 - **Recall searches all of memory.** `recall_memory` ranks stored memory with SQLite FTS5 (BM25 plus recency), or lists the newest first when there is no `query`, and filters by `kinds`, `status` (`open`, `closed` or an exact status such as `pending`), `friend`, `since`, `until` and `limit` (default 10, at most 25). Each hit cites its record, for example `[obligation:<id> status=pending]`. `record_episode` and `track_promise` write episodes and promises.
 - **Reflection is grounded, and runs when called or once a conversation goes quiet.** `POST /v1/sessions/<id>/reflect` reflects on a conversation's saved history without a model call. It saves the episodes worth keeping, opens an obligation for each promise the agent made (with its due date and the turn it came from), marks an obligation fulfilled once a later `Promise kept:` line keeps it, and returns proposed `TACIT.md` and `LORE.md` lines without writing them. Reflecting on the same conversation again stores nothing twice. The daemon also reflects unasked in two cases: with `"reflection": {"auto": true, "idleSeconds": 300}` in `agent.json`, once a session has been quiet that long after a turn (default 300 seconds) and before a compaction summarizes its turns; and with `scheduler.autoReflectIdleMinutes`, when the background scheduler finds a conversation quiet that many minutes.
@@ -213,7 +212,6 @@ ouro-v2 db compact --bundle ~/AgentBundles/<agent>.ouro --retain-days 14 --max-r
 | `turnStart` | Before a user turn reaches the model | The sense it came from | Yes: the turn ends with the reason |
 | `preToolUse` | Before a tool runs | The tool name | Yes: the tool does not run |
 | `postToolUse` | After a tool runs | The tool name | Yes: its output is replaced |
-| `preCompact` | Before compaction trims history | `auto` or `manual` | Yes, unless the window is already full |
 | `turnEnd` | When a turn that reached the model ends | The sense | No |
 | `sessionEnd` | When a host closes a session | The session id | No |
 
@@ -221,7 +219,7 @@ A hook is `{"event", "matcher"?, "timeout_ms"?, "fail_policy"?, "action"}` in `{
 
 ## Provider Faults & Outage Replay
 
-- **Failures are classified.** A provider error becomes a rate limit (with the provider's `Retry-After` kept on it), spent credits or quota, an unavailable service, a context overflow (which compacts and retries once, as above) or an invalid request. The first three are outages: a sense turn that hits one is kept for another try instead of failing.
+- **Failures are classified.** A provider error becomes a rate limit (with the provider's `Retry-After` kept on it), spent credits or quota, an unavailable service, a context overflow (which drops the oldest messages and retries once, as above) or an invalid request. The first three are outages: a sense turn that hits one is kept for another try instead of failing.
 - **A dropped stream never runs half a tool call.** A connection that drops partway through an event is an outage to retry ("stream ended mid-event: the connection dropped before the response finished"), never a malformed event to give up on, and never a partial tool call to run.
 - **The sense host replays a turn the model could not answer.** The turn goes back to `pending`, and the person hears once: "I can't reach my model right now, so I haven't answered yet. I'll pick this up when it's back; /pause still works." The host replays it through the sense that brought it 15 seconds after the failed attempt, then 1 minute after the next, up to 3 attempts in all, without waiting for the sense to reconnect, and a replay that fails again stays quiet. A turn that fails every attempt raises `turn_abandoned`, and the person is told plainly that the agent stopped trying and can be asked again.
 - **Failover is opt-in and stays in its lane.** `providerFallback` in `agent.json` lists backup providers per lane (`{"outward": [{"provider": "<provider>", "model": "<model>"}]}`). A lane then moves down its own list, even mid-stream, never to the other lane, and each switch is logged with the lane, both providers and models, and whether it was mid-stream. Without it, a lane has no fallback.
@@ -285,23 +283,21 @@ Architectural guarantees enforced across both companions:
 
 Ouroboros Rust v2 verifies its harness invariants deterministically without live API keys or wall-clock sleeps:
 
-- **`ouro-eval`** (`cargo run --locked -p ouro-eval -- run`) executes **11 behavioral & harness-quality benchmarks (102 assertions)**:
-  1. `compaction_before_trim_vs_trim_only` — `beforeTrim` memory flush + LLM summary vs trim-only baseline loss.
-  2. `digest_bound_approval_tamper_rejection` — tampered digest, mutated args, low trust, expiry, and single-use nonce replay rejection.
-  3. `secret_redaction_all_token_classes` — all 17 token classes + dynamic vault values across text, JSON, and OTLP logs.
-  4. `os_sandbox_enforcement` — fail-closed Landlock, Seatbelt, Windows, and container probes + deny-default policies.
-  5. `v1_nested_arc_migration_fidelity` — lossless v1 `arc/` import, corrupt JSON quarantine, deterministic snapshot rebuild, rollback, and SMTP/vertical diagnostics.
-  6. `unhobbling_cache_and_loop_invariants` — `16,384` default `max_tokens`, unhobbled sub-agent/breaker defaults, sorted tools, clean history, single empty-reply retry.
-  7. `prompt_cache_prefix_stability_across_turns` — Breakpoint 1 & sorted tool-catalog digest 100% invariant across multi-turn + tool-use turns while the current user turn's `<turn_context>` tracks date/sense/sender/trust, BP3 advances cleanly, and on the real Anthropic wire format a second turn reuses the first turn's whole history.
-  8. `trust_tier_isolation_and_anti_spoofing_matrix` — full `Family`/`Friend`/`Acquaintance`/`Stranger` matrix across PolicyEngine, live `Daemon` tools (`arc_query`, `send_message`, `fetch_url` SSRF guard, `desk_record_write`, `sense_status`), transport/tenant anti-spoofing, and sub-agent trust non-escalation.
-  9. `subagent_budget_pacing_and_loop_breaker_resilience` — dynamic bounded-run orientation without BP1 drift, `Repeat`/`PingPong`/`PollNoProgress` breakers, progressing-poll tolerance, and sub-agent repeat-error + timeout termination.
-  10. `secret_redaction_adversarial_tool_outputs` — bearer tokens, API keys, vault URLs, and vault-held private keys scrubbed across nested JSON, multi-line `run_turn` tool outputs, `PostToolUse` hook mutations, friction reports, `arc_query`, `desk_search`, and OTLP telemetry.
-  11. `compaction_fidelity_and_continuity_retention` — atomic transcript-sink failure guard, parallel multi-tool `ToolUse`/`ToolResult` pairing integrity across LLM, mechanical outage fallback, and post-recovery passes, oversized output truncation, and obligation/commitment/decision retention.
+- **`ouro-eval`** (`cargo run --locked -p ouro-eval -- run`) executes **9 behavioral & harness-quality benchmarks**:
+  1. `digest_bound_approval_tamper_rejection` — tampered digest, mutated args, low trust, expiry, and single-use nonce replay rejection.
+  2. `secret_redaction_all_token_classes` — all 17 token classes + dynamic vault values across text, JSON, and OTLP logs.
+  3. `os_sandbox_enforcement` — fail-closed Landlock, Seatbelt, Windows, and container probes + deny-default policies.
+  4. `v1_nested_arc_migration_fidelity` — lossless v1 `arc/` import, corrupt JSON quarantine, deterministic snapshot rebuild, rollback, and SMTP/vertical diagnostics.
+  5. `unhobbling_cache_and_loop_invariants` — `16,384` default `max_tokens`, unhobbled sub-agent/breaker defaults, sorted tools, clean history, single empty-reply retry.
+  6. `prompt_cache_prefix_stability_across_turns` — Breakpoint 1 & sorted tool-catalog digest 100% invariant across multi-turn + tool-use turns while the current user turn's `<turn_context>` tracks date/sense/sender/trust, BP3 advances cleanly, and on the real Anthropic wire format a second turn reuses the first turn's whole history.
+  7. `trust_tier_isolation_and_anti_spoofing_matrix` — full `Family`/`Friend`/`Acquaintance`/`Stranger` matrix across PolicyEngine, live `Daemon` tools (`arc_query`, `send_message`, `fetch_url` SSRF guard, `desk_record_write`, `sense_status`), transport/tenant anti-spoofing, and sub-agent trust non-escalation.
+  8. `subagent_budget_pacing_and_loop_breaker_resilience` — dynamic bounded-run orientation without BP1 drift, `Repeat`/`PingPong`/`PollNoProgress` breakers, progressing-poll tolerance, and sub-agent repeat-error + timeout termination.
+  9. `secret_redaction_adversarial_tool_outputs` — bearer tokens, API keys, vault URLs, and vault-held private keys scrubbed across nested JSON, multi-line `run_turn` tool outputs, `PostToolUse` hook mutations, friction reports, `arc_query`, `desk_search`, and OTLP telemetry.
 - **Wave-3 regression suite** (`cargo test --locked -p ouro-eval --test wave3_excellence`) drives the daemon end to end with scripted models, no network and no sleeps, in about a third of a second: parallel read-only calls returned in call order with a write running alone, byte-identical system and tools across turns, steering before the next step and a clean cancel, a sub-agent collected in a later turn, reflection that saves an episode and a promise once, and the file, grep and shell-output tools through the daemon.
 - **`ouro-sim`** (`cargo run --locked -p ouro-sim -- --seeds 16`, or `OURO_SIM_SEEDS=400` in CI on `main`) runs **9 deterministic seeded fault-injection scenarios** with exact single-seed replay commands (`OURO_SIM_SEED=<seed> cargo test -p ouro-sim -- --nocapture`):
   1. `sqlite_wal_crash_recovery` — mid-write transaction aborts, WAL reopen, corrupt snapshot quarantine, second-machine rebuild, v1 rollback.
   2. `side_effect_crash_reconcile` — crash between `attempted` mark and receipt across idempotent, non-idempotent (`outbound_unknown`), and reconcilable targets.
-  3. `provider_outage_pause_compaction` — 100% HTTP 429 outage, zero-LLM `/pause`, mechanical compaction fallback, and LLM recovery re-summarization.
+  3. `provider_outage_pause_trim` — 100% HTTP 429 outage, zero-LLM `/pause`, and trimming an overflowing session with no provider call and no summary.
   4. `notice_storm_dedup_backoff` — 50 identical rapid alerts + 1,000-notice storm dedup, persistent exponential backoff across restarts, and channel rate limits.
   5. `trust_ceiling_adversarial_spoofing` — forged handshakes, trust claim spoofing, cross-transport/tenant spoofing, and rogue `action_result` injection.
   6. `concurrent_turns_subagent_budgets` — per-conversation FIFO serialization vs cross-conversation concurrency, sub-agent step/token/depth/tool budgets, and verify-before-relay gating.

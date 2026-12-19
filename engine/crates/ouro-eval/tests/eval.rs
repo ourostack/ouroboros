@@ -3,7 +3,6 @@
 use ouro_arc::ArcStore;
 use ouro_eval::bench::{parse_linux_vm_rss_bytes, read_process_rss_bytes};
 use ouro_eval::evals::{
-    eval_compaction_before_trim_vs_trim_only, eval_compaction_fidelity_and_continuity_retention,
     eval_digest_bound_approval_tamper_rejection, eval_os_sandbox_enforcement,
     eval_prompt_cache_prefix_stability_across_turns,
     eval_secret_redaction_adversarial_tool_outputs, eval_secret_redaction_all_token_classes,
@@ -16,13 +15,6 @@ use ouro_eval::telemetry::{
     CountsOnlyLedger, FailureDomain, FailureSignature, HealingAction, HealingPolicy,
     SCHEMA_VERSION, SignatureError,
 };
-
-#[test]
-fn eval_a_compaction_before_trim_vs_trim_only() {
-    let r = eval_compaction_before_trim_vs_trim_only();
-    assert!(r.passed, "{}: {}", r.id, r.detail);
-    assert!(r.assertions >= 5);
-}
 
 #[test]
 fn eval_b_digest_bound_approval_tamper_rejection() {
@@ -88,17 +80,10 @@ fn eval_j_secret_redaction_adversarial_tool_outputs() {
 }
 
 #[test]
-fn eval_k_compaction_fidelity_and_continuity_retention() {
-    let r = eval_compaction_fidelity_and_continuity_retention();
-    assert!(r.passed, "{}: {}", r.id, r.detail);
-    assert!(r.assertions >= 9);
-}
-
-#[test]
 fn full_eval_suite_passes_and_serializes_cleanly() {
     let suite = run_all_evals();
     assert!(suite.passed, "failed cases: {:?}", suite.cases);
-    assert_eq!(suite.cases.len(), 11);
+    assert_eq!(suite.cases.len(), 9);
     let json = serde_json::to_string(&suite).unwrap();
     assert!(json.contains("ouro.eval.suite.v1"));
 }

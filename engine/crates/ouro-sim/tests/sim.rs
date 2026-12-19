@@ -53,8 +53,8 @@ fn sim_side_effect_crash_and_stop_and_reconcile() {
 }
 
 #[test]
-fn sim_provider_429_outage_pause_and_compaction_fallback() {
-    run_for_scenario(Scenario::ProviderOutagePauseCompaction);
+fn sim_provider_429_outage_pause_and_trim_without_the_model() {
+    run_for_scenario(Scenario::ProviderOutagePauseTrim);
 }
 
 #[test]

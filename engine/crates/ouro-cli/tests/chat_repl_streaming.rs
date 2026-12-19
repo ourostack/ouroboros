@@ -7,18 +7,14 @@
 //! stand-in for the Control API and record every request it gets.
 
 use ouro_arc::{ArcStore, bundle_db_path};
-use ouro_cli::chat::{
-    ChatBackend, ChatOptions, ChatSummary, Keyboard, Summarizer, run_chat, run_chat_with,
-};
+use ouro_cli::chat::{ChatBackend, ChatOptions, ChatSummary, Keyboard, run_chat, run_chat_with};
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
     Trust, Usage,
 };
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{
-    ControlClient, ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest,
-};
+use ouro_daemon::{ControlClient, ControlConfig, ControlServer, Daemon, SyntheticModel};
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -568,7 +564,6 @@ fn live<'d>(daemon: &'d Daemon, mock: &Mock) -> ChatBackend<'d> {
         daemon,
         client: mock.client(),
         addr: mock.addr.clone(),
-        summarizer: Summarizer::new(|| Err("the chat needs no model beside a daemon".into())),
     }
 }
 
@@ -1180,106 +1175,6 @@ fn status_beside_a_daemon_shows_cache_use_and_the_work_running() {
 }
 
 #[test]
-fn compact_beside_a_daemon_asks_the_daemon_and_never_touches_the_bundle() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let daemon = Daemon::open(&root).unwrap();
-    for i in 0..4 {
-        let message = format!("turn {i}: {}", "the launch checklist ".repeat(40));
-        daemon
-            .run_turn(&TurnRequest::new("long chat", &message), &SyntheticModel)
-            .unwrap();
-    }
-    let history = std::fs::read_dir(root.join("state/sessions"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.to_string_lossy().ends_with(".history.json"))
-        .expect("the session's history file");
-    let before = std::fs::read_to_string(&history).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let mock = Mock::start(
-        move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-            ("POST", "/v1/sessions/long%20chat/compact") => {
-                match counted.fetch_add(1, Ordering::SeqCst) {
-                    0 => (
-                        200,
-                        json!({"session": "long chat", "compacted": true, "mode": "model", "why": null,
-                        "model": "synthetic-1", "before_messages": 8, "after_messages": 3,
-                        "before_tokens": 2_100, "after_tokens": 420,
-                        "work_frame": "goal: launch on Friday"}),
-                    ),
-                    1 => (
-                        200,
-                        json!({"compacted": true, "mode": "mechanical", "why": "no credential",
-                        "before_messages": 3, "after_messages": 2, "before_tokens": 420,
-                        "after_tokens": 300, "work_frame": null}),
-                    ),
-                    // agent.json changed after the chat started: the daemon's word wins.
-                    2 => (
-                        200,
-                        json!({"compacted": true, "mode": "partial", "why": "one pass failed",
-                        "model": "synthetic-2", "before_messages": 2, "after_messages": 2,
-                        "before_tokens": 300, "after_tokens": 280, "work_frame": null}),
-                    ),
-                    3 => not_found(seen),
-                    _ => (
-                        409,
-                        json!({"ok": false, "error": {"code": "lane_incomplete",
-                        "message": "lane `outward` has no model"}}),
-                    ),
-                }
-            }
-            ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
-            _ => not_found(seen),
-        },
-    );
-    let backend = live(&daemon, &mock);
-    let mut out: Vec<u8> = Vec::new();
-    let opts = ChatOptions {
-        interactive: false,
-        ..terminal_opts("long chat")
-    };
-    let mut script = Cursor::new(b"/compact\n/compact\n/compact\n/compact\n/compact\n".to_vec());
-    let summary = run_chat(&backend, opts, &mut script, Some(&mut out));
-    let text = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    let addr = &mock.addr;
-    assert_eq!(
-        lines,
-        [
-            "compacted session `long chat` in the daemon: 8 -> 3 message(s), ~2.1k -> ~420 tokens; summarized by synthetic/synthetic-1; the active work frame carried over".to_string(),
-            "compacted session `long chat` in the daemon: 3 -> 2 message(s), ~420 -> ~300 tokens; mechanical summary, no model wrote it: no credential".to_string(),
-            "compacted session `long chat` in the daemon: 2 -> 2 message(s), ~300 -> ~280 tokens; summarized by synthetic-2, but part of the summary is mechanical (one pass failed)".to_string(),
-            format!("compact: the daemon has no compaction endpoint yet (daemon at {addr}), so nothing changed; it still compacts session `long chat` itself before a turn passes 144k tokens"),
-            "compact error: HTTP 409: lane `outward` has no model".to_string(),
-        ]
-    );
-    let asked = mock.posts_to("/v1/sessions/long%20chat/compact");
-    assert_eq!(asked.len(), 5);
-    assert_eq!(asked[0].body, json!({"lane": "outward", "trust": "family"}));
-    assert_eq!(
-        std::fs::read_to_string(&history).unwrap(),
-        before,
-        "the chat left the daemon's session to the daemon"
-    );
-    let modes: Vec<&Value> = summary.transcript.iter().map(|t| &t["mode"]).collect();
-    assert_eq!(
-        modes,
-        [
-            &json!("model"),
-            &json!("mechanical"),
-            &json!("partial"),
-            &Value::Null,
-            &Value::Null
-        ]
-    );
-    assert_eq!(summary.transcript[2]["summary"]["model"], "synthetic-2");
-    assert_eq!(summary.transcript[3]["ok"], false);
-    assert_eq!(summary.transcript[4]["ok"], false);
-}
-
-#[test]
 fn reflect_reports_what_it_kept_offline_and_beside_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -1584,7 +1479,7 @@ fn a_session_id_with_spaces_reaches_the_daemon_encoded() {
 // ---- Beside a real daemon ------------------------------------------------------------------------
 
 #[test]
-fn beside_a_real_daemon_turns_compaction_and_reflection_go_through_its_control_api() {
+fn beside_a_real_daemon_turns_and_reflection_go_through_its_control_api() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let served = Arc::new(Daemon::open(&root).unwrap());
@@ -1604,14 +1499,13 @@ fn beside_a_real_daemon_turns_compaction_and_reflection_go_through_its_control_a
         daemon: &reader,
         client: server.client(),
         addr: server.local_addr().to_string(),
-        summarizer: Summarizer::new(|| Err("the chat needs no model beside a daemon".into())),
     };
     let mut script = String::new();
     for i in 0..4 {
         let words = "the launch checklist ".repeat(40);
         script.push_str(&format!("turn {i}: {words}\n"));
     }
-    script.push_str("/compact\n/reflect\n/status\n");
+    script.push_str("/reflect\n/status\n");
     let mut out: Vec<u8> = Vec::new();
     let opts = ChatOptions {
         interactive: false,
@@ -1630,26 +1524,10 @@ fn beside_a_real_daemon_turns_compaction_and_reflection_go_through_its_control_a
         .filter(|l| l.starts_with("synthetic reply: turn "))
         .count();
     assert_eq!(replies, 4, "{text}");
-    let compact = summary
-        .transcript
-        .iter()
-        .find(|t| t["command"] == "/compact")
-        .unwrap();
-    assert_eq!(compact["ok"], true, "{compact}");
-    assert_eq!(compact["mode"], "model", "{compact}");
-    assert_eq!(compact["data"]["before_messages"], 8, "{compact}");
-    let line = text
-        .lines()
-        .find(|l| l.starts_with("compacted session `launch` in the daemon: 8 -> "))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(
-        line.contains("summarized by synthetic/synthetic-1"),
-        "{line}"
-    );
     let kept = served.read_conversation("launch").unwrap();
-    assert!(
-        kept["message_count"].as_u64().unwrap() < 8,
-        "the daemon's own copy of the conversation is the compacted one: {kept}"
+    assert_eq!(
+        kept["message_count"], 8,
+        "the daemon keeps every message while there is room: {kept}"
     );
     let reflect = summary
         .transcript

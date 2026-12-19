@@ -4,11 +4,10 @@
 //! (h) Trust-tier isolation & anti-spoofing matrix (Family/Friend/Acquaintance/Stranger)
 //! (i) Sub-agent budget pacing & loop-breaker resilience
 //! (j) Secret redaction under adversarial tool outputs (nested JSON + multi-line + hooks + tools)
-//! (k) Compaction fidelity & continuity retention across parallel multi-tool turns
 
 use crate::evals::EvalCaseReport;
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
-use ouro_arc::{ArcStore, KIND_COMMITMENTS, KIND_OBLIGATIONS};
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
 use ouro_core::breaker::{BreakReason, BreakerConfig};
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -16,7 +15,7 @@ use ouro_core::exec::{
     ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use ouro_core::hooks::{FailPolicy, HookAction, HookEvent, HookReturn, HookSpec, Hooks};
-use ouro_core::message::{CompactionKind, ContentBlock, Effect, Message, Role, ToolDescriptor};
+use ouro_core::message::{ContentBlock, Effect, Message, Role, ToolDescriptor};
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, MemoryApprovalStore,
     PolicyDecision, PolicyEngine, verify_answer,
@@ -28,9 +27,8 @@ use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
 use ouro_daemon::credentials::CredentialLookup;
 use ouro_daemon::{CredentialSource, Daemon, DaemonTools, TurnRequest};
 use ouro_mind::{
-    Bundle, CompactionConfig, CompactionContext, CompactionError, Compactor, ContextBudget,
-    DeskKind, DeskRecord, FallbackReason, FlushOutcome, LaneName, MemoryTranscriptSink,
-    PromptInput, TranscriptError, TranscriptSink, assemble, prompt::turn_context_of,
+    Bundle, ContextBudget, DeskKind, DeskRecord, LaneName, PromptInput, assemble,
+    prompt::turn_context_of,
 };
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -233,7 +231,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     let tool_a = ToolDescriptor::new("alpha_read", "Read alpha", json!({"type": "object"}));
     let tool_b = ToolDescriptor::new("beta_write", "Write beta", json!({"type": "object"}));
     let tool_c = ToolDescriptor::new("gamma_search", "Search gamma", json!({"type": "object"}));
-    let budget = ContextBudget::new(200_000, 0.72, 0.92, 4_096);
+    let budget = ContextBudget::new(200_000, 20);
     let msgs = vec![
         Message::user_text("hello"),
         Message::assistant_text("hi"),
@@ -2290,356 +2288,5 @@ pub fn eval_secret_redaction_adversarial_tool_outputs() -> EvalCaseReport {
         id,
         assertions,
         "scrubbed bearer tokens, API keys, vault URLs, and vault-held private keys across nested JSON, multi-line run_turn outputs, PostToolUse hooks, friction files, arc_query, desk_search, and OTLP telemetry",
-    )
-}
-
-// =========================================================================
-// (k) Compaction fidelity & continuity retention across multi-tool turns
-// =========================================================================
-
-struct MultiToolCompactionModel {
-    outage: std::sync::atomic::AtomicBool,
-}
-
-impl ModelExecutor for MultiToolCompactionModel {
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        _cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        if self.outage.load(Ordering::SeqCst) {
-            return Err(ModelError::RateLimited {
-                retry_after_ms: Some(15_000),
-            });
-        }
-        let is_flush = request
-            .system
-            .iter()
-            .any(|s| s.text.contains("beforeTrim memory flush"));
-        let events = if is_flush {
-            vec![
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "mt-flush-1",
-                    "desk_record_write",
-                    json!({"text": "Decision DEC-881: keep engine/crates/ouro-mind/src/compaction.rs paired across parallel tool turns"}),
-                ))),
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "mt-flush-2",
-                    "arc_upsert",
-                    json!({
-                        "kind": "obligations",
-                        "id": "obl-9012",
-                        "body": {"id": "obl-9012", "status": "pending", "title": "Ship compaction benchmark"}
-                    }),
-                ))),
-                Ok(ModelEvent::Block(ContentBlock::tool_use(
-                    "mt-flush-3",
-                    "arc_upsert",
-                    json!({
-                        "kind": "commitments",
-                        "id": "commit-4401",
-                        "body": {"id": "commit-4401", "status": "open", "title": "Preserve tool pairing under outage"}
-                    }),
-                ))),
-                Ok(ModelEvent::Stop(StopReason::ToolUse)),
-            ]
-        } else {
-            vec![
-                Ok(ModelEvent::TextDelta(
-                    "Goals: preserve multi-tool continuity. Decisions: DEC-881. Files: engine/crates/ouro-mind/src/compaction.rs, desk/_record/notes/roadmap.md. Obligations: obl-9012, obl-9013, commit-4401.".into(),
-                )),
-                Ok(ModelEvent::Stop(StopReason::EndTurn)),
-            ]
-        };
-        Ok(Box::new(events.into_iter()))
-    }
-}
-
-struct FailingTranscriptSink;
-impl TranscriptSink for FailingTranscriptSink {
-    fn persist(
-        &self,
-        _session_id: &str,
-        _label: &str,
-        _messages: &[Message],
-    ) -> Result<String, TranscriptError> {
-        Err(TranscriptError::Serialize("injected disk full".into()))
-    }
-}
-
-pub fn eval_compaction_fidelity_and_continuity_retention() -> EvalCaseReport {
-    let id = "compaction_fidelity_and_continuity_retention";
-    let mut assertions = 0u32;
-
-    let Ok(dir) = tempfile::tempdir() else {
-        return fail(id, 0, "tempdir failed");
-    };
-    let Ok(bundle) =
-        create_synthetic_bundle(dir.path(), "eval-compact-mt", &FixtureOptions::default())
-    else {
-        return fail(id, 0, "synthetic bundle failed");
-    };
-
-    let build_multi_tool_session = || -> Vec<Message> {
-        let pad = "analysis detail padding text ".repeat(22);
-        let mut msgs = vec![
-            Message::user_text(format!(
-                "Decision DEC-881 for obl-9012 and commit-4401: inspect engine/crates/ouro-mind/src/compaction.rs and desk/_record/notes/roadmap.md. {pad}"
-            )),
-            // Parallel 2-tool assistant call + paired 2-result user message (one oversized output).
-            Message::assistant(vec![
-                ContentBlock::tool_use(
-                    "par-1a",
-                    "read_file",
-                    json!({"path": "engine/crates/ouro-mind/src/compaction.rs"}),
-                ),
-                ContentBlock::tool_use(
-                    "par-1b",
-                    "read_file",
-                    json!({"path": "desk/_record/notes/roadmap.md"}),
-                ),
-            ]),
-            Message::user(vec![
-                ContentBlock::tool_result("par-1a", "X".repeat(9_000), false),
-                ContentBlock::tool_result(
-                    "par-1b",
-                    format!("Roadmap notes for obl-9013 and commit-4401. {pad}"),
-                    false,
-                ),
-            ]),
-            Message::assistant_text(format!("Captured DEC-881 and obl-9012. {pad}")),
-        ];
-        for i in 2..9 {
-            msgs.push(Message::user_text(format!(
-                "Step {i}: verify tool call batch for obl-9013. {pad}"
-            )));
-            msgs.push(Message::assistant(vec![
-                ContentBlock::tool_use(format!("call-{i}-a"), "desk_search", json!({"query": i})),
-                ContentBlock::tool_use(
-                    format!("call-{i}-b"),
-                    "arc_query",
-                    json!({"table": "obligations"}),
-                ),
-            ]));
-            msgs.push(Message::user(vec![
-                ContentBlock::tool_result(
-                    format!("call-{i}-a"),
-                    format!("search {i}: {pad}"),
-                    false,
-                ),
-                ContentBlock::tool_result(
-                    format!("call-{i}-b"),
-                    format!("query {i} error: transient"),
-                    true,
-                ),
-            ]));
-            msgs.push(Message::assistant_text(format!("Finished step {i}. {pad}")));
-        }
-        msgs.push(Message::user_text(
-            "Summarize DEC-881, obl-9012, and commit-4401 status.",
-        ));
-        msgs
-    };
-
-    let clock = Arc::new(ManualClock::new(1_796_600_000_000));
-    let tools = DaemonTools::new(bundle.clone(), clock);
-    let model = MultiToolCompactionModel {
-        outage: std::sync::atomic::AtomicBool::new(false),
-    };
-    let mut cfg = CompactionConfig::new(
-        "outward",
-        "synthetic-outward-1",
-        ContextBudget::new(6_400, 0.72, 0.92, 300),
-    );
-    cfg.summary_max_tokens = 250;
-    cfg.flush_max_tokens = 200;
-    cfg.tool_output_cap_bytes = 2_048;
-
-    let tctx = ToolContext {
-        bundle_id: "eval-compact-mt".into(),
-        session_id: "mt-sess-1".into(),
-        trust: Trust::Family,
-        approved: false,
-        subagent_depth: 0,
-    };
-    let compactor = Compactor::new(&model, &tools, cfg.clone());
-
-    // 1. Transcript persistence failure must abort compaction and leave session bit-for-bit intact.
-    let mut untouched = build_multi_tool_session();
-    let snapshot = untouched.clone();
-    let fail_res = compactor.compact(
-        &mut untouched,
-        &CompactionContext::new(&tctx, &FailingTranscriptSink),
-    );
-    if !matches!(fail_res, Err(CompactionError::Transcript(_))) || untouched != snapshot {
-        return fail(
-            id,
-            assertions,
-            "transcript sink failure did not preserve session intact",
-        );
-    }
-    assertions += 1;
-
-    // 2. LLM compaction over parallel multi-tool turns preserves tool pairing, truncates oversized
-    //    tool output, persists raw transcript, and retains DEC-881/obl-9012/commit-4401.
-    let sink = MemoryTranscriptSink::new();
-    let mut llm_session = build_multi_tool_session();
-    let Ok(report) = compactor.compact(&mut llm_session, &CompactionContext::new(&tctx, &sink))
-    else {
-        return fail(id, assertions, "LLM multi-tool compaction failed");
-    };
-    if !report.triggered
-        || report.passes.is_empty()
-        || report.truncations.is_empty()
-        || sink.stored().is_empty()
-    {
-        return fail(
-            id,
-            assertions,
-            format!("LLM compaction missing expected pass/truncation/transcript: {report:?}"),
-        );
-    }
-    if let Err(err) = check_tool_pairing(&llm_session) {
-        return fail(
-            id,
-            assertions,
-            format!("LLM compaction corrupted tool_use/tool_result pairing: {err}"),
-        );
-    }
-    assertions += 2;
-
-    let diary_ok = DeskRecord::new(&bundle)
-        .entries(DeskKind::Diary)
-        .unwrap_or_default()
-        .iter()
-        .any(|e| {
-            e.content.contains("DEC-881")
-                && e.content
-                    .contains("engine/crates/ouro-mind/src/compaction.rs")
-        });
-    let store = ArcStore::open_bundle(&bundle).ok();
-    let obl_ok = store
-        .as_ref()
-        .and_then(|s| s.get_record(KIND_OBLIGATIONS, "obl-9012").ok().flatten())
-        .is_some();
-    let commit_ok = store
-        .as_ref()
-        .and_then(|s| s.get_record(KIND_COMMITMENTS, "commit-4401").ok().flatten())
-        .is_some();
-    let summary_ok = llm_session.iter().flat_map(|m| m.content.iter()).any(|b| {
-        matches!(
-            b,
-            ContentBlock::CompactionSummary { kind: CompactionKind::Llm, text, .. }
-                if text.contains("DEC-881")
-                    && text.contains("obl-9012")
-                    && text.contains("commit-4401")
-                    && text.contains("engine/crates/ouro-mind/src/compaction.rs")
-        )
-    });
-    let tail_ok = llm_session
-        .last()
-        .is_some_and(|m| m.role == Role::User && m.text().contains("commit-4401"));
-    if !diary_ok || !obl_ok || !commit_ok || !summary_ok || !tail_ok {
-        return fail(
-            id,
-            assertions,
-            format!(
-                "continuity retention failed: diary={diary_ok}, obl={obl_ok}, commit={commit_ok}, summary={summary_ok}, tail={tail_ok}"
-            ),
-        );
-    }
-    assertions += 2;
-
-    // 3. Mechanical fallback under provider outage over multi-tool turns -> zero pairing corruption,
-    //    preserves obligation IDs/file paths/tool names, then upgrades cleanly to Llm on recovery!
-    model.outage.store(true, Ordering::SeqCst);
-    let mut mech_session = build_multi_tool_session();
-    let mech_sink = MemoryTranscriptSink::new();
-    let Ok(mech_report) = compactor.compact(
-        &mut mech_session,
-        &CompactionContext::new(&tctx, &mech_sink),
-    ) else {
-        return fail(id, assertions, "mechanical multi-tool compaction failed");
-    };
-    if let Err(err) = check_tool_pairing(&mech_session) {
-        return fail(
-            id,
-            assertions,
-            format!("mechanical compaction corrupted tool_use/tool_result pairing: {err}"),
-        );
-    }
-    let mech_pass_ok = mech_report.passes.first().is_some_and(|p| {
-        p.kind == CompactionKind::Mechanical
-            && matches!(p.fallback, Some(FallbackReason::ProviderOutage(_)))
-            && p.flush.outcome == FlushOutcome::SkippedProviderUnavailable
-    });
-    let mech_retained = mech_session.iter().flat_map(|m| m.content.iter()).any(|b| {
-        matches!(
-            b,
-            ContentBlock::CompactionSummary { kind: CompactionKind::Mechanical, model: None, text }
-                if text.contains("obl-9012")
-                    && text.contains("engine/crates/ouro-mind/src/compaction.rs")
-                    && text.contains("read_file")
-        )
-    });
-    if !mech_pass_ok || !mech_retained {
-        return fail(
-            id,
-            assertions,
-            format!("mechanical fallback fidelity failed: report={mech_report:?}"),
-        );
-    }
-    assertions += 2;
-
-    // Provider recovers -> grow history with another parallel tool turn and compact again.
-    model.outage.store(false, Ordering::SeqCst);
-    let extra_pad = "post-recovery work log ".repeat(55);
-    for i in 10..17 {
-        mech_session.push(Message::assistant(vec![ContentBlock::tool_use(
-            format!("rec-{i}"),
-            "desk_search",
-            json!({"query": i}),
-        )]));
-        mech_session.push(Message::user(vec![ContentBlock::tool_result(
-            format!("rec-{i}"),
-            format!("recovery result {i}: {extra_pad}"),
-            false,
-        )]));
-        mech_session.push(Message::assistant_text(format!(
-            "post-recovery {i} {extra_pad}"
-        )));
-        mech_session.push(Message::user_text(format!("follow-up {i} {extra_pad}")));
-    }
-    mech_session.push(Message::user_text("Confirm everything survived recovery."));
-    let Ok(rec_report) = compactor.compact(
-        &mut mech_session,
-        &CompactionContext::new(&tctx, &mech_sink),
-    ) else {
-        return fail(id, assertions, "post-recovery compaction failed");
-    };
-    if let Err(err) = check_tool_pairing(&mech_session) {
-        return fail(
-            id,
-            assertions,
-            format!("post-recovery compaction corrupted tool pairing: {err}"),
-        );
-    }
-    if !rec_report
-        .passes
-        .iter()
-        .any(|p| p.kind == CompactionKind::Llm && p.mechanical_inputs >= 1)
-    {
-        return fail(
-            id,
-            assertions,
-            format!("recovery pass did not upgrade Mechanical summary to Llm: {rec_report:?}"),
-        );
-    }
-    assertions += 2;
-
-    pass(
-        id,
-        assertions,
-        "verified atomic transcript-sink guard, parallel tool_use/tool_result pairing across LLM + Mechanical + recovery passes, oversized output truncation, and DEC-881/obl-9012/commit-4401 continuity retention",
     )
 }

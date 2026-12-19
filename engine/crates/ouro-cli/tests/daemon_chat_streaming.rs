@@ -7,7 +7,7 @@
 //! output. Stand-ins answer for a daemon slow to take a turn and for an older daemon, which has
 //! neither endpoint.
 
-use ouro_cli::chat::{ChatBackend, ChatOptions, ChatSummary, Keyboard, Summarizer, run_chat_with};
+use ouro_cli::chat::{ChatBackend, ChatOptions, ChatSummary, Keyboard, run_chat_with};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
@@ -93,7 +93,6 @@ fn beside(reader: &Daemon, client: ControlClient, addr: String) -> ChatBackend<'
         daemon: reader,
         client,
         addr,
-        summarizer: Summarizer::new(|| Err("the chat needs no model beside a daemon".into())),
     }
 }
 

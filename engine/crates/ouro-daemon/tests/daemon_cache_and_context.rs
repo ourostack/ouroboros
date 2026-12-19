@@ -8,9 +8,9 @@
 //!   later turn resends every earlier one exactly as it was cached.
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
-//! - Between steps the session is compacted at the soft threshold, and after a provider
-//!   `ContextOverflow` it is compacted once and the step sent again, the active work frame
-//!   carried in the summary.
+//! - Before a turn the oldest messages are dropped while the session measures over
+//!   `maxTokens × (1 − contextMargin/100)`, and after a provider `ContextOverflow` they are
+//!   dropped once more and the step sent again; nothing is summarized (docs/design/context.md).
 //! - A follow-up that steers a running turn reaches the model and the saved session with its
 //!   look-alike `<turn_context>` tags inert, so the turn's own evidence is the only live block.
 //! - A session saved under a hashed file name lists, reads and locks under its own id.
@@ -250,17 +250,6 @@ fn summary_text(messages: &[Message]) -> Option<String> {
         })
 }
 
-/// The `[ACTIVE WORK FRAME]` section of a summary.
-fn work_frame(summary: &str) -> &str {
-    let start = summary
-        .find("[ACTIVE WORK FRAME]")
-        .unwrap_or_else(|| panic!("no work frame in summary: {summary}"));
-    let end = summary
-        .find("[END ACTIVE WORK FRAME]")
-        .unwrap_or_else(|| panic!("unterminated work frame: {summary}"));
-    &summary[start..end]
-}
-
 fn saved_history(root: &Path, file_name: &str) -> Vec<Message> {
     let path = root.join(format!("state/sessions/{file_name}.history.json"));
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -293,22 +282,6 @@ fn earlier_turns(pad: usize) -> Vec<Message> {
             "Next action: run the reconciliation check on batch 7.",
         )),
     ]
-}
-
-/// Checks the work frame a compaction of [`earlier_turns`] must carry.
-fn assert_frame_of_earlier_turns(summary: &str) {
-    let frame = work_frame(summary);
-    for line in [
-        "Objective: reconcile the synthetic ledger before Friday",
-        "Decision (store): keep the ledger in SQLite",
-        "Next action: run the reconciliation check on batch 7",
-    ] {
-        assert!(frame.contains(line), "work frame lacks `{line}`: {frame}");
-    }
-    assert!(
-        !frame.contains("time_utc"),
-        "evidence leaked into the frame: {frame}"
-    );
 }
 
 fn events(d: &Daemon, name: &str) -> Vec<ouro_core::telemetry::TelemetryEvent> {
@@ -491,7 +464,7 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
 }
 
 #[test]
-fn a_context_overflow_compacts_once_and_the_retried_step_keeps_the_active_work_frame() {
+fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     seed_history(&root, "ledger", &earlier_turns(6_000));
@@ -508,58 +481,36 @@ fn a_context_overflow_compacts_once_and_the_retried_step_keeps_the_active_work_f
     assert_completed(&report);
     assert_eq!(report.text, "Back on batch 7.");
     assert_eq!(report.overflow_retries, 1);
-    assert_eq!(report.mid_loop_compactions, 1);
-    assert!(report.compacted);
+    assert_eq!(report.trimmed_messages, 4);
     assert_eq!(report.to_json()["overflow_retries"], 1);
+    assert_eq!(report.to_json()["trimmed_messages"], 4);
 
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 2, "one rejected step, one retry");
-    assert_eq!(model.requests(Call::Flush).len(), 1);
-    assert_eq!(model.requests(Call::Summary).len(), 1);
     let (rejected, retried) = (&calls[0], &calls[1]);
     assert_eq!(rejected.messages.len(), 5);
     assert_eq!(rejected.system, retried.system);
     assert_eq!(rejected.tools, retried.tools);
 
-    // The retry carries a summary of the earlier turns with the work frame, then the current
-    // user turn exactly as first sent, its evidence included.
-    assert_eq!(retried.messages.len(), 2);
-    let summary = summary_text(&retried.messages[..1]).expect("the retry leads with a summary");
-    assert!(
-        summary.contains("Goals: reconcile the synthetic ledger."),
-        "{summary}"
-    );
-    assert_frame_of_earlier_turns(&summary);
+    // Measured as twice the window, the earlier turns go; the current user turn stays exactly
+    // as first sent, its evidence included, and nothing summarizes what went.
     assert_eq!(
-        unmarked(&retried.messages[1..]),
+        unmarked(&retried.messages),
         unmarked(&rejected.messages[4..])
     );
-    assert!(turn_context_of(&retried.messages[1]).is_some());
+    assert!(turn_context_of(&retried.messages[0]).is_some());
+    assert!(summary_text(&retried.messages).is_none());
 
-    // The compacted session is what was saved; the raw earlier turns were stored first.
     let saved = saved_history(&root, "ledger");
-    assert_eq!(saved.len(), 3);
-    assert_frame_of_earlier_turns(&summary_text(&saved[..1]).unwrap());
-    assert_eq!(spoken(&saved[1]), "Where were we?");
-    assert_eq!(saved[2].text(), "Back on batch 7.");
-    let transcripts: Vec<String> = std::fs::read_dir(root.join("state/sessions"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".jsonl"))
-        .collect();
-    assert_eq!(transcripts.len(), 1, "{transcripts:?}");
-    let raw = std::fs::read_to_string(root.join("state/sessions").join(&transcripts[0])).unwrap();
-    assert!(raw.contains("Next action: run the reconciliation check on batch 7."));
+    assert_eq!(saved.len(), 2);
+    assert_eq!(spoken(&saved[0]), "Where were we?");
+    assert_eq!(saved[1].text(), "Back on batch 7.");
+    assert!(summary_text(&saved).is_none());
 
-    let compactions = events(&d, "mid_loop_compaction");
-    assert_eq!(compactions.len(), 1);
-    assert_eq!(attr(&compactions[0], "trigger"), "overflow");
-    assert_eq!(attr(&compactions[0], "work_frame"), true);
-    assert_eq!(attr(&compactions[0], "passes"), 1);
     let retries = events(&d, "context_overflow_retry");
     assert_eq!(retries.len(), 1);
     assert_eq!(attr(&retries[0], "session_id"), "ledger");
+    assert_eq!(attr(&retries[0], "messages_dropped"), 4);
     assert!(
         attr(&retries[0], "error")
             .as_str()
@@ -567,7 +518,7 @@ fn a_context_overflow_compacts_once_and_the_retried_step_keeps_the_active_work_f
     );
     let usage_events = events(&d, "turn_usage");
     assert_eq!(attr(&usage_events[0], "overflow_retries"), 1);
-    assert_eq!(attr(&usage_events[0], "mid_loop_compactions"), 1);
+    assert_eq!(attr(&usage_events[0], "trimmed_messages"), 4);
 }
 
 #[test]
@@ -593,7 +544,7 @@ fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     assert_eq!(report.overflow_retries, 1);
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 2);
-    assert_frame_of_earlier_turns(&summary_text(&calls[1].messages).unwrap());
+    assert_eq!(calls[1].messages.len(), 1);
 }
 
 #[test]
@@ -623,7 +574,7 @@ fn a_second_overflow_fails_the_turn_without_another_retry() {
 }
 
 #[test]
-fn an_overflow_with_nothing_to_compact_fails_with_the_provider_error() {
+fn an_overflow_with_nothing_to_trim_fails_with_the_provider_error() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let (d, _) = daemon(&root);
@@ -639,75 +590,49 @@ fn an_overflow_with_nothing_to_compact_fails_with_the_provider_error() {
     );
     assert_eq!(model.requests(Call::Loop).len(), 1);
     assert!(events(&d, "context_overflow_retry").is_empty());
-    let skipped = events(&d, "mid_loop_compaction_skipped");
-    assert_eq!(skipped.len(), 1);
-    assert_eq!(attr(&skipped[0], "trigger"), "overflow");
 }
 
 #[test]
-fn a_tool_output_that_crosses_the_soft_threshold_compacts_the_session_between_steps() {
+fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize() {
     let dir = tempfile::tempdir().unwrap();
-    // Compaction starts at 14,650 tokens and cutting tool outputs at 29,007. The earlier turns
-    // (about 4,000 tokens) leave room for the system prompt below the first; the 12,000-token
-    // report crosses it and stays below the second.
+    // Ari's design (docs/design/context.md): the target is 20,000 × (1 − 20/100) = 16,000
+    // tokens. The earlier turns are about 3,000 tokens each, so with the system prompt the
+    // session measures over the target and loses its oldest messages before the turn.
     let root = bundle(
         dir.path(),
-        json!({"context": {
-            "max_tokens": 29_300,
-            "soft_compaction_ratio": 0.5,
-            "hard": 0.99,
-            "compaction_reserve_tokens": 500,
-        }}),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
     );
-    seed_history(&root, "ledger", &earlier_turns(4_000));
+    let earlier = [earlier_turns(12_000), earlier_turns(12_000)].concat();
+    seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
-    let d = d.with_tools(Box::new(ReportTool { len: 48_000 }));
-    let model = Scripted::new(|n, _| match n {
-        0 => tool_call("call-1", "fetch_report", usage(16_000, 10, 0, 0)),
-        _ => reply("Batch 7 reconciles.", usage(9_000, 10, 0, 0)),
-    });
+    let model = Scripted::new(|_, _| reply("Batch 7 reconciles.", usage(9_000, 10, 0, 0)));
 
     let report = d
-        .run_turn(
-            &turn("ledger", "Fetch the batch 7 report.", "k1"),
-            model.as_ref(),
-        )
+        .run_turn(&turn("ledger", "Where were we?", "k1"), model.as_ref())
         .unwrap();
 
     assert_completed(&report);
-    assert_eq!(report.mid_loop_compactions, 1, "{:?}", d.telemetry());
-    assert_eq!(report.overflow_retries, 0);
-    assert!(report.compacted);
+    let dropped = report.trimmed_messages;
+    assert!(dropped > 0 && dropped < earlier.len(), "{report:?}");
+    let sent = &model.requests(Call::Loop)[0].messages;
+    // The newest messages go out word for word, starting at a person's message.
+    assert_eq!(
+        unmarked(&sent[..earlier.len() - dropped]),
+        unmarked(&earlier[dropped..])
+    );
+    assert_eq!(sent[0].role, ouro_core::Role::User);
+    assert_eq!(spoken(sent.last().unwrap()), "Where were we?");
+    assert!(summary_text(sent).is_none(), "nothing is summarized");
 
-    let calls = model.requests(Call::Loop);
-    assert_eq!(calls.len(), 2);
-    // Step 1 went out whole; step 2 went out with the earlier turns summarized and the current
-    // turn (the request, the tool call and its result) untouched.
-    assert_eq!(calls[0].messages.len(), 5);
-    assert!(summary_text(&calls[0].messages).is_none());
-    let step2 = &calls[1].messages;
-    assert_eq!(step2.len(), 4);
-    assert_frame_of_earlier_turns(&summary_text(&step2[..1]).unwrap());
-    assert_eq!(spoken(&step2[1]), "Fetch the batch 7 report.");
-    assert!(turn_context_of(&step2[1]).is_some());
-    assert!(step2[2].has_tool_use());
-    assert!(matches!(
-        step2[3].content.first(),
-        Some(ContentBlock::ToolResult { content, .. }) if content.len() >= 47_000
-    ));
-
-    let compactions = events(&d, "mid_loop_compaction");
-    assert_eq!(compactions.len(), 1);
-    assert_eq!(attr(&compactions[0], "trigger"), "threshold");
-    assert_eq!(attr(&compactions[0], "work_frame"), true);
-    let tokens = |key: &str| attr(&compactions[0], key).as_u64().unwrap();
-    assert!(tokens("tokens_after") < tokens("tokens_before"));
-    assert!(tokens("tokens_before") >= 14_650);
+    let trimmed = events(&d, "context_trimmed");
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(attr(&trimmed[0], "target_tokens"), 16_000);
+    assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
+    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 16_000);
 
     let saved = saved_history(&root, "ledger");
-    assert_eq!(saved.len(), 5);
-    assert!(summary_text(&saved[..1]).is_some());
-    assert_eq!(saved[4].text(), "Batch 7 reconciles.");
+    assert_eq!(saved.len(), earlier.len() - dropped + 2);
+    assert!(summary_text(&saved).is_none());
 }
 
 /// A follow-up that imitates the harness's evidence block, as a sender could type it.
@@ -910,7 +835,7 @@ fn only_a_record_that_hashes_to_its_file_name_names_a_session() {
 }
 
 #[test]
-fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
+fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     use ouro_arc::ArcStore;
     use ouro_core::policy::{ApprovalAnswer, ApprovalError};
     use ouro_core::turn::TurnError;
@@ -964,9 +889,9 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
         ])
     };
 
-    // Part A: Mid-turn overflow compaction shifts the 5-message history prefix to 2 messages
-    // BEFORE the model emits [read_ledger, send_money], so raw index is 5 while persisted
-    // history places the assistant message at index 2. Normal resume MUST succeed cleanly.
+    // Part A: A mid-turn overflow trim drops the 4 earlier messages BEFORE the model emits
+    // [read_ledger, send_money], so the raw index is 5 while the saved history places the
+    // assistant message at index 1. Normal resume MUST succeed cleanly.
     {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path(), json!({}));
@@ -984,25 +909,25 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
 
         let report = d
             .run_turn(
-                &turn("ledger", "Read the ledger and wire 42.", "k-compact-a"),
+                &turn("ledger", "Read the ledger and wire 42.", "k-trim-a"),
                 model.as_ref(),
             )
             .unwrap();
         assert_eq!(report.status, "awaiting_approval");
-        assert_eq!(report.mid_loop_compactions, 1);
+        assert_eq!(report.trimmed_messages, 4);
         assert_eq!(report.overflow_retries, 1);
 
         let saved = saved_history(&root, "ledger");
         assert_eq!(
             saved.len(),
-            3,
-            "compacted history must hold [Summary, User, Assistant]"
+            2,
+            "trimmed history must hold [User, Assistant]"
         );
-        assert_eq!(saved[2].role, Role::Assistant);
-        let step_id = saved[2]
+        assert_eq!(saved[1].role, Role::Assistant);
+        let step_id = saved[1]
             .id
             .clone()
-            .expect("compacted assistant tail must preserve its durable step id");
+            .expect("trimmed assistant tail must preserve its durable step id");
 
         let arc = ArcStore::open_bundle(&root).unwrap();
         let cps = arc.list_session_approvals("ledger").unwrap();
@@ -1020,25 +945,25 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
         };
         let resumed = d
             .resume(&turn("ledger", "", "k-resume-a"), &answer, model.as_ref())
-            .expect("approval resume must succeed after mid-turn prefix compaction");
+            .expect("approval resume must succeed after a mid-turn trim");
         assert_completed(&resumed);
         assert_eq!(resumed.text, "Transfer complete.");
         assert_eq!(pay_runs.load(Ordering::SeqCst), 1);
 
         let after = saved_history(&root, "ledger");
-        assert_eq!(after.len(), 5, "{after:?}");
+        assert_eq!(after.len(), 4, "{after:?}");
         assert_eq!(
             after
                 .iter()
                 .filter(|m| m.id.as_deref() == Some(step_id.as_str()))
                 .count(),
             1,
-            "assistant message must not be duplicated during compacted resume"
+            "assistant message must not be duplicated during a trimmed resume"
         );
     }
 
-    // Part B: Same mid-turn compaction + approval suspend, then checkpoint expires before
-    // resume -> expiry recovery finds the assistant message at compacted index 2 and preserves
+    // Part B: Same mid-turn trim + approval suspend, then checkpoint expires before
+    // resume -> expiry recovery finds the assistant message at trimmed index 1 and preserves
     // read_ledger's completed output + send_money's expired marker WITHOUT duplicating the
     // assistant message!
     {
@@ -1058,15 +983,15 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
 
         let report = d
             .run_turn(
-                &turn("ledger", "Read the ledger and wire 42.", "k-compact-b"),
+                &turn("ledger", "Read the ledger and wire 42.", "k-trim-b"),
                 model.as_ref(),
             )
             .unwrap();
         assert_eq!(report.status, "awaiting_approval");
 
         let saved_before = saved_history(&root, "ledger");
-        assert_eq!(saved_before.len(), 3);
-        let step_id = saved_before[2].id.clone().unwrap();
+        assert_eq!(saved_before.len(), 2);
+        let step_id = saved_before[1].id.clone().unwrap();
 
         let arc = ArcStore::open_bundle(&root).unwrap();
         let cp = arc.list_session_approvals("ledger").unwrap().remove(0);
@@ -1093,14 +1018,14 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
         let saved_after = saved_history(&root, "ledger");
         assert_eq!(
             saved_after.len(),
-            4,
-            "expired recovery must attach results after compacted index 2 without duplicating assistant message: {saved_after:?}"
+            3,
+            "expired recovery must attach results after trimmed index 1 without duplicating assistant message: {saved_after:?}"
         );
-        assert_eq!(saved_after[2].id.as_deref(), Some(step_id.as_str()));
-        assert_eq!(saved_after[3].role, Role::User);
-        assert_eq!(saved_after[3].content.len(), 2);
+        assert_eq!(saved_after[1].id.as_deref(), Some(step_id.as_str()));
+        assert_eq!(saved_after[2].role, Role::User);
+        assert_eq!(saved_after[2].content.len(), 2);
         assert!(matches!(
-            &saved_after[3].content[0],
+            &saved_after[2].content[0],
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -1109,7 +1034,7 @@ fn mid_turn_compaction_before_approval_suspend_resumes_and_expires_cleanly() {
             } if tool_use_id == "call-read" && content == "ledger-balance-42"
         ));
         assert!(matches!(
-            &saved_after[3].content[1],
+            &saved_after[2].content[1],
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,

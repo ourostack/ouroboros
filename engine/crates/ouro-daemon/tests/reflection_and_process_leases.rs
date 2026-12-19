@@ -1,13 +1,10 @@
-//! Three things the daemon keeps true across compactions and processes:
+//! Two things the daemon keeps true across reflections and processes:
 //!
-//! * A promise the agent makes after a compaction is new to reflection: reflecting opens its
-//!   obligation once, and reflecting again opens nothing. With `reflection.auto` on, the daemon
-//!   reflects on its own after a quiet spell and before a compaction summarizes turns.
+//! * With `reflection.auto` on, the daemon reflects on its own after a quiet spell, opens each
+//!   promise's obligation once, and reflecting again opens nothing.
 //! * Opening a bundle another live daemon process uses leaves that daemon's running sub-agents
 //!   running. Only a child whose process is gone reads `interrupted`, and it does once that
 //!   process stops.
-//! * `POST /v1/sessions/:id/compact` compacts inside the session's lock, with the lane's model,
-//!   and says what it did.
 //!
 //! The sibling daemon is a real second process: this test binary, run again on its own helper.
 
@@ -16,19 +13,15 @@
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Trust, Usage,
+    ModelStream, Role, StopReason, Usage,
 };
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{
-    ControlClient, ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest,
-};
-use ouro_mind::LaneName;
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longer than any check here should take; a wait this long means the test is broken.
@@ -124,70 +117,6 @@ fn obligations_for(store: &ArcStore, content: &str) -> usize {
         .count()
 }
 
-#[test]
-fn a_promise_made_after_a_compaction_opens_its_obligation_exactly_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = Daemon::open(bundle(dir.path(), json!({}))).unwrap();
-    let session = "chat-offsite";
-    say(
-        &daemon,
-        session,
-        &long("We are planning the team offsite for March."),
-    );
-    say(
-        &daemon,
-        session,
-        &long("The venue holds forty people. [agenda]"),
-    );
-    say(&daemon, session, &long("Catering is sorted."));
-    say(&daemon, session, &long("Travel is booked for everyone."));
-
-    let first = daemon.reflect_session(session).unwrap();
-    assert_eq!(first.promises.len(), 1, "{first:?}");
-    assert_eq!(first.promises[0].quoted_snippet, AGENDA);
-    assert_eq!(first.promises[0].turn_index, 3);
-    assert_eq!(first.obligations_opened, vec![first.promises[0].id.clone()]);
-    // Eight messages so far: turns 0 to 7.
-    let high_water = 7;
-
-    let compacted = daemon
-        .compact_session(session, LaneName::Outward, Trust::Friend, None)
-        .unwrap();
-    assert_eq!(compacted["compacted"], true, "{compacted}");
-    assert!(
-        compacted["after_messages"].as_u64() < compacted["before_messages"].as_u64(),
-        "{compacted}"
-    );
-    assert_eq!(compacted["mode"], "mechanical", "{compacted}");
-    assert!(
-        !compacted["why"].as_str().unwrap_or_default().is_empty(),
-        "{compacted}"
-    );
-
-    // The history is shorter now, but the next turns are numbered past every turn before.
-    say(&daemon, session, "One more thing for the offsite. [room]");
-    let second = daemon.reflect_session(session).unwrap();
-    let room = second
-        .promises
-        .iter()
-        .find(|p| p.quoted_snippet == ROOM)
-        .unwrap_or_else(|| panic!("the promise after the compaction was read: {second:?}"));
-    assert!(room.turn_index > high_water, "{second:?}");
-    assert_eq!(second.obligations_opened, vec![room.id.clone()]);
-    assert!(
-        second.promises.iter().all(|p| p.quoted_snippet != AGENDA),
-        "the compaction summary holds no promise to read again: {second:?}"
-    );
-
-    let third = daemon.reflect_session(session).unwrap();
-    assert!(third.obligations_opened.is_empty(), "{third:?}");
-    assert!(third.episodes_saved.is_empty(), "{third:?}");
-
-    let store = daemon.arc_store().unwrap();
-    assert_eq!(obligations_for(&store, AGENDA), 1);
-    assert_eq!(obligations_for(&store, ROOM), 1);
-}
-
 /// The `trigger` of every `session_reflected` event so far.
 fn reflection_triggers(daemon: &Daemon) -> Vec<String> {
     daemon
@@ -199,7 +128,7 @@ fn reflection_triggers(daemon: &Daemon) -> Vec<String> {
 }
 
 #[test]
-fn with_auto_reflection_on_the_daemon_reflects_after_a_quiet_spell_and_before_a_compaction() {
+fn with_auto_reflection_on_the_daemon_reflects_after_a_quiet_spell() {
     let dir = tempfile::tempdir().unwrap();
     let auto = json!({"reflection": {"auto": true, "idleSeconds": 0}});
     let daemon = Daemon::open(bundle(dir.path(), auto)).unwrap();
@@ -223,13 +152,6 @@ fn with_auto_reflection_on_the_daemon_reflects_after_a_quiet_spell_and_before_a_
         "no one asked to reflect"
     );
     assert!(reflection_triggers(&daemon).contains(&"idle".to_string()));
-
-    let compacted = daemon
-        .compact_session(session, LaneName::Outward, Trust::Friend, None)
-        .unwrap();
-    assert_eq!(compacted["compacted"], true, "{compacted}");
-    assert!(daemon.settle_reflections(PATIENCE));
-    assert!(reflection_triggers(&daemon).contains(&"compaction".to_string()));
 
     say(&daemon, session, "One more thing for the offsite. [room]");
     assert!(daemon.settle_reflections(PATIENCE));
@@ -518,96 +440,4 @@ fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_inte
     );
     assert_eq!(status["status"], "interrupted", "{status}");
     assert_eq!(record(&store, &live)["state"], "interrupted");
-}
-
-/// The synthetic model, counting the calls it answers.
-struct Counted(AtomicUsize);
-
-impl ModelExecutor for Counted {
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        SyntheticModel.complete(request, cancel)
-    }
-}
-
-#[test]
-fn compact_through_the_control_api_waits_for_the_session_lock_and_says_what_it_did() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = Arc::new(Daemon::open(bundle(dir.path(), json!({}))).unwrap());
-    let session = "chat-long";
-    for line in [
-        "We are planning the team offsite for March.",
-        "The venue holds forty people.",
-        "Catering is sorted.",
-    ] {
-        say(&daemon, session, &long(line));
-    }
-    let lane_model = Arc::new(Counted(AtomicUsize::new(0)));
-    let mut server = ControlServer::start(
-        Arc::clone(&daemon),
-        Arc::clone(&lane_model) as Arc<dyn ModelExecutor>,
-        None,
-        ControlConfig {
-            write_descriptor: false,
-            ..ControlConfig::default()
-        },
-    )
-    .unwrap();
-    let client = ControlClient::new(server.base_url(), server.bearer_token());
-
-    let lock = daemon.session_lock(session);
-    let held = lock.lock().unwrap();
-    let (done, finished) = mpsc::channel();
-    let caller = {
-        let client = client.clone();
-        std::thread::spawn(move || {
-            let result = client.compact_session(session, LaneName::Outward, Trust::Friend);
-            done.send(Instant::now()).unwrap();
-            result
-        })
-    };
-    // A turn holds the session: the compaction waits for it.
-    assert!(
-        finished.recv_timeout(Duration::from_millis(400)).is_err(),
-        "compacted while the session was locked"
-    );
-    let released = Instant::now();
-    drop(held);
-    let returned = finished.recv_timeout(PATIENCE).unwrap();
-    assert!(returned >= released);
-    let data = caller.join().unwrap().unwrap();
-
-    assert_eq!(data["session"], session);
-    assert_eq!(data["compacted"], true, "{data}");
-    assert_eq!(data["before_messages"], 6, "{data}");
-    assert!(data["after_messages"].as_u64().unwrap() < 6, "{data}");
-    assert!(
-        data["after_tokens"].as_u64().unwrap() <= data["before_tokens"].as_u64().unwrap(),
-        "{data}"
-    );
-    // The lane's own model wrote the summary.
-    assert_eq!(data["mode"], "model", "{data}");
-    assert_eq!(data["why"], Value::Null, "{data}");
-    assert_eq!(data["lane"], "outward");
-    assert_eq!(data["model"], "synthetic-1");
-    assert!(lane_model.0.load(Ordering::SeqCst) > 0);
-    assert!(
-        !data["transcripts"].as_array().unwrap().is_empty(),
-        "{data}"
-    );
-
-    // An unknown lane is refused before anything is touched.
-    let (status, refused) = client
-        .post_turn(
-            &format!("/v1/sessions/{session}/compact"),
-            &json!({"lane": "sideways"}),
-        )
-        .unwrap();
-    assert_eq!(status, 400, "{refused}");
-    assert_eq!(refused["error"]["code"], "invalid_lane", "{refused}");
-    server.shutdown();
 }

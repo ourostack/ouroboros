@@ -13,14 +13,12 @@
 //!
 //! Every claim carries its provenance: the session, the turn and the words as written. Turns are
 //! stable sequence numbers (`first_turn` numbers `messages[0]`): each message is the turn after
-//! the one before it and a compaction summary stands for every turn it replaced
-//! ([`crate::compaction::message_turns`]), so compacting a session never renumbers the turns
-//! after it. Times come only from the harness's `<turn_context>` blocks, never from text anyone
+//! the one before it, and a compaction summary an older session still holds stands for every
+//! turn it replaced ([`crate::context::message_turns`]). Times come only from the harness's `<turn_context>` blocks, never from text anyone
 //! wrote. Turns an episode already covers are not distilled again and content already remembered
-//! is recognized by its fingerprint, so reflecting twice never remembers anything twice, and a
-//! turn said after a compaction is always new.
+//! is recognized by its fingerprint, so reflecting twice never remembers anything twice.
 
-use crate::compaction::message_turns;
+use crate::context::message_turns;
 use crate::extract::{
     ActiveWorkFrame, active_work_frame, defuse_work_frame_markers, extract_obligation_ids,
     strip_work_frames,
@@ -95,12 +93,11 @@ pub struct ReflectionWindow<'a> {
     /// The session the messages belong to. Episodes and promises cite it; it must not be empty.
     pub session_id: &'a str,
     /// The session's turn number of `messages[0]`. Later messages count on from it, a
-    /// compaction summary counting every turn it replaced: pass 0 with a session's whole saved
-    /// history and every turn keeps its number however often the session was compacted.
+    /// compaction summary an older session holds counting every turn it replaced.
     pub first_turn: u64,
     pub messages: &'a [Message],
-    /// The work frame as of the last message (a compaction pass's `work_frame`), when the caller
-    /// has it: it carries the objective from before the window.
+    /// The work frame as of the last message, when the caller has it: it carries the objective
+    /// from before the window.
     pub frame: Option<&'a ActiveWorkFrame>,
     /// Trust of turns that carry no harness `<turn_context>`. The agent's own private sessions
     /// pass [`Trust::Family`]; left unset, such turns have unknown trust and never shape the
@@ -4026,95 +4023,6 @@ mod tests {
     use super::*;
 
     const NOON: u64 = 1_765_454_400_000; // 2025-12-11T12:00:00Z, a Thursday
-
-    /// Reflects `history` as a whole session and keeps what it stores in `store`.
-    fn reflect_into(store: &mut Vec<EpisodeRecord>, history: &[Message]) -> Reflection {
-        let window = ReflectionWindow::new("chat:sam", 0, history, NOON);
-        let reflection = reflect(&window, store, &ReflectionConfig::default()).unwrap();
-        store.extend(reflection.episodes.iter().map(EpisodeDraft::to_record));
-        reflection
-    }
-
-    #[test]
-    fn a_promise_made_after_a_compaction_is_new_and_reflected_exactly_once() {
-        use crate::budget::ContextBudget;
-        use crate::compaction::{CompactionConfig, CompactionContext, Compactor};
-        use crate::testing::{RecordingTools, ScriptedModel, tool_context};
-        use crate::transcript::MemoryTranscriptSink;
-
-        let mut history = Vec::new();
-        for i in 0..10 {
-            history.push(Message::user_text(format!(
-                "Question {i} about the venue. {}",
-                "Some context. ".repeat(30)
-            )));
-            history.push(Message::assistant_text(format!(
-                "Answer {i}. I'll send the venue list by Friday. {}",
-                "Some detail. ".repeat(30)
-            )));
-        }
-        let mut store = Vec::new();
-        let first = reflect_into(&mut store, &history);
-        assert_eq!(first.episodes.len(), 1);
-        assert_eq!(first.episodes[0].turns, TurnRange { first: 0, last: 19 });
-
-        // The provider is down, so the compaction is mechanical and makes no call.
-        let model = ScriptedModel::failing(ModelError::Unavailable("down".into()));
-        let tools = RecordingTools::new(&[]);
-        let mut config =
-            CompactionConfig::new("outward", "m", ContextBudget::new(1_200, 0.5, 0.9, 0));
-        config.summary_max_tokens = 100;
-        let compactor = Compactor::new(&model, &tools, config);
-        let tool_ctx = tool_context();
-        let sink = MemoryTranscriptSink::new();
-        let seen = std::cell::RefCell::new(Vec::new());
-        let observe = |session: &[Message]| seen.borrow_mut().push(session.len());
-        let mut ctx = CompactionContext::new(&tool_ctx, &sink);
-        ctx.on_compact = Some(&observe);
-        let report = compactor.compact(&mut history, &ctx).unwrap();
-        assert!(!report.passes.is_empty(), "{report:?}");
-        assert_eq!(
-            seen.into_inner(),
-            vec![20],
-            "the hook sees the whole session first"
-        );
-        assert!(history.len() < 20);
-        // The turns left after the summary keep their numbers.
-        let turns = message_turns(0, &history).unwrap();
-        assert_eq!(turns.last(), Some(&(19, 19)));
-        assert_eq!(turns[0].0, 0);
-
-        history.push(Message::user_text("Can you also book the room?"));
-        history.push(Message::assistant_text("I'll book the room by Monday."));
-        let second = reflect_into(&mut store, &history);
-        assert_eq!(second.episodes.len(), 1, "{:?}", second.skipped);
-        assert_eq!(
-            second.episodes[0].turns,
-            TurnRange {
-                first: 20,
-                last: 21
-            }
-        );
-        let promises: Vec<(&str, u64)> = second
-            .promises
-            .iter()
-            .map(|p| (p.quoted_snippet.as_str(), p.turn_index))
-            .collect();
-        assert_eq!(promises, vec![("I'll book the room by Monday.", 21)]);
-        assert!(
-            second
-                .skipped
-                .iter()
-                .any(|s| s.reason == SkipReason::AlreadyReflected),
-            "{:?}",
-            second.skipped
-        );
-
-        let third = reflect_into(&mut store, &history);
-        assert!(third.episodes.is_empty(), "{:?}", third.episodes);
-        assert!(third.promises.is_empty());
-        assert_eq!(store.len(), 2);
-    }
 
     #[test]
     fn turns_map_to_the_messages_that_stand_for_them() {

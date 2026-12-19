@@ -9,13 +9,11 @@
 //! | `turnStart` | before a user turn reaches the model | the sense it came from | yes: the turn ends with the reason |
 //! | `preToolUse` | before a tool runs | the tool name | yes: the tool does not run |
 //! | `postToolUse` | after a tool runs | the tool name | yes: its output is replaced |
-//! | `preCompact` | before compaction trims history | `auto` or `manual` | yes, unless the window is already full |
 //! | `turnEnd` | when a turn that reached the model ends | the sense | no |
 //! | `sessionEnd` | when a host closes a session | the session id | no |
 //!
 //! Claude Code and Copilot CLI event names load as aliases: `UserPromptSubmit` and
-//! `userPromptSubmitted` are `turnStart`, `Stop` and `agentStop` are `turnEnd`, `PreCompact` is
-//! `preCompact`, and so on.
+//! `userPromptSubmitted` are `turnStart`, `Stop` and `agentStop` are `turnEnd`, and so on.
 //!
 //! # Config
 //!
@@ -31,7 +29,7 @@
 //!
 //! A command hook reads one JSON object on stdin: `event`, `subject` and `input`, plus the
 //! fields Claude Code and Copilot CLI hooks read (`hook_event_name`, `session_id`, `tool_name`,
-//! `tool_input`, `tool_response`, `prompt`, `trigger`). Secrets are redacted from all of it.
+//! `tool_input`, `tool_response`, `prompt`). Secrets are redacted from all of it.
 //! The hook answers through its exit code and stdout:
 //!
 //! * Exit 0 with empty stdout allows.
@@ -41,8 +39,7 @@
 //!   `updatedInput`, `additionalContext`), `decision`/`reason` and `continue`/`stopReason`
 //!   work, and so do Copilot CLI's `permissionDecision`, `modifiedArgs`, `modifiedResult` and
 //!   `additionalContext`. When the object follows progress lines, the last line is read.
-//! * Exit 0 with plain text adds that text as context on `sessionStart`, `turnStart` and
-//!   `preCompact`.
+//! * Exit 0 with plain text adds that text as context on `sessionStart` and `turnStart`.
 //! * Exit 2 blocks, with stderr as the reason.
 //! * Any other exit, a timeout or unreadable output is a failure, which `fail_policy` settles:
 //!   `fail_closed` (the default) blocks, `fail_open` carries on.
@@ -89,17 +86,14 @@ pub enum HookEvent {
         alias = "agentStop"
     )]
     TurnEnd,
-    #[serde(rename = "preCompact", alias = "PreCompact", alias = "beforeCompact")]
-    PreCompact,
 }
 
 impl HookEvent {
-    pub const ALL: [HookEvent; 7] = [
+    pub const ALL: [HookEvent; 6] = [
         Self::SessionStart,
         Self::TurnStart,
         Self::PreToolUse,
         Self::PostToolUse,
-        Self::PreCompact,
         Self::TurnEnd,
         Self::SessionEnd,
     ];
@@ -113,7 +107,6 @@ impl HookEvent {
             Self::PostToolUse => "postToolUse",
             Self::TurnStart => "turnStart",
             Self::TurnEnd => "turnEnd",
-            Self::PreCompact => "preCompact",
         }
     }
 
@@ -127,34 +120,24 @@ impl HookEvent {
             Self::PostToolUse => "PostToolUse",
             Self::TurnStart => "UserPromptSubmit",
             Self::TurnEnd => "Stop",
-            Self::PreCompact => "PreCompact",
         }
     }
 
     /// Whether a hook on this event can stop what happens next. On the others a block is
     /// recorded and ignored, and a failure never blocks.
     pub fn can_block(self) -> bool {
-        matches!(
-            self,
-            Self::PreToolUse | Self::PostToolUse | Self::TurnStart | Self::PreCompact
-        )
+        matches!(self, Self::PreToolUse | Self::PostToolUse | Self::TurnStart)
     }
 
     /// Whether plain text on stdout is context for the model rather than bad output.
     fn text_is_context(self) -> bool {
-        matches!(
-            self,
-            Self::SessionStart | Self::TurnStart | Self::PreCompact
-        )
+        matches!(self, Self::SessionStart | Self::TurnStart)
     }
 
     /// Whether a Claude Code or Copilot CLI matcher means the same thing here. Theirs match a
-    /// tool name or the compaction trigger on these events, and a session source elsewhere.
+    /// tool name on these events, and a session source elsewhere.
     fn honors_foreign_matcher(self) -> bool {
-        matches!(
-            self,
-            Self::PreToolUse | Self::PostToolUse | Self::PreCompact
-        )
+        matches!(self, Self::PreToolUse | Self::PostToolUse)
     }
 
     /// Reads an event name or one of its aliases.
@@ -200,7 +183,7 @@ pub struct HookReturn {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookSpec {
     pub event: HookEvent,
-    /// Tool name, sense or trigger; a trailing `*` matches a prefix and `|` separates
+    /// Tool name, sense or session id; a trailing `*` matches a prefix and `|` separates
     /// alternatives. Absent or `*` matches everything.
     #[serde(default)]
     pub matcher: Option<String>,
@@ -788,9 +771,6 @@ impl Hooks {
                 if let Some(prompt) = input.get("prompt") {
                     map.insert("prompt".into(), prompt.clone());
                 }
-            }
-            HookEvent::PreCompact => {
-                map.insert("trigger".into(), json!(subject));
             }
             HookEvent::SessionStart | HookEvent::SessionEnd | HookEvent::TurnEnd => {}
         }
