@@ -117,8 +117,6 @@ const prowlarr = (path, opts = {}) => req(PROWLARR.url, `/api/v1${path}`, { key:
 
 // ------------------------------------------------------------------ mapping
 
-// Jellyseerr media status codes.
-const MEDIA_STATUS = { 1: "unknown", 2: "pending", 4: "partially_available", 5: "available" }
 const REQUEST_STATUS = { 1: "pending_approval", 2: "approved", 3: "declined", 4: "failed" }
 
 const TMDB_GENRES = {
@@ -134,12 +132,11 @@ function genreNames(item) {
   return ids.map((id) => TMDB_GENRES[id]).filter(Boolean)
 }
 
-// Jellyseerr's media status 3 only means Sonarr/Radarr track the title; it says nothing about
-// a download or a request. Name what is actually known so nobody reads it as "processing".
-function shelfStateOf(kind, info) {
-  if (info.status === 3) return info.downloadStatus?.length ? "downloading" : `in_${kind === "series" ? "sonarr" : "radarr"}_not_downloading`
-  return MEDIA_STATUS[info.status] ?? "not_on_shelf"
-}
+// Shelf state comes from Radarr/Sonarr as read now (a file on disk, else a queue row), never from Jellyseerr's
+// cached media status, which on 2026-12-19 still said The Trouble With Harry was downloading after it was imported.
+const shelfStateOf = (c) => (!c ? "not_on_shelf" : c.has_file ? "available" : c.queued ? "downloading" : `in_${c.source}_not_downloading`)
+const shelfOf = (library, kind, tmdbId, tvdbId) => (!library ? "unknown_library_unreadable"
+  : shelfStateOf(library.find((c) => c.kind === kind && ((tmdbId && c.tmdb_id === tmdbId) || (tvdbId && c.tvdb_id === tvdbId)))))
 
 // A request exists only if Jellyseerr lists one; the media status is not a request.
 function requestStateOf(info) {
@@ -148,11 +145,11 @@ function requestStateOf(info) {
   return REQUEST_STATUS[info.requests[info.requests.length - 1].status] ?? "requested"
 }
 
-export function shelfItem(item) {
+export function shelfItem(item, library) {
   const kind = item.mediaType === "tv" ? "series" : item.mediaType === "movie" ? "movie" : (item.firstAirDate ? "series" : "movie")
   const date = item.releaseDate ?? item.firstAirDate ?? ""
   const info = item.mediaInfo ?? {}
-  const status = shelfStateOf(kind, info)
+  const status = shelfOf(library, kind, item.id, info.tvdbId)
   return {
     title: item.title ?? item.name ?? null,
     year: date ? Number(date.slice(0, 4)) : null,
@@ -162,7 +159,7 @@ export function shelfItem(item) {
     genres: genreNames(item),
     overview: typeof item.overview === "string" ? item.overview.slice(0, 400) : null,
     // The two fields that stop a second call:
-    on_shelf: status === "available" || status === "partially_available",
+    on_shelf: library ? status === "available" : null,
     shelf_state: status,
     request_state: requestStateOf(info),
     sonarr_id: kind === "series" ? (info.externalServiceId ?? null) : null,
@@ -236,10 +233,22 @@ function rankCandidates(term, items) {
 }
 
 // has_file and monitored let a reject_file be checked afterwards: file gone, still monitored, so a better copy comes.
-const libraryCandidate = (kind, i) => ({ kind, source: kind === "series" ? "sonarr" : "radarr", service_id: i.id, title: i.title,
-  year: i.year ?? null, tmdb_id: i.tmdbId ?? null, tvdb_id: i.tvdbId ?? null, in_library: true,
+const libraryCandidate = (kind, i, queued) => ({ kind, source: kind === "series" ? "sonarr" : "radarr", service_id: i.id, title: i.title,
+  year: i.year ?? null, tmdb_id: i.tmdbId ?? null, tvdb_id: i.tvdbId ?? null, in_library: true, queued,
   has_file: kind === "series" ? (i.statistics?.episodeFileCount ?? 0) > 0 : i.hasFile === true, monitored: i.monitored === true,
   overview: typeof i.overview === "string" ? i.overview : null })
+
+// Radarr's and Sonarr's titles and queues, read now. One being down is a note, not a hidden half; both down throws.
+export async function readLibrary(kind = "any") {
+  const read = async (k) => {
+    const [list, queue] = await Promise.all([arrFor(k)(k === "series" ? "/series" : "/movie"), itemQueue(k)])
+    return (Array.isArray(list) ? list : []).map((i) => libraryCandidate(k, i, queue.some((r) => (r.seriesId ?? r.movieId) === i.id)))
+  }
+  const settled = await Promise.allSettled(kind === "any" ? [read("series"), read("movie")] : [read(kind)])
+  if (settled.every((r) => r.status === "rejected")) throw settled[0].reason
+  return Object.defineProperty(settled.flatMap((r) => (r.status === "fulfilled" ? r.value : [])), "notes",
+    { value: settled.flatMap((r) => (r.status === "rejected" ? [`library_unavailable: ${r.reason?.message ?? r.reason}`] : [])) })
+}
 
 // Subject matching. People name a film by what it is about as often as by its title: on 2026-11-19 Ari asked for
 // "that new holmes documentary", which was Radarr 1061, You Can See Everything, and a title-only search said it had
@@ -268,16 +277,9 @@ function subjectMatches(term, items, titled) {
 // Every library item whose title matches, best first. Sonarr and Radarr are the
 // source of truth for what is tracked; Jellyfin (when configured) adds what is
 // on the shelf and marks items it shares with them.
-export async function findLibraryCandidates(term, kind = "any") {
-  const jobs = []
-  if (kind !== "movie") jobs.push(sonarr("/series").then((l) => (Array.isArray(l) ? l : []).map((i) => libraryCandidate("series", i))))
-  if (kind !== "series") jobs.push(radarr("/movie").then((l) => (Array.isArray(l) ? l : []).map((i) => libraryCandidate("movie", i))))
-  // One service being down must not hide the other's matches; say which failed.
-  const settled = await Promise.allSettled(jobs)
-  const notes = []
-  for (const r of settled) if (r.status === "rejected") notes.push(`library_unavailable: ${r.reason?.message ?? r.reason}`)
-  if (settled.every((r) => r.status === "rejected")) throw settled[0].reason
-  let items = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []))
+export async function findLibraryCandidates(term, kind = "any", library) {
+  const tracked = library ?? await readLibrary(kind)
+  const items = [...tracked], notes = [...tracked.notes]
   if (JELLYFIN.url && JELLYFIN.apiKey) {
     try {
       const body = await req(JELLYFIN.url, "/Items", { key: JELLYFIN.apiKey, header: "X-Emby-Token",
@@ -288,7 +290,7 @@ export async function findLibraryCandidates(term, kind = "any") {
         const twin = items.find((i) => i.kind === k && ((tmdb && i.tmdb_id === tmdb) || normalizeTitle(i.title) === normalizeTitle(j.Name)))
         if (twin) twin.in_jellyfin = true
         else items.push({ kind: k, source: "jellyfin", service_id: null, jellyfin_id: j.Id ?? null, title: j.Name, year: j.ProductionYear ?? null,
-          tmdb_id: tmdb, tvdb_id: null, in_library: true, in_jellyfin: true })
+          tmdb_id: tmdb, tvdb_id: null, in_library: true, in_jellyfin: true, has_file: true })
       }
     } catch (e) {
       notes.push(`jellyfin_unavailable: ${e.message}`)
@@ -312,8 +314,8 @@ export async function lookupCandidates(term, kind = "any") {
 }
 
 // In-library candidates first; the lookup fallback only when there are none.
-export async function resolveTitle(term, kind = "any") {
-  const library = await findLibraryCandidates(term, kind)
+export async function resolveTitle(term, kind = "any", tracked) {
+  const library = await findLibraryCandidates(term, kind, tracked)
   if (library.length) return { library_matches: library, lookup_candidates: [], not_in_library: false, notes: library.notes ?? [] }
   const lookup = (await lookupCandidates(term, kind)).filter((c) => !c.in_library).map((c) => ({ ...c, not_in_library: true }))
   return { library_matches: [], lookup_candidates: lookup, not_in_library: true, notes: [] }
@@ -325,6 +327,7 @@ export async function mediaSearch(a) {
   const kind = a.kind ?? "any"
   const limit = Math.min(Math.max(a.limit ?? 12, 1), 20)
   const onShelf = a.on_shelf // true | false | undefined(any)
+  const library = await readLibrary(kind).catch(() => null)
   let raw = []
   let source
 
@@ -361,9 +364,7 @@ export async function mediaSearch(a) {
         const body = await seerr(p, { query: q })
         const results = body.results ?? []
         raw.push(...results.map((r) => ({ ...r, mediaType: isTv ? "tv" : "movie" })))
-        const matchesSoFar = raw
-          .map((r) => (r.mediaInfo?.status === 5 || r.mediaInfo?.status === 4))
-          .filter((hit) => hit === (onShelf === true)).length
+        const matchesSoFar = raw.filter((r) => shelfItem(r, library).on_shelf === onShelf).length
         if (results.length === 0 || page >= (body.totalPages ?? 1) || matchesSoFar >= limit) break
       }
     }
@@ -371,16 +372,15 @@ export async function mediaSearch(a) {
 
   // Partial and typo-tolerant library match, so a half-remembered title still
   // finds what is tracked. Lookup candidates appear only when the library has none.
-  const resolution = a.query ? await resolveTitle(a.query, kind).catch((e) => ({ library_matches: [], lookup_candidates: [], not_in_library: null, notes: [`title_resolution_failed: ${e.message}`] })) : null
+  const resolution = a.query ? await resolveTitle(a.query, kind, library ?? undefined).catch((e) => ({ library_matches: [], lookup_candidates: [], not_in_library: null, notes: [`title_resolution_failed: ${e.message}`] })) : null
 
-  let items = raw.filter((r) => r.mediaType !== "person").map(shelfItem)
+  let items = raw.filter((r) => r.mediaType !== "person").map((r) => shelfItem(r, library && [...library, ...(resolution?.library_matches ?? [])]))
   if (kind !== "any") items = items.filter((i) => i.kind === kind)
   if (a.year_range) {
     const [lo, hi] = a.year_range
     items = items.filter((i) => i.year && (!lo || i.year >= lo) && (!hi || i.year <= hi))
   }
-  if (onShelf === true) items = items.filter((i) => i.on_shelf)
-  if (onShelf === false) items = items.filter((i) => !i.on_shelf)
+  if (onShelf !== undefined) items = items.filter((i) => i.on_shelf === onShelf)
   if (a.sort === "release_year") items.sort((x, y) => (y.year ?? 0) - (x.year ?? 0))
 
   return {
@@ -426,7 +426,9 @@ async function findExistingRequest(tmdbId, kind) {
   return null
 }
 
-async function mediaRequest(a) {
+const shelfOfTitle = async (kind, media) => shelfOf(await readLibrary(kind).catch(() => null), kind, media?.tmdbId, media?.tvdbId)
+
+export async function mediaRequest(a) {
   let tmdbId = a.tmdb_id
   let kind = a.kind ?? "movie"
   let resolvedTitle = a.title ?? null
@@ -451,7 +453,7 @@ async function mediaRequest(a) {
 
   const existing = await findExistingRequest(tmdbId, kind)
   if (existing?.hasRequest) {
-    const shelf = shelfStateOf(kind, existing.media ?? {})
+    const shelf = await shelfOfTitle(kind, existing.media)
     return {
       resolved: true, title: resolvedTitle ?? existing.media?.title ?? null, year: resolvedYear, kind, tmdb_id: tmdbId,
       request_id: `jellyseerr:${existing.id}`,
@@ -478,7 +480,7 @@ async function mediaRequest(a) {
     approval_state: REQUEST_STATUS[created.status] ?? "submitted",
     duplicate_of: null,
     jellyseerr_status: REQUEST_STATUS[created.status] ?? "submitted",
-    shelf_state: created.media?.status ? shelfStateOf(kind, created.media) : "not_on_shelf",
+    shelf_state: await shelfOfTitle(kind, { tmdbId, ...created.media }),
     submitted_at: created.createdAt,
     tvdb_id: created.media?.tvdbId ?? null,
     sonarr_id: kind === "series" ? (created.media?.externalServiceId ?? null) : null,
@@ -586,7 +588,6 @@ export async function mediaRequestStatus(a) {
 
   const kind = request.type === "tv" ? "series" : "movie"
   const media = request.media ?? {}
-  const shelf = shelfStateOf(kind, media)
   const svcId = media.externalServiceId ?? null
 
   const result = {
@@ -597,7 +598,7 @@ export async function mediaRequestStatus(a) {
       tmdb_id: media.tmdbId ?? null,
       tvdb_id: media.tvdbId ?? null,
       jellyseerr_status: REQUEST_STATUS[request.status] ?? "unknown",
-      shelf_state: shelf,
+      shelf_state: svcId ? "unknown_library_unreadable" : "not_on_shelf",
       submitted_at: request.createdAt,
       sonarr_id: kind === "series" ? svcId : null,
       radarr_id: kind === "movie" ? svcId : null,
@@ -609,8 +610,7 @@ export async function mediaRequestStatus(a) {
   try {
     if (kind === "series" && svcId) {
       entity = await sonarr(`/series/${svcId}`)
-      const q = await sonarr("/queue", { query: { pageSize: 200, includeSeries: true } })
-      queueRecs = (q.records ?? []).filter((r) => r.seriesId === svcId)
+      queueRecs = await itemQueue(kind, svcId)
       history = await sonarr("/history/series", { query: { seriesId: svcId } }).catch(() => [])
       result.request.title = entity.title
       result.file = { on_shelf: (entity.statistics?.episodeFileCount ?? 0) > 0,
@@ -620,12 +620,12 @@ export async function mediaRequestStatus(a) {
                       path: entity.path ?? null }
     } else if (kind === "movie" && svcId) {
       entity = await radarr(`/movie/${svcId}`)
-      const q = await radarr("/queue", { query: { pageSize: 200 } })
-      queueRecs = (q.records ?? []).filter((r) => r.movieId === svcId)
+      queueRecs = await itemQueue(kind, svcId)
       history = await radarr("/history/movie", { query: { movieId: svcId } }).catch(() => [])
       result.request.title = entity.title
       result.file = { on_shelf: Boolean(entity.hasFile), size_bytes: entity.sizeOnDisk ?? 0, path: entity.path ?? null }
     }
+    if (entity) result.request.shelf_state = shelfStateOf(libraryCandidate(kind, entity, queueRecs.length > 0))
   } catch (e) {
     result.chain_error = e.message
   }
@@ -642,7 +642,7 @@ export async function mediaRequestStatus(a) {
 
   const chain = await chainHealth()
   result.chain = chain
-  result.diagnosis = diagnose({ shelf, result, chain, entity, kind })
+  result.diagnosis = diagnose({ result, chain, entity, kind })
   // A title can match more than one tracked item: on 2026-11-19 "holmes" found the old Sherlock Holmes request while the
   // person meant the Elizabeth Holmes documentary Radarr was waiting on. Name the other matches so the answer can too.
   if (a.title && !a.tmdb_id && !a.request_id) {
@@ -745,7 +745,7 @@ export function computeDownloadState(queueRecs, nowMs, previousFor = () => undef
 }
 
 // The deterministic core. The agent must never have to work this out itself.
-export function diagnose({ shelf, result, chain, entity, kind }) {
+export function diagnose({ result, chain, entity, kind }) {
   const file = result.file ?? {}
   const onShelf = kind === "series" ? (file.episodes_on_disk ?? 0) > 0 : Boolean(file.on_shelf)
   const complete = kind === "series" ? (file.episodes_on_disk ?? 0) >= (file.episodes_total ?? Infinity) : onShelf
@@ -980,20 +980,19 @@ async function resolveLibraryItem(a) {
 const QUEUE_PAGE_SIZE = 200
 const QUEUE_MAX_PAGES = 20
 
-// The item's queue rows. Filtered server-side (seriesIds/movieIds) and paged, so a
-// long queue cannot hide a row; the client-side filter stays as the backstop.
+// The item's queue rows, or every row without a serviceId. Filtered server-side (seriesIds/movieIds) and paged,
+// so a long queue cannot hide a row; the client-side filter stays as the backstop.
 async function itemQueue(kind, serviceId) {
-  const client = arrFor(kind)
   const idKey = kind === "series" ? "seriesId" : "movieId"
-  const filter = kind === "series" ? { seriesIds: serviceId, includeSeries: true } : { movieIds: serviceId }
+  const filter = serviceId === undefined ? {} : kind === "series" ? { seriesIds: serviceId, includeSeries: true } : { movieIds: serviceId }
   const rows = []
   for (let page = 1; page <= QUEUE_MAX_PAGES; page++) {
-    const q = await client("/queue", { query: { ...filter, page, pageSize: QUEUE_PAGE_SIZE } })
+    const q = await arrFor(kind)("/queue", { query: { ...filter, page, pageSize: QUEUE_PAGE_SIZE } })
     const records = q?.records ?? []
     rows.push(...records)
     if (!records.length || !(Number(q?.totalRecords) > page * QUEUE_PAGE_SIZE)) break
   }
-  return rows.filter((r) => r[idKey] === serviceId)
+  return serviceId === undefined ? rows : rows.filter((r) => r[idKey] === serviceId)
 }
 
 function queueReport(rows, kind = "series") {
@@ -2398,7 +2397,7 @@ const TOOL_LIST = [
   {
     name: "media_search",
     annotations: { readOnlyHint: true },
-    description: "Search or browse the household media catalogue. Use `query` for a title lookup: partial and misspelled titles are matched against the library first (Sonarr, Radarr, Jellyfin) and returned as `library_matches` with their kind, service id, has_file and monitored, and when nothing in the library matches, `lookup_candidates` (TVDB/TMDB) cover titles not in the library. Whether a title is on the shelf, or exists at all, comes from a lookup made this turn, not from memory or an earlier reply; a title is missing only when both library_matches and lookup_candidates are empty. Use `genres`/`keywords`/`year_range` to browse by mood (e.g. keywords ['autumn','thanksgiving'] for cozy fall films). `on_shelf: true` restricts to what is already downloaded, `false` to what is not, omit for both. Every item says whether it is on the shelf and carries its tmdb_id so a follow-up media_request needs no second lookup.",
+    description: "Search or browse the household media catalogue. Use `query` for a title lookup: partial and misspelled titles are matched against the library first (Sonarr, Radarr, Jellyfin) and returned as `library_matches` with their kind, service id, has_file and monitored, and when nothing in the library matches, `lookup_candidates` (TVDB/TMDB) cover titles not in the library. Whether a title is on the shelf, or exists at all, comes from a lookup made this turn, not from memory or an earlier reply; a title is missing only when both library_matches and lookup_candidates are empty. Use `genres`/`keywords`/`year_range` to browse by mood (e.g. keywords ['autumn','thanksgiving'] for cozy fall films). `on_shelf: true` restricts to what is already downloaded, `false` to what is not, omit for both. Every item carries on_shelf and shelf_state, read from Radarr/Sonarr this call (library_matches show the has_file and queued they come from): available (a file is on disk), downloading (a queue row), in_radarr_not_downloading/in_sonarr_not_downloading, not_on_shelf, or unknown_library_unreadable. Items carry their tmdb_id so a follow-up media_request needs no second lookup.",
     inputSchema: { type: "object", properties: {
       query: { type: "string", description: "Title or free text. Omit to browse by filters." },
       kind: { type: "string", enum: ["movie", "series", "any"], description: "Default any." },
