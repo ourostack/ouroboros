@@ -253,18 +253,11 @@ fn unauthorized_without_refresh_surfaces_challenge() {
 fn loopback_http_server_enforces_bearer_token_and_serves_composed_views() {
     use ouro_mcp::{
         APPROVALS_VIEW_URI, DEFAULT_MAX_BODY, McpServer, OBLIGATIONS_VIEW_URI, OuroBackend,
-        SENSES_VIEW_URI, STATUS_VIEW_URI, TurnDriver, TurnResult,
+        SENSES_VIEW_URI, STATUS_VIEW_URI, TurnDriver,
     };
 
     struct StaticDriver;
     impl TurnDriver for StaticDriver {
-        fn run_turn(&self, _session: &str, msg: &str) -> ouro_mcp::Result<TurnResult> {
-            Ok(TurnResult {
-                status: "completed".into(),
-                text: format!("echo:{msg}"),
-                approval: None,
-            })
-        }
         fn status(&self) -> Value {
             json!({"ready": true, "agent": "test"})
         }

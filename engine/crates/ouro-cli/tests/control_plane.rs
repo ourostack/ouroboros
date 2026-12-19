@@ -1,15 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The interactive control plane through the real `ouro-v2` entry points: `status` for people,
-//! the `chat` REPL's model and context reports, and `mcp-serve` proxying to a live
-//! daemon without ever running one message twice.
+//! the `chat` REPL's model and context reports, and `mcp-serve` talking to a live daemon.
 
 use ouro_cli::{EXIT_DONE, Output, run, run_with};
-use ouro_daemon::{DaemonDescriptor, write_descriptor};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -104,80 +100,6 @@ fn chat_reports_the_model_that_answers_and_where_history_trims() {
     );
 }
 
-/// What the mock daemon does with one request.
-enum Reply {
-    HangUp,
-    Json(Value),
-}
-
-#[derive(Debug)]
-struct Seen {
-    method: String,
-    path: String,
-    body: Value,
-}
-
-/// A loopback daemon stand-in: one scripted reply per connection, every request recorded.
-fn mock_daemon(replies: Vec<Reply>) -> (String, mpsc::Receiver<Seen>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for reply in replies {
-            let Ok((stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = tx.send(read_request(&stream));
-            if let Reply::Json(body) = reply {
-                respond(stream, &body);
-            }
-        }
-    });
-    (addr, rx)
-}
-
-fn read_request(stream: &TcpStream) -> Seen {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let mut parts = line.split_whitespace();
-    let (method, path) = (
-        parts.next().unwrap_or_default().to_string(),
-        parts.next().unwrap_or_default().to_string(),
-    );
-    let mut len = 0usize;
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).unwrap();
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = header.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; len];
-    reader.read_exact(&mut body).unwrap();
-    Seen {
-        method,
-        path,
-        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
-    }
-}
-
-fn respond(mut stream: TcpStream, body: &Value) {
-    let text = body.to_string();
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        text.len()
-    );
-    stream.write_all(head.as_bytes()).unwrap();
-    stream.write_all(text.as_bytes()).unwrap();
-}
-
 /// The MCP server's stdout, shared with the test.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -200,100 +122,6 @@ impl Captured {
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     }
-}
-
-/// Stdin for an MCP client that sends its requests, then stays connected until the reply to
-/// `wait_for` arrives (closing stdin early would cancel the request in flight).
-struct Client {
-    requests: Cursor<Vec<u8>>,
-    out: Captured,
-    wait_for: Value,
-}
-
-impl Read for Client {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.requests.read(buf)?;
-        if n > 0 {
-            return Ok(n);
-        }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline
-            && !self.out.replies().iter().any(|r| r["id"] == self.wait_for)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Ok(0)
-    }
-}
-
-#[test]
-fn mcp_serve_resends_a_lost_turn_to_the_live_daemon_with_the_same_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let (addr, seen) = mock_daemon(vec![
-        Reply::Json(json!({"ok": true})),
-        Reply::HangUp,
-        Reply::Json(
-            json!({"status": "duplicate", "text": "already handled; the model was not called again"}),
-        ),
-    ]);
-    write_descriptor(
-        &root,
-        &DaemonDescriptor {
-            pid: 1,
-            addr,
-            token: "live-token".into(),
-            agent: "plane".into(),
-            started_at_ms: 1,
-            sense_socket: None,
-        },
-    )
-    .unwrap();
-
-    let requests = [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "ouro_send_message", "arguments": {"session": "proxy", "message": "ship it"}}}),
-    ]
-    .iter()
-    .map(|r| format!("{r}\n"))
-    .collect::<String>();
-    let out = Captured::default();
-    let mut stdin = Client {
-        requests: Cursor::new(requests.into_bytes()),
-        out: out.clone(),
-        wait_for: json!(2),
-    };
-    let args: Vec<String> = ["mcp-serve", "--bundle", root.to_str().unwrap()]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let result = run_with(&args, &mut stdin, Some(Box::new(out.clone())));
-    assert_eq!(result.exit, EXIT_DONE, "{}", result.stderr);
-
-    let replies = out.replies();
-    let turn = replies.iter().find(|r| r["id"] == json!(2)).unwrap();
-    assert_eq!(turn["result"]["structuredContent"]["status"], "duplicate");
-
-    let requests: Vec<Seen> = seen.try_iter().collect();
-    assert_eq!(requests.len(), 3, "{requests:?}");
-    assert_eq!(
-        (requests[0].method.as_str(), requests[0].path.as_str()),
-        ("GET", "/v1/health")
-    );
-    let posts = &requests[1..];
-    for p in posts {
-        assert_eq!(p.path, "/v1/conversations/proxy/messages");
-        assert_eq!(p.body["message"], "ship it");
-    }
-    let key = posts[0].body["inbound_key"].as_str().unwrap();
-    assert!(key.starts_with("mcp-turn:proxy:"), "{key}");
-    assert_eq!(
-        posts[1].body["inbound_key"], key,
-        "the retry reuses the key"
-    );
 }
 
 /// A bundle whose lanes run offline, with Ari among its friends.
@@ -423,11 +251,11 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
             ("status", json!({})),
             ("send_message", json!({"message": "are you there?"})),
             (
-                "request_decision",
-                json!({"topic": "ship it?", "options": "yes, no"}),
+                "send_message",
+                json!({"message": "Decide: ship it? yes or no"}),
             ),
             ("check_response", json!({})),
-            ("report_blocker", json!({})),
+            ("send_message", json!({})),
             ("catchup", json!({})),
         ],
     );
@@ -447,14 +275,14 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
     assert_eq!(reply_text(&results[1]), "synthetic reply: are you there?");
     assert_eq!(
         reply_text(&results[2]),
-        "synthetic reply: [request_decision] ship it?\n\noptions: yes, no"
+        "synthetic reply: Decide: ship it? yes or no"
     );
     assert_eq!(
         reply_text(&results[3]),
         "no pending messages",
         "replies already returned do not come back"
     );
-    assert!(reply_text(&results[4]).starts_with("[missing-blocker]"));
+    assert!(reply_text(&results[4]).starts_with("[missing-message]"));
     let catchup = reply_text(&results[5]);
     assert!(
         catchup.starts_with("Recent sessions (1):\n  - mcp:0e2b9e85-ari:"),
@@ -475,13 +303,7 @@ fn mcp_serve_speaks_v1_tools_through_the_running_daemon_for_a_friend() {
         .filter(|m| m["role"] == "user")
         .filter_map(|m| m["text"].as_str())
         .collect();
-    assert_eq!(
-        said,
-        [
-            "are you there?",
-            "[request_decision] ship it?\n\noptions: yes, no"
-        ]
-    );
+    assert_eq!(said, ["are you there?", "Decide: ship it? yes or no"]);
     drop(server);
 }
 
@@ -492,24 +314,14 @@ fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
     let b = root.to_str().unwrap();
     let results = mcp_session(
         &["mcp-serve", "--bundle", b],
-        &[
-            ("status", json!({})),
-            ("ouro_send_message", json!({"message": "hello"})),
-            ("get_task", json!({})),
-        ],
+        &[("status", json!({})), ("get_task", json!({}))],
     );
     let status = reply_text(&results[0]);
     assert!(
         status.starts_with("agent=keeper\tdaemon=not-running\n"),
         "{status}"
     );
-    let turn = reply_text(&results[1]);
-    assert_eq!(results[1]["isError"], true, "{turn}");
-    assert!(
-        turn.contains("no daemon is running for this bundle"),
-        "{turn}"
-    );
-    assert_eq!(reply_text(&results[2]), "No active tasks for keeper");
+    assert_eq!(reply_text(&results[1]), "No active tasks for keeper");
     assert!(
         !root.join("state/sessions").exists(),
         "nothing ran in this process: {:?}",

@@ -1,18 +1,19 @@
 //! The v1 `ouro mcp-serve` tool surface, served by v2.
 //!
 //! Agents and their configs call an Ouroboros agent through these names (`send_message`,
-//! `request_decision`, `report_blocker`, `status`, `check_response`, ...), with v1's arguments
-//! and result meaning. [`V1Backend`] adds them beside another backend's tools (the `ouro_*`
-//! tools of [`super::OuroBackend`]) and leaves that backend's tools, resources and views as they
-//! are. The conversation tools run a real turn through a [`V1Driver`], which reaches the
-//! agent's running daemon; the read tools answer from the bundle. v1 tools with no v2
-//! counterpart (`mailbox_*`, `shepherd_feedback*`) are not listed.
+//! `check_response`, `status` and the read tools), with v1's arguments and result meaning.
+//! [`V1Backend`] adds them beside another backend's tools (the `ouro_*` tools of
+//! [`super::OuroBackend`]) and leaves that backend's tools, resources and views as they are.
+//! `send_message` runs a real turn through a [`V1Driver`], which reaches the agent's running
+//! daemon; the read tools answer from the bundle. v1's other conversation
+//! tools (`ask`, `delegate`, `request_decision`, `report_*`, ...) each ran the same turn with
+//! a tag on the message, so they are not listed: say what you need in `send_message`.
 //!
 //! An error is v1's: `[code] what it means`, the detail when there is one, then `Fix: ...`.
 
 use super::{
     AppView, CallContext, ChangeKind, PromptInfo, PromptOutput, ResourceContent, ResourceInfo,
-    ResourceTemplateInfo, ServerBackend, ToolCallResult, ToolSpec, TurnResult,
+    ResourceTemplateInfo, ServerBackend, ToolCallResult, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
@@ -27,6 +28,15 @@ pub enum LinkError {
     Unknown(String),
     /// The daemon answered with a failure.
     Failed(String),
+}
+
+/// A finished turn: how it ended and the agent's reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnResult {
+    pub status: String,
+    pub text: String,
+    /// A pending approval the caller must resolve in the agent's own approval surface.
+    pub approval: Option<Value>,
 }
 
 /// A read tool's answer: the text agents read, and the same facts as data.
@@ -56,92 +66,35 @@ pub trait V1Driver: Send + Sync {
     fn tasks(&self) -> Result<ReadReply, String>;
 }
 
-/// The tools that run a full agent turn, the argument each needs, and how that argument
-/// is described in the fix for a missing one.
-struct Conversation {
-    tool: &'static str,
-    arg: &'static str,
-    arg_means: &'static str,
-}
-
-const CONVERSATIONS: &[Conversation] = &[
-    Conversation {
-        tool: "send_message",
-        arg: "message",
-        arg_means: "what you want to say",
-    },
-    Conversation {
-        tool: "ask",
-        arg: "question",
-        arg_means: "the question as text",
-    },
-    Conversation {
-        tool: "delegate",
-        arg: "task",
-        arg_means: "what you want done",
-    },
-    Conversation {
-        tool: "check_scope",
-        arg: "item",
-        arg_means: "the change you're considering",
-    },
-    Conversation {
-        tool: "request_decision",
-        arg: "topic",
-        arg_means: "the choice to be made",
-    },
-    Conversation {
-        tool: "check_guidance",
-        arg: "topic",
-        arg_means: "the subject you need direction on",
-    },
-    Conversation {
-        tool: "report_progress",
-        arg: "summary",
-        arg_means: "what is done so far",
-    },
-    Conversation {
-        tool: "report_blocker",
-        arg: "blocker",
-        arg_means: "what is stopping the work",
-    },
-    Conversation {
-        tool: "report_complete",
-        arg: "summary",
-        arg_means: "what was finished",
-    },
-];
-
-/// The `[code]` errors of a tool that runs a full agent turn.
-fn turn_card(tool: &str, arg: &str, arg_means: &str, code: &str, agent: &str) -> (String, String) {
+/// The `[code]` errors of `send_message`, which runs a full agent turn.
+fn turn_card(code: &str, agent: &str) -> (String, String) {
     match code {
         "missing" => (
-            format!("{arg} is empty or missing, so no turn ran."),
-            format!("Call {tool} again with {arg} set to {arg_means}."),
+            "message is empty or missing, so no turn ran.".into(),
+            "Call send_message again with message set to what you want to say.".into(),
         ),
         "daemon-not-running" => (
             "The Ouro daemon isn't running, so the agent never got this.".into(),
             format!(
                 "Start it with `ouro-v2 up --agent {agent}` (or restart the service that runs it), then \
-                 call {tool} again."
+                 call send_message again."
             ),
         ),
         "turn-timed-out" => (
             "The agent's turn ran past its time limit or the daemon dropped the reply; it may \
              still be running and may already have acted."
                 .into(),
-            format!(
-                "Don't call {tool} again with the same request; call check_response for the \
-                 reply, or send_message to ask whether it finished, since this session keeps \
-                 its turns."
-            ),
+            "Don't call send_message again with the same request; call check_response for \
+             the reply, or send_message to ask whether it finished, since this session keeps \
+             its turns."
+                .into(),
         ),
         _ => (
             "The agent's turn failed; the line below is the reason.".into(),
             format!(
                 "If the reason names a provider, credential or vault, the agent's human must \
                  fix it (`ouro-v2 doctor --agent {agent}` shows what is wrong); otherwise call \
-                 {tool} again once."
+                 send_message again once."
             ),
         ),
     }
@@ -178,37 +131,6 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The message a conversation tool sends, in v1's words.
-fn conversation_message(tool: &str, args: &Value) -> String {
-    let with = |head: &str, extra_key: &str, extra_label: &str| {
-        let extra = text_arg(args, extra_key);
-        if extra.trim().is_empty() {
-            head.to_string()
-        } else {
-            format!("{head}\n\n{extra_label}: {extra}")
-        }
-    };
-    match tool {
-        "send_message" => text_arg(args, "message").to_string(),
-        "ask" => text_arg(args, "question").to_string(),
-        "delegate" => with(
-            &format!("[delegate] {}", text_arg(args, "task")),
-            "context",
-            "context",
-        ),
-        "request_decision" => with(
-            &format!("[request_decision] {}", text_arg(args, "topic")),
-            "options",
-            "options",
-        ),
-        "check_scope" => format!("[check_scope] {}", text_arg(args, "item")),
-        "check_guidance" => format!("[check_guidance] {}", text_arg(args, "topic")),
-        "report_progress" => format!("[report_progress] {}", text_arg(args, "summary")),
-        "report_blocker" => format!("[report_blocker] {}", text_arg(args, "blocker")),
-        _ => format!("[report_complete] {}", text_arg(args, "summary")),
-    }
-}
-
 /// Serves the v1 tool names beside `inner`'s own tools.
 pub struct V1Backend<B: ServerBackend, D: V1Driver> {
     inner: B,
@@ -226,14 +148,14 @@ impl<B: ServerBackend, D: V1Driver> V1Backend<B, D> {
         }
     }
 
-    fn converse(&self, conv: &Conversation, args: &Value) -> ToolCallResult {
-        let card = |code: &str| turn_card(conv.tool, conv.arg, conv.arg_means, code, &self.agent);
-        if text_arg(args, conv.arg).trim().is_empty() {
+    fn send_message(&self, args: &Value) -> ToolCallResult {
+        let card = |code: &str| turn_card(code, &self.agent);
+        let message = text_arg(args, "message");
+        if message.trim().is_empty() {
             let (means, fix) = card("missing");
-            return card_error(&format!("missing-{}", conv.arg), &means, None, &fix);
+            return card_error("missing-message", &means, None, &fix);
         }
-        let message = conversation_message(conv.tool, args);
-        let (code, detail) = match self.driver.converse(&message) {
+        let (code, detail) = match self.driver.converse(message) {
             Ok(turn) => return turn_reply(turn),
             Err(LinkError::DaemonDown(d)) => ("daemon-not-running", d),
             Err(LinkError::Unknown(d)) => ("turn-timed-out", d),
@@ -299,10 +221,6 @@ fn spec(
     )
 }
 
-fn turn_annotations() -> Value {
-    json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true})
-}
-
 fn read_annotations() -> Value {
     json!({"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false})
 }
@@ -310,23 +228,15 @@ fn read_annotations() -> Value {
 fn v1_tools() -> Vec<ToolSpec> {
     let none = || json!({});
     let text = |d: &str| json!({"type": "string", "description": d});
-    let tools = vec![
+    vec![
         spec(
             "send_message",
-            "Pick this for open conversation with the agent over several turns, or to give it something a person it talks with should know; the more specific tools fit asking, handing off and reporting.",
-            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice.",
+            "Pick this for anything you want to say to the agent: a question, work to hand off, a decision you need, progress, a blocker or a finished job; say which it is in your words.",
+            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice. When you need the agent's human, put in it: urgency (now, today or batch), the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
             json!({"message": text("The message to send to the agent")}),
             &["message"],
         )
-        .with_annotations(turn_annotations()),
-        spec(
-            "ask",
-            "Pick this for one question the agent should answer, maybe using its own tools; for a lookup of its notes, search_facts is faster.",
-            "Ask the agent a question through a full conversation turn. This has the same identity, tools, and session continuity as send_message; use search_facts for a read-only lookup of what it has written down.",
-            json!({"question": text("The question to ask the agent")}),
-            &["question"],
-        )
-        .with_annotations(turn_annotations()),
+        .with_annotations(json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true})),
         spec(
             "status",
             "Pick this first to see whether the agent and its daemon are up, which version runs, and how busy it is.",
@@ -343,17 +253,6 @@ fn v1_tools() -> Vec<ToolSpec> {
             &[],
         )
         .with_annotations(read_annotations()),
-        spec(
-            "delegate",
-            "Pick this to hand the agent work it should own and carry out itself; it replies whether it acted, queued it or needs more.",
-            "Ask the agent to handle a task through a full conversation turn. The agent decides whether to act, queue, ask, or respond using its normal tools and identity.",
-            json!({
-                "task": text("Description of the task to delegate"),
-                "context": text("Additional context about the task"),
-            }),
-            &["task"],
-        )
-        .with_annotations(turn_annotations()),
         spec(
             "get_context",
             "Pick this to orient before working with the agent: its newest diary lines plus task and session counts, in one snapshot.",
@@ -379,57 +278,6 @@ fn v1_tools() -> Vec<ToolSpec> {
         )
         .with_annotations(read_annotations()),
         spec(
-            "check_scope",
-            "Pick this before starting a change, to ask whether that item belongs in the current work, so nothing out of scope gets built.",
-            "Ask the agent whether a proposed item or change is in scope through a full conversation turn.",
-            json!({"item": text("The item or change to check scope for")}),
-            &["item"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
-            "request_decision",
-            "Pick this when you need a choice made that is the agent's or its human's to make, listing the options; for stuck work, use report_blocker.",
-            "Ask the agent to make a decision through a full conversation turn. Optionally provide a list of options to consider. When it needs the agent's human, put in it: urgency (now, today or batch), the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
-            json!({
-                "topic": text("The topic requiring a decision"),
-                "options": text("Comma-separated list of options to consider"),
-            }),
-            &["topic"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
-            "check_guidance",
-            "Pick this to learn the agent's conventions or preferences on a subject before you act on it, rather than guessing.",
-            "Ask the agent for guidance through a full conversation turn, using the same identity, tools, and session continuity as send_message.",
-            json!({"topic": text("The topic to get guidance on")}),
-            &["topic"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
-            "report_progress",
-            "Pick this midway through work the agent handed you, to say how far it has got so it can track or redirect it.",
-            "Tell the agent about delegated-work progress through a full conversation turn so it can respond, record, or act normally.",
-            json!({"summary": text("Summary of progress made")}),
-            &["summary"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
-            "report_blocker",
-            "Pick this when work the agent handed you is stuck, to say what stops it so the agent can unblock, decide or escalate.",
-            "Tell the agent about a delegated-work blocker through a full conversation turn so it can respond, record, or act normally. When it needs the agent's human, put in it: urgency (now, today or batch), the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
-            json!({"blocker": text("Description of the blocker")}),
-            &["blocker"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
-            "report_complete",
-            "Pick this when work the agent handed you is finished, with a summary, so it can check, record and close it.",
-            "Tell the agent delegated work is complete through a full conversation turn so it can respond, record, or act normally.",
-            json!({"summary": text("Summary of what was completed")}),
-            &["summary"],
-        )
-        .with_annotations(turn_annotations()),
-        spec(
             "check_response",
             "Pick this to collect replies the agent left for you, after send_message says it will answer later or when it wrote unprompted; each comes back once.",
             "Check for pending messages from the agent in this session's conversation.",
@@ -437,8 +285,7 @@ fn v1_tools() -> Vec<ToolSpec> {
             &[],
         )
         .with_annotations(json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false})),
-    ];
-    tools
+    ]
 }
 
 impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
@@ -448,10 +295,9 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
 
     fn instructions(&self) -> Option<String> {
         let own = format!(
-            "Talk to {agent} with send_message (or ask, delegate, request_decision, \
-             check_scope, check_guidance, report_progress, report_blocker, report_complete): \
-             each runs a turn in {agent}'s running daemon and returns the reply. status says \
-             whether the daemon is up; check_response collects later replies.",
+            "Talk to {agent} with send_message: it runs a turn in {agent}'s running daemon \
+             and returns the reply. status says whether the daemon is up; check_response \
+             collects later replies.",
             agent = self.agent
         );
         Some(match self.inner.instructions() {
@@ -467,10 +313,8 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
     }
 
     fn call_tool(&self, name: &str, args: Value, ctx: &CallContext) -> ToolCallResult {
-        if let Some(conv) = CONVERSATIONS.iter().find(|c| c.tool == name) {
-            return self.converse(conv, &args);
-        }
         match name {
+            "send_message" => self.send_message(&args),
             "status" => read_result(self.driver.status()),
             "catchup" => self.read("catchup", "sessions", self.driver.catchup()),
             "get_context" => self.read(
@@ -606,13 +450,6 @@ mod tests {
     struct NoTurns;
 
     impl TurnDriver for NoTurns {
-        fn run_turn(&self, _session: &str, _message: &str) -> crate::Result<TurnResult> {
-            Ok(TurnResult {
-                status: "completed".into(),
-                text: "inner".into(),
-                approval: None,
-            })
-        }
         fn status(&self) -> Value {
             json!({"ready": true})
         }
@@ -648,32 +485,32 @@ mod tests {
     }
 
     #[test]
-    fn every_v1_tool_is_listed_beside_the_ouro_tools_with_a_schema() {
+    fn the_v1_tools_are_listed_beside_the_ouro_tools_with_a_schema() {
         let b = backend(Scripted::default());
         let tools = b.tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         let unique: HashSet<&&str> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "no name twice: {names:?}");
         for v1 in [
-            "ask",
             "catchup",
-            "check_guidance",
             "check_response",
-            "check_scope",
-            "delegate",
             "get_context",
             "get_task",
-            "report_blocker",
-            "report_complete",
-            "report_progress",
-            "request_decision",
             "search_facts",
             "send_message",
             "status",
-            "ouro_send_message",
             "ouro_status",
         ] {
             assert!(names.contains(&v1), "{v1} is listed: {names:?}");
+        }
+        for gone in [
+            "ask",
+            "delegate",
+            "request_decision",
+            "report_blocker",
+            "ouro_send_message",
+        ] {
+            assert!(!names.contains(&gone), "{gone} is not listed: {names:?}");
         }
         for t in &tools {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
@@ -683,72 +520,30 @@ mod tests {
                 t.name
             );
         }
-        let decide = tools.iter().find(|t| t.name == "request_decision").unwrap();
-        assert_eq!(decide.input_schema["required"], json!(["topic"]));
-        assert!(decide.input_schema["properties"]["options"].is_object());
     }
 
     #[test]
-    fn conversation_tools_send_v1_words_and_return_the_reply() {
-        let cases = [
-            ("send_message", json!({"message": "hello"}), "hello"),
-            ("ask", json!({"question": "why?"}), "why?"),
-            (
-                "delegate",
-                json!({"task": "file it", "context": "by Friday"}),
-                "[delegate] file it\n\ncontext: by Friday",
-            ),
-            ("delegate", json!({"task": "file it"}), "[delegate] file it"),
-            (
-                "request_decision",
-                json!({"topic": "ship?", "options": "yes, no"}),
-                "[request_decision] ship?\n\noptions: yes, no",
-            ),
-            ("check_scope", json!({"item": "x"}), "[check_scope] x"),
-            (
-                "check_guidance",
-                json!({"topic": "y"}),
-                "[check_guidance] y",
-            ),
-            (
-                "report_progress",
-                json!({"summary": "half"}),
-                "[report_progress] half",
-            ),
-            (
-                "report_blocker",
-                json!({"blocker": "MFA"}),
-                "[report_blocker] MFA",
-            ),
-            (
-                "report_complete",
-                json!({"summary": "done"}),
-                "[report_complete] done",
-            ),
-        ];
-        for (tool, args, sent) in cases {
-            let b = backend(Scripted::answering(done("on it")));
-            let out = call(&b, tool, args);
-            assert_ne!(out["isError"], true, "{tool}: {out}");
-            assert_eq!(text(&out), "on it", "{tool}");
-            assert_eq!(out["structuredContent"]["status"], "completed");
-            assert_eq!(
-                lock(&b.driver.sent).as_slice(),
-                [sent.to_string()],
-                "{tool}"
-            );
-        }
+    fn send_message_sends_the_words_as_given_and_returns_the_reply() {
+        let b = backend(Scripted::answering(done("on it")));
+        let out = call(&b, "send_message", json!({"message": "Blocked: MFA"}));
+        assert_ne!(out["isError"], true, "{out}");
+        assert_eq!(text(&out), "on it");
+        assert_eq!(out["structuredContent"]["status"], "completed");
+        assert_eq!(
+            lock(&b.driver.sent).as_slice(),
+            ["Blocked: MFA".to_string()]
+        );
     }
 
     #[test]
-    fn a_missing_argument_runs_no_turn_and_names_the_argument() {
+    fn a_missing_message_runs_no_turn_and_says_so() {
         let b = backend(Scripted::default());
-        let out = call(&b, "report_blocker", json!({"blocker": "  "}));
+        let out = call(&b, "send_message", json!({"message": "  "}));
         assert_eq!(out["isError"], true);
         let t = text(&out);
-        assert!(t.starts_with("[missing-blocker] blocker is empty"), "{t}");
+        assert!(t.starts_with("[missing-message] message is empty"), "{t}");
         assert!(
-            t.contains("Fix: Call report_blocker again with blocker set to"),
+            t.contains("Fix: Call send_message again with message set to"),
             "{t}"
         );
         assert!(lock(&b.driver.sent).is_empty(), "no turn ran");
@@ -759,7 +554,7 @@ mod tests {
         let b = backend(Scripted::answering(Err(LinkError::DaemonDown(
             "no daemon.json".into(),
         ))));
-        let out = call(&b, "request_decision", json!({"topic": "ship?"}));
+        let out = call(&b, "send_message", json!({"message": "ship?"}));
         assert_eq!(out["isError"], true);
         let t = text(&out);
         assert!(
@@ -783,7 +578,7 @@ mod tests {
         let b = backend(Scripted::answering(Err(LinkError::Failed(
             "HTTP 409: lane incomplete".into(),
         ))));
-        let t = text(&call(&b, "ask", json!({"question": "hi"})));
+        let t = text(&call(&b, "send_message", json!({"message": "hi"})));
         assert!(t.starts_with("[turn-failed]"), "{t}");
         assert!(t.contains("HTTP 409: lane incomplete"), "{t}");
     }
@@ -861,9 +656,11 @@ mod tests {
     #[test]
     fn the_ouro_tools_still_answer() {
         let b = backend(Scripted::default());
-        let out = call(&b, "ouro_send_message", json!({"message": "hi"}));
-        assert_eq!(text(&out), "inner");
-        assert!(b.instructions().unwrap().contains("ouro_send_message"));
+        let out = call(&b, "ouro_status", json!({}));
+        assert_eq!(out["structuredContent"]["ready"], true);
+        let said = b.instructions().unwrap();
+        assert!(said.contains("ouro_status"), "{said}");
+        assert!(!said.contains("ouro_send_message"), "{said}");
         assert!(b.instructions().unwrap().starts_with("Talk to keeper"));
         assert_eq!(b.views().len(), 4);
     }

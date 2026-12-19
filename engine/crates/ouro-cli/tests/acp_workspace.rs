@@ -259,7 +259,7 @@ fn two_sessions_open_at_once_each_work_in_their_own_repository() {
     assert!(!root.join("NOTES.md").exists());
 
     // The MCP server session A declared answers session A, and session B has no such tool.
-    let ask = r#"/tool mcp__peer__ouro_send_message {"message":"ping"}"#;
+    let ask = r#"/tool mcp__peer__ouro_delegate {"task":"ping"}"#;
     let said = agent.prompt_all(&[(&a, ask), (&b, ask)]);
     assert!(said[&a].contains("synthetic reply: ping"), "{}", said[&a]);
     assert!(!said[&b].contains("synthetic reply: ping"), "{}", said[&b]);

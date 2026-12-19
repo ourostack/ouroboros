@@ -2,7 +2,6 @@
 //! Ouro Composed UI JSON trees (`structuredContent.ouro`) and MCP App Views (`ui://ouro/*`).
 
 use super::{AppView, ServerBackend, ToolCallResult, ToolSpec};
-use crate::error::Result;
 use serde_json::{Value, json};
 
 pub const STATUS_VIEW_URI: &str = "ui://ouro/status";
@@ -12,17 +11,8 @@ pub const SENSES_VIEW_URI: &str = "ui://ouro/senses";
 const COMPOSED_VERSION: &str = "1";
 const CATALOG_ID: &str = "ouroboros.companion/1";
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnResult {
-    pub status: String,
-    pub text: String,
-    /// A pending approval the caller must resolve in the agent's own approval surface.
-    pub approval: Option<Value>,
-}
-
 /// What the agent runtime provides to the MCP surface.
 pub trait TurnDriver: Send + Sync {
-    fn run_turn(&self, session: &str, message: &str) -> Result<TurnResult>;
     fn status(&self) -> Value;
     fn search(&self, query: &str) -> Value;
     fn delegate(&self, task: &str) -> Value;
@@ -62,7 +52,7 @@ impl<D: TurnDriver> OuroBackend<D> {
     }
 }
 
-fn required_str<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, ToolCallResult> {
+fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolCallResult> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -139,9 +129,9 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
 
     fn instructions(&self) -> Option<String> {
         Some(
-            "Ouroboros agent. ouro_send_message talks to the agent, ouro_status reports its \
-             state, ouro_search searches its memory, ouro_delegate hands it a task, and \
-             ouro_approvals / ouro_obligations / ouro_senses inspect live state with Composed UI."
+            "Ouroboros agent. ouro_status reports its state, ouro_search searches its memory, \
+             ouro_delegate hands a task to an isolated sub-agent, and ouro_approvals / \
+             ouro_obligations / ouro_senses inspect live state with Composed UI."
                 .into(),
         )
     }
@@ -149,19 +139,6 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
     fn tools(&self) -> Vec<ToolSpec> {
         let read_only = json!({"readOnlyHint": true});
         vec![
-            ToolSpec::new(
-                "ouro_send_message",
-                "Send a message to the agent and get its reply for this turn.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "message": {"type": "string", "description": "What to say to the agent."},
-                        "session": {"type": "string", "description": "Conversation to continue; defaults to a shared MCP session."}
-                    },
-                    "required": ["message"]
-                }),
-            )
-            .with_annotations(json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true})),
             ToolSpec::new(
                 "ouro_status",
                 "Show what the agent is doing and its health.",
@@ -188,7 +165,9 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
                     "required": ["task"]
                 }),
             )
-            .with_annotations(json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true})),
+            .with_annotations(
+                json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}),
+            ),
             ToolSpec::new(
                 "ouro_approvals",
                 "List pending digest-bound approvals waiting for human confirmation.",
@@ -215,31 +194,6 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
 
     fn call_tool(&self, name: &str, args: Value, _ctx: &super::CallContext) -> ToolCallResult {
         match name {
-            "ouro_send_message" => {
-                let message = match required_str(&args, "message") {
-                    Ok(m) => m,
-                    Err(e) => return e,
-                };
-                let session = args
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("mcp");
-                match self.driver.run_turn(session, message) {
-                    Ok(turn) => {
-                        let mut text = turn.text.clone();
-                        if turn.approval.is_some() {
-                            text.push_str("\n\n[approval required: resolve it in the agent's approval surface]");
-                        }
-                        ToolCallResult::text(text).with_structured(json!({
-                            "status": turn.status,
-                            "text": turn.text,
-                            "approval": turn.approval,
-                        }))
-                    }
-                    Err(e) => ToolCallResult::error(format!("turn failed: {e}")),
-                }
-            }
             "ouro_status" => json_result_with_view(
                 self.driver.status(),
                 self.driver.composed_ui("status"),

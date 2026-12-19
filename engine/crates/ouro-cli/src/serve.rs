@@ -8,7 +8,7 @@ use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
 use ouro_mcp::{
     DEFAULT_MAX_BODY, HttpServer, McpError, McpServer, OuroBackend, ServerBackend, TurnDriver,
-    TurnResult, V1Backend, serve_stdio,
+    V1Backend, serve_stdio,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -29,8 +29,7 @@ fn trust_str(trust: Trust) -> &'static str {
 /// When the proxy may send a request again after the first attempt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resend {
-    /// Reads, and turns carrying an `inbound_key` the daemon deduplicates on: sending again is
-    /// safe even when the first attempt reached the daemon and ran.
+    /// Reads: sending again is safe even when the first attempt reached the daemon.
     Safe,
     /// A mutation the daemon does not deduplicate: sent again only to a daemon that replaced
     /// the one that failed (`daemon.json` names a different process), never to the same one.
@@ -136,30 +135,6 @@ impl LiveMcpDriver {
 }
 
 impl TurnDriver for LiveMcpDriver {
-    fn run_turn(&self, session: &str, message: &str) -> Result<TurnResult, McpError> {
-        let body = json!({
-            "message": message,
-            "lane": self.lane.as_str(),
-            "trust": trust_str(self.trust),
-            "inbound_key": self.mint_key("turn", session),
-        });
-        let v = self
-            .call(Resend::Safe, |c| c.post_message(session, &body))
-            .map_err(McpError::Protocol)?;
-        let status = v["status"].as_str().unwrap_or("completed").to_string();
-        let mut text = v["text"].as_str().unwrap_or_default().to_string();
-        if status == "in_progress" && text.is_empty() {
-            text = "The agent is still working on this message from an earlier attempt; \
-                    it will not run twice. Check `ouro_status` for the reply."
-                .into();
-        }
-        Ok(TurnResult {
-            status,
-            text,
-            approval: v.get("approval").filter(|a| !a.is_null()).cloned(),
-        })
-    }
-
     fn status(&self) -> Value {
         self.call(Resend::Safe, ControlClient::status)
             .unwrap_or_else(|e| json!({"ready": false, "error": e}))
@@ -216,13 +191,6 @@ pub enum McpDriver {
 }
 
 impl TurnDriver for McpDriver {
-    fn run_turn(&self, session: &str, message: &str) -> Result<TurnResult, McpError> {
-        match self {
-            Self::Standalone(d) => d.run_turn(session, message),
-            Self::Live(d) => d.run_turn(session, message),
-        }
-    }
-
     fn status(&self) -> Value {
         match self {
             Self::Standalone(d) => d.status(),
@@ -496,101 +464,20 @@ mod tests {
     }
 
     #[test]
-    fn a_retried_turn_resends_the_same_inbound_key_to_the_same_daemon() {
+    fn a_read_is_resent_to_the_same_daemon_after_a_lost_reply() {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         let mock = MockDaemon::start(
             "tok-a",
-            vec![
-                Reply::HangUp,
-                Reply::Json(200, json!({"status": "in_progress", "text": ""})),
-            ],
+            vec![Reply::HangUp, Reply::Json(200, json!({"ready": true}))],
         );
         let d = driver(&root, &mock, &mock);
-
-        let turn = d.run_turn("s1", "hello").unwrap();
-        assert_eq!(turn.status, "in_progress");
-        assert!(
-            turn.text.contains("will not run twice"),
-            "an in-progress retry explains itself: {}",
-            turn.text
-        );
-
+        assert_eq!(d.status()["ready"], true);
         let seen = mock.requests();
         assert_eq!(seen.len(), 2, "one attempt and one retry: {seen:?}");
         for r in &seen {
-            assert_eq!(r.method, "POST");
-            assert_eq!(r.path, "/v1/conversations/s1/messages");
-            assert_eq!(r.body["message"], "hello");
+            assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/v1/status"));
         }
-        let key = key_of(&seen[0], "inbound_key");
-        assert!(
-            key.starts_with("mcp-turn:s1:"),
-            "key names its origin: {key}"
-        );
-        assert_eq!(key, key_of(&seen[1], "inbound_key"), "retry reuses the key");
-    }
-
-    #[test]
-    fn a_turn_retried_after_a_daemon_restart_carries_the_same_key_to_the_new_daemon() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path());
-        let old = MockDaemon::start("tok-old", vec![Reply::HangUp]);
-        let new = MockDaemon::start(
-            "tok-new",
-            vec![
-                Reply::Json(200, json!({"status": "completed", "text": "hi"})),
-                Reply::Json(200, json!({"ready": true})),
-            ],
-        );
-        let d = driver(&root, &old, &new);
-
-        let turn = d.run_turn("s2", "are you there").unwrap();
-        assert_eq!(
-            (turn.status.as_str(), turn.text.as_str()),
-            ("completed", "hi")
-        );
-        assert_eq!(
-            d.status()["ready"],
-            true,
-            "later requests go to the new daemon"
-        );
-
-        let first = old.requests();
-        let second = new.requests();
-        assert_eq!(first.len(), 1);
-        assert_eq!(second.len(), 2);
-        assert_eq!(second[0].auth, "Bearer tok-new");
-        assert_eq!(
-            key_of(&first[0], "inbound_key"),
-            key_of(&second[0], "inbound_key"),
-            "the retry to the restarted daemon reuses the key"
-        );
-        assert_eq!(
-            (second[1].method.as_str(), second[1].path.as_str()),
-            ("GET", "/v1/status")
-        );
-    }
-
-    #[test]
-    fn separate_requests_get_separate_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path());
-        let done = json!({"status": "completed", "text": "ok"});
-        let mock = MockDaemon::start(
-            "tok",
-            vec![Reply::Json(200, done.clone()), Reply::Json(200, done)],
-        );
-        let d = driver(&root, &mock, &mock);
-        d.run_turn("s3", "yes").unwrap();
-        d.run_turn("s3", "yes").unwrap();
-        let seen = mock.requests();
-        assert_eq!(seen.len(), 2);
-        assert_ne!(
-            key_of(&seen[0], "inbound_key"),
-            key_of(&seen[1], "inbound_key"),
-            "the same words sent twice on purpose are two turns"
-        );
     }
 
     #[test]
@@ -629,6 +516,7 @@ mod tests {
         assert_eq!(out["status"], "completed");
         let (first, second) = (old.requests(), new.requests());
         assert_eq!((first.len(), second.len()), (1, 1));
+        assert_eq!(second[0].auth, "Bearer tok-new");
         assert_eq!(
             key_of(&first[0], "idempotency_key"),
             key_of(&second[0], "idempotency_key")
@@ -653,7 +541,7 @@ mod tests {
             LaneName::Outward,
             Trust::Friend,
         );
-        assert!(d.run_turn("s4", "anyone?").is_err());
+        assert_eq!(d.status()["ready"], false);
         assert_eq!(mock.requests().len(), 1, "no daemon.json, no retry");
     }
 }
