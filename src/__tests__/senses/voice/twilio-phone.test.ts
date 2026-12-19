@@ -1070,7 +1070,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (originalHome === undefined) delete process.env.HOME
       else process.env.HOME = originalHome
-      await removeTempDir(homeDir)
+      await fs.rm(homeDir, { recursive: true, force: true })
     }
   })
 
@@ -1374,7 +1374,7 @@ describe("Twilio phone voice bridge", () => {
         expect.objectContaining({ outboundId: "recent" }),
       ]))
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -1412,7 +1412,7 @@ describe("Twilio phone voice bridge", () => {
       })
       expect(await fs.readFile(path.join(outputDir, "CA123", "twilio-ca123-connected.mp3"), "utf8")).toBe("mp3-response")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -1441,7 +1441,7 @@ describe("Twilio phone voice bridge", () => {
         userMessage: expect.stringContaining("Twilio did not provide the dialed line."),
       }))
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -1798,7 +1798,7 @@ describe("Twilio phone voice bridge", () => {
         if (openaiSocket.readyState === WebSocket.OPEN) await closeSocket(openaiSocket)
       }
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
       mcpAcquire.mockRestore()
     }
   }, 20_000)
@@ -1880,7 +1880,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.answeredBy).toBe("human")
     } finally {
       await openai.close()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 20_000)
 
@@ -1955,7 +1955,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.answeredBy).toBe("unknown")
     } finally {
       await openai.close()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 20_000)
 
@@ -2045,7 +2045,7 @@ describe("Twilio phone voice bridge", () => {
       }))
     } finally {
       await openai.close()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 20_000)
 
@@ -2093,7 +2093,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2309,7 +2309,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
       mcpAcquire.mockRestore()
     }
   }, 15_000)
@@ -2395,7 +2395,7 @@ describe("Twilio phone voice bridge", () => {
       }
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 15_000)
 
@@ -2516,7 +2516,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 15_000)
 
@@ -2565,7 +2565,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.status).toBe("answered")
       expect(saved.transportCallSid).toBe("CAOUT")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2637,7 +2637,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 15_000)
 
@@ -2675,7 +2675,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.answeredBy).toBe("machine_start")
       expect(saved.events?.at(-1)).toMatchObject({ status: "voicemail", answeredBy: "machine_start" })
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2712,7 +2712,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.status).toBe("fax")
       expect(saved.answeredBy).toBe("fax")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2786,7 +2786,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2827,7 +2827,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Parameter name=\"OuroToken\"")
       expect(options.runSenseTurn).toHaveBeenCalledTimes(1)
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2891,7 +2891,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2922,7 +2922,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.status).toBe("completed")
       expect(saved.events?.at(-1)).toMatchObject({ status: "completed", answeredBy: "human" })
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2953,7 +2953,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.answeredBy).toBe("machine_end_beep")
       expect(saved.events?.at(-1)).toMatchObject({ status: "voicemail", answeredBy: "machine_end_beep" })
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -2984,7 +2984,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.answeredBy).toBe("human")
       expect(saved.events?.at(-1)).toMatchObject({ status: "amd-human", answeredBy: "human" })
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3033,7 +3033,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3122,7 +3122,7 @@ describe("Twilio phone voice bridge", () => {
       releaseGreeting?.()
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3192,7 +3192,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3295,7 +3295,7 @@ describe("Twilio phone voice bridge", () => {
       releaseGoodbye?.()
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3361,7 +3361,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3431,7 +3431,7 @@ describe("Twilio phone voice bridge", () => {
     } finally {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3472,7 +3472,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(recording.body)).toContain("<Play>https://voice.example.com/voice/agents/slugger/twilio/audio/CA111/twilio-ca111-re222.mp3</Play>")
       expect(String(recording.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/agents/slugger/twilio/listen</Redirect>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3498,7 +3498,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).not.toContain("<Play>")
       expect(String(response.body)).not.toContain("<Say>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3523,7 +3523,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Record")
       expect(String(response.body)).not.toContain("<Play>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3789,7 +3789,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Play>https://voice.example.com/voice/twilio/audio/CA111/twilio-ca111-re222.mp3</Play>")
       expect(String(response.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/twilio/listen</Redirect>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3861,7 +3861,7 @@ describe("Twilio phone voice bridge", () => {
       expect(await fs.readFile(path.join(outputDir, "CA111", "twilio-ca111-re222.mp3"), "utf8")).toBe("early-late")
     } finally {
       releaseTts?.()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3920,7 +3920,7 @@ describe("Twilio phone voice bridge", () => {
       }))
       expect(await fs.readFile(path.join(outputDir, "CA111", "twilio-ca111-re222-nospeech.mp3"), "utf8")).toBe("reprompt")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3958,7 +3958,7 @@ describe("Twilio phone voice bridge", () => {
       expect(streamed.byteLength).toBeGreaterThan(0)
       expect(streamed.subarray(0, 3).toString("utf8")).toBe("ID3")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -3996,7 +3996,7 @@ describe("Twilio phone voice bridge", () => {
       }))
       expect(await fs.readFile(path.join(outputDir, "CA123", "twilio-ca123-connected.mp3"), "utf8")).toBe("mp3-response")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4068,7 +4068,7 @@ describe("Twilio phone voice bridge", () => {
       expect(rest.toString("utf8")).toBe("done")
     } finally {
       finishTts?.()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4105,7 +4105,7 @@ describe("Twilio phone voice bridge", () => {
       expect(await collectBridgeBody(streamResponse.body)).toEqual(Buffer.from("mp3-response"))
       expect(await fs.readFile(path.join(outputDir, "CA111", "twilio-ca111-re222.mp3"), "utf8")).toBe("mp3-response")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4144,7 +4144,7 @@ describe("Twilio phone voice bridge", () => {
       expect(streamed.byteLength).toBeGreaterThan(0)
       expect(streamed.subarray(0, 3).toString("utf8")).toBe("ID3")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4183,7 +4183,7 @@ describe("Twilio phone voice bridge", () => {
       expect(streamed.byteLength).toBeGreaterThan(0)
       expect(streamed.subarray(0, 3).toString("utf8")).toBe("ID3")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4218,7 +4218,7 @@ describe("Twilio phone voice bridge", () => {
       })
       await expect(iterator.next()).resolves.toMatchObject({ done: true })
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4259,7 +4259,7 @@ describe("Twilio phone voice bridge", () => {
         sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}$/),
       }))
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4311,7 +4311,7 @@ describe("Twilio phone voice bridge", () => {
       await expect(iterator.next()).resolves.toMatchObject({ done: true })
     } finally {
       releaseTts?.()
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4356,7 +4356,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Play>https://voice.example.com/voice/twilio/audio/CA111/twilio-ca111-re222-nospeech.mp3</Play>")
       expect(String(response.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/twilio/listen</Redirect>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4401,7 +4401,7 @@ describe("Twilio phone voice bridge", () => {
       }))
       expect(options.runSenseTurn).not.toHaveBeenCalledWith(expect.objectContaining({ friendId: "ari" }))
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4433,7 +4433,7 @@ describe("Twilio phone voice bridge", () => {
       })
     } finally {
       globalThis.fetch = originalFetch
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4468,7 +4468,7 @@ describe("Twilio phone voice bridge", () => {
       }))
       expect(await fs.readFile(path.join(outputDir, "unknown", "twilio-unknown-unknown.mp3"), "utf8")).toBe("mp3-response")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4497,7 +4497,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/twilio/listen</Redirect>")
       expect(String(response.body)).not.toContain("<Play>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4545,7 +4545,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Say>I could not process that audio. Please try again.</Say>")
       expect(String(response.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/twilio/listen</Redirect>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4574,7 +4574,7 @@ describe("Twilio phone voice bridge", () => {
       expect(String(response.body)).toContain("<Say>I could not process that audio. Please try again.</Say>")
       expect(String(response.body)).toContain("<Redirect method=\"POST\">https://voice.example.com/voice/twilio/listen</Redirect>")
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4664,7 +4664,7 @@ describe("Twilio phone voice bridge", () => {
       expect(invalidStreamSegment.statusCode).toBe(404)
       expect(missingStreamJob.statusCode).toBe(404)
     } finally {
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4747,7 +4747,7 @@ describe("Twilio phone voice bridge", () => {
       await new Promise<void>((resolve, reject) => {
         server.server.close((error) => error ? reject(error) : resolve())
       })
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   })
 
@@ -4918,7 +4918,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 20_000)
 
@@ -5011,7 +5011,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 20_000)
 
@@ -5138,7 +5138,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 25_000)
 
@@ -5257,7 +5257,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 25_000)
 
@@ -5357,7 +5357,7 @@ describe("Twilio phone voice bridge", () => {
       if (socket && socket.readyState === WebSocket.OPEN) await closeSocket(socket)
       if (server) await closeTwilioPhoneBridgeServer(server)
       await closeWebSocketServer(openaiServer)
-      await removeTempDir(outputDir)
+      await fs.rm(outputDir, { recursive: true, force: true })
     }
   }, 25_000)
 })
