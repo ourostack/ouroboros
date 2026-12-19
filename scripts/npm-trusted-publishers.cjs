@@ -373,6 +373,37 @@ function runRepair(options = {}) {
   }
 }
 
+const TRUST_ALARM_TITLE = "npm trusted publishing refused the publish job's token exchange (OIDC 403)"
+
+function trustAlarmBody(runUrl) {
+  return [
+    `The publish job's npm trusted-publishing token exchange came back 403: ${runUrl}`,
+    "",
+    "npm no longer accepts this repository's GitHub Actions token for @ouro.bot/cli or ouro.bot, so nothing publishes until the trusted publisher on npmjs.com is repaired. Last time: #2458.",
+    "",
+    "Repair (an agent on the Mac does all of it; the owner only approves on the phone):",
+    "1. `npx npm@latest login --auth-type=web --registry https://registry.npmjs.org`. Hand the printed link to Slugger, who sends it to the npm owner.",
+    "2. `npm run release:trust:repair`. Each npm trust change asks for 2FA; send each approval link through Slugger the same way.",
+    "3. Re-run the failed publish job, check `npm view @ouro.bot/cli version`, and close this issue.",
+  ].join("\n")
+}
+
+/** Opens the one open alarm issue, or comments on it, so a repeat failure doesn't open a second one. */
+function raiseTrustAlarm({ runUrl, gh = (args) => runCommand(["gh", ...args]) }) {
+  if (!runUrl) throw new Error("alarm needs --run-url <url of the failed run>")
+  const listed = gh(["issue", "list", "--state", "open", "--search", `"${TRUST_ALARM_TITLE}" in:title`, "--json", "number,title", "--limit", "20"])
+  if (listed.status !== 0) throw new Error(`gh issue list failed: ${listed.output.trim()}`)
+  const open = JSON.parse(listed.stdout).find((issue) => issue.title === TRUST_ALARM_TITLE)
+  if (open) {
+    const commented = gh(["issue", "comment", String(open.number), "--body", `Refused again: ${runUrl}`])
+    if (commented.status !== 0) throw new Error(`gh issue comment failed: ${commented.output.trim()}`)
+    return { action: "commented", issue: open.number }
+  }
+  const created = gh(["issue", "create", "--title", TRUST_ALARM_TITLE, "--label", "blocked", "--body", trustAlarmBody(runUrl)])
+  if (created.status !== 0) throw new Error(`gh issue create failed: ${created.output.trim()}`)
+  return { action: "opened" }
+}
+
 function runCli(argv = process.argv.slice(2)) {
   const command = argv[0] ?? "check"
 
@@ -402,8 +433,15 @@ function runCli(argv = process.argv.slice(2)) {
     return 0
   }
 
+  if (command === "alarm") {
+    const at = argv.indexOf("--run-url")
+    const result = raiseTrustAlarm({ runUrl: at > 0 ? argv[at + 1] : "" })
+    console.log(`npm trusted-publisher alarm: ${result.action}${result.issue ? ` #${result.issue}` : ""}`)
+    return 0
+  }
+
   console.error(`unknown command: ${command}`)
-  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair-plan|repair]")
+  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair-plan|repair|alarm --run-url <url>]")
   return 1
 }
 
@@ -422,6 +460,7 @@ module.exports = {
   EXPECTED_WORKFLOW,
   REGISTRY,
   TRUSTED_PUBLISHER_PACKAGES,
+  TRUST_ALARM_TITLE,
   buildRepairPlan,
   collectTrustIds,
   formatCommand,
@@ -429,6 +468,7 @@ module.exports = {
   isLoginRequired,
   npmLoginCommand,
   parseTrustListOutput,
+  raiseTrustAlarm,
   runRepair,
   trustCreateCommand,
   trustInteractiveAuthCommand,

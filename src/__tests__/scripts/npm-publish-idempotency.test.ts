@@ -250,6 +250,75 @@ describe("npm publish idempotency", () => {
     )
   })
 
+  it("names a refused trusted-publishing token exchange (OIDC 403) and marks the error for the release alarm", () => {
+    const local = tarball("local", SAME_FILES)
+    const refused = DEBUG_LOG
+      .replace("21 http fetch POST 201", "21 http fetch POST 403")
+      .replace("22 verbose oidc Successfully retrieved and set token", "22 verbose oidc Failed token exchange request with body message: OIDC token exchange error")
+    const fake = fakeNpm({ local, remote: null, publish: (args) => {
+      writeDebugLog(args, refused)
+      return fail("npm error code E404\nnpm error 404 Not Found - PUT https://registry.npmjs.org/@ouro.bot%2fcli - Not found")
+    } })
+
+    let caught: (Error & { trustRefused?: boolean }) | undefined
+    try {
+      publishPackageIdempotently({ cwd: work, tag: "latest" }, fake.npm)
+    } catch (error) {
+      caught = error as Error & { trustRefused?: boolean }
+    }
+    expect(caught?.trustRefused).toBe(true)
+    expect(caught?.message.split("\n")[0]).toBe(
+      `npm refused the trusted-publishing token exchange for ${NAME} (OIDC 403): its trusted publisher on npmjs.com is missing or stale. ` +
+        "Repair it with npm run release:trust:repair (an npm owner's sign-in and one 2FA approval); see ourostack/ouroboros#2458.",
+    )
+    expect(caught?.message).toContain("21 http fetch POST 403 https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@ouro.bot%2fcli")
+  })
+
+  it("does not mark an ordinary failed publish as a refused token exchange", () => {
+    const local = tarball("local", SAME_FILES)
+    const fake = fakeNpm({ local, remote: null, publish: (args) => {
+      writeDebugLog(args, DEBUG_LOG)
+      return fail("npm error code E500 boom")
+    } })
+    let caught: (Error & { trustRefused?: boolean }) | undefined
+    try {
+      publishPackageIdempotently({ cwd: work, tag: "latest" }, fake.npm)
+    } catch (error) {
+      caught = error as Error & { trustRefused?: boolean }
+    }
+    expect(caught?.message.startsWith(`npm publish ${SPEC} failed:`)).toBe(true)
+    expect(caught?.trustRefused).toBeUndefined()
+  })
+
+  it("the CLI writes trust_refused=true to the step's outputs when the token exchange is refused", () => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "fake-npm-bin-"))
+    const outputs = path.join(bin, "github-output")
+    const refused = DEBUG_LOG.replace("21 http fetch POST 201", "21 http fetch POST 403")
+    try {
+      const fakeNpm = [
+        "#!/usr/bin/env node",
+        "const a = process.argv[2]",
+        "if (a === 'pack') { console.log(JSON.stringify([{ filename: 'x.tgz' }])); process.exit(0) }",
+        "if (a === 'view') { console.error('npm error code E404'); process.exitCode = 1; return }",
+        "const at = process.argv.indexOf('--logs-dir')",
+        "require('fs').mkdirSync(process.argv[at + 1], { recursive: true })",
+        `require('fs').writeFileSync(process.argv[at + 1] + '/x-debug-0.log', ${JSON.stringify(refused)})`,
+        "console.error('npm error code E404'); process.exitCode = 1",
+      ].join("\n")
+      fs.writeFileSync(path.join(bin, "npm"), fakeNpm, { mode: 0o755 })
+      const run = spawnSync(process.execPath, [path.resolve(__dirname, "../../../scripts/npm-publish-idempotency.cjs"), "publish", "latest"], {
+        cwd: work,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, GITHUB_OUTPUT: outputs },
+      })
+      expect(run.status).toBe(1)
+      expect(run.stderr).toContain("(OIDC 403)")
+      expect(fs.readFileSync(outputs, "utf8")).toBe("trust_refused=true\n")
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true })
+    }
+  })
+
   it("says when npm's debug log has none of those lines, and when there is no log to read", () => {
     const local = tarball("local", SAME_FILES)
     const quiet = fakeNpm({ local, remote: null, publish: (args) => {
