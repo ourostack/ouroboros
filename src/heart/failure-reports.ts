@@ -8,7 +8,7 @@ const semver = { gte, valid }
 import type { FriendRecord, FriendStore } from "@ouro.bot/friends"
 import { ready } from "@ouro.bot/friends/a2a-client"
 import { escalationHolders, holdsEscalation, pinnedHolderDid } from "../a2a/escalation-grants"
-import { FileOutboxStore, outboxRoot } from "../a2a/outbox-store"
+import { FileOutboxStore, OUTBOX_LIST_MAX_LIMIT, outboxRoot } from "../a2a/outbox-store"
 import { verifyResolution } from "../a2a/resolution-proof"
 import { isReplayIdentity, isReplayWindowOpen } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -73,6 +73,8 @@ export interface FailureReportRecord {
   closedAt?: string
   /** Why a report closed without a fix: a replay report whose gate run is over, or the agent's own words when it closed one it handled itself. */
   closedReason?: string
+  /** Recipients whose unread copy the agent withdrew when it closed the report. */
+  withdrawnFrom?: string[]
   /** When a repeat of this failure last told the recipients, so a recurring failure speaks at most once a day. */
   lastRepeatNoticeAt?: string
 }
@@ -348,23 +350,41 @@ async function foldRepeat(agentRoot: string, holders: FriendRecord[], id: string
   })
 }
 
-/** One of the agent's own reports by its full or short id. */
+/** One of the agent's own reports by its full or short id; replay reports belong to the gate, not the agent. */
 export function findFailureReport(agentRoot: string, id: string): FailureReportRecord | null {
-  return readFailureReport(agentRoot, id) ?? listFailureReports(agentRoot).find(record => record.shortId === id) ?? null
+  const record = readFailureReport(agentRoot, id) ?? listFailureReports(agentRoot).find(listed => listed.shortId === id)
+  return record && !record.replay ? record : null
 }
 
-/** Who got the report and when: each outbox entry id starts with its send time, and an entry gone from the outbox was picked up. */
-export function reportDispatchLog(agentRoot: string, record: FailureReportRecord): { to: string; sentAt: string; pickedUp: boolean }[] {
+/** Who got the report and when: each outbox entry id starts with its send time, and an entry gone from the outbox was picked up unless the agent withdrew it. */
+export function reportDispatchLog(agentRoot: string, record: FailureReportRecord): { to: string; sentAt: string; copy: "waiting" | "picked_up" | "withdrawn" }[] {
   return Object.entries(record.outboxEntries).map(([to, entry]) => ({
-    to, sentAt: new Date(Number(entry.slice(0, 13))).toISOString(), pickedUp: !fs.existsSync(path.join(outboxRoot(agentRoot), to, `${entry}.json`)),
+    to, sentAt: new Date(Number(entry.slice(0, 13))).toISOString(),
+    copy: record.withdrawnFrom?.includes(to) ? "withdrawn" : fs.existsSync(path.join(outboxRoot(agentRoot), to, `${entry}.json`)) ? "waiting" : "picked_up",
   }))
 }
 
+/** Withdraws every unread outbox entry about the report, the report itself and any "happened again" notice, and says whose copy of the report went. */
+function withdrawUnread(agentRoot: string, record: FailureReportRecord): string[] {
+  const outbox = new FileOutboxStore(agentRoot)
+  return record.recipients.filter(to => {
+    const ids: string[] = []
+    for (let since: string | undefined, more = true; more;) {
+      const page = outbox.list(to, { since, limit: OUTBOX_LIST_MAX_LIMIT })
+      ids.push(...page.entries.filter(entry => entry.meta?.reportId === record.id).map(entry => entry.id))
+      since = page.nextCursor ?? undefined
+      more = page.more
+    }
+    return outbox.ack(to, ids).acked.includes(record.outboxEntries[to] ?? "")
+  })
+}
+
 /**
- * The agent closes a report it handled itself, in its own words. Copies no recipient has picked up yet are withdrawn,
- * so nobody acts on a closed report.
+ * The agent closes an open report it handled itself, in its own words. Unread copies are withdrawn first, so nobody
+ * acts on a closed report and a crash before the close leaves an open report that the next close withdraws again.
+ * A resolved report is the engineers' fix on its way: it closes itself once the fix runs, after the owner is told.
  */
-export async function closeFailureReport(agentRoot: string, id: string, reason: string, now: number = Date.now()): Promise<{ ok: true; record: FailureReportRecord; withdrawn: number } | { ok: false; reason: "unknown_report" | "already_closed" | "bad_reason" }> {
+export async function closeFailureReport(agentRoot: string, id: string, reason: string, now: number = Date.now()): Promise<{ ok: true; record: FailureReportRecord } | { ok: false; reason: "unknown_report" | "not_open" | "bad_reason" }> {
   const listed = findFailureReport(agentRoot, id)
   if (!listed) return { ok: false, reason: "unknown_report" }
   if (!cap(reason)) return { ok: false, reason: "bad_reason" }
@@ -372,13 +392,12 @@ export async function closeFailureReport(agentRoot: string, id: string, reason: 
     const record = readFailureReport(agentRoot, listed.id)
     /* v8 ignore next -- only a report pruned between the lookup and taking its lock can be missing here @preserve */
     if (!record) return { ok: false, reason: "unknown_report" } as const
-    if (record.status === "closed") return { ok: false, reason: "already_closed" } as const
-    const closed: FailureReportRecord = { ...record, status: "closed", closedAt: new Date(now).toISOString(), closedReason: cap(reason) }
+    if (record.status !== "open") return { ok: false, reason: "not_open" } as const
+    const withdrawnFrom = withdrawUnread(agentRoot, record)
+    const closed: FailureReportRecord = { ...record, status: "closed", closedAt: new Date(now).toISOString(), closedReason: cap(reason), withdrawnFrom }
     writeReport(agentRoot, closed)
-    const outbox = new FileOutboxStore(agentRoot)
-    const withdrawn = reportDispatchLog(agentRoot, record).filter(sent => !sent.pickedUp && outbox.ack(sent.to, [record.outboxEntries[sent.to]!]).acked.length).length
-    emitNervesEvent({ component: "senses", event: "senses.failure_report_closed_by_agent", message: "the agent closed a failure report it handled itself", meta: { reportId: record.id, withdrawn } })
-    return { ok: true, record: closed, withdrawn } as const
+    emitNervesEvent({ component: "senses", event: "senses.failure_report_closed_by_agent", message: "the agent closed a failure report it handled itself", meta: { reportId: record.id, withdrawn: withdrawnFrom.length } })
+    return { ok: true, record: closed } as const
   })
 }
 

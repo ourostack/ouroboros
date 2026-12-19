@@ -92,14 +92,14 @@ describe("failure_reports tool", () => {
     expect(listed.every((r: { status: string }) => r.status === "open")).toBe(true)
 
     const read = JSON.parse(await reports({ id: filed.shortId }, agentRoot))
-    expect(read).toMatchObject({ shortId: filed.shortId, status: "open", asked: "remove the fake copy", recipients: ["Claude Code"], dispatches: [{ to: "Claude Code", pickedUp: false }] })
+    expect(read).toMatchObject({ shortId: filed.shortId, status: "open", asked: "remove the fake copy", recipients: ["Claude Code"], dispatches: [{ to: "Claude Code", copy: "waiting" }] })
     expect(read.closedAt).toBeUndefined()
 
     const closed = JSON.parse(await reports({ id: filed.shortId, close_reason: "reject_file at 12:45Z: file gone, still monitored" }, agentRoot))
-    expect(closed).toMatchObject({ closed: true, withdrawn: 1, report: { status: "closed", closedReason: "reject_file at 12:45Z: file gone, still monitored" } })
+    expect(closed).toMatchObject({ closed: true, report: { status: "closed", closedReason: "reject_file at 12:45Z: file gone, still monitored", dispatches: [{ to: "Claude Code", copy: "withdrawn" }] } })
     expect(new FileOutboxStore(agentRoot).list(peerId).entries).toHaveLength(1)
     expect(JSON.parse(await reports({}, agentRoot)).reports.map((r: { status: string }) => r.status)).toEqual(["open", "closed"])
-    expect(await reports({ id: filed.shortId, close_reason: "again" }, agentRoot)).toContain("(code: already-closed)")
+    expect(await reports({ id: filed.shortId, close_reason: "again" }, agentRoot)).toContain("(code: not-open)")
   })
 
   it("names an unknown id and how to find the right one", async () => {
