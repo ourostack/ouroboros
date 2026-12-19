@@ -11,8 +11,8 @@
 //! 3. guidance steered into a running turn reaches the model before its next step and stops a
 //!    booking it would have made, and a cancelled turn stops cleanly with its history whole;
 //! 4. a sub-agent started in one turn is waited on in the next with one `subagent_wait`;
-//! 5. reflection keeps a grounded episode and an obligation from a promise, and the next turn
-//!    brings both back in its turn context while `system` stays the same;
+//! 5. reflection keeps a grounded episode holding a promise and opens no obligation, and the
+//!    next turn brings the episode back in its turn context while `system` stays the same;
 //! 6. `read_file`, `grep` and `edit_file` page, search and explain a miss the way agents used to
 //!    Claude Code and Pi expect.
 
@@ -1174,7 +1174,7 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
 const PROMISE: &str = "I'll send you the draft tomorrow morning.";
 
 #[test]
-fn reflection_grounds_an_episode_and_a_promise_that_the_next_turn_brings_back() {
+fn reflection_grounds_an_episode_that_holds_a_promise_without_opening_an_obligation() {
     let world = World::new();
     let model = Scripted::new(|_, i| match i {
         0 => say(&format!(
@@ -1212,10 +1212,6 @@ fn reflection_grounds_an_episode_and_a_promise_that_the_next_turn_brings_back() 
         Some("2026-12-11"),
         "\"tomorrow\" said on 2026-12-10"
     );
-    assert_eq!(
-        reflection.obligations_opened,
-        std::slice::from_ref(&promise.id)
-    );
 
     // Grounded: the episode names its session, its turns and a fingerprint of their content.
     let store = world.daemon.arc_store().unwrap();
@@ -1236,28 +1232,16 @@ fn reflection_grounds_an_episode_and_a_promise_that_the_next_turn_brings_back() 
     assert!(origin.fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(episode.friend_ids, ["friend-alex"]);
 
-    let obligation = store
-        .get_record(KIND_OBLIGATIONS, &promise.id)
-        .unwrap()
-        .expect("the promise is an open obligation")
-        .body;
-    assert_eq!(obligation["status"], "pending", "{obligation}");
-    assert_eq!(obligation["content"], PROMISE);
-    assert_eq!(obligation["dueAt"], "2026-12-11");
-    assert_eq!(obligation["origin"]["friendId"], "friend-alex");
-    assert_eq!(
-        obligation["sourceProvenance"],
-        json!({
-            "kind": "agent_promise",
-            "source": "reflection",
-            "ref": format!("w3-alex#{}", promise.turn_index),
-        })
+    // A promise said in passing stays in the episode: only track_promise opens an obligation
+    // (docs/design/obligations.md).
+    assert!(
+        store.list(KIND_OBLIGATIONS).unwrap().is_empty(),
+        "reflection opened an obligation"
     );
 
     // Reflecting again keeps nothing twice.
     let again = world.daemon.reflect_session("w3-alex").unwrap();
     assert!(again.episodes_saved.is_empty(), "{again:#?}");
-    assert!(again.obligations_opened.is_empty(), "{again:#?}");
     assert!(
         again
             .skipped
@@ -1301,14 +1285,11 @@ fn reflection_grounds_an_episode_and_a_promise_that_the_next_turn_brings_back() 
         !before.contains("open_items"),
         "nothing was owed before reflection:\n{before}"
     );
-    // The open promise comes first, then the episode that matches this turn's words.
+    // The episode that matches this turn's words comes back; no promise was opened for it.
     let context = turn_context_of(requests[1].messages.last().unwrap()).unwrap();
+    assert!(!context.contains("open_items"), "{context}");
     let in_order = [
         "friend_context: Alex Synthetic [friend:friend-alex] (trust: family)".to_string(),
-        "open_items (1, soonest due first):".to_string(),
-        PROMISE.to_string(),
-        "(due: 2026-12-11)".to_string(),
-        format!("[obligation:{} status=pending]", promise.id),
         "relevant_episodes:".to_string(),
         format!("[episode:{} ", episode.id),
     ];

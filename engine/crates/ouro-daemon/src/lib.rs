@@ -12,6 +12,7 @@ pub mod imessage_health;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
 pub mod schedule_tools;
@@ -36,8 +37,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, EpisodeRecord, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, Record, RememberOutcome, TYPED_KINDS, TurnStart, Tx, bundle_db_path,
-    export_snapshots_with_options, import_v1_arc, lifecycle_open, update_bundle_runtime_version,
+    KIND_OBLIGATIONS_INNER, RememberOutcome, TYPED_KINDS, TurnStart, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -58,9 +59,7 @@ use ouro_core::{
 };
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
-use ouro_mind::reflection::{
-    PromiseCandidate, PromiseStatus, PsycheTarget, SkipReason, Skipped, refers_to, same_promise,
-};
+use ouro_mind::reflection::{PromiseCandidate, PsycheTarget, SkipReason, Skipped};
 use ouro_mind::{
     Bundle, BundleError, ContextBudget, Diagnostic, KnownPerson, LaneName, PsycheConfig,
     PsycheReview, ReflectionConfig, ReflectionWindow, RepairActor, Severity,
@@ -78,7 +77,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -364,8 +363,9 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
 const REFLECTION_RECENT_EPISODES: usize = 200;
 
 /// What [`Daemon::reflect_session`] kept from a session, what it found and what it proposes.
-/// Reflecting again keeps nothing twice: with nothing new said, `episodes_saved`, `promises`,
-/// `obligations_opened` and `obligations_fulfilled` come back empty.
+/// Reflecting again keeps nothing twice: with nothing new said, `episodes_saved` and `promises`
+/// come back empty. Promises are kept in the episodes only; the agent opens the ones it means
+/// to keep with `track_promise` (docs/design/obligations.md).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SessionReflection {
     pub session: String,
@@ -377,15 +377,6 @@ pub struct SessionReflection {
     /// Promises in the turns reflected now, and earlier promises those turns kept, each quoted
     /// from its turn and cited as `<session>#<turn>`.
     pub promises: Vec<PromiseCandidate>,
-    /// Obligations opened now for promises the agent owes, each under its promise's id.
-    pub obligations_opened: Vec<String>,
-    /// Promises the agent owes that an open promise to the same friend already says, by
-    /// promise id: the id of the open one. Each is stored closed, as `dropped`.
-    pub obligations_covered: BTreeMap<String, String>,
-    /// Obligations reflection opened earlier whose promises these turns kept, now `fulfilled`:
-    /// this session's, and other sessions' promises to the same friend a `Promise kept:` line
-    /// here says.
-    pub obligations_fulfilled: Vec<String>,
     /// Lines proposed for `psyche/TACIT.md` and `psyche/LORE.md` from lessons that recur across
     /// episodes, with what was held back. Nothing is written until someone applies one.
     pub psyche: PsycheReview,
@@ -424,196 +415,6 @@ fn known_people(bundle_root: &Path) -> Vec<KnownPerson> {
             Some(KnownPerson::new(id, names))
         })
         .collect()
-}
-
-/// What [`open_reflected_obligation`] did with a promise.
-#[derive(Debug, PartialEq, Eq)]
-enum Opened {
-    Now,
-    /// A record with its id is already there: opened by an earlier reflection, perhaps closed.
-    Before,
-    /// An open promise to the same friend already says it: that one's id.
-    Covered(String),
-}
-
-/// The friend an obligation is owed to: `origin.friendId`, as `track_promise` and reflection
-/// write it.
-fn owed_friend(body: &Value) -> Option<&str> {
-    body.pointer("/origin/friendId").and_then(Value::as_str)
-}
-
-fn from_reflection(body: &Value) -> bool {
-    body.pointer("/sourceProvenance/source")
-        .and_then(Value::as_str)
-        == Some("reflection")
-}
-
-/// The open obligations owed to `friend_id` whose wording `says` matches, the ones
-/// `track_promise` opened first.
-fn open_promises_to(
-    tx: &Tx<'_>,
-    friend_id: &str,
-    says: impl Fn(&str) -> bool,
-) -> ouro_arc::Result<Vec<Record>> {
-    let mut open: Vec<Record> = tx
-        .list_records(KIND_OBLIGATIONS)?
-        .into_iter()
-        .filter(|r| {
-            lifecycle_open(KIND_OBLIGATIONS, &r.body) == Some(true)
-                && owed_friend(&r.body) == Some(friend_id)
-                && r.body["content"].as_str().is_some_and(&says)
-        })
-        .collect();
-    open.sort_by_key(|r| from_reflection(&r.body));
-    Ok(open)
-}
-
-/// Closes an obligation body in the v1 shape: `fulfilled`, with `cancelledAt` when cancelled,
-/// and `note` (after `cancelled: ` when cancelled) as its latest note.
-fn close_obligation(
-    obj: &mut serde_json::Map<String, Value>,
-    now: &str,
-    cancel: bool,
-    note: Option<&str>,
-) {
-    obj.insert("status".into(), json!("fulfilled"));
-    obj.insert("fulfilledAt".into(), json!(now));
-    obj.insert("updatedAt".into(), json!(now));
-    let note = if cancel {
-        obj.insert("cancelledAt".into(), json!(now));
-        Some(note.map_or_else(|| "cancelled".into(), |n| format!("cancelled: {n}")))
-    } else {
-        note.map(str::to_string)
-    };
-    if let Some(note) = note {
-        obj.insert("latestNote".into(), json!(note));
-    }
-}
-
-/// Closes the open obligations reflection extracted for `friend_id` whose wording `says`
-/// matches, except those from `session`, noting `note`. Returns their ids.
-pub(crate) fn close_reflected_repeats(
-    arc: &ArcStore,
-    friend_id: &str,
-    says: impl Fn(&str) -> bool,
-    session: Option<&str>,
-    cancel: bool,
-    note: &str,
-    now_ms: u64,
-) -> ouro_arc::Result<Vec<String>> {
-    let now = format_utc_iso8601(now_ms);
-    arc.transaction(|tx| {
-        let mut closed = Vec::new();
-        for record in open_promises_to(tx, friend_id, says)? {
-            if !from_reflection(&record.body)
-                || session.is_some_and(|s| record.body.pointer("/origin/key") == Some(&json!(s)))
-            {
-                continue;
-            }
-            let mut body = record.body;
-            if let Some(obj) = body.as_object_mut() {
-                close_obligation(obj, &now, cancel, Some(note));
-            }
-            tx.cas_update(KIND_OBLIGATIONS, &record.id, record.generation, &body)?;
-            closed.push(record.id);
-        }
-        Ok(closed)
-    })
-}
-
-/// Opens the obligation for a promise the agent owes, under the promise's own id, in the shape
-/// `track_promise` writes, unless a record with that id is already there or an open promise to
-/// the same friend already says it. A covered promise is stored `dropped`, naming the open
-/// one, so reflecting again never opens it.
-fn open_reflected_obligation(
-    arc: &ArcStore,
-    promise: &PromiseCandidate,
-    now_ms: u64,
-) -> Result<Opened> {
-    let now = format_utc_iso8601(now_ms);
-    let channel = promise
-        .session_id
-        .split_once(':')
-        .map_or("session", |(channel, _)| channel);
-    let mut origin = serde_json::Map::new();
-    let friend = promise
-        .counterparty
-        .as_ref()
-        .and_then(|person| person.friend_id.as_deref());
-    if let Some(friend_id) = friend {
-        origin.insert("friendId".into(), json!(friend_id));
-    }
-    origin.insert("channel".into(), json!(channel));
-    origin.insert("key".into(), json!(promise.session_id));
-    let mut body = json!({
-        "id": promise.id,
-        "origin": origin,
-        "sourceProvenance": {
-            "kind": promise.provenance_kind(),
-            "source": "reflection",
-            "ref": promise.provenance_ref(),
-        },
-        "content": promise.quoted_snippet,
-        "status": "pending",
-        "createdAt": now,
-        "updatedAt": now,
-    });
-    if let (Some(obj), Some(due)) = (
-        body.as_object_mut(),
-        promise
-            .due_hint
-            .as_ref()
-            .and_then(|due| due.resolved.as_deref()),
-    ) {
-        obj.insert("dueAt".into(), json!(due));
-    }
-    arc.transaction(|tx| {
-        if tx.get_record(KIND_OBLIGATIONS, &promise.id)?.is_some() {
-            return Ok(Opened::Before);
-        }
-        let says = |content: &str| same_promise(&promise.quoted_snippet, content);
-        let covering = match friend {
-            Some(friend_id) => open_promises_to(tx, friend_id, says)?.into_iter().next(),
-            None => None,
-        };
-        if let Some(open) = &covering {
-            body["status"] = json!("dropped");
-            body["duplicateOf"] = json!(open.id);
-            body["latestNote"] = json!(format!("same promise as {}", open.id));
-        }
-        tx.put_record(KIND_OBLIGATIONS, &promise.id, &body)?;
-        Ok(covering.map_or(Opened::Now, |open| Opened::Covered(open.id)))
-    })
-    .map_err(DaemonError::from)
-}
-
-/// Marks the obligation reflection opened for `promise` as `fulfilled`, when it is still
-/// `pending`: the turns kept the promise. Returns whether it was closed now.
-fn fulfil_reflected_obligation(
-    arc: &ArcStore,
-    promise: &PromiseCandidate,
-    now_ms: u64,
-) -> Result<bool> {
-    let now = format_utc_iso8601(now_ms);
-    arc.transaction(|tx| {
-        let Some(record) = tx.get_record(KIND_OBLIGATIONS, &promise.id)? else {
-            return Ok(false);
-        };
-        let mut body = record.body;
-        let Some(obj) = body
-            .as_object_mut()
-            .filter(|obj| obj.get("status").and_then(Value::as_str) == Some("pending"))
-        else {
-            return Ok(false);
-        };
-        let note = promise
-            .kept_at_turn
-            .map(|turn| format!("kept at {}#{turn}", promise.session_id));
-        close_obligation(obj, &now, false, note.as_deref());
-        tx.cas_update(KIND_OBLIGATIONS, &promise.id, record.generation, &body)?;
-        Ok(true)
-    })
-    .map_err(DaemonError::from)
 }
 
 /// Why a reflection runs: someone asked, or the daemon reflects on its own
@@ -685,8 +486,7 @@ struct Reflector {
 
 impl Reflector {
     /// Reflects on `history`, the whole of `session` as saved at some moment, numbering its
-    /// turns from 0: stores the episodes worth keeping, opens an obligation for each promise
-    /// the agent owes and closes the ones these turns kept, and proposes psyche lines.
+    /// turns from 0: stores the episodes worth keeping and proposes psyche lines.
     fn reflect_history(
         &self,
         session: &str,
@@ -729,38 +529,6 @@ impl Reflector {
                 }),
             }
         }
-        for promise in &reflection.promises {
-            if promise.agent_owes() {
-                let opened = open_reflected_obligation(arc, promise, now_ms)?;
-                if let Opened::Covered(by) = opened {
-                    out.obligations_covered.insert(promise.id.clone(), by);
-                } else if opened == Opened::Now {
-                    out.obligations_opened.push(promise.id.clone());
-                }
-            } else if promise.status == PromiseStatus::Kept
-                && fulfil_reflected_obligation(arc, promise, now_ms)?
-            {
-                out.obligations_fulfilled.push(promise.id.clone());
-            }
-        }
-        for closer in &reflection.closers {
-            let Some(friend_id) = closer
-                .counterparty
-                .as_ref()
-                .and_then(|p| p.friend_id.as_deref())
-            else {
-                continue;
-            };
-            out.obligations_fulfilled.extend(close_reflected_repeats(
-                arc,
-                friend_id,
-                |content| refers_to(&closer.quoted_snippet, content),
-                Some(session),
-                false,
-                &format!("kept at {session}#{}", closer.turn_index),
-                now_ms,
-            )?);
-        }
         out.promises = reflection.promises;
         let recent: Vec<EpisodeRecord> = arc
             .recent_episodes(REFLECTION_RECENT_EPISODES)?
@@ -776,11 +544,7 @@ impl Reflector {
             &psyche(PsycheTarget::Lore),
             &PsycheConfig::default(),
         );
-        if !(out.episodes_saved.is_empty()
-            && out.obligations_opened.is_empty()
-            && out.obligations_covered.is_empty()
-            && out.obligations_fulfilled.is_empty())
-        {
+        if !out.episodes_saved.is_empty() {
             self.exporter.mark_dirty();
         }
         self.sink.emit(
@@ -790,9 +554,6 @@ impl Reflector {
                 .attr("episodes_saved", out.episodes_saved.len())
                 .attr("skipped", out.skipped.len())
                 .attr("promises", out.promises.len())
-                .attr("obligations_opened", out.obligations_opened.len())
-                .attr("obligations_covered", out.obligations_covered.len())
-                .attr("obligations_fulfilled", out.obligations_fulfilled.len())
                 .attr("psyche_proposals", out.psyche.proposals.len()),
         );
         Ok(out)
@@ -2753,13 +2514,12 @@ impl Daemon {
     }
 
     /// Reflects on `session`'s saved history with the deterministic extractor
-    /// ([`ouro_mind::reflect`], no model call): stores the episodes worth keeping, opens an
-    /// obligation for each promise the agent owes and closes the ones these turns kept, and
+    /// ([`ouro_mind::reflect`], no model call): stores the episodes worth keeping and
     /// proposes psyche lines from lessons that recur across episodes, without writing them.
     /// Holds the session's lock, so it never reads a turn half-written.
     ///
     /// Reflecting again stores nothing twice: turns an episode of this session covers are
-    /// skipped, and an episode or obligation already stored is left as it is.
+    /// skipped, and an episode already stored is left as it is.
     pub fn reflect_session(&self, session: &str) -> Result<SessionReflection> {
         let shared = self.ensure_state()?;
         let canonical = self.canonical_session(session);
@@ -6601,44 +6361,5 @@ mod approval_durability_tests {
                 "all concurrent callers must share one initialized SharedState and ArcStore"
             );
         }
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod promise_repeat_tests {
-    use super::*;
-    use ouro_mind::reflection::{PromiseKind, PromiseOwner, Speaker};
-
-    #[test]
-    fn a_promise_reflected_again_keeps_its_record_and_one_owed_to_no_friend_always_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
-        let promise = |id: &str| PromiseCandidate {
-            id: id.into(),
-            session_id: "cli:chat".into(),
-            turn_index: 1,
-            quoted_snippet: "I'll send you the deck.".into(),
-            speaker: Speaker::Agent,
-            owner: PromiseOwner::Agent,
-            kind: PromiseKind::AgentCommitment,
-            due_hint: None,
-            status: PromiseStatus::Open,
-            kept_at_turn: None,
-            counterparty: None,
-        };
-        assert_eq!(
-            open_reflected_obligation(&arc, &promise("prom-1"), 0).unwrap(),
-            Opened::Now
-        );
-        assert_eq!(
-            open_reflected_obligation(&arc, &promise("prom-1"), 0).unwrap(),
-            Opened::Before
-        );
-        // With no friend to compare against, the same words open again.
-        assert_eq!(
-            open_reflected_obligation(&arc, &promise("prom-2"), 0).unwrap(),
-            Opened::Now
-        );
     }
 }

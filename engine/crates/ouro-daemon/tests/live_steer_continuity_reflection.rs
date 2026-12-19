@@ -731,7 +731,7 @@ impl Conversation {
 }
 
 #[test]
-fn the_next_turn_carries_the_open_promise_and_the_relevant_episode_while_system_stays_fixed() {
+fn the_next_turn_carries_the_tracked_promise_and_the_relevant_episode_while_system_stays_fixed() {
     let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
     let c = Conversation::new(&[&decided, "On track: the draft goes out tomorrow morning."]);
     c.sam_says("Can you draft the quarterly report for the board?");
@@ -748,9 +748,15 @@ fn the_next_turn_carries_the_open_promise_and_the_relevant_episode_while_system_
 
     let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
     assert_eq!(reflected.episodes_saved.len(), 1, "{reflected:?}");
-    assert_eq!(reflected.obligations_opened.len(), 1, "{reflected:?}");
     let episode = &reflected.episodes_saved[0];
-    let promise = &reflected.obligations_opened[0];
+    // The agent tracks the promise it means to keep; it is due tomorrow, so the turn shows it.
+    let tracked = c.track(json!({
+        "action": "open",
+        "friend": "friend-sam",
+        "promise": PROMISE,
+        "due": "2026-12-11",
+    }));
+    let promise = &tracked["id"].as_str().unwrap().to_string();
     // An older, hand-written memory of Sam's that has nothing to do with the report.
     let coffee = EpisodeRecord {
         id: "ep-harbor-coffee".into(),
@@ -814,7 +820,7 @@ fn the_next_turn_carries_the_open_promise_and_the_relevant_episode_while_system_
 }
 
 #[test]
-fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation() {
+fn reflecting_twice_keeps_nothing_twice_and_opens_no_obligation() {
     let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
     let c = Conversation::new(&[
         &decided,
@@ -830,20 +836,6 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
     let promise = &first.promises[0];
     assert_eq!(promise.quoted_snippet, PROMISE);
     assert_eq!(promise.turn_index, 1);
-    assert_eq!(first.obligations_opened, vec![promise.id.clone()]);
-    let opened = store
-        .get_record(KIND_OBLIGATIONS, &promise.id)
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(opened["status"], "pending");
-    assert_eq!(opened["content"], PROMISE);
-    assert_eq!(opened["dueAt"], "2026-12-11");
-    assert_eq!(opened["origin"]["friendId"], "friend-sam");
-    assert_eq!(
-        opened["sourceProvenance"],
-        json!({"kind": "agent_promise", "source": "reflection", "ref": format!("{SAM_SESSION}#1")})
-    );
     let episodes = store.session_episodes(SAM_SESSION).unwrap();
     assert_eq!(episodes.len(), 1);
     assert_eq!(episodes[0].body.id, first.episodes_saved[0]);
@@ -855,10 +847,6 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
         again.episodes_saved.is_empty() && again.promises.is_empty(),
         "{again:?}"
     );
-    assert!(
-        again.obligations_opened.is_empty() && again.obligations_fulfilled.is_empty(),
-        "{again:?}"
-    );
     assert_eq!(again.skipped.len(), 1, "{again:?}");
     assert_eq!(again.skipped[0].reason, SkipReason::AlreadyReflected);
     assert_eq!(
@@ -866,7 +854,6 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
         Some(first.episodes_saved[0].as_str())
     );
     assert_eq!(store.session_episodes(SAM_SESSION).unwrap().len(), 1);
-    assert_eq!(store.list(KIND_OBLIGATIONS).unwrap().len(), 1);
 
     // The same through the Control API.
     let mut server = ControlServer::start(
@@ -880,7 +867,6 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
     assert_eq!(via_api["session"], SAM_SESSION);
     assert_eq!(via_api["episodes_saved"], json!([]));
     assert_eq!(via_api["promises"], json!([]));
-    assert_eq!(via_api["obligations_opened"], json!([]));
     assert_eq!(via_api["skipped"][0]["reason"], "already_reflected");
     assert_eq!(
         via_api["skipped"][0]["existingId"],
@@ -888,36 +874,19 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
     );
     server.shutdown();
 
-    // The session goes on and the agent keeps its promise: the next pass closes the obligation.
+    // The session goes on; the kept promise lands in the next episode.
     c.sam_says("Thanks! How did the report come out?");
     let kept = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(
-        kept.obligations_fulfilled,
-        vec![promise.id.clone()],
-        "{kept:?}"
-    );
-    assert!(kept.obligations_opened.is_empty(), "{kept:?}");
     assert_eq!(kept.episodes_saved.len(), 1, "{kept:?}");
-    let closed = store
-        .get_record(KIND_OBLIGATIONS, &promise.id)
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(closed["status"], "fulfilled");
-    assert_eq!(closed["latestNote"], format!("kept at {SAM_SESSION}#3"));
-    assert!(closed["fulfilledAt"].is_string(), "{closed}");
-
-    // And once more: nothing is left to keep, open or close.
     let last = c.daemon.reflect_session(SAM_SESSION).unwrap();
     assert!(
-        last.episodes_saved.is_empty()
-            && last.promises.is_empty()
-            && last.obligations_fulfilled.is_empty(),
+        last.episodes_saved.is_empty() && last.promises.is_empty(),
         "{last:?}"
     );
     assert_eq!(store.session_episodes(SAM_SESSION).unwrap().len(), 2);
-    assert_eq!(store.list(KIND_OBLIGATIONS).unwrap().len(), 1);
     assert_eq!(events(&c.daemon, "daemon", "session_reflected").len(), 5);
+    // Promises said in passing stay in the episodes: reflection never opens an obligation.
+    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
 
     // A session with nothing said yet has nothing to reflect on.
     let quiet = c.daemon.reflect_session("imessage:chat-quiet").unwrap();
@@ -926,179 +895,36 @@ fn reflecting_twice_keeps_nothing_twice_and_a_kept_promise_closes_its_obligation
 
 const TEAMS: &str = "Tell Sam when the Teams sense is live";
 
-/// What reflection opened before it checked for repeats: a promise said in passing in another
-/// session, still open.
-fn older_repeat(c: &Conversation, id: &str, content: &str) {
-    let body = json!({
-        "id": id,
-        "origin": {"friendId": "friend-sam", "channel": "imessage", "key": "imessage:chat-older"},
-        "sourceProvenance": {"kind": "agent_promise", "source": "reflection", "ref": "imessage:chat-older#1"},
-        "content": content,
-        "status": "pending",
-        "createdAt": "2026-12-17T10:00:00Z",
-        "updatedAt": "2026-12-17T10:00:00Z",
-    });
-    c.daemon
-        .arc_store()
-        .unwrap()
-        .put_record(KIND_OBLIGATIONS, id, &body)
-        .unwrap();
-}
-
 /// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
-/// in turn after turn. Sam's open items hold one promise, and closing it closes every repeat.
+/// turn after turn. Only the tracked one is open; with no date it is due in 14 days, so the turn
+/// points at it without listing it, and closing it closes it.
 #[test]
-fn a_tracked_promise_and_its_casual_repeats_are_one_open_item_and_close_together() {
+fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
     let c = Conversation::new(&[
         "On it. I'll tell you when the Teams sense is live.",
         "Still wiring it up. I'll tell ya when the Teams sense is live!",
-        "Almost there. I will tell you once the Teams sense is live.",
         "Nothing else for now.",
     ]);
     let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
+    assert_eq!(tracked["due"], "2026-12-24T09:00:01Z", "{tracked}");
     let tracked = tracked["id"].as_str().unwrap().to_string();
     c.sam_says("Can you hook up Teams?");
     c.sam_says("How is Teams going?");
-    c.sam_says("Teams yet?");
 
     let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(reflected.promises.len(), 3, "{reflected:?}");
-    assert!(reflected.obligations_opened.is_empty(), "{reflected:?}");
-    assert_eq!(reflected.obligations_covered.len(), 3, "{reflected:?}");
-    assert!(
-        reflected
-            .obligations_covered
-            .values()
-            .all(|by| *by == tracked),
-        "{reflected:?}"
-    );
+    assert_eq!(reflected.promises.len(), 2, "{reflected:?}");
     assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
-    let store = c.daemon.arc_store().unwrap();
-    let repeat = &reflected.promises[1].id;
-    let dropped = store
-        .get_record(KIND_OBLIGATIONS, repeat)
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(dropped["status"], "dropped");
-    assert_eq!(dropped["duplicateOf"], json!(tracked));
-    assert_eq!(dropped["latestNote"], format!("same promise as {tracked}"));
     c.sam_says("Anything else?");
-    let ctx = c.turn_context(3);
-    assert!(ctx.contains("open_items (1"), "{ctx}");
-    let reflected_events = events(&c.daemon, "daemon", "session_reflected");
-    assert_eq!(reflected_events[0].attrs["obligations_covered"], json!(3));
-
-    // A repeat opened before reflection checked for them closes with the promise it repeats.
-    older_repeat(
-        &c,
-        "prom-older",
-        "I'll ping you once the Teams sense is live.",
+    let ctx = c.turn_context(2);
+    assert!(!ctx.contains("open_items"), "{ctx}");
+    assert!(
+        ctx.contains("- 1 more open, 1 not due yet: recall_memory with friend `friend-sam`"),
+        "{ctx}"
     );
+
     let done = c.track(json!({"action": "done", "id": tracked}));
     assert_eq!(done["as"], "done", "{done}");
-    assert_eq!(done["alsoClosed"], json!(["prom-older"]), "{done}");
-    let older = store
-        .get_record(KIND_OBLIGATIONS, "prom-older")
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(older["status"], "fulfilled");
-    assert_eq!(older["latestNote"], format!("same promise as {tracked}"));
-    assert!(c.open_for_sam().is_empty(), "{:?}", c.open_for_sam());
-
-    // Closing it again sweeps a repeat left open since; with none left it changes nothing.
-    older_repeat(
-        &c,
-        "prom-older-2",
-        "I'll tell you when the Teams sense is live.",
-    );
-    let again = c.track(json!({"action": "cancel", "id": tracked}));
-    assert_eq!(again["alsoClosed"], json!(["prom-older-2"]), "{again}");
-    assert_eq!(again["note"], "already closed; closed its repeats");
-    let older = store
-        .get_record(KIND_OBLIGATIONS, "prom-older-2")
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(
-        older["latestNote"],
-        format!("cancelled: same promise as {tracked}")
-    );
-    assert!(older["cancelledAt"].is_string(), "{older}");
-    let last = c.track(json!({"action": "done", "id": tracked}));
-    assert_eq!(last["note"], "already closed; nothing changed");
-    assert!(last.get("alsoClosed").is_none(), "{last}");
     assert!(c.open_for_sam().is_empty());
-}
-
-/// A promise said in one session and reported kept in another with the same friend closes.
-#[test]
-fn a_promise_kept_line_closes_the_same_friends_promise_from_another_session() {
-    let c = Conversation::new(&[
-        "I'll tell you when the Teams sense is live.",
-        "Promise kept: told you the Teams sense is live.",
-    ]);
-    c.sam_says("Can you hook up Teams?");
-    let first = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(first.obligations_opened.len(), 1, "{first:?}");
-    let promise = first.obligations_opened[0].clone();
-    // A promise the agent tracks itself stays the agent's to close.
-    let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
-    let tracked = tracked["id"].as_str().unwrap().to_string();
-
-    let other = "imessage:chat-sam-work";
-    c.says(other, Some("friend-sam"), "Is Teams live?");
-    let kept = c.daemon.reflect_session(other).unwrap();
-    assert_eq!(
-        kept.obligations_fulfilled,
-        vec![promise.clone()],
-        "{kept:?}"
-    );
-    let closed = c
-        .daemon
-        .arc_store()
-        .unwrap()
-        .get_record(KIND_OBLIGATIONS, &promise)
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(closed["status"], "fulfilled");
-    assert_eq!(closed["latestNote"], format!("kept at {other}#1"));
-    assert_eq!(c.open_for_sam(), vec![tracked]);
-}
-
-/// A kept line closes only promises made before it in its own session, and only promises to
-/// the friend the turn was with.
-#[test]
-fn a_promise_kept_line_never_closes_a_later_promise_or_another_friends() {
-    let c = Conversation::new(&[
-        "Promise kept: told you the Teams sense is live.",
-        "I'll tell you when the Teams sense is live.",
-        "Promise kept: told you the Teams sense is live.",
-    ]);
-    c.sam_says("Is Teams live?");
-    c.sam_says("Tell me when the next Teams build is live.");
-    let reflected = c.daemon.reflect_session(SAM_SESSION).unwrap();
-    assert_eq!(reflected.obligations_opened.len(), 1, "{reflected:?}");
-    assert!(reflected.obligations_fulfilled.is_empty(), "{reflected:?}");
-    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
-
-    // A turn with no friend: its kept line names no one whose promises it could close.
-    let stranger = "imessage:chat-unknown";
-    c.says(stranger, None, "Is Teams live?");
-    let none = c.daemon.reflect_session(stranger).unwrap();
-    assert!(none.obligations_fulfilled.is_empty(), "{none:?}");
-    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
-
-    // A promise owed to no friend closes alone.
-    let body = json!({"id": "obl-v1", "content": "Tell Sam when the Teams sense is live", "status": "pending"});
-    c.daemon
-        .arc_store()
-        .unwrap()
-        .put_record(KIND_OBLIGATIONS, "obl-v1", &body)
-        .unwrap();
-    let done = c.track(json!({"action": "done", "id": "obl-v1"}));
-    assert!(done.get("alsoClosed").is_none(), "{done}");
-    assert_eq!(c.open_for_sam(), reflected.obligations_opened);
+    let again = c.track(json!({"action": "cancel", "id": tracked}));
+    assert_eq!(again["note"], "already closed; nothing changed");
 }

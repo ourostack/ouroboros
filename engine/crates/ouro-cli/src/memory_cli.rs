@@ -890,14 +890,12 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     finish(out, &lines.join("\n"), &redactor)
 }
 
-/// What a reflection found, as text: the counts, then the promises, episodes, obligations and
-/// psyche lines it names, then the stretches of turns it skipped and why.
+/// What a reflection found, as text: the counts, then the promises, episodes and psyche lines it
+/// names, then the stretches of turns it skipped and why.
 fn reflection_lines(session: &str, report: &Value) -> Vec<String> {
     let list = |key: &str| report[key].as_array().cloned().unwrap_or_default();
     let episodes = list("episodes_saved");
     let promises = list("promises");
-    let opened = list("obligations_opened");
-    let kept = list("obligations_fulfilled");
     let skipped = list("skipped");
     let proposals = report
         .pointer("/psyche/proposals")
@@ -907,8 +905,6 @@ fn reflection_lines(session: &str, report: &Value) -> Vec<String> {
     let found: Vec<String> = [
         (episodes.len(), "saved", "episode", "episodes"),
         (promises.len(), "found", "promise", "promises"),
-        (opened.len(), "opened", "obligation", "obligations"),
-        (kept.len(), "marked kept", "obligation", "obligations"),
         (proposals.len(), "proposed", "psyche line", "psyche lines"),
     ]
     .into_iter()
@@ -956,16 +952,14 @@ fn reflection_lines(session: &str, report: &Value) -> Vec<String> {
         ));
     }
     and_more(&mut lines, promises.len(), "promise", "promises");
-    for (ids, what) in [
-        (&episodes, "episode saved"),
-        (&opened, "obligation opened"),
-        (&kept, "obligation kept"),
-    ] {
-        for id in ids.iter().filter_map(Value::as_str).take(REFLECT_LINES) {
-            lines.push(format!("  {what}: {id}"));
-        }
-        and_more(&mut lines, ids.len(), what, what);
+    for id in episodes
+        .iter()
+        .filter_map(Value::as_str)
+        .take(REFLECT_LINES)
+    {
+        lines.push(format!("  episode saved: {id}"));
     }
+    and_more(&mut lines, episodes.len(), "episode saved", "episode saved");
     for proposal in proposals.iter().take(REFLECT_LINES) {
         let file = match proposal["target"].as_str() {
             Some("lore") => "LORE.md",
@@ -1180,9 +1174,6 @@ pub(crate) fn reflect(p: &Parsed, daemon: &Daemon) -> ExecResult {
         lines.push(format!("  the arc/ snapshots were not exported: {problem}"));
     }
     let summary = lines.first().cloned().unwrap_or_default();
-    let opened = report["obligations_opened"]
-        .as_array()
-        .is_some_and(|ids| !ids.is_empty());
     let mut out = OutcomeBuilder::done("reflect", &summary);
     out.target = Some(conversation_ref(&session));
     out.postcondition = Postcondition {
@@ -1192,11 +1183,5 @@ pub(crate) fn reflect(p: &Parsed, daemon: &Daemon) -> ExecResult {
     };
     out.data = Some(report);
     out.next = Vec::new();
-    if opened {
-        out.next.push(next_step(
-            format!("{TOOL_NAME} obligations{scope} --json"),
-            "see the promises it opened",
-        ));
-    }
     finish(out, &lines.join("\n"), &redactor)
 }

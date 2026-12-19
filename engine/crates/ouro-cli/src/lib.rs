@@ -653,7 +653,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "reflect",
         aliases: &[],
-        summary: "Reflect on a saved session without a model call: save episodes, track its promises, propose psyche lines",
+        summary: "Reflect on a saved session without a model call: save episodes with the promises in them, propose psyche lines",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,

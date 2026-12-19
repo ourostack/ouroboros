@@ -922,7 +922,7 @@ fn reflect_offline_keeps_what_a_session_promised_and_redacts_it() {
     let lines: Vec<&str> = text.stdout.lines().collect();
     assert_eq!(
         lines[0],
-        "reflected on session `cli`: saved 1 episode, found 1 promise and opened 1 obligation"
+        "reflected on session `cli`: saved 1 episode and found 1 promise"
     );
     assert!(
         lines.iter().any(|l| l.starts_with(
@@ -932,7 +932,6 @@ fn reflect_offline_keeps_what_a_session_promised_and_redacts_it() {
         text.stdout
     );
     assert!(lines.iter().any(|l| l.starts_with("  episode saved: ")));
-    assert!(lines.iter().any(|l| l.starts_with("  obligation opened: ")));
 
     let (out, v) = call_json(&["reflect", "tasting", "--bundle", b]);
     assert_eq!(out.exit, EXIT_DONE);
@@ -950,8 +949,6 @@ fn reflect_offline_keeps_what_a_session_promised_and_redacts_it() {
         data["promises"][0]["quotedSnippet"],
         "I'll book the coffee tasting for Thursday."
     );
-    let opened = data["obligations_opened"].as_array().unwrap();
-    assert_eq!(opened.len(), 1);
     assert_eq!(data["episodes_saved"].as_array().unwrap().len(), 1);
     assert!(
         v["postcondition"]["how"]
@@ -960,20 +957,12 @@ fn reflect_offline_keeps_what_a_session_promised_and_redacts_it() {
             .starts_with("no daemon was running, so this process reflected on `tasting`"),
         "{v}"
     );
-    assert!(
-        v["next"][0]["command"]
-            .as_str()
-            .unwrap()
-            .starts_with("ouro-v2 obligations --bundle "),
-        "{v}"
-    );
-    assert!(root.join("arc").join("obligations").is_dir());
+    assert_eq!(v["next"], json!([]), "{v}");
 
-    // What reflection kept is what `obligations` and `memory search` now find, still redacted.
+    // A promise said in passing stays in the episode; only track_promise opens an obligation.
     let (_, v) = call_json(&["obligations", "--bundle", b]);
-    let open = ids(&v["data"]["obligations"]);
-    assert_eq!(open.len(), 2, "{v}");
-    assert!(open.contains(&opened[0].as_str().unwrap()), "{v}");
+    assert!(ids(&v["data"]["obligations"]).is_empty(), "{v}");
+    // What reflection kept is what `memory search` now finds, still redacted.
     let (_, v) = call_json(&[
         "memory", "search", "vendor", "--kind", "episodes", "--bundle", b,
     ]);
@@ -1049,7 +1038,6 @@ fn reflect_runs_in_the_live_daemon_when_one_is_up() {
     assert_eq!(v["data"]["via"], "daemon");
     assert!(v["data"]["daemon_addr"].is_string(), "{v}");
     assert_eq!(v["data"]["promises"].as_array().unwrap().len(), 1);
-    assert_eq!(v["data"]["obligations_opened"].as_array().unwrap().len(), 1);
     assert!(
         v["postcondition"]["how"]
             .as_str()
@@ -1060,7 +1048,7 @@ fn reflect_runs_in_the_live_daemon_when_one_is_up() {
 
     // The other commands read the same bundle while the daemon runs.
     let v = run_bin(&["obligations", "--bundle", b, "--json"]);
-    assert_eq!(v["data"]["count"], 1, "{v}");
+    assert_eq!(v["data"]["count"], 0, "{v}");
     let v = run_bin(&["sessions", "--bundle", b, "--json"]);
     assert!(ids(&v["data"]["sessions"]).contains(&"cli"), "{v}");
 }

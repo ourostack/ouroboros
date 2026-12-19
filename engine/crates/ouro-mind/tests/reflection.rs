@@ -241,9 +241,6 @@ fn a_finished_span_becomes_one_episode_with_its_provenance() {
     );
     assert_eq!(promise.status, PromiseStatus::Open);
     assert_eq!(promise.counterparty, Some(sam_person()));
-    assert_eq!(promise.provenance_kind(), Some("agent_promise"));
-    assert_eq!(promise.provenance_ref(), "cli-session-sam#41");
-    assert!(promise.agent_owes());
 
     assert_eq!(
         ep.corrections,
@@ -559,8 +556,8 @@ fn promises_are_quoted_from_the_turn_that_made_them_and_never_invented() {
     }
     let waiting = &r.promises[1];
     assert_eq!(waiting.counterparty, Some(jordan_person()));
-    assert_eq!(waiting.provenance_kind(), None);
-    assert_eq!(r.promises[0].provenance_kind(), Some("human_request"));
+    assert_eq!(r.promises[0].owner, PromiseOwner::Agent);
+    assert_eq!(r.promises[0].speaker, Speaker::Human);
     assert_eq!(r.promises[0].counterparty, Some(sam_person()));
     let ids: std::collections::BTreeSet<&str> = r.promises.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids.len(), r.promises.len());
@@ -603,7 +600,6 @@ fn a_promise_kept_line_closes_the_promise_it_names() {
     let slides = r.promises.iter().find(|p| p.turn_index == 1).unwrap();
     assert_eq!(slides.status, PromiseStatus::Kept);
     assert_eq!(slides.kept_at_turn, Some(3));
-    assert!(!slides.agent_owes());
     let budget = r.promises.iter().find(|p| p.turn_index == 2).unwrap();
     assert_eq!(budget.status, PromiseStatus::Open);
     let ep = &r.episodes[0];
@@ -629,21 +625,6 @@ fn a_promise_kept_line_closes_the_promise_it_names() {
     let ep = &r.episodes[0];
     assert!(ep.open_promises.is_empty(), "{:?}", ep.open_promises);
     assert!(ep.summary.contains("Kept 2 promises."), "{}", ep.summary);
-}
-
-#[test]
-fn the_same_promise_said_two_ways_matches_either_way() {
-    let tracked = "Tell Sam when the Teams sense is live";
-    assert!(same_promise(
-        tracked,
-        "I'll tell you when the Teams sense is live."
-    ));
-    assert!(same_promise(
-        "I'll tell you when the Teams sense is live.",
-        tracked
-    ));
-    assert!(same_promise("Teams sense", tracked), "one holds the other");
-    assert!(!same_promise(tracked, "I'll book the Friday dinner."));
 }
 
 // ---------------------------------------------------------------------------------------------
