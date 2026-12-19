@@ -632,28 +632,45 @@ fn promise_due_ms(hit: &MemoryHit) -> Option<u64> {
 
 /// The open items linked to this person, soonest due first, with whether there may be more than
 /// were read and how many promises were left out because they are not due within
-/// [`crate::obligations::DUE_SOON_MS`] of `now_ms`.
+/// [`crate::obligations::DUE_SOON_MS`] of `now_ms`. Promises are read on their own, filtered
+/// before the read cap, so newer items never crowd out an older promise that is due.
 fn open_items(
     store: &ArcStore,
     roster: &FriendRoster,
     identity: &FriendIdentity,
     now_ms: u64,
 ) -> (Vec<MemoryHit>, bool, usize) {
-    let options = MemorySearchOptions {
-        kinds: OPEN_ITEM_KINDS.iter().map(|k| (*k).to_string()).collect(),
-        limit: MAX_MEMORY_LIMIT,
-        now_ms: 0,
-    };
-    let keep = |hit: &MemoryHit| hit.open == Some(true) && roster.links(identity, hit);
-    let mut items = store
-        .recall_memory(None, &options, &keep)
-        .unwrap_or_default();
-    let maybe_more = items.len() >= MAX_MEMORY_LIMIT;
     // With no clock (`now_ms` 0, as [`build_friend_context`] has) every open item is listed.
     let soon = now_ms.saturating_add(crate::obligations::DUE_SOON_MS);
-    let read = items.len();
-    items.retain(|hit| now_ms == 0 || promise_due_ms(hit).is_none_or(|due| due <= soon));
-    let later = read - items.len();
+    let later = std::cell::Cell::new(0usize);
+    let keep = |hit: &MemoryHit| {
+        if hit.open != Some(true) || !roster.links(identity, hit) {
+            return false;
+        }
+        let due_soon = now_ms == 0 || promise_due_ms(hit).is_none_or(|due| due <= soon);
+        if !due_soon {
+            later.set(later.get() + 1);
+        }
+        due_soon
+    };
+    let (promise_kinds, other_kinds): (Vec<&str>, Vec<&str>) = OPEN_ITEM_KINDS
+        .iter()
+        .partition(|k| crate::obligations::PROMISE_KINDS.contains(k));
+    let mut items = Vec::new();
+    let mut maybe_more = false;
+    for kinds in [promise_kinds, other_kinds] {
+        let options = MemorySearchOptions {
+            kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
+            limit: MAX_MEMORY_LIMIT,
+            now_ms: 0,
+        };
+        let read = store
+            .recall_memory(None, &options, &keep)
+            .unwrap_or_default();
+        maybe_more |= read.len() >= MAX_MEMORY_LIMIT;
+        items.extend(read);
+    }
+    let later = later.get();
     let kind_rank = |kind: &str| OPEN_ITEM_KINDS.iter().position(|k| *k == kind);
     let due = |hit: &MemoryHit| promise_due_ms(hit).or(hit.due_at_ms);
     items.sort_by(|a, b| {
@@ -771,9 +788,9 @@ fn build_context(
     let more_line = |hidden: usize| {
         let plus = if maybe_more { "+" } else { "" };
         let when = if later > 0 {
-            ", the rest not due yet"
+            format!(", {later} not due yet")
         } else {
-            ""
+            String::new()
         };
         format!(
             "- {hidden}{plus} more open{when}: recall_memory with friend `{}` and status `open` lists them",
@@ -1270,9 +1287,7 @@ mod tests {
         assert!(late < undated && undated < soon && soon < care, "{ctx}");
         assert!(!ctx.contains("Promise later"), "{ctx}");
         assert!(
-            ctx.contains(
-                "- 1 more open, the rest not due yet: recall_memory with friend `friend-sam`"
-            ),
+            ctx.contains("- 1 more open, 1 not due yet: recall_memory with friend `friend-sam`"),
             "{ctx}"
         );
 
@@ -1290,9 +1305,50 @@ mod tests {
             early.contains("open_items (1, soonest due first):"),
             "{early}"
         );
+        assert!(early.contains("- 4 more open, 4 not due yet"), "{early}");
+    }
+
+    #[test]
+    fn many_newer_open_items_never_crowd_out_an_old_promise_that_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        friend(
+            root,
+            "friend-sam",
+            json!({"id": "friend-sam", "name": "Sam"}),
+        );
+        let store = ArcStore::open_bundle(root).unwrap();
+        store
+            .put_record(
+                KIND_OBLIGATIONS,
+                "old",
+                &json!({"origin": {"friendId": "friend-sam"}, "content": "Return Sam's drill",
+                        "status": "pending", "dueAt": "2026-12-15",
+                        "updatedAt": "2026-12-01T00:00:00Z"}),
+            )
+            .unwrap();
+        for i in 0..30 {
+            store
+                .put_record(
+                    KIND_INTENTIONS,
+                    &format!("i-{i}"),
+                    &json!({"friendId": "friend-sam", "content": format!("idea {i}"),
+                            "status": "open", "updatedAt": "2026-12-18T00:00:00Z"}),
+                )
+                .unwrap();
+        }
+        let ctx = build_turn_continuity_context(
+            root,
+            Some(&store),
+            "friend-sam",
+            None,
+            1_797_681_600_000,
+            MAX_FRIEND_CONTEXT_CHARS,
+        )
+        .unwrap();
         assert!(
-            early.contains("- 4 more open, the rest not due yet"),
-            "{early}"
+            ctx.contains("Return Sam's drill (overdue: due 2026-12-15)") && ctx.contains("idea "),
+            "{ctx}"
         );
     }
 }

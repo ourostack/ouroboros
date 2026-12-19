@@ -1093,7 +1093,7 @@ impl BackgroundScheduler {
             self.daemon
                 .arc_store()
                 .ok()
-                .and_then(|arc| crate::obligations::sweep(&arc, root, now_ms).ok())
+                .map(|arc| crate::obligations::sweep(&arc, root, now_ms))
                 .unwrap_or_default()
         } else {
             crate::obligations::Swept::default()

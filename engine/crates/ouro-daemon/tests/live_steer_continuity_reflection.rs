@@ -918,7 +918,7 @@ fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
     let ctx = c.turn_context(2);
     assert!(!ctx.contains("open_items"), "{ctx}");
     assert!(
-        ctx.contains("- 1 more open, the rest not due yet: recall_memory with friend `friend-sam`"),
+        ctx.contains("- 1 more open, 1 not due yet: recall_memory with friend `friend-sam`"),
         "{ctx}"
     );
 

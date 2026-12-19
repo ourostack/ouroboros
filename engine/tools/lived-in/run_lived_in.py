@@ -4020,21 +4020,15 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         due = promise.get("dueHint") if isinstance(promise.get("dueHint"), dict) else {}
         counterparty = promise.get("counterparty") \
             if isinstance(promise.get("counterparty"), dict) else {}
-        opened = data.get("obligations_opened") if isinstance(data.get("obligations_opened"),
-                                                              list) else []
         saved = data.get("episodes_saved") if isinstance(data.get("episodes_saved"), list) else []
-        oid = opened[0] if len(opened) == 1 else None
         eid = saved[0] if len(saved) == 1 else None
-        cite = f"[obligation:{oid} status=pending]"
         obligations = dicts(promised["data"].get("obligations"))
-        obligation = obligations[0] if len(obligations) == 1 else {}
         hits = dicts(found["data"].get("hits"))
         episode = next((h for h in hits if eid is not None and h.get("id") == eid), {})
         r.metrics.update({
             "cli_exit": {name: run["exit"] for name, run in runs.items()},
             "sessions_listed": [s.get("id") for s in sessions],
             "promises_found": [p.get("quotedSnippet") for p in promises],
-            "obligations_opened": opened,
             "episodes_saved": saved,
             "model_calls_while_reflecting": model_calls,
             "obligations_listed": [o.get("cite") for o in obligations],
@@ -4067,21 +4061,20 @@ def scenario_s(ctx: Context) -> ScenarioResult:
             and is_count(promise.get("turnIndex"), 1) \
             and counterparty.get("friendId") == FRIEND_ID and due.get("text") == "by Friday" \
             and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(due.get("resolved"))) is not None \
-            and oid is not None and promise.get("id") == oid and eid is not None
+            and eid is not None
         r.check("reflect_keeps_the_promise", kept,
                 "reflect --json ran in the live daemon with no model call and kept 1 promise, "
                 "quoting the agent exactly: an open agent commitment to the friend from turn 1 "
-                f"of `{IMESSAGE_SESSION}`, due `by Friday` ({due.get('resolved')}); it opened "
-                "1 obligation and saved 1 episode" if kept
+                f"of `{IMESSAGE_SESSION}`, due `by Friday` ({due.get('resolved')}), in the 1 "
+                "episode it saved" if kept
                 else f"reflect --json exited {reflected['exit']} via {data.get('via')!r} after "
                      f"{model_calls} model call(s), promises {json.dumps(promises)[:600]}, "
-                     f"opened {opened}, saved {saved}, postcondition "
+                     f"saved {saved}, postcondition "
                      f"{json.dumps(reflected['out'].get('postcondition'))[:200]}")
         skipped = dicts(again["data"].get("skipped"))
         twice = again["exit"] == 0 and again["out"].get("summary") \
             == f"reflected on session `{IMESSAGE_SESSION}`: nothing new to keep" \
             and again["data"].get("promises") == [] \
-            and again["data"].get("obligations_opened") == [] \
             and again["data"].get("episodes_saved") == [] and len(skipped) == 1 \
             and skipped[0].get("reason") == "already_reflected" \
             and eid is not None and skipped[0].get("existingId") == eid
@@ -4089,35 +4082,31 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                 "a second reflect --json kept nothing new: it skipped the turns as already "
                 "reflected, in the episode the first saved" if twice
                 else f"a second reflect --json exited {again['exit']}: "
-                     f"{again['out'].get('summary')!r}, skipped {json.dumps(skipped)[:300]}, "
-                     f"opened {again['data'].get('obligations_opened')!r}")
-        listed_promise = promised["exit"] == 0 and is_count(promised["data"].get("count"), 1) \
-            and oid is not None and obligation.get("id") == oid and obligation.get("cite") == cite \
-            and obligation.get("title") == PROMISE and obligation.get("status") == "pending" \
-            and obligation.get("open") is True and obligation.get("friend_ids") == [FRIEND_ID] \
-            and obligation.get("lane") == "outward" and obligation.get("due") == due.get("resolved")
-        r.check("obligations_lists_it", listed_promise,
-                f"obligations --json listed 1 open promise, {cite}: the agent's words, pending, "
-                f"to {FRIEND_ID}, in the outward lane, due {obligation.get('due')}"
-                if listed_promise
+                     f"{again['out'].get('summary')!r}, skipped {json.dumps(skipped)[:300]}")
+        # Only track_promise opens an obligation (docs/design/obligations.md).
+        listed_none = promised["exit"] == 0 and is_count(promised["data"].get("count"), 0) \
+            and obligations == []
+        r.check("reflect_opens_no_obligation", listed_none,
+                "obligations --json listed no promise: a promise said in passing stays in the "
+                "episode, and only track_promise opens an obligation" if listed_none
                 else f"obligations --json exited {promised['exit']}, count "
                      f"{promised['data'].get('count')!r}, listing "
-                     f"{json.dumps(obligations)[:600]}; expected {oid!r}")
+                     f"{json.dumps(obligations)[:600]}")
         episode_cite = str(episode.get("cite", ""))
-        searched = found["exit"] == 0 and cite in [h.get("cite") for h in hits] \
+        searched = found["exit"] == 0 \
             and episode_cite.startswith(f"[episode:{eid} ") \
             and REDACTED_KEY in str(episode.get("title", "")) \
             and episode.get("friend_ids") == [FRIEND_ID]
         r.check("memory_search_finds_it", searched,
-                f"memory search coffee --json found the promise ({cite}) and the episode "
-                f"({episode_cite}), which shows the key as {REDACTED_KEY}" if searched
+                f"memory search coffee --json found the episode ({episode_cite}), which holds "
+                f"the promise and shows the key as {REDACTED_KEY}" if searched
                 else f"memory search coffee --json exited {found['exit']} with hits "
                      f"{json.dumps(hits)[:800]}")
-        recalled = answered and block is not None and oid is not None and cite in block \
+        recalled = answered and block is not None \
             and f"[episode:{eid} " in block and REDACTED_KEY in block and key not in block
         r.check("next_turn_recalls_it", recalled,
-                "the friend's next message reached the model with the open promise and the "
-                f"episode in its turn context, the key shown there as {REDACTED_KEY}, and the "
+                "the friend's next message reached the model with the episode holding the "
+                f"promise in its turn context, the key shown there as {REDACTED_KEY}, and the "
                 "friend got the answer" if recalled
                 else f"answered: {answered}; the next turn's context was "
                      f"{(block or '')[:900]!r}"
@@ -4797,9 +4786,9 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     ask = "Can you send me the coffee order summary?"
     key = imessage_turn_key("li-y-1")
     counted = CORE_TABLES + ("turn_attempts",)
-    # What the owner backs up: the promise and the conversation reflection keeps, the habit
+    # What the owner backs up: the conversation reflection keeps, holding the promise, the habit
     # the owner keeps paused and the friend's one turn.
-    want = {"episodes": 1, "obligations": 1, "cares": 0, "intentions": 0, "habits": 1}
+    want = {"episodes": 1, "obligations": 0, "cares": 0, "intentions": 0, "habits": 1}
     runs: Dict[str, Dict[str, Any]] = {}
     habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
     with World("Y", ctx, habits=habits) as w:
@@ -4839,12 +4828,12 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             else {"error": "no file"}
         digest_after = sha256_file(path) if on_disk and path else None
         left = listing(backups)
-        # 3. A copy of it outside the bundle with the page holding its promise overwritten, as a
+        # 3. A copy of it outside the bundle with the page holding its episode overwritten, as a
         # torn write would leave it: verify must find it is no backup.
         name = path.name if path else ""
         damaged = w.root / "damaged" / (name or "missing.db")
         damaged.parent.mkdir()
-        page = table_page(path, "obligations") if on_disk and path else None
+        page = table_page(path, "episodes") if on_disk and path else None
         if page is not None and path:
             damaged.write_bytes(damage_page(path.read_bytes(), page))
         refused = owner("verify_damaged", "backup", "verify", str(damaged))
@@ -4872,18 +4861,16 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             if isinstance(rdata.get("problems"), list) else rdata.get("problems"),
         })
         core = {t: live.get(t) for t in CORE_TABLES}
-        rdata_opened = reflected["data"].get("obligations_opened")
         rdata_saved = reflected["data"].get("episodes_saved")
         kept = replied and settled and reflected["exit"] == 0 \
-            and isinstance(rdata_opened, list) and len(rdata_opened) == 1 \
             and isinstance(rdata_saved, list) and len(rdata_saved) == 1 \
             and core == want and live.get("turn_attempts") == 1
         r.check("records_to_back_up", kept,
                 "the friend got the agent's promise, and reflect --json kept it: the live store "
                 f"holds {core} and 1 turn" if kept
                 else f"the friend got the promise: {replied}, its turn settled: {settled}; "
-                     f"reflect --json exited {reflected['exit']}, opening {rdata_opened} and "
-                     f"saving {rdata_saved}; the live store holds {live}")
+                     f"reflect --json exited {reflected['exit']}, saving {rdata_saved}; the "
+                     f"live store holds {live}")
         in_folder = path is not None and path.parent.resolve() == backups.resolve() \
             and BACKUP_NAME.fullmatch(name) is not None
         by_daemon = made["exit"] == 0 and data.get("via") == "daemon" \
@@ -4947,7 +4934,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             and rdata.get("ok") is False and isinstance(problems, list) and bool(problems) \
             and beside == [damaged.name]
         r.check("verify_flags_a_damaged_copy", flagged,
-                f"a copy with the page holding the promise (page {page}) overwritten failed "
+                f"a copy with the page holding the episode (page {page}) overwritten failed "
                 f"backup verify --json with exit {DOCTOR_FINDINGS_EXIT}: "
                 f"{str(problems[0])[:160]!r}, writing nothing beside it" if flagged
                 else f"backup verify --json on a copy with page {page} overwritten exited "

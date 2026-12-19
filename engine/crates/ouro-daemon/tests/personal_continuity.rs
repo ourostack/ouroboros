@@ -236,7 +236,7 @@ fn open_promises_lead_the_friend_context_and_verbose_notes_never_cut_them() {
     for cite in [&later, &undated] {
         assert!(!shown.contains(cite.as_str()), "{shown}");
     }
-    let pointer = "- 2 more open, the rest not due yet: recall_memory with friend `friend-jordan` and status `open` lists them";
+    let pointer = "- 2 more open, 2 not due yet: recall_memory with friend `friend-jordan` and status `open` lists them";
     let pointer_at = shown
         .find(pointer)
         .unwrap_or_else(|| panic!("no pointer in:\n{shown}"));

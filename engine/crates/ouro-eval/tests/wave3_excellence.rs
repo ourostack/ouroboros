@@ -11,8 +11,8 @@
 //! 3. guidance steered into a running turn reaches the model before its next step and stops a
 //!    booking it would have made, and a cancelled turn stops cleanly with its history whole;
 //! 4. a sub-agent started in one turn is waited on in the next with one `subagent_wait`;
-//! 5. reflection keeps a grounded episode and an obligation from a promise, and the next turn
-//!    brings both back in its turn context while `system` stays the same;
+//! 5. reflection keeps a grounded episode holding a promise and opens no obligation, and the
+//!    next turn brings the episode back in its turn context while `system` stays the same;
 //! 6. `read_file`, `grep` and `edit_file` page, search and explain a miss the way agents used to
 //!    Claude Code and Pi expect.
 
