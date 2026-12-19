@@ -1606,7 +1606,8 @@ fn read_file_grep_and_edit_file_page_search_and_explain_misses_through_the_daemo
     assert_eq!(
         got("e2"),
         (
-            "`old` was not found in project/main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\nread_file with start_line 1 and end_line 4 shows the current text.".to_string(),
+            "`old` was not found in project/main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\nread_file with start_line 1 and end_line 4 shows the current text.".to_string()
+                + &ouro_core::turn::broken_tool_note("edit_file"),
             true
         )
     );

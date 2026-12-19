@@ -8,7 +8,8 @@
 //! The drain uses Desk's thresholds and file: `desk/_meta/friction-drain.json` in the bundle has
 //! the schema of Desk's `_meta/friction-drain.json`. A drain is due when `max_open_items` records
 //! are open, `min_cluster_size` open records share a component, the oldest open record is
-//! `max_age_hours` old, or one is `critical`. Then the scheduler wakes the agent with
+//! `max_age_hours` old, one is `critical`, or a `medium` or worse one has sat open
+//! [`UNOWNED_AFTER_HOURS`] with no fix or lane linked. Then the scheduler wakes the agent with
 //! [`Backlog::drain_prompt`], unless the file sets `autonomous_drain: false`.
 
 use ouro_core::{OsRng, random_hex};
@@ -23,6 +24,17 @@ pub const DRAIN_HABIT_ID: &str = "friction-drain";
 /// doesn't wake the agent again every tick.
 pub const DRAIN_COOLDOWN_MS: u64 = 6 * HOUR_MS;
 const HOUR_MS: u64 = 3_600_000;
+/// How long a `medium` or worse record may stay open, unfixed and unclaimed, before it alone
+/// makes a drain due: it is breaking work now, so it shouldn't wait for a count to cross.
+pub const UNOWNED_AFTER_HOURS: u64 = 2;
+/// What `report_friction` answers for a `medium` or worse record.
+const FIX_NOW: &str = "This is broken now. Unless it's low-grade drag, start its fix this turn \
+(hand it to a coding agent or open a lane) instead of working around it. Check whether you can \
+push to the repo it lives in (for example `gh api repos/<owner>/<repo> --jq .permissions.push`), \
+don't assume: if you can, fix it and ship it (pull request, merge on green, release, install); if \
+you can't, fix what you own (your bundle, config, skills) now and send the fix upstream as a pull \
+request from a fork, or an issue with evidence and a suggested fix. Then close this record with \
+resolve_friction linking it.";
 const MAX_EVIDENCE: usize = 20;
 /// Most open records a drain prompt lists; the rest are counted.
 const MAX_PROMPT_RECORDS: usize = 40;
@@ -206,7 +218,9 @@ pub(crate) fn record(
         (fresh, false, false)
     };
     write_entry(&dir, &file_name, &entry)?;
+    let broken_now = entry["severity"].as_str().and_then(severity_rank) >= Some(2);
     Ok(json!({
+        "next": broken_now.then_some(FIX_NOW),
         "recorded": true,
         "deduplicated": deduplicated,
         "reopened": reopened,
@@ -393,6 +407,20 @@ impl Backlog {
                 ));
             }
         }
+        let unowned = open
+            .iter()
+            .filter(|e| e["severity"].as_str().and_then(severity_rank) >= Some(2))
+            .filter(|e| {
+                let opened = e["reopened_ms"].as_u64().or(e["first_seen_ms"].as_u64());
+                now_ms.saturating_sub(opened.unwrap_or(now_ms)) >= UNOWNED_AFTER_HOURS * HOUR_MS
+            })
+            .count();
+        if unowned > 0 {
+            reasons.push(format!(
+                "{unowned} medium-or-worse records have been open {UNOWNED_AFTER_HOURS}h+ with no \
+                 fix or lane linked"
+            ));
+        }
         for e in &open {
             if e["severity"].as_str() == Some("critical") {
                 reasons.push(format!(
@@ -438,10 +466,18 @@ impl Backlog {
              {} friction records are open in `desk/_friction/`. Work through every one:\n\
              - Already fixed, or it no longer happens: close it with `resolve_friction` as \
              `resolved`, naming the fix.\n\
-             - A real bug you can fix: start the fix now (a coding agent or a pull request), \
-             then close it as `drained` with the link.\n\
+             - A real bug: start the fix now (a coding agent or a lane), then close it as \
+             `drained` with the link. Check whether you can push to its repo (for example `gh api \
+             repos/<owner>/<repo> --jq .permissions.push`), don't assume: if you can, ship it \
+             (pull request, merge on green, release, install); if you can't, fix what you own \
+             now and send the fix upstream (a pull request from a fork, or an issue with evidence \
+             and a suggested fix). Never park it silently.\n\
              - Bigger than one fix: open tracked work (an issue or a desk task), then close it \
              as `drained` with the link.\n\
+             - Only your owner can do it: don't park it. Give it to an agent for good (its own \
+             account, its own 2FA seed in the vault), or send your owner the phone-sized version \
+             now (one link, one tap, one code), then close it as `drained` naming that ask. \
+             Never assume they can't do it from where they are.\n\
              Close records that share a root cause in one call. A record reported again \
              reopens on its own.\n\nOpen records, oldest first:\n",
             ouro_arc::format_iso8601_utc(now_ms),
@@ -722,8 +758,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(!Backlog::scan(root, 0).drain_due());
-        record(root, with_fp(report("a", "high", "x"), "one"), "s", 0).unwrap();
-        record(root, with_fp(report("b", "high", "x"), "two"), "s", 0).unwrap();
+        record(root, with_fp(report("a", "low", "x"), "one"), "s", 0).unwrap();
+        record(root, with_fp(report("b", "high", "x"), "two"), "s", 70 * H).unwrap();
         let backlog = Backlog::scan(root, 71 * H);
         assert!(!backlog.drain_due(), "{:?}", backlog.reasons);
         assert_eq!(backlog.summary()["open"], 2);
@@ -765,6 +801,8 @@ mod tests {
                 "3 open records share `misc` (drain at 3)".to_string(),
                 "3 open records share `sense:imessage` (drain at 3)".to_string(),
                 "the oldest open record is 72h old (drain at 72h)".to_string(),
+                "8 medium-or-worse records have been open 2h+ with no fix or lane linked"
+                    .to_string(),
                 "`fp7` is critical".to_string(),
             ]
         );
@@ -828,7 +866,11 @@ mod tests {
         let backlog = Backlog::scan(root, 100 * H);
         let prompt = backlog.drain_prompt(100 * H);
         assert!(prompt.starts_with("[Habit: Friction drain (id: friction-drain)]\n"));
-        assert!(prompt.contains("Why now: the oldest open record is 100h old (drain at 72h)."));
+        assert!(prompt.contains(
+            "Why now: the oldest open record is 100h old (drain at 72h); 1 medium-or-worse \
+             records have been open 2h+ with no fix or lane linked."
+        ));
+        assert!(prompt.contains("the phone-sized version"));
         assert!(prompt.contains("2 friction records are open"));
         assert!(prompt.contains("`resolve_friction`"));
         assert!(
@@ -844,6 +886,64 @@ mod tests {
             "y".repeat(MAX_PROMPT_TEXT)
         )));
         assert!(!prompt.contains("…and"));
+    }
+
+    #[test]
+    fn a_medium_record_left_unowned_for_two_hours_makes_a_drain_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        record(
+            root,
+            with_fp(report("tool:web", "low", "x"), "drag"),
+            "s",
+            0,
+        )
+        .unwrap();
+        record(
+            root,
+            with_fp(report("tool:web", "medium", "x"), "web"),
+            "s",
+            0,
+        )
+        .unwrap();
+        assert!(!Backlog::scan(root, 2 * H - 1).drain_due());
+        assert_eq!(
+            Backlog::scan(root, 2 * H).reasons,
+            vec!["1 medium-or-worse records have been open 2h+ with no fix or lane linked"]
+        );
+
+        // A reopened record counts from when it came back, and a drained one not at all.
+        close(
+            root,
+            &["web".into()],
+            "drained",
+            "https://github.com/o/r/pull/1",
+            3 * H,
+        )
+        .unwrap();
+        assert!(!Backlog::scan(root, 9 * H).drain_due());
+        record(
+            root,
+            with_fp(report("tool:web", "medium", "x"), "web"),
+            "s",
+            10 * H,
+        )
+        .unwrap();
+        assert!(!Backlog::scan(root, 11 * H).drain_due());
+        assert!(Backlog::scan(root, 12 * H).drain_due());
+    }
+
+    #[test]
+    fn record_tells_the_agent_to_fix_medium_or_worse_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let low = record(root, with_fp(report("c", "low", "s"), "a"), "s", 1).unwrap();
+        assert!(low["next"].is_null());
+        // A low report merged into a medium record is still broken now.
+        record(root, with_fp(report("c", "medium", "s"), "a"), "s", 2).unwrap();
+        let again = record(root, with_fp(report("c", "low", "s"), "a"), "s", 3).unwrap();
+        assert_eq!(again["next"], FIX_NOW);
+        assert!(FIX_NOW.contains("start its fix this turn"));
     }
 
     #[test]

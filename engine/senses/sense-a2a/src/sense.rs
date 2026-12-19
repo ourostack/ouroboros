@@ -530,6 +530,7 @@ impl A2ASense {
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        health.publish_to(&client);
         let server = A2AHttpServer::start(ServerStartParams {
             listen: cfg.listen,
             agent_name: cfg.agent_name,

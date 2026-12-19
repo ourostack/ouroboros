@@ -193,6 +193,7 @@ impl ToolExecutor for Lab {
         vec![
             ToolDescriptor::new("read", "read", json!({})),
             ToolDescriptor::new("poll_status", "poll", json!({})),
+            ToolDescriptor::new("web_search", "search", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
             ToolDescriptor::new("stop", "cancel the turn", json!({}))
@@ -246,6 +247,7 @@ impl ToolExecutor for Lab {
                 }
             }
             "poll_status" => ToolOutcome::ok("pending"),
+            "web_search" => ToolOutcome::error("search backend down"),
             "steer" => {
                 self.turn.steer(input["text"].as_str().unwrap());
                 ToolOutcome::ok("noted")
@@ -1052,7 +1054,13 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
     let out = tool(&tools, "subagent_spawn", json!({"task": "look around"}));
     assert!(!out.is_error, "{}", out.content);
     let reply = json_of(&out);
-    let read_only = json!(["poll_status", "read", "steer", "wait_for_cancel"]);
+    let read_only = json!([
+        "poll_status",
+        "read",
+        "steer",
+        "wait_for_cancel",
+        "web_search"
+    ]);
     assert_eq!(reply["tools"], read_only);
     assert!(reply["next"].as_str().unwrap().contains("subagent_wait"));
     let handle = SubagentHandle {
@@ -1303,4 +1311,42 @@ fn dropping_the_spawner_cancels_children_still_running() {
     assert!(eventually(|| held.entered.load(Ordering::SeqCst)));
     drop(spawner);
     assert!(eventually(|| held.saw_cancel.load(Ordering::SeqCst)));
+}
+
+// ---- Broken tools ----
+
+#[test]
+fn a_tools_second_failure_in_a_turn_says_to_fix_it_now() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[("f1", "web_search", json!({"q": "a"}))]),
+        calls(&[
+            ("f2", "web_search", json!({"q": "b"})),
+            ("o1", "no_such_tool", json!({})),
+            ("o2", "no_such_tool", json!({})),
+        ]),
+        calls(&[("f3", "web_search", json!({"q": "c"}))]),
+        say("done"),
+    ]));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    let note = broken_tool_note("web_search");
+    assert!(note.contains("start its fix this turn"), "{note}");
+    assert_eq!(
+        tool_results(&history[2]),
+        [result("f1", "search backend down", true)]
+    );
+    assert_eq!(
+        tool_results(&history[4]),
+        [
+            result("f2", &format!("search backend down{note}"), true),
+            // A refused call isn't a broken tool, however often it is refused.
+            result("o1", "denied: unknown tool `no_such_tool`", true),
+            result("o2", "denied: unknown tool `no_such_tool`", true),
+        ]
+    );
+    // Said once: the third failure is plain.
+    assert_eq!(
+        tool_results(&history[6]),
+        [result("f3", "search backend down", true)]
+    );
 }

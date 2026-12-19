@@ -7,7 +7,9 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, Limits, NullSink, OutboundKind, OutboundParams, method, now_ms};
+use ouro_sense_sdk::{
+    Frame, HealthStatus, Limits, NullSink, OutboundKind, OutboundParams, method, now_ms,
+};
 use sense_a2a::crypto::{FriendsKind, seal_envelope};
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::server::RateLimitConfig;
@@ -318,6 +320,13 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(last["reason"], "invalid_json");
     assert!(last["at_ms"].as_u64().unwrap() > 0);
     assert_no_secrets(&rig, &answer.body);
+    // The daemon hears that peers can't get through, for `sense_status` and the next turn.
+    let (status, detail) = rig.sense.client().health();
+    assert_eq!(status, HealthStatus::Error);
+    assert!(
+        detail.unwrap().contains("refused (400 invalid_json)"),
+        "names the refusal"
+    );
 
     let before = now_ms();
     let message = sealed_message(&rig, "hello from a peer");
@@ -334,6 +343,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
         report["rejected_requests"], 2,
         "a taken message is not a refusal"
     );
+    assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
 
     // The same envelope again is a replay: refused, and counted with its own reason.
     assert_eq!(post(&rig, "/a2a", &message), 409);
@@ -341,6 +351,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(report["rejected_requests"], 3);
     assert_eq!(report["last_rejection"]["status"], 409);
     assert_eq!(report["last_rejection"]["reason"], "replayed_envelope");
+    assert_eq!(rig.sense.client().health().0, HealthStatus::Error);
     rig.sense.stop();
 }
 
@@ -353,7 +364,15 @@ fn sends_failing_in_a_row_turn_health_503_until_one_gets_through() {
         "an unknown peer cannot be sent to"
     );
     assert_eq!(health(&rig).status, 200, "one failure is a blip");
+    assert_ne!(rig.sense.client().health().0, HealthStatus::Error);
     assert!(!reply(&rig, 2, &stranger));
+    assert_eq!(
+        rig.sense.client().health(),
+        (
+            HealthStatus::Error,
+            Some("2 sends to other agents failed in a row, so they aren't hearing from you".into())
+        )
+    );
     let failing = health(&rig);
     assert_eq!(failing.status, 503, "{}", failing.body);
     let report = failing.json();
@@ -371,6 +390,7 @@ fn sends_failing_in_a_row_turn_health_503_until_one_gets_through() {
     assert_eq!(report["consecutive_send_failures"], 0);
     assert!(report["last_success_ms"].as_u64().is_some());
     assert_no_secrets(&rig, &recovered.body);
+    assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
     rig.sense.stop();
 }
 
