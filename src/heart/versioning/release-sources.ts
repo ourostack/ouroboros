@@ -376,5 +376,5 @@ export async function installRelease(
       if (verified) fs.rmSync(path.dirname(verified), { recursive: true, force: true })
     }
   }
-  throw new Error(`could not install ${version} from any source (${failures.join("; ")})`)
+  throw Object.assign(new Error(`could not install ${version} from any source (${failures.join("; ")})`), { failures })
 }

@@ -314,7 +314,9 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
     installSource = await deps.install(latest, lookup)
   } catch (error) {
     const said = errorText(error)
-    if (isTarballNotServedYet(said)) {
+    // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.
+    const failures = (error as { failures?: string[] } | null)?.failures ?? [said]
+    if (failures.every(isTarballNotServedYet)) {
       return finish("deferred", {
         summary: `${latest} is listed but its tarball is not served yet; staying on ${currentVersion} and trying again next pass`,
         detail: said,
