@@ -63,7 +63,7 @@ import type { ExternalEventLeaseContext } from "../heart/external-events/router"
 import { productEventSource, productTurnContext } from "../heart/product/active"
 import type { ProductTurnContext } from "../heart/product/types"
 import { getSenseSessionPath } from "./shared-turn"
-import { createRelationshipAuthorizationEvaluator, loadRelationshipCapabilityRegistry, resolveProfileScopedRelationshipAuthorization } from "../repertoire/relationship-authorization"
+import { capabilityProfileIdOf, createRelationshipAuthorizationEvaluator, loadRelationshipCapabilityRegistry, resolveProfileScopedRelationshipAuthorization } from "../repertoire/relationship-authorization"
 import {
   createPrivateTurnRequestFingerprint,
   readPrivateTurnLedger,
@@ -228,9 +228,9 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
     throw new Error("Relationship await authority friend exists but could not be read")
   }
   if (friend.id !== coordinates.friendId) throw new Error("Relationship await authority friend record is ambiguous")
-  if (friend.admissionState !== "active" || !friend.capabilityProfileId) throw new StaleRelationshipAwaitError("admission or profile is not active")
-  if (!registry.profiles[friend.capabilityProfileId]) throw new StaleRelationshipAwaitError("admission or profile is not active")
-  if (coordinates.channel === "external-event" && (friend.capabilityProfileId !== "sanctuary-owner" || !registry.profiles["sanctuary-event"])) {
+  const profileId = capabilityProfileIdOf(friend)
+  if (friend.admissionState !== "active" || !profileId || !registry.profiles[profileId]) throw new StaleRelationshipAwaitError("admission or profile is not active")
+  if (coordinates.channel === "external-event" && (profileId !== "sanctuary-owner" || !registry.profiles["sanctuary-event"])) {
     throw new StaleRelationshipAwaitError("admission or profile is not active")
   }
   // A plain peer await carries the peer's own authority and nobody else's: no principal, no delegation grant.
@@ -243,11 +243,11 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
     : plainPeerAwait
       // The peer's own profile and trust, nothing wider. Following up is reading its own outbox, not contacting it, so the
       // follow-up phase is opened with an internal request id that exists only for this await and is never shown to the peer.
-      ? createRelationshipAuthorizationEvaluator({ friend: { ...friend, initiativePolicy: "request_follow_up_only" }, registry, profileId: friend.capabilityProfileId, requestId: `peer-await:${coordinates.key}`, requestPhase: "follow_up" })
+      ? createRelationshipAuthorizationEvaluator({ friend: { ...friend, initiativePolicy: "request_follow_up_only" }, registry, profileId, requestId: `peer-await:${coordinates.key}`, requestPhase: "follow_up" })
     : coordinates.channel === "a2a"
       // The follow-up carries the delegating owner's authority (as the delegated command did), but the turn profile
       // is the peer's own, which can only narrow it: never wider than a peer chat turn or the original command.
-      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId: friend.capabilityProfileId, requestId: coordinates.requestId!, requestPhase: "follow_up" })
+      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId, requestId: coordinates.requestId!, requestPhase: "follow_up" })
       : createRelationshipAuthorizationEvaluator({ friend, registry, requestId: coordinates.requestId!, requestPhase: "follow_up" })
   if (authorization.subject.friendId !== subjectFriend.id) throw new Error("Relationship await authority friend is ambiguous")
   if (!authorization.authorizeTool("resolve_await").allowed) throw new StaleRelationshipAwaitError("admission or profile is not active")
