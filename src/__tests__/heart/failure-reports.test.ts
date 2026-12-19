@@ -195,7 +195,7 @@ describe("filing failure reports", () => {
       await fileFailureReport(agentRoot, store, input(), T0)
       await fileFailureReport(agentRoot, store, input({ error: "another failure", failedTool: "other" }), T0)
       const [closed, fixed] = listFailureReports(agentRoot).sort((a, b) => a.error.localeCompare(b.error))
-      await closeFailureReport(agentRoot, closed!.shortId, "fixed it myself", T0 + 1)
+      expect(await closeFailureReport(agentRoot, closed!.shortId, "fixed it myself", T0 + 1)).toMatchObject({ ok: true })
       await resolve(agentRoot, { id: fixed!.id, version: "1.0.0", note: "Fixed.", byFriendId: "claude" }, T0 + 1)
       await laterHolder(agentRoot, store)
       expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 2 * 86_400_000)).toBe(0)
@@ -215,22 +215,46 @@ describe("filing failure reports", () => {
   })
 
   describe("the agent closing its own report", () => {
-    it("closes by short id with its reason, withdraws copies nobody picked up and logs who got it when", async () => {
+    it("closes by short id with its reason, withdraws every unread copy and repeat notice first, and logs who got it when", async () => {
       const { agentRoot, store, outbox } = await setup(["claude", "slugger"])
       await fileFailureReport(agentRoot, store, input(), T0)
+      for (let i = 0; i < 60; i += 1) outbox.append("slugger", { kind: "note", body: `unrelated ${i}` }, T0 + 1)
+      await fileFailureReport(agentRoot, store, input(), T0 + 2)
       const [report] = listFailureReports(agentRoot)
       outbox.ack("claude", [report!.outboxEntries.claude!])
       expect(reportDispatchLog(agentRoot, report!)).toEqual([
-        { to: "claude", sentAt: new Date(T0).toISOString(), pickedUp: true },
-        { to: "slugger", sentAt: new Date(T0).toISOString(), pickedUp: false },
+        { to: "claude", sentAt: new Date(T0).toISOString(), copy: "picked_up" },
+        { to: "slugger", sentAt: new Date(T0).toISOString(), copy: "waiting" },
       ])
-      const closed = await closeFailureReport(agentRoot, report!.shortId, "  reject_file at 12:45Z: blocklisted, file gone, still monitored ", T0 + 1)
-      expect(closed).toMatchObject({ ok: true, withdrawn: 1, record: { status: "closed", closedAt: new Date(T0 + 1).toISOString(), closedReason: "reject_file at 12:45Z: blocklisted, file gone, still monitored" } })
-      expect(outbox.list("slugger").entries).toEqual([])
-      expect(findFailureReport(agentRoot, report!.id)).toMatchObject({ status: "closed" })
-      expect(await closeFailureReport(agentRoot, report!.id, "again", T0 + 2)).toEqual({ ok: false, reason: "already_closed" })
+      const closed = await closeFailureReport(agentRoot, report!.shortId, "  reject_file at 12:45Z: blocklisted, file gone, still monitored ", T0 + 3)
+      expect(closed).toMatchObject({ ok: true, record: { status: "closed", closedAt: new Date(T0 + 3).toISOString(), closedReason: "reject_file at 12:45Z: blocklisted, file gone, still monitored", withdrawnFrom: ["slugger"] } })
+      expect(outbox.list("claude").entries.map(entry => entry.kind)).toEqual([])
+      const left = []
+      for (let since: string | undefined, more = true; more;) { const page = outbox.list("slugger", { since }); left.push(...page.entries); since = page.nextCursor ?? undefined; more = page.more }
+      expect(left.filter(entry => entry.meta?.reportId === report!.id)).toEqual([])
+      expect(left).toHaveLength(60)
+      expect(reportDispatchLog(agentRoot, findFailureReport(agentRoot, report!.id)!).map(sent => sent.copy)).toEqual(["picked_up", "withdrawn"])
+      expect(await closeFailureReport(agentRoot, report!.id, "again", T0 + 4)).toEqual({ ok: false, reason: "not_open" })
       expect(await closeFailureReport(agentRoot, "nope", "x")).toEqual({ ok: false, reason: "unknown_report" })
       expect(await closeFailureReport(agentRoot, report!.id, "  ")).toEqual({ ok: false, reason: "bad_reason" })
+    })
+
+    it("leaves a resolved report to close itself once the fix runs, so the owner still hears it", async () => {
+      const { agentRoot, store } = await setup()
+      await fileFailureReport(agentRoot, store, input(), T0)
+      const [report] = listFailureReports(agentRoot)
+      await resolve(agentRoot, { id: report!.id, version: "1.0.0", note: "Fixed.", byFriendId: "claude" }, T0)
+      expect(await closeFailureReport(agentRoot, report!.shortId, "fixed it myself", T0 + 1)).toEqual({ ok: false, reason: "not_open" })
+    })
+
+    it("closes a report that never reached anyone, and never finds a replay report", async () => {
+      const { agentRoot, store } = await setup()
+      filesystem.afterReportRename = () => setEscalationGrant(agentRoot, "claude", { grant: false })
+      await fileFailureReport(agentRoot, store, input(), T0)
+      const [pending] = listFailureReports(agentRoot)
+      expect(await closeFailureReport(agentRoot, pending!.id, "no longer needed", T0 + 1)).toMatchObject({ ok: true, record: { withdrawnFrom: [] } })
+      fs.writeFileSync(path.join(reportsDir(agentRoot), `${pending!.id}.json`), JSON.stringify({ ...pending, replay: true }))
+      expect(findFailureReport(agentRoot, pending!.shortId)).toBeNull()
     })
   })
 

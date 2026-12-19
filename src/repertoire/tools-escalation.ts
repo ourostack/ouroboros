@@ -81,7 +81,7 @@ export const failureReportsToolDefinition: ToolDefinition = {
     type: "function",
     function: {
       name: "failure_reports",
-      description: "Read and close the failure reports you filed with report_failure. With no id: your reports, open ones first. With id: that report's state, recipients and when each copy was sent and picked up. With id and close_reason: close it, for a problem you have since fixed or that no longer applies; copies nobody has picked up are withdrawn.",
+      description: "Read and close the failure reports you filed with report_failure. With no id: your reports, open ones first. With id: that report's state, recipients and when each copy was sent and picked up. With id and close_reason: close an open report, for a problem you have since fixed or that no longer applies; copies nobody has picked up are withdrawn. A resolved report is an engineer's fix on its way and closes itself once the fix runs.",
       parameters: {
         type: "object",
         properties: {
@@ -111,14 +111,14 @@ export const failureReportsToolDefinition: ToolDefinition = {
     const result = await closeFailureReport(ctx.agentRoot, id, reason)
     if (!result.ok) {
       if (result.reason === "unknown_report") return withCode(`No report ${id}. Call failure_reports with no id to list yours.`, "unknown-report")
-      return withCode(`Report ${id} is already closed; nothing changed.`, "already-closed")
+      return withCode(`Report ${id} is not open; nothing changed.`, "not-open")
     }
-    return JSON.stringify({ closed: true, withdrawn: result.withdrawn, report: await reportView(ctx.agentRoot, store, result.record) })
+    return JSON.stringify({ closed: true, report: await reportView(ctx.agentRoot, store, result.record) })
   },
   riskProfile: { mutates: "none", risk: "low", reason: "reads and closes the agent's own failure reports, which must stay possible during a correction hold and in habits" },
   ax: { id: "tool:failure_reports", group: "turn-escalation", when: "Pick this to see the failure reports you filed, who got them and when, or to close one you have fixed yourself.", effect: "write", errors: [
     { code: "no-agent-runtime", means: "This turn runs without an agent home, so there are no reports to read.", fix: "Read or close the report from a normal chat or sweep." },
     { code: "unknown-report", means: "No report you filed has that id.", fix: "Call failure_reports with no id to list yours, then use a shortId from the list." },
-    { code: "already-closed", means: "The report was already closed, by you or because its fix went live.", fix: "Nothing to do; read it with failure_reports and its id to see why." },
+    { code: "not-open", means: "The report is already closed, or resolved: an engineer's fix is on its way and closes it once it runs.", fix: "Nothing to do; read it with failure_reports and its id to see its state." },
   ] },
 }
