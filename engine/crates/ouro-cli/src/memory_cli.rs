@@ -1,5 +1,6 @@
-//! `ouro-v2 memory search`, `obligations`, `sessions` and `reflect`: what the agent remembers,
-//! the promises it owes, the conversations it has had, and reflecting on one, from a shell.
+//! `ouro-v2 memory search`, `obligations`, `sessions`, `reflect` and `friction add`: what the
+//! agent remembers, the promises it owes, the conversations it has had, reflecting on one, and
+//! recording what got in its way, from a shell.
 //!
 //! - Memory and promises go through `recall_memory`, the agent's own tool ([`MemoryTools`]), so
 //!   the CLI ranks, filters, resolves friends and cites exactly as the agent does: FTS5 BM25
@@ -8,6 +9,9 @@
 //!   write.
 //! - Sessions are read from their saved histories, under the canonical ids their turns run
 //!   under.
+//! - `friction add` runs the agent's own `report_friction` tool ([`DaemonTools`]), so a record
+//!   filed from a shell or a script has the same shape, fingerprint and reopening as one the
+//!   agent files.
 //! - `reflect` runs the deterministic reflection (no model call) in the live daemon when one is
 //!   up, and in this process otherwise.
 //!
@@ -26,7 +30,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
-use ouro_daemon::{Daemon, DaemonError, MemoryTools};
+use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -988,6 +992,97 @@ fn reflection_lines(session: &str, report: &Value) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// `ouro-v2 friction add <symptom>`: the agent's `report_friction` tool, run at family trust,
+/// then the record read back from disk to check it is open with the count the tool reported.
+pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
+    let redactor = daemon.redactor();
+    let root = daemon.bundle().root();
+    let mut input = json!({"symptom": arg(p, "symptom").unwrap_or_default()});
+    for (flag_name, key) in [
+        ("component", "component"),
+        ("severity", "severity"),
+        ("fingerprint", "fingerprint"),
+        ("evidence", "evidence"),
+        ("suggested-fix", "suggested_fix"),
+    ] {
+        if let Some(value) = flag(p, flag_name) {
+            input[key] = json!(value);
+        }
+    }
+    let tools =
+        DaemonTools::new(root.to_path_buf(), daemon.clock()).with_redactor(Arc::clone(&redactor));
+    let call = ToolCall {
+        id: CLI_SESSION.into(),
+        name: "report_friction".into(),
+        input,
+    };
+    let ctx = ToolContext {
+        bundle_id: agent.to_string(),
+        session_id: CLI_SESSION.into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+    };
+    let outcome = tools.execute(&call, &ctx);
+    let reply = (!outcome.is_error)
+        .then(|| serde_json::from_str::<Value>(&outcome.content).ok())
+        .flatten();
+    let Some(reply) = reply else {
+        let fix = format!(
+            "check that `{}` is writable, then retry",
+            root.join("desk").join("_friction").display()
+        );
+        let out = failure(
+            "friction add",
+            "friction_write_failed",
+            outcome.content,
+            fix,
+        );
+        return finish(out, "", &redactor);
+    };
+    let fingerprint = reply["fingerprint"].as_str().unwrap_or_default();
+    let occurrences = reply["occurrences"].as_u64().unwrap_or_default();
+    let on_disk = std::fs::read_to_string(root.join(reply["path"].as_str().unwrap_or_default()))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_default();
+    let holds = on_disk["status"] == "open" && on_disk["occurrences"].as_u64() == Some(occurrences);
+    let did = if reply["reopened"] == true {
+        "reopened friction"
+    } else if reply["deduplicated"] == true {
+        "counted again: friction"
+    } else {
+        "recorded new friction"
+    };
+    let summary = format!(
+        "{did} `{fingerprint}` ({}, seen {})",
+        reply["severity"].as_str().unwrap_or_default(),
+        count(occurrences as usize, "time", "times")
+    );
+    let mut out = OutcomeBuilder::done("friction add", &summary);
+    out.target = Some(AxRef {
+        kind: "friction".into(),
+        id: fingerprint.to_string(),
+        name: None,
+    });
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(holds),
+        how: format!(
+            "read {} back: status {}, {} occurrences",
+            reply["path"].as_str().unwrap_or_default(),
+            on_disk["status"].as_str().unwrap_or("missing"),
+            on_disk["occurrences"]
+        ),
+    };
+    let text = match reply["next"].as_str() {
+        Some(next) => format!("{summary}\n{next}"),
+        None => summary.clone(),
+    };
+    out.data = Some(reply);
+    finish(out, &text, &redactor)
 }
 
 /// `ouro-v2 reflect <session-id>`.
